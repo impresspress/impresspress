@@ -1165,7 +1165,13 @@ jobs:
   e2e-smoke:
     name: E2E smoke (browser WASM)
     needs: e2e-build
-    runs-on: ubuntu-latest
+    # Pinned, not `ubuntu-latest`: Playwright installs its browser only on
+    # the Ubuntu releases its version supports, and `ubuntu-latest` moving to
+    # 26.04 (December 2026) failed `playwright install --with-deps` here with
+    # "Playwright does not support chromium on ubuntu26.04-x64", without a
+    # commit. Moving to a new release is a deliberate edit, with a Playwright
+    # bump that supports it (see `e2e-visual` for the baselines' own reason).
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -1349,7 +1355,13 @@ jobs:
     # `build-wasm` result itself.
     if: inputs.build-wasm-result == 'success'
     needs: sandbox-runtime
-    runs-on: ubuntu-latest
+    # Pinned, not `ubuntu-latest`: Playwright installs its browser only on
+    # the Ubuntu releases its version supports, and `ubuntu-latest` moving to
+    # 26.04 (December 2026) failed `playwright install --with-deps` here with
+    # "Playwright does not support chromium on ubuntu26.04-x64", without a
+    # commit. Moving to a new release is a deliberate edit, with a Playwright
+    # bump that supports it (see `e2e-visual` for the baselines' own reason).
+    runs-on: ubuntu-24.04
     # The e2e itself is a few minutes. The ceiling is for the case where
     # neither the release asset nor the cache is there and this job composes
     # the toolchain: the same reasoning as `e2e-dev-compile`, which carried a
@@ -1651,7 +1663,13 @@ jobs:
     # artifact, and `ci-ok` is red on the `build-wasm` result itself.
     if: inputs.build-wasm-result == 'success'
     needs: sandbox-runtime
-    runs-on: ubuntu-latest
+    # Pinned, not `ubuntu-latest`: Playwright installs its browser only on
+    # the Ubuntu releases its version supports, and `ubuntu-latest` moving to
+    # 26.04 (December 2026) failed `playwright install --with-deps` here with
+    # "Playwright does not support chromium on ubuntu26.04-x64", without a
+    # commit. Moving to a new release is a deliberate edit, with a Playwright
+    # bump that supports it (see `e2e-visual` for the baselines' own reason).
+    runs-on: ubuntu-24.04
     # The two e2es are ~5-10 minutes between them (three real compiles and
     # four cold boots). The ceiling is for the cache miss below: composing the
     # toolchain is the slow phase, and a job that gets killed at the default 6
