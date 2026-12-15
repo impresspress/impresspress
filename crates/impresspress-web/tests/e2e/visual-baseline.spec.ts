@@ -147,8 +147,10 @@ async function expectPageScreenshot(page: Page, name: string, mask?: ReturnType<
 // chart plots its one signup on the last day of the window, and "Total users"
 // / "New today" are the one bootstrap admin, so none of them depends on what
 // ran first. The charts and "New today" do depend on the UTC day: a run
-// whose server starts before midnight UTC and captures the dashboard after it
-// plots the traffic on two days and fails once; a rerun passes.
+// whose server started before midnight UTC and captured the dashboard after
+// it plotted the traffic on two days and failed. CI and the baseline regen
+// wait for room in the day before they start the server
+// (`scripts/wait-for-utc-day-room.sh`), so the run sits inside one.
 function volatileMasks(page: Page) {
   return [
     page
