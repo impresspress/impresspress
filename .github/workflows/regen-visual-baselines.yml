@@ -104,6 +104,12 @@ jobs:
           npm ci
           npx playwright install chromium --with-deps
 
+      # The dashboard capture counts by UTC day from the server's start
+      # (scripts/wait-for-utc-day-room.sh says why); 15 minutes covers the
+      # start and the whole `e2e:visual` run, 7-8 minutes in CI.
+      - name: Keep the server's start and the dashboard capture in one UTC day
+        run: bash scripts/wait-for-utc-day-room.sh 15
+
       - name: Start native impresspress server in background
         run: |
           cd /tmp
