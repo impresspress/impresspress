@@ -736,115 +736,106 @@ fn template_segments(template: &str) -> Vec<&str> {
     template.split('/').filter(|s| !s.is_empty()).collect()
 }
 
-/// The segments a capability template puts before its capability, up to and
-/// including the last literal: `b`, `storage`, `direct` for
-/// `/b/storage/direct/{token}`. `None` for a template with no capability, or
-/// no literal before it.
-fn literal_prefix(capability_template: &str) -> Option<Vec<&str>> {
-    let mut segments = template_segments(capability_template);
-    let capability_at = segments.iter().position(|s| binds_capability(s))?;
-    let last_literal = segments[..capability_at]
-        .iter()
-        .rposition(|s| template_var(s).is_none())?;
-    segments.truncate(last_literal + 1);
-    Some(segments)
+/// Index, among a template's [`template_segments`], of the first variable that
+/// binds a capability.
+fn capability_position(template_segments: &[&str]) -> Option<usize> {
+    template_segments.iter().position(|s| binds_capability(s))
 }
 
-/// Whether `template` is a WIDE NEIGHBOUR of the capability template whose
-/// [`literal_prefix`] is given: the same literals up to that prefix's last
-/// one, and a variable in the last one's place.
+/// Whether a request segment spells a template segment: any text for a
+/// variable, the literal up to case and percent-encoding for a literal.
+fn spells(segment: &str, expected: &str) -> bool {
+    template_var(expected).is_some()
+        || crate::util::url_path_decode(segment).eq_ignore_ascii_case(expected)
+}
+
+/// How a request path is claimed by a block that declares a capability route.
+#[derive(Debug, PartialEq)]
+enum CapabilityBlockClaim<'a> {
+    /// By an all-literal template: nothing in the path is a variable's value.
+    Literal,
+    /// By this template, which has variables.
+    Variable(&'a str),
+}
+
+/// The most specific claim on `path` by an endpoint of a block that also
+/// declares a capability route, or `None` when no such block claims it.
 ///
-/// `/b/storage/{bucket}/` and `/b/storage/{bucket}/{prefix...}/` are wide
-/// neighbours of `/b/storage/direct/{token}`: whatever is typed in place of
-/// `direct`, the token itself included, lands on them.
-fn is_wide_neighbour(template: &str, literal_prefix: &[&str]) -> bool {
-    let Some((_, before_last)) = literal_prefix.split_last() else {
-        return false;
-    };
-    let segments = template_segments(template);
-    for (i, expected) in before_last.iter().enumerate() {
-        let Some(segment) = segments.get(i) else {
-            return false;
-        };
-        match (template_var(expected), template_var(segment)) {
-            // Where the capability route has a variable, a rest variable
-            // binds the last literal's position too.
-            (Some(_), Some((_, true))) => return true,
-            (Some(_), _) => {}
-            (None, None) if segment.eq_ignore_ascii_case(expected) => {}
-            (None, _) => return false,
-        }
-    }
-    segments
-        .get(before_last.len())
-        .is_some_and(|segment| template_var(segment).is_some())
-}
-
-/// Whether `template` has a literal at segment `position`, so that a path it
-/// matches spelled that literal.
-fn is_literal_at(template: &str, position: usize) -> bool {
-    let segments = template_segments(template);
-    segments
-        .get(position)
-        .is_some_and(|segment| template_var(segment).is_none())
-}
-
-/// The wide-neighbour template ([`is_wide_neighbour`]) that claims `path`, or
-/// `None` when none does or when a declared template claims it by a literal of
-/// its own in the capability route's place (`/b/storage/admin/`).
-///
-/// Of several, the most specific: the one whose rest variable binds the fewest
-/// segments of `path`. `extra_routes` play no part, because the router asks
-/// the built-in prefixes first.
-fn wide_neighbour_claiming<'a, B: Borrow<BlockInfo>>(
+/// An all-literal template beats one with variables. Among the rest, the one
+/// whose rest variable binds the fewest segments of `path`, then the one with
+/// the most literal segments, then the first declared.
+fn capability_block_claim<'a, B: Borrow<BlockInfo>>(
     path: &str,
     block_infos: &'a [B],
-) -> Option<&'a str> {
+) -> Option<CapabilityBlockClaim<'a>> {
     let normalized = normalize_for_match(path);
-    let claiming: Vec<&str> = block_infos
+    let path_len = template_segments(&normalized).len();
+    block_infos
         .iter()
         .map(Borrow::borrow)
-        .flat_map(|info: &BlockInfo| info.endpoints.iter())
+        .filter(|info: &&BlockInfo| {
+            info.endpoints
+                .iter()
+                .any(|endpoint| endpoint.path.split('/').any(binds_capability))
+        })
+        .flat_map(|info| info.endpoints.iter())
         .map(|endpoint| endpoint.path.as_str())
         .filter(|template| loosely_matches(template, &normalized))
-        .collect();
-    if claiming.is_empty() {
-        return None;
-    }
-    let path_len = normalized.split('/').count();
-    let bound_to_rest = |template: &str| {
-        template
-            .split('/')
-            .position(|s| matches!(template_var(s), Some((_, true))))
-            .map_or(0, |at| path_len.saturating_sub(at))
-    };
-    capability_path_templates(block_infos)
-        .into_iter()
-        .filter_map(literal_prefix)
-        .filter(|prefix| {
-            !claiming
+        .min_by_key(|template| {
+            let segments = template_segments(template);
+            let variables = segments
                 .iter()
-                .any(|template| is_literal_at(template, prefix.len() - 1))
-        })
-        .flat_map(|prefix| {
-            claiming
+                .filter(|s| template_var(s).is_some())
+                .count();
+            let bound_to_rest = segments
                 .iter()
-                .copied()
-                .filter(move |template| is_wide_neighbour(template, &prefix))
-                .collect::<Vec<_>>()
+                .position(|s| matches!(template_var(s), Some((_, true))))
+                .map_or(0, |at| path_len.saturating_sub(at));
+            let literals = segments.len() - variables;
+            (variables > 0, bound_to_rest, std::cmp::Reverse(literals))
         })
-        .min_by_key(|template| bound_to_rest(template))
+        .map(|template| {
+            if template_segments(template)
+                .iter()
+                .any(|s| template_var(s).is_some())
+            {
+                CapabilityBlockClaim::Variable(template)
+            } else {
+                CapabilityBlockClaim::Literal
+            }
+        })
 }
 
-/// Whether a whole capability route is spelled out further inside `path`
-/// (`/b/storage/photos/b/storage/direct/<token>`), which is what a browser
-/// makes of a share link written without its leading slash.
+/// Whether the end of a capability route is spelled out further inside
+/// `path`: at any offset after the first segment, the last literal before a
+/// template's capability, whatever follows it up to the capability, and at
+/// least one segment there. `…/direct/<x>` for `/b/storage/direct/{token}`,
+/// and so `…/storage/direct/<x>` and `…/b/storage/direct/<x>` too, which is
+/// what a browser makes of a share link written without its leading slash.
+///
+/// The cost is that a served path with a folder literally named `direct` and
+/// something under it is stored as its template. What it does not find is a
+/// token with none of the route around it (`/b/storage/photos/<token>`).
 fn nests_a_capability_route<B: Borrow<BlockInfo>>(path: &str, block_infos: &[B]) -> bool {
     let request = request_segments(path);
     capability_path_templates(block_infos)
         .into_iter()
         .any(|template| {
-            (1..request.len()).any(|at| redact_under_template(template, &request[at..]).is_some())
+            let segments = template_segments(template);
+            let Some(capability_at) = capability_position(&segments) else {
+                return false;
+            };
+            let Some(last_literal) = segments[..capability_at]
+                .iter()
+                .rposition(|s| template_var(s).is_none())
+            else {
+                return false;
+            };
+            let route_end = &segments[last_literal..capability_at];
+            request
+                .windows(route_end.len() + 1)
+                .skip(1)
+                .any(|window| window.iter().zip(route_end).all(|(s, e)| spells(s, e)))
         })
 }
 
@@ -866,12 +857,22 @@ fn request_segments(path: &str) -> Vec<&str> {
         .collect()
 }
 
+/// How closely a request fits a capability template, closest first.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Fit {
+    /// The router matches the request to the template.
+    Router,
+    /// The request has the template's shape, loosely spelled.
+    Shape,
+    /// The request is under the template's prefix.
+    Prefix,
+}
+
 /// A request path redacted against one capability template.
 struct RedactedPath {
-    /// Index of the segment the capability starts at.
+    /// Index of the template segment the capability starts at.
     capability_at: usize,
-    /// Whether the request had exactly the template's shape.
-    exact: bool,
+    fit: Fit,
     path: String,
 }
 
@@ -880,21 +881,31 @@ struct RedactedPath {
 /// variable matches, and there is at least one more. `None` when it does not.
 fn redact_under_template(template: &str, request: &[&str]) -> Option<RedactedPath> {
     let template_segments = template_segments(template);
-    let capability_at = template_segments.iter().position(|s| binds_capability(s))?;
+    let capability_at = capability_position(&template_segments)?;
     if request.len() <= capability_at {
         return None;
     }
     let (prefix, from_capability) = template_segments.split_at(capability_at);
-    let under_prefix = prefix.iter().zip(request).all(|(expected, segment)| {
-        template_var(expected).is_some()
-            || crate::util::url_path_decode(segment).eq_ignore_ascii_case(expected)
-    });
+    let under_prefix = prefix
+        .iter()
+        .zip(request)
+        .all(|(expected, segment)| spells(segment, expected));
     if !under_prefix {
         return None;
     }
 
-    // From here on only template text is pushed, never the request's.
-    let mut out: Vec<&str> = request[..capability_at].to_vec();
+    // The request's spelling only where it is the template's literal. The
+    // router bound none of this, so nothing says that what stands in a
+    // variable's place is what the template calls it.
+    let mut out: Vec<&str> = prefix
+        .iter()
+        .zip(request)
+        .map(|(expected, segment)| match template_var(expected) {
+            Some(_) => *expected,
+            None => *segment,
+        })
+        .collect();
+    // From the capability on, template text alone.
     let mut remaining = request[capability_at..].iter();
     let mut exact = true;
     for expected in from_capability {
@@ -932,9 +943,63 @@ fn redact_under_template(template: &str, request: &[&str]) -> Option<RedactedPat
     }
     Some(RedactedPath {
         capability_at,
-        exact,
+        fit: if exact { Fit::Shape } else { Fit::Prefix },
         path,
     })
+}
+
+/// Redact a request the ROUTER matches to `template`: each capability
+/// variable's value replaced by its `{name}`, every other segment as it
+/// arrived. `None` when the router does not match it, or `template` binds no
+/// capability.
+///
+/// The match is [`endpoint_match::dispatch`]'s: the path as it is on the wire,
+/// and with a slash appended when it has none.
+///
+/// One value is not echoed: a variable's, when it holds text around an encoded
+/// separator (`photos%2F<token>`). There the router binds as one name what a
+/// client meant as two segments, the second of which may be the capability.
+fn redact_router_match(template: &str, path: &str) -> Option<RedactedPath> {
+    let capability_at = capability_position(&template_segments(template))?;
+    let with_slash = (!path.ends_with('/')).then(|| format!("{path}/"));
+    let matched = std::iter::once(path)
+        .chain(with_slash.as_deref())
+        .find(|candidate| endpoint_match::match_template(template, candidate).is_some())?;
+
+    let segments: Vec<&str> = matched.split('/').collect();
+    let mut out: Vec<&str> = Vec::with_capacity(segments.len());
+    for (i, expected) in template.split('/').enumerate() {
+        match template_var(expected) {
+            Some((name, true)) if path_var_is_capability(name) => {
+                // A rest variable binds every remaining segment; the slash
+                // of `{name...}/` is the template's.
+                out.push(expected);
+                if template.ends_with('/') {
+                    out.push("");
+                }
+                break;
+            }
+            Some((_, true)) => {
+                out.extend(&segments[i..]);
+                break;
+            }
+            Some((name, false)) if path_var_is_capability(name) => out.push(expected),
+            Some(_) if splits_on_encoded_separator(segments[i]) => out.push(expected),
+            _ => out.push(segments[i]),
+        }
+    }
+    Some(RedactedPath {
+        capability_at,
+        fit: Fit::Router,
+        path: out.join("/"),
+    })
+}
+
+/// Whether `segment` holds an encoded separator and text beside it. A segment
+/// that is nothing but separators (`%2F`) has no text to hide.
+fn splits_on_encoded_separator(segment: &str) -> bool {
+    let parts = request_segments(segment);
+    !parts.is_empty() && parts != [segment]
 }
 
 /// `path` with everything it carried from a capability onwards replaced, or
@@ -944,25 +1009,28 @@ fn redact_under_template(template: &str, request: &[&str]) -> Option<RedactedPat
 /// row still says which route was hit, which is what the audit log is for,
 /// and carries none of the credential.
 ///
-/// Matching is by route template, not by the path variables the router bound,
-/// and that is the point: a request that 404s binds nothing, and a *failed*
-/// share access is exactly when someone goes looking in the logs. A redaction
-/// that only worked once a route had resolved would leak on every probe.
+/// Matching is by route template, not by the path variables of a request that
+/// was served, and that is the point: a *failed* share access is exactly when
+/// someone goes looking in the logs. A redaction that only worked once a route
+/// had answered would leak on every probe.
 ///
-/// # It covers everything under the route's prefix
+/// # Two ways of matching, and why
+///
+/// The router's binding is the only thing that says which segment is which.
+/// So a request the router matches to the template ([`redact_router_match`])
+/// keeps every segment that is not the capability.
 ///
 /// A URL that only NEARLY names the route still carries a live token: a share
-/// link with a trailing slash or a file name appended, a doubled or encoded
-/// separator, a capitalised prefix. A wider template
-/// (`/b/storage/{bucket}/{prefix...}/`) claims those too, and would describe
-/// them as something they are not. So this runs first, and asks only whether the path reaches the capability's
-/// position beneath the template's prefix ([`redact_under_template`]), not
-/// whether it has the template's length.
+/// link with a file name appended, a doubled or encoded separator, a
+/// capitalised prefix. The router matches those to nothing, or to a wider
+/// template that would describe them as something they are not. Such a request
+/// is recognised by reaching the capability's position beneath the template's
+/// prefix ([`redact_under_template`]), whatever its length, and nothing it put
+/// in a variable's place is known to be what the template calls it. So it is
+/// stored as:
 ///
-/// What is stored:
-///
-///  * before the capability, the request's own segments, casing included,
-///    joined by single slashes;
+///  * before the capability, the request's own spelling of each literal and the
+///    `{name}` of each variable, joined by single slashes;
 ///  * from the capability on, template text only: a variable as its `{name}`,
 ///    a literal where the request spelled it exactly, and one
 ///    [`REDACTED_REMAINDER`] for anything that does not fit the template
@@ -970,7 +1038,7 @@ fn redact_under_template(template: &str, request: &[&str]) -> Option<RedactedPat
 ///
 /// Where several capability templates cover a path, the one whose capability
 /// starts earliest decides, because a later one would print that segment as an
-/// ordinary variable; between equals, the one the request fits exactly.
+/// ordinary variable; between equals, the closest [`Fit`].
 ///
 /// Over-matching here is the cheap direction, and it is confined to paths
 /// under a capability route's prefix: `an_ordinary_path_variable_is_logged_verbatim`
@@ -978,8 +1046,10 @@ fn redact_under_template(template: &str, request: &[&str]) -> Option<RedactedPat
 /// redacting identifiers.
 ///
 /// It recognises a capability by its position, so it does not find one under a
-/// misspelled or missing prefix. Those requests are the second rule of
-/// [`stored_path`].
+/// misspelled or missing prefix, or in another route's variable. Those
+/// requests are the second rule of [`stored_path`]. Nor does it find one the
+/// router binds to an ORDINARY variable of a capability route that has some:
+/// `/b/x/<token>/y` is, to `/b/x/{bucket}/{token}`, a bucket and a token.
 fn redact_capability_path_vars<B: Borrow<BlockInfo>>(
     path: &str,
     block_infos: &[B],
@@ -987,8 +1057,11 @@ fn redact_capability_path_vars<B: Borrow<BlockInfo>>(
     let request = request_segments(path);
     capability_path_templates(block_infos)
         .into_iter()
-        .filter_map(|template| redact_under_template(template, &request))
-        .min_by_key(|redacted| (redacted.capability_at, !redacted.exact))
+        .filter_map(|template| {
+            redact_router_match(template, path)
+                .or_else(|| redact_under_template(template, &request))
+        })
+        .min_by(|a, b| (a.capability_at, &a.fit).cmp(&(b.capability_at, &b.fit)))
         .map(|redacted| redacted.path)
 }
 
@@ -1067,28 +1140,43 @@ fn resembles_a_declared_route<B: Borrow<BlockInfo>>(
 ///
 ///  1. **Under a capability route's prefix**, everything from the capability
 ///     on is replaced ([`redact_capability_path_vars`]).
-///  2. **Claimed only by a wide neighbour of a capability route**
-///     ([`wide_neighbour_claiming`]), the request keeps its text when it was
-///     answered with a 2xx, and is stored as the neighbour's template
-///     (`/b/storage/{bucket}/`) otherwise.
+///  2. **Claimed by a block that declares a capability route**
+///     ([`capability_block_claim`]), the request keeps its text when an
+///     all-literal template claims it (`/b/storage/admin/`) or it was answered
+///     with a 2xx. Otherwise the row stores the claiming template
+///     (`/b/storage/{bucket}/`, `/b/cloudstorage/shares/{id}`), never a
+///     variable's value.
 ///
-///     A refused request beside a capability route may be a mistyped
-///     capability: `/b/storage/<token>`, `/b/storage/dircet/<token>`. Nothing
-///     in the path tells it from a bucket name, so the answer decides. Only a
-///     2xx says the path named something: a signed-out page request gets a
-///     302 to the login page whatever it asked for, and no such route answers
-///     304. The row keeps the route and the status, which is what explains
-///     the refusal. What is lost is the name of the bucket or folder that was
-///     refused, and no other table records it.
+///     The unit is the block because the mistake is not tied to a place in the
+///     path. A block that declares a capability route issues credentials that
+///     travel in URLs, and any of its routes can be handed one: a link that
+///     lost or misspelled a segment (`/b/storage/<token>`), a token sent where
+///     an id belongs (`/b/cloudstorage/shares/<token>`). Nothing in the path
+///     tells it from a name, so the answer decides. Only a 2xx says the path
+///     named something: a signed-out page request gets a 302 to the login page
+///     whatever it asked for.
 ///
-///     A 2xx is not taken at its word when the path spells out a capability
-///     route further in ([`nests_a_capability_route`]): a folder page answers
-///     200 for any folder name inside a bucket the caller owns.
-///     For the same reason a bare token typed as a folder name there
-///     (`/b/storage/photos/<token>`) is stored: the block serves it as an
-///     empty folder, and nothing distinguishes it from one.
+///     The row keeps the route and the status, which is what explains the
+///     refusal. What is lost is the bucket, folder, object or share id that a
+///     refused request named. Two other tables can hold a bucket and key: the
+///     storage access log, for an operation that got as far as storage, and
+///     the files block's views table, which notes a download before the object
+///     is looked up.
 ///  3. **Resembling a declared route** ([`resembles_a_declared_route`]), it is
 ///     stored as it arrived; anything else is [`UNMATCHED_PATH_LABEL`].
+///
+/// # Where a 2xx proves nothing
+///
+/// Some routes of the files block answer 2xx for a name that does not exist,
+/// and a token in that place is stored as it arrived:
+///
+///  * the folder page, for any folder name in a bucket the caller owns
+///    (`/b/storage/photos/<token>`). A path that spells out the end of a
+///    capability route there is stored as its template all the same
+///    ([`nests_a_capability_route`]);
+///  * for an admin, who is not asked to own the bucket, listing an unknown
+///    bucket's objects, uploading into one and deleting one;
+///  * for an admin, setting the quota of a user id that names nobody.
 fn stored_path<'a, B: Borrow<BlockInfo>>(
     path: &'a str,
     status_code: i64,
@@ -1098,13 +1186,17 @@ fn stored_path<'a, B: Borrow<BlockInfo>>(
     if let Some(redacted) = redact_capability_path_vars(path, block_infos) {
         return Cow::Owned(redacted);
     }
-    if let Some(template) = wide_neighbour_claiming(path, block_infos) {
-        let served = (200..300).contains(&status_code);
-        return Cow::Borrowed(if served && !nests_a_capability_route(path, block_infos) {
-            path
-        } else {
-            template
-        });
+    match capability_block_claim(path, block_infos) {
+        Some(CapabilityBlockClaim::Literal) => return Cow::Borrowed(path),
+        Some(CapabilityBlockClaim::Variable(template)) => {
+            let served = (200..300).contains(&status_code);
+            return Cow::Borrowed(if served && !nests_a_capability_route(path, block_infos) {
+                path
+            } else {
+                template
+            });
+        }
+        None => {}
     }
     Cow::Borrowed(
         if resembles_a_declared_route(path, block_infos, extra_routes) {
@@ -3699,24 +3791,35 @@ mod secret_path_redaction_tests {
 
     /// [`drive_and_read_full_rows`] with a caller-built request.
     async fn drive_msg_and_read_full_rows(msg: Message) -> Vec<request_logs::RequestLogRow> {
-        let ctx = TestContext::with_admin()
+        let ctx = router_ctx().await;
+        drive_on(&ctx, &real_block_infos(), msg).await;
+        newest_rows(&ctx, 50).await
+    }
+
+    async fn router_ctx() -> TestContext {
+        TestContext::with_admin()
             .await
-            .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        let infos = real_block_infos();
+            .running_as(crate::blocks::router::ROUTER_BLOCK_ID)
+    }
+
+    async fn drive_on(ctx: &TestContext, infos: &[BlockInfo], msg: Message) {
         let out = handle_request(
-            &ctx,
+            ctx,
             msg,
             InputStream::empty(),
             None,
             "test-secret",
             false,
             &AllEnabled,
-            &infos,
+            infos,
             &[],
         )
         .await;
         let _ = out.collect_buffered().await;
-        request_logs::paginated(&ctx, 1, 50, "", request_logs::ErrorFilter::NONE)
+    }
+
+    async fn newest_rows(ctx: &TestContext, count: u32) -> Vec<request_logs::RequestLogRow> {
+        request_logs::paginated(ctx, 1, count.into(), "", request_logs::ErrorFilter::NONE)
             .await
             .expect("list request_logs")
             .rows
@@ -3918,13 +4021,19 @@ mod secret_path_redaction_tests {
             (
                 &[BUCKET],
                 "/b/x//Photos//TOK/a.jpg",
-                "/b/x/Photos/{token}/…",
+                "/b/x/{bucket}/{token}/…",
             ),
             (
                 &[BUCKET],
                 "/b/x/photos%2FTOK/a.jpg",
-                "/b/x/photos/{token}/…",
+                "/b/x/{bucket}/{token}",
             ),
+            // The router binds `/` as the bucket; with a segment more it
+            // matches nothing, and the skipped segment shifts the token into
+            // the bucket's place.
+            (&[BUCKET], "/b/x/%2f/TOK", "/b/x/%2f/{token}"),
+            (&[BUCKET], "/b/x/%2f/TOK/extra", "/b/x/{bucket}/{token}"),
+            (&[BUCKET], "/b/x/%2f/TOK/a/b", "/b/x/{bucket}/{token}/…"),
             (&[REST], "/b/x/TOK", "/b/x/{token...}"),
             (&[REST], "/b/x//a/TOK/b/", "/b/x/{token...}"),
             // The earliest capability decides, whatever the declaration
@@ -3982,6 +4091,10 @@ mod secret_path_redaction_tests {
         let infos = real_block_infos();
         let templates = capability_path_templates(&infos);
         assert!(!templates.is_empty(), "the build declares a share route");
+        // One database for every request: each writes one row, read back
+        // as the newest.
+        let ctx = router_ctx().await;
+        let mut driven = 0;
         for template in templates {
             let segments: Vec<&str> = template.split('/').filter(|s| !s.is_empty()).collect();
             let at = segments
@@ -3999,16 +4112,9 @@ mod secret_path_redaction_tests {
                     .collect::<Vec<_>>()
                     .join("/")
             };
-            let last_literal = literal_prefix(template)
-                .expect("a capability route has a literal before its capability")
-                .len()
-                - 1;
-            let before = fill(&segments[..last_literal]);
-            let literal = segments[last_literal];
-            let after = fill(&segments[last_literal + 1..]);
             let prefix = fill(&segments[..at]);
             let tail = fill(&segments[at..]);
-            for path in [
+            let mut paths = vec![
                 format!("/{prefix}/{tail}"),
                 format!("/{prefix}/{tail}/"),
                 format!("/{prefix}/{tail}/report.pdf"),
@@ -4020,31 +4126,102 @@ mod secret_path_redaction_tests {
                 format!("/{}/{tail}/report.pdf", prefix.to_ascii_uppercase()),
                 format!("/{prefix}%2F{tail}"),
                 format!("/{prefix}/{tail}%2freport.pdf"),
-                // The last literal left out, misspelled, or glued on by a
-                // separator encoded twice; the whole route nested.
-                format!("/{before}/{after}"),
-                format!("/{before}/{after}/report.pdf"),
-                format!("/{before}/{literal}x/{after}"),
-                format!("/{before}/{literal}x/{after}/report.pdf"),
+                // Glued on by a separator encoded twice.
                 format!("/{prefix}%252F{tail}"),
                 format!("/{prefix}%252f{tail}/report.pdf"),
-                format!("/{before}/sample/{prefix}/{tail}"),
-                format!("/{before}/{SHARE_TOKEN}/{prefix}/{tail}"),
-            ] {
+            ];
+            // Each literal of the route left out, and misspelled; the route,
+            // or the end of it, nested under what came before.
+            for (i, literal) in segments[..at].iter().enumerate() {
+                if template_var(literal).is_some() {
+                    continue;
+                }
+                let before = fill(&segments[..i]);
+                let after = fill(&segments[i + 1..]);
+                let rest = fill(&segments[i..]);
+                for path in [
+                    format!("/{before}/{after}"),
+                    format!("/{before}/{literal}x/{after}"),
+                    format!("/{before}/sample/{rest}"),
+                    format!("/{before}/sample/{prefix}/{tail}"),
+                    format!("/{before}/{SHARE_TOKEN}/{prefix}/{tail}"),
+                ] {
+                    // `before` is empty for the first literal.
+                    let path = path.replacen("//", "/", 1);
+                    paths.push(format!("{path}/report.pdf"));
+                    paths.push(path);
+                }
+            }
+            paths.extend(with_an_encoded_separator_inserted(&fill(&segments)));
+            let mut requests: Vec<(&str, String)> =
+                paths.into_iter().map(|path| ("retrieve", path)).collect();
+
+            // The token in each variable of each route of the same block.
+            let block = infos
+                .iter()
+                .find(|info| info.endpoints.iter().any(|ep| ep.path == template))
+                .expect("a block declares the template");
+            for endpoint in &block.endpoints {
+                let action = endpoint_match::action_for_method(endpoint.method);
+                let segments = template_segments(&endpoint.path);
+                for at in 0..segments.len() {
+                    if template_var(segments[at]).is_none() {
+                        continue;
+                    }
+                    let path = segments
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| match template_var(s) {
+                            Some(_) if i == at => SHARE_TOKEN,
+                            Some(_) => "sample",
+                            None => s,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    requests.extend(
+                        with_an_encoded_separator_inserted(&path)
+                            .into_iter()
+                            .map(|path| (action, path)),
+                    );
+                    requests.push((action, format!("/{path}")));
+                    requests.push((action, format!("/{path}/")));
+                }
+            }
+
+            for (action, path) in requests {
                 // An API client is refused with a 401 and a browser with a
                 // redirect to the login page.
                 for accept in ["application/json", "text/html"] {
-                    let mut msg = anon_msg("retrieve", &path);
+                    let mut msg = anon_msg(action, &path);
                     msg.set_meta("http.header.accept", accept);
-                    let rows = drive_msg_and_read_full_rows(msg).await;
-                    assert_eq!(rows.len(), 1, "{path}: {rows:?}");
+                    drive_on(&ctx, &infos, msg).await;
+                    driven += 1;
+                    let page =
+                        request_logs::paginated(&ctx, 1, 1, "", request_logs::ErrorFilter::NONE)
+                            .await
+                            .expect("list request_logs");
+                    assert_eq!(page.total_count, driven, "{action} {path} wrote one row");
+                    let rows = page.rows;
                     assert!(
                         !format!("{rows:?}").contains(SHARE_TOKEN),
-                        "{path} (declared {template}): {rows:?}"
+                        "{action} {path} (declared {template}): {rows:?}"
                     );
                 }
             }
         }
+    }
+
+    /// `path` (given without its leading slash) with a segment that is only an
+    /// encoded separator inserted at each position in turn.
+    fn with_an_encoded_separator_inserted(path: &str) -> Vec<String> {
+        let segments: Vec<&str> = path.split('/').collect();
+        (0..=segments.len())
+            .map(|at| {
+                let mut segments = segments.clone();
+                segments.insert(at, "%2F");
+                format!("/{}", segments.join("/"))
+            })
+            .collect()
     }
 
     /// A share link with a file name appended: the row names the share route,
@@ -4075,94 +4252,179 @@ mod secret_path_redaction_tests {
     }
 
     #[test]
-    fn a_wide_neighbour_has_a_variable_in_the_last_literals_place() {
-        for (capability, template, wide) in [
-            ("/b/s/direct/{token}", "/b/s/{bucket}/", true),
-            ("/b/s/direct/{token}", "/b/S/{bucket}/{prefix...}/", true),
-            ("/b/s/direct/{token}", "/b/s/{path...}", true),
-            ("/b/s/direct/{token}", "/b/s/{bucket}/edit", true),
-            // A literal sibling, a variable one level deeper, another block.
-            ("/b/s/direct/{token}", "/b/s/admin/", false),
-            ("/b/s/direct/{token}", "/b/s/api/{name}", false),
-            ("/b/s/direct/{token}", "/b/s/", false),
-            ("/b/s/direct/{token}", "/b/t/{name}/", false),
-            ("/b/s/direct/{token}", "/b/{block}/{page}", false),
-            // Variables before the last literal.
-            ("/b/s/{bucket}/share/{token}", "/b/s/{name}/{file}", true),
-            ("/b/s/{bucket}/share/{token}", "/b/s/{path...}", true),
-            ("/b/s/{bucket}/share/{token}", "/b/s/{name}/files", false),
-            // ...and between it and the capability.
-            ("/b/s/direct/{id}/{token}", "/b/s/{bucket}/", true),
-        ] {
-            let prefix = literal_prefix(capability).expect("a literal prefix");
-            assert_eq!(
-                is_wide_neighbour(template, &prefix),
-                wide,
-                "{template} beside {capability}"
-            );
-        }
-        assert_eq!(literal_prefix("/b/s/{bucket}/"), None);
-    }
-
-    /// Beside a capability route the answer decides whether a request keeps
-    /// its text.
-    #[test]
-    fn a_refused_request_beside_a_capability_route_is_stored_as_its_template() {
-        let infos = declaring(&[
-            // Widest first, so the choice is not the declaration order's.
+    fn the_most_specific_template_of_a_capability_block_claims_a_path() {
+        use CapabilityBlockClaim::{Literal, Variable};
+        // Widest first, so the choice is not the declaration order's.
+        let mut infos = declaring(&[
             "/b/s/{path...}/",
             "/b/s/{bucket}/{prefix...}/",
+            "/b/s/{bucket}/{name}",
+            "/b/s/{bucket}/edit",
             "/b/s/{bucket}/",
-            "/b/s/direct/{token}",
+            "/b/s/{other}",
             "/b/s/admin/",
-            "/b/s/api/{name}",
-            "/b/v/{name}/",
+            "/b/s/direct/{token}",
         ]);
-        let stored = |path: &str, status| stored_path(path, status, &infos, &[]).into_owned();
-        for (path, template) in [
-            ("/b/s/photos/", "/b/s/{bucket}/"),
-            ("/b/s/photos", "/b/s/{bucket}/"),
-            ("/b/s/Photos/2026/may/", "/b/s/{bucket}/{prefix...}/"),
-            ("/b/s/dircet/abc", "/b/s/{bucket}/{prefix...}/"),
-            ("/b/s/direct%252Fabc", "/b/s/{bucket}/"),
+        infos.extend(declaring(&["/b/v/{name}/", "/b/v/{path...}/"]));
+        for (path, claim) in [
+            ("/b/s/admin", Some(Literal)),
+            ("/B/S/Admin/", Some(Literal)),
+            // First declared of two equals.
+            ("/b/s/photos", Some(Variable("/b/s/{bucket}/"))),
+            // More literals before fewer, no rest variable before one.
+            ("/b/s/photos/edit", Some(Variable("/b/s/{bucket}/edit"))),
+            ("/b/s/photos/2026", Some(Variable("/b/s/{bucket}/{name}"))),
+            // The rest variable that binds less.
+            (
+                "/b/s/photos/2026/may/",
+                Some(Variable("/b/s/{bucket}/{prefix...}/")),
+            ),
+            ("/b/s", None),
+            ("/b/zzz", None),
+            // A block that declares no capability route.
+            ("/b/v/thing/", None),
         ] {
-            for status in [200, 204] {
-                assert_eq!(stored(path, status), path, "{status}");
+            assert_eq!(capability_block_claim(path, &infos), claim, "{path}");
+        }
+    }
+
+    /// What a row stores for a path claimed by a block that issues URL
+    /// credentials, by how the request was answered.
+    #[test]
+    fn a_refused_request_to_a_capability_block_is_stored_as_its_template() {
+        const SERVED: [i64; 2] = [200, 204];
+        const REFUSED: [i64; 7] = [302, 304, 400, 401, 403, 404, 500];
+        let share: &[&str] = &[
+            "/b/x/{bucket}/",
+            "/b/x/{bucket}/{prefix...}/",
+            "/b/x/direct/{token}",
+            "/b/x/admin/",
+            "/b/x/api/shares/{id}",
+        ];
+        let deep: &[&str] = &[
+            "/b/files/share/direct/{token}",
+            "/b/files/{bucket}/",
+            "/b/files/{bucket}/{prefix...}/",
+        ];
+        let rest: &[&str] = &["/b/s/share/direct/{token}", "/b/s/{path...}"];
+        let bucket: &[&str] = &["/b/x/{bucket}/{token}", "/b/x/{bucket}/"];
+        for (templates, path, refused) in [
+            (share, "/b/x/TOK", "/b/x/{bucket}/"),
+            (share, "/b/x/dircet/TOK", "/b/x/{bucket}/{prefix...}/"),
+            (share, "/b/x/direct%252FTOK", "/b/x/{bucket}/"),
+            (share, "/b/x/api/shares/TOK", "/b/x/api/shares/{id}"),
+            (share, "/b/x/API/shares/TOK/", "/b/x/api/shares/{id}"),
+            (
+                deep,
+                "/b/files/share/dircet/TOK",
+                "/b/files/{bucket}/{prefix...}/",
+            ),
+            (deep, "/b/files/share/TOK", "/b/files/{bucket}/{prefix...}/"),
+            (deep, "/b/files/TOK", "/b/files/{bucket}/"),
+            (rest, "/b/s/share/dircet/TOK", "/b/s/{path...}"),
+            (bucket, "/b/x/TOK", "/b/x/{bucket}/"),
+        ] {
+            let path = path.replace("TOK", SHARE_TOKEN);
+            let infos = declaring(templates);
+            for status in REFUSED {
+                assert_eq!(
+                    stored_path(&path, status, &infos, &[]),
+                    refused,
+                    "{path} {status}"
+                );
             }
-            for status in [302, 304, 401, 403, 404, 500] {
-                assert_eq!(stored(path, status), template, "{path} {status}");
+            for status in SERVED {
+                assert_eq!(stored_path(&path, status, &infos, &[]), path, "{status}");
+            }
+            // The same routes in a block that declares no capability route.
+            let without: Vec<&str> = templates
+                .iter()
+                .copied()
+                .filter(|template| !template.split('/').any(binds_capability))
+                .collect();
+            for status in SERVED.into_iter().chain(REFUSED) {
+                assert_eq!(
+                    stored_path(&path, status, &declaring(&without), &[]),
+                    path,
+                    "{status}"
+                );
             }
         }
-        // A folder page answers 200 for a folder that does not exist.
-        for status in [200, 404] {
+        let infos = declaring(share);
+        for status in SERVED.into_iter().chain(REFUSED) {
             assert_eq!(
-                stored("/b/s/photos/b/s/direct/abc", status),
-                "/b/s/{bucket}/{prefix...}/"
+                stored_path("/b/x/admin/", status, &infos, &[]),
+                "/b/x/admin/",
+                "{status}"
+            );
+            assert_eq!(
+                stored_path("/b/x/direct/abc", status, &infos, &[]),
+                "/b/x/direct/{token}",
+                "{status}"
+            );
+            assert_eq!(
+                stored_path("/b/zzz", status, &infos, &[]),
+                UNMATCHED_PATH_LABEL,
+                "{status}"
             );
         }
-        // Claimed by a literal of its own, or beside no capability route.
-        for path in ["/b/s/admin/", "/b/s/api/thing", "/b/v/thing/"] {
-            for status in [200, 302, 401, 404, 500] {
-                assert_eq!(stored(path, status), path, "{status}");
-            }
-        }
-        assert_eq!(stored("/b/s/direct/abc", 200), "/b/s/direct/{token}");
-        assert_eq!(stored("/b/zzz", 404), UNMATCHED_PATH_LABEL);
-        // An extra route cannot claim what the built-in routes answer.
+        // An extra route's prefix cannot vouch for a path the block claims.
         let extra = [ExtraRoute::new(
-            "/b/s",
+            "/b/x",
             "t/x",
             crate::routing::RouteAccess::Public,
         )];
         assert_eq!(
-            stored_path("/b/s/abc", 404, &infos, &extra),
-            "/b/s/{bucket}/"
+            stored_path("/b/x/abc", 404, &infos, &extra),
+            "/b/x/{bucket}/"
         );
     }
 
-    /// The files block's own pages over a bucket created through it: a page
-    /// that was served keeps its path, a refused one becomes its template, and
-    /// a share link pasted beneath the caller's own bucket keeps no token.
+    /// A served path that spells out the end of a capability route is stored
+    /// as its template: a folder page answers 200 for any folder name.
+    #[test]
+    fn a_served_path_that_nests_a_capability_route_is_stored_as_its_template() {
+        let infos = declaring(&[
+            "/b/storage/direct/{token}",
+            "/b/storage/{bucket}/{prefix...}/",
+        ]);
+        for path in [
+            "/b/storage/photos/direct/TOK",
+            "/b/storage/photos/direct/TOK/",
+            "/b/storage/photos/Direct/TOK/report.pdf",
+            "/b/storage/photos/storage/direct/TOK",
+            "/b/storage/photos/b/storage/direct/TOK",
+            "/b/storage/photos/2026/b/storage//direct%2FTOK",
+        ] {
+            assert_eq!(
+                stored_path(&path.replace("TOK", SHARE_TOKEN), 200, &infos, &[]),
+                "/b/storage/{bucket}/{prefix...}/",
+                "{path}"
+            );
+        }
+        for path in [
+            "/b/storage/photos/2026/",
+            "/b/storage/photos/direct/",
+            "/b/storage/photos/directions/a/",
+        ] {
+            assert_eq!(stored_path(path, 200, &infos, &[]), path);
+        }
+        // Variables between the last literal and the capability.
+        let infos = declaring(&["/b/x/share/{id}/{token}", "/b/x/{path...}"]);
+        assert_eq!(
+            stored_path("/b/x/a/share/7/abc", 200, &infos, &[]),
+            "/b/x/{path...}"
+        );
+        assert_eq!(
+            stored_path("/b/x/a/share/7", 200, &infos, &[]),
+            "/b/x/a/share/7"
+        );
+    }
+
+    /// The files block's own routes over a bucket created through it: a
+    /// request that was served keeps its path, a refused one becomes its
+    /// template, and neither a share link pasted beneath the caller's own
+    /// bucket nor a token sent as a share id is stored.
     #[tokio::test]
     async fn a_served_bucket_page_keeps_its_path_and_a_refused_one_does_not() {
         let mut ctx = TestContext::with_files().await.with_sign_in_added();
@@ -4194,41 +4456,73 @@ mod secret_path_redaction_tests {
         let created = http_codec::collect_http_response(created).await;
         assert!((200..300).contains(&created.status), "{}", created.status);
 
-        for (path, status, stored) in [
-            ("/b/storage/photos/".to_string(), 200, "/b/storage/photos/"),
+        for (action, path, status, stored) in [
             (
+                "retrieve",
+                "/b/storage/photos/".to_string(),
+                200,
+                "/b/storage/photos/",
+            ),
+            (
+                "retrieve",
                 "/b/storage/photos/2026/may/".to_string(),
                 200,
                 "/b/storage/photos/2026/may/",
             ),
-            ("/b/storage/nope/".to_string(), 404, "/b/storage/{bucket}/"),
             (
+                "retrieve",
+                "/b/storage/nope/".to_string(),
+                404,
+                "/b/storage/{bucket}/",
+            ),
+            (
+                "retrieve",
                 "/b/storage/nope/2026/".to_string(),
                 404,
                 "/b/storage/{bucket}/{prefix...}/",
             ),
             (
+                "retrieve",
                 format!("/b/storage/{SHARE_TOKEN}"),
                 404,
                 "/b/storage/{bucket}/",
             ),
             (
+                "retrieve",
                 format!("/b/storage/photos/b/storage/direct/{SHARE_TOKEN}"),
                 200,
                 "/b/storage/{bucket}/{prefix...}/",
             ),
+            (
+                "retrieve",
+                "/b/storage/api/buckets/photos/objects".to_string(),
+                200,
+                "/b/storage/api/buckets/photos/objects",
+            ),
+            (
+                "retrieve",
+                "/b/storage/api/buckets/nope/objects".to_string(),
+                403,
+                "/b/storage/api/buckets/{name}/objects",
+            ),
+            (
+                "delete",
+                format!("/b/cloudstorage/shares/{SHARE_TOKEN}"),
+                404,
+                "/b/cloudstorage/shares/{id}",
+            ),
         ] {
-            let mut msg = session.bearer(anon_msg("retrieve", &path));
+            let mut msg = session.bearer(anon_msg(action, &path));
             msg.set_meta("http.header.accept", "text/html");
             let served = http_codec::collect_http_response(ctx.request(msg).await).await;
-            assert_eq!(served.status, status, "GET {path}");
+            assert_eq!(served.status, status, "{action} {path}");
             let rows =
                 request_logs::paginated(&ctx.fixture(), 1, 1, "", request_logs::ErrorFilter::NONE)
                     .await
                     .expect("list request_logs")
                     .rows;
-            assert_eq!(rows[0].path, stored, "GET {path}");
-            assert_eq!(rows[0].status_code, i64::from(status), "GET {path}");
+            assert_eq!(rows[0].path, stored, "{action} {path}");
+            assert_eq!(rows[0].status_code, i64::from(status), "{action} {path}");
             assert!(!format!("{rows:?}").contains(SHARE_TOKEN), "{rows:?}");
         }
     }
