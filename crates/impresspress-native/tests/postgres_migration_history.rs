@@ -16,8 +16,9 @@
 //! - **Auth 018** drops the JWT blocklist and nothing else, and on a
 //!   database without the table fails whole with PostgreSQL's own error,
 //!   recording nothing (`impresspress_core::test_support::jwt_blocklist_drop`).
-//! - **Legalpages 003** seeds the two default documents into an empty table
-//!   and nothing into a table holding any document, and once recorded leaves
+//! - **Legalpages 003 and 004** leave the two default documents in an empty
+//!   table as drafts and nothing in a table holding any document, turn the
+//!   placeholders such a table publishes into drafts, and once recorded leave
 //!   an emptied table empty
 //!   (`impresspress_core::test_support::legalpages_default_documents`).
 //! - **Admin 010** seeds the two system roles into an empty table and
@@ -233,7 +234,7 @@ async fn auth_018_drops_the_blocklist_and_nothing_else_on_postgres() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a PostgreSQL server named by IMPRESSPRESS_TEST_POSTGRES_URL"]
-async fn legalpages_003_seeds_the_defaults_into_an_empty_table_once_on_postgres() {
+async fn legalpages_seeds_default_drafts_once_and_unpublishes_placeholders_on_postgres() {
     let server = Server::connect("impresspress_legalpages_003").await;
     let new_db = || {
         Box::pin(server.database()) as Pin<Box<dyn Future<Output = Arc<dyn DatabaseService>> + '_>>

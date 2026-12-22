@@ -11,7 +11,7 @@ use wafer_run::{
 use super::{
     contracts::{DocumentStatus, DocumentType, DOCUMENT_FIELDS},
     repo::documents::{self, DocumentRow, NewDraft},
-    service,
+    service::{self, BlankField},
 };
 use crate::{
     blocks::crud,
@@ -20,8 +20,8 @@ use crate::{
     ui::{
         self,
         components::{
-            self, Action, ActionTarget, BadgeVariant, Card, DataTable, HeaderAction, TableCol,
-            TableRow,
+            self, Action, ActionTarget, BadgeVariant, CalloutTone, Card, DataTable, HeaderAction,
+            TableCol, TableRow,
         },
         icons, settings_form,
         shell::Crumb,
@@ -206,7 +206,7 @@ pub(super) fn editor_view<'a>(
     let lower = name.to_lowercase();
     let title = doc
         .map(|d| d.title.as_str())
-        .filter(|t| !t.is_empty())
+        .filter(|t| !t.trim().is_empty())
         .unwrap_or(name);
 
     let (variant, status) = match doc.map(|d| d.status) {
@@ -246,8 +246,8 @@ pub(super) fn editor_view<'a>(
                 (components::empty_state(
                     icons::file_text(),
                     &format!("No {lower} yet"),
-                    "Nothing has been saved or published yet, so the public page shows a \
-                     placeholder until you publish.",
+                    "Nothing has been saved or published yet, so the public page says the \
+                     document has not been published yet.",
                     Some(Action::primary(&write, ActionTarget::Delegated("legalpages-start")).render()),
                 ))
             }
@@ -260,9 +260,36 @@ pub(super) fn editor_view<'a>(
             data-save-url="/b/legalpages/admin/save"
             data-publish-url="/b/legalpages/admin/publish"
             data-preview-url="/b/legalpages/admin/render-preview"
+            data-already-live-code=(super::ALREADY_LIVE_CODE)
+            data-unsaved-guard
         {
+            // A document with a draft and nothing live, which is how a fresh
+            // install starts: editor.js removes the note on the first publish.
+            @if started && state.live_version.is_none() {
+                div #unpublished-note {
+                    (components::callout(
+                        CalloutTone::Warning,
+                        "Not published yet",
+                        html! { p {
+                            "Visitors to the public page see only that this document has not \
+                             been published yet. Replace any placeholder text below with your \
+                             own, then press Publish."
+                        } },
+                        None,
+                    ))
+                }
+            }
+
             div .legal-editor__status {
                 span #document-status { (components::badge(variant, status)) }
+                // The page's shared unsaved-changes guard (chrome.js) shows
+                // and hides the badge; the live region around it is always
+                // there, so its appearing is announced.
+                span .legal-editor__unsaved role="status" {
+                    span data-unsaved-marker hidden {
+                        (components::badge(BadgeVariant::Warning, "Unsaved changes"))
+                    }
+                }
                 span #live-version .legal-editor__meta {
                     @match state.live_version {
                         Some(v) => { "Live: v" (v) }
@@ -278,14 +305,19 @@ pub(super) fn editor_view<'a>(
             }
 
             div .form-group {
-                label .form-label for="title-input" { "Title" }
+                label .form-label .required for="title-input" { "Title" }
                 input #title-input .form-input type="text" name="title"
                     value=(title) required autocomplete="off"
-                    aria-describedby="title-input-hint";
+                    aria-describedby="title-input-hint title-input-error"
+                    data-required-code=(BlankField::Title.code());
                 p #title-input-hint .form-hint { "The heading of the public page." }
+                p #title-input-error .form-error role="alert" hidden {}
             }
 
-            label .form-label for="editor" { "Content" }
+            label .form-label .required for="editor" { "Content" }
+            // Above the pane, not under it like the title's: the pane fills
+            // the screen, and a message below it would be out of sight.
+            p #editor-error .form-error role="alert" hidden {}
             // The `.tabs` strip, as buttons: Edit and Preview are two views
             // of one field, switched in place by `editor.js` (no request),
             // so they are a WAI-ARIA tablist rather than `tab_navigation`'s
@@ -305,8 +337,9 @@ pub(super) fn editor_view<'a>(
             }
 
             div #editor-edit-pane .editor-pane role="tabpanel" aria-labelledby="editor-tab-edit" {
-                textarea #editor .editor-textarea name="content"
-                    aria-describedby="editor-hint"
+                textarea #editor .editor-textarea name="content" required
+                    aria-describedby="editor-hint editor-error"
+                    data-required-code=(BlankField::Content.code())
                 { (content_of(doc)) }
             }
             div #editor-preview-pane .editor-pane role="tabpanel"
@@ -478,10 +511,10 @@ pub async fn handle_save(ctx: &dyn Context, msg: &Message, input: InputStream) -
             .await
             {
                 Ok(draft) => draft,
-                Err(e) => return crud::db_error_internal(e, "Failed to save legal-page draft"),
+                Err(e) => return super::save_failed(e),
             }
         }
-        None => match documents::insert_draft(
+        None => match service::create_draft(
             ctx,
             NewDraft {
                 doc_type: body.doc_type,
@@ -493,7 +526,7 @@ pub async fn handle_save(ctx: &dyn Context, msg: &Message, input: InputStream) -
         .await
         {
             Ok(draft) => draft,
-            Err(e) => return crud::db_error_internal(e, "Failed to save legal-page draft"),
+            Err(e) => return super::save_failed(e),
         },
     };
 
@@ -651,7 +684,7 @@ mod page_chrome_tests {
     };
 
     /// The block with its two default documents, as a fresh deployment has
-    /// them from migration 003.
+    /// them from migrations 003 and 004.
     async fn seeded() -> TestContext {
         crate::blocks::legalpages::fresh_install_ctx().await
     }

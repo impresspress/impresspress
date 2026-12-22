@@ -193,6 +193,7 @@ export function loadChrome({ toastContainer = true } = {}) {
 
   const sandbox = {
     window: {
+      addEventListener() {},
       location: {
         reload() {
           reloads += 1;

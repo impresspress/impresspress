@@ -45,9 +45,83 @@ pub(super) struct Published {
     pub version: i64,
 }
 
+/// The part of a document that was blank in a text the block refuses to store.
+/// The public page is a heading and a body, so a version missing either is not
+/// a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlankField {
+    Title,
+    Content,
+}
+
+impl BlankField {
+    /// The refusal, as the editor shows it at the field.
+    pub(super) const fn message(self) -> &'static str {
+        match self {
+            Self::Title => "Enter a title",
+            Self::Content => "Enter the content",
+        }
+    }
+
+    /// The error's `code`: how a client tells which field was refused.
+    pub(super) const fn code(self) -> &'static str {
+        match self {
+            Self::Title => "legalpages.title_required",
+            Self::Content => "legalpages.content_required",
+        }
+    }
+}
+
+/// The rule every stored text meets: neither the title nor the content is
+/// blank once trimmed.
+fn require_text(title: &str, content: &str) -> Result<(), BlankField> {
+    if title.trim().is_empty() {
+        return Err(BlankField::Title);
+    }
+    if content.trim().is_empty() {
+        return Err(BlankField::Content);
+    }
+    Ok(())
+}
+
+/// Whether `live` already shows this title and content.
+///
+/// Compared as the page renders them rather than byte for byte: a text that
+/// went through the editor's form comes back with its line endings
+/// normalised and its first newline dropped, which is not an edit.
+fn already_shows(live: &DocumentRow, title: &str, content: &str) -> bool {
+    fn lines(text: &str) -> std::str::Lines<'_> {
+        text.trim_start_matches(['\r', '\n']).trim_end().lines()
+    }
+    live.title.trim() == title.trim() && lines(&live.content).eq(lines(content))
+}
+
+/// Why a draft was not saved.
+#[derive(Debug)]
+pub(super) enum SaveError {
+    /// The text has a blank title or content.
+    Blank(BlankField),
+    /// A database failure.
+    Db(WaferError),
+}
+
+impl From<BlankField> for SaveError {
+    fn from(field: BlankField) -> Self {
+        Self::Blank(field)
+    }
+}
+
+impl From<WaferError> for SaveError {
+    fn from(e: WaferError) -> Self {
+        Self::Db(e)
+    }
+}
+
 /// Why a publish did not happen.
 #[derive(Debug)]
 pub(super) enum PublishError {
+    /// The text to publish has a blank title or content.
+    Blank(BlankField),
     /// `doc_id` names no document.
     NotFound,
     /// `doc_id` is a document of another type than the request's.
@@ -55,9 +129,10 @@ pub(super) enum PublishError {
     /// The draft was published by someone else between the read and the
     /// write; reloading shows what is live now.
     AlreadyPublished,
-    /// `doc_id` is the live version and the request carries no text, so the
-    /// publish would only renumber the text already live. `draft` is the
-    /// type's newest draft — what such a request usually meant to publish.
+    /// The text to publish is the text already live as `version`, so the
+    /// publish would only renumber it. `draft` is the type's newest draft when
+    /// that is another document than the one named — what a request naming the
+    /// live version usually meant to publish.
     AlreadyLive { version: i64, draft: Option<String> },
     /// The number kept being taken by concurrent publishes
     /// ([`PUBLISH_ATTEMPTS`] times in a row).
@@ -66,17 +141,34 @@ pub(super) enum PublishError {
     Db(WaferError),
 }
 
+impl From<BlankField> for PublishError {
+    fn from(field: BlankField) -> Self {
+        Self::Blank(field)
+    }
+}
+
 impl From<WaferError> for PublishError {
     fn from(e: WaferError) -> Self {
         Self::Db(e)
     }
 }
 
+/// Store a new draft: the one way either create surface (the editor's first
+/// Save, `POST /b/legalpages/api/documents`) starts a document.
+pub(super) async fn create_draft(
+    ctx: &dyn Context,
+    new: NewDraft<'_>,
+) -> Result<DocumentRow, SaveError> {
+    require_text(new.title, new.content)?;
+    Ok(documents::insert_draft(ctx, new).await?)
+}
+
 /// Apply an edit to `row`, the one rule for both edit surfaces (the editor's
 /// Save and `PATCH /b/legalpages/api/documents/{id}`): a draft is edited in
 /// place; a published or archived version is never changed — the edit is
 /// saved as a new draft of the same type, starting from that version's text
-/// (a `None` field keeps it). Returns the draft that holds the edit.
+/// (a `None` field keeps it). Returns the draft that holds the edit. An edit
+/// that would leave the title or the content blank is refused.
 ///
 /// A draft that another publish took between the caller's read and this
 /// write is, by then, a published version, so the same rule applies to it:
@@ -87,18 +179,21 @@ pub(super) async fn edit_text(
     title: Option<&str>,
     content: Option<&str>,
     created_by: &str,
-) -> Result<DocumentRow, WaferError> {
+) -> Result<DocumentRow, SaveError> {
+    let new_title = title.unwrap_or(&row.title);
+    let new_content = content.unwrap_or(&row.content);
+    require_text(new_title, new_content)?;
     if row.status == DocumentStatus::Draft {
         if let Some(draft) = documents::update_draft_text(ctx, &row.id, title, content).await? {
             return Ok(draft);
         }
     }
-    documents::insert_draft(
+    create_draft(
         ctx,
         NewDraft {
             doc_type: row.doc_type,
-            title: title.unwrap_or(&row.title),
-            content: content.unwrap_or(&row.content),
+            title: new_title,
+            content: new_content,
             created_by,
         },
     )
@@ -116,9 +211,11 @@ const PUBLISH_ATTEMPTS: usize = 5;
 /// A draft is published in place. Anything else — no `doc_id` (a type's
 /// first version), or an archived row — is published as a new row carrying
 /// that row's text (or the request's), so a published version is never
-/// rewritten: the version it replaces stays, archived, as it was. The live
-/// row itself is republished only with new text; without any it is refused
-/// ([`PublishError::AlreadyLive`]).
+/// rewritten: the version it replaces stays, archived, as it was.
+///
+/// Two texts are never published: one with a blank title or content
+/// ([`PublishError::Blank`]), and the one already live
+/// ([`PublishError::AlreadyLive`]), which would only be renumbered.
 ///
 /// The number is `latest_version + 1`, taken by the write itself
 /// ([`documents::publish`]); when a concurrent publish took it first, this
@@ -148,16 +245,25 @@ async fn publish_numbered(
         if row.doc_type != req.doc_type {
             return Err(PublishError::WrongType);
         }
-        if row.status == DocumentStatus::Published && req.title.is_none() && req.content.is_none() {
-            return Err(PublishError::AlreadyLive {
-                version: row.version,
-                draft: documents::find_latest_draft(ctx, req.doc_type)
-                    .await?
-                    .map(|draft| draft.id),
-            });
-        }
         Some(row)
     };
+    let stored = existing
+        .as_ref()
+        .map_or(("", ""), |row| (row.title.as_str(), row.content.as_str()));
+    let title = req.title.unwrap_or(stored.0);
+    let content = req.content.unwrap_or(stored.1);
+    require_text(title, content)?;
+    if let Some(live) = documents::find_published(ctx, req.doc_type).await? {
+        if already_shows(&live, title, content) {
+            return Err(PublishError::AlreadyLive {
+                version: live.version,
+                draft: documents::find_latest_draft(ctx, req.doc_type)
+                    .await?
+                    .map(|draft| draft.id)
+                    .filter(|id| id != req.doc_id),
+            });
+        }
+    }
 
     let mut next = first_number;
     for _ in 0..PUBLISH_ATTEMPTS {
@@ -171,14 +277,9 @@ async fn publish_numbered(
                 title: req.title,
                 content: req.content,
             },
-            Some(row) => PublishSource::New {
-                title: req.title.unwrap_or(&row.title),
-                content: req.content.unwrap_or(&row.content),
-                created_by: req.created_by,
-            },
-            None => PublishSource::New {
-                title: req.title.unwrap_or_default(),
-                content: req.content.unwrap_or_default(),
+            _ => PublishSource::New {
+                title,
+                content,
                 created_by: req.created_by,
             },
         };

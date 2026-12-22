@@ -828,7 +828,8 @@ mod admin_default_roles {
     }
 }
 
-/// Legalpages' `003_default_documents` on real sql.js, through the browser's
+/// Legalpages' `003_default_documents` and
+/// `004_placeholder_documents_are_drafts` on real sql.js, through the browser's
 /// pre-build pass ([`super::apply_block_migrations`]), as a browser install
 /// runs it. The rest of its proof (a table with any document gets nothing,
 /// the stamps' ordering) is `impresspress-core`'s
@@ -880,14 +881,14 @@ mod legalpages_default_documents {
         rows
     }
 
-    /// **A fresh browser install publishes the two default documents, once.**
-    /// Both are `published` version 1 by `system`, stamped in the executor's
+    /// **A fresh browser install holds the two default documents, once.**
+    /// Both are unnumbered drafts by `system`, stamped in the executor's
     /// `+00:00` form; a second pass runs nothing, and once every document is
     /// deleted a further pass seeds nothing. Both later passes return at the
     /// `current_hash` fast path; the ledger re-plan is covered by
     /// `impresspress-core`'s proof on SQLite and PostgreSQL.
     #[wasm_bindgen_test]
-    async fn a_fresh_install_publishes_the_defaults_once() {
+    async fn a_fresh_install_drafts_the_defaults_once() {
         let db: Arc<dyn DatabaseService> = Arc::new(fresh_db().await);
         apply_block_migrations(&db)
             .await
@@ -909,8 +910,8 @@ mod legalpages_default_documents {
         assert_eq!(
             shape,
             vec![
-                ("seed-privacy", "privacy", "published", 1, "system"),
-                ("seed-terms", "terms", "published", 1, "system"),
+                ("seed-privacy", "privacy", "draft", 0, "system"),
+                ("seed-terms", "terms", "draft", 0, "system"),
             ]
         );
         for (id, .., stamp) in &seeded {

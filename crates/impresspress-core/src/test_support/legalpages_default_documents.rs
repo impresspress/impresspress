@@ -1,4 +1,5 @@
-//! The proof behind legalpages' `003_default_documents`, on both dialects.
+//! The proof behind legalpages' `003_default_documents` and
+//! `004_placeholder_documents_are_drafts`, on both dialects.
 //!
 //! Driven by `tests/migration_legalpages_default_documents.rs` (SQLite) and
 //! by `impresspress-native`'s `tests/postgres_migration_history.rs` (the
@@ -7,14 +8,18 @@
 //! entry point the native server and the browser use pre-build), admin's
 //! list first.
 //!
-//! - **a fresh install** holds the two documents `Init` used to publish:
-//!   published, version 1, by `system`, with `DocumentType::title()` and the
-//!   same text; their three timestamps are one stamp in the executor's
-//!   `+00:00` form, which sorts against the executor's own stamps as the
-//!   instants do; 003 is recorded `ran` with its content hash.
+//! - **a fresh install** holds the two default documents as drafts:
+//!   unnumbered, never published, by `system`, with `DocumentType::title()`;
+//!   their two timestamps are one stamp in the executor's `+00:00` form, which
+//!   sorts against the executor's own stamps as the instants do; 003 is
+//!   recorded `ran` with its content hash.
 //! - **a database that already has documents** (the defaults the `Init` seed
-//!   published, and an admin's draft beside them) keeps exactly the rows it
-//!   had: nothing is inserted, so nothing is duplicated.
+//!   published, one of them published again by an admin, and an admin's draft
+//!   beside them) gets nothing inserted, so nothing is duplicated; its
+//!   published placeholders become drafts, numbered and dated as drafts are,
+//!   and no other column or row changes.
+//! - **published text of the site's own**, even by `system` or quoting the
+//!   placeholder, stays published.
 //! - **a table with no published document** (only an archived version, or
 //!   only a draft) gets nothing either: the guard is any row, in any
 //!   status. A guard on published rows alone would insert the defaults, and
@@ -42,8 +47,8 @@ use crate::{
 
 const TABLE: &str = "impresspress__legalpages__documents";
 
-/// The rows 003 writes, as `(id, doc_type, title, content)`; every one is
-/// `published`, version 1, by `system`. The titles are
+/// The rows 003 writes and 004 makes drafts, as `(id, doc_type, title,
+/// content)`; every one is by `system`. The titles are
 /// `DocumentType::title()`'s and the texts are the ones `Init` published.
 const DEFAULTS: [(&str, &str, &str, &str); 2] = [
     (
@@ -161,8 +166,9 @@ async fn write_document(
         .collect())
 }
 
-/// What is wrong with the documents 003 wrote, if anything: exactly the two
-/// defaults, each with one `+00:00` stamp in all three timestamp columns.
+/// What is wrong with the documents a fresh install holds, if anything:
+/// exactly the two defaults, as drafts, each with no `published_at` and one
+/// `+00:00` stamp in its other two timestamp columns.
 fn check_defaults(rows: &[Vec<Value>], what: &str, problems: &mut Vec<String>) {
     let expected: Vec<Vec<Value>> = DEFAULTS
         .iter()
@@ -172,13 +178,14 @@ fn check_defaults(rows: &[Vec<Value>], what: &str, problems: &mut Vec<String>) {
                 json!(doc_type),
                 json!(title),
                 json!(content),
-                json!("published"),
-                json!(1),
+                json!("draft"),
+                json!(0),
                 json!("system"),
+                Value::Null,
             ]
         })
         .collect();
-    let written: Vec<Vec<Value>> = rows.iter().map(|row| row[..7].to_vec()).collect();
+    let written: Vec<Vec<Value>> = rows.iter().map(|row| row[..8].to_vec()).collect();
     if written != expected {
         problems.push(format!(
             "{what}: the documents are {written:?}, not the two defaults {expected:?}"
@@ -186,11 +193,11 @@ fn check_defaults(rows: &[Vec<Value>], what: &str, problems: &mut Vec<String>) {
         return;
     }
     for row in rows {
-        let stamps = &row[7..];
+        let stamps = &row[8..];
         let first = stamps[0].as_str().unwrap_or_default();
         if stamps.iter().any(|stamp| stamp.as_str() != Some(first)) {
             problems.push(format!(
-                "{what}: {} has three different timestamps {stamps:?}",
+                "{what}: {} has two different timestamps {stamps:?}",
                 row[0]
             ));
         }
@@ -230,7 +237,8 @@ pub async fn check(backend: Backend, new_db: NewDatabase<'_>) -> Vec<String> {
     if let Err(e) = a_fresh_install_has_the_defaults(backend, new_db, &mut problems).await {
         problems.push(format!("fresh install: {e}"));
     }
-    if let Err(e) = existing_documents_are_kept_as_they_are(backend, new_db, &mut problems).await {
+    if let Err(e) = only_published_placeholders_become_drafts(backend, new_db, &mut problems).await
+    {
         problems.push(format!("existing documents: {e}"));
     }
     for (status, version) in [("archived", 1), ("draft", 0)] {
@@ -318,7 +326,17 @@ async fn a_fresh_install_has_the_defaults(
     Ok(())
 }
 
-async fn existing_documents_are_kept_as_they_are(
+/// `row` as 004 leaves a published placeholder: a draft, unnumbered and never
+/// published, every other column as it was.
+fn as_draft(row: &[Value]) -> Vec<Value> {
+    let mut row = row.to_vec();
+    row[4] = json!("draft");
+    row[5] = json!(0);
+    row[7] = Value::Null;
+    row
+}
+
+async fn only_published_placeholders_become_drafts(
     backend: Backend,
     new_db: NewDatabase<'_>,
     problems: &mut Vec<String>,
@@ -326,19 +344,49 @@ async fn existing_documents_are_kept_as_they_are(
     let db = new_db().await;
     before_003(&db, backend).await?;
     // The defaults as the `Init` seed published them (executor ids and
-    // stamps), and an admin's draft beside them.
-    for (_, doc_type, title, content) in DEFAULTS {
-        write_document(&db, doc_type, title, content, "published", 1).await?;
-    }
-    write_document(&db, "terms", "Terms of service", "edited", "draft", 0).await?;
-    let before = rows(&db).await?;
+    // stamps), the privacy policy published once more unchanged (its first
+    // version archived, the text without the final newline), and an admin's
+    // draft beside them.
+    let [(_, privacy, privacy_title, privacy_text), (_, terms, terms_title, terms_text)] = DEFAULTS;
+    write_document(&db, terms, terms_title, terms_text, "published", 1).await?;
+    write_document(&db, privacy, privacy_title, privacy_text, "archived", 1).await?;
+    let again = privacy_text.trim_end();
+    write_document(&db, privacy, privacy_title, again, "published", 2).await?;
+    write_document(&db, terms, terms_title, "edited", "draft", 0).await?;
+    let expected: Vec<Vec<Value>> = rows(&db)
+        .await?
+        .iter()
+        .map(|row| {
+            if row[4] == json!("published") {
+                as_draft(row)
+            } else {
+                row.clone()
+            }
+        })
+        .collect();
 
     upgrade(&db, backend).await?;
 
     let after = rows(&db).await?;
-    if after != before {
+    if after != expected {
         problems.push(format!(
-            "existing documents: the upgrade changed them from {before:?} to {after:?}"
+            "existing documents: the upgrade left {after:?}, not {expected:?}"
+        ));
+    }
+
+    // A site's own published text is not the placeholder, whoever wrote it.
+    let own = new_db().await;
+    before_003(&own, backend).await?;
+    let quoting = format!("{terms_text}\nOur own terms.");
+    write_document(&own, terms, terms_title, &quoting, "published", 1).await?;
+    // The other document's placeholder is not this one's.
+    write_document(&own, privacy, privacy_title, terms_text, "published", 1).await?;
+    let before = rows(&own).await?;
+    upgrade(&own, backend).await?;
+    let kept = rows(&own).await?;
+    if kept != before {
+        problems.push(format!(
+            "own documents: the upgrade changed them from {before:?} to {kept:?}"
         ));
     }
     if !history::ledger(&db, MIGRATIONS.block)
@@ -391,8 +439,8 @@ async fn a_deleted_type_stays_deleted(
     let db = new_db().await;
     before_003(&db, backend).await?;
     // The privacy policy was deleted; only the terms remain.
-    let (_, doc_type, title, content) = DEFAULTS[1];
-    write_document(&db, doc_type, title, content, "published", 1).await?;
+    let (_, doc_type, title, _) = DEFAULTS[1];
+    write_document(&db, doc_type, title, "Our terms.", "published", 1).await?;
     let before = rows(&db).await?;
 
     upgrade(&db, backend).await?;

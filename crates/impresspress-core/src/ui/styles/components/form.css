@@ -359,6 +359,9 @@
 /* Status row, then Title, then the Content label over the Edit / Preview
  * tabs (`.tabs`, nav.css) and the pane they switch. */
 .legal-editor__status { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); margin-bottom: var(--space-5); }
+/* The unsaved marker's live region has no box of its own, so an empty one
+ * leaves no gap in the row. */
+.legal-editor__unsaved { display: contents; }
 .legal-editor__meta { font-size: var(--text-sm); color: var(--text-muted); }
 /* The Edit / Preview strip is the pane's top edge: the shared `.tabs`
  * bottom margin (24px) left the pane hanging below its own tabs, and the
@@ -378,7 +381,9 @@
 .editor-pane { background: var(--surface-1); border: 1px solid var(--border-color); border-top: 0; border-radius: 0 0 var(--radius-md) var(--radius-md); }
 .editor-textarea { display: block; width: 100%; min-height: max(20rem, calc(100dvh - 27rem)); padding: var(--space-4); border: none; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 1rem; line-height: 1.6; background: transparent; color: var(--text-primary); }
 .editor-textarea:focus-visible { outline-offset: -2px; }
-.preview-content { padding: var(--space-6); min-height: max(20rem, calc(100dvh - 27rem)); font-family: Georgia, 'Times New Roman', serif; line-height: 1.8; }
+.preview-content { padding: var(--space-6); min-height: max(20rem, calc(100dvh - 27rem)); line-height: 1.8; }
+/* The note that nothing is published yet takes 7.5rem more. */
+#legal-editor:has(.callout) :is(.editor-textarea, .preview-content) { min-height: max(20rem, calc(100dvh - 34.5rem)); }
 @media (max-width: 720px) {
 	.preview-content { padding: var(--space-4); }
 }

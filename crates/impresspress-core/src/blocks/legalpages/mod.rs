@@ -8,8 +8,8 @@ mod service;
 
 use maud::{html, Markup, PreEscaped};
 use wafer_run::{
-    context::Context, BlockInfo, ConfigVar, HttpMethod, InputStream, InputType, InstanceMode,
-    Message, OutputStream,
+    context::Context, BlockInfo, ConfigVar, ErrorCode, HttpMethod, InputStream, InputType,
+    InstanceMode, Message, OutputStream, WaferError,
 };
 
 use self::{
@@ -241,8 +241,6 @@ impl LegalPagesBlock {
             Err(e) => return crud::db_error_internal(e, "legalpages: page config read failed"),
         };
 
-        let type_label = doc_type.title();
-
         let published = match documents::find_published(ctx, doc_type).await {
             Ok(row) => row,
             Err(e) => {
@@ -252,14 +250,16 @@ impl LegalPagesBlock {
 
         let (title, content, version, meta) = match published {
             None => (
-                type_label.to_string(),
-                markdown_to_html("No document has been published yet."),
-                1_i64,
+                doc_type.title().to_string(),
+                markdown_to_html("This document has not been published yet."),
+                0,
                 String::new(),
             ),
             Some(doc) => {
-                let title = if doc.title.is_empty() {
-                    type_label.to_string()
+                // A row stored before blank titles were refused still gets a
+                // heading and a tab title.
+                let title = if doc.title.trim().is_empty() {
+                    doc_type.title().to_string()
                 } else {
                     doc.title
                 };
@@ -333,9 +333,8 @@ impl LegalPagesBlock {
             Err(e) => return err_bad_request(&format!("Invalid body: {e}")),
         };
 
-        // Draft shape lives in `repo::documents::insert_draft` (shared with
-        // the admin editor's save handler in `pages.rs`).
-        match documents::insert_draft(
+        // Shared with the admin editor's save handler in `pages.rs`.
+        match service::create_draft(
             ctx,
             NewDraft {
                 doc_type: body.doc_type,
@@ -347,7 +346,7 @@ impl LegalPagesBlock {
         .await
         {
             Ok(row) => ok_json(&DocumentView::from_row(&row)),
-            Err(e) => crud::db_error_internal(e, "Database error"),
+            Err(e) => save_failed(e),
         }
     }
 
@@ -445,7 +444,7 @@ impl LegalPagesBlock {
         .await
         {
             Ok(draft) => ok_json(&DocumentView::from_row(&draft)),
-            Err(e) => crud::db_error_internal(e, "Failed to save legal-page draft"),
+            Err(e) => save_failed(e),
         }
     }
 
@@ -462,11 +461,34 @@ impl LegalPagesBlock {
     }
 }
 
+/// The 400 for a blank title or content, for every surface that writes a
+/// document's text. Its `code` says which field, so the editor can show the
+/// message there.
+fn blank_field(field: service::BlankField) -> OutputStream {
+    OutputStream::error(
+        WaferError::new(ErrorCode::InvalidArgument, field.message()).with_detail_code(field.code()),
+    )
+}
+
+/// The response for a draft that was not saved, for both save surfaces (the
+/// editor's and the JSON API's).
+fn save_failed(error: service::SaveError) -> OutputStream {
+    match error {
+        service::SaveError::Blank(field) => blank_field(field),
+        service::SaveError::Db(e) => crud::db_error_internal(e, "Failed to save legal-page draft"),
+    }
+}
+
+/// The error `code` of a publish refused because its text is already live:
+/// the editor reports it as information, not as a failure.
+const ALREADY_LIVE_CODE: &str = "legalpages.already_live";
+
 /// The response for a publish that did not happen, for both publish
 /// surfaces (the editor's and the JSON API's).
 fn publish_failed(error: service::PublishError) -> OutputStream {
     use service::PublishError;
     match error {
+        PublishError::Blank(field) => blank_field(field),
         PublishError::NotFound => crate::http::err_not_found("Document not found"),
         PublishError::WrongType => {
             err_bad_request("The document is not of the type being published")
@@ -474,16 +496,19 @@ fn publish_failed(error: service::PublishError) -> OutputStream {
         PublishError::AlreadyPublished => crate::http::err_conflict(
             "This draft was published by someone else meanwhile; reload to see what is live",
         ),
-        PublishError::AlreadyLive { version, draft } => crate::http::err_conflict(&match draft {
-            Some(id) => format!(
-                "This is the live version (v{version}) and the request carries no new text; \
-                 publish the draft {id} to make an edit live"
-            ),
-            None => format!(
-                "This is the live version (v{version}) and the request carries no new text, \
-                 so there is nothing to publish"
-            ),
-        }),
+        PublishError::AlreadyLive { version, draft } => {
+            let message = match draft {
+                Some(id) => format!(
+                    "Nothing to publish: this text is already live as v{version}. Publish the \
+                     draft {id} to make its edit live"
+                ),
+                None => format!("Nothing to publish: this text is already live as v{version}"),
+            };
+            OutputStream::error(
+                WaferError::new(ErrorCode::AlreadyExists, message)
+                    .with_detail_code(ALREADY_LIVE_CODE),
+            )
+        }
         PublishError::Contended => crate::http::err_conflict(
             "Other publishes of this document kept taking the next version; try again",
         ),
@@ -582,13 +607,15 @@ fn render_legal_page(inputs: LegalPageInputs<'_>) -> Markup {
 /// source are emitted as escaped text rather than parsed — XSS-safe by
 /// construction, replacing the previous ammonia sanitizer.
 ///
+/// A table is wrapped in `.public-page__table`, the box a wide one scrolls in.
+///
 /// Link and image URLs are filtered at the event-stream level (before
 /// HTML generation) so dangerous schemes like `javascript:` /
 /// `JavaScript:` (case-insensitive), `data:`, and `vbscript:` are
 /// rewritten to `#`. Matches ammonia's default behaviour of allowing
 /// only `http`, `https`, `mailto`, `tel`, `ftp`, and `magnet`.
 pub(super) fn markdown_to_html(input: &str) -> String {
-    use pulldown_cmark::{html, Event, Options, Parser, Tag};
+    use pulldown_cmark::{html, CowStr, Event, Options, Parser, Tag, TagEnd};
 
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
@@ -623,7 +650,20 @@ pub(super) fn markdown_to_html(input: &str) -> String {
                 id,
             }),
             other => other,
-        });
+        })
+        .flat_map(|event| match event {
+            Event::Start(Tag::Table(_)) => [
+                Some(Event::Html(CowStr::Borrowed(
+                    r#"<div class="public-page__table">"#,
+                ))),
+                Some(event),
+            ],
+            Event::End(TagEnd::Table) => {
+                [Some(event), Some(Event::Html(CowStr::Borrowed("</div>")))]
+            }
+            other => [Some(other), None],
+        })
+        .flatten();
 
     let mut out = String::with_capacity(input.len() + input.len() / 4);
     html::push_html(&mut out, parser);
@@ -716,8 +756,8 @@ crate::impresspress_feature_block! {
         }
     },
     lifecycle: |_this, ctx, event| {
-        // Applies the block's migrations and nothing else. Migration 003 seeds
-        // the two default documents once per database, so Init reads nothing
+        // Applies the block's migrations and nothing else. Migrations 003 and
+        // 004 leave the two default documents as drafts, once per database, so Init reads nothing
         // from the documents table on any boot.
         crate::migration_helper::lifecycle_init(
             ctx,
@@ -729,8 +769,8 @@ crate::impresspress_feature_block! {
 }
 
 /// A fresh install: a `TestContext` with the block's migrations applied
-/// through the real runner, so the documents table holds the two defaults
-/// migration 003 publishes.
+/// through the real runner, so the documents table holds the two default
+/// drafts of migrations 003 and 004.
 #[cfg(test)]
 pub(super) async fn fresh_install_ctx() -> crate::test_support::TestContext {
     let ctx = crate::test_support::TestContext::with_admin()
@@ -757,7 +797,7 @@ pub(super) async fn test_ctx() -> crate::test_support::TestContext {
     assert_eq!(
         documents::count(&ctx).await.expect("count"),
         0,
-        "migration 003 published only the two defaults"
+        "migration 003 seeded only the two defaults"
     );
     ctx
 }
@@ -1387,7 +1427,258 @@ mod write_loss_tests {
     }
 }
 
-/// What a fresh install serves: the two documents migration 003 publishes,
+/// A blank title or content is refused, and so is publishing the text already
+/// live, on every surface that writes a document, through the block's dispatch.
+#[cfg(test)]
+mod refusal_tests {
+    use serde_json::json;
+    use wafer_run::{Block, InputStream};
+
+    use super::*;
+    use crate::{
+        blocks::legalpages::contracts::DocumentStatus,
+        test_support::{admin_msg, anon_msg, output_html, TestContext},
+    };
+
+    /// Dispatch a JSON request; the HTTP status and the JSON body.
+    async fn send(
+        ctx: &TestContext,
+        action: &str,
+        path: &str,
+        body: serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let out = LegalPagesBlock::new()
+            .handle(
+                ctx,
+                admin_msg(action, path),
+                InputStream::from_bytes(body.to_string().into_bytes()),
+            )
+            .await;
+        let parts = wafer_block::http_codec::collect_http_response(out).await;
+        let body = serde_json::from_slice(&parts.body).unwrap_or_else(|e| {
+            panic!(
+                "{path}: not JSON ({e}): {:?}",
+                String::from_utf8_lossy(&parts.body)
+            )
+        });
+        (parts.status, body)
+    }
+
+    /// Every document as stored, for comparing before and after.
+    async fn all(ctx: &TestContext) -> Vec<documents::DocumentRow> {
+        documents::list_page(ctx, None, 1, 100)
+            .await
+            .expect("list")
+            .rows
+    }
+
+    #[tokio::test]
+    async fn a_blank_title_or_content_is_refused_on_every_surface() {
+        let ctx = test_ctx().await;
+        let live = seed_doc(
+            &ctx,
+            DocumentType::Privacy,
+            "Live",
+            DocumentStatus::Published,
+            3,
+        )
+        .await;
+        let draft = seed_doc(
+            &ctx,
+            DocumentType::Privacy,
+            "Draft",
+            DocumentStatus::Draft,
+            0,
+        )
+        .await;
+        let before = all(&ctx).await;
+
+        for (title, content, code, message) in [
+            ("", "text", "legalpages.title_required", "Enter a title"),
+            (
+                "  \t ",
+                "text",
+                "legalpages.title_required",
+                "Enter a title",
+            ),
+            (
+                "Title",
+                "",
+                "legalpages.content_required",
+                "Enter the content",
+            ),
+            (
+                "Title",
+                " \n\n ",
+                "legalpages.content_required",
+                "Enter the content",
+            ),
+        ] {
+            let editor = |doc_id: &str| json!({"doc_type": "privacy", "doc_id": doc_id, "title": title, "content": content});
+            let patch = json!({"title": title, "content": content});
+            for (action, path, body) in [
+                ("create", "/b/legalpages/admin/save".to_string(), editor("")),
+                (
+                    "create",
+                    "/b/legalpages/admin/save".to_string(),
+                    editor(&draft.id),
+                ),
+                (
+                    "create",
+                    "/b/legalpages/admin/save".to_string(),
+                    editor(&live.id),
+                ),
+                (
+                    "create",
+                    "/b/legalpages/admin/publish".to_string(),
+                    editor(""),
+                ),
+                (
+                    "create",
+                    "/b/legalpages/admin/publish".to_string(),
+                    editor(&draft.id),
+                ),
+                (
+                    "create",
+                    "/b/legalpages/admin/publish".to_string(),
+                    editor(&live.id),
+                ),
+                (
+                    "create",
+                    "/b/legalpages/api/documents".to_string(),
+                    editor(""),
+                ),
+                (
+                    "update",
+                    format!("/b/legalpages/api/documents/{}", draft.id),
+                    patch.clone(),
+                ),
+                (
+                    "update",
+                    format!("/b/legalpages/api/documents/{}", live.id),
+                    patch.clone(),
+                ),
+            ] {
+                let (status, answer) = send(&ctx, action, &path, body.clone()).await;
+                assert_eq!(status, 400, "{path} {body}: {answer}");
+                assert_eq!(answer["code"], code, "{path} {body}: {answer}");
+                assert_eq!(answer["message"], message, "{path} {body}: {answer}");
+            }
+        }
+        assert_eq!(all(&ctx).await, before, "a refusal writes nothing");
+    }
+
+    /// The JSON publish sends no text, so what it checks is the stored one: a
+    /// blank draft from before the rule stays unpublished.
+    #[tokio::test]
+    async fn a_blank_draft_already_stored_is_not_published() {
+        let ctx = test_ctx().await;
+        let draft = documents::insert_draft(
+            &ctx,
+            NewDraft {
+                doc_type: DocumentType::Terms,
+                title: "Terms",
+                content: "",
+                created_by: "seed",
+            },
+        )
+        .await
+        .expect("a legacy blank draft");
+        let path = format!("/b/legalpages/api/documents/{}/publish", draft.id);
+        let (status, answer) = send(&ctx, "update", &path, json!({})).await;
+        assert_eq!(
+            (status, &answer["code"]),
+            (400, &json!("legalpages.content_required")),
+            "{answer}"
+        );
+        assert_eq!(stored(&ctx, &draft.id).await, draft);
+    }
+
+    /// Publishing what is already live makes no version, whichever row the
+    /// editor holds and however the browser normalised the text; a real edit
+    /// still publishes.
+    #[tokio::test]
+    async fn publishing_the_live_text_makes_no_version_and_says_so() {
+        let ctx = test_ctx().await;
+        let publish = |doc_id: String, content: &'static str| {
+            let ctx = &ctx;
+            async move {
+                send(
+                    ctx,
+                    "create",
+                    "/b/legalpages/admin/publish",
+                    json!({"doc_type": "terms", "doc_id": doc_id, "title": "Terms", "content": content}),
+                )
+                .await
+            }
+        };
+        let (status, first) = publish(String::new(), "\r\n## Use\r\n\r\nText.\r\n").await;
+        assert_eq!((status, &first["version"]), (200, &json!(1)), "{first}");
+        let live_id = first["doc_id"].as_str().expect("doc_id").to_string();
+
+        // A draft that holds the same text as the live version.
+        let (status, draft) = send(
+            &ctx,
+            "create",
+            "/b/legalpages/admin/save",
+            json!({"doc_type": "terms", "doc_id": live_id, "title": "Terms", "content": "## Use\n\nText."}),
+        )
+        .await;
+        assert_eq!(status, 200, "{draft}");
+        let draft_id = draft["doc_id"].as_str().expect("doc_id").to_string();
+        let before = all(&ctx).await;
+
+        for doc_id in [draft_id.clone(), String::new()] {
+            let (status, answer) = publish(doc_id.clone(), "## Use\n\nText.\n").await;
+            assert_eq!(status, 409, "{doc_id:?}: {answer}");
+            assert_eq!(answer["code"], ALREADY_LIVE_CODE, "{answer}");
+            let message = answer["message"].as_str().expect("message");
+            assert!(
+                message.starts_with("Nothing to publish: this text is already live as v1"),
+                "{message}"
+            );
+            assert_eq!(
+                message.contains(&draft_id),
+                doc_id != draft_id,
+                "only another draft is pointed at: {message}"
+            );
+        }
+        assert_eq!(all(&ctx).await, before, "a refusal writes nothing");
+
+        // Leading spaces on a line are Markdown, not noise.
+        let (status, second) = publish(draft_id, "## Use\n\n    Text.").await;
+        assert_eq!((status, &second["version"]), (200, &json!(2)), "{second}");
+    }
+
+    /// A version published with a title of spaces, before such titles were
+    /// refused, is shown under the document's own name.
+    #[tokio::test]
+    async fn a_live_version_with_a_title_of_spaces_gets_the_documents_name() {
+        let ctx = test_ctx().await;
+        seed_doc(
+            &ctx,
+            DocumentType::Privacy,
+            "   ",
+            DocumentStatus::Published,
+            4,
+        )
+        .await;
+        let html = output_html(
+            LegalPagesBlock::new()
+                .handle(
+                    &ctx,
+                    anon_msg("retrieve", "/b/legalpages/privacy"),
+                    InputStream::empty(),
+                )
+                .await,
+        )
+        .await;
+        assert!(html.contains("<h1>Privacy policy</h1>"), "{html}");
+        assert!(html.contains("<title>Privacy policy"), "{html}");
+    }
+}
+
+/// What a fresh install serves: the two documents migrations 003 and 004 leave,
 /// on the public pages, as the Init seed's did.
 #[cfg(test)]
 mod default_documents_tests {
@@ -1397,18 +1688,18 @@ mod default_documents_tests {
     use crate::test_support::{anon_msg, output_html};
 
     #[tokio::test]
-    async fn a_fresh_install_serves_the_default_terms_and_privacy_policy() {
+    async fn a_fresh_install_publishes_no_placeholder() {
         let ctx = fresh_install_ctx().await;
-        for (path, title, text) in [
+        for (path, title, placeholder) in [
             (
                 "/b/legalpages/terms",
                 DocumentType::Terms.title(),
-                "These are the default terms of service. Please update them in the admin panel.",
+                "These are the default terms of service.",
             ),
             (
                 "/b/legalpages/privacy",
                 DocumentType::Privacy.title(),
-                "This is the default privacy policy. Please update it in the admin panel.",
+                "This is the default privacy policy.",
             ),
         ] {
             let html = output_html(
@@ -1418,7 +1709,35 @@ mod default_documents_tests {
             )
             .await;
             assert!(html.contains(title), "{path}: no {title:?}: {html}");
-            assert!(html.contains(text), "{path}: no default text: {html}");
+            assert!(!html.contains(placeholder), "{path}: {html}");
+            assert!(
+                html.contains("<p>This document has not been published yet.</p>"),
+                "{path}: {html}"
+            );
+            assert!(
+                !html.contains("public-page__version"),
+                "{path}: nothing is published, so there is no version: {html}"
+            );
+
+            // The admin editor opens on the placeholder as a draft and says
+            // that nothing is live.
+            let mut msg = crate::test_support::admin_msg(
+                "retrieve",
+                &path.replace("/legalpages/", "/legalpages/admin/"),
+            );
+            msg.set_meta("http.header.accept", "text/html");
+            let editor = output_html(
+                LegalPagesBlock::new()
+                    .handle(&ctx, msg, InputStream::empty())
+                    .await,
+            )
+            .await;
+            assert!(editor.contains(placeholder), "{path}: {editor}");
+            assert!(
+                editor.contains(r#"id="unpublished-note""#),
+                "{path}: {editor}"
+            );
+            assert!(editor.contains("Publishes as v1"), "{path}: {editor}");
         }
     }
 }
@@ -1667,19 +1986,91 @@ mod tests {
         let s = editor(Some(draft_row("Terms of Service", "body")))
             .body
             .into_string();
-        for (id, label) in [("title-input", "Title"), ("editor", "Content")] {
+        for (id, label, code) in [
+            ("title-input", "Title", service::BlankField::Title.code()),
+            ("editor", "Content", service::BlankField::Content.code()),
+        ] {
+            // Both are marked required, which is what the server enforces …
             assert!(
                 s.contains(&format!(
-                    r#"<label class="form-label" for="{id}">{label}</label>"#
+                    r#"<label class="form-label required" for="{id}">{label}</label>"#
                 )),
                 "{id} must be labelled {label:?}: {s}"
             );
-            assert!(s.contains(&format!(r#"id="{id}""#)), "{id} must render");
+            let at = s.find(&format!(r#"id="{id}""#)).expect("the field renders");
+            let tag = &s[at..at + s[at..].find('>').expect("the tag closes")];
+            assert!(tag.contains(" required"), "{id}: {tag}");
+            // … and each names the refusal shown in its slot.
+            assert!(
+                tag.contains(&format!(r#"data-required-code="{code}""#)),
+                "{id}: {tag}"
+            );
+            assert!(tag.contains(&format!("{id}-error")), "{id}: {tag}");
+            assert!(
+                s.contains(&format!(
+                    r#"<p class="form-error" id="{id}-error" role="alert" hidden></p>"#
+                )),
+                "{id}: {s}"
+            );
         }
         assert!(!s.contains("placeholder="), "no placeholder-only field");
         // The server numbers a publish; nothing on the page sets the version.
         assert!(!s.contains(r#"name="version""#));
         assert!(!s.contains("prompt("), "no prompt() version control");
+    }
+
+    /// The editor is a region the shared unsaved-changes guard (`chrome.js`)
+    /// watches, and its status row holds the guard's marker, hidden until a
+    /// field changes.
+    #[test]
+    fn the_editor_is_guarded_against_losing_unsaved_changes() {
+        let s = editor(Some(draft_row("Terms", "body"))).body.into_string();
+        let at = s.find(r#"id="legal-editor""#).expect("the editor renders");
+        let tag = &s[at..at + s[at..].find('>').expect("the tag closes")];
+        assert!(tag.contains(" data-unsaved-guard"), "{tag}");
+        assert!(
+            s.contains(concat!(
+                r#"<span class="legal-editor__unsaved" role="status"><span data-unsaved-marker hidden>"#,
+                r#"<span class="badge badge-warning">Unsaved changes</span></span></span>"#
+            )),
+            "{s}"
+        );
+    }
+
+    /// The note that nothing is live belongs to a document with a draft and
+    /// no published version.
+    #[test]
+    fn the_unpublished_note_shows_only_while_nothing_is_live() {
+        let live = editor(Some(draft_row("Terms", "body"))).body.into_string();
+        assert!(!live.contains(r#"id="unpublished-note""#), "{live}");
+        let unpublished = super::pages::editor_view(
+            DocumentType::Terms,
+            &super::pages::EditorState {
+                current: Some(draft_row("Terms", "body")),
+                live_version: None,
+                next_version: 1,
+            },
+            "/b/legalpages/terms",
+        )
+        .body
+        .into_string();
+        assert!(
+            unpublished.contains(r#"id="unpublished-note""#),
+            "{unpublished}"
+        );
+    }
+
+    /// A table is wrapped in the box a wide one scrolls in; raw HTML in the
+    /// source is still dropped, the wrapper's own markup included.
+    #[test]
+    fn markdown_to_html_wraps_a_table_in_its_scroll_box() {
+        let html = markdown_to_html("| a |\n|---|\n| b |\n\n<div class=\"x\">raw</div>\n");
+        assert_eq!(html.matches("<div").count(), 1, "{html}");
+        assert!(
+            html.starts_with(r#"<div class="public-page__table"><table>"#),
+            "{html}"
+        );
+        assert!(html.contains("</table>\n</div>"), "{html}");
     }
 
     /// The Edit/Preview strip is a WAI-ARIA tablist drawn as the shared
