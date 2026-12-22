@@ -412,8 +412,8 @@ const LITERAL_ALLOWED: &[(&str, &[&str])] = &[
             // the door itself
             "blocks/legalpages/repo/documents.rs",
             // the proof of `003_default_documents` and
-            // `004_placeholder_documents_are_drafts` (SQLite and PostgreSQL)
-            // asserts on the rows the `.sql` files write, as stored, through
+            // `004_remove_placeholder_documents` (SQLite and PostgreSQL)
+            // asserts on the rows the `.sql` files leave, as stored, through
             // a bare `DatabaseService` with no block context; it spells the
             // table as the files do, like the auth migration tests above
             "test_support/legalpages_default_documents.rs",

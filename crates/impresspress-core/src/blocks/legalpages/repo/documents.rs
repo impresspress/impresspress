@@ -278,8 +278,7 @@ pub async fn list_page(
 }
 
 /// How many documents the table holds, in any status. Tests only: no
-/// production path counts the table (the default documents are seeded by
-/// migration 003, not by counting on every `Init`).
+/// production path counts the table.
 #[cfg(test)]
 pub async fn count(ctx: &dyn Context) -> Result<i64, WaferError> {
     db::count(ctx, TABLE, &[]).await

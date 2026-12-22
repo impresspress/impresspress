@@ -124,6 +124,11 @@ pub(super) struct EditorState {
 
 /// Read the editor's state.
 ///
+/// A type can hold several drafts: two tabs that each start one, or the JSON
+/// API, which creates a draft per call. The editor opens the newest by
+/// `updated_at`, whatever its age beside the live version: a draft left over
+/// from before the last publish is still the one shown.
+///
 /// A read failure is an `Err`, not an empty editor: rendering "no document"
 /// over a database error invites the admin to type a replacement into a form
 /// whose save then forks the document they could not see.
@@ -264,17 +269,17 @@ pub(super) fn editor_view<'a>(
             data-already-live-code=(super::ALREADY_LIVE_CODE)
             data-unsaved-guard
         {
-            // A document with a draft and nothing live, which is how a fresh
-            // install starts: editor.js removes the note on the first publish.
+            // A document with a draft and nothing live: editor.js removes the
+            // note on the first publish.
             @if started && state.live_version.is_none() {
                 div #unpublished-note {
                     (components::callout(
                         CalloutTone::Warning,
                         "Not published yet",
                         html! { p {
-                            "Visitors to the public page see only that this document has not \
-                             been published yet. Replace any placeholder text below with your \
-                             own, then press Publish."
+                            "Nothing is live yet: visitors to the public page see that this \
+                             document has not been published. Press Publish when the text is \
+                             ready."
                         } },
                         None,
                     ))
@@ -710,10 +715,9 @@ mod page_chrome_tests {
         test_support::{admin_msg, dom, output_html, TestContext},
     };
 
-    /// The block with its two default documents, as a fresh deployment has
-    /// them from migrations 003 and 004.
-    async fn seeded() -> TestContext {
-        crate::blocks::legalpages::fresh_install_ctx().await
+    /// The block as a fresh deployment has it: migrated, with no document.
+    async fn fresh() -> TestContext {
+        crate::blocks::legalpages::test_ctx().await
     }
 
     async fn page(ctx: &TestContext, path: &str) -> String {
@@ -733,7 +737,7 @@ mod page_chrome_tests {
     /// stay as they were.
     #[tokio::test]
     async fn the_sub_pages_are_titled_under_the_legal_trail() {
-        let ctx = seeded().await;
+        let ctx = fresh().await;
         for (path, title, h1) in [
             ("/b/legalpages/admin/settings", "Legal settings", "Settings"),
             ("/b/legalpages/admin/endpoints", "Endpoints", "Endpoints"),
@@ -760,15 +764,31 @@ mod page_chrome_tests {
         assert!(!privacy.contains("topbar__crumbs"), "{privacy}");
     }
 
-    /// The editor's one primary is the header's Publish; Settings' is Save
+    /// The editor's one primary is the header's Publish once the document is
+    /// started, and the empty state's "Write …" before; Settings' is Save
     /// settings; Endpoints has none. Every endpoint group and the fields are
     /// flush cards, and no page draws a card-level surface inside a card or
     /// skips a heading level.
     #[tokio::test]
     async fn each_page_has_one_primary_at_most_and_one_level_of_cards() {
-        let ctx = seeded().await;
+        let ctx = fresh().await;
+        crate::blocks::legalpages::seed_doc(
+            &ctx,
+            DocumentType::Terms,
+            "Terms of service",
+            DocumentStatus::Draft,
+            0,
+        )
+        .await;
         for (path, primaries) in [
-            (LEGAL_ROOT, vec![r#"button.btn.btn--primary "Publish""#]),
+            (
+                LEGAL_ROOT,
+                vec![r#"button.btn.btn--primary "Write the privacy policy""#],
+            ),
+            (
+                "/b/legalpages/admin/terms",
+                vec![r#"button.btn.btn--primary "Publish""#],
+            ),
             (
                 "/b/legalpages/admin/settings",
                 vec![r#"button.btn.btn--primary "Save settings""#],

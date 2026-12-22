@@ -791,9 +791,9 @@ crate::impresspress_feature_block! {
         }
     },
     lifecycle: |_this, ctx, event| {
-        // Applies the block's migrations and nothing else. Migrations 003 and
-        // 004 leave the two default documents as drafts, once per database, so Init reads nothing
-        // from the documents table on any boot.
+        // Applies the block's migrations and nothing else: no document is
+        // seeded here, so Init reads nothing from the documents table on any
+        // boot.
         crate::migration_helper::lifecycle_init(
             ctx,
             &event,
@@ -804,36 +804,17 @@ crate::impresspress_feature_block! {
 }
 
 /// A fresh install: a `TestContext` with the block's migrations applied
-/// through the real runner, so the documents table holds the two default
-/// drafts of migrations 003 and 004.
+/// through the real runner, which leave no document, so a test writes exactly
+/// the rows it reasons about. Shared by every test module in the block so the
+/// fixture exists once.
 #[cfg(test)]
-pub(super) async fn fresh_install_ctx() -> crate::test_support::TestContext {
+pub(super) async fn test_ctx() -> crate::test_support::TestContext {
     let ctx = crate::test_support::TestContext::with_admin()
         .await
         .running_as(crate::blocks::legalpages::LegalPagesBlock::BLOCK_NAME);
     crate::migration_helper::apply_migrations(&ctx, &migrations::MIGRATIONS)
         .await
         .expect("apply legalpages migrations");
-    ctx
-}
-
-/// A fresh install whose two default documents were then deleted: the
-/// migrated schema with an empty documents table, so a test writes exactly
-/// the rows it reasons about. Shared by every test module in the block so
-/// the fixture exists once.
-#[cfg(test)]
-pub(super) async fn test_ctx() -> crate::test_support::TestContext {
-    let ctx = fresh_install_ctx().await;
-    for id in ["seed-terms", "seed-privacy"] {
-        documents::delete(&ctx, id)
-            .await
-            .unwrap_or_else(|e| panic!("delete the default document {id}: {e:?}"));
-    }
-    assert_eq!(
-        documents::count(&ctx).await.expect("count"),
-        0,
-        "migration 003 seeded only the two defaults"
-    );
     ctx
 }
 
@@ -1010,8 +991,8 @@ mod write_loss_tests {
 
     /// B10, defect 3, was the Init seed reading its "is the table already
     /// seeded?" count through `unwrap_or(0)`, so a count that failed seeded a
-    /// duplicate set of documents. Migration 003 seeds the defaults now, once
-    /// per database, so Init neither reads nor writes the documents table.
+    /// duplicate set of documents. Init seeds no document: it neither reads
+    /// nor writes the documents table.
     /// On the very state the old seed acted on, a migrated database whose
     /// table is empty, Init seeds nothing; and with every read of the table
     /// failing, Init still succeeds. Any Init seed restored, counting or
@@ -2248,67 +2229,195 @@ mod publish_race_tests {
     }
 }
 
-/// What a fresh install serves: the two documents migrations 003 and 004 leave,
-/// on the public pages, as the Init seed's did.
+/// What the pages show on a database that has just been migrated, new or
+/// upgraded, and once its first text is live: the placeholder documents of
+/// migration 003 are on no page, the editor included. Through the block's
+/// dispatch.
 #[cfg(test)]
 mod default_documents_tests {
+    use serde_json::{json, Value};
     use wafer_run::Block as _;
 
     use super::*;
-    use crate::test_support::{anon_msg, output_html};
+    use crate::{
+        test_support::{admin_msg, anon_msg, output_html, TestContext},
+        util::wire_str,
+    };
+
+    /// Both placeholders' last words, so a page holding either is caught.
+    const PLACEHOLDER: &str = "in the admin panel.";
+    const NOT_PUBLISHED: &str = "<p>This document has not been published yet.</p>";
+    const DRAFT_BADGE: &str =
+        r#"<span id="document-status"><span class="badge badge-warning">Draft"#;
+    const PUBLISHED_BADGE: &str =
+        r#"<span id="document-status"><span class="badge badge-success">Published"#;
+
+    async fn public_page(ctx: &TestContext, doc_type: &str) -> String {
+        let msg = anon_msg("retrieve", &format!("/b/legalpages/{doc_type}"));
+        output_html(
+            LegalPagesBlock::new()
+                .handle(ctx, msg, InputStream::empty())
+                .await,
+        )
+        .await
+    }
+
+    async fn editor_page(ctx: &TestContext, doc_type: &str) -> String {
+        let mut msg = admin_msg("retrieve", &format!("/b/legalpages/admin/{doc_type}"));
+        msg.set_meta("http.header.accept", "text/html");
+        output_html(
+            LegalPagesBlock::new()
+                .handle(ctx, msg, InputStream::empty())
+                .await,
+        )
+        .await
+    }
+
+    /// The JSON body of a request the block answers with 200.
+    async fn send(ctx: &TestContext, action: &str, path: &str, body: Value) -> Value {
+        let out = LegalPagesBlock::new()
+            .handle(
+                ctx,
+                admin_msg(action, path),
+                InputStream::from_bytes(body.to_string().into_bytes()),
+            )
+            .await;
+        let parts = wafer_block::http_codec::collect_http_response(out).await;
+        let text = String::from_utf8_lossy(&parts.body);
+        assert_eq!(parts.status, 200, "{path}: {text}");
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}: {text}"))
+    }
+
+    /// The editor holds `content`, published, with no draft beside it.
+    async fn assert_editor_shows_live(ctx: &TestContext, doc_type: &str, content: &str) {
+        let html = editor_page(ctx, doc_type).await;
+        assert!(html.contains(content), "{doc_type}: {html}");
+        assert!(html.contains(PUBLISHED_BADGE), "{doc_type}: {html}");
+        assert!(!html.contains(DRAFT_BADGE), "{doc_type}: {html}");
+        assert!(!html.contains(PLACEHOLDER), "{doc_type}: {html}");
+    }
 
     #[tokio::test]
-    async fn a_fresh_install_publishes_no_placeholder() {
-        let ctx = fresh_install_ctx().await;
-        for (path, title, placeholder) in [
-            (
-                "/b/legalpages/terms",
-                DocumentType::Terms.title(),
-                "These are the default terms of service.",
-            ),
-            (
-                "/b/legalpages/privacy",
-                DocumentType::Privacy.title(),
-                "This is the default privacy policy.",
-            ),
-        ] {
-            let html = output_html(
-                LegalPagesBlock::new()
-                    .handle(&ctx, anon_msg("retrieve", path), InputStream::empty())
-                    .await,
-            )
-            .await;
-            assert!(html.contains(title), "{path}: no {title:?}: {html}");
-            assert!(!html.contains(placeholder), "{path}: {html}");
-            assert!(
-                html.contains("<p>This document has not been published yet.</p>"),
-                "{path}: {html}"
-            );
+    async fn a_fresh_install_has_no_document_and_the_editor_offers_to_write_one() {
+        let ctx = test_ctx().await;
+        for doc_type in [DocumentType::Terms, DocumentType::Privacy] {
+            let (wire, title) = (wire_str(&doc_type), doc_type.title());
+            let html = public_page(&ctx, &wire).await;
+            assert!(html.contains(title), "{wire}: no {title:?}: {html}");
+            assert!(html.contains(NOT_PUBLISHED), "{wire}: {html}");
+            assert!(!html.contains(PLACEHOLDER), "{wire}: {html}");
             assert!(
                 !html.contains("public-page__version"),
-                "{path}: nothing is published, so there is no version: {html}"
+                "{wire}: nothing is published, so there is no version: {html}"
             );
 
-            // The admin editor opens on the placeholder as a draft and says
-            // that nothing is live.
-            let mut msg = crate::test_support::admin_msg(
-                "retrieve",
-                &path.replace("/legalpages/", "/legalpages/admin/"),
-            );
-            msg.set_meta("http.header.accept", "text/html");
-            let editor = output_html(
-                LegalPagesBlock::new()
-                    .handle(&ctx, msg, InputStream::empty())
-                    .await,
-            )
-            .await;
-            assert!(editor.contains(placeholder), "{path}: {editor}");
+            let editor = editor_page(&ctx, &wire).await;
+            let lower = title.to_lowercase();
             assert!(
-                editor.contains(r#"id="unpublished-note""#),
-                "{path}: {editor}"
+                editor.contains(&format!("No {lower} yet")),
+                "{wire}: {editor}"
             );
-            assert!(editor.contains("Publishes as v1"), "{path}: {editor}");
+            assert!(
+                editor.contains(&format!("Write the {lower}")),
+                "{wire}: {editor}"
+            );
+            assert!(!editor.contains(PLACEHOLDER), "{wire}: {editor}");
+            assert!(!editor.contains(DRAFT_BADGE), "{wire}: {editor}");
+            assert!(
+                editor.contains(&format!(r#"value="{title}""#)),
+                "{wire}: the title starts as the type's name: {editor}"
+            );
+            assert!(editor.contains("Publishes as v1"), "{wire}: {editor}");
         }
+    }
+
+    /// A first publish that makes a row of its own (the JSON API's create and
+    /// publish, the editor's publish with no document id) leaves the editor on
+    /// that text: there is no other document for it to open.
+    #[tokio::test]
+    async fn after_a_fresh_installs_first_publish_the_editor_shows_it() {
+        let ctx = test_ctx().await;
+        let created = send(
+            &ctx,
+            "create",
+            "/b/legalpages/api/documents",
+            json!({"doc_type": "terms", "title": "Terms", "content": "Our own terms."}),
+        )
+        .await;
+        let id = created["id"].as_str().expect("the new document's id");
+        send(
+            &ctx,
+            "update",
+            &format!("/b/legalpages/api/documents/{id}/publish"),
+            json!({}),
+        )
+        .await;
+        assert_editor_shows_live(&ctx, "terms", "Our own terms.").await;
+
+        send(
+            &ctx,
+            "create",
+            "/b/legalpages/admin/publish",
+            json!({"doc_type": "privacy", "doc_id": "", "title": "Privacy", "content": "Our own policy."}),
+        )
+        .await;
+        assert_editor_shows_live(&ctx, "privacy", "Our own policy.").await;
+        assert_eq!(documents::count(&ctx).await.expect("count"), 2);
+    }
+
+    /// A database from the release that shipped 003, with its placeholders
+    /// live and an admin's draft beside one of them, upgraded: the draft is
+    /// what the editor opens, and publishing it leaves nothing else to open.
+    #[tokio::test]
+    async fn after_an_upgrade_the_admins_draft_is_the_only_document_of_its_type() {
+        let mut ctx = TestContext::with_admin()
+            .await
+            .running_as(LegalPagesBlock::BLOCK_NAME);
+        let files = migrations::SQLITE_MIGRATIONS;
+        let shipped = files
+            .iter()
+            .position(|(name, _)| *name == migrations::DEFAULT_DOCUMENTS)
+            .expect("003 is listed")
+            + 1;
+        let block = LegalPagesBlock::BLOCK_NAME;
+        crate::migration_helper::apply_pending(&ctx, block, &files[..shipped], &[])
+            .await
+            .expect("apply up to 003");
+        assert!(public_page(&ctx, "terms").await.contains(PLACEHOLDER));
+        let draft = send(
+            &ctx,
+            "create",
+            "/b/legalpages/api/documents",
+            json!({"doc_type": "terms", "title": "Terms", "content": "Our own terms."}),
+        )
+        .await;
+
+        ctx.set_config(crate::migration_helper::RUN_MIGRATIONS_KEY, "1");
+        crate::migration_helper::apply_pending(&ctx, block, files, &[])
+            .await
+            .expect("upgrade");
+
+        for doc_type in ["terms", "privacy"] {
+            let html = public_page(&ctx, doc_type).await;
+            assert!(html.contains(NOT_PUBLISHED), "{doc_type}: {html}");
+        }
+        let editor = editor_page(&ctx, "terms").await;
+        assert!(editor.contains("Our own terms."), "{editor}");
+        assert!(editor.contains(DRAFT_BADGE), "{editor}");
+        assert!(editor.contains(r#"id="unpublished-note""#), "{editor}");
+
+        send(
+            &ctx,
+            "create",
+            "/b/legalpages/admin/publish",
+            json!({
+                "doc_type": "terms", "doc_id": draft["id"],
+                "title": "Terms", "content": "Our own terms.",
+            }),
+        )
+        .await;
+        assert_editor_shows_live(&ctx, "terms", "Our own terms.").await;
+        assert_eq!(documents::count(&ctx).await.expect("count"), 1);
     }
 }
 

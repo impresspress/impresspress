@@ -45,10 +45,10 @@ fn caller(action: &str, path: &str) -> Message {
     }
 }
 
-/// The block's own `Init`, which applies its migrations: they leave the two
-/// default documents as drafts. The terms are then published through the
-/// editor's endpoint, so the pages are crawled in both states: a published
-/// document and one that is not published yet.
+/// The block's own `Init`, which applies its migrations: they leave no
+/// document. The terms are then published through the editor's endpoint, so
+/// the pages are crawled in both states: a published document and one nobody
+/// has written yet.
 async fn fixture() -> Fixture {
     let ctx = TestContext::with_admin().await;
     // Init runs in the block's own frame.

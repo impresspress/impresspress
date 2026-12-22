@@ -1,5 +1,5 @@
 //! The proof behind legalpages' `003_default_documents` and
-//! `004_placeholder_documents_are_drafts`, on both dialects.
+//! `004_remove_placeholder_documents`, on both dialects.
 //!
 //! Driven by `tests/migration_legalpages_default_documents.rs` (SQLite) and
 //! by `impresspress-native`'s `tests/postgres_migration_history.rs` (the
@@ -8,28 +8,25 @@
 //! entry point the native server and the browser use pre-build), admin's
 //! list first.
 //!
-//! - **a fresh install** holds the two default documents as drafts:
-//!   unnumbered, never published, by `system`, with `DocumentType::title()`;
-//!   their two timestamps are one stamp in the executor's `+00:00` form, which
-//!   sorts against the executor's own stamps as the instants do; 003 is
-//!   recorded `ran` with its content hash.
-//! - **a database that already has documents** (the defaults the `Init` seed
-//!   published, one of them published again by an admin, and an admin's draft
-//!   beside them) gets nothing inserted, so nothing is duplicated; its
-//!   published placeholders become drafts, numbered and dated as drafts are,
-//!   and no other column or row changes.
-//! - **published text of the site's own**, even by `system` or quoting the
-//!   placeholder, stays published.
-//! - **a table with no published document** (only an archived version, or
-//!   only a draft) gets nothing either: the guard is any row, in any
-//!   status. A guard on published rows alone would insert the defaults, and
-//!   over an archived `terms` v1 fail on 002's unique version index.
-//! - **a type an admin deleted** stays deleted: the guard is the whole
-//!   table, not one per type.
-//! - **an empty table** is seeded by the upgrade that runs 003, as the next
-//!   boot's `Init` seeded it before. Once 003 is recorded, emptying the table
-//!   is final: re-running the upgrade, and re-planning against the ledger
-//!   after the block's `current_hash` is lost, inserts nothing.
+//! - **a fresh install** holds no document: 004 deletes the two 003 seeds in
+//!   the same run. Both are recorded `ran` with their content hashes.
+//! - **003 alone**, which is a database of the release before 004, publishes
+//!   the two default documents: version 1, by `system`, with
+//!   `DocumentType::title()`; their three timestamps are one stamp in the
+//!   executor's `+00:00` form, which sorts against the executor's own stamps
+//!   as the instants do. The upgrade deletes them, keeps a draft an admin
+//!   wrote beside them, and once 003 is recorded nothing seeds them again:
+//!   not a re-run, and not a re-plan against the ledger after the block's
+//!   `current_hash` is lost.
+//! - **published placeholders** go whoever published them and whatever their
+//!   id; every other row stays exactly as it was: a draft, an archived
+//!   placeholder, and published text that differs from the placeholder by a
+//!   single character, quotes it, or is the other type's.
+//! - **a table holding any document**, in any status, is not seeded: only an
+//!   archived version, only a draft, or only one type because an admin
+//!   deleted the other. A guard on published rows alone would insert the
+//!   defaults, and over an archived `terms` v1 fail on 002's unique version
+//!   index.
 
 use std::sync::Arc;
 
@@ -47,8 +44,8 @@ use crate::{
 
 const TABLE: &str = "impresspress__legalpages__documents";
 
-/// The rows 003 writes and 004 makes drafts, as `(id, doc_type, title,
-/// content)`; every one is by `system`. The titles are
+/// The rows 003 writes and 004 deletes, as `(id, doc_type, title, content)`;
+/// every one is `published`, version 1, by `system`. The titles are
 /// `DocumentType::title()`'s and the texts are the ones `Init` published.
 const DEFAULTS: [(&str, &str, &str, &str); 2] = [
     (
@@ -106,9 +103,15 @@ async fn rows(db: &Arc<dyn DatabaseService>) -> Result<Vec<Vec<Value>>, String> 
         .collect())
 }
 
-/// Admin's list, then legalpages' up to (not including) 003, through the
-/// real runner: the database a release before this one left.
-async fn before_003(db: &Arc<dyn DatabaseService>, backend: Backend) -> Result<(), String> {
+/// Admin's list, then legalpages' first files, through the real runner: up to
+/// 003, which is applied too when `with_003`. Without it, the database a
+/// release whose `Init` seeded the documents left; with it, the one of the
+/// release before 004.
+async fn earlier_release(
+    db: &Arc<dyn DatabaseService>,
+    backend: Backend,
+    with_003: bool,
+) -> Result<(), String> {
     history::fresh_admin(db, backend).await?;
     let (files, history_rows) = MIGRATIONS.for_backend(backend);
     let at = files
@@ -119,11 +122,11 @@ async fn before_003(db: &Arc<dyn DatabaseService>, backend: Backend) -> Result<(
         db,
         backend,
         MIGRATIONS.block,
-        &files[..at],
+        &files[..at + usize::from(with_003)],
         history_rows,
     )
     .await
-    .map_err(|e| format!("legalpages before {DEFAULT_DOCUMENTS}: {e}"))
+    .map_err(|e| format!("legalpages of an earlier release: {e}"))
 }
 
 async fn upgrade(db: &Arc<dyn DatabaseService>, backend: Backend) -> Result<(), String> {
@@ -166,9 +169,8 @@ async fn write_document(
         .collect())
 }
 
-/// What is wrong with the documents a fresh install holds, if anything:
-/// exactly the two defaults, as drafts, each with no `published_at` and one
-/// `+00:00` stamp in its other two timestamp columns.
+/// What is wrong with the documents 003 wrote, if anything: exactly the two
+/// defaults, each with one `+00:00` stamp in all three timestamp columns.
 fn check_defaults(rows: &[Vec<Value>], what: &str, problems: &mut Vec<String>) {
     let expected: Vec<Vec<Value>> = DEFAULTS
         .iter()
@@ -178,14 +180,13 @@ fn check_defaults(rows: &[Vec<Value>], what: &str, problems: &mut Vec<String>) {
                 json!(doc_type),
                 json!(title),
                 json!(content),
-                json!("draft"),
-                json!(0),
+                json!("published"),
+                json!(1),
                 json!("system"),
-                Value::Null,
             ]
         })
         .collect();
-    let written: Vec<Vec<Value>> = rows.iter().map(|row| row[..8].to_vec()).collect();
+    let written: Vec<Vec<Value>> = rows.iter().map(|row| row[..7].to_vec()).collect();
     if written != expected {
         problems.push(format!(
             "{what}: the documents are {written:?}, not the two defaults {expected:?}"
@@ -193,11 +194,11 @@ fn check_defaults(rows: &[Vec<Value>], what: &str, problems: &mut Vec<String>) {
         return;
     }
     for row in rows {
-        let stamps = &row[8..];
+        let stamps = &row[7..];
         let first = stamps[0].as_str().unwrap_or_default();
         if stamps.iter().any(|stamp| stamp.as_str() != Some(first)) {
             problems.push(format!(
-                "{what}: {} has two different timestamps {stamps:?}",
+                "{what}: {} has three different timestamps {stamps:?}",
                 row[0]
             ));
         }
@@ -230,71 +231,167 @@ fn is_whole_second_utc(stamp: &str) -> bool {
         && chrono::DateTime::parse_from_rfc3339(stamp).is_ok()
 }
 
+/// A document an admin or a release wrote before the upgrade.
+struct Stored {
+    doc_type: &'static str,
+    content: String,
+    status: &'static str,
+    version: i64,
+    /// Whether the upgrade leaves the row, exactly as it is.
+    kept: bool,
+}
+
+fn stored(
+    doc_type: &'static str,
+    content: &str,
+    status: &'static str,
+    version: i64,
+    kept: bool,
+) -> Stored {
+    Stored {
+        doc_type,
+        content: content.to_string(),
+        status,
+        version,
+        kept,
+    }
+}
+
+/// The databases the upgrade is proved on, by name.
+fn existing_databases() -> Vec<(&'static str, Vec<Stored>)> {
+    let [(.., privacy), (.., terms)] = DEFAULTS;
+    let own = "Our own text.";
+    vec![
+        (
+            "the placeholders the Init seed published",
+            vec![
+                stored("terms", terms, "published", 1, false),
+                stored("privacy", privacy, "published", 1, false),
+            ],
+        ),
+        (
+            "a placeholder with an admin's draft beside it",
+            vec![
+                stored("terms", terms, "published", 1, false),
+                stored("terms", own, "draft", 0, true),
+            ],
+        ),
+        (
+            "an admin's text live over an archived placeholder",
+            vec![
+                stored("terms", terms, "archived", 1, true),
+                stored("terms", own, "published", 2, true),
+            ],
+        ),
+        (
+            // The editor's text field drops the seed's final newline.
+            "a placeholder an admin published again",
+            vec![
+                stored("privacy", privacy, "archived", 1, true),
+                stored("privacy", privacy.trim_end(), "published", 2, false),
+            ],
+        ),
+        (
+            "text one character away from the placeholder",
+            vec![
+                stored(
+                    "terms",
+                    &terms.replace("panel.", "panel!"),
+                    "published",
+                    1,
+                    true,
+                ),
+                stored("privacy", &format!(" {privacy}"), "published", 1, true),
+            ],
+        ),
+        (
+            "text quoting the placeholder, and the other type's",
+            vec![
+                stored("terms", &format!("{terms}\n{own}"), "published", 1, true),
+                stored("privacy", terms, "published", 1, true),
+            ],
+        ),
+        (
+            "only an archived version",
+            vec![stored("terms", terms, "archived", 1, true)],
+        ),
+        (
+            "only a draft",
+            vec![stored("terms", terms, "draft", 0, true)],
+        ),
+        (
+            "one type deleted",
+            vec![stored("terms", own, "published", 1, true)],
+        ),
+    ]
+}
+
 /// The cases of the module docs, each on a database `new_db` hands back
 /// empty: what is wrong, if anything.
 pub async fn check(backend: Backend, new_db: NewDatabase<'_>) -> Vec<String> {
     let mut problems = Vec::new();
-    if let Err(e) = a_fresh_install_has_the_defaults(backend, new_db, &mut problems).await {
+    if let Err(e) = a_fresh_install_has_no_document(backend, new_db, &mut problems).await {
         problems.push(format!("fresh install: {e}"));
     }
-    if let Err(e) = only_published_placeholders_become_drafts(backend, new_db, &mut problems).await
-    {
-        problems.push(format!("existing documents: {e}"));
+    if let Err(e) = the_seeds_of_003_are_removed_once(backend, new_db, &mut problems).await {
+        problems.push(format!("003 alone: {e}"));
     }
-    for (status, version) in [("archived", 1), ("draft", 0)] {
-        if let Err(e) = a_table_with_no_published_document_is_kept(
-            backend,
-            new_db,
-            status,
-            version,
-            &mut problems,
-        )
-        .await
+    for (name, documents) in existing_databases() {
+        if let Err(e) =
+            only_published_placeholders_go(backend, new_db, name, &documents, &mut problems).await
         {
-            problems.push(format!("only {status}: {e}"));
+            problems.push(format!("{name}: {e}"));
         }
-    }
-    if let Err(e) = a_deleted_type_stays_deleted(backend, new_db, &mut problems).await {
-        problems.push(format!("deleted type: {e}"));
-    }
-    if let Err(e) = an_empty_table_is_seeded_once(backend, new_db, &mut problems).await {
-        problems.push(format!("empty table: {e}"));
     }
     problems
 }
 
-async fn a_fresh_install_has_the_defaults(
+async fn a_fresh_install_has_no_document(
     backend: Backend,
     new_db: NewDatabase<'_>,
     problems: &mut Vec<String>,
 ) -> Result<(), String> {
     let db = new_db().await;
     history::fresh_install(&db, backend, &MIGRATIONS).await?;
-    let seeded = rows(&db).await?;
-    check_defaults(&seeded, "fresh install", problems);
-
-    let (files, _) = MIGRATIONS.for_backend(backend);
-    let (_, sql) = files
-        .iter()
-        .find(|(name, _)| *name == DEFAULT_DOCUMENTS)
-        .ok_or("003 is not wired")?;
-    let ledger = history::ledger(&db, MIGRATIONS.block).await?;
-    match ledger.iter().find(|r| r.file_name == DEFAULT_DOCUMENTS) {
-        Some(row) if row.origin == Origin::Ran && row.content_sha256 == content_hash(sql) => {}
-        Some(row) => problems.push(format!(
-            "fresh install: 003 is recorded {:?} with {}, not ran with {}",
-            row.origin,
-            row.content_sha256,
-            content_hash(sql)
-        )),
-        None => problems.push("fresh install: 003 is not recorded".to_string()),
+    let held = rows(&db).await?;
+    if !held.is_empty() {
+        problems.push(format!("fresh install: it holds {held:?}"));
     }
+    let ledger = history::ledger(&db, MIGRATIONS.block).await?;
+    let (files, _) = MIGRATIONS.for_backend(backend);
+    for (name, sql) in files
+        .iter()
+        .skip_while(|(name, _)| *name != DEFAULT_DOCUMENTS)
+    {
+        let want = content_hash(sql);
+        if !ledger
+            .iter()
+            .any(|r| r.file_name == *name && r.origin == Origin::Ran && r.content_sha256 == want)
+        {
+            problems.push(format!(
+                "fresh install: {name} is not recorded ran with {want}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn the_seeds_of_003_are_removed_once(
+    backend: Backend,
+    new_db: NewDatabase<'_>,
+    problems: &mut Vec<String>,
+) -> Result<(), String> {
+    let db = new_db().await;
+    earlier_release(&db, backend, true).await?;
+    let seeded = rows(&db).await?;
+    check_defaults(&seeded, "003 alone", problems);
 
     // The stamp sorts as text against the executor's stamps as the instants
     // do. Its own formatter, one millisecond either side of the seed …
-    let Some(stamp) = seeded.first().and_then(|row| row[9].as_str()) else {
-        return Ok(());
-    };
+    let stamp = seeded
+        .first()
+        .and_then(|row| row[9].as_str())
+        .ok_or("003 seeded nothing")?;
     let instant = chrono::DateTime::parse_from_rfc3339(stamp)
         .map_err(|e| format!("parse {stamp:?}: {e}"))?
         .with_timezone(&chrono::Utc);
@@ -303,172 +400,31 @@ async fn a_fresh_install_has_the_defaults(
     let after = (instant + millisecond).to_rfc3339();
     if !(before.as_str() < stamp && stamp < after.as_str()) {
         problems.push(format!(
-            "fresh install: {stamp:?} does not sort between the executor's {before:?} and \
-             {after:?}"
+            "003 alone: {stamp:?} does not sort between the executor's {before:?} and {after:?}"
         ));
     }
     // … and a row the executor writes after the seed, most likely within the
     // same second, which is where a `…Z` stamp would sort after it.
     let draft = write_document(&db, "terms", "Next", "body", "draft", 0).await?;
-    let written = draft[9].as_str().unwrap_or_default().to_string();
-    if written.as_str() <= stamp {
+    let written = draft[9].as_str().unwrap_or_default();
+    if written <= stamp {
         problems.push(format!(
-            "fresh install: a row the executor wrote after the seed, stamped {written:?}, \
-             sorts before the seed's {stamp:?}"
+            "003 alone: a row the executor wrote after the seed, stamped {written:?}, sorts \
+             before the seed's {stamp:?}"
         ));
     }
 
-    // Re-running the upgrade is a no-op.
     upgrade(&db, backend).await?;
-    if rows(&db).await?.len() != 3 {
-        problems.push("fresh install: re-running the upgrade changed the documents".to_string());
-    }
-    Ok(())
-}
-
-/// `row` as 004 leaves a published placeholder: a draft, unnumbered and never
-/// published, every other column as it was.
-fn as_draft(row: &[Value]) -> Vec<Value> {
-    let mut row = row.to_vec();
-    row[4] = json!("draft");
-    row[5] = json!(0);
-    row[7] = Value::Null;
-    row
-}
-
-async fn only_published_placeholders_become_drafts(
-    backend: Backend,
-    new_db: NewDatabase<'_>,
-    problems: &mut Vec<String>,
-) -> Result<(), String> {
-    let db = new_db().await;
-    before_003(&db, backend).await?;
-    // The defaults as the `Init` seed published them (executor ids and
-    // stamps), the privacy policy published once more unchanged (its first
-    // version archived, the text without the final newline), and an admin's
-    // draft beside them.
-    let [(_, privacy, privacy_title, privacy_text), (_, terms, terms_title, terms_text)] = DEFAULTS;
-    write_document(&db, terms, terms_title, terms_text, "published", 1).await?;
-    write_document(&db, privacy, privacy_title, privacy_text, "archived", 1).await?;
-    let again = privacy_text.trim_end();
-    write_document(&db, privacy, privacy_title, again, "published", 2).await?;
-    write_document(&db, terms, terms_title, "edited", "draft", 0).await?;
-    let expected: Vec<Vec<Value>> = rows(&db)
-        .await?
-        .iter()
-        .map(|row| {
-            if row[4] == json!("published") {
-                as_draft(row)
-            } else {
-                row.clone()
-            }
-        })
-        .collect();
-
-    upgrade(&db, backend).await?;
-
-    let after = rows(&db).await?;
-    if after != expected {
+    let after_upgrade = rows(&db).await?;
+    if after_upgrade != [draft.clone()] {
         problems.push(format!(
-            "existing documents: the upgrade left {after:?}, not {expected:?}"
+            "003 alone: the upgrade left {after_upgrade:?}, not the admin's draft {draft:?}"
         ));
     }
 
-    // A site's own published text is not the placeholder, whoever wrote it.
-    let own = new_db().await;
-    before_003(&own, backend).await?;
-    let quoting = format!("{terms_text}\nOur own terms.");
-    write_document(&own, terms, terms_title, &quoting, "published", 1).await?;
-    // The other document's placeholder is not this one's.
-    write_document(&own, privacy, privacy_title, terms_text, "published", 1).await?;
-    let before = rows(&own).await?;
-    upgrade(&own, backend).await?;
-    let kept = rows(&own).await?;
-    if kept != before {
-        problems.push(format!(
-            "own documents: the upgrade changed them from {before:?} to {kept:?}"
-        ));
-    }
-    if !history::ledger(&db, MIGRATIONS.block)
-        .await?
-        .iter()
-        .any(|r| r.file_name == DEFAULT_DOCUMENTS && r.origin == Origin::Ran)
-    {
-        problems.push("existing documents: 003 is not recorded as ran".to_string());
-    }
-    Ok(())
-}
-
-async fn a_table_with_no_published_document_is_kept(
-    backend: Backend,
-    new_db: NewDatabase<'_>,
-    status: &str,
-    version: i64,
-    problems: &mut Vec<String>,
-) -> Result<(), String> {
-    let db = new_db().await;
-    before_003(&db, backend).await?;
-    // The live terms deleted, leaving only one of its other rows.
-    let (_, doc_type, title, content) = DEFAULTS[1];
-    write_document(&db, doc_type, title, content, status, version).await?;
-    let before = rows(&db).await?;
-
-    upgrade(&db, backend).await?;
-
-    let after = rows(&db).await?;
-    if after != before {
-        problems.push(format!(
-            "only {status}: the upgrade changed the documents from {before:?} to {after:?}"
-        ));
-    }
-    if !history::ledger(&db, MIGRATIONS.block)
-        .await?
-        .iter()
-        .any(|r| r.file_name == DEFAULT_DOCUMENTS && r.origin == Origin::Ran)
-    {
-        problems.push(format!("only {status}: 003 is not recorded as ran"));
-    }
-    Ok(())
-}
-
-async fn a_deleted_type_stays_deleted(
-    backend: Backend,
-    new_db: NewDatabase<'_>,
-    problems: &mut Vec<String>,
-) -> Result<(), String> {
-    let db = new_db().await;
-    before_003(&db, backend).await?;
-    // The privacy policy was deleted; only the terms remain.
-    let (_, doc_type, title, _) = DEFAULTS[1];
-    write_document(&db, doc_type, title, "Our terms.", "published", 1).await?;
-    let before = rows(&db).await?;
-
-    upgrade(&db, backend).await?;
-
-    let after = rows(&db).await?;
-    if after != before {
-        problems.push(format!(
-            "deleted type: the upgrade changed the documents from {before:?} to {after:?}"
-        ));
-    }
-    Ok(())
-}
-
-async fn an_empty_table_is_seeded_once(
-    backend: Backend,
-    new_db: NewDatabase<'_>,
-    problems: &mut Vec<String>,
-) -> Result<(), String> {
-    let db = new_db().await;
-    before_003(&db, backend).await?;
-
-    // Every document deleted before this release: the upgrade seeds them, as
-    // the next boot's `Init` did.
-    upgrade(&db, backend).await?;
-    check_defaults(&rows(&db).await?, "empty table", problems);
-
-    // Every document deleted after 003 ran: nothing seeds them again.
-    for (id, ..) in DEFAULTS {
+    // Every document deleted: nothing seeds them again.
+    for row in &after_upgrade {
+        let id = row[0].as_str().unwrap_or_default();
         db.delete(TABLE, id)
             .await
             .map_err(|e| format!("delete {id}: {e}"))?;
@@ -477,23 +433,64 @@ async fn an_empty_table_is_seeded_once(
     let after_rerun = rows(&db).await?;
     if !after_rerun.is_empty() {
         problems.push(format!(
-            "empty table: re-running the upgrade re-seeded {after_rerun:?}"
+            "empty table: re-running the upgrade seeded {after_rerun:?}"
         ));
     }
     // The block's record lost: the runner plans against the ledger, which
-    // records 003, so nothing is pending and only the record is restored.
+    // records every file, so nothing is pending and only the record is
+    // restored.
     history::stamp(&db, MIGRATIONS.block, "").await?;
     upgrade(&db, backend).await?;
     let after_replan = rows(&db).await?;
     if !after_replan.is_empty() {
         problems.push(format!(
-            "empty table: re-planning against the ledger re-seeded {after_replan:?}"
+            "empty table: re-planning against the ledger seeded {after_replan:?}"
         ));
     }
     if history::current_hash(&db, MIGRATIONS.block).await?
         != history::todays_hash(&MIGRATIONS, backend)
     {
         problems.push("empty table: legalpages' record is not today's list".to_string());
+    }
+    Ok(())
+}
+
+/// `documents` written as the release before 003 stored them (executor ids
+/// and stamps), then upgraded: the rows marked kept are all that is left, and
+/// no column of theirs changed.
+async fn only_published_placeholders_go(
+    backend: Backend,
+    new_db: NewDatabase<'_>,
+    name: &str,
+    documents: &[Stored],
+    problems: &mut Vec<String>,
+) -> Result<(), String> {
+    let db = new_db().await;
+    earlier_release(&db, backend, false).await?;
+    let mut gone = Vec::new();
+    for d in documents {
+        let row = write_document(&db, d.doc_type, "Title", &d.content, d.status, d.version).await?;
+        if !d.kept {
+            gone.push(row[0].clone());
+        }
+    }
+    let mut expected = rows(&db).await?;
+    expected.retain(|row| !gone.contains(&row[0]));
+
+    upgrade(&db, backend).await?;
+
+    let after = rows(&db).await?;
+    if after != expected {
+        problems.push(format!(
+            "{name}: the upgrade left {after:?}, not {expected:?}"
+        ));
+    }
+    if !history::ledger(&db, MIGRATIONS.block)
+        .await?
+        .iter()
+        .any(|r| r.file_name == DEFAULT_DOCUMENTS && r.origin == Origin::Ran)
+    {
+        problems.push(format!("{name}: 003 is not recorded as ran"));
     }
     Ok(())
 }

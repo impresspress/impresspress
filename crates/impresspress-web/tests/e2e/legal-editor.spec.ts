@@ -6,8 +6,9 @@ import { visiblePrimaries } from './fixtures/primaries';
  * The legal document editor (`blocks/legalpages/pages.rs`, script in
  * `blocks/legalpages/assets/editor.js`), driven against the live server.
  *
- * It writes — drafts and publishes the Terms of Service, deletes and
- * re-creates the Privacy Policy — so it belongs in `e2e:writes`.
+ * It writes — the Terms of Service from a fresh server's empty state, and
+ * the Privacy Policy after deleting whatever is stored of it — so it belongs
+ * in `e2e:writes`.
  */
 test.describe('legal editor', () => {
   test.use({ storageState: ADMIN_STATE_PATH });
@@ -43,7 +44,7 @@ test.describe('legal editor', () => {
     );
   }
 
-  test('edit, preview, save a draft, then publish as the next version', async ({ page }) => {
+  test('write the first version, save it as a draft, publish it, then edit and publish the next', async ({ page }) => {
     await loginAsAdmin(page);
     await page.goto(TERMS, { waitUntil: 'networkidle' });
 
@@ -55,18 +56,35 @@ test.describe('legal editor', () => {
     const editTab = page.getByRole('tab', { name: 'Edit' });
     const previewTab = page.getByRole('tab', { name: 'Preview' });
 
-    // A fresh install has published nothing: the visitor is told so, and the
-    // editor opens on a draft that says it.
-    await expect(live).toHaveText('Not published yet');
-    await expect(status).toHaveText('Draft');
-    const note = page.locator('#unpublished-note');
-    await expect(note).toBeVisible();
+    // A fresh install has no document: the visitor is told so, and the page
+    // offers to write one, titled by its type.
     const visitor = await page.request.get('/b/legalpages/terms');
     expect(await visitor.text()).toContain('This document has not been published yet.');
+    await expect(page.getByRole('heading', { level: 2, name: 'No terms of service yet' })).toBeVisible();
+    await page.getByRole('button', { name: 'Write the terms of service' }).click();
+    await expect(title).toHaveValue('Terms of service');
+    await expect(content).toHaveValue('');
+    await expect(live).toHaveText('Not published yet');
+    await expect(status).toHaveText('Not saved');
+
+    // Saved, it is a draft, and the page says that nothing is live. The note
+    // and the editor fit the screen together.
+    await content.fill('## Use\n\nThe first terms.');
+    const drafted = page.waitForResponse((r) => r.url().endsWith('/b/legalpages/admin/save'));
+    await page.getByRole('button', { name: 'Save draft' }).click();
+    expect((await drafted).status()).toBe(200);
+    await expect(status).toHaveText('Draft');
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.reload({ waitUntil: 'networkidle' });
+    await expect(content).toHaveValue('## Use\n\nThe first terms.');
+    const note = page.locator('#unpublished-note');
+    await expect(note).toContainText('Nothing is live yet');
+    expect(
+      await page.locator('.shell__body').evaluate((body) => body.scrollHeight - body.clientHeight),
+    ).toBeLessThanOrEqual(0);
 
     // The first publish: the number is the server's, the page only says which.
     await expect(next).toHaveText('Publishes as v1');
-    await content.fill('## Use\n\nThe first terms.');
     const first = page.waitForResponse((r) => r.url().endsWith('/b/legalpages/admin/publish'));
     await page.getByRole('button', { name: 'Publish' }).click();
     expect((await first).status()).toBe(200);
@@ -74,6 +92,10 @@ test.describe('legal editor', () => {
     await expect(live).toHaveText('Live: v1');
     await expect(note).toHaveCount(0);
     await expect(next).toHaveText('Publishes as v2');
+    // It is the only document: the editor opens on it.
+    await page.reload({ waitUntil: 'networkidle' });
+    await expect(status).toHaveText('Published');
+    await expect(content).toHaveValue('## Use\n\nThe first terms.');
     await expect(page.locator('input[name="version"]')).toHaveCount(0);
 
     await title.fill('Terms of Service');
