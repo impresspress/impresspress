@@ -524,7 +524,9 @@ fn publish_failed(error: service::PublishError) -> OutputStream {
     use service::PublishError;
     match error {
         PublishError::Blank(field) => blank_field(field),
-        PublishError::NotFound => crate::http::err_not_found("Document not found"),
+        PublishError::Removed => {
+            crate::http::err_conflict("This draft was removed meanwhile, so nothing was published")
+        }
         PublishError::WrongType => {
             err_bad_request("The document is not of the type being published")
         }
@@ -1969,6 +1971,280 @@ mod refusal_tests {
         .await;
         assert!(html.contains("<h1>Privacy policy</h1>"), "{html}");
         assert!(html.contains("<title>Privacy policy"), "{html}");
+    }
+}
+
+/// What a publish answers when the ground moves under it: another request
+/// between its read of the draft and its write, or a database that fails once
+/// the new version is live. Through the block's dispatch.
+#[cfg(test)]
+mod publish_race_tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{json, Value};
+    use wafer_run::{Block, InputStream};
+
+    use super::*;
+    use crate::{
+        blocks::legalpages::contracts::DocumentStatus,
+        test_support::{admin_msg, FailingDbOpContext, TestContext},
+    };
+
+    /// One request to the block: action, path and JSON body.
+    type Request = (&'static str, String, Value);
+
+    /// The HTTP status and JSON body the block answers `request` with.
+    async fn send(ctx: &dyn Context, request: Request) -> (u16, Value) {
+        let (action, path, body) = request;
+        let out = LegalPagesBlock::new()
+            .handle(
+                ctx,
+                admin_msg(action, &path),
+                InputStream::from_bytes(body.to_string().into_bytes()),
+            )
+            .await;
+        let parts = wafer_block::http_codec::collect_http_response(out).await;
+        let body = serde_json::from_slice(&parts.body).expect("a JSON body");
+        (parts.status, body)
+    }
+
+    fn editor(action: &str, doc_id: &str, title: &str, content: &str) -> Request {
+        (
+            "create",
+            format!("/b/legalpages/admin/{action}"),
+            json!({"doc_type": "terms", "doc_id": doc_id, "title": title, "content": content}),
+        )
+    }
+
+    fn publish_by_id(doc_id: &str) -> Request {
+        (
+            "update",
+            format!("/b/legalpages/api/documents/{doc_id}/publish"),
+            json!({}),
+        )
+    }
+
+    /// A context on which another tab's request is served, whole, just before
+    /// the first write that would publish a draft: after everything that
+    /// publish read, before what it writes.
+    #[derive(Clone)]
+    struct Meanwhile {
+        inner: TestContext,
+        request: Arc<Mutex<Option<Request>>>,
+    }
+
+    impl Meanwhile {
+        fn new(inner: &TestContext, request: Request) -> Self {
+            Self {
+                inner: inner.clone(),
+                request: Arc::new(Mutex::new(Some(request))),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Context for Meanwhile {
+        fn check_resource_access(
+            &self,
+            resource: &str,
+            resource_type: wafer_run::ResourceType,
+            access: wafer_block::ResourceAccess,
+        ) -> Result<(), WaferError> {
+            self.inner
+                .check_resource_access(resource, resource_type, access)
+        }
+
+        fn resource_access_admitted(
+            &self,
+            resource: &str,
+            resource_type: wafer_run::ResourceType,
+            access: wafer_block::ResourceAccess,
+        ) -> bool {
+            self.inner
+                .resource_access_admitted(resource, resource_type, access)
+        }
+
+        async fn call_block(&self, name: &str, msg: Message, input: InputStream) -> OutputStream {
+            if name == "wafer-run/database" && msg.action() == "database.update_guarded" {
+                let request = self.request.lock().expect("not poisoned").take();
+                if let Some(request) = request {
+                    let (status, answer) = send(&self.inner, request).await;
+                    assert_eq!(status, 200, "the other tab's request: {answer}");
+                }
+            }
+            self.inner.call_block(name, msg, input).await
+        }
+
+        fn is_cancelled(&self) -> bool {
+            self.inner.is_cancelled()
+        }
+
+        fn registered_blocks(&self) -> &[Arc<BlockInfo>] {
+            self.inner.registered_blocks()
+        }
+
+        fn config_get(&self, key: &str) -> Option<&str> {
+            self.inner.config_get(key)
+        }
+
+        fn clone_arc(&self) -> Arc<dyn Context> {
+            Arc::new(self.clone())
+        }
+    }
+
+    /// Terms live as v2 with the text `body`, and a draft of another title.
+    async fn live_and_draft(ctx: &TestContext) -> (documents::DocumentRow, documents::DocumentRow) {
+        let live = seed_doc(
+            ctx,
+            DocumentType::Terms,
+            "Terms",
+            DocumentStatus::Published,
+            2,
+        )
+        .await;
+        let draft = seed_doc(ctx, DocumentType::Terms, "Draft", DocumentStatus::Draft, 0).await;
+        (live, draft)
+    }
+
+    /// Another tab saves the draft back to the live text, which removes it.
+    /// The editor's publish brings its text, so the text is published; the
+    /// JSON publish has none and says what happened.
+    #[tokio::test]
+    async fn a_draft_removed_while_it_is_being_published() {
+        let ctx = test_ctx().await;
+        let (live, draft) = live_and_draft(&ctx).await;
+        let racing = Meanwhile::new(&ctx, editor("save", &draft.id, "Terms", "body"));
+        let (status, answer) = send(&racing, editor("publish", &draft.id, "Mine", "my text")).await;
+        assert_eq!((status, &answer["version"]), (200, &json!(3)), "{answer}");
+        assert_eq!(answer["message"], "Published as v3");
+        let now = documents::find_published(&ctx, DocumentType::Terms)
+            .await
+            .expect("read")
+            .expect("a live version");
+        assert_eq!(
+            (now.title.as_str(), now.content.as_str(), now.version),
+            ("Mine", "my text", 3)
+        );
+        assert_ne!(now.id, draft.id, "the removed draft does not come back");
+        assert_eq!(
+            stored(&ctx, &live.id).await.status,
+            DocumentStatus::Archived
+        );
+
+        let ctx = test_ctx().await;
+        let (live, draft) = live_and_draft(&ctx).await;
+        let racing = Meanwhile::new(&ctx, editor("save", &draft.id, "Terms", "body"));
+        let (status, answer) = send(&racing, publish_by_id(&draft.id)).await;
+        assert_eq!(status, 409, "{answer}");
+        assert_eq!(
+            answer["message"],
+            "This draft was removed meanwhile, so nothing was published"
+        );
+        assert_eq!(documents::count(&ctx).await.expect("count"), 1);
+        assert_eq!(stored(&ctx, &live.id).await, live, "nothing was published");
+    }
+
+    /// Another tab publishes the draft first: this publish is refused, for
+    /// that reason, whether or not it brings a text.
+    #[tokio::test]
+    async fn a_draft_published_while_it_is_being_published() {
+        for with_text in [true, false] {
+            let ctx = test_ctx().await;
+            let (_, draft) = live_and_draft(&ctx).await;
+            let racing = Meanwhile::new(&ctx, publish_by_id(&draft.id));
+            let request = if with_text {
+                editor("publish", &draft.id, "Mine", "my text")
+            } else {
+                publish_by_id(&draft.id)
+            };
+            let (status, answer) = send(&racing, request).await;
+            assert_eq!(status, 409, "{answer}");
+            assert_eq!(
+                answer["message"],
+                "This draft was published by someone else meanwhile; reload to see what is live"
+            );
+            let now = stored(&ctx, &draft.id).await;
+            assert_eq!(
+                (now.status, now.version, now.title.as_str()),
+                (DocumentStatus::Published, 3, "Draft")
+            );
+            assert_eq!(documents::count(&ctx).await.expect("count"), 2);
+        }
+    }
+
+    /// The new version is live before the drafts showing its text are
+    /// cleared, so a database that fails then, on the read or on the delete,
+    /// does not make the publish a failure. The next save of the draft left
+    /// behind clears it.
+    #[tokio::test]
+    async fn a_failed_clean_up_does_not_fail_a_publish_that_is_live() {
+        // The publish itself lists twice: the live version, then the highest
+        // number. The third list is the clean-up's.
+        for (op, passes) in [("database.list", 2), ("database.delete_where_count", 0)] {
+            let ctx = test_ctx().await;
+            seed_doc(
+                &ctx,
+                DocumentType::Terms,
+                "Terms",
+                DocumentStatus::Published,
+                2,
+            )
+            .await;
+            let twin = seed_doc(&ctx, DocumentType::Terms, "New", DocumentStatus::Draft, 0).await;
+            let failing = FailingDbOpContext::new(ctx.clone(), vec![(op, documents::TABLE)])
+                .after_passing(passes);
+            let (status, answer) = send(&failing, editor("publish", "", "New", "body")).await;
+            assert_eq!(status, 200, "{op}: {answer}");
+            assert_eq!(
+                (&answer["version"], &answer["status"]),
+                (&json!(3), &json!("published")),
+                "{op}: {answer}"
+            );
+            assert_eq!(stored(&ctx, &twin.id).await, twin, "{op}: left behind");
+
+            let (status, answer) = send(&ctx, editor("save", &twin.id, "New", "body")).await;
+            assert_eq!(status, 200, "{op}: {answer}");
+            assert_eq!(answer["outcome"], "draft_removed", "{op}: {answer}");
+            assert_eq!(
+                documents::get(&ctx, &twin.id).await.expect("read"),
+                None,
+                "{op}"
+            );
+        }
+    }
+
+    /// Nor does it change a refusal: the text is live whether or not the
+    /// draft that shows it can be removed now.
+    #[tokio::test]
+    async fn a_failed_clean_up_does_not_change_a_refusal() {
+        for (op, passes) in [("database.list", 1), ("database.delete_where_count", 0)] {
+            let ctx = test_ctx().await;
+            seed_doc(
+                &ctx,
+                DocumentType::Terms,
+                "Terms",
+                DocumentStatus::Published,
+                2,
+            )
+            .await;
+            let twin = seed_doc(&ctx, DocumentType::Terms, "Terms", DocumentStatus::Draft, 0).await;
+            let failing = FailingDbOpContext::new(ctx.clone(), vec![(op, documents::TABLE)])
+                .after_passing(passes);
+            let (status, answer) = send(&failing, publish_by_id(&twin.id)).await;
+            assert_eq!(status, 409, "{op}: {answer}");
+            assert_eq!(answer["code"], ALREADY_LIVE_CODE, "{op}: {answer}");
+            let removed = documents::get(&ctx, &twin.id)
+                .await
+                .expect("read")
+                .is_none();
+            assert_eq!(removed, op == "database.list", "{op}");
+            let message = answer["message"].as_str().expect("message");
+            assert_eq!(
+                message.ends_with("so the draft was removed"),
+                removed,
+                "{op}: only what happened: {message}"
+            );
+        }
     }
 }
 

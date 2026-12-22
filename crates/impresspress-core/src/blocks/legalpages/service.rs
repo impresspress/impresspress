@@ -173,8 +173,9 @@ impl From<WaferError> for SaveError {
 pub(super) enum PublishError {
     /// The text to publish has a blank title or content.
     Blank(BlankField),
-    /// `doc_id` names no document.
-    NotFound,
+    /// `doc_id` names no document (any more), and the request does not bring
+    /// the text to publish instead.
+    Removed,
     /// `doc_id` is a document of another type than the request's.
     WrongType,
     /// The draft was published by someone else between the read and the
@@ -221,23 +222,55 @@ async fn live_showing(
         .filter(|live| already_shows(live, title, content)))
 }
 
+/// Remove `draft`, which shows the live text and so holds nothing: `true` when
+/// this removed it, `false` when it is no longer that draft.
+///
+/// For a publish whose answer is already settled, so it cannot fail one: a
+/// draft the database would not remove is logged and left, and the next save
+/// or publish of it removes it.
+async fn clear_empty_draft(ctx: &dyn Context, draft: &DocumentRow) -> bool {
+    match documents::delete_draft(ctx, draft).await {
+        Ok(removed) => removed,
+        Err(e) => {
+            tracing::warn!(
+                doc_type = ?draft.doc_type,
+                draft_id = %draft.id,
+                error = %e,
+                "a legal-page draft that shows the live text was not removed"
+            );
+            false
+        }
+    }
+}
+
 /// The newest draft of `live`'s type that differs from it. Newer drafts that
 /// show the live text are removed on the way: they hold nothing, and the
 /// editor would open one instead of the draft behind it.
-async fn newest_difference(
-    ctx: &dyn Context,
-    live: &DocumentRow,
-) -> Result<Option<DocumentRow>, WaferError> {
-    while let Some(draft) = documents::find_latest_draft(ctx, live.doc_type).await? {
+///
+/// Like [`clear_empty_draft`], for an answer already settled: a failed read is
+/// logged and answered as no draft.
+async fn newest_difference(ctx: &dyn Context, live: &DocumentRow) -> Option<DocumentRow> {
+    loop {
+        let draft = match documents::find_latest_draft(ctx, live.doc_type).await {
+            Ok(draft) => draft?,
+            Err(e) => {
+                tracing::warn!(
+                    doc_type = ?live.doc_type,
+                    live_id = %live.id,
+                    error = %e,
+                    "the legal-page drafts behind a publish could not be read"
+                );
+                return None;
+            }
+        };
         if !already_shows(live, &draft.title, &draft.content) {
-            return Ok(Some(draft));
+            return Some(draft);
         }
-        if !documents::delete_draft(ctx, &draft).await? {
-            // Published or edited since it was read: that write settled it.
-            break;
+        if !clear_empty_draft(ctx, &draft).await {
+            // Changed since it was read, or not removable now.
+            return None;
         }
     }
-    Ok(None)
 }
 
 /// Save a text that belongs to no row yet: the one way either create surface
@@ -325,6 +358,10 @@ const PUBLISH_ATTEMPTS: usize = 5;
 /// The number is `latest_version + 1`, taken by the write itself
 /// ([`documents::publish`]); when a concurrent publish took it first, this
 /// reads the next number and tries again.
+///
+/// Once the new version is live the answer is [`Published`]: the drafts it
+/// leaves behind are cleared as far as the database allows
+/// ([`clear_empty_draft`]).
 pub(super) async fn publish_document(
     ctx: &dyn Context,
     req: PublishRequest<'_>,
@@ -341,32 +378,43 @@ async fn publish_numbered(
     req: PublishRequest<'_>,
     first_number: Option<i64>,
 ) -> Result<Published, PublishError> {
-    let existing = if req.doc_id.is_empty() {
-        None
-    } else {
-        match documents::get(ctx, req.doc_id).await? {
-            Some(row) if row.doc_type != req.doc_type => return Err(PublishError::WrongType),
-            Some(row) => Some(row),
-            // The draft an editor still has open may have been removed. The
-            // whole text is in the request, so nothing of the row is needed.
-            None if req.title.is_some() && req.content.is_some() => None,
-            None => return Err(PublishError::NotFound),
+    let mut named = named_row(ctx, &req).await?;
+    let mut first_number = first_number;
+    loop {
+        if let Some(published) =
+            publish_named(ctx, &req, named.as_ref(), first_number.take()).await?
+        {
+            return Ok(published);
         }
-    };
-    let stored = existing
-        .as_ref()
-        .map_or(("", ""), |row| (row.title.as_str(), row.content.as_str()));
+        // The draft named was no longer one when the write ran. With no draft
+        // named there is nothing to lose, so a second round is the last.
+        named = named_row(ctx, &req).await?;
+        if named.is_some() {
+            return Err(PublishError::AlreadyPublished);
+        }
+    }
+}
+
+/// Publish `req` over `named`, the row it names as [`named_row`] read it.
+/// `None`, having published nothing, when that row was a draft and is not one
+/// any more.
+async fn publish_named(
+    ctx: &dyn Context,
+    req: &PublishRequest<'_>,
+    named: Option<&DocumentRow>,
+    first_number: Option<i64>,
+) -> Result<Option<Published>, PublishError> {
+    let stored = named.map_or(("", ""), |row| (row.title.as_str(), row.content.as_str()));
     let title = req.title.unwrap_or(stored.0);
     let content = req.content.unwrap_or(stored.1);
     require_text(title, content)?;
+    let draft = named.filter(|row| row.status == DocumentStatus::Draft);
     if let Some(live) = live_showing(ctx, req.doc_type, title, content).await? {
-        let draft_removed = match &existing {
-            Some(row) if row.status == DocumentStatus::Draft => {
-                documents::delete_draft(ctx, row).await?
-            }
-            _ => false,
+        let draft_removed = match draft {
+            Some(draft) => clear_empty_draft(ctx, draft).await,
+            None => false,
         };
-        let draft = newest_difference(ctx, &live).await?.map(|draft| draft.id);
+        let draft = newest_difference(ctx, &live).await.map(|draft| draft.id);
         return Err(PublishError::AlreadyLive {
             live: Box::new(live),
             draft_removed,
@@ -380,13 +428,13 @@ async fn publish_numbered(
             Some(number) => number,
             None => documents::latest_version(ctx, req.doc_type).await? + 1,
         };
-        let source = match &existing {
-            Some(row) if row.status == DocumentStatus::Draft => PublishSource::Draft {
-                id: &row.id,
+        let source = match draft {
+            Some(draft) => PublishSource::Draft {
+                id: &draft.id,
                 title: req.title,
                 content: req.content,
             },
-            _ => PublishSource::New {
+            None => PublishSource::New {
                 title,
                 content,
                 created_by: req.created_by,
@@ -394,14 +442,35 @@ async fn publish_numbered(
         };
         match documents::publish(ctx, req.doc_type, version, source).await? {
             PublishOutcome::Published(row) => {
-                newest_difference(ctx, &row).await?;
-                return Ok(Published { row, version });
+                // The new version is live, so the answer is settled.
+                newest_difference(ctx, &row).await;
+                return Ok(Some(Published { row, version }));
             }
-            PublishOutcome::NotADraft => return Err(PublishError::AlreadyPublished),
+            PublishOutcome::NotADraft => return Ok(None),
             PublishOutcome::NumberTaken => continue,
         }
     }
     Err(PublishError::Contended)
+}
+
+/// The document a publish names, as stored now. `None` publishes the
+/// request's text as a new row: the request names no document, or names one
+/// that is gone (a draft goes when its text arrives back at the live one) and
+/// brings the whole text, so nothing of the row is needed. Gone without that
+/// is [`PublishError::Removed`], whichever moment of the publish it went.
+async fn named_row(
+    ctx: &dyn Context,
+    req: &PublishRequest<'_>,
+) -> Result<Option<DocumentRow>, PublishError> {
+    if req.doc_id.is_empty() {
+        return Ok(None);
+    }
+    match documents::get(ctx, req.doc_id).await? {
+        Some(row) if row.doc_type != req.doc_type => Err(PublishError::WrongType),
+        Some(row) => Ok(Some(row)),
+        None if req.title.is_some() && req.content.is_some() => Ok(None),
+        None => Err(PublishError::Removed),
+    }
 }
 
 #[cfg(test)]
