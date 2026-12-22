@@ -98,7 +98,7 @@ function wizardHtml(
         <div data-subscription-field><label for="wizard-trial-days">Trial days</label><input id="wizard-trial-days" type="number" min="0" value="0"></div>
       </div><div id="wizard-shipping-settings" hidden><label for="wizard-shipping-countries">Countries</label><input id="wizard-shipping-countries" value="NZ"><label for="wizard-shipping-options">Rates</label><textarea id="wizard-shipping-options"></textarea></div></section>
       <section class="card" data-wizard-step="5" hidden><h2>Review</h2><div id="wizard-review" aria-live="polite"></div></section>
-      <div class="actions"><button id="wizard-previous" type="button" data-action="pw-previous" hidden>Back</button><button id="wizard-next" type="button" data-action="pw-next">Continue</button><button id="wizard-save-draft" type="button" data-action="pw-submit" data-wizard-intent="draft" hidden>Save draft</button><button id="wizard-publish" type="button" data-action="pw-submit" data-wizard-intent="publish" hidden>${seller ? "Submit for publication" : "Create and publish"}</button></div>
+      <div class="actions"><button id="wizard-previous" type="button" data-action="pw-previous" hidden>Back</button><button id="wizard-next" type="submit">Continue</button><button id="wizard-save-draft" type="button" data-action="pw-submit" data-wizard-intent="draft" hidden>Save draft</button><button id="wizard-publish" type="button" data-action="pw-submit" data-wizard-intent="publish" hidden>${seller ? "Submit for publication" : "Create and publish"}</button></div>
     </form>${offerRowTemplates}<script>window.__productWizardConfig={admin:${!seller},product_collection:"/b/products/api/${seller ? "products" : "admin/products"}",check_url:"/b/products/api/${seller ? "products" : "admin/products"}/check",detail_base_url:"/b/products/${seller ? "my-products" : "admin/products"}/"};${productWizardScript}</script>`,
     `<a href="/b/products/admin/manage">Products</a><a href="/b/products/admin/stripe">Stripe</a>`,
   );
@@ -1243,15 +1243,76 @@ test.describe("products complete browser lifecycles", () => {
     expect(asked.at(-1).offer).toMatchObject({ interval_count: 3, checkout: { trial_days: 10 } });
   });
 
-  test("Enter in a field does not leave the step", async ({ page }) => {
-    const asked = await openWizard(page, "simple_product");
-    await page.getByRole("button", { name: "Continue" }).click();
-    await page.getByLabel("Name").fill("Field guide PDF");
-    await page.getByLabel("Name").press("Enter");
-    // Outlast a check, had one been sent.
-    await page.evaluate(() => fetch("/b/products/api/admin/products/check", { method: "POST", body: "{}" }));
-    expect(asked).toEqual([{}]);
-    await expect(page.locator('[data-wizard-step="2"]')).toBeVisible();
+  test("Enter in a one-line field does what Continue does", async ({ page }) => {
+    const calls: string[] = [];
+    let answer = () => {};
+    await page.route(`${adminOrigin}/**`, async (route) => {
+      const request = route.request();
+      if (request.resourceType() === "document") {
+        return route.fulfill({ status: 200, contentType: "text/html", body: wizardHtml("simple_product") });
+      }
+      calls.push(`${request.method()} ${new URL(request.url()).pathname.split("/admin/products")[1]}`);
+      await new Promise<void>((resolve) => (answer = resolve));
+      return json(route, accepted);
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    const step = (number: number) => page.locator(`[data-wizard-step="${number}"]`);
+    const next = page.locator("#wizard-next");
+    await next.click();
+    const name = page.locator("#wizard-name");
+    const address = page.locator("#wizard-slug");
+    await name.fill("Field guide PDF");
+
+    // A refusal is shown at its field, as after a click.
+    await address.fill("Field Guide");
+    await address.press("Enter");
+    await expect(page.locator("#wizard-slug-error")).toContainText("Web address may contain only");
+    await expect(address).toBeFocused();
+    await expect(step(2)).toBeVisible();
+    expect(calls).toEqual([]);
+    await address.fill("");
+
+    // A new line in a text area.
+    const description = page.locator("#wizard-description");
+    await description.fill("One");
+    await description.press("End");
+    await description.press("Enter");
+    await description.pressSequentially("Two");
+    await expect(description).toHaveValue("One\nTwo");
+    expect(calls).toEqual([]);
+
+    // Nothing more while the first is still being checked.
+    await name.press("Enter");
+    await expect(next).toBeDisabled();
+    await name.press("Enter");
+    await address.press("Enter");
+    await expect.poll(() => calls).toEqual(["POST /check"]);
+    await expect(step(2)).toBeVisible();
+    answer();
+    await expect(step(3)).toBeVisible();
+    expect(calls).toEqual(["POST /check"]);
+
+    // On the last step it chooses neither way of saving, not even through the
+    // form itself: the step has no field to press it in.
+    await page.locator("#wizard-price").fill("49.00");
+    for (const number of [4, 5]) {
+      await next.click();
+      await expect.poll(() => calls.length).toBe(number - 2);
+      answer();
+      await expect(step(number)).toBeVisible();
+    }
+    calls.length = 0;
+    await page.locator("#product-wizard-form").evaluate((form: HTMLFormElement) => {
+      form.requestSubmit();
+      const shown = form.querySelector<HTMLInputElement>("#wizard-name")!;
+      form.querySelector<HTMLElement>('[data-wizard-step="2"]')!.hidden = false;
+      shown.focus();
+    });
+    await page.keyboard.press("Enter");
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 200)));
+    expect(calls).toEqual([]);
+    await expect(step(5)).toBeVisible();
+    await expect(page.locator("#wizard-publish")).toBeEnabled();
   });
 
   test("an ordinary save lands on the draft it made", async ({ page }) => {

@@ -1805,7 +1805,9 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
             div .product-wizard-actions {
                 (Action::secondary("Back", ActionTarget::Delegated("pw-previous")).id("wizard-previous").hidden(true).render())
                 div .product-wizard-actions__buttons {
-                    (Action::primary("Continue", ActionTarget::Delegated("pw-next")).id("wizard-next").render())
+                    // The form's submit button, and the only one: Enter in a
+                    // field presses it, and never one of the two that save.
+                    (Action::primary("Continue", ActionTarget::Submit { form: None }).id("wizard-next").render())
                     (Action::secondary("Save draft", ActionTarget::Delegated("pw-submit")).id("wizard-save-draft").data("wizard-intent", "draft").hidden(true).render())
                     (Action::primary(if admin { "Create and publish" } else { "Submit for publication" }, ActionTarget::Delegated("pw-submit")).id("wizard-publish").data("wizard-intent", "publish").hidden(true).render())
                 }

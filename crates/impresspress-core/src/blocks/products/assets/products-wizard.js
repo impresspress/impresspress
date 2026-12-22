@@ -702,7 +702,7 @@ function initProductWizard(){productWizardTemplatePicked();productWizardShowStep
   if(window.__productWizardDelegated)return;
   window.__productWizardDelegated=true;
   document.addEventListener('submit',function(e){
-    if(e.target&&e.target.id==='product-wizard-form')e.preventDefault();
+    if(e.target&&e.target.id==='product-wizard-form'){e.preventDefault();productWizardNext()}
   });
   document.addEventListener('click',function(e){
     if(!(e.target instanceof Element))return;
@@ -714,7 +714,6 @@ function initProductWizard(){productWizardTemplatePicked();productWizardShowStep
     else if(action==='pw-add-component')addWizardComponent();
     else if(action==='pw-remove-row'){productWizardDirty=true;el.closest('.offer-row').remove()}
     else if(action==='pw-previous')productWizardPrevious();
-    else if(action==='pw-next')productWizardNext();
     else if(action==='pw-submit')submitProductWizard(el.getAttribute('data-wizard-intent'));
   });
   // Back to a wizard that finished, restored as it was left: start afresh.
