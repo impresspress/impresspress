@@ -692,6 +692,9 @@ crate::impresspress_feature_block! {
                     crate::blocks::router::ROUTER_BLOCK_ID,
                     user_roles::TABLE,
                 ),
+                // A ticket is assigned to an administrator: the tickets block
+                // reads who holds that role (`tickets::people::assignable`).
+                wafer_run::ResourceGrant::read("impresspress/tickets", user_roles::TABLE),
                 // Every block may upsert its own migration state into block_settings.
                 wafer_run::ResourceGrant::read_write("*", block_settings::TABLE),
                 // Every block's migration runner reads its own rows of the

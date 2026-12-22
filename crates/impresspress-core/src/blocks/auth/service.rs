@@ -314,6 +314,11 @@ pub fn auth_grants() -> Vec<wafer_block::types::ResourceGrant> {
             "impresspress/tickets",
             "wafer_run__auth__rate_limits",
         ),
+        // Tickets names people: who a ticket may be assigned to, who it is
+        // assigned to and who made each timeline entry
+        // (`tickets::people` → `repo::users::identities_by_id`, which reads
+        // no credential column). Read-only.
+        wafer_run::ResourceGrant::read("impresspress/tickets", "wafer_run__auth__users"),
         // auth-ui's login / signup / refresh handlers read the auth-policy
         // config vars declared by `auth::config` (owned by this block). These
         // are CONFIG resources (uppercase `WAFER_RUN__AUTH__*`), a different
