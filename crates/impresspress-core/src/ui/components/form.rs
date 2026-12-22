@@ -193,7 +193,7 @@ fn search_box(input: Markup) -> Markup {
 /// nothing to show, and an eye on a blank secret field reads as "reveal the
 /// stored value", which the field never holds. That rule keys off
 /// `:placeholder-shown`, so the input MUST carry a placeholder.
-pub fn reveal_toggle(target_id: &str, label: &str) -> Markup {
+fn reveal_toggle(target_id: &str, label: &str) -> Markup {
     html! {
         button type="button" .reveal-toggle
             aria-label=(label)
@@ -225,9 +225,10 @@ pub enum PasswordPurpose {
 
 /// The password field `id` (also its `name`) with its show/hide toggle
 /// ([`reveal_toggle`]: a toggle button whose eye / eye-off icon and
-/// `aria-pressed` follow the field). Every password field — the signed-out
-/// auth pages and the portal's Security page — is this one control, so
-/// `autocomplete`, `minlength` and the toggle cannot differ between them.
+/// `aria-pressed` follow the field). Every account password field — the
+/// signed-out auth pages and the portal's Security page — is this one control,
+/// so `autocomplete`, `minlength` and the toggle cannot differ between them. A
+/// stored secret that is not the reader's own password is a [`SecretInput`].
 ///
 /// `placeholder` must not be empty: the toggle hides itself while the field
 /// is empty by keying off `:placeholder-shown` (see [`reveal_toggle`]).
@@ -248,6 +249,51 @@ pub fn password_field(id: &str, placeholder: &str, purpose: PasswordPurpose) -> 
                 required
                 minlength=[minlength];
             (reveal_toggle(id, "Show password"))
+        }
+    }
+}
+
+/// The input for a secret the site stores (an API key, a webhook secret), with
+/// its show/hide toggle. Wherever a form draws a value it knows to be secret,
+/// it draws this control.
+///
+/// It always renders blank: the stored value never reaches the page, and
+/// `placeholder` is where a form says whether there is one. The toggle
+/// therefore shows what is being typed. `placeholder` must not be empty (see
+/// [`reveal_toggle`]).
+///
+/// `autocomplete="new-password"` keeps a browser from filling in the reader's
+/// saved login for this site. A form takes a non-empty value as a replacement,
+/// so a filled-in one would overwrite the stored secret on Save. `off` does not
+/// do it: browsers ignore `off` on password fields, by design, while
+/// `new-password` says that a saved password does not belong here. It does not
+/// stop a browser from offering to save what is typed; no hint does.
+pub struct SecretInput<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub placeholder: &'a str,
+    /// The toggle's constant name, such as "Show value".
+    pub reveal_label: &'a str,
+    /// The ids for `aria-describedby`.
+    pub describedby: Option<&'a str>,
+    pub required: bool,
+    /// Drawn with an error: marked invalid, and focused.
+    pub invalid: bool,
+}
+
+impl SecretInput<'_> {
+    pub fn render(&self) -> Markup {
+        html! {
+            div .value-reveal-wrapper {
+                input .form-input #(self.id) type="password" name=(self.name) value=""
+                    placeholder=(self.placeholder)
+                    autocomplete="new-password"
+                    required[self.required]
+                    aria-invalid=[self.invalid.then_some("true")]
+                    aria-describedby=[self.describedby]
+                    autofocus[self.invalid];
+                (reveal_toggle(self.id, self.reveal_label))
+            }
         }
     }
 }

@@ -257,15 +257,15 @@ fn create_variable_form(form: &CreateVarForm<'_>) -> Markup {
             div .form-group {
                 label .form-label .required[value_dropped] for="var-value" { "Value" }
                 @if masked {
-                    div .value-reveal-wrapper {
-                        input .form-input #var-value type="password" name="value" value=""
-                            placeholder="Value"
-                            required[value_dropped]
-                            aria-invalid=[value_error.map(|_| "true")]
-                            aria-describedby=[value_describedby]
-                            autofocus[value_error.is_some()];
-                        (components::reveal_toggle("var-value", "Show value"))
-                    }
+                    (components::SecretInput {
+                        id: "var-value",
+                        name: "value",
+                        placeholder: "Value",
+                        reveal_label: "Show value",
+                        describedby: value_describedby,
+                        required: value_dropped,
+                        invalid: value_error.is_some(),
+                    }.render())
                 } @else {
                     input .form-input type="text" #var-value name="value" value=(form.value)
                         placeholder="Value"
@@ -1077,20 +1077,17 @@ pub async fn handle_create_variable(
     let key = body.get("key").map(|s| s.as_str()).unwrap_or("");
     let value = body.get("value").map(|s| s.as_str()).unwrap_or("");
     let description = body.get("description").map(|s| s.as_str());
-    // The modal always posts an explicit value: a hidden `0`, which a checked
-    // box overrides with `1`. So an unticked box is the operator saying no, not
-    // a request that does not say, and the JSON API's rule by key for the
-    // latter does not come into it. A post without the field bypassed the form,
-    // and fails safe.
+    // Absent means sensitive, same as the JSON API. The modal always posts an
+    // explicit value (a hidden `0` that a checked box overrides with `1`), so
+    // "absent" here is a post that bypassed the form, and it fails safe.
     let sensitive = body
         .get("sensitive")
-        .map(|value| crate::config_vars::is_truthy(value))
-        .unwrap_or(true);
+        .map(|value| crate::config_vars::is_truthy(value));
 
     // Key rule, URL/SSRF validation (the SSR path previously had none),
     // audit-log write, and the create live in the shared ops layer.
     if let Err(refusal) =
-        ops::create_variable(ctx, msg, key, value, None, description, Some(sensitive)).await
+        ops::create_variable(ctx, msg, key, value, None, description, sensitive).await
     {
         // From the modal, a refusal about a field is the form again with the
         // sentence under that field, swapped over the form that was sent. A
@@ -1102,7 +1099,7 @@ pub async fn handle_create_variable(
                     key,
                     value,
                     description: description.unwrap_or_default(),
-                    sensitive,
+                    sensitive: sensitive.unwrap_or(ops::CREATE_SENSITIVE_UNSAID),
                     error: Some(error),
                 });
                 crate::http::ResponseBuilder::new()
@@ -1234,19 +1231,16 @@ fn edit_variable_form(form: &EditVarForm<'_>) -> Markup {
                 }
                 @if masked {
                     // Always blank, on open and after a refused save; the
-                    // placeholder says whether a value is stored. The toggle
-                    // shows what is being typed.
-                    div .value-reveal-wrapper {
-                        input .form-input #edit-value
-                            type="password"
-                            name="value"
-                            value=""
-                            placeholder=(masked_placeholder)
-                            aria-invalid=[form.error.map(|_| "true")]
-                            aria-describedby=[value_describedby]
-                            autofocus[form.error.is_some()];
-                        (components::reveal_toggle("edit-value", "Show value"))
-                    }
+                    // placeholder says whether a value is stored.
+                    (components::SecretInput {
+                        id: "edit-value",
+                        name: "value",
+                        placeholder: &masked_placeholder,
+                        reveal_label: "Show value",
+                        describedby: value_describedby,
+                        required: false,
+                        invalid: form.error.is_some(),
+                    }.render())
                     @if is_set {
                         p .form-hint {
                             "Leave blank to keep the stored value. Typing a new one replaces it."
@@ -3131,6 +3125,11 @@ mod unset_variable_tests {
             secret.contains(r#"type="password" name="value" value="""#),
             "{secret}"
         );
+        // A saved login filled in here would replace the secret on Save.
+        assert!(
+            secret.contains(r#"autocomplete="new-password""#),
+            "{secret}"
+        );
         assert!(secret.contains("Not configured"), "{secret}");
         assert!(!secret.contains("keep the stored value"), "{secret}");
 
@@ -4014,6 +4013,10 @@ mod create_form_tests {
             assert!(!html.contains("T0KEN"), "{body}: {html}");
             assert!(
                 html.contains(r#"id="var-value" type="password" name="value" value="""#),
+                "{body}: {html}"
+            );
+            assert!(
+                html.contains(r#"autocomplete="new-password""#),
                 "{body}: {html}"
             );
             assert!(html.contains("Type it again."), "{body}: {html}");

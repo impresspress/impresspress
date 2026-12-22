@@ -265,11 +265,11 @@ pub(super) async fn handle_create(
         body.value.as_deref().unwrap_or(""),
         body.name.as_deref(),
         body.description.as_deref(),
-        // Absent takes the default for the key
-        // (`config_vars::is_sensitive_by_default_when_created`), as a `PATCH`
-        // that creates the row does: plain for a key a block declares plain,
-        // sensitive for a secret's and for one nothing declares, whose caller
-        // is thereby protected without saying so.
+        // Absent means sensitive, for every key. A caller that does not say is
+        // protected; one that wants a plain-text variable says `false`. A
+        // `PATCH` that creates the row defaults by key instead: see
+        // `config_vars::is_sensitive_by_default_when_created` for why the two
+        // differ.
         body.sensitive,
     )
     .await
@@ -1859,8 +1859,7 @@ mod tests {
     }
 
     /// A create that asks to be masked needs a value as much as one whose key
-    /// is a secret's, and so does one that does not say, for a key nothing
-    /// declares.
+    /// is a secret's, and absent `sensitive` asks for it.
     #[tokio::test]
     async fn creating_an_empty_variable_marked_sensitive_is_refused() {
         use crate::{
@@ -2405,28 +2404,37 @@ mod create_tests {
         answers.try_into().expect("two answers")
     }
 
-    /// An absent `sensitive` means the same on both routes that can create a
-    /// row: what the key's declaration says, and sensitive when nothing
-    /// declares it.
+    /// The two routes that can create a row read an absent `sensitive`
+    /// differently: a `POST` protects every key, a `PATCH` goes by the key's
+    /// declaration and protects what nothing declares.
     #[tokio::test]
-    async fn an_absent_flag_takes_the_keys_default_on_both_routes() {
+    async fn an_absent_flag_is_sensitive_on_post_and_by_key_on_patch() {
         use crate::blocks::{admin::fixture_keys::SITE_MOTTO, email::MAILGUN_DOMAIN};
 
-        for (key, value, stored) in [
-            (MAILGUN_DOMAIN, "", Some(("", false))),
-            (
-                MAILGUN_DOMAIN,
-                "mg.example.com",
-                Some(("mg.example.com", false)),
-            ),
-            (SITE_MOTTO, "", None),
-            (SITE_MOTTO, "move fast", Some(("move fast", true))),
+        // The flag each route stores, `None` where it refuses.
+        for (key, value, on_post, on_patch) in [
+            (MAILGUN_DOMAIN, "", None, Some(false)),
+            (MAILGUN_DOMAIN, "mg.example.com", Some(true), Some(false)),
+            (SITE_MOTTO, "", None, None),
+            (SITE_MOTTO, "move fast", Some(true), Some(true)),
         ] {
             let body = serde_json::json!({ "key": key, "value": value });
+            let answers = post_and_patch(body).await;
+            for ((status, answer, row), flag) in answers.into_iter().zip([on_post, on_patch]) {
+                assert_eq!(status, if flag.is_some() { 200 } else { 400 }, "{answer}");
+                assert_eq!(row, flag.map(|flag| (value.to_string(), flag)), "{answer}");
+                if let Some(flag) = flag {
+                    let shown = if flag { ops::MASKED_VALUE } else { value };
+                    assert_eq!(answer["data"]["value"], shown, "{answer}");
+                }
+            }
+
+            // Saying `false` is the way to a plain row on either route.
+            let body = serde_json::json!({ "key": key, "value": value, "sensitive": false });
             for (status, answer, row) in post_and_patch(body).await {
-                assert_eq!(status, if stored.is_some() { 200 } else { 400 }, "{answer}");
-                let stored = stored.map(|(value, flag)| (value.to_string(), flag));
-                assert_eq!(row, stored, "{answer}");
+                assert_eq!(status, 200, "{answer}");
+                assert_eq!(row, Some((value.to_string(), false)), "{answer}");
+                assert_eq!(answer["data"]["value"], value, "{answer}");
             }
         }
     }
@@ -2441,24 +2449,26 @@ mod create_tests {
         };
 
         const OPT_OUT: &str = r#""sensitive": false"#;
-        for (body, reason, opt_out) in [
+        const UNSAID: &str = r#"No "sensitive" was sent, so"#;
+        for (body, reasons, opt_out) in [
             (
                 serde_json::json!({ "key": SITE_MOTTO, "value": "" }),
-                "No block declares",
+                [UNSAID, "No block declares"],
                 true,
             ),
             (
                 serde_json::json!({ "key": MAILGUN_DOMAIN, "value": "", "sensitive": true }),
-                "This request marks",
+                ["This request marks"; 2],
                 true,
             ),
             (
                 serde_json::json!({ "key": STRIPE_SECRET, "value": "" }),
-                "by its name or declaration",
+                ["by its name or declaration"; 2],
                 false,
             ),
         ] {
-            for (status, answer, row) in post_and_patch(body).await {
+            let answers = post_and_patch(body).await;
+            for ((status, answer, row), reason) in answers.into_iter().zip(reasons) {
                 assert_eq!((status, row), (400, None), "{answer}");
                 let message = answer["message"].as_str().expect("a message");
                 assert!(message.contains(reason), "{message}");
@@ -2466,6 +2476,14 @@ mod create_tests {
                 assert_eq!(message.contains(OPT_OUT), opt_out, "{message}");
             }
         }
+
+        // A key declared plain, which only the POST's default makes sensitive.
+        let body = serde_json::json!({ "key": MAILGUN_DOMAIN, "value": "" });
+        let [(status, answer, row), _] = post_and_patch(body).await;
+        assert_eq!((status, row), (400, None), "{answer}");
+        let message = answer["message"].as_str().expect("a message");
+        assert!(message.contains(UNSAID), "{message}");
+        assert!(message.contains(OPT_OUT), "{message}");
 
         // Emptying a stored one: the remedy it names works.
         let ctx = admin_ctx().await;

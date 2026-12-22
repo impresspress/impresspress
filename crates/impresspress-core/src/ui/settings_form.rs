@@ -27,7 +27,7 @@ use wafer_core::clients::config;
 use wafer_run::{context::Context, InputStream, Message, OutputStream, WaferError};
 pub use wafer_run::{ConfigVar, InputType};
 
-use super::components::{Action, ActionTarget, Card};
+use super::components::{Action, ActionTarget, Card, SecretInput};
 use crate::{
     blocks::admin::logs::audit_log,
     config_vars::is_truthy,
@@ -221,7 +221,14 @@ fn render_field(var: &ConfigVar, value: &str, controls: Option<&str>) -> Markup 
     let is_sensitive = is_sensitive_key(&var.key, var.is_sensitive() as i64);
     let has_value = !value.is_empty();
     let value = if is_sensitive { "" } else { value };
-    match var.input_type {
+    // A secret is typed into the secret input whatever widget its declaration
+    // names.
+    let input_type = if is_sensitive {
+        InputType::Password
+    } else {
+        var.input_type
+    };
+    match input_type {
         // A switch, not a bare 16px checkbox: `role="switch"` on the native
         // checkbox (so it still submits and still toggles on Space), drawn
         // as a track by `.form-switch__input`, inside a label whose whole
@@ -252,17 +259,15 @@ fn render_field(var: &ConfigVar, value: &str, controls: Option<&str>) -> Markup 
             html! {
                 div .form-group {
                     label .form-label for=(var.key) { (label) }
-                    // The field always renders blank (the secret never reaches
-                    // the page), so the toggle shows what the operator TYPES;
-                    // it stays hidden until there is something to show (see
-                    // `components::reveal_toggle`, which needs the placeholder).
-                    div .value-reveal-wrapper {
-                        input .form-input #(var.key) name=(var.key) type="password" value=(value)
-                            placeholder=(placeholder)
-                            autocomplete="off"
-                            aria-describedby=[hint_id];
-                        (super::components::reveal_toggle(&var.key, &format!("Show {label}")))
-                    }
+                    (SecretInput {
+                        id: &var.key,
+                        name: &var.key,
+                        placeholder: &placeholder,
+                        reveal_label: &format!("Show {label}"),
+                        describedby: hint_id,
+                        required: false,
+                        invalid: false,
+                    }.render())
                     (hint(var, hint_id))
                 }
             }
@@ -571,8 +576,8 @@ pub async fn save_settings(
     // Checked for EVERY allowlisted var, not only the ones the declaration
     // says are sensitive: the writer (`blocks::config::ConfigWrite::write`)
     // decides on the STORED row's flag, and a declared-plain row an operator
-    // flagged sensitive (the Variables edit modal, or a settings API write
-    // that says so) is one the declaration cannot see. Any
+    // flagged sensitive (the Variables edit modal, `handle_create`'s
+    // absent-means-sensitive default) is one the declaration cannot see. Any
     // mask that differs from the stored value is refused — a superset of the
     // writer's mask refusals, so none of them can come from inside the loop.
     //
@@ -846,6 +851,7 @@ mod tests {
         assert!(set.contains(r#"data-reveal-target="X__PW""#));
         // ... which CSS hides on an empty field, keyed off the placeholder.
         assert!(set.contains("placeholder="), "{set}");
+        assert!(set.contains(r#"autocomplete="new-password""#), "{set}");
 
         let empty = render_field(&v, "", None).into_string();
         assert!(empty.contains("Not configured"));
@@ -868,6 +874,9 @@ mod tests {
             !s.contains("shh-dont-tell"),
             "a `_SECRET`-suffixed key must be redacted regardless of input_type: {s}"
         );
+        // It is typed into the secret input too, not a plain text one.
+        assert!(s.contains(r#"type="password""#), "{s}");
+        assert!(s.contains(r#"autocomplete="new-password""#), "{s}");
     }
 
     #[test]
@@ -1377,8 +1386,8 @@ mod tests {
     /// (`blocks::config::ConfigWrite::write`) reads it from the stored row. The
     /// two diverge for a declared var that is neither `Password`,
     /// `auto_generate`, `_SECRET` nor `_KEY` but whose row an operator flagged
-    /// `sensitive = 1` — reachable from the Variables edit modal, and from a
-    /// settings API write that sends `"sensitive": true`. The pre-pass saw no
+    /// `sensitive = 1` — reachable from the Variables edit modal, and from
+    /// `handle_create`'s absent-means-sensitive default. The pre-pass saw no
     /// mask, the writer did, and the refusal landed mid-loop with every var
     /// ahead of it already written: the half-applied save the pre-pass exists
     /// to prevent, reported as a 500.

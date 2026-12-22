@@ -707,9 +707,7 @@ pub fn is_declared_key(key: &str) -> bool {
 }
 
 /// The `sensitive` flag to store for a NEWLY created row whose creator did not
-/// say: the one rule for an absent flag. It is the default behind
-/// `VariablePatch::into_new` (an update that creates the row, and
-/// `config.set`) and behind `admin::ops::create_variable`.
+/// say — the default behind `VariablePatch::into_new`.
 ///
 /// A declared key takes what its declaration implies
 /// ([`is_sensitive_for_storage`]): the build knows what the var is, so guessing
@@ -718,16 +716,26 @@ pub fn is_declared_key(key: &str) -> bool {
 /// one way — a masked value an admin can unmask is a nuisance, a published
 /// secret is not.
 ///
-/// So the same body gets the same row from `POST /b/admin/api/settings` and
-/// from a `PATCH /b/admin/api/settings/{key}` whose key has no row, and
-/// neither publishes an ad hoc key's value because its caller did not mention
-/// the flag.
+/// ## Two routes, two defaults
+///
+/// `POST /b/admin/api/settings` does not use this: there an absent flag means
+/// sensitive for EVERY key (`admin::ops::create_variable`). A caller creating a
+/// variable by hand may know something about the value that the declaration
+/// does not, and has a field to say so in; until it does, it is protected.
+///
+/// This is the default for a row an UPDATE creates. That caller is setting a
+/// value, not deciding about a row: `config.set` and every settings form come
+/// this way, and flagging each plain setting they save for the first time
+/// would mask it in Variables and leave it out of a seed bundle, with nobody
+/// having asked for either. For an ad hoc key the two
+/// routes agree, so `PATCH /b/admin/api/settings/WAFER_RUN_SHARED__MY_SERVICE_TOKEN`
+/// on a key with no row does not publish what a POST of it protects.
 ///
 /// ## The cost, weighed and accepted
 ///
 /// A sensitive row is not exportable (`dev::data_snapshot::variable_is_exportable`
 /// requires a clean `0`), so ad hoc keys default to being left out of a seed
-/// bundle. Protection wins over exportability: the export filter is
+/// bundle. Parity with POST wins over exportability: the export filter is
 /// deliberately fail-closed, publishing an unknown value into a bundle that
 /// travels to another deployment is the irreversible mistake, and an operator
 /// who wants an ad hoc row to travel can clear its sensitive flag in the admin
@@ -735,7 +743,10 @@ pub fn is_declared_key(key: &str) -> bool {
 /// looking for. What the export must NOT do is drop such rows in silence, so it
 /// logs each one it leaves behind.
 ///
-/// A declared plain key is stored unflagged, so its row does travel.
+/// This is also narrower than it looks: POST has defaulted to sensitive since
+/// before this rule existed, so ad hoc rows created through the admin UI were
+/// already non-exportable. Only the PUT-created ones change, and they change to
+/// match.
 pub fn is_sensitive_by_default_when_created(key: &str) -> bool {
     is_sensitive_for_storage(key) || !is_declared_key(key)
 }

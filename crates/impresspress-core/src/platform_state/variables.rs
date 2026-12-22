@@ -235,9 +235,9 @@ impl VariablePatch {
     /// which protects an undeclared ad hoc key, because `false` here was a real
     /// hole: `admin::ops::update_variable` builds a patch that never sets
     /// `sensitive`, so a `PATCH /b/admin/api/settings/WAFER_RUN_SHARED__MY_SERVICE_TOKEN` on a key
-    /// with no row stored it unflagged and the next GET published it. A POST of
-    /// the same key takes the same default (`admin::ops::create_variable`).
-    /// `NewVariable::into_row` could not save it either: that
+    /// with no row stored it unflagged and the next GET published it — while the
+    /// same key through POST was protected by `handle_create`'s "absent means
+    /// sensitive" rule. `NewVariable::into_row` could not save it either: that
     /// funnel raises for the declared set and the `_SECRET`/`_KEY` suffix, and
     /// an ad hoc key is neither.
     ///
@@ -2596,8 +2596,9 @@ mod tests {
         );
         // `sensitive` is the one field that does NOT take the column default:
         // `SITE_TAGLINE` is an ad hoc key no `ConfigVar` declares, so
-        // `into_new` protects it rather than publishing it, as a POST
-        // of the same key does.
+        // `into_new` protects it rather than publishing it. Matches what a
+        // POST of the same key through `handle_create` (absent means
+        // sensitive) has always produced.
         assert!(
             created.sensitive,
             "an undeclared key created without an explicit flag is protected"
