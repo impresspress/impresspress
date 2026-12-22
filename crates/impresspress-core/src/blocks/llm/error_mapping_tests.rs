@@ -145,7 +145,7 @@ async fn provider_list_denial_is_403() {
 }
 
 /// Every provider write reloads the router from the providers table. That
-/// reload's refused read is a 403 at all five of its call sites — not a 500
+/// reload's refused read is a 403 at all four of its call sites — not a 500
 /// from an error flattened to a `String`, after the write had landed.
 #[tokio::test]
 async fn a_refused_reload_read_is_403_on_every_provider_write() {
@@ -183,22 +183,6 @@ async fn a_refused_reload_read_is_403_on_every_provider_write() {
         &mut misses,
         api(
             &denied(&ctx, list()),
-            admin_msg(
-                "create",
-                &format!("/b/llm/api/providers/{id}/discover-models"),
-            ),
-            "",
-        )
-        .await,
-        "discover-models (the reload before discovery)",
-    )
-    .await;
-
-    let (ctx, id) = with_a_provider().await;
-    expect_wrap_denial(
-        &mut misses,
-        api(
-            &denied(&ctx, list()).after_passing(1),
             admin_msg(
                 "create",
                 &format!("/b/llm/api/providers/{id}/discover-models"),

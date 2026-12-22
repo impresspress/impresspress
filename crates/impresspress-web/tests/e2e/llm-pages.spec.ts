@@ -1,3 +1,5 @@
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { expect, request as playwrightRequest, test, type Page } from '@playwright/test';
 import { ADMIN_STATE_PATH, adminBearer, loginAsAdmin } from './fixtures/auth';
 import { WIDTHS, isWrong, layout } from './fixtures/layout';
@@ -8,8 +10,10 @@ import { answerConfirm } from './fixtures/confirm';
  * The LLM block's admin pages, driven in a browser against the real server.
  *
  * - Providers: the list is the page; Add provider and each row's Edit open a
- *   native `<dialog>` with the form, the save reloads the page, and Delete is
- *   a labelled icon.
+ *   native `<dialog>` with the form, every write re-renders the list and is
+ *   confirmed by a toast, a refused key variable is an error at its field,
+ *   and Delete is a labelled icon. Discover asks a model list served by this
+ *   spec, which the app reaches on localhost.
  * - Models: with no model listed, the empty state leads to Providers.
  * - Chat: every control has a name, and at 390px the page shows one pane at
  *   a time — the thread list, or a conversation with the model picker above
@@ -28,8 +32,27 @@ import { answerConfirm } from './fixtures/confirm';
 
 test.use({ storageState: ADMIN_STATE_PATH });
 
+const toast = (page: Page, text: string) =>
+  page.locator('#toast-container .toast', { hasText: text });
+
 test.describe.serial('LLM providers and models', () => {
   const name = `e2e-provider-${Date.now().toString(36)}`;
+  let provider: Server;
+  let providerStatus = 200;
+  let endpoint: string;
+
+  test.beforeAll(async () => {
+    provider = createServer((_req, res) => {
+      res.writeHead(providerStatus, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'found-a' }, { id: 'found-b' }] }));
+    });
+    await new Promise<void>((done) => provider.listen(0, 'localhost', done));
+    endpoint = `http://localhost:${(provider.address() as AddressInfo).port}/v1`;
+  });
+
+  test.afterAll(async () => {
+    await new Promise((done) => provider.close(done));
+  });
 
   test('with no model listed, the models page leads to Providers', async ({ page }) => {
     await loginAsAdmin(page);
@@ -57,15 +80,44 @@ test.describe.serial('LLM providers and models', () => {
     await page.getByRole('button', { name: 'Add provider' }).first().click();
     await expect(dialog).toBeVisible();
     await dialog.getByLabel('Name').fill(name);
-    await dialog.getByLabel('Endpoint').fill('https://llm.example.com/v1');
-    const reloaded = page.waitForEvent('load');
-    await dialog.getByRole('button', { name: 'Add provider' }).click();
-    await reloaded;
+    await dialog.getByLabel('Protocol').selectOption({ label: 'OpenAI-compatible' });
+    await dialog.getByLabel('Endpoint').fill(endpoint);
 
+    // A variable the chat may not read is refused where it was typed.
+    await dialog.getByLabel('Key variable').fill('OPENAI_KEY');
+    await dialog.getByRole('button', { name: 'Add provider' }).click();
+    await expect(dialog.getByRole('alert')).toContainText('IMPRESSPRESS__LLM__');
+    await expect(dialog.getByLabel('Name')).toHaveValue(name);
+    await dialog.getByLabel('Key variable').fill('');
+
+    await dialog.getByRole('button', { name: 'Add provider' }).click();
+    await expect(toast(page, `Provider "${name}" added`)).toBeVisible();
     await expect(dialog).toBeHidden();
     const row = page.locator('tr', { hasText: name });
     await expect(row).toBeVisible();
     await expect(row).toContainText('None yet');
+    await expect(row).toContainText('OpenAI-compatible');
+  });
+
+  test('Discover reports what the provider answered, and why it did not', async ({ page }) => {
+    await loginAsAdmin(page);
+    await page.goto('/b/llm/providers');
+    const discover = async () => {
+      await page.getByRole('button', { name: `Discover models for ${name}` }).click();
+      await answerConfirm(page, 'Discover models', 'confirm');
+    };
+    await discover();
+    await expect(toast(page, `${name}: 2 models found`)).toBeVisible();
+    await expect(page.locator('tr', { hasText: name })).toContainText('found-a, found-b');
+
+    // Asked again although it has models: the same list is "no change".
+    await discover();
+    await expect(toast(page, `${name}: 2 models found, no change`)).toBeVisible();
+
+    providerStatus = 500;
+    await discover();
+    await expect(toast(page, `The provider at ${endpoint} answered 500`)).toBeVisible();
+    providerStatus = 200;
   });
 
   test('Edit opens the row’s own modal, filled in, and saves through it', async ({ page }) => {
@@ -76,13 +128,13 @@ test.describe.serial('LLM providers and models', () => {
     const dialog = page.getByRole('dialog', { name: `Edit ${name}` });
     await expect(dialog).toBeVisible();
     await expect(dialog.getByLabel('Name')).toHaveValue(name);
-    await expect(dialog.getByLabel('Endpoint')).toHaveValue('https://llm.example.com/v1');
+    await expect(dialog.getByLabel('Endpoint')).toHaveValue(endpoint);
     await expect(dialog.getByLabel('Enabled')).toBeChecked();
 
     await dialog.getByLabel('Models').fill('e2e-model-a, e2e-model-b');
-    const reloaded = page.waitForEvent('load');
     await dialog.getByRole('button', { name: 'Save changes' }).click();
-    await reloaded;
+    await expect(toast(page, `Provider "${name}" saved`)).toBeVisible();
+    await expect(dialog).toBeHidden();
 
     const row = page.locator('tr', { hasText: name });
     await expect(row).toContainText('e2e-model-a, e2e-model-b');
@@ -94,6 +146,8 @@ test.describe.serial('LLM providers and models', () => {
     await expect(model).toBeVisible();
     await expect(model.locator('td[data-label="Status"] .badge')).toBeVisible();
     await expect(model).not.toContainText('{');
+    // The provider hosts it, so there is nothing here to load.
+    await expect(page.getByRole('button', { name: 'Load e2e-model-a' })).toHaveCount(0);
   });
 
   test.describe('on a phone', () => {
@@ -110,16 +164,22 @@ test.describe.serial('LLM providers and models', () => {
         expect(box!.width, label).toBeGreaterThan(43.5);
         expect(box!.height, label).toBeGreaterThan(43.5);
       }
+      // The actions sit under the provider's details, not beside them.
+      const card = page.locator('tr', { hasText: name });
+      const details = await card.locator('td').first().boundingBox();
+      const discover = await page
+        .getByRole('button', { name: `Discover models for ${name}` })
+        .boundingBox();
+      expect(discover!.y).toBeGreaterThanOrEqual(details!.y + details!.height);
     });
   });
 
   test('Delete is a labelled icon, confirmed, and the row goes', async ({ page }) => {
     await loginAsAdmin(page);
     await page.goto('/b/llm/providers');
-    const reloaded = page.waitForEvent('load');
     await page.getByRole('button', { name: `Delete ${name}` }).click();
     await answerConfirm(page, 'Delete provider', 'confirm', `Delete provider "${name}"?`);
-    await reloaded;
+    await expect(toast(page, 'Provider deleted')).toBeVisible();
     await expect(page.locator('tr', { hasText: name })).toHaveCount(0);
   });
 });

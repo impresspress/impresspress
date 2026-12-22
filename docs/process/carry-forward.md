@@ -577,15 +577,6 @@ compile in that test is resource-hungry, and the runner was under load.
   `cfg(target_arch = "wasm32")` in `impresspress-core` is therefore never
   compiled by anything; it documents, it does not gate. The executable wasm32
   lane is `impresspress-cloudflare`.
-- **`LlmError` is `#[non_exhaustive]` upstream**, so any match on it needs a
-  wildcard. `routes/providers.rs::llm_error_response` puts the wildcard on the
-  *sanitizing* arm deliberately — an error shape this repo has not classified
-  is not one to echo to a client.
-- **`wafer_core::interfaces::llm::handler::llm_error_to_block_error` is
-  private upstream.** #44 mirrors its arms in
-  `blocks/llm/routes/providers.rs` because the feature block's admin HTTP
-  surface needs the same mapping. Making it `pub` upstream would delete the
-  copy; worth a small wafer-run PR.
 - **Phase 5 (UI):** the llm providers admin page (`blocks/llm/ui.rs`) renders
   a create form and per-row discover/delete buttons unconditionally. On a
   runtime with a `NoopProviderAdmin` those now answer 501 instead of a silent

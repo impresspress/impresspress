@@ -18,10 +18,9 @@
 //!
 //! [`NoopProviderAdmin`]: crate::blocks::llm::provider_admin::NoopProviderAdmin
 
-use wafer_core::{
-    clients::{config, database as db},
-    interfaces::llm::service::LlmError,
-};
+use std::collections::BTreeSet;
+
+use wafer_core::clients::{config, database as db};
 use wafer_run::{context::Context, ErrorCode, InputStream, Message, OutputStream, WaferError};
 
 use crate::{
@@ -32,14 +31,15 @@ use crate::{
                 CreateProviderRequest, DiscoveredModelsResponse, ProviderDeleteResponse,
                 ProviderListResponse, ProviderView, UpdateProviderRequest,
             },
-            provider_admin::ProviderAdmin,
+            provider_admin::{DiscoveryError, ProviderAdmin},
             providers::config::ProviderConfig,
             schema::{config_to_row, models_row, row_to_config, TABLE as PROVIDERS_TABLE},
+            ui::{self, AfterWrite, ProviderForm},
             LlmBlock,
         },
     },
     db_read::{self, Bound},
-    http::{err_bad_request, err_internal, ok_json},
+    http::{err_bad_request, err_internal, err_unavailable, ok_json},
 };
 
 /// Refuse, before any database work, when this runtime's provider router
@@ -60,48 +60,75 @@ fn require_provider_management(block: &LlmBlock) -> Result<(), OutputStream> {
     )))
 }
 
-/// Render an [`LlmError`] from the provider-admin surface as the response its
-/// cause deserves.
+/// What a failed discovery answers: the cause, in terms of what the operator
+/// configured.
 ///
-/// Mirrors `wafer_core::interfaces::llm::handler::llm_error_to_block_error`,
-/// which maps the same enum for the *service block's* wire and is private to
-/// that module (it is a candidate to make public upstream). The classified
-/// arms agree deliberately; the difference is what happens to the two
-/// internal ones, which go through [`err_internal`] so the cause is logged
-/// with a correlation id and the client gets the sanitized message instead of
-/// a provider's raw transport text.
-///
-/// `context` is the fixed log label for those arms — no interpolated error
-/// text, per [`err_internal`]'s contract.
-///
-/// The classified arms render `e` through `Display`. `discover_models` used
-/// to hand `format!("{e:?}")` to `err_internal`, which put a Rust enum
-/// spelling into a log line and answered 500 for every one of them —
-/// including `NotSupported`, which is a 501, and `Unauthorized`, which is the
-/// admin's own provider credential being wrong.
-fn llm_error_response(context: &str, e: LlmError) -> OutputStream {
-    let code = match &e {
-        LlmError::NotSupported => ErrorCode::Unimplemented,
-        LlmError::InvalidRequest(_) => ErrorCode::InvalidArgument,
-        LlmError::ModelNotFound(_) => ErrorCode::NotFound,
-        LlmError::RateLimited => ErrorCode::Unavailable,
-        LlmError::Unauthorized => ErrorCode::Unauthenticated,
-        LlmError::Cancelled => ErrorCode::Cancelled,
-        // The engine cannot take the request now (no page runs it, or none
-        // holds the model). The message is written for the caller — that is
-        // the variant's contract — so it is the whole answer, as on the
-        // service block's own wire.
-        LlmError::EngineUnavailable(message) => {
-            return OutputStream::error(WaferError::new(ErrorCode::Unavailable, message.clone()))
+/// The provider being unable to answer (no connection, a 429, a 5xx) is a 503,
+/// as it is on the chat route (`routes::chat::chat_service_failed`). A provider
+/// that answered and refused is a 400 about this provider's settings; its 401
+/// is not passed on as one, which would read as the operator's own session
+/// having expired. The provider's transport text and error body can name
+/// hosts and accounts, so they are logged and never part of the message; the
+/// endpoint in it is the one the operator typed.
+fn discovery_error_response(cfg: &ProviderConfig, error: DiscoveryError) -> OutputStream {
+    tracing::warn!(provider = %cfg.name, error = %error, "model discovery failed");
+    let endpoint = &cfg.endpoint;
+    match error {
+        DiscoveryError::NotSupported => OutputStream::error(WaferError::new(
+            ErrorCode::Unimplemented,
+            format!(
+                "Discover is not available for the {} protocol: list the models in the \
+                 provider's Models field",
+                cfg.protocol.label()
+            ),
+        )),
+        DiscoveryError::EndpointRefused(reason) => {
+            err_bad_request(&format!("invalid `endpoint`: {reason}"))
         }
-        // `BackendError` and `Network` carry a provider's own transport text,
-        // which is deployment topology and must not reach the client. The
-        // wildcard is required — `LlmError` is `#[non_exhaustive]` upstream —
-        // and lands on the sanitizing arm deliberately: an error shape this
-        // repo has not classified yet is not one to echo.
-        _ => return err_internal(context, e),
+        DiscoveryError::Unreachable(_) => err_unavailable(&format!(
+            "Could not reach {endpoint}. Check the endpoint, and that the server is running."
+        )),
+        DiscoveryError::Status {
+            status: status @ (401 | 403),
+            ..
+        } => {
+            let key = match (&cfg.key_var, &cfg.api_key) {
+                (Some(var), Some(_)) => format!("check the API key in {var}"),
+                (Some(var), None) => format!("no API key was sent, because {var} has no value"),
+                (None, _) => "it needs an API key, and no key variable is set".to_string(),
+            };
+            err_bad_request(&format!(
+                "{endpoint} did not authorise the request ({status}): {key}"
+            ))
+        }
+        DiscoveryError::Status { status, .. } if status == 429 || status >= 500 => {
+            err_unavailable(&format!("The provider at {endpoint} answered {status}"))
+        }
+        DiscoveryError::Status { status, .. } => err_bad_request(&format!(
+            "{endpoint} answered {status} to a request for its models. Check that the endpoint \
+             is the API's base URL."
+        )),
+        DiscoveryError::NotAModelList(_) => err_bad_request(&format!(
+            "{endpoint} did not answer with a model list. Check that the endpoint is the API's \
+             base URL."
+        )),
+    }
+}
+
+/// What a discovery run found, next to the list the provider `had`.
+fn discovery_summary(name: &str, had: &[String], found: &[String]) -> String {
+    let count = match found.len() {
+        0 => "no models found".to_string(),
+        1 => "1 model found".to_string(),
+        n => format!("{n} models found"),
     };
-    OutputStream::error(WaferError::new(code, e.to_string()))
+    let ids = |list: &[String]| list.iter().cloned().collect::<BTreeSet<_>>();
+    let change = if ids(had) == ids(found) {
+        ", no change"
+    } else {
+        ""
+    };
+    format!("{name}: {count}{change}")
 }
 
 /// Reload all enabled providers from the DB and push the snapshot into the
@@ -191,8 +218,9 @@ pub(in crate::blocks::llm) async fn reload_provider_service(
 /// A read that fails is returned: a refused read says nothing about whether
 /// a key exists, so the caller must not run the provider without one.
 /// [`reload_provider_service`] leaves that provider out; create, and an update
-/// naming `key_var`, refuse the write up front through
-/// [`check_key_var_readable`].
+/// changing `key_var`, refuse the write up front through
+/// [`check_key_var_readable`], and [`discover_models`] refuses to ask the
+/// provider.
 async fn resolve_provider_key(
     ctx: &dyn Context,
     cfg: &mut ProviderConfig,
@@ -217,15 +245,53 @@ async fn resolve_provider_key(
 /// Refuse to store a provider whose `key_var` this block cannot read.
 ///
 /// Checked before the row is written — on every create, and on an update
-/// whose body names `key_var` — so an admin who names a variable the block
+/// that changes `key_var` — so an admin who names a variable the block
 /// holds no grant for (another block's `*_SECRET_KEY`, say) is told so on the
 /// save and nothing is stored. The value itself is discarded; the
 /// reload resolves it.
-async fn check_key_var_readable(ctx: &dyn Context, cfg: &ProviderConfig) -> Result<(), WaferError> {
-    match cfg.key_var.as_deref() {
-        Some(var) => config::get_optional(ctx, var).await.map(|_| ()),
-        None => Ok(()),
+///
+/// A denied read is answered with the naming rule. From the page's form
+/// (`form_id` is the provider being edited, `None` for the create form) that
+/// is the form again with the sentence under its field; an API caller gets
+/// the 403.
+async fn check_key_var_readable(
+    ctx: &dyn Context,
+    msg: &Message,
+    form_id: Option<&str>,
+    cfg: &ProviderConfig,
+) -> Result<(), OutputStream> {
+    let Some(var) = cfg.key_var.as_deref() else {
+        return Ok(());
+    };
+    match config::get_optional(ctx, var).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.code == ErrorCode::PermissionDenied => {
+            tracing::warn!(error = %e, "provider key_var refused");
+            let refusal = key_var_refusal(var);
+            Err(if crate::ui::is_htmx(msg) {
+                ui::refused_provider_form(ProviderForm {
+                    id: form_id,
+                    cfg: Some(cfg),
+                    key_var_error: Some(&refusal),
+                })
+            } else {
+                OutputStream::error(WaferError::new(ErrorCode::PermissionDenied, refusal))
+            })
+        }
+        Err(e) => Err(crud::db_error_internal(
+            e,
+            "Failed to read the provider's key_var",
+        )),
     }
+}
+
+/// Why `var` cannot be a provider's key variable: the caller's own input and
+/// the rule, nothing about which grant is missing.
+fn key_var_refusal(var: &str) -> String {
+    format!(
+        "{var} is not a variable the chat may read. Use one whose name starts with {}",
+        ui::key_var_prefix()
+    )
 }
 
 /// `GET /b/llm/api/providers` — list all rows. Admin-only.
@@ -373,7 +439,9 @@ fn check_max_tokens_field(cfg: &ProviderConfig) -> Result<(), String> {
 /// `key_var`, `models`, `enabled` are optional. Admin-only.
 ///
 /// Accepts the admin page's Add provider form body as well as JSON — see
-/// [`parse_provider_body`].
+/// [`parse_provider_body`]. An htmx request is answered with the re-rendered
+/// page body and a toast, an API caller with the provider as JSON; update,
+/// delete and discover split the same way.
 pub(in crate::blocks::llm) async fn create_provider(
     block: &LlmBlock,
     ctx: &dyn Context,
@@ -425,8 +493,8 @@ pub(in crate::blocks::llm) async fn create_provider(
         return err_bad_request(&e);
     }
 
-    if let Err(e) = check_key_var_readable(ctx, &cfg).await {
-        return crud::db_error_internal(e, "Failed to read the provider's key_var");
+    if let Err(refusal) = check_key_var_readable(ctx, msg, None, &cfg).await {
+        return refusal;
     }
 
     let mut data = config_to_row(&cfg);
@@ -449,6 +517,16 @@ pub(in crate::blocks::llm) async fn create_provider(
         return crud::db_error_internal(e, "reload_provider_service failed");
     }
 
+    if crate::ui::is_htmx(msg) {
+        let done = format!("Provider \"{}\" added", cfg.name);
+        return ui::providers_page_after_write(
+            block,
+            ctx,
+            msg,
+            AfterWrite::saved(&done, &cfg.name, ui::ADD_PROVIDER_MODAL_ID),
+        )
+        .await;
+    }
     ok_json(&ProviderView::from_config(&record.id, &cfg))
 }
 
@@ -495,6 +573,7 @@ pub(in crate::blocks::llm) async fn update_provider(
         Ok(c) => c,
         Err(e) => return err_internal("Stored provider row invalid", e),
     };
+    let was_enabled = cfg.enabled;
 
     if let Some(n) = body.name.filter(|s| !s.is_empty()) {
         cfg.name = n;
@@ -548,8 +627,8 @@ pub(in crate::blocks::llm) async fn update_provider(
     // a 403 on every edit. The reload leaves such a row out whatever this
     // patch sets.
     if changes_key_var {
-        if let Err(e) = check_key_var_readable(ctx, &cfg).await {
-            return crud::db_error_internal(e, "Failed to read the provider's key_var");
+        if let Err(refusal) = check_key_var_readable(ctx, msg, Some(&id), &cfg).await {
+            return refusal;
         }
     }
 
@@ -571,14 +650,29 @@ pub(in crate::blocks::llm) async fn update_provider(
         return crud::db_error_internal(e, "reload_provider_service failed");
     }
 
+    if crate::ui::is_htmx(msg) {
+        let what = match (was_enabled, cfg.enabled) {
+            (true, false) => "disabled",
+            (false, true) => "enabled",
+            _ => "saved",
+        };
+        let done = format!("Provider \"{}\" {what}", cfg.name);
+        return ui::providers_page_after_write(
+            block,
+            ctx,
+            msg,
+            AfterWrite::saved(&done, &cfg.name, &ui::edit_modal_id(&id)),
+        )
+        .await;
+    }
     ok_json(&ProviderView::from_config(&record.id, &cfg))
 }
 
 /// `DELETE /b/llm/api/providers/:id` — remove. Admin-only.
 ///
-/// The providers table's Delete button reloads the page on a 2xx and swaps
-/// nothing, so an `HX-Request` gets an empty HTML body while an API caller
-/// gets the JSON receipt.
+/// The providers table's Delete button gets the page re-rendered, so
+/// deleting the last provider lands on the empty state; an API caller gets
+/// the JSON receipt.
 pub(in crate::blocks::llm) async fn delete_provider(
     block: &LlmBlock,
     ctx: &dyn Context,
@@ -601,14 +695,23 @@ pub(in crate::blocks::llm) async fn delete_provider(
     }
 
     if crate::ui::is_htmx(msg) {
-        return crate::ui::html_response(maud::html! {});
+        return ui::providers_page_after_write(
+            block,
+            ctx,
+            msg,
+            AfterWrite::done("Provider deleted"),
+        )
+        .await;
     }
     ok_json(&ProviderDeleteResponse { deleted: true })
 }
 
-/// `POST /b/llm/api/providers/:id/discover-models` — call the provider's
-/// `/v1/models` endpoint, persist the discovered list back to the row, and
-/// return the new model list. Admin-only.
+/// `POST /b/llm/api/providers/:id/discover-models` — ask the provider for its
+/// models, store the answer as the row's list in place of the one it held, and
+/// return it. Admin-only.
+///
+/// The provider asked is the stored row, not the live router's copy, so a
+/// disabled provider can be asked before it is enabled.
 ///
 /// The write is a one-column write (`models`, via [`models_row`]) and
 /// not a re-encode of the row this handler read: the provider's HTTP endpoint
@@ -630,8 +733,6 @@ pub(in crate::blocks::llm) async fn discover_models(
         Err(response) => return response,
     };
 
-    // Resolve the provider name from the row — discover_models is keyed by
-    // provider name (== ProviderConfig::name), not by row id.
     let existing = match db::get(ctx, PROVIDERS_TABLE, &id).await {
         Ok(r) => r,
         Err(e) => return crud::db_error(e, "Provider not found", "Database error"),
@@ -641,21 +742,25 @@ pub(in crate::blocks::llm) async fn discover_models(
         Err(e) => return err_internal("Stored provider row invalid", e),
     };
 
-    // Make sure the in-memory service knows about this provider — discover
-    // looks up by name, and the service may be empty if the process just
-    // started or the row is disabled (and so was excluded from the last
-    // configure call).
-    if let Err(e) = reload_provider_service(ctx, block.provider_admin.as_ref()).await {
-        return crud::db_error_internal(e, "reload_provider_service failed");
+    if let Err(e) = resolve_provider_key(ctx, &mut cfg).await {
+        return match (e.code, cfg.key_var.as_deref()) {
+            (ErrorCode::PermissionDenied, Some(var)) => {
+                tracing::warn!(error = %e, "provider key_var refused");
+                OutputStream::error(WaferError::new(
+                    ErrorCode::PermissionDenied,
+                    key_var_refusal(var),
+                ))
+            }
+            _ => crud::db_error_internal(e, "Failed to read the provider's key_var"),
+        };
     }
 
-    let models = match block.provider_admin.discover_models(&cfg.name).await {
-        Ok(m) => m,
-        Err(e) => return llm_error_response("discover_models failed", e),
+    let models: Vec<String> = match block.provider_admin.discover_models(&cfg).await {
+        Ok(found) => found.into_iter().map(|m| m.model_id).collect(),
+        Err(e) => return discovery_error_response(&cfg, e),
     };
-    cfg.models = models.into_iter().map(|m| m.model_id).collect();
 
-    let mut data = models_row(&cfg.models);
+    let mut data = models_row(&models);
     crate::util::stamp_updated(&mut data);
     if let Err(e) = db::update(ctx, PROVIDERS_TABLE, &id, data).await {
         return crud::db_error(e, "Provider not found", "Database error");
@@ -665,13 +770,23 @@ pub(in crate::blocks::llm) async fn discover_models(
         return crud::db_error_internal(e, "reload_provider_service failed");
     }
 
-    ok_json(&DiscoveredModelsResponse { models: cfg.models })
+    if crate::ui::is_htmx(msg) {
+        let done = discovery_summary(&cfg.name, &cfg.models, &models);
+        let after = if models.is_empty() {
+            AfterWrite::warning(&done)
+        } else {
+            AfterWrite::done(&done)
+        };
+        return ui::providers_page_after_write(block, ctx, msg, after).await;
+    }
+    ok_json(&DiscoveredModelsResponse { models })
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use wafer_core::interfaces::llm::service::LlmError;
     use wafer_run::{streams::output::TerminalNotResponse, ErrorCode};
 
     use super::*;
@@ -1024,6 +1139,18 @@ mod tests {
         )
     }
 
+    /// The 403 an API caller gets for a `key_var` the block may not read: the
+    /// rule for the name, none of the denial's own text.
+    fn key_var_refused(var: &str) -> serde_json::Value {
+        serde_json::json!({
+            "error": "PermissionDenied",
+            "message": format!(
+                "{var} is not a variable the chat may read. Use one whose name starts with \
+                 IMPRESSPRESS__LLM__"
+            ),
+        })
+    }
+
     /// Every provider row stored, as `(name, key_var)`.
     async fn stored_key_vars(ctx: &TestContext) -> Vec<(String, Option<String>)> {
         db_read::list_bounded(ctx, PROVIDERS_TABLE, vec![], Bound::Curated("test"))
@@ -1058,7 +1185,7 @@ mod tests {
         .await;
         assert_eq!(
             crate::test_support::output_http_json(out).await,
-            serde_json::json!({ "error": "PermissionDenied", "message": "Access denied" }),
+            key_var_refused(UNREADABLE_VAR),
         );
         assert_eq!(stored_key_vars(&ctx).await, vec![]);
         assert!(admin.providers_snapshot().is_empty());
@@ -1094,7 +1221,7 @@ mod tests {
         .await;
         assert_eq!(
             crate::test_support::output_http_json(out).await,
-            serde_json::json!({ "error": "PermissionDenied", "message": "Access denied" }),
+            key_var_refused(UNREADABLE_VAR),
         );
         assert_eq!(
             stored_key_vars(&ctx).await,
@@ -1272,7 +1399,7 @@ mod tests {
         .await;
         assert_eq!(
             crate::test_support::output_http_json(out).await,
-            serde_json::json!({ "error": "PermissionDenied", "message": "Access denied" }),
+            key_var_refused(UNREADABLE_VAR),
         );
         assert_eq!(
             stored_key_vars(&ctx).await,
@@ -1664,8 +1791,8 @@ mod tests {
 
         async fn discover_models(
             &self,
-            provider_name: &str,
-        ) -> Result<Vec<wafer_core::interfaces::llm::service::ModelInfo>, LlmError> {
+            provider: &ProviderConfig,
+        ) -> Result<Vec<wafer_core::interfaces::llm::service::ModelInfo>, DiscoveryError> {
             let ctx = self
                 .ctx
                 .lock()
@@ -1682,7 +1809,7 @@ mod tests {
                 .await
                 .expect("concurrent key_var edit");
             Ok(vec![wafer_core::interfaces::llm::service::ModelInfo::new(
-                provider_name,
+                &provider.name,
                 "gpt-4o",
                 "GPT-4o",
             )])
@@ -2235,6 +2362,7 @@ mod inert_router_tests {
 mod discovery_error_shape_tests {
     use std::sync::Arc;
 
+    use wafer_core::interfaces::llm::service::LlmError;
     use wafer_run::{streams::output::TerminalNotResponse, ErrorCode};
 
     use super::*;
@@ -2242,15 +2370,16 @@ mod discovery_error_shape_tests {
         blocks::llm::{
             providers::config::ProviderProtocol,
             routes::test_support::{admin_msg, routed},
-            LlmBlock,
+            LlmBlock, EXAMPLE_KEY_VAR,
         },
         test_support::TestContext,
     };
 
+    const ENDPOINT: &str = "https://api.openai.com/v1";
+
     /// A router that manages providers and whose discovery fails with a
-    /// scripted [`LlmError`]. `RecordingProviderAdmin` always succeeds, so
-    /// nothing in the tree could reach `discover_models`'s error arm before.
-    struct FailingDiscovery(fn() -> LlmError);
+    /// scripted [`DiscoveryError`].
+    struct FailingDiscovery(fn() -> DiscoveryError);
 
     #[async_trait::async_trait]
     impl ProviderAdmin for FailingDiscovery {
@@ -2265,27 +2394,29 @@ mod discovery_error_shape_tests {
         }
         async fn discover_models(
             &self,
-            _provider_name: &str,
-        ) -> Result<Vec<wafer_core::interfaces::llm::service::ModelInfo>, LlmError> {
+            _provider: &ProviderConfig,
+        ) -> Result<Vec<wafer_core::interfaces::llm::service::ModelInfo>, DiscoveryError> {
             Err((self.0)())
         }
     }
 
     /// Seed one provider row and run discovery against a router whose
     /// discovery fails with `error`.
-    async fn discover_against(error: fn() -> LlmError) -> WaferError {
+    async fn discover_against(error: fn() -> DiscoveryError) -> WaferError {
+        discover_with_key_var(error, None).await
+    }
+
+    /// [`discover_against`] for a provider that names `key_var`.
+    async fn discover_with_key_var(
+        error: fn() -> DiscoveryError,
+        key_var: Option<&str>,
+    ) -> WaferError {
         let ctx = TestContext::with_llm().await;
-        let seeded = db::create(
-            &ctx,
-            PROVIDERS_TABLE,
-            config_to_row(&ProviderConfig::new(
-                "openai-main",
-                ProviderProtocol::OpenAi,
-                "https://api.openai.com/v1",
-            )),
-        )
-        .await
-        .expect("seed provider row");
+        let mut cfg = ProviderConfig::new("openai-main", ProviderProtocol::OpenAi, ENDPOINT);
+        cfg.key_var = key_var.map(str::to_string);
+        let seeded = db::create(&ctx, PROVIDERS_TABLE, config_to_row(&cfg))
+            .await
+            .expect("seed provider row");
         let block = LlmBlock::new(Arc::new(FailingDiscovery(error)));
 
         let out = discover_models(
@@ -2304,71 +2435,112 @@ mod discovery_error_shape_tests {
         }
     }
 
-    /// The admin typed a provider name the router does not know: that is the
-    /// admin's own input, a 400, and the message says which name.
-    ///
-    /// Every one of these used to be `err_internal("discover_models failed",
-    /// format!("{e:?}"))` — a 500 whose body was the sanitized
-    /// `"Internal server error (ref: …)"` and whose *log line* carried a Rust
-    /// enum spelling (`InvalidRequest("unknown provider: openai-main")`)
-    /// rather than the error's own sentence.
-    #[tokio::test]
-    async fn an_unknown_provider_is_the_callers_mistake_not_an_internal_error() {
-        let e = discover_against(|| LlmError::InvalidRequest("unknown provider: x".into())).await;
-
-        assert_eq!(e.code, ErrorCode::InvalidArgument, "got {e:?}");
-        assert_eq!(e.message, "invalid request: unknown provider: x");
-    }
-
-    /// A protocol with no discovery endpoint (Anthropic) is 501, and it does
-    /// not read as a bug in this deployment.
+    /// Discovery on a protocol without a model listing is a 501 that names
+    /// where the models go instead.
     #[tokio::test]
     async fn a_protocol_without_discovery_is_not_supported() {
-        let e = discover_against(|| LlmError::NotSupported).await;
+        let e = discover_against(|| DiscoveryError::NotSupported).await;
 
         assert_eq!(e.code, ErrorCode::Unimplemented, "got {e:?}");
-        assert_eq!(e.message, "not supported by this backend");
+        assert!(e.message.contains("Models field"), "{}", e.message);
     }
 
-    /// The provider rejected the configured credential. That is 401 and the
-    /// admin can act on it; collapsing it into a 500 told them nothing.
+    /// A rejected credential names what to look at. It is not a 401, which
+    /// says the caller's own session is the problem.
     #[tokio::test]
-    async fn a_rejected_credential_is_reported_as_such() {
-        let e = discover_against(|| LlmError::Unauthorized).await;
-
-        assert_eq!(e.code, ErrorCode::Unauthenticated, "got {e:?}");
-        assert_eq!(e.message, "unauthorized");
+    async fn a_rejected_credential_names_the_key_that_was_sent() {
+        let rejected = || DiscoveryError::Status {
+            status: 401,
+            body: "Incorrect API key provided: sk-proj-abc".into(),
+        };
+        for (key_var, expected) in [
+            (None, "no key variable is set"),
+            (Some(EXAMPLE_KEY_VAR), "has no value"),
+        ] {
+            let e = discover_with_key_var(rejected, key_var).await;
+            assert_eq!(e.code, ErrorCode::InvalidArgument, "got {e:?}");
+            assert!(e.message.contains(expected), "{}", e.message);
+            assert!(!e.message.contains("sk-proj"), "{}", e.message);
+        }
     }
 
-    /// An engine that cannot take the request is a 503 that says why, as
-    /// the service block's wire answers it — not the sanitized 500 the
-    /// wildcard gives an unclassified error.
+    /// A transport failure is a 503 naming the endpoint the operator
+    /// configured, without the transport's own text, which names deployment
+    /// topology.
     #[tokio::test]
-    async fn an_unavailable_engine_is_a_503_that_says_why() {
+    async fn a_transport_failure_names_the_endpoint_and_not_the_transport_text() {
         let e = discover_against(|| {
-            LlmError::EngineUnavailable("no open page runs the LLM engine".into())
+            DiscoveryError::Unreachable("dns failure for internal.corp".into())
         })
         .await;
 
         assert_eq!(e.code, ErrorCode::Unavailable, "got {e:?}");
-        assert_eq!(e.message, "no open page runs the LLM engine");
-    }
-
-    /// A transport failure keeps the sanitized 500: the text is the
-    /// provider's own and names deployment topology, so it is logged with a
-    /// correlation id and never echoed.
-    #[tokio::test]
-    async fn a_transport_failure_stays_a_sanitized_internal_error() {
-        let e =
-            discover_against(|| LlmError::Network("dns failure for internal.corp".into())).await;
-
-        assert_eq!(e.code, ErrorCode::Internal, "got {e:?}");
         assert!(
-            e.message.starts_with("Internal server error (ref: "),
-            "the provider's own text must not reach the client: {}",
+            e.message
+                .starts_with(&format!("Could not reach {ENDPOINT}")),
+            "{}",
             e.message
         );
         assert!(!e.message.contains("internal.corp"), "{}", e.message);
+    }
+
+    /// A provider's own failure is a 503 with its status; its refusal of the
+    /// request is a 400 about the endpoint. Neither quotes its body.
+    #[tokio::test]
+    async fn a_provider_error_status_is_named() {
+        let e = discover_against(|| DiscoveryError::Status {
+            status: 500,
+            body: "trace at 10.0.0.7".into(),
+        })
+        .await;
+        assert_eq!(e.code, ErrorCode::Unavailable, "got {e:?}");
+        assert_eq!(
+            e.message,
+            format!("The provider at {ENDPOINT} answered 500")
+        );
+
+        let e = discover_against(|| DiscoveryError::Status {
+            status: 404,
+            body: "nginx default page".into(),
+        })
+        .await;
+        assert_eq!(e.code, ErrorCode::InvalidArgument, "got {e:?}");
+        assert!(e.message.contains("answered 404"), "{}", e.message);
+        assert!(!e.message.contains("nginx"), "{}", e.message);
+    }
+
+    /// A provider the llm block may read no key for is not asked at all.
+    #[tokio::test]
+    async fn an_unreadable_key_is_refused_before_the_provider_is_asked() {
+        const VAR: &str = "OTHER__BLOCK__SECRET";
+        let mut ctx = TestContext::with_llm().await;
+        ctx.refuse_config_reads_of(
+            VAR,
+            WaferError::new(ErrorCode::PermissionDenied, "WRAP: no grant"),
+        );
+        let mut cfg = ProviderConfig::new("p", ProviderProtocol::OpenAi, ENDPOINT);
+        cfg.key_var = Some(VAR.to_string());
+        let row = db::create(&ctx, PROVIDERS_TABLE, config_to_row(&cfg))
+            .await
+            .expect("seed provider row");
+        let block = LlmBlock::new(Arc::new(FailingDiscovery(|| panic!("provider asked"))));
+        let out = discover_models(
+            &block,
+            &ctx,
+            &routed(admin_msg(
+                "create",
+                &format!("/b/llm/api/providers/{}/discover-models", row.id),
+            )),
+        )
+        .await;
+        match out.collect_buffered().await {
+            Err(TerminalNotResponse::Error(e)) => {
+                assert_eq!(e.code, ErrorCode::PermissionDenied);
+                assert!(e.message.contains(VAR), "{}", e.message);
+                assert!(!e.message.contains("WRAP"), "{}", e.message);
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 }
 

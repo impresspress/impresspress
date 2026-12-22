@@ -25,7 +25,10 @@ use super::{
     config::{ProviderConfig, ProviderProtocol},
     openai, openai_compatible,
 };
-use crate::{blocks::llm::provider_admin::ProviderAdmin, llm_wire::sse};
+use crate::{
+    blocks::llm::provider_admin::{DiscoveryError, ProviderAdmin},
+    llm_wire::sse,
+};
 
 /// Unwrap a `RwLock` read/write guard, recovering from poisoning rather than
 /// panicking. A poisoned lock means a prior writer panicked while holding it;
@@ -51,10 +54,9 @@ pub struct ProviderLlmService {
 
 struct Inner {
     providers: HashMap<String, ProviderConfig>,
-    /// Per-provider cached model lists, populated from configure() and
-    /// refreshed by discover_models(). The aggregated list_models() view
-    /// is built from this on each call — cheap since the cardinality is
-    /// small (providers * models-per-provider).
+    /// Per-provider model lists, populated from configure(). The aggregated
+    /// list_models() view is built from this on each call — cheap since the
+    /// cardinality is small (providers * models-per-provider).
     cached_models: HashMap<String, Vec<ModelInfo>>,
 }
 
@@ -218,9 +220,8 @@ impl ProviderAdmin for ProviderLlmService {
     /// Replace the provider set. Called on feature block startup and again
     /// whenever the admin UI adds / edits / deletes a provider.
     ///
-    /// For each provider, seeds `cached_models` from its explicit `models`
-    /// list. Callers that want to refresh via `/v1/models` discovery should
-    /// subsequently call `discover_models(name)` per provider.
+    /// For each provider, seeds `cached_models` from its `models` list, which
+    /// is also where the discovery route stores what a provider answered.
     ///
     /// Always `Ok`: the write is to an in-process map behind a lock that
     /// `recover_lock!` un-poisons, so there is no failure to report. The
@@ -251,80 +252,41 @@ impl ProviderAdmin for ProviderLlmService {
         inner.providers.values().cloned().collect()
     }
 
-    /// Query the provider's `/v1/models` endpoint and cache the result.
-    /// Errors if the provider isn't configured, the HTTP call fails, or
-    /// the response can't be parsed. Only implemented for protocols that
-    /// have a well-defined discovery endpoint (OpenAI + compatible);
-    /// Anthropic returns `NotSupported`.
-    async fn discover_models(&self, provider_name: &str) -> Result<Vec<ModelInfo>, LlmError> {
-        let (endpoint, protocol, api_key, models_explicit) = {
-            let inner = recover_lock!(self.inner.read(), "provider svc read");
-            let p = inner.providers.get(provider_name).ok_or_else(|| {
-                LlmError::InvalidRequest(format!("unknown provider: {provider_name}"))
-            })?;
-            (
-                p.endpoint.clone(),
-                p.protocol,
-                p.api_key.clone(),
-                !p.models.is_empty(),
-            )
-        };
-
-        if models_explicit {
-            // Admin set an explicit model list — honour that rather than
-            // querying. `list_models()` will still surface them.
-            let inner = recover_lock!(self.inner.read(), "provider svc read");
-            return Ok(inner
-                .cached_models
-                .get(provider_name)
-                .cloned()
-                .unwrap_or_default());
+    /// `GET {endpoint}/models`, for the protocols that have that listing.
+    async fn discover_models(
+        &self,
+        provider: &ProviderConfig,
+    ) -> Result<Vec<ModelInfo>, DiscoveryError> {
+        if !provider.protocol.supports_discovery() {
+            return Err(DiscoveryError::NotSupported);
         }
 
-        if !matches!(
-            protocol,
-            ProviderProtocol::OpenAi | ProviderProtocol::OpenAiCompatible
-        ) {
-            return Err(LlmError::NotSupported);
-        }
-
-        let url = format!("{}/models", endpoint.trim_end_matches('/'));
+        let url = format!("{}/models", provider.endpoint.trim_end_matches('/'));
         // SSRF: refuse an endpoint pointing at internal infra (same policy as
         // provider write-time validation; also catches endpoints stored before
         // that validation existed). Allows `http://localhost` for self-hosted.
-        if let Err(e) = crate::util::validate_url_value(&url) {
-            return Err(LlmError::InvalidRequest(format!(
-                "provider endpoint blocked (SSRF): {e}"
-            )));
-        }
+        crate::util::validate_url_value(&url).map_err(DiscoveryError::EndpointRefused)?;
         let mut req = self.http.get(&url);
-        if let Some(key) = api_key {
+        if let Some(key) = &provider.api_key {
             req = req.bearer_auth(key);
         }
         let resp = req
             .send()
             .await
-            .map_err(|e| LlmError::Network(e.to_string()))?;
+            .map_err(|e| DiscoveryError::Unreachable(e.to_string()))?;
         let status = resp.status();
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| LlmError::Network(e.to_string()))?;
+            .map_err(|e| DiscoveryError::Unreachable(e.to_string()))?;
         if !status.is_success() {
-            return Err(LlmError::BackendError(format!(
-                "{status}: {}",
-                String::from_utf8_lossy(&bytes)
-            )));
+            return Err(DiscoveryError::Status {
+                status: status.as_u16(),
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+            });
         }
-        let models = openai_compatible::decode_models_response(&bytes, provider_name)
-            .map_err(|e| LlmError::BackendError(e.to_string()))?;
-
-        // Cache for aggregated list_models.
-        let mut inner = recover_lock!(self.inner.write(), "provider svc write");
-        inner
-            .cached_models
-            .insert(provider_name.to_string(), models.clone());
-        Ok(models)
+        openai_compatible::decode_models_response(&bytes, &provider.name)
+            .map_err(|e| DiscoveryError::NotAModelList(e.to_string()))
     }
 }
 
