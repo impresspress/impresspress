@@ -144,6 +144,11 @@ class StubElement {
     this.removed = true;
   }
 
+  /** Childless: a test that needs a descendant overrides this. */
+  querySelector() {
+    return null;
+  }
+
   setAttribute(name, value) {
     this.attributes[name] = String(value);
   }
@@ -163,10 +168,15 @@ class StubElement {
  *   error with no container is asserting that nothing throws.
  * @returns {{body: StubEventTarget, toasts: () => Array<{kind: string, text: string}>}}
  */
-export function loadChrome({ toastContainer = true } = {}) {
+export function loadChrome({ toastContainer = true, elements = [] } = {}) {
   const container = toastContainer ? fakeElement('div') : null;
   // Elements a test places in the document by id, for section 5 to find.
+  // `elements` are the ones the page was rendered with, there before the
+  // script runs: `{id, attributes, scrollHeight}`.
   const byId = new Map();
+  for (const { id, attributes, scrollHeight = 0 } of elements) {
+    byId.set(id, Object.assign(new StubElement(attributes), { scrollHeight }));
+  }
   let reloads = 0;
   // A clock the test drives. The error listeners suppress a repeat of the same
   // message inside a time window, and "what happens once the window has passed"
@@ -204,7 +214,11 @@ export function loadChrome({ toastContainer = true } = {}) {
       getElementById: (id) => (id === 'toast-container' ? container : byId.get(id) || null),
       createElement: (tag) => fakeElement(tag),
       querySelector: () => null,
-      querySelectorAll: () => [],
+      // Understands `[attribute]` alone, over the elements placed by id.
+      querySelectorAll: (selector) => {
+        const attribute = /^\[([a-z-]+)\]$/.exec(selector);
+        return attribute ? [...byId.values()].filter((el) => el.hasAttribute(attribute[1])) : [];
+      },
       addEventListener() {},
       documentElement: {}
     },
@@ -232,6 +246,8 @@ export function loadChrome({ toastContainer = true } = {}) {
 
   return {
     body,
+    /** The element placed in the document under `id`. */
+    byId: (id) => byId.get(id),
     /** What the toast container holds, as `{kind, text}` per toast. */
     toasts: () =>
       (container ? container.children : []).map((toast) => ({

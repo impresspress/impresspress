@@ -23,8 +23,8 @@ use super::streaming::sse_chat_response;
 use crate::{
     blocks::{
         llm::{
-            contracts, default_max_tokens, messages_create, messages_list, record_field, LlmBlock,
-            DEFAULT_PROVIDER,
+            contracts, default_max_tokens, message_refusal, messages_create, messages_list,
+            record_field, LlmBlock, DEFAULT_PROVIDER,
         },
         messages::contracts::EntryRole,
     },
@@ -155,6 +155,9 @@ async fn dispatch_chat(
     // stored, rather than after a round-trip to be told the same thing.
     if max_tokens == Some(0) {
         return Err(err_bad_request("max_tokens must be greater than zero"));
+    }
+    if let Some(reason) = message_refusal(&message) {
+        return Err(err_bad_request(&reason));
     }
 
     // 1. Persist the user message before calling the model — and refuse if it
@@ -387,9 +390,13 @@ pub(in crate::blocks::llm) async fn handle_chat(
     // streaming path reaches the same decision through an SSE `error` frame,
     // because its status line is long since committed; see
     // `super::streaming::sse_chat_response`.)
-    let message_id =
+    //
+    // A blank reply is an answer with nothing to keep (`message_refusal`).
+    let message_id = if message_refusal(&content).is_some() {
+        None
+    } else {
         match messages_create(ctx, msg, &thread_id, EntryRole::Assistant, &content).await {
-            Ok(id) => id,
+            Ok(id) => Some(id),
             Err(error) => {
                 tracing::error!(
                     thread_id = %thread_id,
@@ -401,7 +408,8 @@ pub(in crate::blocks::llm) async fn handle_chat(
                 // a fault rather than the caller's missing row.
                 return crate::blocks::crud::db_error_internal(error, "Chat reply");
             }
-        };
+        }
+    };
 
     ok_json(&contracts::ChatResponse {
         content,
@@ -516,6 +524,75 @@ mod tests {
         );
     }
 
+    /// The thread's entries as `user-a` lists them: `(role, content)`.
+    async fn stored_turns(
+        ctx: &crate::test_support::TestContext,
+        thread_id: &str,
+    ) -> Vec<(String, String)> {
+        messages_list(
+            ctx,
+            &crate::test_support::auth_msg("retrieve", "/b/llm/api/chat", "user-a"),
+            thread_id,
+        )
+        .await
+        .expect("the history read succeeds")
+        .iter()
+        .map(|entry| {
+            (
+                record_field(entry, "role").to_string(),
+                record_field(entry, "content").to_string(),
+            )
+        })
+        .collect()
+    }
+
+    /// A blank message is the person's to fix: a 400 with the sentence, no
+    /// model call and nothing stored.
+    #[tokio::test]
+    async fn a_blank_chat_message_is_a_400_and_calls_no_model() {
+        let (ctx, thread_id, chat_calls) = chat_fixture().await;
+        let body = serde_json::json!({ "thread_id": thread_id, "message": " \n " });
+        let out = handle_chat(
+            &stub_block(),
+            &ctx,
+            &crate::test_support::auth_msg("create", "/b/llm/api/chat", "user-a"),
+            InputStream::from_bytes(serde_json::to_vec(&body).expect("body")),
+        )
+        .await;
+        let parts = wafer_block::http_codec::collect_http_response(out).await;
+        assert_eq!(parts.status, 400);
+        assert!(String::from_utf8_lossy(&parts.body).contains("Enter a message."));
+        assert_eq!(chat_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(stored_turns(&ctx, &thread_id).await.is_empty());
+    }
+
+    /// A model that answers with no text has still answered: a 200 whose
+    /// `message_id` is null, with only the person's turn in the thread.
+    #[tokio::test]
+    async fn a_blank_reply_is_answered_and_not_stored() {
+        use wafer_core::clients::llm::FinishReason;
+        let (ctx, thread_id, _) = chat_fixture_answering(vec![
+            ChatChunk::text("\n"),
+            ChatChunk::finish(FinishReason::Stop, None),
+        ])
+        .await;
+        let body = crate::test_support::output_json(
+            handle_chat(
+                &stub_block(),
+                &ctx,
+                &crate::test_support::auth_msg("create", "/b/llm/api/chat", "user-a"),
+                chat_body(&thread_id),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(body["message_id"], serde_json::Value::Null);
+        assert_eq!(
+            stored_turns(&ctx, &thread_id).await,
+            vec![("user".to_string(), "hi".to_string())]
+        );
+    }
+
     /// A context the chat handlers can run end to end against: the messages
     /// block registered for real, a stub `wafer-run/llm` that answers
     /// `"Hello"`, and one seeded thread. Returns the thread id and the stub's
@@ -575,7 +652,7 @@ mod tests {
             &ctx.fixture(),
             "user-a",
             "conversation",
-            "T",
+            &crate::blocks::messages::contracts::Title::parse("T").expect("a title"),
             "",
             "",
             None,
@@ -644,7 +721,7 @@ mod tests {
             &ctx.fixture(),
             "user-a",
             "conversation",
-            "T",
+            &crate::blocks::messages::contracts::Title::parse("T").expect("a title"),
             "",
             "",
             None,
@@ -1193,6 +1270,7 @@ mod tests {
             &ListEntriesParams {
                 kind: None,
                 role: None,
+                newest_first: false,
                 page_size: 100,
                 offset: 0,
             },
@@ -1557,7 +1635,7 @@ mod tests {
                 .running_as(crate::blocks::messages::MessagesBlock::BLOCK_NAME),
             "user-a",
             "conversation",
-            "T",
+            &crate::blocks::messages::contracts::Title::parse("T").expect("a title"),
             "",
             "",
             None,

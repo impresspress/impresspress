@@ -66,8 +66,11 @@
                       "type": "string"
                     },
                     "message_id": {
-                      "description": "Id of the assistant entry persisted in the messages block. Always\npopulated: a reply the store refused is answered with a 500, not a\nbody.",
-                      "type": "string"
+                      "description": "Id of the assistant entry persisted in the messages block. `null` only\nwhen `content` is blank: the model answered with no text, and a thread\nstores no empty messages. A reply the store refused is answered with a\n500, not a body.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     },
                     "model": {
                       "description": "The model the request was served by, after per-thread and default\nresolution.",

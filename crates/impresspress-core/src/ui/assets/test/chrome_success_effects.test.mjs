@@ -38,6 +38,28 @@ test('data-reset-on-success resets the issuing form', () => {
   assert.equal(form.resets, 1);
 });
 
+test('data-reset-on-success puts back the blank fields a refused form carries', () => {
+  const page = loadChrome();
+  const form = page.element({ 'data-reset-on-success': '' });
+  form.reset = function () {
+    this.resets += 1;
+  };
+  const blankFields = {};
+  form.querySelector = (selector) =>
+    selector === 'template[data-blank-form]' ? { content: blankFields } : null;
+  form.contains = () => false;
+  form.replaceChildren = function (...nodes) {
+    this.children = nodes;
+  };
+
+  page.finishRequest(form, false);
+  assert.equal(form.children, undefined);
+
+  page.finishRequest(form, true);
+  assert.deepEqual(form.children, [blankFields]);
+  assert.equal(form.resets, 0);
+});
+
 test('data-reset-on-success on an element with no reset() does nothing, and does not throw', () => {
   const page = loadChrome();
   const button = page.element({ 'data-reset-on-success': '' });
@@ -131,4 +153,17 @@ test('only an Element issuer counts', () => {
     page.finishRequest({ getAttribute: () => 'x', hasAttribute: () => true }, true)
   );
   assert.equal(page.reloads(), 0);
+});
+
+test('data-open-at-end scrolls the element it names to its bottom on load', () => {
+  const page = loadChrome({
+    elements: [
+      { id: 'entries', attributes: { 'data-open-at-end': 'pane' } },
+      { id: 'pane', scrollHeight: 700 },
+      { id: 'bystander', scrollHeight: 700 }
+    ]
+  });
+
+  assert.equal(page.byId('pane').scrollTop, 700);
+  assert.equal(page.byId('bystander').scrollTop, 0);
 });

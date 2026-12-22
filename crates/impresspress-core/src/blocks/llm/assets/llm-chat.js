@@ -76,7 +76,27 @@
     return text.charAt(0).toUpperCase() + text.slice(1);
   }
 
-  function messageCard(role, content, date, opts) {
+  // A stored date-time as every other list shows it: the markup and the text
+  // of the server's `components::timestamp` (ui/components/time.rs).
+  function timestamp(stored) {
+    var at = new Date(stored);
+    if (isNaN(at.getTime())) {
+      var raw = document.createElement('span');
+      raw.className = 'datetime';
+      raw.textContent = stored;
+      return raw;
+    }
+    var iso = at.toISOString();
+    var el = document.createElement('time');
+    el.className = 'datetime';
+    el.setAttribute('datetime', iso);
+    el.setAttribute('title', iso);
+    el.textContent = iso.slice(0, 16).replace('T', ' ') + ' UTC';
+    return el;
+  }
+
+  // `createdAt` is the entry's stored `created_at`, or empty for no date.
+  function messageCard(role, content, createdAt, opts) {
     opts = opts || {};
     var card = document.createElement('div');
     card.className = 'message-card ' + (CARD_VARIANT[role] || 'message-card--neutral');
@@ -85,10 +105,10 @@
     var head = document.createElement('div');
     head.className = 'message-card__head';
     head.appendChild(badge(roleLabel(role), role === 'system' ? 'badge-warning' : ''));
-    if (date) {
+    if (createdAt) {
       var when = document.createElement('span');
       when.className = 'message-card__date';
-      when.textContent = date;
+      when.appendChild(timestamp(createdAt));
       head.appendChild(when);
     }
     if (opts.model) head.appendChild(modelBadge(opts.model));
@@ -130,8 +150,7 @@
     var placeholder = area.querySelector('.empty-note');
     if (placeholder) placeholder.remove();
 
-    var date = new Date().toISOString().slice(0, 10);
-    var card = messageCard(role, content, date, opts);
+    var card = messageCard(role, content, new Date().toISOString(), opts);
     area.appendChild(card);
     scrollChatToBottom();
     return card;
@@ -140,6 +159,15 @@
   // The content element of a card `messageCard` built.
   function cardBody(card) {
     return card ? card.querySelector('.message-card__content') : null;
+  }
+
+  function isBlank(text) {
+    return !String(text || '').trim();
+  }
+
+  // What a reply's card shows: the reply, or that the model said nothing.
+  function replyText(text) {
+    return isBlank(text) ? 'No response' : text;
   }
 
   // The assistant card while the model is still thinking.
@@ -331,8 +359,10 @@
           var cursor = streamCard.querySelector('.typing-cursor');
           if (cursor) cursor.remove();
           var cd = cardBody(streamCard);
-          if (cd && result.content) cd.innerHTML = renderMarkdown(result.content);
+          if (cd) cd.innerHTML = renderMarkdown(replyText(result.content));
         }
+        // A thread stores no empty messages.
+        if (isBlank(result.content)) return;
 
         return fetch('/b/messages/api/contexts/' + threadId + '/entries', {
           method: 'POST',
@@ -371,7 +401,7 @@
       var streamCard = document.getElementById('streaming-msg');
       if (streamCard) {
         var contentDiv = cardBody(streamCard);
-        if (contentDiv) contentDiv.innerHTML = renderMarkdown(data.content || 'No response');
+        if (contentDiv) contentDiv.innerHTML = renderMarkdown(replyText(data.content));
         if (data.model) {
           var header = streamCard.querySelector('.message-card__head');
           if (header) header.appendChild(modelBadge(data.model));
@@ -443,7 +473,7 @@
           name.textContent = NEW_THREAD_TITLE;
           var when = document.createElement('span');
           when.className = 'text-muted thread-card__date';
-          when.textContent = new Date().toISOString().slice(0, 10);
+          when.appendChild(timestamp(new Date().toISOString()));
           row.appendChild(name);
           row.appendChild(when);
           card.appendChild(row);
@@ -502,8 +532,7 @@
         } else {
           records.forEach(function (m) {
             var d = m.data || m;
-            var date = (d.created_at || '').slice(0, 10);
-            area.appendChild(messageCard(d.role || 'user', d.content || '', date));
+            area.appendChild(messageCard(d.role || 'user', d.content || '', d.created_at || ''));
           });
         }
         scrollChatToBottom();
@@ -546,7 +575,7 @@
 
     area.textContent = '';
     messages.forEach(function (m) {
-      area.appendChild(messageCard(m.role, m.content, (m.created_at || '').slice(0, 10)));
+      area.appendChild(messageCard(m.role, m.content, m.created_at || ''));
     });
     scrollChatToBottom();
   }

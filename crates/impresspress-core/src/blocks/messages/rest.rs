@@ -10,13 +10,13 @@ use wafer_core::clients::database::Record;
 use wafer_run::{context::Context, InputStream, Message, OutputStream};
 
 use super::{
-    contracts::{AddEntryRequest, CreateContextRequest, UpdateContextRequest},
+    contracts::{AddEntryRequest, CreateContextRequest, EntryContent, Title, UpdateContextRequest},
     pages,
     service::{self, ListContextsParams, ListEntriesParams},
 };
 use crate::{
     blocks::crud,
-    http::{err_bad_request, err_internal, ok_json},
+    http::{err_bad_request, err_internal, ok_json, ResponseBuilder},
     ui,
     util::parse_body_value,
 };
@@ -28,6 +28,32 @@ fn non_empty(s: &str) -> Option<String> {
     } else {
         Some(s.to_string())
     }
+}
+
+/// The answer to a value the title or entry rule refuses.
+///
+/// An API caller reads the status, so it gets a 400 carrying `reason`. A form
+/// gets itself back: htmx swaps only a 2xx, so a refusal that is to appear at
+/// the field it is about comes back as the form as it was sent, with the
+/// sentence under that field, swapped over the form that sent it
+/// (`form_id`). Because that swap takes the issuing form out of the page, its
+/// `data-*-on-success` effects do not run and nothing typed is reset.
+fn refused_field(
+    msg: &Message,
+    reason: &str,
+    form_id: &str,
+    form: impl FnOnce() -> maud::Markup,
+) -> OutputStream {
+    if !ui::is_htmx(msg) {
+        return err_bad_request(reason);
+    }
+    ResponseBuilder::new()
+        .set_header("HX-Retarget", &format!("#{form_id}"))
+        .set_header("HX-Reswap", "outerHTML")
+        .body(
+            form().into_string().into_bytes(),
+            "text/html; charset=utf-8",
+        )
 }
 
 /// The row `{id}` names in `table`, once the caller's ownership of it is
@@ -96,11 +122,19 @@ pub async fn create_context(ctx: &dyn Context, msg: &Message, input: InputStream
         Ok(b) => b,
         Err(e) => return err_bad_request(&format!("Invalid body: {e}")),
     };
+    let title = match Title::parse(&body.title) {
+        Ok(title) => title,
+        Err(reason) => {
+            return refused_field(msg, &reason, pages::NEW_FORM_ID, || {
+                pages::new_form(&body.context_type, &body.title, Some(&reason))
+            })
+        }
+    };
     match service::create_context(
         ctx,
         msg.user_id(), // owner derived server-side, never from body
         &body.context_type,
-        &body.title,
+        &title,
         &body.sender_id,
         &body.recipient_id,
         body.parent_id.as_deref(),
@@ -121,31 +155,61 @@ pub async fn get_context(ctx: &dyn Context, msg: &Message) -> OutputStream {
     }
 }
 
+/// `PATCH /b/messages/api/contexts/{id}` — rename a context, or change its
+/// status or metadata.
+///
+/// The context page's Rename form and its Mark as closed / Reopen button are
+/// htmx requests with form-encoded fields; SDK callers send JSON, and
+/// [`parse_body_value`] reads either. The page draws the title and the status
+/// in several places (its heading, the window title, the conversation list),
+/// so an htmx caller is told to load it again.
 pub async fn update_context(ctx: &dyn Context, msg: &Message, input: InputStream) -> OutputStream {
-    let id = match owned_record(ctx, msg, service::CONTEXTS_TABLE, "Context").await {
-        Ok(record) => record.id,
+    let record = match owned_record(ctx, msg, service::CONTEXTS_TABLE, "Context").await {
+        Ok(record) => record,
         Err(resp) => return resp,
     };
     let raw = match input.collect_to_bytes().await {
         Ok(bytes) => bytes,
         Err(e) => return OutputStream::error(e),
     };
-    let body: UpdateContextRequest = match serde_json::from_slice(&raw) {
+    let parsed = match parse_body_value(&raw) {
+        Ok(value) => value,
+        Err(e) => return err_bad_request(&format!("Invalid body: {e}")),
+    };
+    let body: UpdateContextRequest = match serde_json::from_value(parsed) {
         Ok(b) => b,
         Err(e) => return err_bad_request(&format!("Invalid body: {e}")),
     };
-    match service::update_context(ctx, &id, body.status, body.title, body.metadata).await {
+    let title = match body.title.as_deref().map(|raw| (raw, Title::parse(raw))) {
+        None => None,
+        Some((_, Ok(title))) => Some(title),
+        Some((typed, Err(reason))) => {
+            return refused_field(msg, &reason, pages::RENAME_FORM_ID, || {
+                pages::rename_form(&record.id, typed, Some(&reason))
+            })
+        }
+    };
+    match service::update_context(ctx, &record.id, body.status, title, body.metadata).await {
+        Ok(_) if ui::is_htmx(msg) => ResponseBuilder::new()
+            .set_header("HX-Refresh", "true")
+            .body(Vec::new(), "text/html; charset=utf-8"),
         Ok(record) => ok_json(&record),
         Err(e) => crud::db_error(e, "Context not found", "Database error"),
     }
 }
 
+/// `DELETE /b/messages/api/contexts/{id}` — delete a context and its entries.
+/// The context page's Delete button is an htmx request from a page that no
+/// longer exists once this succeeds, so it is sent to the list.
 pub async fn delete_context(ctx: &dyn Context, msg: &Message) -> OutputStream {
     let id = match owned_record(ctx, msg, service::CONTEXTS_TABLE, "Context").await {
         Ok(record) => record.id,
         Err(resp) => return resp,
     };
     match service::delete_context(ctx, &id).await {
+        Ok(()) if ui::is_htmx(msg) => ResponseBuilder::new()
+            .set_header("HX-Redirect", pages::LIST_PATH)
+            .body(Vec::new(), "text/html; charset=utf-8"),
         Ok(()) => ok_json(&serde_json::json!({"deleted": true})),
         Err(e) => crud::db_error(e, "Context not found", "delete_context failed"),
     }
@@ -170,6 +234,7 @@ pub async fn list_entries(ctx: &dyn Context, msg: &Message) -> OutputStream {
             Ok(role) => role,
             Err(resp) => return resp,
         },
+        newest_first: false,
         page_size: page_size as u32,
         offset: offset as i64,
     };
@@ -187,8 +252,8 @@ pub async fn list_entries(ctx: &dyn Context, msg: &Message) -> OutputStream {
 /// with `hx-swap="beforeend"`, so an `HX-Request` gets the entry back as the
 /// same card the page renders rather than a JSON record.
 pub async fn add_entry(ctx: &dyn Context, msg: &Message, input: InputStream) -> OutputStream {
-    let context_id = match owned_record(ctx, msg, service::CONTEXTS_TABLE, "Context").await {
-        Ok(record) => record.id,
+    let context = match owned_record(ctx, msg, service::CONTEXTS_TABLE, "Context").await {
+        Ok(record) => record,
         Err(resp) => return resp,
     };
     let raw = match input.collect_to_bytes().await {
@@ -203,14 +268,30 @@ pub async fn add_entry(ctx: &dyn Context, msg: &Message, input: InputStream) -> 
         Ok(b) => b,
         Err(e) => return err_bad_request(&format!("Invalid body: {e}")),
     };
+    let content = match EntryContent::parse(body.kind, &body.content) {
+        Ok(content) => content,
+        Err(reason) => {
+            return refused_field(msg, &reason, pages::ENTRY_FORM_ID, || {
+                pages::entry_form(
+                    &context,
+                    &pages::EntryDraft {
+                        kind: body.kind,
+                        role: body.role,
+                        content: &body.content,
+                        error: Some(&reason),
+                    },
+                )
+            })
+        }
+    };
     match service::add_entry(
         ctx,
         msg.user_id(), // owner derived server-side, never from body
-        &context_id,
+        &context.id,
         body.kind,
         body.role,
         &body.sender_id,
-        &body.content,
+        &content,
         body.content_type.as_deref(),
         body.metadata,
     )
@@ -473,7 +554,12 @@ mod tests {
         use crate::{blocks::messages::test_support::routed, test_support::auth_msg};
 
         let ctx = messages_ctx().await;
-        let created = create_as(&ctx, "user-a", serde_json::json!({"type": "task"})).await;
+        let created = create_as(
+            &ctx,
+            "user-a",
+            serde_json::json!({"type": "task", "title": "T"}),
+        )
+        .await;
         let ctx_id = created["id"].as_str().expect("id").to_string();
         let path = format!("/b/messages/api/contexts/{ctx_id}");
 
@@ -498,7 +584,7 @@ mod tests {
         let created = create_as(
             &ctx,
             "user-a",
-            serde_json::json!({"type": "conversation", "sender_id": "user-b"}),
+            serde_json::json!({"type": "conversation", "title": "T", "sender_id": "user-b"}),
         )
         .await;
         let ctx_id = created["id"].as_str().expect("id").to_string();
@@ -531,7 +617,12 @@ mod tests {
     async fn update_context_is_owner_scoped() {
         let ctx = messages_ctx().await;
 
-        let created = create_as(&ctx, "user-a", serde_json::json!({"type": "task"})).await;
+        let created = create_as(
+            &ctx,
+            "user-a",
+            serde_json::json!({"type": "task", "title": "T"}),
+        )
+        .await;
         let ctx_id = created["id"].as_str().expect("id").to_string();
 
         let out = update_context_as(
@@ -551,7 +642,12 @@ mod tests {
     async fn entry_create_binds_owner_and_requires_parent_ownership() {
         let ctx = messages_ctx().await;
 
-        let created = create_as(&ctx, "user-a", serde_json::json!({"type": "conversation"})).await;
+        let created = create_as(
+            &ctx,
+            "user-a",
+            serde_json::json!({"type": "conversation", "title": "T"}),
+        )
+        .await;
         let ctx_id = created["id"].as_str().expect("id").to_string();
 
         // User B cannot add an entry to A's context, even knowing its id.
@@ -613,7 +709,12 @@ mod tests {
         // context the caller owns succeed and round-trip the role.
         let ctx = messages_ctx().await;
 
-        let created = create_as(&ctx, "user-a", serde_json::json!({"type": "conversation"})).await;
+        let created = create_as(
+            &ctx,
+            "user-a",
+            serde_json::json!({"type": "conversation", "title": "T"}),
+        )
+        .await;
         let cid = created["id"].as_str().expect("id").to_string();
 
         for role in ["assistant", "system"] {
@@ -644,7 +745,12 @@ mod tests {
     #[tokio::test]
     async fn an_agent_role_is_stored_as_the_assistant() {
         let ctx = messages_ctx().await;
-        let created = create_as(&ctx, "user-a", serde_json::json!({"type": "conversation"})).await;
+        let created = create_as(
+            &ctx,
+            "user-a",
+            serde_json::json!({"type": "conversation", "title": "T"}),
+        )
+        .await;
         let cid = created["id"].as_str().expect("id").to_string();
 
         let entry = crate::test_support::output_json(
@@ -669,7 +775,12 @@ mod tests {
     #[tokio::test]
     async fn a_role_outside_the_set_is_refused() {
         let ctx = messages_ctx().await;
-        let created = create_as(&ctx, "user-a", serde_json::json!({"type": "conversation"})).await;
+        let created = create_as(
+            &ctx,
+            "user-a",
+            serde_json::json!({"type": "conversation", "title": "T"}),
+        )
+        .await;
         let cid = created["id"].as_str().expect("id").to_string();
 
         let out = add_entry_as(
@@ -698,7 +809,12 @@ mod tests {
     #[tokio::test]
     async fn an_omitted_role_stores_a_user_turn() {
         let ctx = messages_ctx().await;
-        let created = create_as(&ctx, "user-a", serde_json::json!({"type": "conversation"})).await;
+        let created = create_as(
+            &ctx,
+            "user-a",
+            serde_json::json!({"type": "conversation", "title": "T"}),
+        )
+        .await;
         let cid = created["id"].as_str().expect("id").to_string();
 
         let entry = crate::test_support::output_json(
@@ -719,7 +835,12 @@ mod tests {
     #[tokio::test]
     async fn a_filter_value_outside_the_set_is_a_400_not_an_empty_page() {
         let ctx = messages_ctx().await;
-        let created = create_as(&ctx, "user-a", serde_json::json!({"type": "conversation"})).await;
+        let created = create_as(
+            &ctx,
+            "user-a",
+            serde_json::json!({"type": "conversation", "title": "T"}),
+        )
+        .await;
         let cid = created["id"].as_str().expect("id").to_string();
         add_entry_as(
             &ctx,
@@ -820,7 +941,12 @@ mod tests {
     #[tokio::test]
     async fn the_entry_composer_submit_appends_the_entry() {
         let ctx = messages_ctx().await;
-        let created = create_as(&ctx, "user-a", serde_json::json!({"type": "conversation"})).await;
+        let created = create_as(
+            &ctx,
+            "user-a",
+            serde_json::json!({"type": "conversation", "title": "T"}),
+        )
+        .await;
         let cid = created["id"].as_str().expect("id").to_string();
 
         let (msg, input) = form_request(
@@ -911,5 +1037,283 @@ mod tests {
             listed_ids(&list_as(&ctx, "user-a").await).is_empty(),
             "a refused create must store nothing"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // What a title and an entry may be
+    // -----------------------------------------------------------------
+
+    /// The form a refusal answers with: 200 HTML retargeted over the form
+    /// that was sent.
+    async fn redrawn(out: OutputStream, form_id: &str) -> String {
+        let parts = wafer_block::http_codec::collect_http_response(out).await;
+        assert_eq!(parts.status, 200);
+        let header = |name: &str| {
+            parts
+                .headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(header("HX-Retarget"), Some(format!("#{form_id}").as_str()));
+        assert_eq!(header("HX-Reswap"), Some("outerHTML"));
+        String::from_utf8(parts.body).expect("utf-8")
+    }
+
+    /// The refused titles, each with the sentence it is refused with.
+    fn refused_titles() -> Vec<(String, &'static str)> {
+        let too_long = "Use a title of 160 characters or fewer.";
+        vec![
+            (String::new(), "Enter a title."),
+            (" \t ".to_string(), "Enter a title."),
+            ("x".repeat(161), too_long),
+            // 81 characters to a reader, 162 to the browser's `maxlength`.
+            ("\u{1F600}".repeat(81), too_long),
+        ]
+    }
+
+    #[tokio::test]
+    async fn the_api_refuses_a_blank_or_over_long_title() {
+        let ctx = messages_ctx().await;
+        let kept = create_as(
+            &ctx,
+            "user-a",
+            serde_json::json!({"type": "task", "title": "  Kept  "}),
+        )
+        .await;
+        assert_eq!(kept["data"]["title"], "Kept", "a title is trimmed");
+        let id = kept["id"].as_str().expect("id");
+
+        for (title, reason) in refused_titles() {
+            let (msg, input) = request(
+                "create",
+                "/b/messages/api/contexts",
+                "user-a",
+                serde_json::json!({"type": "task", "title": title}),
+            );
+            let (status, _, body) = http_parts(dispatch(&ctx, msg, input).await).await;
+            assert_eq!(status, 400, "create {title:?}: {body}");
+            assert!(body.contains(reason), "{body}");
+
+            let out =
+                update_context_as(&ctx, "user-a", id, serde_json::json!({"title": title})).await;
+            let (status, _, body) = http_parts(out).await;
+            assert_eq!(status, 400, "rename {title:?}: {body}");
+            assert!(body.contains(reason), "{body}");
+        }
+        let listed = list_as(&ctx, "user-a").await;
+        assert_eq!(listed_ids(&listed), vec![id.to_string()]);
+        assert_eq!(listed["records"][0]["data"]["title"], "Kept");
+
+        // Exactly the limit is accepted.
+        let longest = "x".repeat(160);
+        let made = create_as(
+            &ctx,
+            "user-a",
+            serde_json::json!({"type": "task", "title": longest}),
+        )
+        .await;
+        assert_eq!(made["data"]["title"], longest);
+    }
+
+    #[tokio::test]
+    async fn the_api_refuses_a_blank_entry() {
+        let ctx = messages_ctx().await;
+        let created = create_as(
+            &ctx,
+            "user-a",
+            serde_json::json!({"type": "task", "title": "T"}),
+        )
+        .await;
+        let id = created["id"].as_str().expect("id");
+        for kind in ["message", "artifact", "notification", "status"] {
+            let body = serde_json::json!({"kind": kind, "content": " \n "});
+            let (status, _, body) = http_parts(add_entry_as(&ctx, "user-a", id, body).await).await;
+            assert_eq!(status, 400, "{kind}: {body}");
+            assert!(body.contains("Enter a message."), "{body}");
+        }
+        // An artifact is kept as sent; a message is trimmed.
+        for (kind, stored) in [("artifact", "  a: 1\n"), ("message", "a: 1")] {
+            let body = serde_json::json!({"kind": kind, "content": "  a: 1\n"});
+            let entry =
+                crate::test_support::output_json(add_entry_as(&ctx, "user-a", id, body).await)
+                    .await;
+            assert_eq!(entry["data"]["content"], stored);
+        }
+    }
+
+    /// The page's form comes back as it was sent, with the sentence under the
+    /// title box and nothing stored.
+    #[tokio::test]
+    async fn a_refused_title_redraws_the_new_form_as_sent() {
+        let ctx = messages_ctx().await;
+        for (title, reason) in refused_titles() {
+            let body = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("type", "task")
+                .append_pair("title", &title)
+                .finish();
+            let (msg, input) =
+                form_request("create", "/b/messages/api/contexts", "user-a", &body, true);
+            let html = redrawn(dispatch(&ctx, msg, input).await, pages::NEW_FORM_ID).await;
+            assert!(
+                html.contains(r#"<option value="task" selected>Task</option>"#),
+                "{html}"
+            );
+            assert!(html.contains(&format!(r#"value="{title}""#)), "{html}");
+            assert!(
+                html.contains(&format!(
+                    r#"<p class="form-error" id="new-context-title-error" role="alert">{reason}</p>"#
+                )),
+                "{html}"
+            );
+            assert!(
+                html.contains(
+                    r#"aria-invalid="true" aria-describedby="new-context-title-error" autofocus"#
+                ),
+                "{html}"
+            );
+        }
+        assert!(listed_ids(&list_as(&ctx, "user-a").await).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_entry_redraws_its_form_as_sent() {
+        let ctx = messages_ctx().await;
+        for context_type in ["conversation", "task"] {
+            let created = create_as(
+                &ctx,
+                "user-a",
+                serde_json::json!({"type": context_type, "title": "T"}),
+            )
+            .await;
+            let id = created["id"].as_str().expect("id");
+            let (msg, input) = form_request(
+                "create",
+                &format!("/b/messages/api/contexts/{id}/entries"),
+                "user-a",
+                "kind=status&role=system&content=++",
+                true,
+            );
+            let html = redrawn(dispatch(&ctx, msg, input).await, pages::ENTRY_FORM_ID).await;
+            let sent: &[&str] = if context_type == "task" {
+                &[
+                    r#"<option value="status" selected>Status</option>"#,
+                    r#"<option value="system" selected>System</option>"#,
+                ]
+            } else {
+                &[
+                    r#"name="kind" value="status""#,
+                    r#"name="role" value="system""#,
+                ]
+            };
+            for field in sent {
+                assert!(html.contains(field), "{field} missing: {html}");
+            }
+            assert!(html.contains("autofocus>  </textarea>"), "{html}");
+            let (_, blank) = html
+                .split_once("<template data-blank-form>")
+                .expect("the blank fields");
+            assert!(blank.contains("></textarea>"), "{blank}");
+            assert!(!blank.contains("form-error"), "{blank}");
+            assert!(blank.contains(r#"value="message""#), "{blank}");
+            assert!(
+                html.contains(r#"role="alert">Enter a message.</p>"#),
+                "{html}"
+            );
+            let listed =
+                crate::test_support::output_json(list_entries_as(&ctx, "user-a", id).await).await;
+            assert!(listed["records"].as_array().expect("records").is_empty());
+        }
+    }
+
+    /// The page's own rename, close and delete: each is form-encoded htmx,
+    /// and is answered with where the page goes next.
+    #[tokio::test]
+    async fn the_page_renames_closes_and_deletes() {
+        let ctx = messages_ctx().await;
+        let created = create_as(
+            &ctx,
+            "user-a",
+            serde_json::json!({"type": "task", "title": "T"}),
+        )
+        .await;
+        let id = created["id"].as_str().expect("id").to_string();
+        let path = format!("/b/messages/api/contexts/{id}");
+
+        let (msg, input) = form_request("update", &path, "user-a", "title=+", true);
+        let html = redrawn(dispatch(&ctx, msg, input).await, pages::RENAME_FORM_ID).await;
+        assert!(
+            html.contains(r#"id="rename-title-error" role="alert">Enter a title.</p>"#),
+            "{html}"
+        );
+
+        for (body, field, stored) in [
+            ("title=New+name", "title", "New name"),
+            ("status=closed", "status", "closed"),
+        ] {
+            let (msg, input) = form_request("update", &path, "user-a", body, true);
+            let out = dispatch(&ctx, msg, input).await;
+            assert_eq!(
+                crate::test_support::output_header(out, "HX-Refresh")
+                    .await
+                    .as_deref(),
+                Some("true")
+            );
+            let got = crate::test_support::output_json(get_as(&ctx, "user-a", &id).await).await;
+            assert_eq!(got["data"][field], stored);
+        }
+
+        // Another user's request changes nothing.
+        let (msg, input) = form_request("delete", &path, "user-b", "", true);
+        assert_eq!(status_of(dispatch(&ctx, msg, input).await).await, 404);
+
+        let (msg, input) = form_request("delete", &path, "user-a", "", true);
+        let out = dispatch(&ctx, msg, input).await;
+        assert_eq!(
+            crate::test_support::output_header(out, "HX-Redirect")
+                .await
+                .as_deref(),
+            Some("/b/messages/")
+        );
+        assert_eq!(status_of(get_as(&ctx, "user-a", &id).await).await, 404);
+    }
+
+    /// A row stored with a title the rule would refuse still opens, lists and
+    /// changes status, and can be renamed to one it accepts.
+    #[tokio::test]
+    async fn an_over_long_stored_title_still_opens_and_can_be_shortened() {
+        let ctx = messages_ctx().await;
+        let created = create_as(
+            &ctx,
+            "user-a",
+            serde_json::json!({"type": "task", "title": "T"}),
+        )
+        .await;
+        let id = created["id"].as_str().expect("id").to_string();
+        let long = "L".repeat(3000);
+        wafer_core::clients::database::update(
+            &ctx,
+            service::CONTEXTS_TABLE,
+            &id,
+            crate::util::json_map(serde_json::json!({ "title": long })),
+        )
+        .await
+        .expect("plant the title");
+
+        assert_eq!(
+            list_as(&ctx, "user-a").await["records"][0]["data"]["title"],
+            long
+        );
+        for body in [
+            serde_json::json!({"status": "closed"}),
+            serde_json::json!({"title": "Short"}),
+        ] {
+            assert_eq!(
+                status_of(update_context_as(&ctx, "user-a", &id, body).await).await,
+                200
+            );
+        }
+        let got = crate::test_support::output_json(get_as(&ctx, "user-a", &id).await).await;
+        assert_eq!(got["data"]["title"], "Short");
     }
 }

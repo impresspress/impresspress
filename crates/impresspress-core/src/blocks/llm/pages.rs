@@ -290,7 +290,6 @@ fn thread_list_items(threads: &[ContextView], active_id: Option<&str>) -> Markup
                 @let id = thread.id.as_str();
                 @let title = thread.title.as_str();
                 @let updated_at = thread.updated_at.as_str();
-                @let date = updated_at.get(..10).unwrap_or(updated_at);
                 @let is_active = active_id == Some(id);
                 a
                     .thread-card
@@ -303,8 +302,10 @@ fn thread_list_items(threads: &[ContextView], active_id: Option<&str>) -> Markup
                         span .thread-card__title {
                             @if title.is_empty() { "Untitled" } @else { (title) }
                         }
-                        @if !date.is_empty() {
-                            span .text-muted .thread-card__date { (date) }
+                        @if !updated_at.is_empty() {
+                            span .text-muted .thread-card__date {
+                                (components::timestamp(updated_at))
+                            }
                         }
                     }
                 }

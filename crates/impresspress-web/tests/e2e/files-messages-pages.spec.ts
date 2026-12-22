@@ -18,6 +18,9 @@ import { seedBucket } from './fixtures/storage';
  *   at every width from the phone to 1280: the list, a conversation and a
  *   task scroll nothing sideways, no card or entry overflows, the
  *   conversation keeps its room, and each page shows its one primary.
+ * - Messages: a blank title or message is refused at its field with what was
+ *   sent kept, a conversation and a task open at their newest message and add
+ *   on Enter, and the owner renames, closes, reopens and deletes one.
  * - Messages at 390px: a context is created from the list, and its
  *   conversation is one pane with a usable composer, no sideways scroll.
  *
@@ -310,4 +313,91 @@ test('messages with long titles and entries fit their frame at every width', asy
     for (const id of made) await api.delete(`/b/messages/api/contexts/${id}`, { headers });
     await api.dispose();
   }
+});
+
+for (const [name, type, scroller] of [
+  ['conversation', 'conversation', '#chat-messages'],
+  ['task', 'task', '#entries-list'],
+] as const) {
+  test(`a ${name} opens at its newest message, adds on Enter and refuses a blank one`, async ({ page, baseURL }) => {
+    test.setTimeout(120_000);
+    const api = await playwrightRequest.newContext({ baseURL, storageState: { cookies: [], origins: [] } });
+    const headers = { Authorization: await adminBearer(api), 'Content-Type': 'application/json' };
+    const made = await api.post('/b/messages/api/contexts', { headers, data: { type, title: `e2e ${name}` } });
+    const { id } = (await made.json()) as { id: string };
+    try {
+      for (let i = 1; i <= 25; i++) {
+        await api.post(`/b/messages/api/contexts/${id}/entries`, { headers, data: { content: `message ${i}` } });
+      }
+      await loginAsAdmin(page);
+      await page.goto(`/b/messages/contexts/${id}`, { waitUntil: 'networkidle' });
+      await expect(page.locator('.message-card').last()).toBeInViewport();
+      expect(await page.locator(scroller).evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+
+      const box = page.getByRole('textbox', { name: 'Message' });
+      await box.fill('sent with Enter');
+      await box.press('Enter');
+      await expect(page.locator('.message-card')).toHaveCount(26);
+      await expect(box).toHaveValue('');
+
+      await box.fill('   ');
+      await box.press('Enter');
+      await expect(page.getByRole('alert')).toHaveText('Enter a message.');
+      await expect(box).toBeFocused();
+      await expect(box).toHaveValue('   ');
+      await expect(page.locator('.message-card')).toHaveCount(26);
+
+      await box.fill('and again');
+      await box.press('Enter');
+      await expect(page.locator('.message-card')).toHaveCount(27);
+      await expect(page.locator('.form-error')).toHaveCount(0);
+      await expect(box).toHaveValue('');
+      await expect(box).toBeFocused();
+    } finally {
+      await api.delete(`/b/messages/api/contexts/${id}`, { headers });
+      await api.dispose();
+    }
+  });
+}
+
+test('a blank title is refused at its field, and a task is renamed, closed, reopened and deleted', async ({ page }) => {
+  test.setTimeout(120_000);
+  const title = `e2e task ${Date.now().toString(36)}`;
+  await loginAsAdmin(page);
+  await page.goto('/b/messages/', { waitUntil: 'networkidle' });
+
+  await page.getByLabel('Type').selectOption('task');
+  await page.getByLabel('Title').fill('   ');
+  await page.getByRole('button', { name: 'Create' }).click();
+  await expect(page.getByRole('alert')).toHaveText('Enter a title.');
+  await expect(page.getByLabel('Title')).toBeFocused();
+  await expect(page.getByLabel('Type')).toHaveValue('task');
+  await page.getByLabel('Title').fill(title);
+  await page.getByRole('button', { name: 'Create' }).click();
+  await expect(page.locator('.form-error')).toHaveCount(0);
+  await expect(page.getByLabel('Title')).toHaveValue('');
+  await expect(page.getByLabel('Type')).toHaveValue('conversation');
+  await page.locator('#context-list a', { hasText: title }).click();
+
+  const actions = page.locator('.topbar__actions');
+  const rename = page.getByRole('dialog', { name: 'Rename task' });
+  await actions.getByRole('button', { name: 'Rename' }).click();
+  await rename.getByLabel('Title').fill('  ');
+  await rename.getByRole('button', { name: 'Rename' }).click();
+  await expect(rename.getByRole('alert')).toHaveText('Enter a title.');
+  await rename.getByLabel('Title').fill(`${title} renamed`);
+  await rename.getByRole('button', { name: 'Rename' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: `${title} renamed` })).toBeVisible();
+
+  await actions.getByRole('button', { name: 'Mark as closed' }).click();
+  await expect(page.locator('.topbar__status')).toContainText('Closed');
+  await actions.getByRole('button', { name: 'Reopen' }).click();
+  await expect(page.locator('.topbar__status')).toContainText('Active');
+
+  await actions.getByRole('button', { name: 'Delete' }).click();
+  const confirm = page.getByRole('alertdialog', { name: 'Delete task' });
+  await expect(confirm).toContainText(`${title} renamed`);
+  await confirm.getByRole('button', { name: 'Delete task' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Messages' })).toBeVisible();
+  await expect(page.locator('#context-list')).not.toContainText(title);
 });

@@ -93,10 +93,11 @@ pub struct ChatResponse {
     /// concatenated.
     pub content: String,
     // The 500 on a refused store is `routes::chat::handle_chat`'s.
-    /// Id of the assistant entry persisted in the messages block. Always
-    /// populated: a reply the store refused is answered with a 500, not a
-    /// body.
-    pub message_id: String,
+    /// Id of the assistant entry persisted in the messages block. `null` only
+    /// when `content` is blank: the model answered with no text, and a thread
+    /// stores no empty messages. A reply the store refused is answered with a
+    /// 500, not a body.
+    pub message_id: Option<String>,
     /// The model the request was served by, after per-thread and default
     /// resolution.
     pub model: String,

@@ -16,7 +16,7 @@ use crate::{
     },
 };
 
-/// What an operator types into the new-context form and the composers.
+/// What an operator types into the new-item form and the composers.
 const OPERATOR_INPUT: &[(&str, &str)] = &[("title", "Probe typed"), ("content", "probe typed")];
 
 fn fixture() -> Pin<Box<dyn Future<Output = Fixture>>> {
@@ -113,6 +113,8 @@ pub(super) fn entry() -> Entry {
         must_fire: &[
             "create /b/messages/api/contexts",
             "create /b/messages/api/contexts/{id}/entries",
+            "update /b/messages/api/contexts/{id}",
+            "delete /b/messages/api/contexts/{id}",
         ],
     }
 }
