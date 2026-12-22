@@ -121,6 +121,26 @@ pub async fn inbox(ctx: &dyn Context, msg: &Message) -> OutputStream {
             .await
         }
     };
+    // A type past the first hundred can still be what the list is filtered
+    // by, and is then offered under its title too.
+    let mut filter_types = types.clone();
+    let filtered_type = msg.query("type_id");
+    if !filtered_type.is_empty() && !types.iter().any(|kind| kind.id == filtered_type) {
+        match repo::get_type(ctx, filtered_type).await {
+            Ok(kind) => filter_types.push(kind),
+            Err(error) if error.code == wafer_run::ErrorCode::NotFound => {}
+            Err(error) => {
+                return error_page(
+                    ctx,
+                    msg,
+                    Section::Inbox,
+                    error,
+                    "Could not load ticket types",
+                )
+                .await
+            }
+        }
+    }
     let filtered = FILTER_KEYS.iter().any(|key| !msg.query(key).is_empty());
     let pagination = std::num::NonZeroU32::new(page_size.min(100) as u32).map(|per_page| {
         components::pagination(
@@ -132,7 +152,10 @@ pub async fn inbox(ctx: &dyn Context, msg: &Message) -> OutputStream {
     });
     let content = html! {
         (templates::list_page(
-            Some(filter_form(msg, &types, &assignees.options(), filtered)),
+            Some(filter_form(
+                msg,
+                &filter_types,
+                &assignees.options(), filtered)),
             ticket_table(&tickets.records, inbox_empty_state(msg)),
             pagination,
         ))
@@ -614,15 +637,12 @@ fn ticket_table(
 }
 
 fn create_ticket_modal(types: &[db::Record]) -> Markup {
-    let active: Vec<&db::Record> = types
-        .iter()
-        .filter(|kind| service::bool_field(kind, "active"))
-        .collect();
+    let any_active = types.iter().any(|kind| service::bool_field(kind, "active"));
     components::modal(
         CREATE_TICKET_MODAL,
         "New internal ticket",
         html! {
-            @if active.is_empty() {
+            @if !any_active {
                 (components::callout(
                     CalloutTone::Info,
                     "No active ticket type",
@@ -2292,6 +2312,33 @@ pub(super) mod render_tests {
         )
         .await;
         assert_eq!(body["total_count"], 2, "{body}");
+    }
+
+    /// The Type filter offers the first hundred types; a list filtered by a
+    /// later one says which it is.
+    #[tokio::test]
+    async fn a_type_past_the_offered_ones_is_shown_by_its_title() {
+        let (ctx, kind, _) = seeded().await;
+        let first = repo::get_type(&ctx, &kind).await.expect("type").data;
+        let mut last = String::new();
+        for n in 0..=100 {
+            let mut data: HashMap<_, _> = first.clone().into_iter().collect();
+            last = uuid::Uuid::now_v7().to_string();
+            data.insert("id".into(), serde_json::json!(last));
+            data.insert("key".into(), serde_json::json!(format!("kind-{n}")));
+            data.insert("title".into(), serde_json::json!(format!("Kind {n}")));
+            data.insert("sort_order".into(), serde_json::json!(1_000 + n));
+            db::create(&ctx, repo::TYPES, data).await.expect("create");
+        }
+        let html = page(&ctx, INBOX).await;
+        assert!(!html.contains("Kind 100"), "{html}");
+        let html = page(&ctx, &format!("{INBOX}?type_id={last}")).await;
+        assert!(
+            html.contains(&format!(
+                r#"<option value="{last}" selected>Kind 100</option>"#
+            )),
+            "{html}"
+        );
     }
 
     /// Each filter still shows the value the list is filtered by when it is
