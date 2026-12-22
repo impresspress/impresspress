@@ -870,6 +870,10 @@ fn redact_under_template(template: &str, request: &[&str]) -> Option<RedactedPat
 /// One value is not echoed: a variable's, when it holds text around an encoded
 /// separator (`photos%2F<token>`). There the router binds as one name what a
 /// client meant as two segments, the second of which may be the capability.
+///
+/// Nor is it a match when a capability variable is bound to encoded separators
+/// alone: the request skipped a segment, and the capability is in a later
+/// variable. [`redact_under_template`] stores nothing of the request from there.
 fn redact_router_match(template: &str, path: &str) -> Option<RedactedPath> {
     let capability_at = capability_position(&template_segments(template))?;
     let with_slash = (!path.ends_with('/')).then(|| format!("{path}/"));
@@ -894,7 +898,12 @@ fn redact_router_match(template: &str, path: &str) -> Option<RedactedPath> {
                 out.extend(&segments[i..]);
                 break;
             }
-            Some((name, false)) if path_var_is_capability(name) => out.push(expected),
+            Some((name, false)) if path_var_is_capability(name) => {
+                if request_segments(segments[i]).is_empty() {
+                    return None;
+                }
+                out.push(expected);
+            }
             Some(_) if splits_on_encoded_separator(segments[i]) => out.push(expected),
             _ => out.push(segments[i]),
         }
@@ -3876,6 +3885,7 @@ mod secret_path_redaction_tests {
         const SHARE: &str = "/b/s/{token}";
         const BUCKET: &str = "/b/x/{bucket}/{token}";
         const REST: &str = "/b/x/{token...}";
+        const NAMED: &str = "/b/x/{token}/{name}";
         for (templates, path, stored) in [
             (&[SHARE][..], "/b/s/TOK", "/b/s/{token}"),
             (&[SHARE], "/b/s/TOK/report.pdf", "/b/s/{token}/…"),
@@ -3914,6 +3924,10 @@ mod secret_path_redaction_tests {
             (&[BUCKET], "/b/x/%2f/TOK", "/b/x/%2f/{token}"),
             (&[BUCKET], "/b/x/%2f/TOK/extra", "/b/x/{bucket}/{token}"),
             (&[BUCKET], "/b/x/%2f/TOK/a/b", "/b/x/{bucket}/{token}/…"),
+            // The router binds `/` as the capability and the token as the name.
+            (&[NAMED], "/b/x/%2F/TOK", "/b/x/{token}"),
+            (&[NAMED], "/b/x/%2f%2F/TOK/", "/b/x/{token}"),
+            (&[NAMED], "/b/x/TOK/a.pdf", "/b/x/{token}/a.pdf"),
             (&[REST], "/b/x/TOK", "/b/x/{token...}"),
             (&[REST], "/b/x//a/TOK/b/", "/b/x/{token...}"),
             // The earliest capability decides, whatever the declaration

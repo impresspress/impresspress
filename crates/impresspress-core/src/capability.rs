@@ -26,23 +26,31 @@ const CAPABILITY_BYTES: usize = 32;
 
 /// The run of consecutive hex digits that marks a capability.
 ///
-/// A capability has 64 hex digits of 4 bits each. A fragment too short to be
-/// recognised has at most 39 of them, which leaves 25 digits, 100 bits,
+/// A capability has 64 hex digits of 4 bits each. One that was cut short and
+/// is not recognised has at most 39 of them left, so 25 digits, 100 bits, stay
 /// unknown: not worth guessing at.
 ///
-/// It is also above the 32 digits of a UUID, dashed or not, so record ids stay
-/// readable in the log. What it does catch besides capabilities is a digest in
-/// a name (40 digits of SHA-1, 64 of SHA-256) and a name made of two ids. That
-/// is the cheap direction: such a row loses one segment, where a missed
-/// capability is a live credential in a table that several pages read.
+/// That holds for a truncated capability, not for a whole one in pieces. One
+/// that is split across two path segments, or broken by a letter outside
+/// `a`–`f` other than the escapes [`carries_capability`] skips, can be left
+/// with no run this long, and is then stored in full. Runs are not joined
+/// across a `/`, because two neighbouring ids would make one.
+///
+/// The threshold is also above the 32 digits of a UUID, dashed or not, so
+/// record ids stay readable in the log. What it does catch besides capabilities
+/// is a digest in a name (40 digits of SHA-1, 64 of SHA-256) and a name made of
+/// two ids. That is the cheap direction: such a row loses one segment, where a
+/// missed capability is a live credential in a table that several pages read.
 const RECOGNISED_RUN: usize = 40;
 
 const _: () = assert!(RECOGNISED_RUN <= CAPABILITY_BYTES * 2);
 
 /// How many layers of percent-encoding are undone before looking for a run.
 ///
-/// Stopping early hides nothing: an escape that is left over is itself hex
-/// digits once its `%` is dropped, so it lengthens a run and never breaks one.
+/// An escape that is left over is itself hex digits once its `%` is dropped, so
+/// it lengthens a run and does not break one. The exception is a backslash
+/// under more layers than this, which is not seen as the start of an escape
+/// pair ([`carries_capability`]).
 const DECODE_LAYERS: usize = 4;
 
 /// What the request log stores in place of a path segment, or a word of an
@@ -70,10 +78,11 @@ pub async fn mint(ctx: &dyn Context) -> Result<String, WaferError> {
 /// `direct%252F<token>`) parts the token from what precedes it, and so that a
 /// name in another script, whose escapes are hex digits, is not taken for one.
 /// Punctuation is dropped because a mail client that wraps a long link leaves
-/// a space, a newline or a `=` in the middle of the token.
+/// a space, a newline or a `=` in the middle of the token. A link copied out
+/// of escaped text has a literal `\n`, `\r` or `\t` there instead, so those
+/// pairs are dropped like the whitespace they stand for.
 ///
-/// A letter outside `a`–`f` does end a run, so a token someone broke up with
-/// one is not recognised.
+/// Any other letter outside `a`–`f` ends a run ([`RECOGNISED_RUN`]).
 fn carries_capability(segment: &str) -> bool {
     // Most segments are shorter than the run they would need.
     if segment.len() < RECOGNISED_RUN {
@@ -88,7 +97,13 @@ fn carries_capability(segment: &str) -> bool {
         bytes = Cow::Owned(decoded);
     }
     let mut run = 0;
-    for byte in bytes.iter().filter(|byte| byte.is_ascii_alphanumeric()) {
+    let mut previous = 0;
+    for &byte in bytes.iter() {
+        let ends_escape_pair = previous == b'\\' && matches!(byte, b'n' | b'r' | b't');
+        previous = byte;
+        if ends_escape_pair || !byte.is_ascii_alphanumeric() {
+            continue;
+        }
         run = if byte.is_ascii_hexdigit() { run + 1 } else { 0 };
         if run == RECOGNISED_RUN {
             return true;
@@ -117,31 +132,30 @@ pub fn redact_path(path: &str) -> Cow<'_, str> {
     Cow::Owned(segments.join("/"))
 }
 
-/// [`redact_path`] for prose that may quote part of a path, such as an error
-/// message: a word that carries a capability is replaced. Where only several
-/// words together carry one, everything between the slashes around them is.
+/// `text` (an error message, which may quote part of a request) with every word
+/// that carries a capability replaced by [`REDACTED`], and everything else
+/// exactly as it was. A word ends at whitespace or a `/`.
+///
+/// Prose is not a path: ids, dates and numbers stand side by side in it, so
+/// each word is judged alone. That leaves out a token that a wrapped link broke
+/// in two: in the path it is one segment and is recognised, but a message that
+/// quotes it with the space in it has two words, neither long enough.
 pub fn redact_text(text: &str) -> Cow<'_, str> {
-    if !text.split('/').any(carries_capability) {
+    let ends_word = |c: char| c == '/' || c.is_whitespace();
+    if !text.split(ends_word).any(carries_capability) {
         return Cow::Borrowed(text);
     }
-    let words = text
-        .split('/')
-        .map(|piece| {
-            piece
-                .split(' ')
-                .map(|word| {
-                    if carries_capability(word) {
-                        REDACTED
-                    } else {
-                        word
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .collect::<Vec<_>>()
-        .join("/");
-    Cow::Owned(redact_path(&words).into_owned())
+    let mut out = String::with_capacity(text.len());
+    for piece in text.split_inclusive(ends_word) {
+        let word = piece.trim_end_matches(ends_word);
+        if carries_capability(word) {
+            out.push_str(REDACTED);
+            out.push_str(&piece[word.len()..]);
+        } else {
+            out.push_str(piece);
+        }
+    }
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -166,6 +180,11 @@ mod tests {
             (format!("{head}={tail}"), true),
             (format!("{head}%3D%0D%0A{tail}"), true),
             (format!("{head}%FF{tail}"), true),
+            (format!("{head}%5Cn{tail}"), true),
+            (format!("{head}%5Cr%5Cn{tail}"), true),
+            (format!("{head}\\t{tail}"), true),
+            // Without the backslash it is a letter like any other.
+            (format!("{head}n{tail}"), false),
             (TOKEN[..40].to_string(), true),
             (TOKEN[..39].to_string(), false),
             (format!("{}%2F.-_", &TOKEN[..39]), false),
@@ -190,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_segment_or_word_that_carries_a_capability_is_replaced() {
+    fn only_the_segment_that_carries_a_capability_is_replaced() {
         assert_eq!(
             redact_path(&format!("/b/storage//photos/x-{TOKEN}.pdf/")),
             "/b/storage//photos/<redacted>/"
@@ -199,19 +218,54 @@ mod tests {
             redact_path("/b/storage/photos/"),
             Cow::Borrowed("/b/storage/photos/")
         ));
-        assert_eq!(
-            redact_text(&format!("get photos/{TOKEN}: timed out after 30s")),
-            "get photos/<redacted> timed out after 30s"
-        );
+    }
+
+    /// A known limit: runs are not joined across a `/`.
+    #[test]
+    fn a_capability_split_across_two_segments_is_not_recognised() {
         let (head, tail) = TOKEN.split_at(30);
-        assert_eq!(
-            redact_text(&format!("get photos/{head} {tail}")),
-            "get photos/<redacted>"
-        );
-        assert!(matches!(
-            redact_text("Object not found"),
-            Cow::Borrowed("Object not found")
-        ));
+        let path = format!("/b/storage/{head}/{tail}");
+        assert_eq!(redact_path(&path), path);
+        // The reason: two neighbouring ids stay two ids.
+        let ids = "/b/x/01a29c75-11cd-7823-b265-fe6847e2872c/7b9d2c11-44aa-4e0f-9c3d-1f2e3a4b5c6d";
+        assert_eq!(redact_path(ids), ids);
+    }
+
+    #[test]
+    fn a_message_loses_the_words_that_carry_a_capability_and_nothing_else() {
+        const A: &str = "01a29c75-11cd-7823-b265-fe6847e2872c";
+        const B: &str = "7b9d2c11-44aa-4e0f-9c3d-1f2e3a4b5c6d";
+        let (head, tail) = TOKEN.split_at(30);
+        for (message, stored) in [
+            (
+                format!("get /b/storage/photos/{TOKEN}/a.txt:  timed out\nafter 30s"),
+                "get /b/storage/photos/<redacted>/a.txt:  timed out\nafter 30s".to_string(),
+            ),
+            (
+                format!("no share ({TOKEN}), nor {TOKEN}.pdf\tnor direct%2F{TOKEN}"),
+                "no share <redacted> nor <redacted>\tnor <redacted>".to_string(),
+            ),
+            // The accepted cost: two ids with no space between are one word.
+            (
+                format!("Key (a,b)=({A},{B}) already exists."),
+                "Key <redacted> already exists.".to_string(),
+            ),
+        ] {
+            assert_eq!(redact_text(&message), stored);
+        }
+        for message in [
+            "Object not found".to_string(),
+            format!("Key (user_id, bucket_id)=({A}, {B}) already exists."),
+            format!("bucket {A} 2026-12-22 08:16:15 locked"),
+            format!("no path {A}/{B}"),
+            // A known limit: a token quoted with a space in it is two words.
+            format!("no share {head} {tail}"),
+        ] {
+            assert!(
+                matches!(redact_text(&message), Cow::Borrowed(kept) if kept == message),
+                "{message}"
+            );
+        }
     }
 
     #[tokio::test]
