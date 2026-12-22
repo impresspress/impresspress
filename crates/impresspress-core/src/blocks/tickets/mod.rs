@@ -314,7 +314,7 @@ crate::impresspress_feature_block! {
         if msg.kind == "tickets.maintenance" {
             return ok_json(&maintenance::prune(ctx, chrono::Utc::now()).await);
         }
-        let route = match endpoint_match::resolve(&mut msg, ROUTES) {
+        let route = match endpoint_match::resolve(ctx, &mut msg, ROUTES).await {
             Ok(route) => route,
             Err(not_found) => return not_found,
         };

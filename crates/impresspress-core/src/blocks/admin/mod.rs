@@ -776,7 +776,7 @@ crate::impresspress_feature_block! {
         // matcher binds `{id}`, `{key}` and `{name}` into `req.param.*` for
         // the handlers' `msg.var` readers; nothing else in this block reads
         // a path.
-        let route = match endpoint_match::resolve(&mut msg, ROUTES) {
+        let route = match endpoint_match::resolve(ctx, &mut msg, ROUTES).await {
             Ok(route) => route,
             Err(not_found) => return not_found,
         };
@@ -1104,8 +1104,8 @@ mod tests {
 
     use super::*;
 
-    /// A mistyped admin URL is the styled 404 page in a browser and the JSON
-    /// 404 to an API caller.
+    /// A mistyped admin URL is the styled 404 page in a browser, inside the
+    /// admin shell, and the JSON 404 to an API caller.
     #[tokio::test]
     async fn an_unknown_admin_path_is_the_html_404_page_and_json_for_the_api() {
         let ctx = crate::test_support::TestContext::with_admin()
@@ -1119,6 +1119,8 @@ mod tests {
         assert_eq!(page.status, 404);
         let body = String::from_utf8(page.body).unwrap();
         assert!(crate::ui::layout::is_document(&body), "{body}");
+        assert!(body.contains(r#"data-nav="admin""#), "{body}");
+        assert!(body.contains("Back to the dashboard"), "{body}");
         let api = test_support::browser_request(
             &ctx,
             crate::test_support::admin_msg("retrieve", "/b/admin/api/nope"),

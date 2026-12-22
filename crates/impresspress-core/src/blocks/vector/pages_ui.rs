@@ -323,13 +323,13 @@ const BACK_TO_INDEXES: ui::BackLink<'static> = ui::BackLink {
 /// row and answers through `crud::db_error_page`.
 pub async fn index_detail_page(ctx: &dyn Context, msg: &Message, name: &str) -> OutputStream {
     if super::service::validate_index_name(name).is_err() {
-        return ui::not_found_response(msg);
+        return ui::not_found_response(ctx, msg).await;
     }
     let storage_name = super::service::prefixed_index_name(name);
 
     let row = match super::service::get_index_row(ctx, &storage_name).await {
         Ok(Some(r)) => r,
-        Ok(None) => return ui::not_found_response(msg),
+        Ok(None) => return ui::not_found_response(ctx, msg).await,
         Err(e) => {
             return ui::shell_error_page(
                 ctx,
