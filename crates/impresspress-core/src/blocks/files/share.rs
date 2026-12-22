@@ -180,7 +180,7 @@ pub async fn handle_direct_access(
                             Please try again later.";
             return dead_link(ctx, msg, 503, sentence, err_unavailable(sentence)).await;
         }
-        Err(e) => return crud::db_error_page(msg, e, "Shared file lookup failed"),
+        Err(e) => return crud::db_error_page(msg, e, "Shared file read failed"),
     };
 
     // Spend the access. The cap lives inside the UPDATE's WHERE clause —

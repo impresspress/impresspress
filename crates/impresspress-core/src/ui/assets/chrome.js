@@ -994,9 +994,12 @@ document.addEventListener("input", function (e) {
         } else {
             field = document.getElementById(COPY_ID + "-text");
             if (!field) throw new Error("this page has no #" + COPY_ID + " to show the text in");
+            openModal(COPY_ID, o.opener instanceof Element ? o.opener : null);
+            // After opening it: the dialog may have just closed with its
+            // `close` event still queued, and `openModal` then finishes that
+            // closing first, which clears this field (`finishClose`).
             // Its default, so Esc does not ask about unsaved changes.
             field.defaultValue = text;
-            openModal(COPY_ID, o.opener instanceof Element ? o.opener : null);
         }
         field.focus();
         field.select();

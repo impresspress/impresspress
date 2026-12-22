@@ -5,8 +5,8 @@ use wafer_run::{context::Context, Message, OutputStream};
 
 use super::{api_post_script, signup_script, site_config};
 use crate::{
-    blocks::auth_ui::redirect::is_safe_local_redirect,
     config_vars::ALLOW_SIGNUP_KEY,
+    http::is_safe_local_redirect,
     ui::{
         self,
         components::{alert, auth_panel, password_field, AlertVariant, PasswordPurpose},
@@ -49,7 +49,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
     let redirect_qs = if redirect.is_empty() {
         String::new()
     } else {
-        format!("?redirect={redirect}")
+        format!("?redirect={}", crate::util::urlencode(&redirect))
     };
 
     let markup = ui::layout::page(

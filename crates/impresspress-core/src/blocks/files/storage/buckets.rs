@@ -5,7 +5,9 @@ use wafer_core::clients::storage as store;
 use wafer_run::{context::Context, ErrorCode, InputStream, Message, OutputStream};
 
 use super::{
-    access::require_bucket_access, params::extract_bucket_name, validation::is_valid_bucket_name,
+    access::require_bucket_access,
+    params::extract_bucket_name,
+    validation::{is_valid_bucket_name, RESERVED_BUCKET_NAMES},
 };
 use crate::{
     blocks::{
@@ -67,6 +69,13 @@ pub(in crate::blocks::files) async fn handle_create_bucket(
     }
     if !is_valid_bucket_name(&body.name) {
         return err_bad_request("Invalid bucket name");
+    }
+    if RESERVED_BUCKET_NAMES.contains(&body.name.as_str()) {
+        return err_bad_request(&format!(
+            "\"{}\" can't be a bucket name. These names are reserved: {}.",
+            body.name,
+            RESERVED_BUCKET_NAMES.join(", ")
+        ));
     }
 
     // The metadata row goes in FIRST, because it is the claim on the name:
@@ -336,6 +345,37 @@ mod integration_tests {
                 .is_none(),
             "the claim must be rolled back when the folder could not be created",
         );
+    }
+
+    /// A name this block's own addresses use is refused before anything is
+    /// written, in a sentence that lists them all — what the "New bucket" form,
+    /// which posts here, shows. A bucket that has such a name keeps working.
+    #[tokio::test]
+    async fn a_reserved_bucket_name_is_refused_at_creation_only() {
+        let ctx = ctx_with_storage().await;
+        for name in RESERVED_BUCKET_NAMES {
+            let out = handle_create_bucket(
+                &ctx,
+                &create_bucket_msg("alice"),
+                create_bucket_body(name, false),
+            )
+            .await;
+            let parts = wafer_block::http_codec::collect_http_response(out).await;
+            assert_eq!(parts.status, 400, "{name}");
+            let body = String::from_utf8(parts.body).expect("utf-8");
+            for reserved in RESERVED_BUCKET_NAMES {
+                assert!(body.contains(reserved), "{name}: {body}");
+            }
+        }
+        let rows = repo::buckets::list_visible(&ctx, None).await.expect("list");
+        assert!(rows.rows.is_empty(), "nothing was created");
+
+        seed_bucket(&ctx, "files", "alice").await;
+        store::create_folder(&ctx, "files", false)
+            .await
+            .expect("create folder");
+        let out = handle_delete_bucket(&ctx, &delete_bucket_msg("files")).await;
+        assert_eq!(output_json(out).await["deleted"], serde_json::json!(true));
     }
 
     /// The rollback deletes the row it inserted, not every row with that name.

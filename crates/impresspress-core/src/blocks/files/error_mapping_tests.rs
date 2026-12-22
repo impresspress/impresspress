@@ -304,6 +304,83 @@ async fn a_refused_share_access_spend_is_403() {
     report(misses);
 }
 
+/// Storage's answer to the read of a file's bytes, on each route that serves
+/// them. A refusal is what it is everywhere else: a missing grant is a 403 and
+/// a quota a 429, neither of them "try again later" for as long as the
+/// deployment lasts. Bytes that are missing, or a store that is away, are the
+/// 503 that says so. Whatever the answer, a share link and its count stand.
+#[tokio::test]
+async fn a_failed_read_of_the_bytes_is_classified_on_every_route() {
+    let ctx = with_a_file().await;
+    let object = repo::objects::find_by_bucket_key(&ctx, "photos", "a.png")
+        .await
+        .expect("lookup")
+        .expect("the file");
+    let new = repo::shares::NewShare {
+        token: "share-token-1",
+        object_id: &object.id,
+        bucket: "photos",
+        key: "a.png",
+        created_by: "alice",
+        created_at: "2026-09-05T00:00:00Z",
+        expires_at: "2099-09-05T00:00:00Z",
+        max_access_count: None,
+    };
+    let share = repo::shares::insert(&ctx, new).await.expect("seed share");
+    let own = "can't be served right now";
+    let quota = WaferError::new(ErrorCode::ResourceExhausted, "storage reads used up");
+    let mut misses = Vec::new();
+    for (error, status, page_says) in [
+        (wrap_denial(), 403, "You don't have access"),
+        (quota, 429, "over its usage limit"),
+        (WaferError::new(ErrorCode::NotFound, "no blob"), 503, own),
+        (WaferError::new(ErrorCode::Unavailable, "away"), 503, own),
+    ] {
+        let code = error.code;
+        let failing = FailingServiceOpContext::failing_with(
+            ctx.clone(),
+            "wafer-run/storage",
+            vec![ServiceOp::STORAGE_GET, ServiceOp::STORAGE_GET_STREAMING],
+            error,
+        );
+        for (msg, page) in [
+            (
+                user("retrieve", "/b/storage/api/buckets/photos/objects/a.png"),
+                false,
+            ),
+            (user("retrieve", "/b/storage/files/photos/a.png"), true),
+            (
+                anon_msg("retrieve", "/b/storage/direct/share-token-1"),
+                true,
+            ),
+        ] {
+            let path = msg.path().to_string();
+            for accept in ["text/html", "application/json"] {
+                let mut msg = msg.clone();
+                msg.set_meta("http.header.accept", accept);
+                let out = FilesBlock::new()
+                    .handle(&failing, msg, InputStream::empty())
+                    .await;
+                let parts = wafer_block::http_codec::collect_http_response(out).await;
+                let body = String::from_utf8_lossy(&parts.body);
+                let right = if page && accept == "text/html" {
+                    crate::ui::layout::is_document(&body) && body.contains(page_says)
+                } else {
+                    serde_json::from_slice::<serde_json::Value>(&parts.body).is_ok()
+                };
+                if parts.status != status || !right || body.contains("holds no grant") {
+                    misses.push(format!("{code:?} {path} {accept}: {} {body}", parts.status));
+                }
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+    let share = repo::shares::find_by_id(&ctx, &share.id)
+        .await
+        .expect("the share stands");
+    assert_eq!(share.access_count, 0);
+}
+
 /// Every server-rendered files page answers a refused read with the 403 page.
 #[tokio::test]
 async fn refused_page_reads_are_the_403_page() {

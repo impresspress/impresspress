@@ -22,6 +22,33 @@ pub(in crate::blocks::files) fn is_valid_storage_key(key: &str) -> bool {
         && !key.contains('\\')
 }
 
+/// Whether an object may be stored under `key`, or the sentence that says why
+/// not: [`is_valid_storage_key`], and every part of it has a name.
+///
+/// The browser addresses tell a file from a folder by the trailing slash
+/// (`/b/storage/{bucket}/{prefix...}/`), so a key that ends in one, or that
+/// has an empty segment, names nothing a page can open. Asked of a new object
+/// only: requests for one already stored are held to
+/// [`is_valid_storage_key`].
+pub(super) fn check_new_object_key(key: &str) -> Result<(), &'static str> {
+    if !is_valid_storage_key(key) {
+        return Err("Invalid object key");
+    }
+    if key.split('/').any(str::is_empty) {
+        return Err(
+            "A file needs a name. The key must not end with \"/\" or contain an empty folder name.",
+        );
+    }
+    Ok(())
+}
+
+/// Names no new bucket may take: the fixed third segments of this block's
+/// `/b/storage/…` addresses, where a bucket's own pages have its name. A
+/// bucket named `admin` would have the administration's pages for its own.
+/// `table_tests` holds the list to the route table.
+pub(in crate::blocks::files) const RESERVED_BUCKET_NAMES: &[&str] =
+    &["admin", "api", "direct", "files"];
+
 /// Minimum / maximum bucket-name length (S3-compatible).
 pub(in crate::blocks::files) const BUCKET_NAME_MIN_LEN: usize = 3;
 pub(in crate::blocks::files) const BUCKET_NAME_MAX_LEN: usize = 63;
@@ -75,6 +102,20 @@ mod tests {
         assert!(!is_valid_storage_key("/absolute/path"));
         assert!(!is_valid_storage_key("file\0name"));
         assert!(!is_valid_storage_key(".."));
+    }
+
+    #[test]
+    fn a_new_object_key_names_every_part_of_itself() {
+        for key in ["file.txt", "dir/file.txt", "a/b/c/file.txt"] {
+            assert_eq!(check_new_object_key(key), Ok(()), "{key}");
+        }
+        for key in ["nested/", "a//b.txt", "a/b//"] {
+            assert!(is_valid_storage_key(key), "{key} can be read");
+            let refusal = check_new_object_key(key).expect_err(key);
+            assert!(refusal.starts_with("A file needs a name."), "{refusal}");
+        }
+        assert_eq!(check_new_object_key("../x"), Err("Invalid object key"));
+        assert_eq!(check_new_object_key("/x"), Err("Invalid object key"));
     }
 
     #[test]

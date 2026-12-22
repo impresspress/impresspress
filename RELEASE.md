@@ -30,8 +30,9 @@ nothing and the Shares pages list it as "File deleted" until someone removes
 it. Uploading a new version over a file is not a delete: its links keep working
 and serve the new version.
 
-A link whose file exists but cannot be read from storage answers 503 and is
-kept, where it answered 404.
+A link whose file exists, but whose bytes are missing or whose store is not
+answering, answers 503 and is kept, where it answered 404. A read that storage
+refuses is a 403 or a 429.
 
 Migration `files/006_share_object_id` adds the column `object_id` to
 `impresspress__files__cloud_shares`, fills it in for the links whose file is
@@ -51,7 +52,28 @@ where the API route answers JSON. Both take `?download=1`, which serves the
 file as an attachment whatever its type.
 
 `GET /b/storage/api/buckets/{bucket}/objects/{key}` answers 503, not 404, for
-an object that exists and whose bytes storage cannot hand over.
+an object that exists and whose bytes are missing or whose store is not
+answering. A read that storage refuses is a 403 or a 429.
+
+### Files: reserved bucket names and keys that cannot be uploaded
+
+`POST /b/storage/api/buckets` refuses the names `admin`, `api`, `direct` and
+`files` with a 400: a bucket's pages are at `/b/storage/{bucket}/`, where those
+names belong to other pages. An existing bucket with one of them is not
+touched. Its objects are served by the API, and its page is reachable only
+where no other route has the address, so consider moving its files to a bucket
+with another name.
+
+An upload whose key ends in `/` or has an empty folder name (`a//b.txt`) is
+refused with a 400. An object already stored under such a key is still read and
+deleted through the API.
+
+### Pages: which addresses answer JSON to a browser
+
+An address is the API's when it starts `/b/{block}/api/` or
+`/b/{block}/admin/api/`. An `api` further along, such as a folder of that name
+in a bucket, no longer makes one: a browser gets pages there, and the login
+page when signed out.
 
 ### Files: a share's `max_access_count` must be a cap
 

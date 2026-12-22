@@ -36,6 +36,8 @@ pub(in crate::blocks::files) use objects::{
     handle_upload_object,
 };
 pub(in crate::blocks::files) use search::{handle_recent, handle_search};
+#[cfg(test)]
+pub(in crate::blocks::files) use validation::RESERVED_BUCKET_NAMES;
 pub(in crate::blocks::files) use validation::{
     is_valid_bucket_name, is_valid_storage_key, BUCKET_NAME_MAX_LEN, BUCKET_NAME_MIN_LEN,
     BUCKET_NAME_PATTERN,

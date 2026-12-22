@@ -38,6 +38,12 @@ test('a bucket created from the modal takes an upload with labelled row controls
   await page.locator('.topbar__actions').getByRole('button', { name: 'New bucket' }).click();
   const dialog = page.getByRole('dialog', { name: 'New bucket' });
   await expect(dialog).toBeVisible();
+  // A name the block's own addresses use is refused where it was typed.
+  await dialog.getByLabel('Name').fill('files');
+  await dialog.getByRole('button', { name: 'Create bucket' }).click();
+  await expect(dialog.getByRole('alert')).toHaveText(
+    `"files" can't be a bucket name. These names are reserved: admin, api, direct, files.`,
+  );
   await dialog.getByLabel('Name').fill(bucket);
   await dialog.getByRole('button', { name: 'Create bucket' }).click();
   await expect(page).toHaveURL(new RegExp(`/b/storage/${bucket}/$`));
@@ -319,6 +325,24 @@ test('Download saves a file the browser would show', async ({ page, baseURL }) =
   await page.getByRole('menuitem', { name: 'Download' }).click();
   expect((await saving).suggestedFilename()).toBe('notes.txt');
   await expect(page).toHaveURL(new RegExp(`/b/storage/${bucket}/$`));
+});
+
+test('a file in a folder named api opens, downloads, and is a page once deleted', async ({ page, baseURL }) => {
+  const { bucket, remove } = await seedBucket(baseURL, ['api/spec.txt']);
+  await loginAsAdmin(page);
+  await page.goto(`/b/storage/${bucket}/`, { waitUntil: 'networkidle' });
+  await page.getByRole('link', { name: 'api' }).click();
+  await page.getByRole('button', { name: 'Actions for spec.txt' }).click();
+  const saving = page.waitForEvent('download');
+  await page.getByRole('menuitem', { name: 'Download' }).click();
+  expect((await saving).suggestedFilename()).toBe('spec.txt');
+  const file = page.getByRole('link', { name: 'spec.txt' });
+  await file.click();
+  await expect(page.locator('body')).toHaveText('api/spec.txt');
+  await page.goBack();
+  await remove('api/spec.txt');
+  await file.click();
+  await expect(page.locator('.status-page')).toContainText("This file isn't here. It may have been deleted.");
 });
 
 test('Download of a file deleted meanwhile is a page, and Back returns to the folder', async ({ page, baseURL }) => {

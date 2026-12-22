@@ -214,6 +214,10 @@ const ROUTES: &[EndpointRoute<Route>] = &[
         Route::CreateBucket,
     )
     .summary("Create bucket")
+    .description(
+        "A name is 3 to 63 lowercase letters, digits and hyphens. A name this service uses in \
+         its own addresses is refused with a 400 that lists them.",
+    )
     .output(response_schema_of::<contracts::BucketCreatedResponse>)
     .tags(&["storage"]),
     // Never declared before this PR; `storage/search.rs` scopes both by
@@ -289,6 +293,10 @@ const ROUTES: &[EndpointRoute<Route>] = &[
         Route::UploadObject,
     )
     .summary("Upload file")
+    .description(
+        "Stores the request body, or the file part of a multipart body, under `?key=`. A key \
+         that ends in `/` or has an empty folder name is refused with a 400.",
+    )
     .path_params(list_objects_path_schema)
     .output(response_schema_of::<contracts::ObjectUploadedResponse>)
     .tags(&["storage"]),
@@ -350,7 +358,7 @@ const ROUTES: &[EndpointRoute<Route>] = &[
     .summary("Object list (nested)"),
     // The object as a place a browser goes: what the file list links to, and
     // with `?download=1` what its Download follows. The same handler as the
-    // API row above, whose path is under `/api/` and so answers a refusal in
+    // API row above, whose address is the API's and so answers a refusal in
     // JSON whoever asks (`ui::wants_page`); here a browser is shown a page, and
     // sent to sign in when its session has ended.
     //
@@ -1187,6 +1195,36 @@ mod open_file_tests {
         assert_refused(&ctx, DOWNLOAD, "alice", 503, "can't be served right now").await;
     }
 
+    /// A bucket and a key are the caller's words, and a folder named `api`
+    /// makes no address the API's: signed out, its files and its folder page
+    /// lead to the login page, and a file that is gone is a page. The API's own
+    /// addresses answer a browser in JSON.
+    #[tokio::test]
+    async fn a_folder_named_api_is_a_folder() {
+        let ctx = with_a_file().await;
+        for path in [
+            "/b/storage/files/photos/docs/api/spec.json",
+            "/b/storage/files/photos/api/spec.json",
+            "/b/storage/photos/api/",
+        ] {
+            let page = get(&ctx, path, "", BROWSER).await;
+            assert_eq!(page.status, 302, "{path}");
+            let login = header(&page, "Location").expect("a redirect");
+            assert!(login.starts_with("/b/auth/login?redirect="), "{login}");
+        }
+        for path in [
+            "/b/storage/files/photos/docs/api/spec.json",
+            "/b/storage/files/photos/api/spec.json",
+        ] {
+            assert_refused(&ctx, path, "alice", 404, "It may have been deleted.").await;
+        }
+        for path in ["/b/storage/api/buckets", "/b/storage/admin/api/stats"] {
+            let api = get(&ctx, path, "", BROWSER).await;
+            assert_eq!(api.status, 401, "{path}");
+            serde_json::from_slice::<serde_json::Value>(&api.body).expect("JSON, not a page");
+        }
+    }
+
     /// A session that ended: a browser is sent to sign in, and comes back to
     /// the download; a client is told to sign in.
     #[tokio::test]
@@ -1223,6 +1261,21 @@ mod table_tests {
             assert_eq!(ep.path, row.template);
             assert_eq!(ep.auth, row.auth, "{}", row.template);
         }
+    }
+
+    /// A bucket's own pages are at `/b/storage/{bucket}/…`, so a name that is
+    /// a fixed segment there belongs to another route.
+    #[test]
+    fn the_reserved_bucket_names_are_the_fixed_segments_beside_a_buckets() {
+        let mut fixed: Vec<&str> = ROUTES
+            .iter()
+            .filter_map(|row| row.template.strip_prefix("/b/storage/"))
+            .filter_map(|rest| rest.split('/').next())
+            .filter(|segment| !segment.is_empty() && !segment.starts_with('{'))
+            .collect();
+        fixed.sort_unstable();
+        fixed.dedup();
+        assert_eq!(fixed, storage::RESERVED_BUCKET_NAMES);
     }
 
     fn resolve(action: &str, path: &str) -> (Option<Route>, Message) {

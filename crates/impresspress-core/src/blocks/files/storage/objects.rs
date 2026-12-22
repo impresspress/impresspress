@@ -8,7 +8,7 @@ use wafer_run::{context::Context, ErrorCode, InputStream, Message, OutputStream}
 use super::{
     access::require_bucket_access,
     params::{extract_bucket_name, extract_object_key},
-    validation::{is_valid_bucket_name, is_valid_storage_key},
+    validation::{check_new_object_key, is_valid_bucket_name, is_valid_storage_key},
 };
 use crate::{
     blocks::{
@@ -180,7 +180,7 @@ pub(in crate::blocks::files) async fn handle_get_object(
             let sentence = "This file can't be served right now. Please try again later.";
             return no_file(503, sentence, err_unavailable(sentence)).await;
         }
-        Err(e) => return crud::db_error_page(msg, e, "Object lookup failed"),
+        Err(e) => return crud::db_error_page(msg, e, "Object read failed"),
     };
 
     // The bytes and the content type are both an uploader's, and this route is
@@ -216,8 +216,10 @@ pub(in crate::blocks::files) async fn handle_upload_object(
     if query_key.is_empty() && !is_multipart {
         return err_bad_request("Missing object key (pass as ?key=filename)");
     }
-    if !query_key.is_empty() && !is_valid_storage_key(&query_key) {
-        return err_bad_request("Invalid object key");
+    if !query_key.is_empty() {
+        if let Err(reason) = check_new_object_key(&query_key) {
+            return err_bad_request(reason);
+        }
     }
     if let Err(refusal) = require_bucket_access(ctx, msg, bucket).await {
         return refusal;
@@ -280,8 +282,8 @@ pub(in crate::blocks::files) async fn handle_upload_object(
         if key.is_empty() {
             return err_bad_request("Missing object key (pass as ?key=filename)");
         }
-        if !is_valid_storage_key(&key) {
-            return err_bad_request("Invalid object key");
+        if let Err(reason) = check_new_object_key(&key) {
+            return err_bad_request(reason);
         }
         // The part's own Content-Type wins; fall back to extension-based
         // detection on the key (which itself falls back to `mime::UNKNOWN`).
@@ -955,6 +957,77 @@ mod integration_tests {
         assert_eq!(size, body.len() as i64);
         assert_eq!(content_type, "text/plain");
         assert_eq!(status, ObjectStatus::Complete);
+    }
+
+    /// A new object needs a name in every part of its key, whether the key is in
+    /// the address or is the file part's own name.
+    #[tokio::test]
+    async fn an_upload_under_a_nameless_key_is_refused() {
+        let ctx = ctx_with_storage().await;
+        seed_bucket(&ctx, "assets", "alice").await;
+        let form = "multipart/form-data; boundary=XX";
+        let as_part = |key| multipart_envelope("XX", key, b"bytes");
+        for (in_address, content_type, body) in [
+            ("nested/", "text/plain", b"bytes".to_vec()),
+            ("a//b.txt", "text/plain", b"bytes".to_vec()),
+            ("nested/", form, as_part("x.txt")),
+            ("", form, as_part("a//b.txt")),
+        ] {
+            let msg = upload_msg("assets", in_address, content_type);
+            let out = handle_upload_object(&ctx, &msg, InputStream::from_bytes(body)).await;
+            let parts = wafer_block::http_codec::collect_http_response(out).await;
+            assert_eq!(parts.status, 400, "{in_address:?}");
+            let body = String::from_utf8(parts.body).expect("utf-8");
+            assert!(body.contains("A file needs a name."), "{body}");
+        }
+        let rows = repo::objects::list_all(&ctx).await.expect("rows");
+        assert!(rows.is_empty(), "nothing was stored");
+    }
+
+    /// An object that already has such a key is still read and deleted through
+    /// the API, by the address the route table binds. Storage itself refuses a
+    /// path with an empty segment in it, so `a//b.txt` can only be a row whose
+    /// bytes are out of reach: it can be deleted.
+    #[tokio::test]
+    async fn a_stored_object_with_a_nameless_key_is_read_and_deleted() {
+        use crate::blocks::files::test_support::routed;
+        let ctx = ctx_with_storage().await;
+        seed_bucket(&ctx, "assets", "alice").await;
+        let request = |action, key: &str| {
+            let path = format!("/b/storage/api/buckets/assets/objects/{key}");
+            routed(auth_msg(action, &path, "alice"))
+        };
+        // As the upload handler stored it: under the reservation's blob key.
+        let quota = crate::blocks::files::quota::get_user_quota(&ctx, "alice")
+            .await
+            .expect("quota");
+        let reservation = repo::objects::reserve_upload(
+            &ctx,
+            "assets",
+            "nested/",
+            3,
+            "text/plain",
+            "alice",
+            &quota,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("reserve the key"));
+        store::put(&ctx, "assets", &reservation.blob_key, b"OLD", "text/plain")
+            .await
+            .expect("store the bytes");
+        repo::objects::mark_complete(&ctx, &reservation)
+            .await
+            .expect("record the object");
+        seed_object_row(&ctx, "assets", "a//b.txt", "alice", 3).await;
+
+        let read = handle_get_object(&ctx, &request("retrieve", "nested/")).await;
+        assert_eq!(download_body(read).await, b"OLD");
+        for key in ["nested/", "a//b.txt"] {
+            let out = handle_delete_object(&ctx, &request("delete", key)).await;
+            assert_eq!(output_json(out).await["deleted"], serde_json::json!(true));
+        }
+        let rows = repo::objects::list_all(&ctx).await.expect("rows");
+        assert!(rows.is_empty());
     }
 
     /// A body that fails part-way — the connection dropped, the transport hit

@@ -81,3 +81,22 @@ test('impresspressCopy answers whether it copied', async () => {
   assert.equal(await without.page.window.impresspressCopy('x'), false);
   assert.equal(without.field.value, 'x');
 });
+
+test('asked again before the last closing has landed, the dialog shows the text again', async () => {
+  const { page, button, field, dialog } = pageWithSecret({});
+  page.click(button);
+  await tick();
+  dialog.close();
+  // The `close` event is still queued, and the clipboard refuses at once.
+  page.click(button);
+  await Promise.resolve().then(() => {}).then(() => {});
+  assert.equal(dialog.open, true, 'open again before the event');
+  assert.equal(field.value, 'sk_1');
+  await tick();
+  assert.equal(dialog.open, true);
+  assert.equal(field.value, 'sk_1', 'the late event clears nothing');
+  assert.equal(page.doc.activeElement, field);
+  dialog.close();
+  await tick();
+  assert.equal(field.value, '');
+});

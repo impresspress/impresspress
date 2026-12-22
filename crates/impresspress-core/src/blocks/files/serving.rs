@@ -245,12 +245,15 @@ pub(in crate::blocks::files) enum Opened {
     File(Box<repo::objects::ObjectRow>, NativeStorageGetStream),
     /// There is no such object.
     Gone,
-    /// The object exists and storage did not hand over its bytes: a fault on
-    /// this side, which may pass, and not a file that is gone.
+    /// The object exists and its bytes are not to be had for now: they are
+    /// not where its row says, or the store is not answering. A fault on this
+    /// side, which may pass, and not a file that is gone.
     Unreadable,
 }
 
-/// Find an object and open its bytes. An `Err` is the database's.
+/// Find an object and open its bytes. An `Err` is the database's, or storage's
+/// refusal of the read (a missing grant, a quota), for the caller to classify
+/// as it does any failed service call.
 ///
 /// An upload replacing the object deletes the old blob once the row names the
 /// new one, so a blob that is missing under a row that names another by now is
@@ -270,6 +273,9 @@ pub(in crate::blocks::files) async fn open(
             Ok(stream) => return Ok(Opened::File(Box::new(row), stream)),
             Err(e) if e.code == ErrorCode::NotFound && missing.as_ref() != Some(&blob_key) => {
                 missing = Some(blob_key);
+            }
+            Err(e) if !matches!(e.code, ErrorCode::NotFound | ErrorCode::Unavailable) => {
+                return Err(e);
             }
             Err(e) => {
                 tracing::error!(

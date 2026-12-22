@@ -21193,7 +21193,10 @@ export interface paths {
             };
         };
         put?: never;
-        /** Create bucket */
+        /**
+         * Create bucket
+         * @description A name is 3 to 63 lowercase letters, digits and hyphens. A name this service uses in its own addresses is refused with a 400 that lists them.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -21323,7 +21326,10 @@ export interface paths {
             };
         };
         put?: never;
-        /** Upload file */
+        /**
+         * Upload file
+         * @description Stores the request body, or the file part of a multipart body, under `?key=`. A key that ends in `/` or has an empty folder name is refused with a 400.
+         */
         post: {
             parameters: {
                 query?: never;
