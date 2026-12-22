@@ -4,7 +4,7 @@ import { adminBearer } from './auth';
 /** A bucket holding `keys` (tiny text files), made through the API. */
 export async function seedBucket(baseURL: string | undefined, keys: string[]): Promise<{
   bucket: string;
-  share: (key: string) => Promise<string>;
+  share: (key: string, maxAccesses?: number) => Promise<string>;
   revoke: (id: string) => Promise<void>;
   remove: (key: string) => Promise<void>;
   drop: () => Promise<void>;
@@ -26,10 +26,10 @@ export async function seedBucket(baseURL: string | undefined, keys: string[]): P
   }
   return {
     bucket,
-    share: async (key) => {
+    share: async (key, maxAccesses) => {
       const made = await api.post('/b/cloudstorage/shares', {
         headers: { Authorization, 'Content-Type': 'application/json' },
-        data: { bucket, key, expires_in_hours: 24 },
+        data: { bucket, key, expires_in_hours: 24, max_access_count: maxAccesses },
       });
       expect(made.status(), await made.text()).toBe(200);
       return (await made.json()).id as string;

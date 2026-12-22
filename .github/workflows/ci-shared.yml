@@ -424,6 +424,13 @@ jobs:
       - name: Run LLM chat unit tests (node --test)
         run: node --test crates/impresspress-core/src/blocks/llm/assets/test/*.test.mjs
 
+      # `files-browser.js` creates share links. What these pin: creating a
+      # link and copying it are separate outcomes, so a page with no clipboard
+      # still shows the one link it made; a refusal is said in the dialog,
+      # and at the field when it is about the field.
+      - name: Run files browser unit tests (node --test)
+        run: node --test crates/impresspress-core/src/blocks/files/assets/test/*.test.mjs
+
   # A job of its own because this one command recompiles `impresspress-core`
   # under other features and reruns its whole unit suite, about a quarter of an
   # hour, and as a step of `test` that time was added to `test`'s. It shares

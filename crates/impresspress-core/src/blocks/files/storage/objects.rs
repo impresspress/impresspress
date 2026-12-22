@@ -21,6 +21,7 @@ use crate::{
                 self,
                 objects::{Completion, ReserveError},
             },
+            serving::Delivery,
         },
     },
     http::{err_bad_request, err_conflict, err_not_found, ok_json},
@@ -139,6 +140,13 @@ pub(in crate::blocks::files) async fn handle_get_object(
         return refusal;
     }
 
+    // `?download=1` saves the file where opening it would show it.
+    let delivery = if msg.query("download") == "1" {
+        Delivery::Download
+    } else {
+        Delivery::Preview
+    };
+
     // Track view in DB
     if let Err(e) = repo::views::insert(ctx, bucket, key, msg.user_id()).await {
         tracing::warn!("Failed to track storage object view: {e}");
@@ -173,6 +181,7 @@ pub(in crate::blocks::files) async fn handle_get_object(
             let leading = crate::blocks::files::serving::user_object_leading_meta(
                 &stream.info().content_type.clone(),
                 key,
+                delivery,
                 &[],
             );
             crate::streaming::stream_download(stream, leading)
@@ -1041,6 +1050,25 @@ mod integration_tests {
             Some("inline; filename=\"pic.png\"")
         );
         assert_eq!(header(&meta, "X-Content-Type-Options"), Some("nosniff"));
+    }
+
+    /// `?download=1` — what the row menu's Download opens — saves an image
+    /// that opening it would show, and anything else is no download request.
+    #[tokio::test]
+    async fn a_download_request_saves_what_a_plain_one_previews() {
+        let ctx = ctx_with_storage().await;
+        seed_bucket(&ctx, "assets", "alice").await;
+        seed_legacy_object(&ctx, "assets", "pic.png", b"PNGDATA", "image/png", "alice").await;
+
+        for (value, disposition) in [
+            ("1", "attachment; filename=\"pic.png\""),
+            ("0", "inline; filename=\"pic.png\""),
+        ] {
+            let mut msg = download_msg("assets", "pic.png");
+            msg.set_meta("req.query.download", value);
+            let meta = download_headers(handle_get_object(&ctx, &msg).await).await;
+            assert_eq!(header(&meta, "Content-Disposition"), Some(disposition));
+        }
     }
 
     /// Nothing restricts an object key to ASCII — `is_valid_storage_key` bans

@@ -2582,7 +2582,6 @@ mod tests {
             ".public-page__content code",
             "a code chip (0.9em of its text)",
         ),
-        (".share-token", "a token chip"),
         (".db-sql__input", "a code textarea (the SQL editor)"),
         (".dev-workspace code", "a code chip in the dev workspace"),
         ("#dev-console-schema", "a code block (a tool's JSON schema)"),

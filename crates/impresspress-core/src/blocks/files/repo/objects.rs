@@ -19,7 +19,7 @@
 //! ([`find_blob_key`]). A NULL `blob_key` is a row written before migration
 //! 005, whose bytes are at the object's own key.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use wafer_block::{
     db::{Filter, FilterOp, ListOptions, SortField},
@@ -200,6 +200,57 @@ pub async fn find_by_bucket_key(
     )
     .await?;
     records.first().map(ObjectRow::from_record).transpose()
+}
+
+/// Keys bound to one statement of [`stored_among`]: under D1's cap of 100
+/// bound parameters per statement, with room for the bucket.
+const KEYS_PER_STATEMENT: usize = 90;
+
+/// Which of `wanted` — `(bucket, key)` pairs — hold an object, whatever its
+/// status: a `Pending` row serves the object it is replacing until its upload
+/// settles.
+///
+/// One statement per [`KEYS_PER_STATEMENT`] distinct keys of a bucket.
+pub async fn stored_among<'a>(
+    ctx: &dyn Context,
+    wanted: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<HashSet<(String, String)>, WaferError> {
+    let wanted: Vec<(&str, &str)> = wanted
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut stored = HashSet::new();
+    for in_bucket in wanted.chunk_by(|a, b| a.0 == b.0) {
+        for chunk in in_bucket.chunks(KEYS_PER_STATEMENT) {
+            let bucket = chunk[0].0;
+            let keys: Vec<&str> = chunk.iter().map(|(_, key)| *key).collect();
+            let records = db_read::list_bounded(
+                ctx,
+                TABLE,
+                vec![
+                    Filter {
+                        field: "bucket".to_string(),
+                        operator: FilterOp::Equal,
+                        value: serde_json::json!(bucket),
+                    },
+                    Filter {
+                        field: "key".to_string(),
+                        operator: FilterOp::In,
+                        value: serde_json::json!(keys),
+                    },
+                ],
+                Bound::OnePer("key asked for, at most KEYS_PER_STATEMENT of them"),
+            )
+            .await?;
+            stored.extend(
+                records
+                    .iter()
+                    .map(|rec| (bucket.to_string(), rec.str_field("key").to_string())),
+            );
+        }
+    }
+    Ok(stored)
 }
 
 fn bucket_key_filters(bucket: &str, key: &str) -> Vec<Filter> {

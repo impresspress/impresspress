@@ -1,7 +1,7 @@
 use wafer_core::clients::{crypto, storage as store};
-use wafer_run::{context::Context, Message, OutputStream};
+use wafer_run::{context::Context, ErrorCode, Message, OutputStream};
 
-use super::repo;
+use super::repo::{self, shares::ShareState};
 use crate::{
     blocks::{
         crud,
@@ -28,6 +28,57 @@ pub async fn generate_share_token(ctx: &dyn Context) -> Result<String, OutputStr
         .await
         .map(|bytes| hex_encode(&bytes))
         .map_err(|e| err_internal("Token generation failed", e))
+}
+
+/// The path of the public link `token` addresses, relative to the
+/// deployment's origin.
+pub(super) fn link_path(token: &str) -> String {
+    format!("/b/storage/direct/{token}")
+}
+
+/// Answer a share link that serves nothing and never will: a page saying so
+/// in one sentence for a browser, `json` for anyone else.
+///
+/// The page is the bare public one whoever opens it — a share link is not a
+/// page of the app, and no account changes what it answers. This route is
+/// never under `/api/`, so what the client accepts is the whole question.
+async fn dead_link(
+    ctx: &dyn Context,
+    msg: &Message,
+    status: u16,
+    sentence: &str,
+    json: OutputStream,
+) -> OutputStream {
+    let accept = msg.get_meta("http.header.accept");
+    if !accept.contains("text/html") || accept.contains("application/json") {
+        return json;
+    }
+    let config = match crate::ui::SiteConfig::load(ctx).await {
+        Ok(config) => config,
+        Err(e) => return crud::db_error_page(msg, e, "share link page: site config"),
+    };
+    let body = crate::ui::templates::status_page(
+        &status.to_string(),
+        "Link unavailable",
+        sentence,
+        Some(("Go home".to_string(), "/".to_string())),
+    );
+    let page = crate::ui::layout::page("Link unavailable", &config, body);
+    crate::http::ResponseBuilder::new()
+        .status(status)
+        .body(page.into_string().into_bytes(), "text/html; charset=utf-8")
+}
+
+/// The answer for a link whose share is there but whose file is not.
+async fn file_gone(ctx: &dyn Context, msg: &Message) -> OutputStream {
+    dead_link(
+        ctx,
+        msg,
+        404,
+        "The file behind this share link is no longer available.",
+        err_not_found("File not found"),
+    )
+    .await
 }
 
 /// Why a share link that has been opened as often as it allows is refused.
@@ -64,58 +115,68 @@ pub async fn handle_direct_access(
     // 404 telling the recipient their link was revoked.
     let share = match repo::shares::find_by_token(ctx, token).await {
         Ok(share) => share,
-        Err(e) => return crud::db_error(e, "Share not found or expired", "Share lookup failed"),
+        Err(e) if e.code == ErrorCode::NotFound => {
+            return dead_link(
+                ctx,
+                msg,
+                404,
+                "This share link doesn't exist or has been revoked.",
+                err_not_found("Share not found or expired"),
+            )
+            .await
+        }
+        Err(e) => return crud::db_error_page(msg, e, "Share lookup failed"),
     };
 
-    // Check expiry against the row, which is the only place a share's
-    // lifetime is recorded — the token asserts nothing.
-    //
-    // A row with NO expiry is not a link that lives forever, it is a link
-    // whose end cannot be established, and it is refused on the same terms
-    // as one whose expiry cannot be read: as a fault, not as an expiry.
-    // ("Your link has expired" would be as false a reason as the "not
-    // found" the lookup arm above no longer gives.) Nothing in this release
-    // can write such a row — `NewShare::expires_at` is not optional and the
-    // legacy repair (migration 003) gave every historical row an end — but
-    // the column is nullable, so an import, a restore or a hand-written row
-    // can still produce one, and this is what stops it being served.
-    let Some(expires) = share.expires_at.as_deref() else {
-        tracing::error!(
-            share_id = %share.id,
-            "share row records no expiry; refusing rather than serving an endless link",
-        );
-        return err_internal_no_cause("Share link is unavailable");
-    };
-    let Ok(exp_time) = chrono::DateTime::parse_from_rfc3339(expires) else {
-        tracing::error!(
-            share_id = %share.id,
-            expires_at = %expires,
-            "share row carries an unparseable expires_at",
-        );
-        return err_internal_no_cause("Share link is unavailable");
-    };
-    if exp_time < chrono::Utc::now() {
-        return crate::ui::forbidden_response(
-            ctx,
-            msg,
-            "Share link has expired",
-            crate::ui::SignedOutAction::GoHome,
-        )
-        .await;
-    }
-
-    // Refuse a share already at its cap before paying for the object. The
-    // authority is still the CAS UPDATE below — this read can be stale, and
-    // a share at `access_count = max - 1` with two requests in flight is
-    // decided there — but a share that is visibly finished must not cost a
-    // storage read per request for the rest of its life.
-    if let Some(max) = share.max_access_count {
-        if share.access_count >= max {
+    // The row is the only place a share's lifetime and cap are recorded — the
+    // token asserts nothing — and `own_state` is the one reading of it.
+    match share.own_state(chrono::Utc::now()) {
+        // Whether the file is still there is decided below, where it is read.
+        ShareState::Active | ShareState::FileDeleted => {}
+        ShareState::Expired => {
+            return crate::ui::forbidden_response(
+                ctx,
+                msg,
+                "Share link has expired",
+                crate::ui::SignedOutAction::GoHome,
+            )
+            .await
+        }
+        // Refused before paying for the object. The authority is still the
+        // CAS UPDATE below — this read can be stale, and a share at
+        // `access_count = max - 1` with two requests in flight is decided
+        // there — but a share that is visibly finished must not cost a
+        // storage read per request for the rest of its life.
+        ShareState::UsedUp => {
             return crate::ui::forbidden_response(
                 ctx,
                 msg,
                 SHARE_LIMIT_REACHED,
                 crate::ui::SignedOutAction::GoHome,
+            )
+            .await
+        }
+        // A row with no expiry, or one that does not parse, is not a link
+        // that lives forever: its end cannot be established, so it is refused
+        // as the fault it is, not as an expiry. Nothing in this release can
+        // write such a row — `NewShare::expires_at` is not optional and the
+        // legacy repair (migration 003) gave every historical row an end —
+        // but the column is nullable, so an import, a restore or a
+        // hand-written row can still produce one.
+        ShareState::Unavailable => {
+            tracing::error!(
+                share_id = %share.id,
+                expires_at = ?share.expires_at,
+                bucket = %share.bucket,
+                key = %share.key,
+                "share row records no readable end or no file; refusing its link",
+            );
+            return dead_link(
+                ctx,
+                msg,
+                500,
+                "This share link can't be opened because of a problem on our side.",
+                err_internal_no_cause("Share link is unavailable"),
             )
             .await;
         }
@@ -123,10 +184,6 @@ pub async fn handle_direct_access(
 
     let bucket = share.bucket.as_str();
     let key = share.key.as_str();
-
-    if bucket.is_empty() || key.is_empty() {
-        return err_internal_no_cause("Invalid share data");
-    }
 
     // Resolve the object BEFORE spending an access. The share names the
     // object key; the bytes are wherever the object's row says they are (each
@@ -136,12 +193,13 @@ pub async fn handle_direct_access(
     // capped share's accesses on a request that serves nothing.
     let blob_key = match repo::objects::find_blob_key(ctx, bucket, key).await {
         Ok(Some(blob_key)) => blob_key,
-        Ok(None) => return err_not_found("File not found"),
-        Err(e) => return crud::db_error_internal(e, "Object lookup failed"),
+        Ok(None) => return file_gone(ctx, msg).await,
+        Err(e) => return crud::db_error_page(msg, e, "Object lookup failed"),
     };
     let stream = match store::get_stream(ctx, bucket, &blob_key).await {
         Ok(stream) => stream,
-        Err(e) => return crud::db_error(e, "File not found", "Storage error"),
+        Err(e) if e.code == ErrorCode::NotFound => return file_gone(ctx, msg).await,
+        Err(e) => return crud::db_error_page(msg, e, "Storage error"),
     };
 
     // Spend the access. The cap lives inside the UPDATE's WHERE clause —
@@ -168,7 +226,7 @@ pub async fn handle_direct_access(
             )
             .await
         }
-        Err(e) => return crud::db_error_internal(e, "Share access accounting failed"),
+        Err(e) => return crud::db_error_page(msg, e, "Share access accounting failed"),
     }
 
     // The audit trail, unlike the counter, is not load-bearing for the cap:
@@ -196,6 +254,7 @@ pub async fn handle_direct_access(
     let leading = super::serving::user_object_leading_meta(
         &stream.info().content_type.clone(),
         key,
+        super::serving::Delivery::Preview,
         &[("Cache-Control", "private, max-age=3600")],
     );
     crate::streaming::stream_download(stream, leading)
@@ -251,6 +310,54 @@ mod tests {
     async fn direct_access(ctx: &dyn Context, token: &str) -> OutputStream {
         let msg = routed(anon_msg("retrieve", &format!("/b/storage/direct/{token}")));
         handle_direct_access(ctx, &msg, &UserRateLimiter::default()).await
+    }
+
+    /// The status and body a browser opening the link gets.
+    async fn browser_page(ctx: &dyn Context, token: &str) -> (u16, String) {
+        let mut msg = routed(anon_msg("retrieve", &format!("/b/storage/direct/{token}")));
+        msg.set_meta("http.header.accept", "text/html,application/xhtml+xml");
+        let out = handle_direct_access(ctx, &msg, &UserRateLimiter::default()).await;
+        let buf = out
+            .collect_buffered()
+            .await
+            .unwrap_or_else(|_| panic!("a browser must get a page, not the JSON error"));
+        let status = buf
+            .meta
+            .iter()
+            .find(|e| e.key == "resp.status")
+            .map_or(0, |e| e.value.parse().unwrap_or(0));
+        (status, String::from_utf8(buf.body).expect("html"))
+    }
+
+    /// A visitor who opens a link that will never serve again reads a page
+    /// with one sentence, not the JSON the API answers.
+    #[tokio::test]
+    async fn a_dead_link_is_a_page_for_a_browser() {
+        // Revoked, or never minted: nothing tells the two apart.
+        let ctx = share_ctx("photos", "alice").await;
+        let (status, body) = browser_page(&ctx, OPAQUE_TOKEN).await;
+        assert_eq!(status, 404);
+        assert!(
+            body.contains("This share link doesn't exist or has been revoked."),
+            "{body}"
+        );
+
+        // The share is there, its file is not.
+        let id = seed_share(&ctx, &[]).await;
+        let (status, body) = browser_page(&ctx, OPAQUE_TOKEN).await;
+        assert_eq!(status, 404);
+        assert!(
+            body.contains("The file behind this share link is no longer available."),
+            "{body}"
+        );
+        assert!(body.contains(r#"href="/""#), "{body}");
+        repo::shares::delete(&ctx, &id).await.expect("reset");
+
+        // A row whose end cannot be established.
+        seed_share(&ctx, &[("expires_at", json!(null))]).await;
+        let (status, body) = browser_page(&ctx, OPAQUE_TOKEN).await;
+        assert_eq!(status, 500);
+        assert!(body.contains("problem on our side"), "{body}");
     }
 
     /// Drain a served response into the bytes the recipient receives.

@@ -10,7 +10,7 @@ use wafer_block::db::{Filter, FilterOp, ListOptions, SortField};
 use wafer_core::clients::database::{self as db, Record};
 use wafer_run::{context::Context, WaferError};
 
-use super::Page;
+use super::{objects, Page};
 use crate::{
     db_read::{self, CappedList},
     util::RecordExt,
@@ -79,6 +79,90 @@ impl ShareRow {
     }
 }
 
+/// Whether a share link still opens, and what stops it when it does not.
+///
+/// The one classification of a share, read by everything that has to agree on
+/// it: the public link's handler refuses on it, the owner's and
+/// administration's share tables badge it, and the storage overview counts
+/// the [`ShareState::Active`] ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareState {
+    /// The link opens.
+    Active,
+    /// Opened as often as its access cap allows.
+    UsedUp,
+    /// Past its `expires_at`.
+    Expired,
+    /// The file it names is no longer stored.
+    FileDeleted,
+    /// The row cannot be shown to be live — it records no end, an end that
+    /// does not parse, or no file — so the link is refused as a fault.
+    Unavailable,
+}
+
+impl ShareRow {
+    /// The state this row alone decides at `now`, in the order the public
+    /// link checks it. Never [`ShareState::FileDeleted`]: whether the file is
+    /// still stored is the objects table's to say ([`with_states`]).
+    pub fn own_state(&self, now: chrono::DateTime<chrono::Utc>) -> ShareState {
+        let Some(Ok(expires)) = self
+            .expires_at
+            .as_deref()
+            .map(chrono::DateTime::parse_from_rfc3339)
+        else {
+            return ShareState::Unavailable;
+        };
+        if expires < now {
+            return ShareState::Expired;
+        }
+        if self
+            .max_access_count
+            .is_some_and(|max| self.access_count >= max)
+        {
+            return ShareState::UsedUp;
+        }
+        if self.bucket.is_empty() || self.key.is_empty() {
+            return ShareState::Unavailable;
+        }
+        ShareState::Active
+    }
+}
+
+/// Pair each share with its [`ShareState`] at this moment, in the order given.
+///
+/// Only a share its own row leaves active costs a lookup of its file: a link
+/// that is finished anyway says so whatever became of the file.
+pub async fn with_states(
+    ctx: &dyn Context,
+    shares: Vec<ShareRow>,
+) -> Result<Vec<(ShareRow, ShareState)>, WaferError> {
+    let now = chrono::Utc::now();
+    let shares: Vec<(ShareRow, ShareState)> = shares
+        .into_iter()
+        .map(|share| {
+            let state = share.own_state(now);
+            (share, state)
+        })
+        .collect();
+    let stored = objects::stored_among(
+        ctx,
+        shares
+            .iter()
+            .filter(|(_, state)| *state == ShareState::Active)
+            .map(|(share, _)| (share.bucket.as_str(), share.key.as_str())),
+    )
+    .await?;
+    Ok(shares
+        .into_iter()
+        .map(|(share, state)| {
+            let gone = state == ShareState::Active
+                && !stored.contains(&(share.bucket.clone(), share.key.clone()));
+            let state = if gone { ShareState::FileDeleted } else { state };
+            (share, state)
+        })
+        .collect())
+}
+
 // The child audit table of a share: a log row is meaningless without the
 // share it points at, which is why both tables live behind this one module.
 /// One access-log row, decoded. Not a response body: callers see
@@ -109,6 +193,10 @@ impl AccessLogRow {
         }
     }
 }
+
+/// The most accesses a share can be capped at: what the `INTEGER` column
+/// holds on Postgres.
+pub const MAX_ACCESS_COUNT: i64 = i32::MAX as i64;
 
 /// Insert payload for [`insert`]. Borrowed fields — the caller keeps
 /// ownership. `created_at` is caller-supplied (not stamped here) because
@@ -250,9 +338,35 @@ pub async fn list_recent(
     ))
 }
 
-/// Total number of share rows (admin stats).
-pub async fn count_all(ctx: &dyn Context) -> Result<i64, WaferError> {
-    db::count(ctx, TABLE, &[]).await
+/// How many share links open right now (admin stats): the rows
+/// [`with_states`] calls [`ShareState::Active`].
+///
+/// The state is decided in Rust, so the rows are read rather than counted.
+/// Links that expired long ago stay in the table until they are revoked, so
+/// the read leaves them out: any end before yesterday's date. A day of slack,
+/// because the column is text and compares by its date whatever way the
+/// instant after it is written.
+pub async fn count_active(ctx: &dyn Context) -> Result<i64, WaferError> {
+    let yesterday = (chrono::Utc::now() - chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let candidates = db_read::list_every(
+        ctx,
+        TABLE,
+        vec![Filter {
+            field: "expires_at".to_string(),
+            operator: FilterOp::GreaterEqual,
+            value: serde_json::Value::String(yesterday),
+        }],
+    )
+    .await?;
+    let shares = candidates.iter().map(ShareRow::from_record).collect();
+    let active = with_states(ctx, shares)
+        .await?
+        .iter()
+        .filter(|(_, state)| *state == ShareState::Active)
+        .count();
+    Ok(active as i64)
 }
 
 /// CAS-style increment of `access_count` for a share row. Returns `Ok(true)`
@@ -356,6 +470,33 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Every state the row alone decides, and the order they are checked in:
+    /// a link both expired and used up says it expired, as its page does.
+    #[test]
+    fn own_state_is_what_the_public_link_answers() {
+        let now = chrono::Utc::now();
+        let ahead = (now + chrono::Duration::hours(1)).to_rfc3339();
+        let past = (now - chrono::Duration::hours(1)).to_rfc3339();
+        let state = |expires: serde_json::Value, count: i64, max: serde_json::Value, key: &str| {
+            ShareRow::from_record(&record(&[
+                ("bucket", json!("photos")),
+                ("key", json!(key)),
+                ("expires_at", expires),
+                ("access_count", json!(count)),
+                ("max_access_count", max),
+            ]))
+            .own_state(now)
+        };
+        assert_eq!(state(json!(ahead), 0, json!(1), "a"), ShareState::Active);
+        assert_eq!(state(json!(ahead), 9, json!(null), "a"), ShareState::Active);
+        assert_eq!(state(json!(ahead), 1, json!(1), "a"), ShareState::UsedUp);
+        assert_eq!(state(json!(past), 0, json!(null), "a"), ShareState::Expired);
+        assert_eq!(state(json!(past), 1, json!(1), "a"), ShareState::Expired);
+        for (expires, key) in [(json!(null), "a"), (json!("soon"), "a"), (json!(ahead), "")] {
+            assert_eq!(state(expires, 0, json!(null), key), ShareState::Unavailable);
+        }
+    }
 
     fn record(data: &[(&str, serde_json::Value)]) -> Record {
         Record {

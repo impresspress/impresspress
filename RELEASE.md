@@ -19,6 +19,15 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Files: a share's `max_access_count` must be a cap
+
+`POST /b/cloudstorage/shares` stored `max_access_count: 0` (or a negative
+number) and served the link without a limit. It now refuses anything that is
+not a whole number from 1 to 2147483647 with a 400 whose `code` is
+`invalid_max_access_count`. A client that sent `0` for "no limit" must leave
+the field out (or send `null`). Links already stored with such a value keep
+working without a limit.
+
 ### Cloudflare: `/health` says whether D1 failed the last attempt (`backend`); wafer-run #483
 
 **What was wrong.** Since a retry checks D1 before it rebuilds (the entry

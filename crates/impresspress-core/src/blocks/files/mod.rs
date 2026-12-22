@@ -244,8 +244,8 @@ const ROUTES: &[EndpointRoute<Route>] = &[
     // `serving::user_object_leading_meta` builds — the stored MIME type once
     // `normalized_content_type` has vetted it, `X-Content-Type-Options:
     // nosniff`, and a `Content-Disposition` that is `inline` only for the
-    // types that cannot carry script. The path schema alone surfaces the
-    // request shape in `/openapi.json` without mislabeling the response as
+    // types that cannot carry script and only without `?download=1`. The
+    // parameter schemas alone surface the request shape in `/openapi.json` without mislabeling the response as
     // `application/json`.
     EndpointRoute::authenticated(
         HttpMethod::Get,
@@ -255,6 +255,7 @@ const ROUTES: &[EndpointRoute<Route>] = &[
     .summary("Download file")
     .description("Returns the raw object bytes with the stored Content-Type — not a JSON envelope.")
     .path_params(object_path_schema)
+    .query_params(get_object_query_schema)
     .tags(&["storage"]),
     EndpointRoute::authenticated(
         HttpMethod::Delete,
@@ -429,6 +430,17 @@ fn object_path_schema() -> serde_json::Value {
         "properties": {
             "name": {"type": "string", "description": "Bucket name"},
             "key": {"type": "string", "description": "Object key (may contain '/')"}
+        }
+    })
+}
+
+/// Query-parameter schema for the object download; hand-written for the reason
+/// given on [`list_objects_path_schema`].
+fn get_object_query_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "download": {"type": "string", "enum": ["1"], "description": "`1` serves the file as an attachment, so a browser saves it. Without it, a type that is safe to show (an image, a PDF, plain text) is served inline."}
         }
     })
 }

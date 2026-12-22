@@ -657,10 +657,6 @@
 .quota-bar--warning .quota-bar__fill { background: var(--accent-warning); }
 @media (prefers-reduced-motion: reduce) { .quota-bar__fill { transition: none; } }
 
-/* A share link's token: a long random string, set to wrap anywhere rather
-   than widen its column. */
-.share-token { overflow-wrap: anywhere; font-size: var(--text-xs); }
-
 /* ===== LLM chat options (the chat page's rail, blocks/llm/pages.rs) =====
    A column in the rail beside the conversation; when the chat is narrower
    than 60rem the rail is a one-row toolbar above the conversation

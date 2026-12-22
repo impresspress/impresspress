@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use wafer_run::{context::Context, InputStream, Message, OutputStream, WaferError};
+use wafer_run::{context::Context, ErrorCode, InputStream, Message, OutputStream, WaferError};
 
 use super::{
     contracts::{
@@ -79,6 +79,27 @@ async fn max_share_expiry_hours(ctx: &dyn Context) -> Result<i64, WaferError> {
     }
 }
 
+/// The `code` of the 400 a share request with an unusable `max_access_count`
+/// is refused with. The share dialog (`files-browser.js`) shows the message at
+/// its "Max accesses" field when it reads this.
+pub(super) const INVALID_MAX_ACCESS_COUNT: &str = "invalid_max_access_count";
+
+/// Refuse a `max_access_count` that is not a cap. Zero is not "no limit":
+/// leaving the field out is.
+fn err_max_access_count() -> OutputStream {
+    OutputStream::error(
+        WaferError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "Max accesses (max_access_count) must be a whole number from 1 to {}. \
+                 Leave it out for no limit.",
+                repo::shares::MAX_ACCESS_COUNT
+            ),
+        )
+        .with_detail_code(INVALID_MAX_ACCESS_COUNT),
+    )
+}
+
 pub(super) async fn handle_create_share(
     ctx: &dyn Context,
     msg: &Message,
@@ -94,7 +115,9 @@ pub(super) async fn handle_create_share(
         bucket: String,
         key: String,
         expires_in_hours: Option<i64>,
-        max_access_count: Option<i64>,
+        // Read as whatever JSON was sent, so a number no `i64` holds is
+        // refused by the range check below, in its words.
+        max_access_count: Option<serde_json::Value>,
     }
     let raw = match input.collect_to_bytes().await {
         Ok(bytes) => bytes,
@@ -118,6 +141,14 @@ pub(super) async fn handle_create_share(
     if !super::storage::is_valid_storage_key(&body.key) {
         return err_bad_request("Invalid object key");
     }
+
+    let max_access_count = match body.max_access_count {
+        None => None,
+        Some(value) => match value.as_i64() {
+            Some(max) if (1..=repo::shares::MAX_ACCESS_COUNT).contains(&max) => Some(max),
+            _ => return err_max_access_count(),
+        },
+    };
 
     // Verify the user owns this bucket (or is admin) — shared helper from
     // storage.rs so the two modules stay in lockstep on what "access
@@ -188,12 +219,12 @@ pub(super) async fn handle_create_share(
         created_by: msg.user_id(),
         created_at: &created_at,
         expires_at: &expires_at,
-        max_access_count: body.max_access_count,
+        max_access_count,
     };
     match repo::shares::insert(ctx, new_share).await {
         Ok(row) => ok_json(&ShareCreatedResponse {
             id: row.id,
-            direct_url: format!("/b/storage/direct/{token}"),
+            direct_url: super::share::link_path(&token),
             token,
         }),
         Err(e) => crud::db_error_internal(e, "Database error"),
@@ -1214,6 +1245,74 @@ mod tests {
                 "non-positive expires_in_hours ({hours}) must be rejected"
             );
         }
+    }
+
+    /// A cap that is not one is refused by name, with the range, and leaves no
+    /// share behind: a stored zero reads back as "no limit". That holds for a
+    /// number no `i64` does too, which is a bad cap and not an unreadable body.
+    #[tokio::test]
+    async fn create_share_refuses_a_cap_that_is_not_one() {
+        let ctx = ctx_sharing("f").await;
+        for max in ["0", "-1", "2147483648", "1e30", "1.5", "\"5\""] {
+            let body = format!(r#"{{"bucket":"photos","key":"f","max_access_count":{max}}}"#);
+            let out = handle_create_share(
+                &ctx,
+                &auth_msg("create", "/b/cloudstorage/shares", "alice"),
+                InputStream::from_bytes(body.into_bytes()),
+            )
+            .await;
+            match out.collect_buffered().await {
+                Err(wafer_run::streams::output::TerminalNotResponse::Error(error)) => {
+                    assert_eq!(error.code, ErrorCode::InvalidArgument, "{max}");
+                    assert_eq!(error.detail_code(), Some(INVALID_MAX_ACCESS_COUNT));
+                    assert!(
+                        error.message.contains("max_access_count")
+                            && error.message.contains("from 1 to 2147483647"),
+                        "{max}: {}",
+                        error.message
+                    );
+                }
+                _ => panic!("max_access_count {max} must be refused"),
+            }
+        }
+        assert!(repo::shares::list_for_user(&ctx, "alice", 10)
+            .await
+            .expect("shares")
+            .rows
+            .is_empty());
+    }
+
+    /// Both ends of the range are caps, and no cap is an absent or null field.
+    #[tokio::test]
+    async fn create_share_stores_the_cap_it_was_given() {
+        let ctx = ctx_sharing("f").await;
+        for (max, stored) in [
+            ("1", Some(1)),
+            ("2147483647", Some(repo::shares::MAX_ACCESS_COUNT)),
+            ("null", None),
+        ] {
+            let body = format!(r#"{{"bucket":"photos","key":"f","max_access_count":{max}}}"#);
+            let created = output_json(
+                handle_create_share(
+                    &ctx,
+                    &auth_msg("create", "/b/cloudstorage/shares", "alice"),
+                    InputStream::from_bytes(body.into_bytes()),
+                )
+                .await,
+            )
+            .await;
+            let row = repo::shares::find_by_id(&ctx, created["id"].as_str().expect("id"))
+                .await
+                .expect("share row");
+            assert_eq!(row.max_access_count, stored, "{max}");
+        }
+    }
+
+    /// The share dialog knows the refusal it shows at its field by the code
+    /// this handler sends.
+    #[test]
+    fn the_share_dialog_reads_the_cap_refusals_code() {
+        assert!(super::super::assets::SOURCE.contains(&format!("'{INVALID_MAX_ACCESS_COUNT}'")));
     }
 
     /// The range/overflow guard must not reject legitimate input: a normal
