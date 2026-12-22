@@ -42,6 +42,9 @@ pub mod migrations;
 mod ops;
 mod pages;
 mod settings;
+mod sql_code_view;
+#[cfg(any(test, feature = "test-support"))]
+pub mod sql_explorer_proof;
 mod users;
 
 pub(crate) use iam::{PERMISSIONS_TABLE, ROLES_TABLE};

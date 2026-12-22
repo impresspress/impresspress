@@ -292,6 +292,28 @@ async fn every_registered_secret_table_is_refused() {
     }
 }
 
+/// The name is looked for in the whole text of the statement, so a query that
+/// only mentions a secret table — where the keyword scan would not look — is
+/// refused too.
+#[tokio::test]
+async fn a_secret_table_named_only_in_a_literal_or_a_comment_is_refused() {
+    let ctx = explorer_ctx().await;
+    for entry in SECRET_TABLES {
+        let table = entry.table;
+        for query in [
+            format!("SELECT '{table}' AS t"),
+            format!("SELECT 1 AS \"{table}\""),
+            format!("SELECT 1 -- {table}"),
+            format!("-- {table}"),
+            format!("SELECT 1; /* {table} */"),
+        ] {
+            let (status, body) = run_json(&ctx, &query).await;
+            assert_eq!(status, 403, "{query}\nbody: {body}");
+            assert!(body.contains(table), "{query}\nbody: {body}");
+        }
+    }
+}
+
 /// The `client_secret` inside [`STRIPE_EVENT_BODY`]. Distinctive enough that
 /// a substring check over a whole response body is meaningful, and not
 /// invented: it is the value Stripe's own Event reference prints.

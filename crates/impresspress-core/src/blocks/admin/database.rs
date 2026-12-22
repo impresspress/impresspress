@@ -1,7 +1,7 @@
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, ErrorCode, InputStream, Message, OutputStream, WaferError};
 
-use super::contracts;
+use super::{contracts, sql_code_view::code_view};
 use crate::{
     blocks::crud,
     http::{err_bad_request, err_forbidden, err_not_found, ok_json},
@@ -194,9 +194,21 @@ impl QueryValidationError {
 /// Validate that `query` is a read-only SQL statement we will execute.
 ///
 /// Accepts: SELECT / PRAGMA (whitelisted) / EXPLAIN / WITH.
-/// Rejects: multi-statement (`;`), any write keyword (whole-word match),
-/// unsafe PRAGMAs, and any statement naming a
-/// [`crate::secret_tables::SECRET_TABLES`] table.
+/// Rejects: a second statement (a `;` with anything but a comment after it),
+/// any write keyword (whole-word match), unsafe PRAGMAs, and any statement
+/// naming a [`crate::secret_tables::SECRET_TABLES`] table.
+///
+/// # What the checks read
+///
+/// The code of the statement, without its comments and the content of its
+/// literals ([`code_view`]), so `LIKE '%delete%'` is a read. When the backends
+/// this app runs on do not all agree on what is literal or comment content
+/// there is no such view, and every check reads the raw text instead: a
+/// keyword or a `;` anywhere in it refuses the statement. In the raw text `_`
+/// also bounds a word, so `last_update` is refused there too.
+///
+/// The secret-table and unicode-escape refusals read the raw text always. A
+/// secret table's name inside a literal or a comment is refused as well.
 ///
 /// The secret-table refusal is here, in the validator, rather than over the
 /// result set: `db::query_raw` returns records keyed by the column name the
@@ -211,21 +223,20 @@ impl QueryValidationError {
 pub(in crate::blocks::admin) fn validate_readonly_query(
     query: &str,
 ) -> Result<(), QueryValidationError> {
-    let trimmed = query.trim();
+    let view = code_view(query);
+    let is_code = view.is_some();
+    let text = view.as_deref().unwrap_or(query).trim();
 
-    // Strip one trailing `;` (and any whitespace after it) before the
+    // Strip one trailing `;` (and any whitespace before it) before the
     // multi-statement check. Editors frequently auto-append a terminator,
     // and the no-semicolon rule exists to block *piggy-backed* writes
     // like `SELECT 1; DROP TABLE x` — a lone terminator carries none of
     // that risk and produces a footgun otherwise. After stripping, a
     // remaining `;` means there's more than one statement and we reject.
-    let trimmed = trimmed
-        .strip_suffix(';')
-        .map(|s| s.trim_end())
-        .unwrap_or(trimmed);
+    let text = text.strip_suffix(';').map(str::trim_end).unwrap_or(text);
 
     // Reject multi-statement queries (prevent piggy-backed writes).
-    if trimmed.contains(';') {
+    if text.contains(';') {
         return Err(QueryValidationError::Forbidden(
             "Multi-statement queries are not allowed".to_string(),
         ));
@@ -234,21 +245,28 @@ pub(in crate::blocks::admin) fn validate_readonly_query(
     // A query that names a table holding authentication material is refused
     // whatever verb it uses and whatever it would have done with the rows.
     // Placed ahead of the keyword scan, the PRAGMA whitelist and the
-    // first-word check so the refusal never depends on any of them reading the
-    // statement the way the backend will: an `EXPLAIN`, a `PRAGMA`, or a shape
-    // none of them recognise is refused here just the same.
-    if crate::secret_tables::rejects_unicode_escape(trimmed) {
+    // first-word check, and given the raw text, so the refusal never depends
+    // on any of them (or the code view) reading the statement the way the
+    // backend will: an `EXPLAIN`, a `PRAGMA`, or a shape none of them
+    // recognise is refused here just the same.
+    if crate::secret_tables::rejects_unicode_escape(query) {
         return Err(QueryValidationError::Forbidden(
             "Unicode-escaped identifiers and string constants (U&\"…\" / U&'…') are not \
              allowed: they can spell a table name this validator would not see"
                 .to_string(),
         ));
     }
-    if let Some(entry) = crate::secret_tables::secret_table_named_in(trimmed) {
+    if let Some(entry) = crate::secret_tables::secret_table_named_in(query) {
         return Err(QueryValidationError::Forbidden(entry.refusal()));
     }
 
-    let query_upper = trimmed.to_uppercase();
+    if text.is_empty() {
+        return Err(QueryValidationError::BadRequest(
+            "Enter a query to run".to_string(),
+        ));
+    }
+
+    let text = text.to_uppercase();
 
     const FORBIDDEN_KEYWORDS: &[&str] = &[
         "INSERT",
@@ -258,6 +276,9 @@ pub(in crate::blocks::admin) fn validate_readonly_query(
         "ALTER",
         "CREATE",
         "REPLACE",
+        // PostgreSQL's `SELECT … INTO t` creates `t`. A reserved word in both
+        // dialects, so no column is called it unquoted.
+        "INTO",
         "ATTACH",
         "DETACH",
         "REINDEX",
@@ -274,56 +295,32 @@ pub(in crate::blocks::admin) fn validate_readonly_query(
         "RECURSIVE",
     ];
     for keyword in FORBIDDEN_KEYWORDS {
-        let upper = query_upper.as_str();
-        let kw = *keyword;
-        let mut start = 0;
-        while let Some(pos) = upper[start..].find(kw) {
-            let abs_pos = start + pos;
-            let before_ok = abs_pos == 0 || !upper.as_bytes()[abs_pos - 1].is_ascii_alphanumeric();
-            let after_pos = abs_pos + kw.len();
-            let after_ok =
-                after_pos >= upper.len() || !upper.as_bytes()[after_pos].is_ascii_alphanumeric();
-            if before_ok && after_ok {
-                return Err(QueryValidationError::Forbidden(format!(
-                    "{keyword} is not allowed in read-only queries"
-                )));
-            }
-            start = abs_pos + kw.len();
+        // `replace(…)` is the scalar function; the statement is `REPLACE
+        // INTO`. Told apart in code only: in raw text the `(` after the word
+        // may itself be inside a comment or a literal.
+        let is_function_call = |end: usize| {
+            *keyword == "REPLACE" && is_code && text[end..].trim_ascii_start().starts_with('(')
+        };
+        if word_ends(&text, keyword, is_code).any(|end| !is_function_call(end)) {
+            return Err(QueryValidationError::Forbidden(format!(
+                "{keyword} is not allowed in read-only queries"
+            )));
         }
     }
 
-    let first_word = query_upper.split_whitespace().next().unwrap_or("");
+    let first_word = text.split_whitespace().next().unwrap_or("");
 
-    if first_word == "PRAGMA" {
-        const SAFE_PRAGMAS: &[&str] = &[
-            "TABLE_INFO",
-            "TABLE_LIST",
-            "TABLE_XINFO",
-            "INDEX_LIST",
-            "INDEX_INFO",
-            "FOREIGN_KEY_LIST",
-            "DATABASE_LIST",
-            "COMPILE_OPTIONS",
-            "INTEGRITY_CHECK",
-            "QUICK_CHECK",
-            "PAGE_COUNT",
-            "PAGE_SIZE",
-            "FREELIST_COUNT",
-        ];
-        let pragma_name = query_upper
-            .split_whitespace()
-            .nth(1)
-            .unwrap_or("")
-            .trim_start_matches('"')
-            .split('(')
-            .next()
-            .unwrap_or("");
-        if !SAFE_PRAGMAS.iter().any(|p| pragma_name.starts_with(p)) {
-            return Err(QueryValidationError::BadRequest(
-                "Only read-only PRAGMA queries are allowed (table_info, index_list, etc.)"
-                    .to_string(),
-            ));
-        }
+    // SQLite applies some PRAGMAs while it compiles the statement, so
+    // `EXPLAIN PRAGMA writable_schema = 1` sets the flag.
+    let is_unsafe_pragma = match first_word {
+        "PRAGMA" => !is_safe_pragma(&text["PRAGMA".len()..]),
+        "EXPLAIN" => word_ends(&text, "PRAGMA", is_code).next().is_some(),
+        _ => false,
+    };
+    if is_unsafe_pragma {
+        return Err(QueryValidationError::BadRequest(
+            "Only read-only PRAGMA queries are allowed (table_info, index_list, etc.)".to_string(),
+        ));
     }
 
     match first_word {
@@ -332,6 +329,56 @@ pub(in crate::blocks::admin) fn validate_readonly_query(
             "Only SELECT, PRAGMA, EXPLAIN, and WITH queries are allowed".to_string(),
         )),
     }
+}
+
+/// Where each whole-word occurrence of `word` in `text` ends.
+///
+/// Any byte that is not an ASCII letter or digit bounds a word, except that
+/// `_` continues one in the code of a statement (`is_code`): `last_update` is
+/// one identifier on every backend. In raw text the scan keeps `_` as a
+/// boundary, refusing more.
+fn word_ends<'a>(text: &'a str, word: &'a str, is_code: bool) -> impl Iterator<Item = usize> + 'a {
+    let in_word = move |byte: u8| byte.is_ascii_alphanumeric() || (is_code && byte == b'_');
+    text.match_indices(word).filter_map(move |(start, _)| {
+        let end = start + word.len();
+        let bounded_before = start == 0 || !in_word(text.as_bytes()[start - 1]);
+        let bounded_after = text.as_bytes().get(end).is_none_or(|b| !in_word(*b));
+        (bounded_before && bounded_after).then_some(end)
+    })
+}
+
+/// Whether what follows the word `PRAGMA`, in upper case, is one of the
+/// PRAGMAs that only read: the exact name, with an argument only where the
+/// argument selects what to read. `PRAGMA name(value)` is SQLite's other
+/// spelling of `PRAGMA name = value`, so `page_size(4096)` is an assignment.
+fn is_safe_pragma(after_keyword: &str) -> bool {
+    const PLAIN: &[&str] = &[
+        "DATABASE_LIST",
+        "COMPILE_OPTIONS",
+        "PAGE_COUNT",
+        "PAGE_SIZE",
+        "FREELIST_COUNT",
+    ];
+    const WITH_ARGUMENT: &[&str] = &[
+        "TABLE_INFO",
+        "TABLE_LIST",
+        "TABLE_XINFO",
+        "INDEX_LIST",
+        "INDEX_INFO",
+        "FOREIGN_KEY_LIST",
+        "INTEGRITY_CHECK",
+        "QUICK_CHECK",
+    ];
+    let pragma = after_keyword.trim();
+    let name_end = pragma
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(pragma.len());
+    let (name, rest) = pragma.split_at(name_end);
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return PLAIN.contains(&name) || WITH_ARGUMENT.contains(&name);
+    }
+    WITH_ARGUMENT.contains(&name) && rest.starts_with('(') && !rest.contains('=')
 }
 
 /// `POST /b/admin/api/database/query`.
@@ -363,9 +410,9 @@ pub(super) async fn handle_query(ctx: &dyn Context, input: InputStream) -> Outpu
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_readonly_query, QueryValidationError};
+    use super::{code_view, validate_readonly_query, QueryValidationError};
     use crate::{
-        blocks::admin::test_support::routed,
+        blocks::admin::{sql_explorer_proof, test_support::routed},
         test_support::{admin_msg, output_http_status, output_json, TestContext},
     };
 
@@ -682,6 +729,236 @@ mod tests {
                 );
                 assert!(err.message().contains(table), "{query}: {err:?}");
             }
+        }
+    }
+
+    #[test]
+    fn validate_accepts_every_read_and_refuses_every_write() {
+        for sql in sql_explorer_proof::READS {
+            assert!(validate_readonly_query(sql).is_ok(), "{sql:?}");
+        }
+        for sql in sql_explorer_proof::WRITES {
+            assert!(validate_readonly_query(sql).is_err(), "{sql:?}");
+        }
+    }
+
+    /// Each row hides a write in what one backend calls code and a lexer
+    /// blind to the ambiguity calls a literal or a comment. Whether the rows
+    /// are attacks is shown against the engines (`sql_explorer_proof::check`).
+    #[test]
+    fn validate_refuses_every_write_hidden_behind_an_ambiguity() {
+        let accepted: Vec<_> = sql_explorer_proof::HIDDEN_WRITES
+            .iter()
+            .filter(|row| validate_readonly_query(row.sql).is_ok())
+            .collect();
+        assert!(accepted.is_empty(), "{accepted:#?}");
+    }
+
+    /// What a scan of the raw text would refuse is accepted only when every
+    /// backend agrees on where the statement's literals and comments are.
+    #[test]
+    fn validate_accepts_beyond_the_raw_text_scan_only_with_a_code_view() {
+        let corpus = sql_explorer_proof::corpus();
+        let mut beyond = 0;
+        for sql in &corpus {
+            if validate_readonly_query(sql).is_ok() && raw_text_validator(sql).is_err() {
+                assert!(code_view(sql).is_some(), "{sql:?}");
+                beyond += 1;
+            }
+        }
+        // The property is about statements the two disagree on.
+        assert!(beyond >= 100, "{beyond} of {}", corpus.len());
+    }
+
+    #[test]
+    fn validate_reads_a_keyword_inside_an_identifier_as_the_identifier() {
+        for sql in [
+            "SELECT last_update, delete_at FROM t",
+            "SELECT into_stock, x_drop_y FROM t",
+        ] {
+            assert!(validate_readonly_query(sql).is_ok(), "{sql}");
+        }
+        // No code view (`::`): `_` bounds a word in the raw text.
+        assert!(validate_readonly_query("SELECT last_update::text FROM t").is_err());
+    }
+
+    #[test]
+    fn validate_allows_replace_only_as_a_function_call() {
+        for sql in [
+            "SELECT replace(a, 'x', 'y') FROM t",
+            "SELECT replace /* c */ (a, 'x', 'y') FROM t",
+        ] {
+            assert!(validate_readonly_query(sql).is_ok(), "{sql}");
+        }
+        for sql in [
+            "WITH a AS (SELECT 1) REPLACE INTO t (id) VALUES (1)",
+            "SELECT replace(a, 'x', 'y') FROM t WHERE replace",
+            "SELECT replace \"(\" FROM t",
+            // No code view: the `(` may be inside a literal or a comment.
+            "SELECT replace(a, 'x', 'y')::text FROM t",
+        ] {
+            assert!(validate_readonly_query(sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn validate_matches_a_pragma_by_its_exact_name_and_refuses_assignment() {
+        for sql in [
+            "PRAGMA table_info (users)",
+            "pragma table_list",
+            "PRAGMA table_list(users)",
+            "PRAGMA integrity_check(5)",
+            "PRAGMA page_size;",
+            "/* c */ PRAGMA /* c */ page_count",
+        ] {
+            assert!(validate_readonly_query(sql).is_ok(), "{sql}");
+        }
+        for sql in [
+            "PRAGMA",
+            "PRAGMA page_sizes",
+            "PRAGMA table_information(users)",
+            "PRAGMA page_size = 4096",
+            "PRAGMA page_size=4096",
+            "PRAGMA page_size(4096)",
+            "PRAGMA table_info(users) = 1",
+            "PRAGMA table_info users",
+            "PRAGMA main.writable_schema(1)",
+            "PRAGMA /* table_info */ writable_schema(1)",
+            "EXPLAIN PRAGMA writable_schema = 1",
+            "EXPLAIN /* c */ PRAGMA writable_schema(1)",
+        ] {
+            let err = validate_readonly_query(sql).unwrap_err();
+            assert!(
+                matches!(err, QueryValidationError::BadRequest(_)),
+                "{sql}: {err:?}"
+            );
+        }
+    }
+
+    /// The validator that scans the raw text of every statement, the oracle
+    /// of `validate_accepts_beyond_the_raw_text_scan_only_with_a_code_view`.
+    fn raw_text_validator(query: &str) -> Result<(), QueryValidationError> {
+        let trimmed = query.trim();
+
+        // Strip one trailing `;` (and any whitespace after it) before the
+        // multi-statement check. Editors frequently auto-append a terminator,
+        // and the no-semicolon rule exists to block *piggy-backed* writes
+        // like `SELECT 1; DROP TABLE x` — a lone terminator carries none of
+        // that risk and produces a footgun otherwise. After stripping, a
+        // remaining `;` means there's more than one statement and we reject.
+        let trimmed = trimmed
+            .strip_suffix(';')
+            .map(|s| s.trim_end())
+            .unwrap_or(trimmed);
+
+        // Reject multi-statement queries (prevent piggy-backed writes).
+        if trimmed.contains(';') {
+            return Err(QueryValidationError::Forbidden(
+                "Multi-statement queries are not allowed".to_string(),
+            ));
+        }
+
+        // A query that names a table holding authentication material is refused
+        // whatever verb it uses and whatever it would have done with the rows.
+        // Placed ahead of the keyword scan, the PRAGMA whitelist and the
+        // first-word check so the refusal never depends on any of them reading the
+        // statement the way the backend will: an `EXPLAIN`, a `PRAGMA`, or a shape
+        // none of them recognise is refused here just the same.
+        if crate::secret_tables::rejects_unicode_escape(trimmed) {
+            return Err(QueryValidationError::Forbidden(
+                "Unicode-escaped identifiers and string constants (U&\"…\" / U&'…') are not \
+                 allowed: they can spell a table name this validator would not see"
+                    .to_string(),
+            ));
+        }
+        if let Some(entry) = crate::secret_tables::secret_table_named_in(trimmed) {
+            return Err(QueryValidationError::Forbidden(entry.refusal()));
+        }
+
+        let query_upper = trimmed.to_uppercase();
+
+        const FORBIDDEN_KEYWORDS: &[&str] = &[
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "DROP",
+            "ALTER",
+            "CREATE",
+            "REPLACE",
+            "ATTACH",
+            "DETACH",
+            "REINDEX",
+            "VACUUM",
+            "SAVEPOINT",
+            "RELEASE",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "RETURNING",
+            // SEC-052: reject WITH RECURSIVE — unbounded recursive CTEs are a
+            // cheap DoS vector against the admin SQL explorer. A plain
+            // (non-recursive) WITH is still allowed via the first-word check.
+            "RECURSIVE",
+        ];
+        for keyword in FORBIDDEN_KEYWORDS {
+            let upper = query_upper.as_str();
+            let kw = *keyword;
+            let mut start = 0;
+            while let Some(pos) = upper[start..].find(kw) {
+                let abs_pos = start + pos;
+                let before_ok =
+                    abs_pos == 0 || !upper.as_bytes()[abs_pos - 1].is_ascii_alphanumeric();
+                let after_pos = abs_pos + kw.len();
+                let after_ok = after_pos >= upper.len()
+                    || !upper.as_bytes()[after_pos].is_ascii_alphanumeric();
+                if before_ok && after_ok {
+                    return Err(QueryValidationError::Forbidden(format!(
+                        "{keyword} is not allowed in read-only queries"
+                    )));
+                }
+                start = abs_pos + kw.len();
+            }
+        }
+
+        let first_word = query_upper.split_whitespace().next().unwrap_or("");
+
+        if first_word == "PRAGMA" {
+            const SAFE_PRAGMAS: &[&str] = &[
+                "TABLE_INFO",
+                "TABLE_LIST",
+                "TABLE_XINFO",
+                "INDEX_LIST",
+                "INDEX_INFO",
+                "FOREIGN_KEY_LIST",
+                "DATABASE_LIST",
+                "COMPILE_OPTIONS",
+                "INTEGRITY_CHECK",
+                "QUICK_CHECK",
+                "PAGE_COUNT",
+                "PAGE_SIZE",
+                "FREELIST_COUNT",
+            ];
+            let pragma_name = query_upper
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .trim_start_matches('"')
+                .split('(')
+                .next()
+                .unwrap_or("");
+            if !SAFE_PRAGMAS.iter().any(|p| pragma_name.starts_with(p)) {
+                return Err(QueryValidationError::BadRequest(
+                    "Only read-only PRAGMA queries are allowed (table_info, index_list, etc.)"
+                        .to_string(),
+                ));
+            }
+        }
+
+        match first_word {
+            "SELECT" | "PRAGMA" | "EXPLAIN" | "WITH" => Ok(()),
+            _ => Err(QueryValidationError::BadRequest(
+                "Only SELECT, PRAGMA, EXPLAIN, and WITH queries are allowed".to_string(),
+            )),
         }
     }
 }
