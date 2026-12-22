@@ -3,7 +3,10 @@
 //! Both Cloudflare and native adapters call `handle_request()` after
 //! converting their platform-specific HTTP types into a WAFER Message.
 
-use std::{borrow::Borrow, cell::Cell};
+use std::{
+    borrow::{Borrow, Cow},
+    cell::Cell,
+};
 
 use wafer_block::{http_codec, stream::StreamEvent};
 use wafer_core::clients::config as config_client;
@@ -728,6 +731,123 @@ fn loosely_matches(template: &str, normalized_path: &str) -> bool {
     endpoint_match::match_template(&normalize_for_match(template), normalized_path).is_some()
 }
 
+/// The non-empty segments of a route template.
+fn template_segments(template: &str) -> Vec<&str> {
+    template.split('/').filter(|s| !s.is_empty()).collect()
+}
+
+/// The segments a capability template puts before its capability, up to and
+/// including the last literal: `b`, `storage`, `direct` for
+/// `/b/storage/direct/{token}`. `None` for a template with no capability, or
+/// no literal before it.
+fn literal_prefix(capability_template: &str) -> Option<Vec<&str>> {
+    let mut segments = template_segments(capability_template);
+    let capability_at = segments.iter().position(|s| binds_capability(s))?;
+    let last_literal = segments[..capability_at]
+        .iter()
+        .rposition(|s| template_var(s).is_none())?;
+    segments.truncate(last_literal + 1);
+    Some(segments)
+}
+
+/// Whether `template` is a WIDE NEIGHBOUR of the capability template whose
+/// [`literal_prefix`] is given: the same literals up to that prefix's last
+/// one, and a variable in the last one's place.
+///
+/// `/b/storage/{bucket}/` and `/b/storage/{bucket}/{prefix...}/` are wide
+/// neighbours of `/b/storage/direct/{token}`: whatever is typed in place of
+/// `direct`, the token itself included, lands on them.
+fn is_wide_neighbour(template: &str, literal_prefix: &[&str]) -> bool {
+    let Some((_, before_last)) = literal_prefix.split_last() else {
+        return false;
+    };
+    let segments = template_segments(template);
+    for (i, expected) in before_last.iter().enumerate() {
+        let Some(segment) = segments.get(i) else {
+            return false;
+        };
+        match (template_var(expected), template_var(segment)) {
+            // Where the capability route has a variable, a rest variable
+            // binds the last literal's position too.
+            (Some(_), Some((_, true))) => return true,
+            (Some(_), _) => {}
+            (None, None) if segment.eq_ignore_ascii_case(expected) => {}
+            (None, _) => return false,
+        }
+    }
+    segments
+        .get(before_last.len())
+        .is_some_and(|segment| template_var(segment).is_some())
+}
+
+/// Whether `template` has a literal at segment `position`, so that a path it
+/// matches spelled that literal.
+fn is_literal_at(template: &str, position: usize) -> bool {
+    let segments = template_segments(template);
+    segments
+        .get(position)
+        .is_some_and(|segment| template_var(segment).is_none())
+}
+
+/// The wide-neighbour template ([`is_wide_neighbour`]) that claims `path`, or
+/// `None` when none does or when a declared template claims it by a literal of
+/// its own in the capability route's place (`/b/storage/admin/`).
+///
+/// Of several, the most specific: the one whose rest variable binds the fewest
+/// segments of `path`. `extra_routes` play no part, because the router asks
+/// the built-in prefixes first.
+fn wide_neighbour_claiming<'a, B: Borrow<BlockInfo>>(
+    path: &str,
+    block_infos: &'a [B],
+) -> Option<&'a str> {
+    let normalized = normalize_for_match(path);
+    let claiming: Vec<&str> = block_infos
+        .iter()
+        .map(Borrow::borrow)
+        .flat_map(|info: &BlockInfo| info.endpoints.iter())
+        .map(|endpoint| endpoint.path.as_str())
+        .filter(|template| loosely_matches(template, &normalized))
+        .collect();
+    if claiming.is_empty() {
+        return None;
+    }
+    let path_len = normalized.split('/').count();
+    let bound_to_rest = |template: &str| {
+        template
+            .split('/')
+            .position(|s| matches!(template_var(s), Some((_, true))))
+            .map_or(0, |at| path_len.saturating_sub(at))
+    };
+    capability_path_templates(block_infos)
+        .into_iter()
+        .filter_map(literal_prefix)
+        .filter(|prefix| {
+            !claiming
+                .iter()
+                .any(|template| is_literal_at(template, prefix.len() - 1))
+        })
+        .flat_map(|prefix| {
+            claiming
+                .iter()
+                .copied()
+                .filter(move |template| is_wide_neighbour(template, &prefix))
+                .collect::<Vec<_>>()
+        })
+        .min_by_key(|template| bound_to_rest(template))
+}
+
+/// Whether a whole capability route is spelled out further inside `path`
+/// (`/b/storage/photos/b/storage/direct/<token>`), which is what a browser
+/// makes of a share link written without its leading slash.
+fn nests_a_capability_route<B: Borrow<BlockInfo>>(path: &str, block_infos: &[B]) -> bool {
+    let request = request_segments(path);
+    capability_path_templates(block_infos)
+        .into_iter()
+        .any(|template| {
+            (1..request.len()).any(|at| redact_under_template(template, &request[at..]).is_some())
+        })
+}
+
 /// Stands in a stored path for whatever a request carried beyond the shape of
 /// the capability route it sits under. Fixed text, so it says that the request
 /// had more to it, which is what explains its 404, without echoing any of it.
@@ -759,7 +879,7 @@ struct RedactedPath {
 /// `template`'s prefix: every segment before the template's first capability
 /// variable matches, and there is at least one more. `None` when it does not.
 fn redact_under_template(template: &str, request: &[&str]) -> Option<RedactedPath> {
-    let template_segments: Vec<&str> = template.split('/').filter(|s| !s.is_empty()).collect();
+    let template_segments = template_segments(template);
     let capability_at = template_segments.iter().position(|s| binds_capability(s))?;
     if request.len() <= capability_at {
         return None;
@@ -833,10 +953,9 @@ fn redact_under_template(template: &str, request: &[&str]) -> Option<RedactedPat
 ///
 /// A URL that only NEARLY names the route still carries a live token: a share
 /// link with a trailing slash or a file name appended, a doubled or encoded
-/// separator, a capitalised prefix. Those requests are refused, and a wider
-/// template (`/b/storage/{bucket}/{prefix...}/`) can still claim them in
-/// [`resembles_a_declared_route`], which would store them as they arrived. So
-/// this runs first, and asks only whether the path reaches the capability's
+/// separator, a capitalised prefix. A wider template
+/// (`/b/storage/{bucket}/{prefix...}/`) claims those too, and would describe
+/// them as something they are not. So this runs first, and asks only whether the path reaches the capability's
 /// position beneath the template's prefix ([`redact_under_template`]), not
 /// whether it has the template's length.
 ///
@@ -858,9 +977,9 @@ fn redact_under_template(template: &str, request: &[&str]) -> Option<RedactedPat
 /// and `redaction_keeps_every_other_segment` pin that it does not grow into
 /// redacting identifiers.
 ///
-/// It recognises a capability by its position, so a token pasted somewhere
-/// else is not found: under a misspelled prefix (`/b/storage/dircet/<token>`),
-/// or behind `.`/`..` segments, which are compared as ordinary text.
+/// It recognises a capability by its position, so it does not find one under a
+/// misspelled or missing prefix. Those requests are the second rule of
+/// [`stored_path`].
 fn redact_capability_path_vars<B: Borrow<BlockInfo>>(
     path: &str,
     block_infos: &[B],
@@ -887,18 +1006,16 @@ fn redact_capability_path_vars<B: Borrow<BlockInfo>>(
 /// exactly those rows readable while removing the credential. Collapsing on
 /// the status code would have thrown that away — a mistyped share link would
 /// have become `<unmatched>` instead of `/b/storage/direct/{token}`.
-/// See [`resembles_a_declared_route`].
+/// See [`stored_path`].
 pub const UNMATCHED_PATH_LABEL: &str = "<unmatched>";
 
 /// Whether `path` resembles a route this build serves.
 ///
 /// Matched more loosely than the router matches ([`loosely_matches`]: case and
 /// trailing slashes ignored on both sides), because this decides what is worth
-/// writing down, not what to serve. It does not look for credentials:
-/// [`redact_capability_path_vars`] has already taken every path under a
-/// capability route. A path that ALMOST names
-/// a route is a user's mistake and keeps its row; only one that names nothing
-/// at all collapses.
+/// writing down, not what to serve. A path that ALMOST names a route is a
+/// user's mistake and keeps its row; only one that names nothing at all
+/// collapses. It does not look for credentials; [`stored_path`] asks it last.
 ///
 /// Three things count as naming a route, because a block's declared
 /// `BlockEndpoint`s are not all of the routing table:
@@ -943,6 +1060,59 @@ fn resembles_a_declared_route<B: Borrow<BlockInfo>>(
         .map(Borrow::borrow)
         .flat_map(|info: &BlockInfo| info.endpoints.iter())
         .any(|endpoint| loosely_matches(&endpoint.path, &normalized))
+}
+
+/// The `path` a request-log row stores for a request to `path` answered with
+/// `status_code`. The first rule that applies decides:
+///
+///  1. **Under a capability route's prefix**, everything from the capability
+///     on is replaced ([`redact_capability_path_vars`]).
+///  2. **Claimed only by a wide neighbour of a capability route**
+///     ([`wide_neighbour_claiming`]), the request keeps its text when it was
+///     answered with a 2xx, and is stored as the neighbour's template
+///     (`/b/storage/{bucket}/`) otherwise.
+///
+///     A refused request beside a capability route may be a mistyped
+///     capability: `/b/storage/<token>`, `/b/storage/dircet/<token>`. Nothing
+///     in the path tells it from a bucket name, so the answer decides. Only a
+///     2xx says the path named something: a signed-out page request gets a
+///     302 to the login page whatever it asked for, and no such route answers
+///     304. The row keeps the route and the status, which is what explains
+///     the refusal. What is lost is the name of the bucket or folder that was
+///     refused, and no other table records it.
+///
+///     A 2xx is not taken at its word when the path spells out a capability
+///     route further in ([`nests_a_capability_route`]): a folder page answers
+///     200 for any folder name inside a bucket the caller owns.
+///     For the same reason a bare token typed as a folder name there
+///     (`/b/storage/photos/<token>`) is stored: the block serves it as an
+///     empty folder, and nothing distinguishes it from one.
+///  3. **Resembling a declared route** ([`resembles_a_declared_route`]), it is
+///     stored as it arrived; anything else is [`UNMATCHED_PATH_LABEL`].
+fn stored_path<'a, B: Borrow<BlockInfo>>(
+    path: &'a str,
+    status_code: i64,
+    block_infos: &'a [B],
+    extra_routes: &[ExtraRoute],
+) -> Cow<'a, str> {
+    if let Some(redacted) = redact_capability_path_vars(path, block_infos) {
+        return Cow::Owned(redacted);
+    }
+    if let Some(template) = wide_neighbour_claiming(path, block_infos) {
+        let served = (200..300).contains(&status_code);
+        return Cow::Borrowed(if served && !nests_a_capability_route(path, block_infos) {
+            path
+        } else {
+            template
+        });
+    }
+    Cow::Borrowed(
+        if resembles_a_declared_route(path, block_infos, extra_routes) {
+            path
+        } else {
+            UNMATCHED_PATH_LABEL
+        },
+    )
 }
 
 /// The HTTP method the client sent, as `http_codec::build_http_message`
@@ -1099,8 +1269,8 @@ pub(crate) fn reset_request_log_budget_for_test() {
 /// Three filters run before anything is written, cheapest first: the
 /// static/health skip above, the operator's [`RequestLogPolicy`], and the
 /// per-isolate ceiling ([`claim_request_log_budget`]). Only then is the path
-/// rewritten — credential redaction, then the unmatched-path collapse — so a
-/// row that is never stored costs no template matching at all.
+/// rewritten ([`stored_path`]), so a row that is never stored costs no
+/// template matching at all.
 async fn write_request_log<B: Borrow<BlockInfo>>(
     ctx: &dyn Context,
     row: NewRequestLog<'_>,
@@ -1127,20 +1297,8 @@ async fn write_request_log<B: Borrow<BlockInfo>>(
     // branch are covered by the one rule — and so is every consumer of the
     // table downstream (the admin Logs page, the Network page, the SQL
     // explorer), because the secret never enters the row in the first place.
-    //
-    // Redaction runs FIRST and the collapse only where it found nothing: a
-    // redacted path already names a real route, so it is a row worth keeping,
-    // and a near-miss share link must stay `/b/storage/direct/{token}` rather
-    // than becoming `<unmatched>`.
-    let redacted = redact_capability_path_vars(row.path, block_infos);
-    let row = match &redacted {
-        Some(path) => NewRequestLog { path, ..row },
-        None if !resembles_a_declared_route(row.path, block_infos, extra_routes) => NewRequestLog {
-            path: UNMATCHED_PATH_LABEL,
-            ..row
-        },
-        None => row,
-    };
+    let path = stored_path(row.path, row.status_code, block_infos, extra_routes);
+    let row = NewRequestLog { path: &path, ..row };
     // Queued when the platform runs this request inside an
     // `after_response::scope` (Cloudflare: the row is written after the
     // response, from room held back for it); inserted here otherwise.
@@ -3536,13 +3694,18 @@ mod secret_path_redaction_tests {
 
     /// [`drive_and_read_rows`] with every column of each row.
     async fn drive_and_read_full_rows(path: &str) -> Vec<request_logs::RequestLogRow> {
+        drive_msg_and_read_full_rows(anon_msg("retrieve", path)).await
+    }
+
+    /// [`drive_and_read_full_rows`] with a caller-built request.
+    async fn drive_msg_and_read_full_rows(msg: Message) -> Vec<request_logs::RequestLogRow> {
         let ctx = TestContext::with_admin()
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
         let infos = real_block_infos();
         let out = handle_request(
             &ctx,
-            anon_msg("retrieve", path),
+            msg,
             InputStream::empty(),
             None,
             "test-secret",
@@ -3836,6 +3999,13 @@ mod secret_path_redaction_tests {
                     .collect::<Vec<_>>()
                     .join("/")
             };
+            let last_literal = literal_prefix(template)
+                .expect("a capability route has a literal before its capability")
+                .len()
+                - 1;
+            let before = fill(&segments[..last_literal]);
+            let literal = segments[last_literal];
+            let after = fill(&segments[last_literal + 1..]);
             let prefix = fill(&segments[..at]);
             let tail = fill(&segments[at..]);
             for path in [
@@ -3850,13 +4020,29 @@ mod secret_path_redaction_tests {
                 format!("/{}/{tail}/report.pdf", prefix.to_ascii_uppercase()),
                 format!("/{prefix}%2F{tail}"),
                 format!("/{prefix}/{tail}%2freport.pdf"),
+                // The last literal left out, misspelled, or glued on by a
+                // separator encoded twice; the whole route nested.
+                format!("/{before}/{after}"),
+                format!("/{before}/{after}/report.pdf"),
+                format!("/{before}/{literal}x/{after}"),
+                format!("/{before}/{literal}x/{after}/report.pdf"),
+                format!("/{prefix}%252F{tail}"),
+                format!("/{prefix}%252f{tail}/report.pdf"),
+                format!("/{before}/sample/{prefix}/{tail}"),
+                format!("/{before}/{SHARE_TOKEN}/{prefix}/{tail}"),
             ] {
-                let rows = drive_and_read_full_rows(&path).await;
-                assert_eq!(rows.len(), 1, "{path}: {rows:?}");
-                assert!(
-                    !format!("{rows:?}").contains(SHARE_TOKEN),
-                    "{path} (declared {template}): {rows:?}"
-                );
+                // An API client is refused with a 401 and a browser with a
+                // redirect to the login page.
+                for accept in ["application/json", "text/html"] {
+                    let mut msg = anon_msg("retrieve", &path);
+                    msg.set_meta("http.header.accept", accept);
+                    let rows = drive_msg_and_read_full_rows(msg).await;
+                    assert_eq!(rows.len(), 1, "{path}: {rows:?}");
+                    assert!(
+                        !format!("{rows:?}").contains(SHARE_TOKEN),
+                        "{path} (declared {template}): {rows:?}"
+                    );
+                }
             }
         }
     }
@@ -3871,6 +4057,180 @@ mod secret_path_redaction_tests {
         assert_eq!(rows[0].path, "/b/storage/direct/{token}/…");
         // `RequestLogRow` holds every column of the table.
         assert!(!format!("{rows:?}").contains(SHARE_TOKEN), "{rows:?}");
+    }
+
+    fn declaring(templates: &[&str]) -> Vec<BlockInfo> {
+        vec![
+            BlockInfo::new("t/x", "0", "http-handler@v1", "probe").endpoints(
+                templates
+                    .iter()
+                    .map(|template| {
+                        wafer_run::BlockEndpoint::get(template)
+                            .auth(wafer_run::AuthLevel::Public)
+                            .summary("probe")
+                    })
+                    .collect(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_wide_neighbour_has_a_variable_in_the_last_literals_place() {
+        for (capability, template, wide) in [
+            ("/b/s/direct/{token}", "/b/s/{bucket}/", true),
+            ("/b/s/direct/{token}", "/b/S/{bucket}/{prefix...}/", true),
+            ("/b/s/direct/{token}", "/b/s/{path...}", true),
+            ("/b/s/direct/{token}", "/b/s/{bucket}/edit", true),
+            // A literal sibling, a variable one level deeper, another block.
+            ("/b/s/direct/{token}", "/b/s/admin/", false),
+            ("/b/s/direct/{token}", "/b/s/api/{name}", false),
+            ("/b/s/direct/{token}", "/b/s/", false),
+            ("/b/s/direct/{token}", "/b/t/{name}/", false),
+            ("/b/s/direct/{token}", "/b/{block}/{page}", false),
+            // Variables before the last literal.
+            ("/b/s/{bucket}/share/{token}", "/b/s/{name}/{file}", true),
+            ("/b/s/{bucket}/share/{token}", "/b/s/{path...}", true),
+            ("/b/s/{bucket}/share/{token}", "/b/s/{name}/files", false),
+            // ...and between it and the capability.
+            ("/b/s/direct/{id}/{token}", "/b/s/{bucket}/", true),
+        ] {
+            let prefix = literal_prefix(capability).expect("a literal prefix");
+            assert_eq!(
+                is_wide_neighbour(template, &prefix),
+                wide,
+                "{template} beside {capability}"
+            );
+        }
+        assert_eq!(literal_prefix("/b/s/{bucket}/"), None);
+    }
+
+    /// Beside a capability route the answer decides whether a request keeps
+    /// its text.
+    #[test]
+    fn a_refused_request_beside_a_capability_route_is_stored_as_its_template() {
+        let infos = declaring(&[
+            // Widest first, so the choice is not the declaration order's.
+            "/b/s/{path...}/",
+            "/b/s/{bucket}/{prefix...}/",
+            "/b/s/{bucket}/",
+            "/b/s/direct/{token}",
+            "/b/s/admin/",
+            "/b/s/api/{name}",
+            "/b/v/{name}/",
+        ]);
+        let stored = |path: &str, status| stored_path(path, status, &infos, &[]).into_owned();
+        for (path, template) in [
+            ("/b/s/photos/", "/b/s/{bucket}/"),
+            ("/b/s/photos", "/b/s/{bucket}/"),
+            ("/b/s/Photos/2026/may/", "/b/s/{bucket}/{prefix...}/"),
+            ("/b/s/dircet/abc", "/b/s/{bucket}/{prefix...}/"),
+            ("/b/s/direct%252Fabc", "/b/s/{bucket}/"),
+        ] {
+            for status in [200, 204] {
+                assert_eq!(stored(path, status), path, "{status}");
+            }
+            for status in [302, 304, 401, 403, 404, 500] {
+                assert_eq!(stored(path, status), template, "{path} {status}");
+            }
+        }
+        // A folder page answers 200 for a folder that does not exist.
+        for status in [200, 404] {
+            assert_eq!(
+                stored("/b/s/photos/b/s/direct/abc", status),
+                "/b/s/{bucket}/{prefix...}/"
+            );
+        }
+        // Claimed by a literal of its own, or beside no capability route.
+        for path in ["/b/s/admin/", "/b/s/api/thing", "/b/v/thing/"] {
+            for status in [200, 302, 401, 404, 500] {
+                assert_eq!(stored(path, status), path, "{status}");
+            }
+        }
+        assert_eq!(stored("/b/s/direct/abc", 200), "/b/s/direct/{token}");
+        assert_eq!(stored("/b/zzz", 404), UNMATCHED_PATH_LABEL);
+        // An extra route cannot claim what the built-in routes answer.
+        let extra = [ExtraRoute::new(
+            "/b/s",
+            "t/x",
+            crate::routing::RouteAccess::Public,
+        )];
+        assert_eq!(
+            stored_path("/b/s/abc", 404, &infos, &extra),
+            "/b/s/{bucket}/"
+        );
+    }
+
+    /// The files block's own pages over a bucket created through it: a page
+    /// that was served keeps its path, a refused one becomes its template, and
+    /// a share link pasted beneath the caller's own bucket keeps no token.
+    #[tokio::test]
+    async fn a_served_bucket_page_keeps_its_path_and_a_refused_one_does_not() {
+        let mut ctx = TestContext::with_files().await.with_sign_in_added();
+        ctx.register_block(
+            "wafer-run/storage",
+            crate::blocks::storage::create(std::sync::Arc::new(
+                crate::test_support::InMemoryStorageService::new(),
+            )),
+        );
+        ctx.register_block(
+            crate::blocks::files::FILES_BLOCK_ID,
+            std::sync::Arc::new(crate::blocks::files::FilesBlock::new()),
+        );
+        ctx.seed_account(
+            "user-1@example.com",
+            "correct-horse-battery",
+            crate::blocks::auth::repo::users::InitialRole::User,
+        )
+        .await;
+        let session = ctx
+            .sign_in("user-1@example.com", "correct-horse-battery")
+            .await;
+        let created = ctx
+            .request_json(
+                session.bearer(anon_msg("create", "/b/storage/api/buckets")),
+                &serde_json::json!({ "name": "photos" }),
+            )
+            .await;
+        let created = http_codec::collect_http_response(created).await;
+        assert!((200..300).contains(&created.status), "{}", created.status);
+
+        for (path, status, stored) in [
+            ("/b/storage/photos/".to_string(), 200, "/b/storage/photos/"),
+            (
+                "/b/storage/photos/2026/may/".to_string(),
+                200,
+                "/b/storage/photos/2026/may/",
+            ),
+            ("/b/storage/nope/".to_string(), 404, "/b/storage/{bucket}/"),
+            (
+                "/b/storage/nope/2026/".to_string(),
+                404,
+                "/b/storage/{bucket}/{prefix...}/",
+            ),
+            (
+                format!("/b/storage/{SHARE_TOKEN}"),
+                404,
+                "/b/storage/{bucket}/",
+            ),
+            (
+                format!("/b/storage/photos/b/storage/direct/{SHARE_TOKEN}"),
+                200,
+                "/b/storage/{bucket}/{prefix...}/",
+            ),
+        ] {
+            let mut msg = session.bearer(anon_msg("retrieve", &path));
+            msg.set_meta("http.header.accept", "text/html");
+            let served = http_codec::collect_http_response(ctx.request(msg).await).await;
+            assert_eq!(served.status, status, "GET {path}");
+            let rows =
+                request_logs::paginated(&ctx.fixture(), 1, 1, "", request_logs::ErrorFilter::NONE)
+                    .await
+                    .expect("list request_logs")
+                    .rows;
+            assert_eq!(rows[0].path, stored, "GET {path}");
+            assert_eq!(rows[0].status_code, i64::from(status), "GET {path}");
+            assert!(!format!("{rows:?}").contains(SHARE_TOKEN), "{rows:?}");
+        }
     }
 }
 
@@ -4319,9 +4679,7 @@ mod request_log_policy_tests {
     /// Note what this does NOT cover, because an earlier draft of this comment
     /// claimed it did: `secret_path_redaction_tests`' near-miss share link is
     /// saved by the REDACTION arm, which fires first and returns `Some`, so
-    /// `resembles_a_declared_route` never runs for it. The two arms overlap,
-    /// and the ordering is load-bearing: `/b/storage/{bucket}/{prefix...}/`
-    /// resembles an over-long share link and would store it verbatim.
+    /// `resembles_a_declared_route` never runs for it.
     #[tokio::test]
     async fn a_path_that_names_a_route_is_stored_even_when_it_fails() {
         let ctx = ctx_with(Some("all")).await;
