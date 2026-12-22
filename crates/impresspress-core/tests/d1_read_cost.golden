@@ -58,13 +58,13 @@
 # Seeded (mixed): variables=26 (block-scoped 8), legal documents=300, users=500, roles=2, grants=3
 # Seeded (shared): variables=18 (block-scoped 0), legal documents=300, users=500, roles=2, grants=3; block-scoped rows deleted and forwarded as request config: IMPRESSPRESS__PRODUCTS__WEBHOOK_SECRET, WAFER_RUN_SHARED__AUTH__PASSWORD_MIN_LENGTH, WAFER_RUN_SHARED__AUTH__SESSION_LIFETIME_DAYS, WAFER_RUN__AUTH__ACCESS_TOKEN_LIFETIME_SECS
 
-## provision — 581 statements, 210 D1 calls, rows≈547
+## provision — 583 statements, 211 D1 calls, rows≈548
 api_keys                                         WRITE         1       0
 auth_sessions                                    WRITE         1       0
 iam_user_roles                                   WRITE         1       0
-impresspress__admin__applied_migrations          SEARCH       11      69
+impresspress__admin__applied_migrations          SEARCH       11      70
 impresspress__admin__applied_migrations          INTROSPECT   22      88
-impresspress__admin__applied_migrations          WRITE        80       0
+impresspress__admin__applied_migrations          WRITE        81       0
 impresspress__admin__audit_logs                  WRITE         2       0
 impresspress__admin__block_settings              SCAN          4      44
 impresspress__admin__block_settings              SEARCH       21      21
@@ -91,7 +91,7 @@ impresspress__files__cloud_quotas                WRITE         2       0
 impresspress__files__cloud_shares                WRITE         6       0
 impresspress__files__objects                     WRITE         5       0
 impresspress__files__views                       WRITE         2       0
-impresspress__legalpages__documents              WRITE         6       0
+impresspress__legalpages__documents              WRITE         7       0
 impresspress__llm__providers                     WRITE         4       0
 impresspress__llm__settings                      WRITE         2       0
 impresspress__messages__contexts                 WRITE         9       0
@@ -189,10 +189,10 @@ impresspress__admin__request_logs                INTROSPECT    1      13
 impresspress__admin__request_logs                ID-PROBE      1      35
 impresspress__admin__request_logs                WRITE         1       0
 
-## mixed: 5 warm GET /b/legalpages/terms — 5 statements, 4 D1 calls, rows≈13, status 200
+## mixed: 5 warm GET /b/legalpages/terms — 5 statements, 4 D1 calls, rows≈11, status 200
 impresspress__admin__request_logs                WRITE         1       0
-impresspress__legalpages__documents              COUNT         1       1
-impresspress__legalpages__documents              SEARCH        1       1
+impresspress__legalpages__documents              COUNT         1       0
+impresspress__legalpages__documents              SEARCH        1       0
 impresspress__legalpages__documents              INTROSPECT    2      11
 
 ## mixed: 5 warm GET /health — 0 statements, 0 D1 calls, rows≈0, status 200
@@ -265,10 +265,10 @@ impresspress__admin__request_logs                INTROSPECT    1      13
 impresspress__admin__request_logs                ID-PROBE      1      35
 impresspress__admin__request_logs                WRITE         1       0
 
-## shared: 5 warm GET /b/legalpages/terms — 5 statements, 4 D1 calls, rows≈13, status 200
+## shared: 5 warm GET /b/legalpages/terms — 5 statements, 4 D1 calls, rows≈11, status 200
 impresspress__admin__request_logs                WRITE         1       0
-impresspress__legalpages__documents              COUNT         1       1
-impresspress__legalpages__documents              SEARCH        1       1
+impresspress__legalpages__documents              COUNT         1       0
+impresspress__legalpages__documents              SEARCH        1       0
 impresspress__legalpages__documents              INTROSPECT    2      11
 
 ## shared: 5 warm GET /health — 0 statements, 0 D1 calls, rows≈0, status 200

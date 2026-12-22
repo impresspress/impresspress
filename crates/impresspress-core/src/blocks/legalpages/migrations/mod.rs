@@ -6,7 +6,9 @@
 //! migration ledger (`impresspress__admin__applied_migrations`).
 //! `003_default_documents` seeds the two default documents, which `Init` used
 //! to seed after counting the table on every boot; its header says why the
-//! guard is the whole table.
+//! guard is the whole table. It publishes them, and
+//! `004_remove_placeholder_documents` deletes them, so a fresh install holds no
+//! document.
 
 const SQL_001_SQLITE: &str = include_str!("001_legalpages_schema.sqlite.sql");
 #[cfg(feature = "postgres")]
@@ -17,6 +19,9 @@ const SQL_002_POSTGRES: &str = include_str!("002_legalpages_version_numbers.post
 const SQL_003_SQLITE: &str = include_str!("003_default_documents.sqlite.sql");
 #[cfg(feature = "postgres")]
 const SQL_003_POSTGRES: &str = include_str!("003_default_documents.postgres.sql");
+const SQL_004_SQLITE: &str = include_str!("004_remove_placeholder_documents.sqlite.sql");
+#[cfg(feature = "postgres")]
+const SQL_004_POSTGRES: &str = include_str!("004_remove_placeholder_documents.postgres.sql");
 
 /// Basename of the migration that seeds the two default documents, named once
 /// so the migration list and the tests that drive it cannot drift apart.
@@ -28,6 +33,7 @@ pub(crate) const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
     ("001_legalpages_schema", SQL_001_SQLITE),
     ("002_legalpages_version_numbers", SQL_002_SQLITE),
     (DEFAULT_DOCUMENTS, SQL_003_SQLITE),
+    ("004_remove_placeholder_documents", SQL_004_SQLITE),
 ];
 
 /// Ordered PostgreSQL migration scripts, matching [`SQLITE_MIGRATIONS`]. Empty
@@ -38,6 +44,7 @@ pub(crate) const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     ("001_legalpages_schema", SQL_001_POSTGRES),
     ("002_legalpages_version_numbers", SQL_002_POSTGRES),
     (DEFAULT_DOCUMENTS, SQL_003_POSTGRES),
+    ("004_remove_placeholder_documents", SQL_004_POSTGRES),
 ];
 #[cfg(not(feature = "postgres"))]
 pub(crate) const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[];
