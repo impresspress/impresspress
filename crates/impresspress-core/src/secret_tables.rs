@@ -31,9 +31,10 @@
 //! because reviewers and operators would rely on it.
 //! `tests/admin/sql_explorer_secrets.rs` holds the demonstration.
 //!
-//! Refusing the query is the only rule the query text cannot be reshaped
-//! around: nothing is executed, so aliasing, expressions, subqueries, joins
-//! and CTEs have nothing to act on.
+//! Refusing the query does not depend on what it does with the rows: nothing
+//! is executed, so aliasing, expressions, subqueries, joins and CTEs have
+//! nothing to act on. It does depend on the statement naming the table; see
+//! [`secret_table_named_in`] for what that rests on.
 //!
 //! # What counts as a secret table
 //!
@@ -363,10 +364,10 @@ impl SecretTable {
 /// that merely mentions the name in a string literal is refused too), and
 /// over-matching is the safe direction.
 ///
-/// # The two assumptions it rests on
+/// # The assumptions it rests on
 ///
-/// Neither is a law of SQL, and if either stops holding this function stops
-/// covering the table it names.
+/// None is a law of SQL, and where one does not hold this function does not
+/// cover the table it names.
 ///
 /// 1. **No view, and no other indirection, stands over a refused table.** A
 ///    view is precisely a way to read a table without naming it, so one over
@@ -381,6 +382,10 @@ impl SecretTable {
 ///    that breaks this is Postgres's `U&"…"` unicode-escaped identifier, which
 ///    can spell a name the bytes of the statement never contain;
 ///    [`rejects_unicode_escape`] is why it cannot reach here.
+/// 3. **What the statement reads is in its text.** This is a check of the
+///    text, so it does not see what a function the statement calls does at run
+///    time. Only the engine can enforce that, with a role that may not read
+///    these tables.
 pub fn secret_table_named_in(query: &str) -> Option<&'static SecretTable> {
     let lowered = query.to_ascii_lowercase();
     SECRET_TABLES

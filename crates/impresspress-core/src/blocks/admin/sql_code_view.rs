@@ -15,30 +15,29 @@
 /// is running on: a statement one of them reads differently is `None`, and
 /// `None` makes the caller scan the raw text, literals and comments included.
 /// That refuses some harmless statements. The other mistake lets a write
-/// through, so a construct not known to be read alike belongs in the `None`
-/// arm.
+/// through, so a construct not known to be read alike belongs with the `None`s.
 ///
-/// Each `None` below stands for a statement that hides a write (`b AS (DELETE
-/// …)`, or a second statement after `;`) inside what the other backend calls a
-/// literal or a comment:
+/// Each `None` stands for a way to hide code from one reader inside what the
+/// other calls a literal or a comment. `super::sql_explorer_proof` holds an
+/// attack for every one:
 ///
-/// - **A backslash, anywhere.** PostgreSQL's `E'…'`, and its plain `'…'` when
-///   `standard_conforming_strings` is off, read `\'` as an escaped quote;
-///   SQLite reads the quote as the end of the literal.
-///   `WITH a AS (SELECT E'\''), b AS (DELETE FROM t RETURNING *) SELECT '' FROM b --'`
-///   is one long literal to a lexer that ignores the escape, and a `DELETE` to
-///   PostgreSQL.
-/// - **`$`.** PostgreSQL's dollar quoting (`$$…$$`, `$tag$…$tag$`), which
-///   SQLite lacks. In
-///   `WITH a AS (SELECT $$'$$), b AS (DELETE FROM t RETURNING *) SELECT $$'$$ FROM b`
-///   the two `'` are content, not a literal around the `DELETE`.
-/// - **`:`, `@`, `#` (and `$`).** SQLite reads `:name(…)` as one bind variable
-///   up to the `)`, quotes included, so in
-///   `WITH a AS (SELECT :a(')) DELETE FROM t --'` the `'` opens nothing. To
-///   PostgreSQL it opens a literal.
-/// - **`[` and a backtick.** SQLite quotes identifiers with them, so the `'`
-///   in ``SELECT 1 AS [']`` opens nothing; PostgreSQL reads an array subscript
-///   and an operator.
+/// - **`\'` inside a `'…'` literal.** PostgreSQL's `E'…'`, and its plain `'…'`
+///   when `standard_conforming_strings` is off, read an escaped quote; SQLite
+///   reads the end of the literal. Any other escape consumes no quote, and a
+///   backslash outside `'…'` escapes nothing, so neither moves an end.
+/// - **`$$` and `$tag$`.** PostgreSQL's dollar quoting, which SQLite lacks: a
+///   quote between the delimiters is content to one and a delimiter to the
+///   other. `$1` opens nothing.
+/// - **A quote or a comment opener inside `[…]`**, which SQLite reads as one
+///   quoted identifier and PostgreSQL as a subscript with an expression in it;
+///   and a `[` never closed.
+/// - **A quote or a comment opener inside `:name(…)`**, or after `@`, `#` or
+///   `$` in place of the `:`. SQLite reads a bind variable with a
+///   parenthesised suffix as one token, up to the first `)` or whitespace. The
+///   cast in `x::numeric(10,2)` has that shape and holds no opener; `@>`,
+///   `#>>` and `::date` do not have it.
+/// - **A backtick.** SQLite quotes identifiers with it; to PostgreSQL it is an
+///   operator character.
 /// - **`/*` inside a block comment.** PostgreSQL nests block comments, SQLite
 ///   ends the comment at the first `*/`. The nested opener may share its star
 ///   with the closer: `/* /*/` is closed to SQLite and two deep to PostgreSQL.
@@ -51,17 +50,26 @@
 /// `U&'…'` and `U&"…"` do not reach here: the caller refuses them outright
 /// (`secret_tables::rejects_unicode_escape`).
 ///
-/// What is left is read alike by both: a doubled quote is a quote inside its
-/// literal, a `B`, `E`, `N` or `X` prefix moves neither end of a literal that
-/// holds no backslash, and the first of a quote, `--` or `/*` wins, also when
-/// it directly follows an operator character.
+/// # Why the rest is read alike
+///
+/// The scan drops text only from a quote, `--` or `/*` it meets in code, so it
+/// is enough that both backends are in code there too. They are at the start.
+/// Afterwards, a backend could be inside something else only if a token that
+/// just one of them has (a dollar-quoted string, a backticked or bracketed
+/// identifier, a variable's suffix) had opened earlier and still ran. Each of
+/// those opens at a byte the scan also met in code, and there it returned
+/// `None` unless the token was free of openers. The scan steps byte by byte
+/// through such a token instead of over it, so this holds without deciding
+/// whether the byte really starts one.
+///
+/// A literal both are in ends alike: a doubled quote is a quote inside it, and
+/// a `B`, `E`, `N` or `X` prefix moves neither end without a `\'`. A `--` or
+/// `/*` also opens a comment directly after an operator character.
 ///
 /// Sources: SQLite's `sqlite3GetToken` (`tokenize.c`); PostgreSQL's
 /// `src/backend/parser/scan.l` and "Lexical Structure" in its manual.
-/// `super::sql_explorer_proof` holds an attack for every arm and runs what the
-/// validator accepts against both engines.
 pub(super) fn code_view(statement: &str) -> Option<String> {
-    if statement.contains(['\0', '\\']) {
+    if statement.contains('\0') {
         return None;
     }
     let bytes = statement.as_bytes();
@@ -73,12 +81,27 @@ pub(super) fn code_view(statement: &str) -> Option<String> {
     // are on character boundaries.
     while let Some(&byte) = bytes.get(at) {
         let (end, stands_for) = match byte {
-            b'\'' => (literal_end(bytes, at)?, "''"),
+            b'\'' => {
+                let end = literal_end(bytes, at)?;
+                if statement[at..end].contains("\\'") {
+                    return None;
+                }
+                (end, "''")
+            }
             b'"' => (literal_end(bytes, at)?, "\"\""),
             b'-' if bytes.get(at + 1) == Some(&b'-') => (line_comment_end(bytes, at)?, " "),
             b'/' if bytes.get(at + 1) == Some(&b'*') => (block_comment_end(statement, at)?, " "),
-            b'$' | b':' | b'@' | b'#' | b'[' | b'`' => return None,
             _ => {
+                let ambiguous = match byte {
+                    b'`' => true,
+                    b'$' if is_dollar_quote(bytes, at) => true,
+                    b'$' | b':' | b'@' | b'#' => holds_opener(variable_suffix(statement, at)),
+                    b'[' => holds_opener(&statement[at..at + statement[at..].find(']')?]),
+                    _ => false,
+                };
+                if ambiguous {
+                    return None;
+                }
                 at += 1;
                 continue;
             }
@@ -90,6 +113,45 @@ pub(super) fn code_view(statement: &str) -> Option<String> {
     }
     view.push_str(&statement[code..]);
     Some(view)
+}
+
+/// Whether a literal or a comment both backends have could open in `text`.
+fn holds_opener(text: &str) -> bool {
+    text.contains(['\'', '"']) || text.contains("--") || text.contains("/*")
+}
+
+/// Whether the `$` at `at` starts a PostgreSQL dollar-quote delimiter, `$$` or
+/// `$tag$`. A tag is an identifier without a `$`, so it starts with no digit.
+fn is_dollar_quote(bytes: &[u8], at: usize) -> bool {
+    let tag = &bytes[at + 1..];
+    let length = tag
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || !b.is_ascii())
+        .count();
+    tag.get(length) == Some(&b'$') && !tag[0].is_ascii_digit()
+}
+
+/// The `(…` SQLite reads as part of the bind variable whose first character is
+/// at `at`, without the `)` or whitespace that ends it; empty when the variable
+/// has none. The name is at least one identifier character, `::` among them.
+fn variable_suffix(statement: &str, at: usize) -> &str {
+    let bytes = statement.as_bytes();
+    let mut end = at + 1;
+    let mut named = false;
+    loop {
+        match bytes.get(end) {
+            Some(b) if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || !b.is_ascii() => {
+                named = true;
+                end += 1;
+            }
+            Some(b':') if bytes.get(end + 1) == Some(&b':') => end += 2,
+            Some(b'(') if named => break,
+            _ => return "",
+        }
+    }
+    let suffix = &statement[end..];
+    let length = suffix.find([')', ' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
+    &suffix[..length.unwrap_or(suffix.len())]
 }
 
 /// Just past the quote that closes the literal opened at `open`, a doubled
@@ -158,6 +220,22 @@ mod tests {
             ("SELECT 2*/* c */3", "SELECT 2* 3"),
             ("SELECT 'é;' é", "SELECT '' é"),
             ("SELECT x'00', E'a'", "SELECT x'', E''"),
+            ("SELECT '\\d;' x, \"a\\\" y", "SELECT '' x, \"\" y"),
+            ("SELECT 1 -- C:\\\n+ 1", "SELECT 1  \n+ 1"),
+            ("SELECT a::date, ';'", "SELECT a::date, ''"),
+            (
+                "SELECT a::numeric(10,2), ';'",
+                "SELECT a::numeric(10,2), ''",
+            ),
+            (
+                "SELECT a::numeric(10, 2), ';'",
+                "SELECT a::numeric(10, 2), ''",
+            ),
+            ("SELECT :a, @b, $1, $c, ';'", "SELECT :a, @b, $1, $c, ''"),
+            ("SELECT :a (';')", "SELECT :a ('')"),
+            ("SELECT a @> ';' b #>> ';'", "SELECT a @> '' b #>> ''"),
+            ("SELECT a[1], b[1:2], ';'", "SELECT a[1], b[1:2], ''"),
+            ("SELECT [a b], ';'", "SELECT [a b], ''"),
         ] {
             assert_eq!(view(statement), expected, "{statement:?}");
         }
@@ -167,17 +245,28 @@ mod tests {
     fn a_statement_the_backends_read_differently_has_no_view() {
         for statement in [
             "SELECT 'a\\'",
-            "SELECT \"a\\\"",
-            "SELECT 1 \\",
-            "SELECT 1 -- C:\\",
+            "SELECT 'a\\'b'",
+            "SELECT 'a\\\\'",
             "SELECT $$a$$",
             "SELECT $t$a$t$",
-            "SELECT $1",
-            "SELECT :a",
-            "SELECT 1::text",
-            "SELECT @a",
-            "SELECT #a",
-            "SELECT [a]",
+            "SELECT $é_1$a$é_1$",
+            "SELECT $1$$a$$",
+            "SELECT :a('",
+            "SELECT :a(x\"",
+            "SELECT @a(--)",
+            "SELECT #a(/*)",
+            "SELECT $a(')",
+            "SELECT $1(')",
+            "SELECT :é(')",
+            "SELECT :a::b(')",
+            "SELECT :a::(')",
+            "SELECT 1::numeric('10')",
+            "SELECT [']",
+            "SELECT [\"]",
+            "SELECT [a--]",
+            "SELECT [a/*]",
+            "SELECT ARRAY['a']",
+            "SELECT a[1",
             "SELECT `a`",
             "SELECT 1 /* /* */",
             "SELECT 1 /* /* */ */",

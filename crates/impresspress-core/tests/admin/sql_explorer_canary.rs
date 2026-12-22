@@ -1,4 +1,5 @@
-//! What the SQL explorer accepts writes nothing on SQLite
+//! What the SQL explorer accepts of a corpus of reads, writes and hidden
+//! writes changes nothing on SQLite
 //! (`impresspress_core::blocks::admin::sql_explorer_proof`; the PostgreSQL
 //! lane is `impresspress-native`'s `tests/sql_explorer_canary.rs`), and the
 //! reads an admin types reach the database through both explorer surfaces.
@@ -16,7 +17,7 @@ use wafer_sql_utils::Backend;
 /// In memory, so the raw-query path runs on the one writable connection: a
 /// file-backed service would refuse a write its validator let through.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_accepted_query_leaves_a_sqlite_database_as_it_was() {
+async fn the_accepted_corpus_leaves_a_sqlite_database_as_it_was() {
     let db = Arc::new(SQLiteDatabaseService::open_in_memory().expect("open in-memory SQLite"));
     let outcome = sql_explorer_proof::check(Backend::Sqlite, db)
         .await
@@ -27,7 +28,7 @@ async fn an_accepted_query_leaves_a_sqlite_database_as_it_was() {
     );
     assert!(outcome.problems.is_empty(), "{:#?}", outcome.problems);
     assert!(outcome.ran >= 20, "{outcome:?}");
-    assert!(outcome.demonstrated >= 8, "{outcome:?}");
+    assert!(outcome.demonstrated >= 19, "{outcome:?}");
 }
 
 async fn explorer_ctx() -> TestContext {

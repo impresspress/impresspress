@@ -191,12 +191,20 @@ impl QueryValidationError {
     }
 }
 
-/// Validate that `query` is a read-only SQL statement we will execute.
+/// Refuse `query` unless its text is that of a read-only SQL statement.
 ///
 /// Accepts: SELECT / PRAGMA (whitelisted) / EXPLAIN / WITH.
 /// Rejects: a second statement (a `;` with anything but a comment after it),
 /// any write keyword (whole-word match), unsafe PRAGMAs, and any statement
 /// naming a [`crate::secret_tables::SECRET_TABLES`] table.
+///
+/// # What this establishes, and what it does not
+///
+/// An accepted statement is one statement, holds none of the keywords below as
+/// code on any backend, and has no secret table's name in its text. That is a
+/// check of the text. It does not see what a function the statement calls does
+/// at run time, nor how long the statement runs; only the engine can bound
+/// those.
 ///
 /// # What the checks read
 ///
@@ -204,8 +212,9 @@ impl QueryValidationError {
 /// literals ([`code_view`]), so `LIKE '%delete%'` is a read. When the backends
 /// this app runs on do not all agree on what is literal or comment content
 /// there is no such view, and every check reads the raw text instead: a
-/// keyword or a `;` anywhere in it refuses the statement. In the raw text `_`
-/// also bounds a word, so `last_update` is refused there too.
+/// keyword or a `;` anywhere in it refuses the statement, and the refusal says
+/// so. In the raw text `_` also bounds a word, so `last_update` is refused
+/// there too.
 ///
 /// The secret-table and unicode-escape refusals read the raw text always. A
 /// secret table's name inside a literal or a comment is refused as well.
@@ -213,8 +222,8 @@ impl QueryValidationError {
 /// The secret-table refusal is here, in the validator, rather than over the
 /// result set: `db::query_raw` returns records keyed by the column name the
 /// query chose, so a mask keyed on `(table, column)` is defeated by
-/// `SELECT value AS v`. Refusing before execution is the only rule the query
-/// text cannot be reshaped around — see the `secret_tables` module docs and
+/// `SELECT value AS v`. Refusing before execution does not depend on what the
+/// query calls its columns — see the `secret_tables` module docs and
 /// `tests/admin/sql_explorer_secrets.rs`.
 ///
 /// Used by both the JSON API (`POST /b/admin/api/database/query`) and the
@@ -237,9 +246,11 @@ pub(in crate::blocks::admin) fn validate_readonly_query(
 
     // Reject multi-statement queries (prevent piggy-backed writes).
     if text.contains(';') {
-        return Err(QueryValidationError::Forbidden(
-            "Multi-statement queries are not allowed".to_string(),
-        ));
+        return Err(QueryValidationError::Forbidden(if is_code {
+            "Multi-statement queries are not allowed".to_string()
+        } else {
+            refused_in_raw_text("a semicolon")
+        }));
     }
 
     // A query that names a table holding authentication material is refused
@@ -276,9 +287,11 @@ pub(in crate::blocks::admin) fn validate_readonly_query(
         "ALTER",
         "CREATE",
         "REPLACE",
-        // PostgreSQL's `SELECT … INTO t` creates `t`. A reserved word in both
-        // dialects, so no column is called it unquoted.
+        // PostgreSQL's `SELECT … INTO` creates a table. A reserved word in
+        // both dialects, so no column is called it unquoted.
         "INTO",
+        // Runs a prepared statement, whatever that one does.
+        "EXECUTE",
         "ATTACH",
         "DETACH",
         "REINDEX",
@@ -302,16 +315,18 @@ pub(in crate::blocks::admin) fn validate_readonly_query(
             *keyword == "REPLACE" && is_code && text[end..].trim_ascii_start().starts_with('(')
         };
         if word_ends(&text, keyword, is_code).any(|end| !is_function_call(end)) {
-            return Err(QueryValidationError::Forbidden(format!(
-                "{keyword} is not allowed in read-only queries"
-            )));
+            return Err(QueryValidationError::Forbidden(if is_code {
+                format!("{keyword} is not allowed in read-only queries")
+            } else {
+                refused_in_raw_text(&format!("the word {keyword}"))
+            }));
         }
     }
 
     let first_word = text.split_whitespace().next().unwrap_or("");
 
-    // SQLite applies some PRAGMAs while it compiles the statement, so
-    // `EXPLAIN PRAGMA writable_schema = 1` sets the flag.
+    // SQLite applies some PRAGMAs while it compiles the statement, whether or
+    // not it is only to be explained.
     let is_unsafe_pragma = match first_word {
         "PRAGMA" => !is_safe_pragma(&text["PRAGMA".len()..]),
         "EXPLAIN" => word_ends(&text, "PRAGMA", is_code).next().is_some(),
@@ -331,18 +346,49 @@ pub(in crate::blocks::admin) fn validate_readonly_query(
     }
 }
 
+/// Why `what` is refused in a statement with no code view, where it may be
+/// text and not code.
+fn refused_in_raw_text(what: &str) -> String {
+    format!(
+        "This statement uses syntax the editor cannot read safely, so {what} is refused even \
+         inside text or a name"
+    )
+}
+
 /// Where each whole-word occurrence of `word` in `text` ends.
 ///
 /// Any byte that is not an ASCII letter or digit bounds a word, except that
 /// `_` continues one in the code of a statement (`is_code`): `last_update` is
 /// one identifier on every backend. In raw text the scan keeps `_` as a
 /// boundary, refusing more.
+///
+/// A number bounds the word after it. PostgreSQL before 15 ends a numeric
+/// literal or a `$1` where its digits do and reads a keyword glued to it as
+/// the keyword; later versions, and SQLite, refuse the statement. So a run of
+/// letters, digits and `_` that starts with a digit counts as the word when it
+/// ends with it, and so does one that starts with a digit when `.` is taken
+/// into the run (`1.e1` is a number, `t.e1` is not). No numeric literal ends
+/// with a keyword: `0x`, `0o`, `0b`, an exponent and `_` between digits leave
+/// no room for one.
 fn word_ends<'a>(text: &'a str, word: &'a str, is_code: bool) -> impl Iterator<Item = usize> + 'a {
+    let bytes = text.as_bytes();
     let in_word = move |byte: u8| byte.is_ascii_alphanumeric() || (is_code && byte == b'_');
     text.match_indices(word).filter_map(move |(start, _)| {
         let end = start + word.len();
-        let bounded_before = start == 0 || !in_word(text.as_bytes()[start - 1]);
-        let bounded_after = text.as_bytes().get(end).is_none_or(|b| !in_word(*b));
+        let starts_with_a_digit = |in_run: fn(&u8) -> bool| {
+            bytes[..start]
+                .iter()
+                .rev()
+                .take_while(|b| in_run(b))
+                .last()
+                .is_some_and(u8::is_ascii_digit)
+        };
+        let glued_to_a_number = || {
+            starts_with_a_digit(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                || starts_with_a_digit(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+        };
+        let bounded_before = start == 0 || !in_word(bytes[start - 1]) || glued_to_a_number();
+        let bounded_after = bytes.get(end).is_none_or(|b| !in_word(*b));
         (bounded_before && bounded_after).then_some(end)
     })
 }
@@ -734,7 +780,8 @@ mod tests {
 
     #[test]
     fn validate_accepts_every_read_and_refuses_every_write() {
-        for sql in sql_explorer_proof::READS {
+        for read in sql_explorer_proof::READS {
+            let sql = read.sql;
             assert!(validate_readonly_query(sql).is_ok(), "{sql:?}");
         }
         for sql in sql_explorer_proof::WRITES {
@@ -775,11 +822,14 @@ mod tests {
         for sql in [
             "SELECT last_update, delete_at FROM t",
             "SELECT into_stock, x_drop_y FROM t",
+            "SELECT merged_into_id::text FROM t",
+            "SELECT x1into, a_1into, t.e1into, t1.e1into FROM t",
+            "SELECT 0xFF, 1_000, 1e5, 1.5e3, 1.e1 FROM t",
         ] {
             assert!(validate_readonly_query(sql).is_ok(), "{sql}");
         }
-        // No code view (`::`): `_` bounds a word in the raw text.
-        assert!(validate_readonly_query("SELECT last_update::text FROM t").is_err());
+        // No code view: `_` bounds a word in the raw text.
+        assert!(validate_readonly_query("SELECT `last_update` FROM t").is_err());
     }
 
     #[test]
@@ -787,6 +837,7 @@ mod tests {
         for sql in [
             "SELECT replace(a, 'x', 'y') FROM t",
             "SELECT replace /* c */ (a, 'x', 'y') FROM t",
+            "SELECT replace(a, 'x', 'y')::text FROM t",
         ] {
             assert!(validate_readonly_query(sql).is_ok(), "{sql}");
         }
@@ -795,10 +846,37 @@ mod tests {
             "SELECT replace(a, 'x', 'y') FROM t WHERE replace",
             "SELECT replace \"(\" FROM t",
             // No code view: the `(` may be inside a literal or a comment.
-            "SELECT replace(a, 'x', 'y')::text FROM t",
+            "SELECT replace(`a`, 'x', 'y') FROM t",
         ] {
             assert!(validate_readonly_query(sql).is_err(), "{sql}");
         }
+    }
+
+    /// In a statement with no code view a refused word may be text, so the
+    /// message says why it is refused and does not call it a write.
+    #[test]
+    fn validate_says_when_a_word_is_refused_only_because_the_text_is_ambiguous() {
+        for (sql, what) in [
+            (
+                r"SELECT a FROM t WHERE a LIKE '%signed into\_%' ESCAPE '\'",
+                "the word INTO is",
+            ),
+            ("SELECT `last_update` FROM t", "the word UPDATE is"),
+            ("SELECT ARRAY['a;b']", "a semicolon is"),
+        ] {
+            let err = validate_readonly_query(sql).unwrap_err();
+            assert!(matches!(err, QueryValidationError::Forbidden(_)), "{sql}");
+            assert_eq!(
+                err.message(),
+                format!(
+                    "This statement uses syntax the editor cannot read safely, so {what} \
+                     refused even inside text or a name"
+                ),
+                "{sql}"
+            );
+        }
+        let err = validate_readonly_query("WITH a AS (SELECT 1) DELETE FROM t").unwrap_err();
+        assert_eq!(err.message(), "DELETE is not allowed in read-only queries");
     }
 
     #[test]

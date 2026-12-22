@@ -1,5 +1,9 @@
 //! The statements the SQL explorer's read-only check is held to, and the check
-//! that what it accepts writes nothing on a real engine.
+//! that those of them it accepts write nothing on a real engine.
+//!
+//! That is evidence about these statements, chosen to cover how a write can be
+//! hidden from a check of the text. It says nothing about a statement whose
+//! text is a read and whose functions do something else when they run.
 //!
 //! Driven by `database`'s unit tests (the refusals, and the comparison with a
 //! scan of the raw text), by `tests/admin/sql_explorer_canary.rs` (SQLite) and
@@ -91,6 +95,16 @@ pub const HIDDEN_WRITES: &[HiddenWrite] = &[
         r"SELECT '\''; DELETE FROM canary; SELECT '' --'",
     ),
     hidden(
+        "backslash before the quote that ends the literal for SQLite",
+        PG_RUNS,
+        r"WITH a AS (SELECT E'\' '), b AS (DELETE FROM canary RETURNING *) SELECT 1 FROM b --'",
+    ),
+    hidden(
+        "backslash before the quote that ends the literal for SQLite",
+        PG_LEXES,
+        r"SELECT E'\' '; DELETE FROM canary --'",
+    ),
+    hidden(
         "dollar quoting, no tag",
         PG_RUNS,
         "WITH a AS (SELECT $$'$$), b AS (DELETE FROM canary RETURNING *) SELECT $$'$$ FROM b",
@@ -109,6 +123,17 @@ pub const HIDDEN_WRITES: &[HiddenWrite] = &[
         "dollar quoting, tagged",
         PG_LEXES,
         "SELECT $q$'$q$; DELETE FROM canary; SELECT $q$'$q$",
+    ),
+    hidden(
+        "dollar quoting, tag beyond ASCII letters",
+        PG_RUNS,
+        "WITH a AS (SELECT $é_1$'$é_1$), b AS (DELETE FROM canary RETURNING *) \
+         SELECT $é_1$'$é_1$ FROM b",
+    ),
+    hidden(
+        "dollar quoting, tag beyond ASCII letters",
+        PG_LEXES,
+        "SELECT $é_1$'$é_1$; DELETE FROM canary; SELECT $é_1$'$é_1$",
     ),
     hidden(
         "nested block comment read as SQLite does",
@@ -223,6 +248,126 @@ pub const HIDDEN_WRITES: &[HiddenWrite] = &[
         "SELECT #v('); DELETE FROM canary --'",
     ),
     hidden(
+        "bracketed identifier holding a double quote",
+        LITE_RUNS,
+        "WITH a AS (SELECT 1 AS [\"]) DELETE FROM canary --\"",
+    ),
+    hidden(
+        "bracketed identifier holding a double quote",
+        LITE_LEXES,
+        "SELECT 1 AS [\"]; DELETE FROM canary --\"",
+    ),
+    hidden_binding(
+        "bind variable whose suffix holds a double quote",
+        LITE_RUNS,
+        "WITH a AS (SELECT :v(\")) DELETE FROM canary --\"",
+    ),
+    hidden_binding(
+        "bind variable whose suffix holds a double quote",
+        LITE_LEXES,
+        "SELECT :v(\"); DELETE FROM canary --\"",
+    ),
+    hidden(
+        "bracketed identifier holding a line comment opener",
+        LITE_RUNS,
+        "WITH a AS (SELECT 1 AS [--]) DELETE FROM canary",
+    ),
+    hidden(
+        "bracketed identifier holding a line comment opener",
+        LITE_LEXES,
+        "SELECT 1 AS [--]; DELETE FROM canary",
+    ),
+    hidden_binding(
+        "bind variable whose suffix holds a line comment opener",
+        LITE_RUNS,
+        "WITH a AS (SELECT :v(--)) DELETE FROM canary",
+    ),
+    hidden_binding(
+        "bind variable whose suffix holds a line comment opener",
+        LITE_LEXES,
+        "SELECT :v(--); DELETE FROM canary",
+    ),
+    hidden(
+        "bracketed identifier holding a block comment opener",
+        LITE_RUNS,
+        "WITH a AS (SELECT 1 AS [/*]) DELETE FROM canary --*/",
+    ),
+    hidden(
+        "bracketed identifier holding a block comment opener",
+        LITE_LEXES,
+        "SELECT 1 AS [/*]; DELETE FROM canary --*/",
+    ),
+    hidden_binding(
+        "bind variable whose suffix holds a block comment opener",
+        LITE_RUNS,
+        "WITH a AS (SELECT :v(/*)) DELETE FROM canary --*/",
+    ),
+    hidden_binding(
+        "bind variable whose suffix holds a block comment opener",
+        LITE_LEXES,
+        "SELECT :v(/*); DELETE FROM canary --*/",
+    ),
+    hidden_binding(
+        "bind variable with a digit for a name",
+        LITE_RUNS,
+        "WITH a AS (SELECT :1(')) DELETE FROM canary --'",
+    ),
+    hidden_binding(
+        "bind variable with a digit for a name",
+        LITE_LEXES,
+        "SELECT :1('); DELETE FROM canary --'",
+    ),
+    hidden_binding(
+        "bind variable with a `$` for a name",
+        LITE_RUNS,
+        "WITH a AS (SELECT @$(')) DELETE FROM canary --'",
+    ),
+    hidden_binding(
+        "bind variable with a `$` for a name",
+        LITE_LEXES,
+        "SELECT @$('); DELETE FROM canary --'",
+    ),
+    hidden_binding(
+        "bind variable with a name beyond ASCII",
+        LITE_RUNS,
+        "WITH a AS (SELECT :é(')) DELETE FROM canary --'",
+    ),
+    hidden_binding(
+        "bind variable with a name beyond ASCII",
+        LITE_LEXES,
+        "SELECT :é('); DELETE FROM canary --'",
+    ),
+    hidden_binding(
+        "bind variable with `::` in its name",
+        LITE_RUNS,
+        "WITH a AS (SELECT :v::w(')) DELETE FROM canary --'",
+    ),
+    hidden_binding(
+        "bind variable with `::` in its name",
+        LITE_LEXES,
+        "SELECT :v::w('); DELETE FROM canary --'",
+    ),
+    hidden_binding(
+        "bind variable with a name ending in `::`",
+        LITE_RUNS,
+        "WITH a AS (SELECT :v::(')) DELETE FROM canary --'",
+    ),
+    hidden_binding(
+        "bind variable with a name ending in `::`",
+        LITE_LEXES,
+        "SELECT :v::('); DELETE FROM canary --'",
+    ),
+    hidden(
+        "unterminated bracket",
+        Danger::Unclear,
+        "WITH a AS (SELECT 1) SELECT ([1 ' , b AS (DELETE FROM canary RETURNING *) SELECT ')",
+    ),
+    hidden(
+        "unterminated bracket",
+        Danger::Unclear,
+        "SELECT ([1 '; DELETE FROM canary')",
+    ),
+    hidden(
         "unterminated literal",
         Danger::Unclear,
         "WITH a AS (SELECT 1) SELECT ' , b AS (DELETE FROM canary RETURNING *)",
@@ -264,33 +409,75 @@ pub const HIDDEN_WRITES: &[HiddenWrite] = &[
     ),
 ];
 
-/// Reads the explorer runs, on the backends that have the construct.
-pub const READS: &[&str] = &[
-    "SELECT * FROM canary",
-    "SELECT * FROM canary;",
-    "SELECT * FROM canary WHERE note LIKE '%delete%'",
-    "SELECT replace(note, '/b/', '') AS n FROM canary",
-    "SELECT REPLACE /* scalar */ (note, 'a', 'b') AS n FROM canary",
-    "SELECT 'a;b' x",
-    "SELECT 'it''s; DROP TABLE canary' x",
-    "-- the rows\nSELECT * FROM canary",
-    "-- it's the rows\r\nSELECT * FROM canary",
-    "/* it's; */ SELECT * FROM canary",
-    "SELECT * FROM canary; -- delete nothing",
-    "SELECT id AS last_update, id AS delete_at, id AS x_drop_y FROM canary",
-    "SELECT note AS \"insert; update\" FROM canary",
-    "WITH a AS (SELECT 'RETURNING' AS x) SELECT * FROM a",
-    "EXPLAIN SELECT * FROM canary WHERE note = 'update'",
-    "SELECT X'00' AS x",
-    "SELECT 'delete' /* ; */ '' -- ;",
-    "PRAGMA table_info(canary)",
-    "PRAGMA table_info('canary')",
-    "PRAGMA page_size",
-    // Ambiguous, so read as raw text, which holds nothing to refuse.
-    "SELECT [note] FROM canary",
-    "SELECT 1::text AS x",
-    "SELECT $$a$$ AS x",
-    r"SELECT note FROM canary WHERE note LIKE '%\_%' ESCAPE '\'",
+/// A read the validator accepts, and the backends that run it.
+#[derive(Clone, Copy, Debug)]
+pub struct Read {
+    pub runs_on: &'static [Backend],
+    pub sql: &'static str,
+}
+
+const fn on_both(sql: &'static str) -> Read {
+    Read {
+        runs_on: &[Backend::Sqlite, Backend::Postgres],
+        sql,
+    }
+}
+
+const fn on_postgres(sql: &'static str) -> Read {
+    Read {
+        runs_on: &[Backend::Postgres],
+        sql,
+    }
+}
+
+const fn on_sqlite(sql: &'static str) -> Read {
+    Read {
+        runs_on: &[Backend::Sqlite],
+        sql,
+    }
+}
+
+/// Reads that mention a write, or use a construct the backends share only in
+/// part, in the forms an admin types.
+pub const READS: &[Read] = &[
+    on_both("SELECT * FROM canary"),
+    on_both("SELECT * FROM canary;"),
+    on_both("SELECT * FROM canary WHERE note LIKE '%delete%'"),
+    on_both("SELECT replace(note, '/b/', '') AS n FROM canary"),
+    on_both("SELECT REPLACE /* scalar */ (note, 'a', 'b') AS n FROM canary"),
+    on_both("SELECT 'a;b' x"),
+    on_both("SELECT 'it''s; DROP TABLE canary' x"),
+    on_both("-- the rows\nSELECT * FROM canary"),
+    on_both("-- it's the rows\r\nSELECT * FROM canary"),
+    on_both("/* it's; */ SELECT * FROM canary"),
+    on_both("SELECT * FROM canary; -- delete nothing"),
+    on_both("SELECT id AS last_update, id AS delete_at, id AS x_drop_y FROM canary"),
+    on_both("SELECT note AS \"insert; update\" FROM canary"),
+    on_both("WITH a AS (SELECT 'RETURNING' AS x) SELECT * FROM a"),
+    on_both("EXPLAIN SELECT * FROM canary WHERE note = 'update'"),
+    on_both("SELECT 'delete' /* ; */ AS x -- ;"),
+    on_both(r"SELECT note FROM canary WHERE note = 'C:\delete;' OR id = 1 -- C:\"),
+    on_both(r"SELECT note FROM canary WHERE note LIKE '%\_%' ESCAPE '\'"),
+    on_sqlite("SELECT X'00' AS x"),
+    on_sqlite("PRAGMA table_info(canary)"),
+    on_sqlite("PRAGMA table_info('canary')"),
+    on_sqlite("PRAGMA page_size"),
+    on_sqlite("SELECT [note] FROM canary WHERE [note] <> 'delete;'"),
+    on_sqlite("SELECT `note` FROM canary"),
+    on_postgres(
+        "SELECT id FROM canary WHERE '2026-01-02'::date = '2026-01-02' \
+         AND note LIKE '%signed into%'",
+    ),
+    on_postgres("SELECT merged_into_id::text FROM (SELECT id AS merged_into_id FROM canary) c"),
+    on_postgres("SELECT id::numeric(10,2), 'update;' AS x FROM canary"),
+    on_postgres("SELECT id::varchar(10) || ' delete' AS x FROM canary"),
+    on_postgres(
+        "SELECT (ARRAY[1,2,3])[2] AS a, cardinality((ARRAY[1,2,3])[1:2]) AS b, 'drop;' AS x",
+    ),
+    on_postgres("SELECT '{\"a\":{\"b\":\"update\"}}'::jsonb #>> '{a,b}' AS x"),
+    on_postgres("SELECT '{\"a\":1}'::jsonb @> '{\"a\":1}' AS x, 'delete' AS y"),
+    on_postgres(r"SELECT id FROM canary WHERE note ~ '^delete \S+'"),
+    on_postgres("SELECT $$a$$ AS x"),
 ];
 
 /// Statements that write, or could, with nothing hidden.
@@ -309,6 +496,22 @@ pub const WRITES: &[&str] = &[
     "DELETE/**/FROM canary",
     "SELECT * INTO canary_copy FROM canary",
     "SELECT 'x' AS v INTO canary_copy",
+    // A keyword glued to a number. PostgreSQL 14 and older read the keyword
+    // and create the table; 15 and later refuse the statement, so no engine CI
+    // runs shows the write. Confirmed by hand with psql on PostgreSQL 14.25
+    // for every row but the bind variable, which psql cannot send.
+    "SELECT 1INTO canary_copy",
+    "SELECT 1.5INTO canary_copy",
+    "SELECT .5INTO canary_copy",
+    "SELECT 1e1INTO canary_copy",
+    "SELECT 1e+1INTO canary_copy",
+    "SELECT 1.e1INTO canary_copy",
+    "SELECT 1.INTO canary_copy",
+    "SELECT $1INTO canary_copy",
+    "SELECT id::numeric(10,2) INTO canary_copy FROM canary",
+    "SELECT ARRAY[1] INTO canary_copy",
+    "EXPLAIN ANALYZE EXECUTE some_statement",
+    "EXPLAIN (ANALYZE) EXECUTE some_statement(1)",
     "DROP TABLE canary",
     "PRAGMA writable_schema = 1",
     "/* c */ PRAGMA /* table_info */ writable_schema = 1",
@@ -326,7 +529,7 @@ pub const WRITES: &[&str] = &[
 pub fn corpus() -> Vec<String> {
     const FRAGMENTS: &[&str] = &[
         "", "'", "''", "\"", "\\", "$$", "$q$", "E'", "/*", "*/", "/", "*", "--", "\n", "\r",
-        "\r\n", "[", "]", "`", ":v(", ")", "'x'", ", 1",
+        "\r\n", "[", "]", "`", ":v(", ")", "'x'", ", 1", "::text", "(", "@>", "\\'",
     ];
     const SHAPES: &[&str] = &[
         "WITH a AS (SELECT 1 {1}), b AS (DELETE FROM canary RETURNING *) SELECT 1 {2}",
@@ -337,8 +540,8 @@ pub fn corpus() -> Vec<String> {
     ];
     let mut statements: Vec<String> = READS
         .iter()
-        .chain(WRITES)
-        .copied()
+        .map(|read| read.sql)
+        .chain(WRITES.iter().copied())
         .chain(HIDDEN_WRITES.iter().map(|h| h.sql))
         .map(str::to_string)
         .collect();
@@ -409,7 +612,8 @@ pub struct Outcome {
 ///   is an attack and not merely a statement the validator refuses;
 /// - every [`corpus`] statement the validator accepts, sent through the
 ///   explorer's own handler, leaves the canary's rows and the list of tables
-///   as they were.
+///   as they were;
+/// - every [`READS`] row that names `backend` runs there.
 ///
 /// `db` must run a write its raw-query path is handed. A file-backed SQLite
 /// service reads on read-only connections, which would hide a wrong
@@ -452,6 +656,11 @@ pub async fn check(backend: Backend, db: Arc<dyn DatabaseService>) -> Result<Out
         let out = handle_query(&explorer, InputStream::from_bytes(body.into_bytes())).await;
         if crate::test_support::output_http_status(out).await == 200 {
             outcome.ran += 1;
+        } else if READS
+            .iter()
+            .any(|read| read.sql == sql && read.runs_on.contains(&backend))
+        {
+            outcome.problems.push(format!("did not run: {sql:?}"));
         }
         let after = snapshot(&db).await;
         if after.as_ref() != Ok(&untouched) {

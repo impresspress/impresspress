@@ -17,8 +17,8 @@
 //! column name, which the query author chooses. A mask keyed on
 //! `(table, column)` therefore dies to `SELECT value AS v`, and to every
 //! expression, subquery, join and CTE shape below it — it would advertise a
-//! guarantee it cannot keep. Refusing the query before it runs is the only
-//! rule the query text cannot be reshaped around.
+//! guarantee it cannot keep. Refusing the query before it runs does not depend
+//! on what the query calls its columns.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

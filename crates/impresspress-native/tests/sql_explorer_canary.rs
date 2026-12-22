@@ -1,7 +1,7 @@
 //! The PostgreSQL lane of `impresspress-core`'s
 //! `tests/admin/sql_explorer_canary.rs`: what the admin SQL explorer's
-//! read-only check accepts writes nothing on PostgreSQL, whose raw-query path
-//! has no read-only connection behind the check
+//! read-only check accepts of its corpus changes nothing on PostgreSQL, whose
+//! raw-query path has no read-only connection behind the check
 //! (`impresspress_core::blocks::admin::sql_explorer_proof`).
 //!
 //! It needs a server, so it is `#[ignore]`d; CI's `test-postgres` job runs it
@@ -15,7 +15,7 @@ use wafer_sql_utils::Backend;
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a PostgreSQL server named by IMPRESSPRESS_TEST_POSTGRES_URL"]
-async fn an_accepted_query_leaves_a_postgres_database_as_it_was() {
+async fn the_accepted_corpus_leaves_a_postgres_database_as_it_was() {
     let url = std::env::var("IMPRESSPRESS_TEST_POSTGRES_URL")
         .expect("IMPRESSPRESS_TEST_POSTGRES_URL must name a PostgreSQL database");
     let server = impresspress_native::make_postgres_database_service(&url)
@@ -45,5 +45,5 @@ async fn an_accepted_query_leaves_a_postgres_database_as_it_was() {
     );
     assert!(outcome.problems.is_empty(), "{:#?}", outcome.problems);
     assert!(outcome.ran >= 20, "{outcome:?}");
-    assert!(outcome.demonstrated >= 6, "{outcome:?}");
+    assert!(outcome.demonstrated >= 8, "{outcome:?}");
 }
