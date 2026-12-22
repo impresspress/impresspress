@@ -1077,9 +1077,11 @@ pub async fn handle_create_variable(
     let key = body.get("key").map(|s| s.as_str()).unwrap_or("");
     let value = body.get("value").map(|s| s.as_str()).unwrap_or("");
     let description = body.get("description").map(|s| s.as_str());
-    // Absent means sensitive, same as the JSON API. The modal always posts an
-    // explicit value (a hidden `0` that a checked box overrides with `1`), so
-    // "absent" here is a post that bypassed the form, and it fails safe.
+    // The modal always posts an explicit value: a hidden `0`, which a checked
+    // box overrides with `1`. So an unticked box is the operator saying no, not
+    // a request that does not say, and the JSON API's rule by key for the
+    // latter does not come into it. A post without the field bypassed the form,
+    // and fails safe.
     let sensitive = body
         .get("sensitive")
         .map(|value| crate::config_vars::is_truthy(value))
@@ -1088,7 +1090,7 @@ pub async fn handle_create_variable(
     // Key rule, URL/SSRF validation (the SSR path previously had none),
     // audit-log write, and the create live in the shared ops layer.
     if let Err(refusal) =
-        ops::create_variable(ctx, msg, key, value, None, description, sensitive).await
+        ops::create_variable(ctx, msg, key, value, None, description, Some(sensitive)).await
     {
         // From the modal, a refusal about a field is the form again with the
         // sentence under that field, swapped over the form that was sent. A
@@ -1836,7 +1838,7 @@ mod tests {
         // Through the real admin surface, which is what stamps the pin.
         let msg = admin_msg("update", "/admin/settings");
         assert!(
-            ops::create_variable(&ctx, &msg, key, "AdminChoice", None, None, false)
+            ops::create_variable(&ctx, &msg, key, "AdminChoice", None, None, Some(false))
                 .await
                 .is_ok(),
             "the fixture's admin create must land"
@@ -2425,7 +2427,7 @@ mod tests {
         }
         let msg = admin_msg("update", "/admin/settings");
         assert!(
-            ops::create_variable(&ctx, &msg, ADMIN_EDITED, "false", None, None, false)
+            ops::create_variable(&ctx, &msg, ADMIN_EDITED, "false", None, None, Some(false))
                 .await
                 .is_ok(),
             "the fixture's admin create must land"
@@ -2793,7 +2795,7 @@ mod tests {
         ctx.set_config(variables::HAS_PROCESS_ENV_CONFIG_KEY, "1");
         let msg = admin_msg("update", "/admin/settings");
         assert!(
-            ops::create_variable(&ctx, &msg, ADMIN_EDITED, "false", None, None, false)
+            ops::create_variable(&ctx, &msg, ADMIN_EDITED, "false", None, None, Some(false))
                 .await
                 .is_ok(),
             "the fixture's admin create must land"

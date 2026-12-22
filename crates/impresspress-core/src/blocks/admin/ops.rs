@@ -691,6 +691,46 @@ pub(super) enum VariableRefusal {
     Failed(OutputStream),
 }
 
+/// Why a variable counts as sensitive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SensitiveBecause {
+    /// Its name or its declaration makes it so; no flag can say otherwise.
+    Key,
+    /// Its stored row is flagged.
+    Stored,
+    /// The request flags it.
+    Request,
+    /// No block declares it and the request does not say
+    /// ([`crate::config_vars::is_sensitive_by_default_when_created`]).
+    Undeclared,
+}
+
+impl SensitiveBecause {
+    /// For a variable about to be created with `flag` as the request sent it.
+    fn when_created(key: &str, flag: Option<bool>) -> Option<Self> {
+        if is_sensitive_key(key, 0) {
+            return Some(Self::Key);
+        }
+        match flag {
+            Some(true) => Some(Self::Request),
+            Some(false) => None,
+            None => crate::config_vars::is_sensitive_by_default_when_created(key)
+                .then_some(Self::Undeclared),
+        }
+    }
+
+    /// For the variable `stored`, updated with `flag` as the request sent it.
+    fn when_updated(stored: &VariableRow, flag: Option<bool>) -> Option<Self> {
+        if is_sensitive_key(&stored.key, 0) {
+            Some(Self::Key)
+        } else if stored.sensitive {
+            Some(Self::Stored)
+        } else {
+            (flag == Some(true)).then_some(Self::Request)
+        }
+    }
+}
+
 /// The variable form field a [`VariableRefusal`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum VariableField {
@@ -711,10 +751,30 @@ impl VariableRefusal {
         }
     }
 
-    /// A sensitive variable would be left holding nothing.
-    fn empty_sensitive(key: &str) -> Self {
+    /// A sensitive variable would be left holding nothing. `because` is why it
+    /// counts as sensitive, which decides what an API caller can do about it;
+    /// the form's sentence is one, since its Sensitive control shows the reason.
+    fn empty_sensitive(key: &str, because: SensitiveBecause) -> Self {
+        let message = match because {
+            SensitiveBecause::Key => format!(
+                "{key} is sensitive by its name or declaration, so it cannot be empty: enter a \
+                 value."
+            ),
+            SensitiveBecause::Stored => format!(
+                "{key} is stored as sensitive, so it cannot be emptied: enter a value, or first \
+                 update it with \"sensitive\": false."
+            ),
+            SensitiveBecause::Request => format!(
+                "This request marks {key} as sensitive, so it cannot be empty: enter a value, or \
+                 send \"sensitive\": false."
+            ),
+            SensitiveBecause::Undeclared => format!(
+                "No block declares {key}, so it is treated as sensitive and cannot be empty: \
+                 enter a value, or send \"sensitive\": false."
+            ),
+        };
         Self::Value {
-            message: format!("{key} is sensitive, so it cannot be empty: enter a value."),
+            message,
             field_message: "A sensitive variable cannot be empty: enter a value.".to_string(),
         }
     }
@@ -1100,8 +1160,10 @@ pub(super) async fn delete_variable(
 /// a key the runtime owns. Every refusal is a [`VariableRefusal`] naming the
 /// field it is about.
 ///
-/// `value` must also be non-empty for a sensitive variable, by its key or by
-/// `sensitive`: see the guard.
+/// `sensitive` is `None` when the request does not say, and then takes
+/// [`crate::config_vars::is_sensitive_by_default_when_created`], as an update
+/// that creates the row does. `value` must be non-empty for a variable that is
+/// sensitive for any reason: see the guard.
 pub(super) async fn create_variable(
     ctx: &dyn Context,
     msg: &Message,
@@ -1109,25 +1171,21 @@ pub(super) async fn create_variable(
     value: &str,
     name: Option<&str>,
     description: Option<&str>,
-    sensitive: bool,
+    sensitive: Option<bool>,
 ) -> Result<VariableRow, VariableRefusal> {
     check_writable_key(key).map_err(VariableRefusal::Key)?;
     let admin_id = msg.user_id().to_string();
 
     // A sensitive variable may not be created holding nothing: a secret with
     // no value is a secret nobody entered. For a key something MASKS, such a
-    // row is also a trap: `seed_and_load` seeds through `insert_if_absent`, which skips any key
-    // that already has a row, and `delete_variable` refuses a declared
-    // `WAFER_RUN_SHARED__*` row. The deployment is then wedged with no
-    // bootstrap path and no way to remove the row that took it away.
-    //
-    // `sensitive` is the caller saying the same of a key that does not say it
-    // by itself (`is_sensitive_key(key, 0)`: there is no stored flag yet).
-    if value.is_empty()
-        && !is_clearable_provisioning_credential(ctx, key).await
-        && (sensitive || is_sensitive_key(key, 0))
-    {
-        return Err(VariableRefusal::empty_sensitive(key));
+    // row is also a trap: `seed_and_load` seeds through `insert_if_absent`,
+    // which skips any key that already has a row, and `delete_variable` refuses
+    // a declared `WAFER_RUN_SHARED__*` row. The deployment is then wedged with
+    // no bootstrap path and no way to remove the row that took it away.
+    if value.is_empty() && !is_clearable_provisioning_credential(ctx, key).await {
+        if let Some(because) = SensitiveBecause::when_created(key, sensitive) {
+            return Err(VariableRefusal::empty_sensitive(key, because));
+        }
     }
 
     // The per-key value rule (URL/SSRF, bounded lifetimes) on both surfaces.
@@ -1143,7 +1201,8 @@ pub(super) async fn create_variable(
         name: name.filter(|n| !n.is_empty()).unwrap_or(key).to_string(),
         description: description.unwrap_or_default().to_string(),
         warning: String::new(),
-        sensitive,
+        sensitive: sensitive
+            .unwrap_or_else(|| crate::config_vars::is_sensitive_by_default_when_created(key)),
         updated_by: msg.user_id().to_string(),
         block: variables::block_for_key(key),
     };
@@ -1307,20 +1366,12 @@ pub(super) async fn update_variable(
             let stored = variables::get_by_key(ctx, key)
                 .await
                 .map_err(|e| VariableRefusal::Failed(db_error_internal(e, "Database error")))?;
-            let sensitive = match &stored {
-                Some(row) => {
-                    is_sensitive_key(key, i64::from(row.sensitive))
-                        || update.sensitive == Some(true)
-                }
-                None => {
-                    is_sensitive_key(key, 0)
-                        || update.sensitive.unwrap_or_else(|| {
-                            crate::config_vars::is_sensitive_by_default_when_created(key)
-                        })
-                }
+            let because = match &stored {
+                Some(row) => SensitiveBecause::when_updated(row, update.sensitive),
+                None => SensitiveBecause::when_created(key, update.sensitive),
             };
-            if sensitive {
-                return Err(VariableRefusal::empty_sensitive(key));
+            if let Some(because) = because {
+                return Err(VariableRefusal::empty_sensitive(key, because));
             }
         }
         // The per-key value rule (URL/SSRF, bounded lifetimes) on both surfaces.
@@ -1359,11 +1410,11 @@ pub(super) async fn update_variable(
         // Marking a variable that holds nothing as sensitive ends in the same
         // state the empty guard above refuses. One that is sensitive already
         // may keep the empty value it has: this request did not put it there.
-        if stored.value.is_empty()
-            && update.sensitive == Some(true)
-            && !is_sensitive_key(key, i64::from(stored.sensitive))
-        {
-            return Err(VariableRefusal::empty_sensitive(key));
+        if let (true, Some(because @ SensitiveBecause::Request)) = (
+            stored.value.is_empty(),
+            SensitiveBecause::when_updated(&stored, update.sensitive),
+        ) {
+            return Err(VariableRefusal::empty_sensitive(key, because));
         }
     }
 
@@ -1382,9 +1433,8 @@ pub(super) async fn update_variable(
     //     `VariablePatch::into_new` defaults it through
     //     `config_vars::is_sensitive_by_default_when_created`. Without that,
     //     `PATCH /b/admin/api/settings/WAFER_RUN_SHARED__MY_SERVICE_TOKEN` on a key with no row
-    //     stored it unflagged and the next GET published it, while the same
-    //     key through POST was protected by `handle_create`'s "absent means
-    //     sensitive" rule. The two surfaces now agree.
+    //     stored it unflagged and the next GET published it.
+    //     [`create_variable`] takes the same default.
     // Refuse an unflag the storage rule would immediately undo: `into_row` and
     // the boot repair pass both raise from the declaration and the
     // `_SECRET`/`_KEY` suffix, so accepting it would report success for a
@@ -1464,7 +1514,7 @@ mod tests {
         description: Option<&str>,
         sensitive: bool,
     ) -> Result<VariableRow, OutputStream> {
-        super::create_variable(ctx, msg, key, value, name, description, sensitive)
+        super::create_variable(ctx, msg, key, value, name, description, Some(sensitive))
             .await
             .map_err(VariableRefusal::into_response)
     }
@@ -1548,7 +1598,7 @@ mod tests {
         let ctx = admin_ctx().await;
         let msg = admin_msg("create", "/admin/settings");
         for key in ["bad key!", "MY_SETTING", "WAFER_RUN_SHARED__lower"] {
-            match super::create_variable(&ctx, &msg, key, "v", None, None, false).await {
+            match super::create_variable(&ctx, &msg, key, "v", None, None, None).await {
                 Err(VariableRefusal::Key(message)) => assert!(
                     message.contains(crate::config_vars::VARIABLE_KEY_FORMAT),
                     "{key}: {message}"
@@ -2395,8 +2445,7 @@ mod tests {
     /// `NewVariable::into_row`'s funnel cannot save it — the funnel raises from
     /// the declaration or the `_SECRET`/`_KEY` suffix, and an ad hoc key is
     /// neither. So `WAFER_RUN_SHARED__MY_SERVICE_TOKEN` was stored unflagged and published by the
-    /// next GET, while the identical key through POST was flagged by
-    /// `handle_create`'s "absent means sensitive" rule.
+    /// next GET. [`create_variable`] takes the same default for a POST.
     #[tokio::test]
     async fn a_put_created_ad_hoc_key_is_protected_like_a_post_created_one() {
         let ctx = admin_ctx().await;
@@ -3092,7 +3141,7 @@ mod runtime_key_guard_tests {
             "server",
             None,
             None,
-            false,
+            Some(false),
         )
         .await;
 

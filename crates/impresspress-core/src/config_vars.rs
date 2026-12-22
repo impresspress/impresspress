@@ -707,7 +707,9 @@ pub fn is_declared_key(key: &str) -> bool {
 }
 
 /// The `sensitive` flag to store for a NEWLY created row whose creator did not
-/// say — the default behind `VariablePatch::into_new`.
+/// say: the one rule for an absent flag. It is the default behind
+/// `VariablePatch::into_new` (an update that creates the row, and
+/// `config.set`) and behind `admin::ops::create_variable`.
 ///
 /// A declared key takes what its declaration implies
 /// ([`is_sensitive_for_storage`]): the build knows what the var is, so guessing
@@ -716,19 +718,16 @@ pub fn is_declared_key(key: &str) -> bool {
 /// one way — a masked value an admin can unmask is a nuisance, a published
 /// secret is not.
 ///
-/// This is the rule `admin::settings::handle_create` already applies to a POST
-/// that omits the field ("Absent means sensitive. A caller that does not say is
-/// protected"). It lives here so the PUT path gets it too: a
-/// `PATCH /b/admin/api/settings/WAFER_RUN_SHARED__MY_SERVICE_TOKEN` on a key with no row takes
-/// `upsert_by_key`'s create branch, whose patch carries no `sensitive`, and
-/// used to store the row unflagged — so the same ad hoc key was protected
-/// through POST and published through PUT.
+/// So the same body gets the same row from `POST /b/admin/api/settings` and
+/// from a `PATCH /b/admin/api/settings/{key}` whose key has no row, and
+/// neither publishes an ad hoc key's value because its caller did not mention
+/// the flag.
 ///
 /// ## The cost, weighed and accepted
 ///
 /// A sensitive row is not exportable (`dev::data_snapshot::variable_is_exportable`
 /// requires a clean `0`), so ad hoc keys default to being left out of a seed
-/// bundle. Parity with POST wins over exportability: the export filter is
+/// bundle. Protection wins over exportability: the export filter is
 /// deliberately fail-closed, publishing an unknown value into a bundle that
 /// travels to another deployment is the irreversible mistake, and an operator
 /// who wants an ad hoc row to travel can clear its sensitive flag in the admin
@@ -736,10 +735,7 @@ pub fn is_declared_key(key: &str) -> bool {
 /// looking for. What the export must NOT do is drop such rows in silence, so it
 /// logs each one it leaves behind.
 ///
-/// This is also narrower than it looks: POST has defaulted to sensitive since
-/// before this rule existed, so ad hoc rows created through the admin UI were
-/// already non-exportable. Only the PUT-created ones change, and they change to
-/// match.
+/// A declared plain key is stored unflagged, so its row does travel.
 pub fn is_sensitive_by_default_when_created(key: &str) -> bool {
     is_sensitive_for_storage(key) || !is_declared_key(key)
 }

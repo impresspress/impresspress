@@ -571,8 +571,8 @@ pub async fn save_settings(
     // Checked for EVERY allowlisted var, not only the ones the declaration
     // says are sensitive: the writer (`blocks::config::ConfigWrite::write`)
     // decides on the STORED row's flag, and a declared-plain row an operator
-    // flagged sensitive (the Variables edit modal, `handle_create`'s
-    // absent-means-sensitive default) is one the declaration cannot see. Any
+    // flagged sensitive (the Variables edit modal, or a settings API write
+    // that says so) is one the declaration cannot see. Any
     // mask that differs from the stored value is refused — a superset of the
     // writer's mask refusals, so none of them can come from inside the loop.
     //
@@ -1377,8 +1377,8 @@ mod tests {
     /// (`blocks::config::ConfigWrite::write`) reads it from the stored row. The
     /// two diverge for a declared var that is neither `Password`,
     /// `auto_generate`, `_SECRET` nor `_KEY` but whose row an operator flagged
-    /// `sensitive = 1` — reachable from the Variables edit modal, and from
-    /// `handle_create`'s absent-means-sensitive default. The pre-pass saw no
+    /// `sensitive = 1` — reachable from the Variables edit modal, and from a
+    /// settings API write that sends `"sensitive": true`. The pre-pass saw no
     /// mask, the writer did, and the refusal landed mid-loop with every var
     /// ahead of it already written: the half-applied save the pre-pass exists
     /// to prevent, reported as a 500.
