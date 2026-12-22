@@ -64,10 +64,11 @@ function wizardHtml(template: "simple_product" | "simple_subscription", seller =
       .join("")}</nav>
     <form id="product-wizard-form" novalidate>
       <p id="product-wizard-error" role="alert" aria-live="assertive" hidden></p>
+      <p id="product-wizard-draft" hidden>The product is saved as a draft. <a>open the draft</a></p>
       <section class="card" data-wizard-step="1"><fieldset><legend>Choose a template</legend>${radio("simple_product", "Simple product")}${radio("simple_subscription", "Simple subscription")}</fieldset></section>
       <section class="card" data-wizard-step="2" hidden><div class="grid">
         <div class="form-group"><label for="wizard-name">Name</label><input id="wizard-name" required></div>
-        <div class="form-group"><label for="wizard-slug">URL slug</label><input id="wizard-slug" pattern="[a-z0-9]+(?:-[a-z0-9]+)*"></div>
+        <div class="form-group"><label for="wizard-slug">Web address</label><input id="wizard-slug" maxlength="160" pattern="[a-z0-9]+(?:-[a-z0-9]+)*"></div>
         <div class="form-group"><label for="wizard-image">Image URL</label><input id="wizard-image" type="url"></div>
         <div class="form-group"><label for="wizard-fulfillment">Fulfillment</label><select id="wizard-fulfillment"><option value="download">Digital download</option><option value="entitlement">Access entitlement</option></select></div>
       </div><div class="form-group"><label for="wizard-description">Description</label><textarea id="wizard-description"></textarea></div><div class="form-group"><label for="wizard-tags">Tags</label><input id="wizard-tags"></div></section>
@@ -78,17 +79,17 @@ function wizardHtml(template: "simple_product" | "simple_subscription", seller =
         <div class="form-group"><label for="wizard-minimum-total">Minimum</label><input id="wizard-minimum-total"></div>
         <div class="form-group"><label for="wizard-maximum-total">Maximum</label><input id="wizard-maximum-total"></div>
         <div class="form-group" data-subscription-field><label for="wizard-interval">Interval</label><select id="wizard-interval"><option value="month">Monthly</option><option value="year">Yearly</option></select></div>
-        <div class="form-group" data-subscription-field><label for="wizard-interval-count">Every</label><input id="wizard-interval-count" value="1" type="number"></div>
+        <div class="form-group" data-subscription-field><label for="wizard-interval-count">Every</label><input id="wizard-interval-count" value="1" type="number" min="1"></div>
       </div><div id="wizard-advanced-pricing" hidden><div id="wizard-variables"></div><div id="wizard-components"></div></div></section>
       <section class="card" data-wizard-step="4" hidden><div class="grid">
         <label><input id="wizard-promotions" type="checkbox"> Allow promotions</label><label><input id="wizard-automatic-tax" type="checkbox"> Automatic tax</label>
         <label><input id="wizard-billing-address" type="checkbox"> Billing address</label><label><input id="wizard-shipping-address" type="checkbox" data-action="pw-shipping-changed"> Shipping address</label>
-        <label><input id="wizard-create-customer" type="checkbox"> Create customer</label><label><input id="wizard-terms" type="checkbox"> Terms consent</label>
-        <div data-subscription-field><label for="wizard-trial-days">Trial days</label><input id="wizard-trial-days" type="number" value="0"></div>
+        <label data-one-time-field><input id="wizard-create-customer" type="checkbox"> Create customer</label><label><input id="wizard-terms" type="checkbox"> Terms consent</label>
+        <div data-subscription-field><label for="wizard-trial-days">Trial days</label><input id="wizard-trial-days" type="number" min="0" value="0"></div>
       </div><div id="wizard-shipping-settings" hidden><label for="wizard-shipping-countries">Countries</label><input id="wizard-shipping-countries" value="NZ"><label for="wizard-shipping-options">Rates</label><textarea id="wizard-shipping-options"></textarea></div></section>
       <section class="card" data-wizard-step="5" hidden><h2>Review</h2><div id="wizard-review" aria-live="polite"></div></section>
       <div class="actions"><button id="wizard-previous" type="button" data-action="pw-previous" hidden>Back</button><button id="wizard-next" type="button" data-action="pw-next">Continue</button><button id="wizard-save-draft" type="button" data-action="pw-submit" data-wizard-intent="draft" hidden>Save draft</button><button id="wizard-publish" type="button" data-action="pw-submit" data-wizard-intent="publish" hidden>${seller ? "Submit for publication" : "Create and publish"}</button></div>
-    </form><script>window.__productWizardConfig={admin:${!seller},product_collection:"/b/products/api/${seller ? "products" : "admin/products"}",return_url:"/b/products/${seller ? "my-products" : "admin/manage"}"};${productWizardScript}</script>`,
+    </form><script>window.__productWizardConfig={admin:${!seller},product_collection:"/b/products/api/${seller ? "products" : "admin/products"}",check_url:"/b/products/api/${seller ? "products" : "admin/products"}/check",detail_base_url:"/b/products/${seller ? "my-products" : "admin/products"}/"};${productWizardScript}</script>`,
     `<a href="/b/products/admin/manage">Products</a><a href="/b/products/admin/stripe">Stripe</a>`,
   );
 }
@@ -195,6 +196,12 @@ function pricing(offerId: string) {
   };
 }
 
+/** The check endpoint's answer to values it accepts. */
+const accepted = {
+  problems: [],
+  review: { terms: "One-time payment", price_rows: ["Price"], checkout: "1 price row" },
+};
+
 async function json(route: Route, body: unknown, status = 200) {
   await route.fulfill({
     status,
@@ -261,6 +268,7 @@ test.describe("products complete browser lifecycles", () => {
         return route.fulfill({ status: 200, contentType: "text/html", body: managedListHtml("Field guide PDF", "active") });
       }
       const body = request.postData() ? request.postDataJSON() : undefined;
+      if (url.pathname.endsWith("/check")) return json(route, accepted);
       calls.push({ method: request.method(), path: url.pathname, body });
       if (request.method() === "POST" && url.pathname.endsWith("/admin/products")) return json(route, { id: "product_1" });
       if (request.method() === "POST" && url.pathname.endsWith("/product_1/offers")) return json(route, { offer: { id: "offer_1" } });
@@ -297,7 +305,7 @@ test.describe("products complete browser lifecycles", () => {
     await page.goto(`${adminOrigin}/b/products/admin/new`);
     await completeWizard(page, "Field guide PDF", "49.00");
     await page.getByRole("button", { name: "Create and publish" }).click();
-    await expect(page).toHaveURL(/\/b\/products\/admin\/manage\?created=product_1&published=1$/);
+    await expect(page).toHaveURL(/\/b\/products\/admin\/products\/product_1\?created=active$/);
     expect(calls.slice(0, 4).map(({ method, path }) => `${method} ${path}`)).toEqual([
       "POST /b/products/api/admin/products",
       "POST /b/products/api/admin/products/product_1/offers",
@@ -327,6 +335,123 @@ test.describe("products complete browser lifecycles", () => {
     await expect(page).toHaveScreenshot("products-admin-refunded-order-mobile.png", { fullPage: true });
   });
 
+  test("a save that fails halfway carries on with its draft", async ({ page }) => {
+    const calls: Array<{ method: string; path: string; body: any }> = [];
+    // What the server holds, and the one request that fails, once.
+    let offer: { status: string; offer: { id: string } } | null = null;
+    let failing = "POST /b/products/api/admin/products/product_1/offers";
+    let offers = 0;
+    await page.route(`${adminOrigin}/**`, async (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (request.resourceType() === "document") {
+        const body = path.endsWith("/new") ? wizardHtml("simple_product") : managedListHtml("Field guide PDF", "active");
+        return route.fulfill({ status: 200, contentType: "text/html", body });
+      }
+      if (path.endsWith("/check")) return json(route, accepted);
+      const call = `${request.method()} ${path}`;
+      calls.push({ method: request.method(), path, body: request.postData() ? request.postDataJSON() : undefined });
+      if (call === failing) {
+        failing = "";
+        return json(route, { error: "unavailable", message: "The database is busy." }, 503);
+      }
+      if (path.endsWith("/admin/products")) return json(route, { id: "product_1", status: "draft" });
+      if (path.endsWith("/publish")) {
+        offer!.status = "active";
+        return json(route, offer);
+      }
+      if (request.method() === "GET") return json(route, { offers: offer ? [offer] : [] });
+      if (request.method() === "DELETE") {
+        const archived = { ...offer, status: "archived" };
+        offer = null;
+        return json(route, archived);
+      }
+      if (path.includes("/offers")) {
+        offer = { status: "draft", offer: { id: `offer_${++offers}` } };
+        return json(route, offer);
+      }
+      return json(route, { id: "product_1", status: "active" });
+    });
+    const made = () => calls.splice(0).map(({ method, path }) => `${method} ${path.replace("/b/products/api/admin/products", "")}`);
+
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    await completeWizard(page, "Field guide PDF", "49.00");
+    const publish = page.getByRole("button", { name: "Create and publish" });
+    const draft = page.getByRole("link", { name: "open the draft" });
+    await expect(draft).toBeHidden();
+    await publish.click();
+    await expect(page.getByRole("alert")).toHaveText("The database is busy.");
+    await expect(draft).toHaveAttribute("href", "/b/products/admin/products/product_1");
+    expect(made()).toEqual(["POST ", "POST /product_1/offers"]);
+
+    // The product exists, so every retry updates it, whichever request fails.
+    failing = "PATCH /b/products/api/admin/products/product_1";
+    await publish.click();
+    await expect(page.getByRole("alert")).toHaveText("The database is busy.");
+    expect(made()).toEqual(["PATCH /product_1"]);
+    await publish.click();
+    await expect(page).toHaveURL(/\/admin\/products\/product_1\?created=active$/);
+    expect(made()).toEqual([
+      "PATCH /product_1",
+      "GET /product_1/offers",
+      "POST /product_1/offers",
+      "POST /product_1/offers/offer_1/publish",
+      "PATCH /product_1",
+    ]);
+  });
+
+  test("a retry with another price replaces the offer it had published", async ({ page }) => {
+    const calls: string[] = [];
+    let status = "none";
+    let refuse = true;
+    await page.route(`${adminOrigin}/**`, async (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (request.resourceType() === "document") {
+        const body = path.endsWith("/new") ? wizardHtml("simple_product") : managedListHtml("Field guide PDF", "active");
+        return route.fulfill({ status: 200, contentType: "text/html", body });
+      }
+      if (path.endsWith("/check")) return json(route, accepted);
+      const body = request.postData() ? request.postDataJSON() : undefined;
+      calls.push(`${request.method()} ${path.split("/admin/products")[1]}`);
+      if (path.endsWith("/admin/products")) return json(route, { id: "product_1", status: "draft" });
+      if (request.method() === "GET") return json(route, { offers: [{ status, offer: { id: "offer_1" } }] });
+      if (request.method() === "DELETE") return json(route, { status: "archived", offer: { id: "offer_1" } });
+      if (path.endsWith("/publish")) {
+        status = "active";
+        return json(route, { status, offer: { id: "offer_1" } });
+      }
+      if (path.endsWith("/offers")) return json(route, { status: "draft", offer: { id: calls.includes("DELETE /product_1/offers/offer_1") ? "offer_2" : "offer_1" } });
+      if (body.status === "active" && refuse) {
+        refuse = false;
+        return json(route, { error: "unavailable", message: "The database is busy." }, 503);
+      }
+      return json(route, { id: "product_1", status: "active" });
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    await completeWizard(page, "Field guide PDF", "49.00");
+    const publish = page.getByRole("button", { name: "Create and publish" });
+    await publish.click();
+    await expect(page.getByRole("alert")).toHaveText("The database is busy.");
+    calls.length = 0;
+    await page.getByRole("button", { name: "Back" }).click();
+    await page.getByRole("button", { name: "Back" }).click();
+    await page.getByLabel("Price").fill("59.00");
+    // Enter in a field is Continue.
+    await page.getByLabel("Price").press("Enter");
+    await page.getByRole("button", { name: "Continue" }).click();
+    await publish.click();
+    await expect(page).toHaveURL(/created=active$/);
+    expect(calls).toEqual([
+      "PATCH /product_1",
+      "GET /product_1/offers",
+      "DELETE /product_1/offers/offer_1",
+      "POST /product_1/offers",
+      "POST /product_1/offers/offer_2/publish",
+      "PATCH /product_1",
+    ]);
+  });
+
   test("subscription: create, checkout, out-of-order recovery and Billing Portal", async ({ page }) => {
     const calls: Array<{ method: string; path: string; body: any }> = [];
     let subscriptionStatus = "pending";
@@ -339,6 +464,7 @@ test.describe("products complete browser lifecycles", () => {
         return route.fulfill({ status: 200, contentType: "text/html", body: managedListHtml("Studio membership", "active") });
       }
       const body = request.postData() ? request.postDataJSON() : undefined;
+      if (url.pathname.endsWith("/check")) return json(route, accepted);
       calls.push({ method: request.method(), path: url.pathname, body });
       if (request.method() === "POST" && url.pathname.endsWith("/admin/products")) return json(route, { id: "product_sub" });
       if (request.method() === "POST" && url.pathname.endsWith("/product_sub/offers")) return json(route, { offer: { id: "offer_sub" } });
@@ -371,7 +497,7 @@ test.describe("products complete browser lifecycles", () => {
     await completeWizard(page, "Studio membership", "49.00", "7");
     await page.getByRole("button", { name: "Create and publish" }).click();
     await expect(page).toHaveURL(
-      /\/b\/products\/admin\/manage\?created=product_sub&published=1$/,
+      /\/b\/products\/admin\/products\/product_sub\?created=active$/,
     );
     expect(calls[1].body).toMatchObject({ mode: "subscription", recurring_interval: "month", interval_count: 1, checkout: { trial_days: 7 } });
 
@@ -420,10 +546,11 @@ test.describe("products complete browser lifecycles", () => {
       const url = new URL(request.url());
       if (request.resourceType() === "document") {
         if (url.pathname.endsWith("/my-products/new")) return route.fulfill({ status: 200, contentType: "text/html", body: wizardHtml("simple_product", true) });
-        if (url.pathname.endsWith("/my-products")) return route.fulfill({ status: 200, contentType: "text/html", body: managedListHtml("Seller field kit", productStatus, true) });
+        if (url.pathname.includes("/my-products")) return route.fulfill({ status: 200, contentType: "text/html", body: managedListHtml("Seller field kit", productStatus, true) });
         return route.fulfill({ status: 200, contentType: "text/html", body: portal() });
       }
       const body = request.postData() ? request.postDataJSON() : undefined;
+      if (url.pathname.endsWith("/check")) return json(route, accepted);
       calls.push({ method: request.method(), path: url.pathname, body });
       if (!sellingEnabled && url.pathname.includes("/api/products")) return json(route, { message: "User product selling is disabled" }, 403);
       if (url.pathname.endsWith("/api/seller/onboarding")) {

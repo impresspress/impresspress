@@ -24,17 +24,41 @@ use super::{
 
 const MAX_CONDITION_DEPTH: usize = 32;
 const MAX_ORDER_QUANTITY: u64 = 1_000_000;
-const DEFAULT_MAX_TEXT_LENGTH: usize = 4096;
+
+/// Longest text a customer may enter in one offer input, and so the largest
+/// `maximum_length` an offer write may declare. An input that declares none
+/// gets this one.
+pub(crate) const MAX_TEXT_LENGTH: usize = 4096;
+
+/// Longest free trial an offer may give, in days: Stripe's own limit.
+pub(crate) const MAX_TRIAL_DAYS: u32 = 730;
+
+/// The most `interval`s an offer may leave between two charges. Stripe
+/// accepts a billing period of up to three years.
+pub(crate) const fn max_interval_count(interval: RecurringInterval) -> u32 {
+    match interval {
+        RecurringInterval::Day => 3 * 365,
+        RecurringInterval::Week => 3 * 52,
+        RecurringInterval::Month => 3 * 12,
+        RecurringInterval::Year => 3,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PricingError {
     pub code: &'static str,
+    /// What the refusal is about. For a refused customer input, its key. For
+    /// a definition [`validate_offer_definition`] itself refuses, the member
+    /// of the offer definition: `name`, `interval_count`,
+    /// `checkout.trial_days`, `variables.{key}.maximum`,
+    /// `components.{key}.amount`. The rules [`validate_offer`] shares with
+    /// evaluation name an input or price row by its bare key.
     pub field: Option<String>,
     pub message: String,
 }
 
 impl PricingError {
-    fn new(code: &'static str, field: Option<&str>, message: impl Into<String>) -> Self {
+    pub(super) fn new(code: &'static str, field: Option<&str>, message: impl Into<String>) -> Self {
         Self {
             code,
             field: field.map(str::to_string),
@@ -405,8 +429,8 @@ fn parse_input(
                 .ok_or_else(|| invalid_input(definition, "must be text"))?;
             let maximum = definition
                 .maximum_length
-                .unwrap_or(DEFAULT_MAX_TEXT_LENGTH)
-                .min(DEFAULT_MAX_TEXT_LENGTH);
+                .unwrap_or(MAX_TEXT_LENGTH)
+                .min(MAX_TEXT_LENGTH);
             if value.chars().count() > maximum {
                 return Err(invalid_input(
                     definition,
@@ -954,11 +978,11 @@ fn validate_checkout_policy(offer: &Offer) -> Result<(), PricingError> {
             "maximum total must be greater than or equal to the minimum total",
         ));
     }
-    if policy.trial_days > 730 {
+    if policy.trial_days > MAX_TRIAL_DAYS {
         return Err(PricingError::new(
             "invalid_offer",
             Some("checkout.trial_days"),
-            "trial days must not exceed 730",
+            format!("trial days must not exceed {MAX_TRIAL_DAYS}"),
         ));
     }
     if (!policy.allowed_shipping_countries.is_empty() || !policy.shipping_options.is_empty())
@@ -1223,6 +1247,177 @@ pub fn validate_offer(offer: &Offer) -> Result<(), PricingError> {
             Some("billing_scheme"),
             "graduated and volume rules require the tiered billing scheme",
         ));
+    }
+    Ok(())
+}
+
+/// Everything an offer must satisfy to be written as a draft or published:
+/// [`validate_offer`], plus the rules that keep an offer nobody can buy from
+/// being saved.
+///
+/// Pricing applies only [`validate_offer`], because an offer published before
+/// one of these rules existed may still be sellable: an optional input with
+/// an impossible range is refused only when the customer fills it in.
+pub(crate) fn validate_offer_definition(offer: &Offer) -> Result<(), PricingError> {
+    validate_offer(offer)?;
+    if let Some(interval) = offer.recurring_interval {
+        let most = max_interval_count(interval);
+        if offer.interval_count > most {
+            return Err(PricingError::new(
+                "invalid_offer",
+                Some("interval_count"),
+                format!("must be at most {most} for this billing interval"),
+            ));
+        }
+    }
+    for variable in &offer.variables {
+        validate_variable_limits(variable)?;
+    }
+    // Pricing refuses a total of zero, so an offer whose every row is free
+    // could be published and never bought.
+    if !offer.components.iter().any(|row| can_charge(&row.amount)) {
+        return Err(PricingError::new(
+            "invalid_offer",
+            offer
+                .components
+                .first()
+                .map(|row| format!("components.{}.amount", row.key))
+                .as_deref(),
+            "must be greater than zero: checkout cannot sell a free offer",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `amount` can come to more than zero for some customer input.
+fn can_charge(amount: &AmountRule) -> bool {
+    match amount {
+        AmountRule::Fixed { unit_amount_minor }
+        | AmountRule::PerUnit {
+            unit_amount_minor, ..
+        } => *unit_amount_minor > 0,
+        AmountRule::FlatPlusPerUnit {
+            base_amount_minor,
+            unit_amount_minor,
+            ..
+        } => *base_amount_minor > 0 || *unit_amount_minor > 0,
+        AmountRule::Lookup { prices, .. } => prices.values().any(|price| *price > 0),
+        AmountRule::Graduated { tiers, .. } | AmountRule::Volume { tiers, .. } => tiers
+            .iter()
+            .any(|tier| tier.unit_amount_minor > 0 || tier.flat_amount_minor > 0),
+        AmountRule::Package {
+            package_amount_minor,
+            ..
+        } => *package_amount_minor > 0,
+    }
+}
+
+/// Refuse a customer input whose limits no value can satisfy or that pricing
+/// could not read, and a default value its own limits refuse.
+///
+/// Only the limits the input's kind uses are read, and a blank one is no
+/// limit, which is how an offer read decodes the column.
+fn validate_variable_limits(variable: &VariableDefinition) -> Result<(), PricingError> {
+    let refuse = |member: &str, message: String| {
+        PricingError::new(
+            "invalid_offer",
+            Some(&format!("variables.{}.{member}", variable.key)),
+            message,
+        )
+    };
+    let set = |limit: &Option<String>| limit.clone().filter(|raw| !raw.is_empty());
+    let variable = &VariableDefinition {
+        minimum: set(&variable.minimum),
+        maximum: set(&variable.maximum),
+        step: set(&variable.step),
+        ..variable.clone()
+    };
+    match variable.kind {
+        VariableKind::Number | VariableKind::Integer => {
+            let whole = variable.kind == VariableKind::Integer;
+            let parse = |member: &str, limit: &Option<String>| {
+                limit
+                    .as_deref()
+                    .map(|raw| {
+                        let value =
+                            Decimal::parse(raw).map_err(|message| refuse(member, message))?;
+                        if whole && !value.is_whole() {
+                            return Err(refuse(member, "must be a whole number".to_string()));
+                        }
+                        Ok(value)
+                    })
+                    .transpose()
+            };
+            let minimum = parse("minimum", &variable.minimum)?;
+            let maximum = parse("maximum", &variable.maximum)?;
+            if let (Some(minimum), Some(maximum)) = (minimum, maximum) {
+                let order = maximum
+                    .compare(minimum)
+                    .map_err(|message| refuse("maximum", message))?;
+                if order == Ordering::Less {
+                    return Err(refuse("maximum", BELOW_MINIMUM.to_string()));
+                }
+            }
+            if let Some(step) = parse("step", &variable.step)? {
+                let order = step
+                    .compare(Decimal::from_integer(0))
+                    .map_err(|message| refuse("step", message))?;
+                if order != Ordering::Greater {
+                    return Err(refuse("step", "must be greater than zero".to_string()));
+                }
+            }
+        }
+        VariableKind::Date => validate_ordered_limits(
+            &refuse,
+            variable,
+            |raw| NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok(),
+            "must be a date written YYYY-MM-DD",
+        )?,
+        VariableKind::DateTime => validate_ordered_limits(
+            &refuse,
+            variable,
+            |raw| NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M").ok(),
+            "must be a date and time written YYYY-MM-DDTHH:MM",
+        )?,
+        VariableKind::Text => {
+            if variable
+                .maximum_length
+                .is_some_and(|length| length == 0 || length > MAX_TEXT_LENGTH)
+            {
+                return Err(refuse(
+                    "maximum_length",
+                    format!("must be between 1 and {MAX_TEXT_LENGTH}"),
+                ));
+            }
+        }
+        VariableKind::Boolean | VariableKind::Select | VariableKind::MultiSelect => {}
+    }
+    if let Some(default) = &variable.default_value {
+        parse_input(variable, default).map_err(|error| refuse("default_value", error.message))?;
+    }
+    Ok(())
+}
+
+const BELOW_MINIMUM: &str = "must not be below the minimum";
+
+/// The date kinds' half of [`validate_variable_limits`]: both limits parse,
+/// and the maximum is not before the minimum.
+fn validate_ordered_limits<T: PartialOrd>(
+    refuse: &impl Fn(&str, String) -> PricingError,
+    variable: &VariableDefinition,
+    parse: impl Fn(&str) -> Option<T>,
+    grammar: &str,
+) -> Result<(), PricingError> {
+    let read = |member: &str, limit: &Option<String>| {
+        limit
+            .as_deref()
+            .map(|raw| parse(raw).ok_or_else(|| refuse(member, grammar.to_string())))
+            .transpose()
+    };
+    let minimum = read("minimum", &variable.minimum)?;
+    let maximum = read("maximum", &variable.maximum)?;
+    if matches!((&minimum, &maximum), (Some(minimum), Some(maximum)) if maximum < minimum) {
+        return Err(refuse("maximum", BELOW_MINIMUM.to_string()));
     }
     Ok(())
 }

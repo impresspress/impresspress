@@ -14,24 +14,17 @@ use super::{
         STRIPE_WEBHOOK_SECRET, WEBHOOK_SECRET, WEBHOOK_URL,
     },
     contracts::{
-        AmountRule, ApprovalStatus, BillingScheme, CheckoutPolicy, CommerceAnalytics, ManagedOffer,
+        ApprovalStatus, BillingScheme, CheckoutPolicy, CommerceAnalytics, ManagedOffer,
         OfferDefinitionRequest, OfferMode, OfferStatus, OfferSyncStatus, PricingModel,
-        ProductStatus, SellerAccount, SellerFailureSummary, SellerStatus, StripeConnectionState,
-        StripeConnectionStatus, StripeEventType, TaxBehavior, UsageType, VariableDefinition,
-        VariableKind, PRODUCT_SLUG_MAX_LEN, PRODUCT_SLUG_PATTERN,
+        ProductStatus, RecurringInterval, SellerAccount, SellerFailureSummary, SellerStatus,
+        StripeConnectionState, StripeConnectionStatus, StripeEventType, TaxBehavior, UsageType,
+        VariableDefinition, VariableKind, PRODUCT_SLUG_MAX_LEN, PRODUCT_SLUG_PATTERN,
     },
-    money, repo, stripe_provider,
+    money, offer_pricing,
+    offer_summary::{self, amount_rule_summary, commerce_wire, count_noun, display_money},
+    repo, stripe_provider,
 };
 use crate::config_vars::{ALLOW_USER_PRODUCTS_KEY, FRONTEND_URL_KEY};
-
-/// A stored amount and its stored currency, which every writer keeps in the
-/// canonical upper-case ISO 4217 spelling, so it is shown as stored.
-fn display_money(amount_minor: i64, currency: &str) -> String {
-    match money::format_amount_minor(amount_minor, currency) {
-        Ok(amount) => format!("{amount} {currency}"),
-        Err(_) => format!("{amount_minor} minor units ({currency})"),
-    }
-}
 
 /// One currency's four headline figures. The rest of its analytics are a
 /// key/value list under them: a stat row holds headlines, not every number.
@@ -381,16 +374,6 @@ async fn record_error_page(
         return ui::not_found_response(msg);
     }
     error_page(ctx, msg, sections, title, error, context).await
-}
-
-/// `count` followed by `noun`, pluralised with an `s` ("1 listing",
-/// "3 listings").
-fn count_noun(count: i64, noun: &str) -> String {
-    if count == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{count} {noun}s")
-    }
 }
 
 /// The new-product trigger's one label: the topbar's primary on the
@@ -1625,6 +1608,7 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
         @if !template_definitions.is_empty() { (wizard_progress()) }
         form #product-wizard-form novalidate {
             p #product-wizard-error .text-sm role="alert" aria-live="assertive" hidden .text-danger .mt-0 {}
+            p #product-wizard-draft .text-sm .mt-0 hidden { "Setup did not finish, but the product is saved as a draft. Try again here, or " a { "open the draft" } "." }
 
             (step("1", "What are you selling?", html! {
                 @if template_definitions.is_empty() {
@@ -1700,10 +1684,10 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
                 div .grid .grid-auto-180 .gap-4 {
                     div .form-group {
                         label .form-label .required for="wizard-currency" { "Currency" }
-                        input #wizard-currency .form-input type="text" value=(default_currency) maxlength="3" list="wizard-currency-options" required;
-                        @if !seller_currencies.is_empty() {
-                            datalist #wizard-currency-options { @for currency in &seller_currencies { option value=(currency) {} } }
-                            p .text-muted .text-sm { "Allowed seller currencies: " (seller_currencies.join(", ")) }
+                        select #wizard-currency .form-select required {
+                            @for (code, label) in wizard_currencies(&default_currency, &seller_currencies) {
+                                option value=(code) selected[code == default_currency] { (label) }
+                            }
                         }
                     }
                     div .form-group data-simple-pricing {
@@ -1744,7 +1728,7 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
                     }
                     div .form-group data-subscription-field hidden {
                         label .form-label for="wizard-interval-count" { "Every" }
-                        input #wizard-interval-count .form-input type="number" min="1" max="36" value="1";
+                        input #wizard-interval-count .form-input type="number" min="1" max=(offer_pricing::max_interval_count(RecurringInterval::Day)) value="1";
                     }
                 }
                 div #wizard-advanced-pricing hidden {
@@ -1772,14 +1756,15 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
                         // sentence under it; the label stretches over the
                         // tile (form.css), so the whole tile toggles it.
                         @let described = format!("{id}-help");
-                        div .products-choice {
+                        // Every subscription has a Stripe customer.
+                        div .products-choice data-one-time-field[id == "wizard-create-customer"] {
                             input id=(id) type="checkbox" checked[checked] aria-describedby=(described) data-action="pw-shipping-changed";
                             span { label for=(id) { (label) } small #(described) .text-muted { (help) } }
                         }
                     }
                     div .form-group data-subscription-field hidden {
                         label .form-label for="wizard-trial-days" { "Free trial days" }
-                        input #wizard-trial-days .form-input type="number" min="0" max="730" value="0";
+                        input #wizard-trial-days .form-input type="number" min="0" max=(offer_pricing::MAX_TRIAL_DAYS) value="0";
                     }
                 }
                 // A part of this step, not a card of its own: a divided
@@ -1958,7 +1943,7 @@ pub(super) fn offer_row_templates() -> Markup {
                         }
                     }))
                     (field("wizard-variable-default", "Default value", false, html! { input #wizard-variable-default .form-input data-variable-default placeholder="Optional"; }))
-                    div .form-group data-variable-length-wrap { label .form-label for="wizard-variable-length" { "Maximum text length" } input #wizard-variable-length .form-input data-variable-length type="number" min="1" max="10000"; }
+                    div .form-group data-variable-length-wrap { label .form-label for="wizard-variable-length" { "Maximum text length" } input #wizard-variable-length .form-input data-variable-length type="number" min="1" max=(offer_pricing::MAX_TEXT_LENGTH); }
                 }
                 label .offer-row__check { input type="checkbox" data-variable-required; "Required" }
                 (field("wizard-variable-help", "Help text", false, html! { input #wizard-variable-help .form-input data-variable-help maxlength="500" placeholder="Shown beside this input"; }))
@@ -2022,11 +2007,46 @@ pub(super) fn offer_row_templates() -> Markup {
     }
 }
 
+/// The currencies the wizard's Currency field lists, as `(code, label)`: the
+/// seller policy's when it names any, else the ones the default-currency
+/// setting offers. A deployment default from outside that list is listed too,
+/// so the field can start on it.
+fn wizard_currencies(default: &str, seller_policy: &[String]) -> Vec<(String, String)> {
+    let labelled = |code: &str| {
+        let label = money::CURRENCY_OPTIONS
+            .iter()
+            .find(|(option, _)| *option == code)
+            .map_or(code, |(_, label)| label);
+        (code.to_string(), label.to_string())
+    };
+    if !seller_policy.is_empty() {
+        return seller_policy.iter().map(|code| labelled(code)).collect();
+    }
+    let mut currencies: Vec<_> = money::CURRENCY_OPTIONS
+        .iter()
+        .map(|(code, _)| labelled(code))
+        .collect();
+    if !currencies.iter().any(|(code, _)| code == default) {
+        currencies.insert(0, labelled(default));
+    }
+    currencies
+}
+
+/// Where a product's own page lives; its id follows.
+fn product_detail_base(admin: bool) -> &'static str {
+    if admin {
+        "/b/products/admin/products/"
+    } else {
+        "/b/products/my-products/"
+    }
+}
+
 fn product_wizard_bootstrap(admin: bool) -> String {
     let config = ui::script_json(&serde_json::json!({
         "admin": admin,
         "product_collection": if admin { "/b/products/api/admin/products" } else { "/b/products/api/products" },
-        "return_url": if admin { "/b/products/admin/manage" } else { "/b/products/my-products" },
+        "check_url": if admin { "/b/products/api/admin/products/check" } else { "/b/products/api/products/check" },
+        "detail_base_url": product_detail_base(admin),
     }));
     format!("window.__productWizardConfig={config};")
 }
@@ -2034,54 +2054,6 @@ fn product_wizard_bootstrap(admin: bool) -> String {
 // ---------------------------------------------------------------------------
 // Shared admin/seller product lifecycle manager
 // ---------------------------------------------------------------------------
-
-fn commerce_wire<T: serde::Serialize>(value: &T) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-fn amount_rule_summary(amount: &AmountRule, currency: &str) -> String {
-    match amount {
-        AmountRule::Fixed { unit_amount_minor } => display_money(*unit_amount_minor, currency),
-        AmountRule::PerUnit {
-            input,
-            unit_amount_minor,
-        } => format!(
-            "{} per {input}",
-            display_money(*unit_amount_minor, currency)
-        ),
-        AmountRule::FlatPlusPerUnit {
-            base_amount_minor,
-            input,
-            unit_amount_minor,
-        } => format!(
-            "{} + {} per {input}",
-            display_money(*base_amount_minor, currency),
-            display_money(*unit_amount_minor, currency)
-        ),
-        AmountRule::Lookup { input, prices } => {
-            format!("{} configured prices selected by {input}", prices.len())
-        }
-        AmountRule::Graduated { input, tiers } => {
-            format!("{} graduated tiers based on {input}", tiers.len())
-        }
-        AmountRule::Volume { input, tiers } => {
-            format!("{} volume tiers based on {input}", tiers.len())
-        }
-        AmountRule::Package {
-            input,
-            units_per_package,
-            package_amount_minor,
-            rounding,
-        } => format!(
-            "{} per {units_per_package} {input} ({})",
-            display_money(*package_amount_minor, currency),
-            commerce_wire(rounding)
-        ),
-    }
-}
 
 fn offer_definition_json(managed: &ManagedOffer) -> String {
     let Ok(mut value) = serde_json::to_value(&managed.offer) else {
@@ -2226,23 +2198,7 @@ fn render_managed_offer(managed: &ManagedOffer, product_api_url: &str) -> Markup
     );
     let embedded_snippet =
         hosted_snippet.replace("presentation=\"hosted\"", "presentation=\"embedded\"");
-    let charge_label = if commerce_wire(&offer.mode) == "subscription" {
-        "Subscription"
-    } else {
-        "One-time payment"
-    };
-    let pricing_label = commerce_wire(&offer.pricing_model).replace('_', " ");
-    let mut summary = format!(
-        "{charge_label} · {pricing_label} pricing · {}",
-        offer.currency
-    );
-    if let Some(interval) = offer.recurring_interval {
-        summary.push_str(&format!(
-            " · every {} {}",
-            offer.interval_count,
-            commerce_wire(&interval)
-        ));
-    }
+    let mut summary = offer_summary::charge_terms(offer);
     if managed.sync_status == OfferSyncStatus::Failed {
         summary.push_str(" · Stripe needs attention");
     } else if managed.sync_status == OfferSyncStatus::Synced {
@@ -2332,12 +2288,7 @@ fn render_managed_offer(managed: &ManagedOffer, product_api_url: &str) -> Markup
             div {
                 h3 .products-subheading .my-1 { "Checkout" }
                 p .text-muted .text-sm {
-                    (offer.components.len()) " row(s), " (offer.variables.len()) " input(s)"
-                    @if let Some(minimum) = offer.checkout.minimum_total_minor { ", minimum " (display_money(minimum, &offer.currency)) }
-                    @if let Some(maximum) = offer.checkout.maximum_total_minor { ", maximum " (display_money(maximum, &offer.currency)) }
-                    @if offer.checkout.automatic_tax { ", automatic tax" }
-                    @if offer.checkout.allow_promotion_codes { ", promotion codes" }
-                    @if offer.checkout.trial_days > 0 { ", " (offer.checkout.trial_days) " trial days" }
+                    (offer_summary::checkout_terms(offer))
                 }
             }
         }
@@ -2531,14 +2482,9 @@ pub async fn product_manager(
     } else {
         "/b/products/my-products"
     };
-    let detail_base_url = if admin {
-        "/b/products/admin/products/"
-    } else {
-        "/b/products/my-products/"
-    };
     let page_config = ui::script_json(&serde_json::json!({
         "product_url": product_api_url,
-        "detail_base_url": detail_base_url,
+        "detail_base_url": product_detail_base(admin),
         "new_offer": new_offer_definition(
             product.str_field("name"),
             product.str_field("currency"),

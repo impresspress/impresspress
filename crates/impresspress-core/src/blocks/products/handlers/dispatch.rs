@@ -9,8 +9,8 @@
 use wafer_run::{context::Context, InputStream, Message, OutputStream};
 
 use super::{
-    catalog, commerce, group, offers, payment_links, product, provider, sellers, stats,
-    subscription, types,
+    catalog, commerce, group, offers, payment_links, product, product_check, provider, sellers,
+    stats, subscription, types,
 };
 use crate::{
     blocks::products::{pages, purchase, routes::Route, stripe},
@@ -41,6 +41,7 @@ pub(in crate::blocks::products) async fn run(
         // ── Admin JSON API ──
         Route::AdminListProducts => product::handle_list_products(ctx, msg).await,
         Route::AdminCreateProduct => product::handle_create_product(ctx, msg, input).await,
+        Route::AdminCheckProduct => product_check::handle(ctx, msg, input, Admin).await,
         Route::AdminGetProduct => product::handle_get_product(ctx, msg).await,
         Route::AdminUpdateProduct => product::handle_update_product(ctx, msg, input).await,
         Route::AdminDeleteProduct => product::handle_delete_product(ctx, msg).await,
@@ -91,6 +92,7 @@ pub(in crate::blocks::products) async fn run(
         // ── Seller JSON API ──
         Route::ListOwnProducts => product::handle_user_list_products(ctx, msg).await,
         Route::CreateOwnProduct => product::handle_user_create_product(ctx, msg, input).await,
+        Route::CheckOwnProduct => product_check::handle(ctx, msg, input, Owner).await,
         Route::GetOwnProduct => product::handle_user_get_product(ctx, msg).await,
         Route::UpdateOwnProduct => product::handle_user_update_product(ctx, msg, input).await,
         Route::DeleteOwnProduct => product::handle_user_delete_product(ctx, msg).await,

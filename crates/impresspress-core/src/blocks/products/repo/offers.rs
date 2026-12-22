@@ -20,7 +20,7 @@ use crate::{
             VariableVisibility,
         },
         money::normalize_currency,
-        offer_pricing,
+        offer_pricing::{self, PricingError},
     },
     db_read::{self, Bound},
     util::{enum_column_or, stamp_created, stamp_updated, wire_str, RecordExt},
@@ -139,8 +139,8 @@ fn variable_from_record(record: &Record) -> Result<VariableDefinition, WaferErro
 /// the destination's rows for every offer it carries rather than merging
 /// into them, so these rows are exactly what the offer will hold.
 ///
-/// Import is the one write to the variables table that does not go through
-/// [`build_offer`], so without this an offer whose key is `kilo-grams` would
+/// Import is the one write of variables from outside the site that does not
+/// go through [`checked_offer`], so without this an offer whose key is `kilo-grams` would
 /// land, and every preview and checkout of it would then be refused.
 /// `InvalidArgument`, naming the offer, for the first violation.
 #[cfg(feature = "site-runtime")]
@@ -366,45 +366,49 @@ fn product_filter(product_id: &str) -> Filter {
     }
 }
 
+/// The offer `definition` describes, or why it cannot be stored at all.
+/// Whether it may be saved is [`checked_offer`]'s question.
 fn build_offer(
     id: &str,
     product_id: &str,
     version: u32,
     definition: &OfferDefinitionRequest,
-) -> Result<Offer, WaferError> {
+) -> Result<Offer, PricingError> {
+    let refuse = |message: &str| PricingError::new("invalid_offer", None, message);
     if definition.name.trim().is_empty() {
-        return Err(invalid("offer name is required"));
+        return Err(refuse("offer name is required"));
     }
     if definition
         .variables
         .iter()
         .any(|variable| variable.key.trim().is_empty() || variable.label.trim().is_empty())
     {
-        return Err(invalid("variable keys and labels are required"));
+        return Err(refuse("variable keys and labels are required"));
     }
     if definition
         .components
         .iter()
         .any(|component| component.key.trim().is_empty() || component.label.trim().is_empty())
     {
-        return Err(invalid("component keys and labels are required"));
+        return Err(refuse("component keys and labels are required"));
     }
     if matches!(definition.pricing_model, PricingModel::Fixed)
         && (definition.components.len() != 1
             || !matches!(definition.components[0].amount, AmountRule::Fixed { .. }))
     {
-        return Err(invalid(
+        return Err(refuse(
             "fixed pricing requires exactly one fixed-amount component",
         ));
     }
 
-    let offer = Offer {
+    Ok(Offer {
         id: id.to_string(),
         product_id: product_id.to_string(),
         version,
         name: definition.name.trim().to_string(),
         mode: definition.mode,
-        currency: normalize_currency(&definition.currency).map_err(invalid)?,
+        currency: normalize_currency(&definition.currency)
+            .map_err(|message| PricingError::new("invalid_offer", Some("currency"), message))?,
         pricing_model: definition.pricing_model,
         recurring_interval: definition.recurring_interval,
         interval_count: definition.interval_count,
@@ -433,9 +437,31 @@ fn build_offer(
         checkout: definition.checkout.clone(),
         stripe_product_id: String::new(),
         stripe_price_id: String::new(),
-    };
-    offer_pricing::validate_offer(&offer).map_err(|error| invalid(error.to_string()))?;
+    })
+}
+
+/// [`build_offer`], held to every rule a saved offer must satisfy
+/// ([`offer_pricing::validate_offer_definition`]).
+fn checked_offer(
+    id: &str,
+    product_id: &str,
+    version: u32,
+    definition: &OfferDefinitionRequest,
+) -> Result<Offer, PricingError> {
+    let offer = build_offer(id, product_id, version, definition)?;
+    offer_pricing::validate_offer_definition(&offer)?;
     Ok(offer)
+}
+
+/// The offer [`create`] would store for `definition`, or the refusal it would
+/// answer with, without writing anything. The offer has no id and names no
+/// product: neither exists when the product wizard asks.
+pub(crate) fn check_definition(definition: &OfferDefinitionRequest) -> Result<Offer, PricingError> {
+    checked_offer("", "", 1, definition)
+}
+
+fn refused(error: PricingError) -> WaferError {
+    invalid(error.to_string())
 }
 
 fn definition_data(offer: &Offer) -> Result<HashMap<String, Value>, WaferError> {
@@ -641,12 +667,23 @@ pub(crate) async fn create(
 ) -> Result<ManagedOffer, WaferError> {
     products::get(ctx, product_id).await?;
     let offer_id = uuid::Uuid::now_v7().to_string();
-    let offer = build_offer(&offer_id, product_id, 1, definition)?;
+    let offer = checked_offer(&offer_id, product_id, 1, definition).map_err(refused)?;
+    insert_draft(ctx, offer, created_by, definition).await
+}
+
+/// Write `offer`, built from `definition`, as a new draft with its child rows.
+async fn insert_draft(
+    ctx: &dyn Context,
+    offer: Offer,
+    created_by: &str,
+    definition: &OfferDefinitionRequest,
+) -> Result<ManagedOffer, WaferError> {
+    let offer_id = offer.id.clone();
     let mut data = definition_data(&offer)?;
     data.insert("id".to_string(), Value::String(offer_id.clone()));
     data.insert(
         "product_id".to_string(),
-        Value::String(product_id.to_string()),
+        Value::String(offer.product_id.clone()),
     );
     data.insert("status".to_string(), serde_json::json!(OfferStatus::Draft));
     data.insert(
@@ -760,7 +797,7 @@ pub(crate) async fn update_draft(
         .map_err(|error| decode_error("offer", offer_id, error))?
         .checked_add(1)
         .ok_or_else(|| invalid("offer version is too large"))?;
-    let offer = build_offer(offer_id, product_id, version, definition)?;
+    let offer = checked_offer(offer_id, product_id, version, definition).map_err(refused)?;
     let draft_revision = record.i64_field("draft_revision");
     let next_revision = draft_revision
         .checked_add(1)
@@ -845,7 +882,7 @@ pub(crate) async fn publish(
         // half-replaced and must never become the published version.
         return Err(concurrent_transition());
     }
-    offer_pricing::validate_offer(&managed.offer).map_err(|error| invalid(error.to_string()))?;
+    offer_pricing::validate_offer_definition(&managed.offer).map_err(refused)?;
     let mut data = HashMap::from([("status".to_string(), serde_json::json!(OfferStatus::Active))]);
     stamp_updated(&mut data);
     // CAS draft->active fenced on the exact draft revision that was read and
@@ -917,7 +954,23 @@ pub(crate) async fn duplicate(
     created_by: &str,
 ) -> Result<ManagedOffer, WaferError> {
     let source = get_for_product(ctx, product_id, offer_id).await?.offer;
-    create(ctx, product_id, created_by, &definition_from_offer(source)).await
+    products::get(ctx, product_id).await?;
+    copy_as_draft(ctx, product_id, created_by, &definition_from_offer(source)).await
+}
+
+/// Store a copy of an existing offer as a draft without holding it to the
+/// rules a new definition must satisfy. An offer saved before one of those
+/// rules existed can only be repaired by editing a duplicate of it, so the
+/// duplicate must be allowed to carry the fault; [`publish`] checks it.
+async fn copy_as_draft(
+    ctx: &dyn Context,
+    product_id: &str,
+    created_by: &str,
+    definition: &OfferDefinitionRequest,
+) -> Result<ManagedOffer, WaferError> {
+    let offer_id = uuid::Uuid::now_v7().to_string();
+    let offer = build_offer(&offer_id, product_id, 1, definition).map_err(refused)?;
+    insert_draft(ctx, offer, created_by, definition).await
 }
 
 fn definition_from_offer(source: Offer) -> OfferDefinitionRequest {
@@ -973,7 +1026,7 @@ pub(crate) async fn duplicate_for_product(
             .strip_suffix(" copy")
             .unwrap_or(&definition.name)
             .to_string();
-        duplicated.push(create(ctx, target_product_id, created_by, &definition).await?);
+        duplicated.push(copy_as_draft(ctx, target_product_id, created_by, &definition).await?);
     }
     Ok(duplicated)
 }

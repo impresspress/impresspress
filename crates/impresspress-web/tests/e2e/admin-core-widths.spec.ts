@@ -346,7 +346,9 @@ test.describe('admin core pages at in-between widths', () => {
       await page.getByRole('button', { name: 'Continue' }).click();
       await expect(page.locator('[data-wizard-step="3"] [data-component-row]')).toHaveCount(2);
       const pricing = await layout(page);
+      await page.locator('[data-component-row] [data-component-amount]').first().fill('5.00');
       await page.getByRole('button', { name: 'Continue' }).click();
+      await expect(page.locator('[data-wizard-step="4"]')).toBeVisible();
       await clickOn('Collect delivery details and show shipping rates.');
       await expect(page.getByRole('checkbox', { name: 'Shipping address', exact: true })).toBeChecked();
       await expect(page.locator('#wizard-shipping-settings')).toBeVisible();

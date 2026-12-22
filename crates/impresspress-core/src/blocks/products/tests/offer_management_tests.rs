@@ -1006,7 +1006,7 @@ async fn an_offer_write_refuses_a_select_input_without_allowed_values() {
 fn the_offer_editor_checks_variable_keys_with_the_server_grammar() {
     let js = include_str!("../assets/products-wizard.js");
     let check = format!(
-        "if(!/{}/.test(key))throw new Error('Each customer input",
+        "if(!/{}/.test(key))wizardRefuse('Each customer input",
         super::super::contracts::VARIABLE_KEY_PATTERN
     );
     assert!(

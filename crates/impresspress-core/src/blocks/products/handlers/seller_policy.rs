@@ -144,14 +144,27 @@ pub(crate) async fn validate_currency(
     ctx: &dyn Context,
     currency: &str,
 ) -> Result<(), OutputStream> {
-    let currency = money::normalize_currency(currency).map_err(err_bad_request)?;
+    match currency_refusal(ctx, currency).await? {
+        Some(message) => Err(err_bad_request(message)),
+        None => Ok(()),
+    }
+}
+
+/// Why a seller may not price in `currency`, or `None` when they may. The
+/// `Err` is a policy that could not be read.
+pub(crate) async fn currency_refusal(
+    ctx: &dyn Context,
+    currency: &str,
+) -> Result<Option<&'static str>, OutputStream> {
+    let currency = match money::normalize_currency(currency) {
+        Ok(currency) => currency,
+        Err(message) => return Ok(Some(message)),
+    };
     let allowed = allowed_currencies(ctx).await.map_err(|e| {
         crate::blocks::crud::db_error_internal(e, "Could not read the seller policy")
     })?;
-    if !allowed.is_empty() && !allowed.contains(&currency) {
-        return Err(err_bad_request("This currency is not allowed for sellers"));
-    }
-    Ok(())
+    let refused = !allowed.is_empty() && !allowed.contains(&currency);
+    Ok(refused.then_some("This currency is not allowed for sellers"))
 }
 
 pub(crate) async fn ensure_product_capacity(

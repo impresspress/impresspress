@@ -39,6 +39,32 @@ pub fn normalize_currency(value: &str) -> Result<String, &'static str> {
     Ok(value.to_ascii_uppercase())
 }
 
+/// The currencies the pages offer, as `(code, label)`: the default-currency
+/// setting and the product wizard's Currency field both list these. The API
+/// accepts any code [`normalize_currency`] does.
+pub(super) const CURRENCY_OPTIONS: &[(&str, &str)] = &[
+    ("USD", "USD — US Dollar"),
+    ("EUR", "EUR — Euro"),
+    ("GBP", "GBP — British Pound"),
+    ("AUD", "AUD — Australian Dollar"),
+    ("CAD", "CAD — Canadian Dollar"),
+    ("NZD", "NZD — New Zealand Dollar"),
+    ("JPY", "JPY — Japanese Yen"),
+    ("CHF", "CHF — Swiss Franc"),
+    ("SEK", "SEK — Swedish Krona"),
+    ("NOK", "NOK — Norwegian Krone"),
+    ("DKK", "DKK — Danish Krone"),
+    ("SGD", "SGD — Singapore Dollar"),
+    ("HKD", "HKD — Hong Kong Dollar"),
+    ("INR", "INR — Indian Rupee"),
+    ("BRL", "BRL — Brazilian Real"),
+    ("MXN", "MXN — Mexican Peso"),
+    ("PLN", "PLN — Polish Zloty"),
+    ("CZK", "CZK — Czech Koruna"),
+    ("AED", "AED — UAE Dirham"),
+    ("ZAR", "ZAR — South African Rand"),
+];
+
 /// Return the number of decimal places used for charge amounts in a currency.
 ///
 /// Most currencies have two decimal places. Stripe's zero-decimal and
@@ -190,6 +216,11 @@ impl Decimal {
         }
         i64::try_from(numerator / denominator)
             .map_err(|_| "calculated amount is too large".to_string())
+    }
+
+    /// Whether there is no fractional part.
+    pub(super) fn is_whole(self) -> bool {
+        self.scale == 0
     }
 
     pub(super) fn as_u64(self) -> Option<u64> {

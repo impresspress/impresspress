@@ -1363,6 +1363,985 @@
         ]
       }
     },
+    "/b/products/api/admin/products/check": {
+      "post": {
+        "description": "Answers with the values the create endpoints would refuse, each with the field it is about, and the offer's terms in words. Writes nothing.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "description": "Request body of the product check endpoints: a product and, optionally,\nits first offer, as the create endpoints would receive them.",
+                "properties": {
+                  "offer": {
+                    "additionalProperties": false,
+                    "default": null,
+                    "description": "Request body that creates or replaces an offer: a price for a product,\nmade of one or more priced `components`.",
+                    "properties": {
+                      "billing_scheme": {
+                        "description": "Must be `tiered` when any component's amount is `graduated` or\n`volume`.",
+                        "enum": [
+                          "per_unit",
+                          "tiered"
+                        ],
+                        "type": "string"
+                      },
+                      "checkout": {
+                        "additionalProperties": false,
+                        "default": {
+                          "allow_promotion_codes": false,
+                          "allowed_shipping_countries": [],
+                          "automatic_tax": false,
+                          "collect_billing_address": false,
+                          "collect_shipping_address": false,
+                          "create_customer": false,
+                          "maximum_total_minor": null,
+                          "minimum_total_minor": null,
+                          "require_terms_consent": false,
+                          "shipping_options": [],
+                          "trial_days": 0
+                        },
+                        "description": "How checkout behaves for an offer. Every field is optional; leaving the\nwhole object out uses the defaults.",
+                        "properties": {
+                          "allow_promotion_codes": {
+                            "default": false,
+                            "type": "boolean"
+                          },
+                          "allowed_shipping_countries": {
+                            "default": [],
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "automatic_tax": {
+                            "default": false,
+                            "type": "boolean"
+                          },
+                          "collect_billing_address": {
+                            "default": false,
+                            "type": "boolean"
+                          },
+                          "collect_shipping_address": {
+                            "default": false,
+                            "type": "boolean"
+                          },
+                          "create_customer": {
+                            "default": false,
+                            "type": "boolean"
+                          },
+                          "maximum_total_minor": {
+                            "default": null,
+                            "description": "Maximum evaluated item total before provider discounts, tax, or\nshipping, in integer minor units (cents).",
+                            "format": "int64",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "minimum_total_minor": {
+                            "default": null,
+                            "description": "Minimum evaluated item total before provider discounts, tax, or\nshipping, in integer minor units (cents).",
+                            "format": "int64",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "require_terms_consent": {
+                            "default": false,
+                            "type": "boolean"
+                          },
+                          "shipping_options": {
+                            "default": [],
+                            "items": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "amount_minor": {
+                                  "format": "int64",
+                                  "type": "integer"
+                                },
+                                "delivery_estimate": {
+                                  "additionalProperties": false,
+                                  "default": null,
+                                  "properties": {
+                                    "maximum": {
+                                      "default": null,
+                                      "format": "uint32",
+                                      "minimum": 0,
+                                      "type": [
+                                        "integer",
+                                        "null"
+                                      ]
+                                    },
+                                    "minimum": {
+                                      "default": null,
+                                      "format": "uint32",
+                                      "minimum": 0,
+                                      "type": [
+                                        "integer",
+                                        "null"
+                                      ]
+                                    },
+                                    "unit": {
+                                      "enum": [
+                                        "hour",
+                                        "day",
+                                        "business_day",
+                                        "week",
+                                        "month"
+                                      ],
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "unit"
+                                  ],
+                                  "type": [
+                                    "object",
+                                    "null"
+                                  ]
+                                },
+                                "display_name": {
+                                  "type": "string"
+                                },
+                                "stripe_shipping_rate_id": {
+                                  "default": "",
+                                  "type": "string"
+                                },
+                                "tax_behavior": {
+                                  "default": "unspecified",
+                                  "enum": [
+                                    "unspecified",
+                                    "inclusive",
+                                    "exclusive"
+                                  ],
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "display_name",
+                                "amount_minor"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "trial_days": {
+                            "default": 0,
+                            "description": "Free-trial length in days, at most 730. Applies only to a\n`subscription` offer.",
+                            "format": "uint32",
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "components": {
+                        "description": "The offer's priced lines; at least one.",
+                        "items": {
+                          "additionalProperties": false,
+                          "description": "One priced line of an offer, as an administrator or seller submits it.",
+                          "properties": {
+                            "amount": {
+                              "description": "How this line's price is computed. `{\"type\": \"fixed\",\n\"unit_amount_minor\": 1450}` is a fixed price of 14.50 in the offer's\ncurrency; the other `type`s price from a customer input.",
+                              "oneOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "description": "The same price every time, in integer minor units (cents).",
+                                  "properties": {
+                                    "type": {
+                                      "const": "fixed",
+                                      "type": "string"
+                                    },
+                                    "unit_amount_minor": {
+                                      "format": "int64",
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "unit_amount_minor"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "description": "`unit_amount_minor` times the number in input `input`.",
+                                  "properties": {
+                                    "input": {
+                                      "type": "string"
+                                    },
+                                    "type": {
+                                      "const": "per_unit",
+                                      "type": "string"
+                                    },
+                                    "unit_amount_minor": {
+                                      "format": "int64",
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "input",
+                                    "unit_amount_minor"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "description": "`base_amount_minor` plus `unit_amount_minor` times the number in\ninput `input`.",
+                                  "properties": {
+                                    "base_amount_minor": {
+                                      "format": "int64",
+                                      "type": "integer"
+                                    },
+                                    "input": {
+                                      "type": "string"
+                                    },
+                                    "type": {
+                                      "const": "flat_plus_per_unit",
+                                      "type": "string"
+                                    },
+                                    "unit_amount_minor": {
+                                      "format": "int64",
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "base_amount_minor",
+                                    "input",
+                                    "unit_amount_minor"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "description": "The price in `prices` keyed by the value chosen for input `input`.",
+                                  "properties": {
+                                    "input": {
+                                      "type": "string"
+                                    },
+                                    "prices": {
+                                      "additionalProperties": {
+                                        "format": "int64",
+                                        "type": "integer"
+                                      },
+                                      "type": "object"
+                                    },
+                                    "type": {
+                                      "const": "lookup",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "input",
+                                    "prices"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "description": "Each tier prices only the units of input `input` that fall inside it,\nand the tier totals are summed. Requires the offer's\n`billing_scheme: \"tiered\"`.",
+                                  "properties": {
+                                    "input": {
+                                      "type": "string"
+                                    },
+                                    "tiers": {
+                                      "items": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "flat_amount_minor": {
+                                            "default": 0,
+                                            "description": "Flat amount added once when this tier applies, in integer minor units\n(cents).",
+                                            "format": "int64",
+                                            "type": "integer"
+                                          },
+                                          "unit_amount_minor": {
+                                            "description": "Price per unit in this tier, in integer minor units (cents).",
+                                            "format": "int64",
+                                            "type": "integer"
+                                          },
+                                          "up_to": {
+                                            "default": null,
+                                            "description": "Inclusive upper bound for this tier. Only the final tier may omit it.",
+                                            "format": "uint64",
+                                            "minimum": 0,
+                                            "type": [
+                                              "integer",
+                                              "null"
+                                            ]
+                                          }
+                                        },
+                                        "required": [
+                                          "unit_amount_minor"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "type": {
+                                      "const": "graduated",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "input",
+                                    "tiers"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "description": "The one tier that the whole number in input `input` falls in prices\nevery unit. Requires the offer's `billing_scheme: \"tiered\"`.",
+                                  "properties": {
+                                    "input": {
+                                      "type": "string"
+                                    },
+                                    "tiers": {
+                                      "items": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "flat_amount_minor": {
+                                            "default": 0,
+                                            "description": "Flat amount added once when this tier applies, in integer minor units\n(cents).",
+                                            "format": "int64",
+                                            "type": "integer"
+                                          },
+                                          "unit_amount_minor": {
+                                            "description": "Price per unit in this tier, in integer minor units (cents).",
+                                            "format": "int64",
+                                            "type": "integer"
+                                          },
+                                          "up_to": {
+                                            "default": null,
+                                            "description": "Inclusive upper bound for this tier. Only the final tier may omit it.",
+                                            "format": "uint64",
+                                            "minimum": 0,
+                                            "type": [
+                                              "integer",
+                                              "null"
+                                            ]
+                                          }
+                                        },
+                                        "required": [
+                                          "unit_amount_minor"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "type": {
+                                      "const": "volume",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "input",
+                                    "tiers"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "description": "`package_amount_minor` times the number of packages of\n`units_per_package` needed to hold the units in input `input`;\n`rounding` says what a partly filled package costs.",
+                                  "properties": {
+                                    "input": {
+                                      "type": "string"
+                                    },
+                                    "package_amount_minor": {
+                                      "format": "int64",
+                                      "type": "integer"
+                                    },
+                                    "rounding": {
+                                      "default": "up",
+                                      "oneOf": [
+                                        {
+                                          "const": "up",
+                                          "description": "Charge one package for any partially used package.",
+                                          "type": "string"
+                                        },
+                                        {
+                                          "const": "exact",
+                                          "description": "Require the input to be an exact multiple of the package size.",
+                                          "type": "string"
+                                        }
+                                      ]
+                                    },
+                                    "type": {
+                                      "const": "package",
+                                      "type": "string"
+                                    },
+                                    "units_per_package": {
+                                      "format": "uint64",
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "input",
+                                    "units_per_package",
+                                    "package_amount_minor"
+                                  ],
+                                  "type": "object"
+                                }
+                              ]
+                            },
+                            "condition": {
+                              "$ref": "#/components/schemas/Condition",
+                              "default": {
+                                "op": "always"
+                              },
+                              "description": "When this line applies; `{\"op\": \"always\"}` by default."
+                            },
+                            "description": {
+                              "default": "",
+                              "type": "string"
+                            },
+                            "key": {
+                              "description": "Stable identifier for this line within the offer, e.g. `\"bag\"`.\nMust be non-empty and unique within the offer.",
+                              "type": "string"
+                            },
+                            "label": {
+                              "description": "What the buyer sees on the line, e.g. `\"250 g bag\"`.",
+                              "type": "string"
+                            },
+                            "metadata": {
+                              "additionalProperties": true,
+                              "default": {},
+                              "type": "object"
+                            },
+                            "quantity": {
+                              "default": {
+                                "type": "fixed",
+                                "value": 1
+                              },
+                              "description": "How many units of this line are charged; one by default.",
+                              "oneOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "type": {
+                                      "const": "fixed",
+                                      "type": "string"
+                                    },
+                                    "value": {
+                                      "format": "uint64",
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "value"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "input": {
+                                      "type": "string"
+                                    },
+                                    "maximum": {
+                                      "default": null,
+                                      "format": "uint64",
+                                      "minimum": 0,
+                                      "type": [
+                                        "integer",
+                                        "null"
+                                      ]
+                                    },
+                                    "minimum": {
+                                      "default": 1,
+                                      "format": "uint64",
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "type": {
+                                      "const": "from_input",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "input"
+                                  ],
+                                  "type": "object"
+                                }
+                              ]
+                            },
+                            "recurrence": {
+                              "additionalProperties": false,
+                              "default": null,
+                              "description": "A subscription line's billing interval. Leave it out for a `payment`\noffer; on a `subscription` offer its `interval` and `interval_count`\nmust equal the offer's `recurring_interval` and `interval_count`.",
+                              "properties": {
+                                "interval": {
+                                  "enum": [
+                                    "day",
+                                    "week",
+                                    "month",
+                                    "year"
+                                  ],
+                                  "type": "string"
+                                },
+                                "interval_count": {
+                                  "default": 1,
+                                  "format": "uint32",
+                                  "minimum": 0,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "interval"
+                              ],
+                              "type": [
+                                "object",
+                                "null"
+                              ]
+                            },
+                            "required": {
+                              "default": false,
+                              "type": "boolean"
+                            },
+                            "sort_order": {
+                              "default": 0,
+                              "description": "Position of this line among the offer's components, lowest first.",
+                              "format": "int32",
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "key",
+                            "label",
+                            "amount"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "currency": {
+                        "description": "Three-letter ISO 4217 currency code, e.g. `\"NZD\"`. Accepted in any\nletter case and stored and returned upper-case. Every amount in the\noffer is in this currency's minor units.",
+                        "type": "string"
+                      },
+                      "interval_count": {
+                        "default": 1,
+                        "description": "Number of `recurring_interval`s between charges; 1 by default.",
+                        "format": "uint32",
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "mode": {
+                        "description": "`payment` for a one-off purchase, `subscription` for a recurring one.",
+                        "enum": [
+                          "payment",
+                          "subscription"
+                        ],
+                        "type": "string"
+                      },
+                      "name": {
+                        "description": "Name of the offer, e.g. `\"250 g bag\"`.",
+                        "type": "string"
+                      },
+                      "pricing_model": {
+                        "description": "`fixed` requires exactly one component with a `fixed` amount;\n`components` allows any number of components and amount rules.",
+                        "enum": [
+                          "fixed",
+                          "components"
+                        ],
+                        "type": "string"
+                      },
+                      "recurring_interval": {
+                        "default": null,
+                        "description": "Billing interval of a `subscription` offer. Required for\n`subscription`, and must be left out for `payment`.",
+                        "enum": [
+                          "day",
+                          "week",
+                          "month",
+                          "year",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "tax_behavior": {
+                        "enum": [
+                          "unspecified",
+                          "inclusive",
+                          "exclusive"
+                        ],
+                        "type": "string"
+                      },
+                      "usage_type": {
+                        "enum": [
+                          "licensed",
+                          "metered"
+                        ],
+                        "type": "string"
+                      },
+                      "variables": {
+                        "default": [],
+                        "description": "Inputs the customer fills in at checkout, which amount rules and\nconditions read by `key`. Not needed for a `fixed` amount.",
+                        "items": {
+                          "additionalProperties": false,
+                          "description": "A value the customer supplies at checkout, e.g. a quantity or a size,\nthat the offer's amount rules and conditions read by `key`.",
+                          "properties": {
+                            "allowed_values": {
+                              "default": [],
+                              "description": "The choices of a `select` or `multi_select` input; required for those\nkinds.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "default_value": {
+                              "default": null
+                            },
+                            "help_text": {
+                              "default": "",
+                              "type": "string"
+                            },
+                            "key": {
+                              "description": "Name that amount rules and conditions use to read this input, e.g.\n`\"kilograms\"`. One or more ASCII letters, digits or underscores, and\nunique within the offer; an offer write with any other key is refused.",
+                              "pattern": "^[A-Za-z0-9_]+$",
+                              "type": "string"
+                            },
+                            "kind": {
+                              "description": "Kind of value the customer enters. `per_unit`, `flat_plus_per_unit`,\n`graduated`, `volume` and `package` amounts need `number` or\n`integer`; `lookup` needs `select` or `text`.",
+                              "enum": [
+                                "number",
+                                "integer",
+                                "boolean",
+                                "date",
+                                "date_time",
+                                "select",
+                                "multi_select",
+                                "text"
+                              ],
+                              "type": "string"
+                            },
+                            "label": {
+                              "description": "What the customer sees beside the input.",
+                              "type": "string"
+                            },
+                            "maximum": {
+                              "default": null,
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "maximum_length": {
+                              "default": null,
+                              "format": "uint",
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "minimum": {
+                              "default": null,
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "required": {
+                              "default": false,
+                              "description": "Whether pricing is refused when the customer leaves this input out\nand it has no `default_value`.",
+                              "type": "boolean"
+                            },
+                            "sort_order": {
+                              "default": 0,
+                              "format": "int32",
+                              "type": "integer"
+                            },
+                            "step": {
+                              "default": null,
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "visibility": {
+                              "default": "public",
+                              "enum": [
+                                "public",
+                                "hidden",
+                                "admin_only"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "key",
+                            "kind",
+                            "label"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "mode",
+                      "currency",
+                      "pricing_model",
+                      "usage_type",
+                      "billing_scheme",
+                      "tax_behavior",
+                      "components"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "product": {
+                    "description": "`POST /b/products/api/admin/products` and `POST /b/products/api/products`\nrequest body. Ownership, moderation and provider fields are set by the\nserver and cannot be supplied.",
+                    "properties": {
+                      "category": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "currency": {
+                        "description": "ISO 4217 currency, in any letter case; stored and returned\nupper-case. A seller product defaults to the platform default\ncurrency when omitted.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "description": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "fulfillment_kind": {
+                        "enum": [
+                          "none",
+                          "manual",
+                          "download",
+                          "entitlement",
+                          "webhook",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "group_id": {
+                        "description": "Group to list the product under. A seller may only use a group they\nown.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "group_template_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "image_url": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "metadata": {
+                        "additionalProperties": true,
+                        "description": "Free-form key/value metadata.",
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "product_template_id": {
+                        "description": "Product builder template. A seller product defaults to the seeded\n`default` template when omitted.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "requires": {
+                        "description": "Id of a product the buyer must already own before checkout.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "slug": {
+                        "description": "Web address of the product: lowercase letters and digits in runs\njoined by single hyphens, at most 160 characters. Empty means none.",
+                        "maxLength": 160,
+                        "pattern": "^(?:[a-z0-9]+(?:-[a-z0-9]+)*)?$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "status": {
+                        "description": "Initial publication state. Defaults to `draft`; a seller product is\nalways created as `draft` regardless of this value.",
+                        "enum": [
+                          "draft",
+                          "pending_review",
+                          "active",
+                          "archived",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "stock": {
+                        "format": "int64",
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "tags": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      },
+                      "type_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name"
+                    ],
+                    "type": "object"
+                  },
+                  "product_id": {
+                    "default": null,
+                    "description": "Id of an existing product these values will be saved to instead of a\nnew one. That product's own web address then does not count as taken.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "product"
+                ],
+                "title": "ProductCheckRequest",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "description": "Response body of the product check endpoints. Nothing is written.",
+                  "properties": {
+                    "problems": {
+                      "description": "Empty when the create endpoints would accept these values.",
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "One value of the checked product or offer that a create would refuse.",
+                        "properties": {
+                          "field": {
+                            "description": "The member of the request body the problem is about, e.g.\n`product.slug`, `offer.checkout.trial_days` or\n`offer.variables.quantity.maximum`.",
+                            "type": "string"
+                          },
+                          "message": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "message"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "review": {
+                      "additionalProperties": false,
+                      "default": null,
+                      "description": "The offer in words, when one was sent and it has no problem.",
+                      "properties": {
+                        "checkout": {
+                          "description": "What checkout asks for and applies, e.g. a shipping address, automatic\ntax or a free trial.",
+                          "type": "string"
+                        },
+                        "price_rows": {
+                          "description": "One line for each price component, e.g. `\"Team plan: 9.99 NZD every\nmonth\"`.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "terms": {
+                          "description": "How it is charged, e.g. `\"Subscription · fixed pricing · NZD ·\nevery month\"`.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "terms",
+                        "price_rows",
+                        "checkout"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "problems",
+                    "review"
+                  ],
+                  "title": "ProductCheckResponse",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Check a new product and its first offer without saving",
+        "tags": [
+          "products",
+          "admin"
+        ]
+      }
+    },
     "/b/products/api/admin/products/{id}": {
       "delete": {
         "parameters": [
@@ -16922,6 +17901,985 @@
           }
         ],
         "summary": "Create own product",
+        "tags": [
+          "products",
+          "seller"
+        ]
+      }
+    },
+    "/b/products/api/products/check": {
+      "post": {
+        "description": "Answers with the values the create endpoints would refuse, each with the field it is about, and the offer's terms in words. Writes nothing.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "description": "Request body of the product check endpoints: a product and, optionally,\nits first offer, as the create endpoints would receive them.",
+                "properties": {
+                  "offer": {
+                    "additionalProperties": false,
+                    "default": null,
+                    "description": "Request body that creates or replaces an offer: a price for a product,\nmade of one or more priced `components`.",
+                    "properties": {
+                      "billing_scheme": {
+                        "description": "Must be `tiered` when any component's amount is `graduated` or\n`volume`.",
+                        "enum": [
+                          "per_unit",
+                          "tiered"
+                        ],
+                        "type": "string"
+                      },
+                      "checkout": {
+                        "additionalProperties": false,
+                        "default": {
+                          "allow_promotion_codes": false,
+                          "allowed_shipping_countries": [],
+                          "automatic_tax": false,
+                          "collect_billing_address": false,
+                          "collect_shipping_address": false,
+                          "create_customer": false,
+                          "maximum_total_minor": null,
+                          "minimum_total_minor": null,
+                          "require_terms_consent": false,
+                          "shipping_options": [],
+                          "trial_days": 0
+                        },
+                        "description": "How checkout behaves for an offer. Every field is optional; leaving the\nwhole object out uses the defaults.",
+                        "properties": {
+                          "allow_promotion_codes": {
+                            "default": false,
+                            "type": "boolean"
+                          },
+                          "allowed_shipping_countries": {
+                            "default": [],
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "automatic_tax": {
+                            "default": false,
+                            "type": "boolean"
+                          },
+                          "collect_billing_address": {
+                            "default": false,
+                            "type": "boolean"
+                          },
+                          "collect_shipping_address": {
+                            "default": false,
+                            "type": "boolean"
+                          },
+                          "create_customer": {
+                            "default": false,
+                            "type": "boolean"
+                          },
+                          "maximum_total_minor": {
+                            "default": null,
+                            "description": "Maximum evaluated item total before provider discounts, tax, or\nshipping, in integer minor units (cents).",
+                            "format": "int64",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "minimum_total_minor": {
+                            "default": null,
+                            "description": "Minimum evaluated item total before provider discounts, tax, or\nshipping, in integer minor units (cents).",
+                            "format": "int64",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "require_terms_consent": {
+                            "default": false,
+                            "type": "boolean"
+                          },
+                          "shipping_options": {
+                            "default": [],
+                            "items": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "amount_minor": {
+                                  "format": "int64",
+                                  "type": "integer"
+                                },
+                                "delivery_estimate": {
+                                  "additionalProperties": false,
+                                  "default": null,
+                                  "properties": {
+                                    "maximum": {
+                                      "default": null,
+                                      "format": "uint32",
+                                      "minimum": 0,
+                                      "type": [
+                                        "integer",
+                                        "null"
+                                      ]
+                                    },
+                                    "minimum": {
+                                      "default": null,
+                                      "format": "uint32",
+                                      "minimum": 0,
+                                      "type": [
+                                        "integer",
+                                        "null"
+                                      ]
+                                    },
+                                    "unit": {
+                                      "enum": [
+                                        "hour",
+                                        "day",
+                                        "business_day",
+                                        "week",
+                                        "month"
+                                      ],
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "unit"
+                                  ],
+                                  "type": [
+                                    "object",
+                                    "null"
+                                  ]
+                                },
+                                "display_name": {
+                                  "type": "string"
+                                },
+                                "stripe_shipping_rate_id": {
+                                  "default": "",
+                                  "type": "string"
+                                },
+                                "tax_behavior": {
+                                  "default": "unspecified",
+                                  "enum": [
+                                    "unspecified",
+                                    "inclusive",
+                                    "exclusive"
+                                  ],
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "display_name",
+                                "amount_minor"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "trial_days": {
+                            "default": 0,
+                            "description": "Free-trial length in days, at most 730. Applies only to a\n`subscription` offer.",
+                            "format": "uint32",
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "components": {
+                        "description": "The offer's priced lines; at least one.",
+                        "items": {
+                          "additionalProperties": false,
+                          "description": "One priced line of an offer, as an administrator or seller submits it.",
+                          "properties": {
+                            "amount": {
+                              "description": "How this line's price is computed. `{\"type\": \"fixed\",\n\"unit_amount_minor\": 1450}` is a fixed price of 14.50 in the offer's\ncurrency; the other `type`s price from a customer input.",
+                              "oneOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "description": "The same price every time, in integer minor units (cents).",
+                                  "properties": {
+                                    "type": {
+                                      "const": "fixed",
+                                      "type": "string"
+                                    },
+                                    "unit_amount_minor": {
+                                      "format": "int64",
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "unit_amount_minor"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "description": "`unit_amount_minor` times the number in input `input`.",
+                                  "properties": {
+                                    "input": {
+                                      "type": "string"
+                                    },
+                                    "type": {
+                                      "const": "per_unit",
+                                      "type": "string"
+                                    },
+                                    "unit_amount_minor": {
+                                      "format": "int64",
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "input",
+                                    "unit_amount_minor"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "description": "`base_amount_minor` plus `unit_amount_minor` times the number in\ninput `input`.",
+                                  "properties": {
+                                    "base_amount_minor": {
+                                      "format": "int64",
+                                      "type": "integer"
+                                    },
+                                    "input": {
+                                      "type": "string"
+                                    },
+                                    "type": {
+                                      "const": "flat_plus_per_unit",
+                                      "type": "string"
+                                    },
+                                    "unit_amount_minor": {
+                                      "format": "int64",
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "base_amount_minor",
+                                    "input",
+                                    "unit_amount_minor"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "description": "The price in `prices` keyed by the value chosen for input `input`.",
+                                  "properties": {
+                                    "input": {
+                                      "type": "string"
+                                    },
+                                    "prices": {
+                                      "additionalProperties": {
+                                        "format": "int64",
+                                        "type": "integer"
+                                      },
+                                      "type": "object"
+                                    },
+                                    "type": {
+                                      "const": "lookup",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "input",
+                                    "prices"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "description": "Each tier prices only the units of input `input` that fall inside it,\nand the tier totals are summed. Requires the offer's\n`billing_scheme: \"tiered\"`.",
+                                  "properties": {
+                                    "input": {
+                                      "type": "string"
+                                    },
+                                    "tiers": {
+                                      "items": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "flat_amount_minor": {
+                                            "default": 0,
+                                            "description": "Flat amount added once when this tier applies, in integer minor units\n(cents).",
+                                            "format": "int64",
+                                            "type": "integer"
+                                          },
+                                          "unit_amount_minor": {
+                                            "description": "Price per unit in this tier, in integer minor units (cents).",
+                                            "format": "int64",
+                                            "type": "integer"
+                                          },
+                                          "up_to": {
+                                            "default": null,
+                                            "description": "Inclusive upper bound for this tier. Only the final tier may omit it.",
+                                            "format": "uint64",
+                                            "minimum": 0,
+                                            "type": [
+                                              "integer",
+                                              "null"
+                                            ]
+                                          }
+                                        },
+                                        "required": [
+                                          "unit_amount_minor"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "type": {
+                                      "const": "graduated",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "input",
+                                    "tiers"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "description": "The one tier that the whole number in input `input` falls in prices\nevery unit. Requires the offer's `billing_scheme: \"tiered\"`.",
+                                  "properties": {
+                                    "input": {
+                                      "type": "string"
+                                    },
+                                    "tiers": {
+                                      "items": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "flat_amount_minor": {
+                                            "default": 0,
+                                            "description": "Flat amount added once when this tier applies, in integer minor units\n(cents).",
+                                            "format": "int64",
+                                            "type": "integer"
+                                          },
+                                          "unit_amount_minor": {
+                                            "description": "Price per unit in this tier, in integer minor units (cents).",
+                                            "format": "int64",
+                                            "type": "integer"
+                                          },
+                                          "up_to": {
+                                            "default": null,
+                                            "description": "Inclusive upper bound for this tier. Only the final tier may omit it.",
+                                            "format": "uint64",
+                                            "minimum": 0,
+                                            "type": [
+                                              "integer",
+                                              "null"
+                                            ]
+                                          }
+                                        },
+                                        "required": [
+                                          "unit_amount_minor"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "type": {
+                                      "const": "volume",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "input",
+                                    "tiers"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "description": "`package_amount_minor` times the number of packages of\n`units_per_package` needed to hold the units in input `input`;\n`rounding` says what a partly filled package costs.",
+                                  "properties": {
+                                    "input": {
+                                      "type": "string"
+                                    },
+                                    "package_amount_minor": {
+                                      "format": "int64",
+                                      "type": "integer"
+                                    },
+                                    "rounding": {
+                                      "default": "up",
+                                      "oneOf": [
+                                        {
+                                          "const": "up",
+                                          "description": "Charge one package for any partially used package.",
+                                          "type": "string"
+                                        },
+                                        {
+                                          "const": "exact",
+                                          "description": "Require the input to be an exact multiple of the package size.",
+                                          "type": "string"
+                                        }
+                                      ]
+                                    },
+                                    "type": {
+                                      "const": "package",
+                                      "type": "string"
+                                    },
+                                    "units_per_package": {
+                                      "format": "uint64",
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "input",
+                                    "units_per_package",
+                                    "package_amount_minor"
+                                  ],
+                                  "type": "object"
+                                }
+                              ]
+                            },
+                            "condition": {
+                              "$ref": "#/components/schemas/Condition",
+                              "default": {
+                                "op": "always"
+                              },
+                              "description": "When this line applies; `{\"op\": \"always\"}` by default."
+                            },
+                            "description": {
+                              "default": "",
+                              "type": "string"
+                            },
+                            "key": {
+                              "description": "Stable identifier for this line within the offer, e.g. `\"bag\"`.\nMust be non-empty and unique within the offer.",
+                              "type": "string"
+                            },
+                            "label": {
+                              "description": "What the buyer sees on the line, e.g. `\"250 g bag\"`.",
+                              "type": "string"
+                            },
+                            "metadata": {
+                              "additionalProperties": true,
+                              "default": {},
+                              "type": "object"
+                            },
+                            "quantity": {
+                              "default": {
+                                "type": "fixed",
+                                "value": 1
+                              },
+                              "description": "How many units of this line are charged; one by default.",
+                              "oneOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "type": {
+                                      "const": "fixed",
+                                      "type": "string"
+                                    },
+                                    "value": {
+                                      "format": "uint64",
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "value"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "input": {
+                                      "type": "string"
+                                    },
+                                    "maximum": {
+                                      "default": null,
+                                      "format": "uint64",
+                                      "minimum": 0,
+                                      "type": [
+                                        "integer",
+                                        "null"
+                                      ]
+                                    },
+                                    "minimum": {
+                                      "default": 1,
+                                      "format": "uint64",
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "type": {
+                                      "const": "from_input",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "type",
+                                    "input"
+                                  ],
+                                  "type": "object"
+                                }
+                              ]
+                            },
+                            "recurrence": {
+                              "additionalProperties": false,
+                              "default": null,
+                              "description": "A subscription line's billing interval. Leave it out for a `payment`\noffer; on a `subscription` offer its `interval` and `interval_count`\nmust equal the offer's `recurring_interval` and `interval_count`.",
+                              "properties": {
+                                "interval": {
+                                  "enum": [
+                                    "day",
+                                    "week",
+                                    "month",
+                                    "year"
+                                  ],
+                                  "type": "string"
+                                },
+                                "interval_count": {
+                                  "default": 1,
+                                  "format": "uint32",
+                                  "minimum": 0,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "interval"
+                              ],
+                              "type": [
+                                "object",
+                                "null"
+                              ]
+                            },
+                            "required": {
+                              "default": false,
+                              "type": "boolean"
+                            },
+                            "sort_order": {
+                              "default": 0,
+                              "description": "Position of this line among the offer's components, lowest first.",
+                              "format": "int32",
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "key",
+                            "label",
+                            "amount"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "currency": {
+                        "description": "Three-letter ISO 4217 currency code, e.g. `\"NZD\"`. Accepted in any\nletter case and stored and returned upper-case. Every amount in the\noffer is in this currency's minor units.",
+                        "type": "string"
+                      },
+                      "interval_count": {
+                        "default": 1,
+                        "description": "Number of `recurring_interval`s between charges; 1 by default.",
+                        "format": "uint32",
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "mode": {
+                        "description": "`payment` for a one-off purchase, `subscription` for a recurring one.",
+                        "enum": [
+                          "payment",
+                          "subscription"
+                        ],
+                        "type": "string"
+                      },
+                      "name": {
+                        "description": "Name of the offer, e.g. `\"250 g bag\"`.",
+                        "type": "string"
+                      },
+                      "pricing_model": {
+                        "description": "`fixed` requires exactly one component with a `fixed` amount;\n`components` allows any number of components and amount rules.",
+                        "enum": [
+                          "fixed",
+                          "components"
+                        ],
+                        "type": "string"
+                      },
+                      "recurring_interval": {
+                        "default": null,
+                        "description": "Billing interval of a `subscription` offer. Required for\n`subscription`, and must be left out for `payment`.",
+                        "enum": [
+                          "day",
+                          "week",
+                          "month",
+                          "year",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "tax_behavior": {
+                        "enum": [
+                          "unspecified",
+                          "inclusive",
+                          "exclusive"
+                        ],
+                        "type": "string"
+                      },
+                      "usage_type": {
+                        "enum": [
+                          "licensed",
+                          "metered"
+                        ],
+                        "type": "string"
+                      },
+                      "variables": {
+                        "default": [],
+                        "description": "Inputs the customer fills in at checkout, which amount rules and\nconditions read by `key`. Not needed for a `fixed` amount.",
+                        "items": {
+                          "additionalProperties": false,
+                          "description": "A value the customer supplies at checkout, e.g. a quantity or a size,\nthat the offer's amount rules and conditions read by `key`.",
+                          "properties": {
+                            "allowed_values": {
+                              "default": [],
+                              "description": "The choices of a `select` or `multi_select` input; required for those\nkinds.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "default_value": {
+                              "default": null
+                            },
+                            "help_text": {
+                              "default": "",
+                              "type": "string"
+                            },
+                            "key": {
+                              "description": "Name that amount rules and conditions use to read this input, e.g.\n`\"kilograms\"`. One or more ASCII letters, digits or underscores, and\nunique within the offer; an offer write with any other key is refused.",
+                              "pattern": "^[A-Za-z0-9_]+$",
+                              "type": "string"
+                            },
+                            "kind": {
+                              "description": "Kind of value the customer enters. `per_unit`, `flat_plus_per_unit`,\n`graduated`, `volume` and `package` amounts need `number` or\n`integer`; `lookup` needs `select` or `text`.",
+                              "enum": [
+                                "number",
+                                "integer",
+                                "boolean",
+                                "date",
+                                "date_time",
+                                "select",
+                                "multi_select",
+                                "text"
+                              ],
+                              "type": "string"
+                            },
+                            "label": {
+                              "description": "What the customer sees beside the input.",
+                              "type": "string"
+                            },
+                            "maximum": {
+                              "default": null,
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "maximum_length": {
+                              "default": null,
+                              "format": "uint",
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "minimum": {
+                              "default": null,
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "required": {
+                              "default": false,
+                              "description": "Whether pricing is refused when the customer leaves this input out\nand it has no `default_value`.",
+                              "type": "boolean"
+                            },
+                            "sort_order": {
+                              "default": 0,
+                              "format": "int32",
+                              "type": "integer"
+                            },
+                            "step": {
+                              "default": null,
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "visibility": {
+                              "default": "public",
+                              "enum": [
+                                "public",
+                                "hidden",
+                                "admin_only"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "key",
+                            "kind",
+                            "label"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "mode",
+                      "currency",
+                      "pricing_model",
+                      "usage_type",
+                      "billing_scheme",
+                      "tax_behavior",
+                      "components"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "product": {
+                    "description": "`POST /b/products/api/admin/products` and `POST /b/products/api/products`\nrequest body. Ownership, moderation and provider fields are set by the\nserver and cannot be supplied.",
+                    "properties": {
+                      "category": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "currency": {
+                        "description": "ISO 4217 currency, in any letter case; stored and returned\nupper-case. A seller product defaults to the platform default\ncurrency when omitted.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "description": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "fulfillment_kind": {
+                        "enum": [
+                          "none",
+                          "manual",
+                          "download",
+                          "entitlement",
+                          "webhook",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "group_id": {
+                        "description": "Group to list the product under. A seller may only use a group they\nown.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "group_template_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "image_url": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "metadata": {
+                        "additionalProperties": true,
+                        "description": "Free-form key/value metadata.",
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "product_template_id": {
+                        "description": "Product builder template. A seller product defaults to the seeded\n`default` template when omitted.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "requires": {
+                        "description": "Id of a product the buyer must already own before checkout.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "slug": {
+                        "description": "Web address of the product: lowercase letters and digits in runs\njoined by single hyphens, at most 160 characters. Empty means none.",
+                        "maxLength": 160,
+                        "pattern": "^(?:[a-z0-9]+(?:-[a-z0-9]+)*)?$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "status": {
+                        "description": "Initial publication state. Defaults to `draft`; a seller product is\nalways created as `draft` regardless of this value.",
+                        "enum": [
+                          "draft",
+                          "pending_review",
+                          "active",
+                          "archived",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "stock": {
+                        "format": "int64",
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "tags": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      },
+                      "type_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name"
+                    ],
+                    "type": "object"
+                  },
+                  "product_id": {
+                    "default": null,
+                    "description": "Id of an existing product these values will be saved to instead of a\nnew one. That product's own web address then does not count as taken.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "product"
+                ],
+                "title": "ProductCheckRequest",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "description": "Response body of the product check endpoints. Nothing is written.",
+                  "properties": {
+                    "problems": {
+                      "description": "Empty when the create endpoints would accept these values.",
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "One value of the checked product or offer that a create would refuse.",
+                        "properties": {
+                          "field": {
+                            "description": "The member of the request body the problem is about, e.g.\n`product.slug`, `offer.checkout.trial_days` or\n`offer.variables.quantity.maximum`.",
+                            "type": "string"
+                          },
+                          "message": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "message"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "review": {
+                      "additionalProperties": false,
+                      "default": null,
+                      "description": "The offer in words, when one was sent and it has no problem.",
+                      "properties": {
+                        "checkout": {
+                          "description": "What checkout asks for and applies, e.g. a shipping address, automatic\ntax or a free trial.",
+                          "type": "string"
+                        },
+                        "price_rows": {
+                          "description": "One line for each price component, e.g. `\"Team plan: 9.99 NZD every\nmonth\"`.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "terms": {
+                          "description": "How it is charged, e.g. `\"Subscription · fixed pricing · NZD ·\nevery month\"`.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "terms",
+                        "price_rows",
+                        "checkout"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "problems",
+                    "review"
+                  ],
+                  "title": "ProductCheckResponse",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Check a new product and its first offer without saving",
         "tags": [
           "products",
           "seller"

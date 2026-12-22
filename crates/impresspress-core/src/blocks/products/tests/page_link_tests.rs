@@ -48,7 +48,7 @@ use crate::{
 /// script: `data-preview-url` is only ever POSTed, the other three are
 /// fetched (and then PATCHed/DELETEd/POSTed, each of which is also a row).
 /// The JSON keys are the page config objects the scripts read:
-/// `product_url` is fetched, `product_collection` POSTed (wizard),
+/// `product_url` is fetched, `product_collection` and `check_url` POSTed (wizard),
 /// `action_url` POSTed (seller suspend/reactivate), `refund_url` POSTed;
 /// a `null` value does not match the needle. `commercePortalRedirect(` always
 /// POSTs. `fetch(` is handled by [`fetch_targets`], which reads the method
@@ -66,6 +66,7 @@ const LINK_NEEDLES: &[(&str, &str)] = &[
     ("data-links-url=\"", "retrieve"),
     ("\"product_url\":\"", "retrieve"),
     ("\"product_collection\":\"", "create"),
+    ("\"check_url\":\"", "create"),
     ("\"action_url\":\"", "create"),
     ("\"refund_url\":\"", "create"),
     ("commercePortalRedirect('", "create"),

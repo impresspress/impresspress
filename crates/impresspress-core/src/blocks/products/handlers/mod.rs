@@ -28,6 +28,7 @@ mod group;
 mod offers;
 mod payment_links;
 mod product;
+mod product_check;
 pub(in crate::blocks::products) mod provider;
 pub(in crate::blocks::products) mod seller_policy;
 mod sellers;

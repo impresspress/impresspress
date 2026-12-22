@@ -1373,6 +1373,7 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             "blocks/products/mod.rs",
             "blocks/dev/data_snapshot.rs",
             "blocks/products/tests/offer_pricing_tests.rs",
+            "blocks/products/tests/product_check_tests.rs",
         ],
     ),
     (

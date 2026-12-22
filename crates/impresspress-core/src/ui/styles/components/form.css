@@ -314,9 +314,12 @@
 .wizard-step__number::after { content: "."; }
 .wizard-step-check { display: inline-flex; }
 .wizard-step-check svg { width: .75rem; height: .75rem; }
-/* Sticky over the scrolled steps, so opaque: in the page background it sits
-   on (the shell draws no white frame behind it any more). */
-.product-wizard-actions { position: sticky; bottom: 0; z-index: 2; display: flex; justify-content: space-between; gap: var(--space-4); flex-wrap: wrap; margin-top: var(--space-4); padding: var(--space-3) 0; border-top: 1px solid var(--border-color); background: var(--surface-2); }
+.product-wizard-review__rows { margin: var(--space-2) 0; padding-left: var(--space-5); }
+/* Sticky over the scrolled steps, so opaque, in the page background it sits
+   on. It sticks to the bottom of the screen: a sticky offset counts from
+   inside the scroller's padding, so it reaches back out over `.shell__body`'s
+   bottom inset, where the steps would otherwise show under it. */
+.product-wizard-actions { position: sticky; bottom: calc(-1 * var(--shell-inset)); z-index: 2; display: flex; justify-content: space-between; gap: var(--space-4); flex-wrap: wrap; margin-top: var(--space-4); padding: var(--space-3) 0; border-top: 1px solid var(--border-color); background: var(--surface-2); }
 .product-wizard-actions__buttons { display: flex; gap: var(--space-3); margin-left: auto; }
 /* Rows built client-side by `blocks/products/assets/products-manager.js`
  * (pricing preview, saved
@@ -345,11 +348,11 @@
 		position: absolute; width: 1px; height: 1px; overflow: hidden;
 		clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
 	}
-	.product-wizard-actions { display: grid; }
-	.product-wizard-actions > .btn { width: 100%; }
-	.product-wizard-actions__buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; margin-left: 0; }
-	.product-wizard-actions__buttons:has(#wizard-next:not([hidden])) { grid-template-columns: 1fr; }
-	.product-wizard-actions__buttons .btn { width: 100%; }
+	/* One row while the buttons fit, sharing the spare width; Back takes a
+	   row of its own only when they do not. */
+	.product-wizard-actions { gap: var(--space-2); }
+	.product-wizard-actions__buttons { flex: 1 1 auto; gap: var(--space-2); }
+	.product-wizard-actions__buttons .btn { flex: 1 1 auto; }
 }
 
 /* ===== Legal document editor (blocks/legalpages/pages.rs) =====
