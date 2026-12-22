@@ -10,8 +10,7 @@ var productWizardDirty=false;
 var productWizardReview=null;
 // The draft an unfinished save already created, and the ids of the offers it
 // wrote there. A retry carries on with them instead of making others; how they
-// stand and what they charge is the server's to say. `offerIds` is null for a
-// draft whose offers have not been looked at yet. `unansweredSlug` and
+// stand and what they charge is the server's to say. `unansweredSlug` and
 // `unansweredOffer` are the web address and the pricing of a create that got no
 // usable answer, so the server may hold one whose id never arrived.
 var productWizardDraft=productWizardNoDraft();
@@ -155,7 +154,7 @@ function productWizardOfferDraft(id,slug){
 }
 function productWizardContinueDraft(id){
   if(productWizardBusy)return;
-  productWizardDraft=Object.assign(productWizardNoDraft(),{productId:id,offerIds:null});
+  productWizardDraft=Object.assign(productWizardNoDraft(),{productId:id});
   productWizardShowDraft();return productWizardNext();
 }
 // The field a member of the check request came from, or undefined.
@@ -506,17 +505,17 @@ function wizardOfferIs(wanted,stored){
   var text=function(offer){return JSON.stringify([plain(Object.assign({},offer,{components:undefined}),own),offer.components.map(function(component){return plain(component,own)})])};
   return text(wanted)===text(stored);
 }
-// The offers of the product that this wizard wrote and nobody has archived,
-// as the server has them now. A price added on the product's page is not one.
-// An offer whose create went unanswered is known by its pricing.
+// The offers of the product that nobody has archived, as the server has them
+// now: all as `listed`, and those this wizard wrote as `written`. It wrote the
+// ones whose create it has an answer to, and one known by its pricing when a
+// create it sent went unanswered. Any other was added on the product's page.
 async function productWizardOffers(offers){
   var draft=productWizardDraft,listed=(await productWizardRequest(offers,'GET')).offers.filter(function(managed){return managed.status!=='archived'});
-  if(!draft.offerIds)draft.offerIds=listed.slice(0,1).map(function(managed){return managed.offer.id});
   if(draft.unansweredOffer){
     var arrived=listed.find(function(managed){return draft.offerIds.indexOf(managed.offer.id)===-1&&wizardOfferIs(draft.unansweredOffer,managed.offer)});
     if(arrived){draft.offerIds.push(arrived.offer.id);draft.unansweredOffer=null}
   }
-  return listed.filter(function(managed){return draft.offerIds.indexOf(managed.offer.id)!==-1});
+  return {listed:listed,written:listed.filter(function(managed){return draft.offerIds.indexOf(managed.offer.id)!==-1})};
 }
 async function productWizardCreateOffer(offers,offer){
   productWizardDraft.unansweredOffer=offer;
@@ -538,7 +537,7 @@ async function productWizardSaveOffer(offers,offer,resumed,intent){
     var now=(await productWizardRequest(offers,'GET')).offers.find(function(listed){return listed.offer.id===managed.offer.id});
     return now&&now.status;
   }};
-  var written=resumed?await productWizardOffers(offers):[];
+  var written=resumed?(await productWizardOffers(offers)).written:[];
   var current=written.find(function(managed){return managed.status==='active'&&wizardOfferIs(offer,managed.offer)});
   if(!current){
     var draft=written.find(function(managed){return managed.status==='draft'});
@@ -588,10 +587,10 @@ async function productWizardSave(intent){
   if(intent==='draft'&&status!=='draft'){
     // The product page has no way back to a draft, so neither has this: its
     // status and its offer stay as they are.
-    var active=(await productWizardOffers(offers)).filter(function(managed){return managed.status==='active'});
-    var entered=active.some(function(managed){return wizardOfferIs(offer,managed.offer)});
-    if(!entered)throw new Error(productWizardStanding(status)+' Its pricing is not the pricing entered here. Use \u201cCreate and publish\u201d to replace it, or change prices on the product\u2019s page.');
-    if(active.length>1)throw new Error(productWizardStanding(status)+' Its earlier pricing is still active beside the pricing entered here. Use \u201cCreate and publish\u201d to finish replacing it.');
+    var now=await productWizardOffers(offers),active=function(managed){return managed.status==='active'},entered=function(managed){return wizardOfferIs(offer,managed.offer)};
+    var earlier=now.written.filter(active).some(function(managed){return !entered(managed)});
+    if(!now.listed.filter(active).some(entered))throw new Error(productWizardStanding(status)+' Its pricing is not the pricing entered here. Use \u201cCreate and publish\u201d to '+(earlier?'replace it':'add the pricing entered here')+', or change prices on the product\u2019s page.');
+    if(earlier)throw new Error(productWizardStanding(status)+' Its earlier pricing is still active beside the pricing entered here. Use \u201cCreate and publish\u201d to finish replacing it.');
     return page+'?already='+encodeURIComponent(status);
   }
   await productWizardSaveOffer(offers,offer,resumed,intent);

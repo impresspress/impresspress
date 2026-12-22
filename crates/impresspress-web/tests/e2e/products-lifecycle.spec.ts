@@ -881,6 +881,68 @@ test.describe("products complete browser lifecycles", () => {
     expect(api.standing()).toEqual(["by_hand active 100", "offer_3 active 5900"]);
   });
 
+  /**
+   * The wizard on its review step at 49.00, carrying on with a draft whose
+   * create answer was lost and which was given a 10.00 price on its own page.
+   */
+  async function continueADraftWithAPrice(page: Page, status: "draft" | "active") {
+    let lost = false;
+    const api = await mockProductApi(page, (_route, call) => call === "POST " && !lost && (lost = true) && "lost");
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    await completeWizard(page, "Field guide PDF", "49.00");
+    await page.getByRole("button", { name: "Create and publish" }).click();
+    await expect(page.getByRole("alert")).toContainText("The server did not answer.");
+    const definition = {
+      name: "By hand",
+      components: [{ key: "price", label: "By hand", amount: { type: "fixed", unit_amount_minor: 1000 } }],
+    };
+    api.offers.push({ status, offer: storedOffer("by_hand", definition) });
+    await page.getByRole("button", { name: "Create and publish" }).click();
+    await page.getByRole("button", { name: "Continue with that draft" }).click();
+    for (const step of [3, 4]) {
+      await expect(page.locator(`[data-wizard-step="${step}"]`)).toBeVisible();
+      await page.getByRole("button", { name: "Continue" }).click();
+    }
+    await expect(page.getByRole("button", { name: "Save draft" })).toBeVisible();
+    return api;
+  }
+
+  for (const status of ["draft", "active"] as const) {
+    for (const [button, end, own] of [
+      ["Create and publish", "created=active", "offer_2 active 4900"],
+      ["Save draft", "created=draft", "offer_2 draft 4900"],
+    ]) {
+      test(`"${button}" on a continued draft leaves its ${status} price alone`, async ({ page }) => {
+        const api = await continueADraftWithAPrice(page, status);
+        const byHand = structuredClone(api.offers[0]);
+        await page.getByRole("button", { name: button }).click();
+        await expect(page).toHaveURL(new RegExp(`/product_1\\?${end}$`));
+        expect(api.offers[0]).toEqual(byHand);
+        expect(api.standing()).toEqual([`by_hand ${status} 1000`, own]);
+        expect(api.calls.filter((call) => call.includes("by_hand"))).toEqual([]);
+      });
+    }
+  }
+
+  test("\"Save draft\" on a continued draft published by hand says what is on sale", async ({ page }) => {
+    const api = await continueADraftWithAPrice(page, "active");
+    api.status = "active";
+    await page.getByRole("button", { name: "Save draft" }).click();
+    await expect(page.getByRole("alert")).toContainText(
+      "Its pricing is not the pricing entered here. Use “Create and publish” to add the pricing entered here",
+    );
+    await reprice(page, "10.00");
+    // The same pricing as the price added by hand, in every respect.
+    const offered = page.waitForRequest((request) => request.url().endsWith("/check") && request.postDataJSON().offer?.checkout.trial_days === 0);
+    await page.getByRole("button", { name: "Save draft" }).click();
+    const { offer } = (await offered).postDataJSON();
+    await expect(page.getByRole("alert")).toContainText("Its pricing is not");
+    api.offers[0].offer = storedOffer("by_hand", offer);
+    await page.getByRole("button", { name: "Save draft" }).click();
+    await expect(page).toHaveURL(/already=active$/);
+    expect(api.standing()).toEqual(["by_hand active 1000"]);
+  });
+
   test("a restored form is held to the limit of the unit it shows", async ({ page }) => {
     let offer: any;
     await page.route(`${adminOrigin}/**`, (route) => {
