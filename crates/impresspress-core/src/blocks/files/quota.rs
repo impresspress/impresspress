@@ -74,24 +74,39 @@ pub async fn get_user_usage(
 /// storage delete per blob it names; a small batch keeps the cost of one
 /// upload bounded (Workers cap subrequests per invocation), and the next
 /// upload takes the next batch.
-const STALE_SWEEP_BATCH: u32 = 10;
+const STALE_SWEEP_BATCH: usize = 10;
 
-/// Sweep the given user's `pending`-status object rows older than
-/// [`repo::objects::PENDING_RESERVATION_TTL_SECONDS`], and the blobs they
-/// name. A row is claimed `pending` before the actual storage upload, and
+/// How many of the user's stale reservations one sweep reads, oldest first, to
+/// find [`STALE_SWEEP_BATCH`] to reclaim. Larger, because the ones it leaves
+/// stay in the list, and would otherwise soon be all it reads.
+const STALE_SWEEP_READ: u32 = 100;
+
+/// Delete the given user's first uploads that never completed: the
+/// `pending`-status object rows older than
+/// [`repo::objects::PENDING_RESERVATION_TTL_SECONDS`] that hold no object
+/// ([`repo::objects::StoredRow::is_unfinished_first_upload`]), and the blobs
+/// they name. A row is claimed `pending` before the actual storage upload, and
 /// counts against its uploader's caps from then on
 /// ([`repo::objects::reserve_upload`]); two failures can leave one behind: the upload errored
 /// AND `release_reservation` errored too, or the upload succeeded but
-/// `mark_complete` could not record it. Either way the row would otherwise
+/// `mark_complete` could not record it. A first upload's row would otherwise
 /// inflate that user's quota usage forever. Calling this best-effort on each
-/// new upload keeps the table self-healing without a separate cron.
+/// new upload clears them without a separate cron.
 ///
-/// Until it is swept, such a row also holds the key. `reserve_upload` cannot
-/// tell it from an upload still in flight, so an upload of that key is
+/// The same failures of an upload that was REPLACING an object leave a row
+/// that still serves that object. The sweep leaves it: deleting it would
+/// delete a file nobody asked to delete, and its share links with it. What
+/// that costs is that the row goes on counting at the failed upload's size,
+/// against the failed upload's uploader, until the key is uploaded again
+/// (`reserve_upload` takes the row over, id and links included) or the object
+/// is deleted. The failed upload's own blob, if it was stored, is deleted
+/// then too.
+///
+/// Either kind of row also holds the key until it is stale. `reserve_upload`
+/// cannot tell it from an upload still in flight, so an upload of that key is
 /// refused until the row passes the TTL — for the row's own uploader with
 /// `ReserveError::HeldByOwnEarlierUpload`, which names when the reservation
-/// began, rather than as someone else's upload. The uploader's next upload
-/// after that sweeps the row first and claims the key afresh.
+/// began, rather than as someone else's upload.
 ///
 /// Each row is deleted only while it is as it was listed
 /// ([`repo::objects::delete_if_unchanged`]), and only then are its blobs
@@ -100,7 +115,7 @@ const STALE_SWEEP_BATCH: u32 = 10;
 /// over meanwhile keeps its own. A blob whose delete fails is logged and left.
 pub async fn sweep_stale_pending(ctx: &dyn Context, user_id: &str) {
     let cutoff = repo::objects::pending_reservation_cutoff();
-    let stale = match repo::objects::list_stale_pending(ctx, user_id, &cutoff, STALE_SWEEP_BATCH)
+    let stale = match repo::objects::list_stale_pending(ctx, user_id, &cutoff, STALE_SWEEP_READ)
         .await
     {
         Ok(rows) => rows,
@@ -109,7 +124,11 @@ pub async fn sweep_stale_pending(ctx: &dyn Context, user_id: &str) {
             return;
         }
     };
-    for row in stale {
+    let abandoned = stale
+        .into_iter()
+        .filter(repo::objects::StoredRow::is_unfinished_first_upload)
+        .take(STALE_SWEEP_BATCH);
+    for row in abandoned {
         match repo::objects::delete_if_unchanged(ctx, &row).await {
             Ok(true) => {
                 super::storage::delete_blobs(ctx, &row.row.bucket, &row.blobs()).await;

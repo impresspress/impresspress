@@ -124,6 +124,11 @@ mod test_helpers {
             self.refused.lock().unwrap().insert(op);
         }
 
+        /// Undo [`Self::refuse`] for `op`.
+        pub(super) fn allow(&self, op: &'static str) {
+            self.refused.lock().unwrap().remove(op);
+        }
+
         /// Every blob key stored in the files block's `bucket`, sorted — what
         /// a test asserts to show that an upload left nothing behind, or
         /// exactly one blob. The storage shim namespaces the folder under the

@@ -30,6 +30,14 @@ nothing and the Shares pages list it as "File deleted" until someone removes
 it. Uploading a new version over a file is not a delete: its links keep working
 and serve the new version.
 
+Nor is an upload over a file that failed and could not be cleaned up. The
+sweep of abandoned uploads used to delete such a file, an hour later, with the
+version it still served. It now deletes only first uploads that never
+completed. A file whose replacement failed keeps serving its old version, and
+its links work, until it is uploaded again or deleted. Until then it counts
+towards the quota at the failed upload's size. If that next upload fails too,
+the old version can still be lost.
+
 A link whose file exists, but whose bytes are missing or whose store is not
 answering, answers 503 and is kept, where it answered 404. A read that storage
 refuses is a 403 or a 429.
@@ -65,8 +73,9 @@ where no other route has the address, so consider moving its files to a bucket
 with another name.
 
 An upload whose key ends in `/` or has an empty folder name (`a//b.txt`) is
-refused with a 400. An object already stored under such a key is still read and
-deleted through the API.
+refused with a 400. An object already stored under a key that ends in `/` is
+still read and deleted through the API. One with an empty folder name can only
+be deleted: storage refuses to read such a path.
 
 ### Pages: which addresses answer JSON to a browser
 

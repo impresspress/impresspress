@@ -367,13 +367,11 @@ pub(in crate::blocks::files) async fn handle_upload_object(
     match store::put(ctx, bucket, &reservation.blob_key, &content, &content_type).await {
         Ok(()) => {
             // The row is what charges quota and what the object listings read,
-            // so an upload that cannot be recorded is not an upload. Left as
-            // `pending` it is swept within the hour, and answering
-            // `uploaded: true` anyway is how a stored object came to be
-            // charged to nobody. Report it instead: the blob is in place, but
-            // the row stays `pending`, so the key stays held — a retry by this
-            // user is told so (`ReserveError::HeldByOwnEarlierUpload`) — until
-            // `sweep_stale_pending` clears it and a retry can claim it.
+            // so an upload that cannot be recorded is not an upload, and is
+            // reported as one that failed. The blob is in place, but the row
+            // stays `pending`, so the key stays held — a retry by this user is
+            // told so (`ReserveError::HeldByOwnEarlierUpload`) — until the
+            // reservation is stale and a retry can claim the key.
             match repo::objects::mark_complete(ctx, &reservation).await {
                 // The row names this upload's blob now, so the blobs it
                 // superseded are named by nothing.
@@ -403,8 +401,8 @@ pub(in crate::blocks::files) async fn handle_upload_object(
                 }
                 // The bytes are stored under this reservation's blob key and
                 // nothing is recorded. While the row still carries this
-                // reservation, the pending sweep reclaims that blob with the
-                // row (`StoredRow::blobs`). If another upload has taken the
+                // reservation, that blob goes with the row or with the key's
+                // next upload (`StoredRow::blobs`). If another upload has taken the
                 // row meanwhile, no row will ever name the blob and the sweep
                 // cannot find it — finding it would mean listing storage for
                 // blobs no row names — so it is logged here, with its key.
@@ -530,7 +528,7 @@ pub(in crate::blocks::files) async fn handle_delete_object(
 mod integration_tests {
     use super::{
         super::test_helpers::{
-            ctx_with_storage, ctx_with_storage_handle, seed_bucket, seed_object_row,
+            ctx_with_storage, ctx_with_storage_handle, seed_bucket, seed_object_row, MemStorage,
         },
         *,
     };
@@ -2317,7 +2315,7 @@ mod integration_tests {
         assert_eq!(
             status,
             ObjectStatus::Complete,
-            "the surviving object must not be left `pending` for the sweep to delete",
+            "the surviving object must not be left `pending`",
         );
         let (bytes, _) = stored_object(&ctx, "assets", "notes.txt")
             .await
@@ -3184,6 +3182,166 @@ mod integration_tests {
         let blobs = storage.blob_keys("assets");
         assert_eq!(blobs.len(), 1, "and so are its bytes: {blobs:?}");
         assert!(blobs[0].ends_with("next.txt"), "{blobs:?}");
+    }
+
+    /// `assets/report.pdf` with alice's version one stored and shared, and a
+    /// replacement of hers that failed and left its reservation behind, by now
+    /// stale. `put_fails` says how it failed: its bytes could not be stored and
+    /// the row could not be put back, or they were stored and the row could not
+    /// be recorded. Answers the row's id and the share's.
+    async fn an_abandoned_replacement_of_a_shared_file(
+        ctx: &TestContext,
+        storage: &MemStorage,
+        put_fails: bool,
+    ) -> (String, String) {
+        seed_bucket(ctx, "assets", "alice").await;
+        let stored = alice_uploads_bytes(ctx, "report.pdf", b"version one").await;
+        assert_eq!(crate::test_support::output_http_status(stored).await, 200);
+        let share_id = share(ctx, "assets", "report.pdf", "alice").await;
+
+        // The one op both `mark_complete` and putting the old row back issue.
+        let failing = FailingDbOpContext::new(
+            ctx.clone(),
+            vec![("database.update_where_count", repo::objects::TABLE)],
+        );
+        if put_fails {
+            storage.refuse("put");
+        }
+        let failed = alice_uploads_bytes(&failing, "report.pdf", b"never recorded").await;
+        assert_eq!(crate::test_support::output_http_status(failed).await, 500);
+        storage.allow("put");
+
+        let stale = (chrono::Utc::now()
+            - chrono::Duration::seconds(2 * repo::objects::PENDING_RESERVATION_TTL_SECONDS))
+        .to_rfc3339();
+        repo::objects::backdate_upload(ctx, "assets", "report.pdf", &stale)
+            .await
+            .expect("age the reservation");
+        let row = repo::objects::find_by_bucket_key(ctx, "assets", "report.pdf")
+            .await
+            .expect("lookup")
+            .expect("the row");
+        assert_eq!(row.status, ObjectStatus::Pending);
+        (row.id, share_id)
+    }
+
+    async fn alice_uploads_bytes(ctx: &dyn Context, key: &str, bytes: &[u8]) -> OutputStream {
+        handle_upload_object(
+            ctx,
+            &upload_msg("assets", key, "text/plain"),
+            InputStream::from_bytes(bytes.to_vec()),
+        )
+        .await
+    }
+
+    /// What a visitor gets from the link [`share`] makes.
+    async fn open_the_link(ctx: &TestContext) -> Vec<u8> {
+        use wafer_run::Block;
+        let msg = crate::test_support::anon_msg("retrieve", "/b/storage/direct/tok");
+        let out = crate::blocks::files::FilesBlock::new()
+            .handle(ctx, msg, InputStream::empty())
+            .await;
+        download_body(out).await
+    }
+
+    /// A replacement that failed for good is not a delete. Whichever way it
+    /// failed, the pending sweep leaves the file: its link serves the old
+    /// version until a retry succeeds and the new one from then on, through the
+    /// same row and the same share.
+    #[tokio::test]
+    async fn a_failed_replacement_keeps_the_file_and_its_links_past_the_sweep() {
+        for put_fails in [false, true] {
+            let (ctx, storage) = ctx_with_storage_handle().await;
+            let (object_id, share_id) =
+                an_abandoned_replacement_of_a_shared_file(&ctx, &storage, put_fails).await;
+
+            // Alice's upload of another file sweeps her stale reservations.
+            let other = alice_uploads(&ctx, "assets", "other.txt").await;
+            assert_eq!(crate::test_support::output_http_status(other).await, 200);
+            assert_eq!(
+                open_the_link(&ctx).await,
+                b"version one",
+                "put_fails: {put_fails}"
+            );
+
+            let retry = alice_uploads_bytes(&ctx, "report.pdf", b"version two").await;
+            assert_eq!(crate::test_support::output_http_status(retry).await, 200);
+            assert_eq!(
+                open_the_link(&ctx).await,
+                b"version two",
+                "put_fails: {put_fails}"
+            );
+            let row = repo::objects::find_by_bucket_key(&ctx, "assets", "report.pdf")
+                .await
+                .expect("lookup")
+                .expect("the row");
+            assert_eq!((row.id, row.status), (object_id, ObjectStatus::Complete));
+            repo::shares::find_by_id(&ctx, &share_id)
+                .await
+                .expect("the same share");
+            assert_eq!(
+                storage.blob_keys("assets").len(),
+                2,
+                "one blob a file: {:?}",
+                storage.blob_keys("assets")
+            );
+        }
+    }
+
+    /// The owner can delete a file whose replacement never completed; its
+    /// blobs, the failed upload's included, and its links go with it.
+    #[tokio::test]
+    async fn a_file_whose_replacement_failed_can_be_deleted() {
+        let (ctx, storage) = ctx_with_storage_handle().await;
+        let (_, share_id) = an_abandoned_replacement_of_a_shared_file(&ctx, &storage, false).await;
+
+        let out = handle_delete_object(&ctx, &delete_msg("assets", "report.pdf")).await;
+
+        assert_eq!(output_json(out).await["deleted"], serde_json::json!(true));
+        assert!(storage.blob_keys("assets").is_empty());
+        assert!(repo::shares::find_by_id(&ctx, &share_id).await.is_err());
+    }
+
+    /// Replacements the sweep leaves do not use up what one sweep reclaims: an
+    /// abandoned first upload behind more of them than that is still swept,
+    /// and nothing else is.
+    #[tokio::test]
+    async fn abandoned_replacements_do_not_shield_an_abandoned_first_upload() {
+        let (ctx, storage) = ctx_with_storage_handle().await;
+        seed_bucket(&ctx, "assets", "alice").await;
+        let failing = FailingDbOpContext::new(
+            ctx.clone(),
+            vec![("database.update_where_count", repo::objects::TABLE)],
+        );
+        let kept: Vec<String> = (10..22).map(|n| format!("kept-{n}.txt")).collect();
+        for key in &kept {
+            alice_uploads(&ctx, "assets", key).await;
+            alice_uploads_as(&failing, "assets", key).await;
+            repo::objects::backdate_upload(&ctx, "assets", key, "2026-01-01T00:00:00Z")
+                .await
+                .expect("age the replacement");
+        }
+        alice_uploads_as(&failing, "assets", "first.txt").await;
+        repo::objects::backdate_upload(&ctx, "assets", "first.txt", "2026-01-02T00:00:00Z")
+            .await
+            .expect("age the first upload");
+
+        crate::blocks::files::quota::sweep_stale_pending(&ctx, "alice").await;
+
+        let mut keys: Vec<String> = repo::objects::list_all(&ctx)
+            .await
+            .expect("rows")
+            .into_iter()
+            .map(|row| row.key)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, kept);
+        let blobs = storage.blob_keys("assets");
+        assert!(
+            !blobs.iter().any(|blob| blob.ends_with("first.txt")),
+            "{blobs:?}"
+        );
+        assert_eq!(blobs.len(), 2 * kept.len(), "{blobs:?}");
     }
 
     /// A context on which another upload re-claims the key's row just before
