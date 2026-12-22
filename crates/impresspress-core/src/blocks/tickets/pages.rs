@@ -264,7 +264,9 @@ pub async fn settings(ctx: &dyn Context, msg: &Message) -> OutputStream {
             )
             .action(Action::secondary(
                 "Edit in variables",
-                ActionTarget::Link("/b/admin/settings/variables"),
+                ActionTarget::Link(&crate::blocks::admin::variables_search_href(
+                    super::config::KEY_PREFIX,
+                )),
             ))
             .flush()
             .render())

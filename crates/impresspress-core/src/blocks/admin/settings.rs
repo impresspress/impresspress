@@ -242,7 +242,7 @@ pub(super) async fn handle_set(
                 data: data.into_iter().collect(),
             })
         }
-        Err(out) => out,
+        Err(refusal) => refusal.into_response(),
     }
 }
 

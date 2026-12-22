@@ -193,7 +193,7 @@ async fn render_document(
         ),
         (
             "Variables".to_string(),
-            "/b/admin/settings/variables".to_string(),
+            variables::VARIABLES_PATH.to_string(),
             active == "variables",
         ),
         (

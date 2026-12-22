@@ -41,6 +41,7 @@ pub mod masked_config;
 pub mod migrations;
 mod ops;
 mod pages;
+pub(crate) use pages::variables::variables_search_href;
 mod settings;
 mod users;
 

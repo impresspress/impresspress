@@ -663,50 +663,56 @@ fn check_writable_key(key: &str) -> Result<(), String> {
     crate::config_vars::check_variable_key(key)
 }
 
-/// Why [`create_variable`] refused, kept apart by FIELD so each surface can
-/// answer in its own shape: the JSON API with the status
-/// ([`CreateRefusal::into_response`]), the Add variable modal with the
-/// sentence under the field it is about.
-pub(super) enum CreateRefusal {
+/// Why [`create_variable`] or [`update_variable`] refused, kept apart by FIELD
+/// so each surface can answer in its own shape: the JSON API with the status
+/// ([`VariableRefusal::into_response`]), the Add and Edit variable modals with
+/// the sentence under the field it is about.
+pub(super) enum VariableRefusal {
     /// The key is missing, malformed or runtime-owned: a 400.
     Key(String),
     /// A variable with this key is already stored: a 409.
     KeyTaken(String),
     /// The value is refused for this key: a 400.
     Value(String),
+    /// The key may not be un-marked as sensitive: a 400.
+    Flag(String),
     /// A failure the request cannot fix (the database could not be read or
     /// written), already classified.
     Failed(OutputStream),
 }
 
-/// The Add variable field a [`CreateRefusal`] is about.
+/// The variable form field a [`VariableRefusal`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CreateField {
+pub(super) enum VariableField {
     Key,
     Value,
 }
 
-impl CreateRefusal {
+impl VariableRefusal {
     fn taken(key: &str) -> TakenKey<'_> {
         TakenKey::new("variable", "key", key)
     }
 
     /// The field this refusal is about and the sentence to show under it —
     /// the same sentence the API's 400 or 409 carries. `None` for a failure
-    /// no field caused.
-    pub(super) fn field_error(&self) -> Option<(CreateField, String)> {
+    /// no field caused, and for [`Self::Flag`]: the edit form locks the control
+    /// for a key that must stay sensitive, so only a request that skipped the
+    /// form meets that one.
+    pub(super) fn field_error(&self) -> Option<(VariableField, String)> {
         match self {
-            Self::Key(message) => Some((CreateField::Key, message.clone())),
-            Self::KeyTaken(key) => Some((CreateField::Key, Self::taken(key).conflict_message())),
-            Self::Value(message) => Some((CreateField::Value, message.clone())),
-            Self::Failed(_) => None,
+            Self::Key(message) => Some((VariableField::Key, message.clone())),
+            Self::KeyTaken(key) => Some((VariableField::Key, Self::taken(key).conflict_message())),
+            Self::Value(message) => Some((VariableField::Value, message.clone())),
+            Self::Flag(_) | Self::Failed(_) => None,
         }
     }
 
     /// The refusal as the API answers it.
     pub(super) fn into_response(self) -> OutputStream {
         match self {
-            Self::Key(message) | Self::Value(message) => err_bad_request(&message),
+            Self::Key(message) | Self::Value(message) | Self::Flag(message) => {
+                err_bad_request(&message)
+            }
             Self::KeyTaken(key) => Self::taken(&key).conflict(),
             Self::Failed(out) => out,
         }
@@ -1063,7 +1069,7 @@ pub(super) async fn delete_variable(
 /// Create a config variable, writing an audit-log row. Validates the value
 /// with [`validate_config_value`] (SSRF for `_URL` keys, bounded lifetimes).
 /// `key` must pass [`check_writable_key`]: well-formed and namespaced, and not
-/// a key the runtime owns. Every refusal is a [`CreateRefusal`] naming the
+/// a key the runtime owns. Every refusal is a [`VariableRefusal`] naming the
 /// field it is about.
 ///
 /// `value` must also be non-empty for a key something MASKS — judged on the
@@ -1078,8 +1084,8 @@ pub(super) async fn create_variable(
     name: Option<&str>,
     description: Option<&str>,
     sensitive: bool,
-) -> Result<VariableRow, CreateRefusal> {
-    check_writable_key(key).map_err(CreateRefusal::Key)?;
+) -> Result<VariableRow, VariableRefusal> {
+    check_writable_key(key).map_err(VariableRefusal::Key)?;
     let admin_id = msg.user_id().to_string();
 
     // A key something MASKS may not be created holding nothing. This path had
@@ -1103,14 +1109,14 @@ pub(super) async fn create_variable(
         && !is_clearable_provisioning_credential(ctx, key).await
         && is_sensitive_key(key, 0)
     {
-        return Err(CreateRefusal::Value(format!(
+        return Err(VariableRefusal::Value(format!(
             "Cannot create {key} with an empty value"
         )));
     }
 
     // The per-key value rule (URL/SSRF, bounded lifetimes) on both surfaces.
     if let Err(e) = validate_config_value(key, value) {
-        return Err(CreateRefusal::Value(format!(
+        return Err(VariableRefusal::Value(format!(
             "Invalid value for {key}: {e}"
         )));
     }
@@ -1129,9 +1135,9 @@ pub(super) async fn create_variable(
         Ok(row) => row,
         // `variables.key` is UNIQUE: creating a key that is already stored is a
         // 409, not a 500. See [`crate::blocks::crud::taken_key_or`].
-        Err(e) if is_duplicate_key(&e) => return Err(CreateRefusal::KeyTaken(key.to_string())),
+        Err(e) if is_duplicate_key(&e) => return Err(VariableRefusal::KeyTaken(key.to_string())),
         Err(e) => {
-            return Err(CreateRefusal::Failed(db_error_internal(
+            return Err(VariableRefusal::Failed(db_error_internal(
                 e,
                 "Database error",
             )))
@@ -1199,14 +1205,15 @@ async fn stored_sensitive_flag(ctx: &dyn Context, key: &str) -> Result<i64, Outp
 /// value the caller means — see [`is_masked_submission`]. Both surfaces route
 /// their writes through here, so neither can store `"********"` over a secret.
 ///
-/// Returns the upserted row.
+/// Returns the upserted row. Every refusal is a [`VariableRefusal`] naming the
+/// field it is about.
 pub(super) async fn update_variable(
     ctx: &dyn Context,
     msg: &Message,
     key: &str,
     update: VariableUpdate<'_>,
-) -> Result<VariableRow, OutputStream> {
-    check_writable_key(key).map_err(|message| err_bad_request(&message))?;
+) -> Result<VariableRow, VariableRefusal> {
+    check_writable_key(key).map_err(VariableRefusal::Key)?;
     let admin_id = msg.user_id().to_string();
 
     if let Some(value) = update.value {
@@ -1224,9 +1231,11 @@ pub(super) async fn update_variable(
         // predicate only so that an ordinary write never pays for that read;
         // the predicate is still what decides.
         if value == MASKED_VALUE {
-            let stored_flag = stored_sensitive_flag(ctx, key).await?;
+            let stored_flag = stored_sensitive_flag(ctx, key)
+                .await
+                .map_err(VariableRefusal::Failed)?;
             if is_masked_submission(key, stored_flag, value) {
-                return Err(err_bad_request(&format!(
+                return Err(VariableRefusal::Value(format!(
                     "{MASKED_VALUE} is the mask {key} reads back as, not its value: storing \
                      it would destroy the secret. Send the real value to change it, or leave \
                      the value out of the request to keep the stored one."
@@ -1274,19 +1283,26 @@ pub(super) async fn update_variable(
         // JSON API was typed by a caller that had something else to say.
         if value.is_empty()
             && !is_clearable_provisioning_credential(ctx, key).await
-            && is_sensitive_key(key, stored_sensitive_flag(ctx, key).await?)
+            && is_sensitive_key(
+                key,
+                stored_sensitive_flag(ctx, key)
+                    .await
+                    .map_err(VariableRefusal::Failed)?,
+            )
         {
-            return Err(err_bad_request(&format!(
+            return Err(VariableRefusal::Value(format!(
                 "Cannot set {key} to an empty value"
             )));
         }
         // The per-key value rule (URL/SSRF, bounded lifetimes) on both surfaces.
         if let Err(e) = validate_config_value(key, value) {
-            return Err(err_bad_request(&format!("Invalid value for {key}: {e}")));
+            return Err(VariableRefusal::Value(format!(
+                "Invalid value for {key}: {e}"
+            )));
         }
     } else if variables::get_by_key(ctx, key)
         .await
-        .map_err(|e| db_error_internal(e, "Database error"))?
+        .map_err(|e| VariableRefusal::Failed(db_error_internal(e, "Database error")))?
         .is_none()
     {
         // No value supplied AND no row stored. This function upserts, so the
@@ -1303,9 +1319,8 @@ pub(super) async fn update_variable(
         // other fields of a variable that exists" and "bring a variable into
         // existence" are different requests, and only the second needs a value
         // — so the second is the one that has to supply it.
-        return Err(err_bad_request(&format!(
-            "Cannot create {key} without a value: a request that changes only other fields \
-             updates a variable that already exists, it does not create one."
+        return Err(VariableRefusal::Value(format!(
+            "{key} has no stored value yet, so a value is required to save it."
         )));
     }
 
@@ -1332,7 +1347,7 @@ pub(super) async fn update_variable(
     // `_SECRET`/`_KEY` suffix, so accepting it would report success for a
     // change the next write or boot reverses.
     if update.sensitive == Some(false) && crate::config_vars::is_sensitive_for_storage(key) {
-        return Err(err_bad_request(&format!(
+        return Err(VariableRefusal::Flag(format!(
             "Cannot un-mark {key} as sensitive: its declaration (or its \
              _SECRET/_KEY suffix) requires it"
         )));
@@ -1350,7 +1365,12 @@ pub(super) async fn update_variable(
         // own table and no row of the caller's, so a `NotFound` is a 500 — but a WRAP
         // refusal is a 403 and a quota a 429, and forwarding those as 500 is
         // the drift `tests/error_door.rs` exists to stop.
-        Err(e) => return Err(db_error_internal(e, "Database error")),
+        Err(e) => {
+            return Err(VariableRefusal::Failed(db_error_internal(
+                e,
+                "Database error",
+            )))
+        }
     };
 
     audit_log(
@@ -1403,7 +1423,20 @@ mod tests {
     ) -> Result<VariableRow, OutputStream> {
         super::create_variable(ctx, msg, key, value, name, description, sensitive)
             .await
-            .map_err(CreateRefusal::into_response)
+            .map_err(VariableRefusal::into_response)
+    }
+
+    /// [`super::update_variable`] answered as the JSON API answers it, like
+    /// [`create_variable`] above. Shadows the glob import.
+    async fn update_variable(
+        ctx: &dyn Context,
+        msg: &Message,
+        key: &str,
+        update: VariableUpdate<'_>,
+    ) -> Result<VariableRow, OutputStream> {
+        super::update_variable(ctx, msg, key, update)
+            .await
+            .map_err(VariableRefusal::into_response)
     }
 
     /// Set up a context with the admin schema (variables, roles, audit_logs).
@@ -1465,7 +1498,7 @@ mod tests {
     }
 
     /// Neither writer stores a key the naming rule refuses: create answers
-    /// [`CreateRefusal::Key`], and an update — which upserts, so it is a
+    /// [`VariableRefusal::Key`], and an update — which upserts, so it is a
     /// create path too — answers a 400.
     #[tokio::test]
     async fn neither_writer_stores_a_malformed_key() {
@@ -1473,7 +1506,7 @@ mod tests {
         let msg = admin_msg("create", "/admin/settings");
         for key in ["bad key!", "MY_SETTING", "WAFER_RUN_SHARED__lower"] {
             match super::create_variable(&ctx, &msg, key, "v", None, None, false).await {
-                Err(CreateRefusal::Key(message)) => assert!(
+                Err(VariableRefusal::Key(message)) => assert!(
                     message.contains(crate::config_vars::VARIABLE_KEY_FORMAT),
                     "{key}: {message}"
                 ),

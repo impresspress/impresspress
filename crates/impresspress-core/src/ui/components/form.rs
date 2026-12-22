@@ -146,6 +146,9 @@ pub struct FilterInput<'a> {
     pub placeholder: &'a str,
     /// The id of the region the filter narrows (`aria-controls`).
     pub controls: &'a str,
+    /// What the box opens holding, `""` for an empty one. The page's script
+    /// applies it as the page loads.
+    pub value: &'a str,
 }
 
 impl FilterInput<'_> {
@@ -157,6 +160,7 @@ impl FilterInput<'_> {
                 placeholder=(self.placeholder)
                 aria-label=(self.label)
                 aria-controls=(self.controls)
+                value=[(!self.value.is_empty()).then_some(self.value)]
                 autocomplete="off"
                 spellcheck="false";
         })
@@ -262,6 +266,7 @@ mod tests {
             label: "Search variables",
             placeholder: "Search by key",
             controls: "variables-content",
+            value: "",
         }
         .render()
         .into_string();

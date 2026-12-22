@@ -110,6 +110,7 @@ fn left_pane(tables: &[TableSummary], selected: Option<&str>, tab: Tab) -> Marku
                 label: "Filter tables",
                 placeholder: "Filter tables…",
                 controls: "db-table-groups",
+                value: "",
             }
             .render())
             div #db-table-groups .db-table-groups {
