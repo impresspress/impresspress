@@ -214,7 +214,7 @@
             "name": "assignee_id",
             "required": false,
             "schema": {
-              "description": "Exact-match filter on the assignee's account id, or `\"unassigned\"` for\ntickets with no assignee.",
+              "description": "Exact-match filter on the assignee's account id. `\"unassigned\"` selects\ntickets with no assignee, and `\"not-administrator\"` those whose\nassignee is not an active administrator: someone who has left, or an\nid no account has.",
               "type": [
                 "string",
                 "null"
