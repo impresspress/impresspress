@@ -1561,6 +1561,9 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
             }
         }
     };
+    // A malformed default is left out: the server would refuse it.
+    let default_currency = money::normalize_currency(&configured_currency).ok();
+    let currencies = wizard_currencies(default_currency.as_deref(), &seller_currencies);
     let automatic_tax = match super::stripe::automatic_tax_enabled(ctx).await {
         Ok(enabled) => enabled,
         Err(e) => {
@@ -1680,11 +1683,8 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
                     div .form-group {
                         label .form-label .required for="wizard-currency" { "Currency" }
                         select #wizard-currency .form-select required {
-                            // A default that is not offered leaves the first one selected.
-                            @for (code, label) in money::CURRENCY_OPTIONS.iter().filter(|(code, _)| {
-                                seller_currencies.is_empty() || seller_currencies.contains(*code)
-                            }) {
-                                option value=(code) selected[configured_currency.trim().eq_ignore_ascii_case(code)] { (label) }
+                            @for (code, label) in &currencies {
+                                option value=(code) selected[Some(code) == default_currency.as_ref()] { (label) }
                             }
                         }
                     }
@@ -1717,16 +1717,16 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
                     }
                     div .form-group data-subscription-field hidden {
                         label .form-label for="wizard-interval" { "Billing interval" }
-                        select #wizard-interval .form-select {
-                            option value="month" { "Monthly" }
-                            option value="year" { "Yearly" }
-                            option value="week" { "Weekly" }
-                            option value="day" { "Daily" }
-                        }
+                        (billing_interval_select("wizard-interval", "wizard-interval-count", &[
+                            (RecurringInterval::Month, "Monthly"),
+                            (RecurringInterval::Year, "Yearly"),
+                            (RecurringInterval::Week, "Weekly"),
+                            (RecurringInterval::Day, "Daily"),
+                        ]))
                     }
                     div .form-group data-subscription-field hidden {
                         label .form-label for="wizard-interval-count" { "Every" }
-                        input #wizard-interval-count .form-input type="number" min="1" max=(offer_pricing::max_interval_count(RecurringInterval::Day)) value="1";
+                        (billing_interval_count("wizard-interval-count", RecurringInterval::Month))
                     }
                 }
                 div #wizard-advanced-pricing hidden {
@@ -2003,6 +2003,64 @@ pub(super) fn offer_row_templates() -> Markup {
             }
         }
     }
+}
+
+/// The unit of a billing interval, its first option selected. Every option
+/// carries the most of its unit an offer may take, which `products-wizard.js`
+/// puts on the `count_id` field ([`billing_interval_count`]) as the unit
+/// changes.
+fn billing_interval_select(
+    id: &str,
+    count_id: &str,
+    options: &[(RecurringInterval, &str)],
+) -> Markup {
+    html! {
+        select #(id) .form-select data-action="pw-interval-changed" data-count-field=(count_id) {
+            @for (interval, label) in options {
+                option value=(util::wire_str(interval)) data-max-count=(offer_pricing::max_interval_count(*interval)) { (label) }
+            }
+        }
+    }
+}
+
+/// How many units of a billing interval pass between two charges; `unit` is
+/// the one its [`billing_interval_select`] starts on.
+fn billing_interval_count(id: &str, unit: RecurringInterval) -> Markup {
+    html! {
+        input #(id) .form-input type="number" min="1" max=(offer_pricing::max_interval_count(unit)) step="1" value="1";
+    }
+}
+
+/// The currencies the wizard's Currency field lists, as `(code, label)`:
+/// exactly the seller policy's when it names any, else the shop's default
+/// followed by the common ones. A code without a name is its own label.
+fn wizard_currencies(
+    default: Option<&str>,
+    policy: &std::collections::HashSet<String>,
+) -> Vec<(String, String)> {
+    let common = money::CURRENCY_OPTIONS;
+    let mut codes: Vec<&str> = if policy.is_empty() {
+        let rest = common.iter().map(|(code, _)| *code);
+        default
+            .into_iter()
+            .chain(rest.filter(|code| Some(*code) != default))
+            .collect()
+    } else {
+        policy.iter().map(String::as_str).collect()
+    };
+    if !policy.is_empty() {
+        codes.sort_unstable();
+    }
+    codes
+        .into_iter()
+        .map(|code| {
+            let named = common.iter().find(|(common, _)| *common == code);
+            (
+                code.to_string(),
+                named.map_or(code, |(_, label)| label).to_string(),
+            )
+        })
+        .collect()
 }
 
 /// Where a product's own page lives; its id follows.
@@ -2585,11 +2643,16 @@ pub async fn product_manager(
             }
             div .form-group data-manager-recurring hidden {
                 label .form-label for="manager-visual-interval" { "Billing interval" }
-                select #manager-visual-interval .form-select { option value="day" { "Day" } option value="week" { "Week" } option value="month" { "Month" } option value="year" { "Year" } }
+                (billing_interval_select("manager-visual-interval", "manager-visual-interval-count", &[
+                    (RecurringInterval::Day, "Day"),
+                    (RecurringInterval::Week, "Week"),
+                    (RecurringInterval::Month, "Month"),
+                    (RecurringInterval::Year, "Year"),
+                ]))
             }
             div .form-group data-manager-recurring hidden {
                 label .form-label for="manager-visual-interval-count" { "Every" }
-                input #manager-visual-interval-count .form-input type="number" min="1" max="36" step="1" value="1";
+                (billing_interval_count("manager-visual-interval-count", RecurringInterval::Day))
             }
         }
         (offer_rows_editor(

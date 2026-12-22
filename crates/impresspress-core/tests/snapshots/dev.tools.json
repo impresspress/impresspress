@@ -293,7 +293,7 @@
             ]
           },
           "currency": {
-            "description": "ISO 4217 currency, one of those the default-currency setting offers,\nin any letter case; stored and returned upper-case. A seller product defaults to the platform default\ncurrency when omitted.",
+            "description": "ISO 4217 currency, in any letter case; stored and returned\nupper-case. A seller product defaults to the platform default\ncurrency when omitted.",
             "type": [
               "string",
               "null"
@@ -643,7 +643,7 @@
             ]
           },
           "currency": {
-            "description": "ISO 4217 currency, one of those the default-currency setting offers,\nin any letter case; stored and returned upper-case.",
+            "description": "ISO 4217 currency, in any letter case; stored and returned\nupper-case.",
             "type": [
               "string",
               "null"
@@ -3186,7 +3186,7 @@
             "type": "array"
           },
           "currency": {
-            "description": "Three-letter ISO 4217 currency code, e.g. `\"NZD\"`: one of those the\ndefault-currency setting offers. Accepted in any letter case and\nstored and returned upper-case. Every amount in the\noffer is in this currency's minor units.",
+            "description": "Three-letter ISO 4217 currency code, e.g. `\"NZD\"`. Accepted in any\nletter case and stored and returned upper-case. Every amount in the\noffer is in this currency's minor units.",
             "type": "string"
           },
           "interval_count": {
@@ -5295,7 +5295,7 @@
             "type": "array"
           },
           "currency": {
-            "description": "Three-letter ISO 4217 currency code, e.g. `\"NZD\"`: one of those the\ndefault-currency setting offers. Accepted in any letter case and\nstored and returned upper-case. Every amount in the\noffer is in this currency's minor units.",
+            "description": "Three-letter ISO 4217 currency code, e.g. `\"NZD\"`. Accepted in any\nletter case and stored and returned upper-case. Every amount in the\noffer is in this currency's minor units.",
             "type": "string"
           },
           "interval_count": {

@@ -79,8 +79,8 @@ function wizardHtml(template: "simple_product" | "simple_subscription", seller =
         <div class="form-group"><label for="wizard-tax-behavior">Tax behavior</label><select id="wizard-tax-behavior"><option value="exclusive">Tax exclusive</option></select></div>
         <div class="form-group"><label for="wizard-minimum-total">Minimum</label><input id="wizard-minimum-total"></div>
         <div class="form-group"><label for="wizard-maximum-total">Maximum</label><input id="wizard-maximum-total"></div>
-        <div class="form-group" data-subscription-field><label for="wizard-interval">Interval</label><select id="wizard-interval"><option value="month">Monthly</option><option value="year">Yearly</option></select></div>
-        <div class="form-group" data-subscription-field><label for="wizard-interval-count">Every</label><input id="wizard-interval-count" value="1" type="number" min="1"></div>
+        <div class="form-group" data-subscription-field><label for="wizard-interval">Interval</label><select id="wizard-interval" data-action="pw-interval-changed" data-count-field="wizard-interval-count"><option value="month" data-max-count="36">Monthly</option><option value="year" data-max-count="3">Yearly</option></select></div>
+        <div class="form-group" data-subscription-field><label for="wizard-interval-count">Every</label><input id="wizard-interval-count" value="1" type="number" min="1" max="36"></div>
       </div><div id="wizard-advanced-pricing" hidden><div id="wizard-variables"></div><div id="wizard-components"></div></div></section>
       <section class="card" data-wizard-step="4" hidden><div class="grid">
         <label><input id="wizard-promotions" type="checkbox"> Allow promotions</label><label><input id="wizard-automatic-tax" type="checkbox"> Automatic tax</label>
@@ -454,14 +454,15 @@ test.describe("products complete browser lifecycles", () => {
   });
 
   /**
-   * The admin product API with one product at a time, as the wizard sees it.
+   * The admin product API with one product at a time, as the wizard sees it:
+   * the user's own draft `live`, holding the address `slug`.
    * `answer` may take over a request by handling it and returning true.
    */
   async function mockProductApi(
     page: Page,
     answer: (route: Route, call: string) => Promise<boolean> | boolean = () => false,
   ) {
-    const api = { live: "", made: 0, calls: [] as string[] };
+    const api = { live: "", slug: "", created: "less than a minute ago", made: 0, calls: [] as string[] };
     await page.route(`${adminOrigin}/**`, async (route) => {
       const request = route.request();
       const path = new URL(request.url()).pathname;
@@ -476,14 +477,19 @@ test.describe("products complete browser lifecycles", () => {
       if (request.resourceType() !== "document" && about && about !== api.live) {
         return json(route, { error: "not_found", message: "Product not found" }, 404);
       }
-      if (call === "POST ") api.live = `product_${++api.made}`;
+      if (call === "POST ") Object.assign(api, { live: `product_${++api.made}`, slug: body.slug });
       if (await answer(route, call)) return;
       if (request.resourceType() === "document") {
         return route.fulfill({ status: 200, contentType: "text/html", body: managedListHtml("Field guide PDF", "active") });
       }
       if (check) {
-        const taken = api.live && !body.product_id;
-        const problem = { field: "product.slug", message: "That web address is already used by one of your drafts.", draft_id: api.live };
+        const taken = api.live && !body.product_id && body.product.slug === api.slug;
+        const problem = {
+          field: "product.slug",
+          message: `That web address is already used by one of your drafts, created ${api.created}.`,
+          draft_id: api.live,
+          draft_created_at: "2026-12-12T09:30:00Z",
+        };
         return json(route, taken ? { problems: [problem], review: null } : accepted);
       }
       if (request.method() === "GET") return json(route, { offers: [] });
@@ -600,14 +606,14 @@ test.describe("products complete browser lifecycles", () => {
     await expect(page.getByRole("alert")).toHaveText(message);
     await page.getByRole("button", { name: "Create and publish" }).click();
     const error = page.locator("#wizard-slug-error");
-    await expect(error).toContainText("already used by one of your drafts.");
+    await expect(error).toContainText("already used by one of your drafts, created less than a minute ago.");
     await expect(error.getByRole("link", { name: "Open the draft" })).toHaveAttribute(
       "href",
       "/b/products/admin/products/product_1",
     );
     expect(api.calls).toEqual(["POST "]);
 
-    await error.getByRole("button", { name: "Continue with the draft you just created" }).click();
+    await error.getByRole("button", { name: "Continue with that draft" }).click();
     await expect(page.locator('[data-wizard-step="3"]')).toBeVisible();
     await page.getByRole("button", { name: "Continue" }).click();
     await expect(page.locator('[data-wizard-step="4"]')).toBeVisible();
@@ -617,9 +623,53 @@ test.describe("products complete browser lifecycles", () => {
     expect(api.made).toBe(1);
   });
 
+  /** The wizard after a create that never reached the server. */
+  async function createWhileOffline(page: Page) {
+    let offline = true;
+    const api = await mockProductApi(page, async (route, call) => {
+      if (!offline || call !== "POST ") return false;
+      offline = false;
+      Object.assign(api, { live: "", slug: "", made: 0 });
+      await route.abort("internetdisconnected");
+      return true;
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    await completeWizard(page, "Field guide PDF", "49.00");
+    await page.getByRole("button", { name: "Create and publish" }).click();
+    await expect(page.getByRole("alert")).toContainText("did not answer");
+    return api;
+  }
+
+  for (const field of ["Name", "Web address"]) {
+    test(`a lost create does not offer a draft at another address (${field} changed)`, async ({ page }) => {
+      const api = await createWhileOffline(page);
+      Object.assign(api, { live: "product_9", slug: "old-guide", created: "on 12 Dec 2026" });
+      for (let step = 5; step > 2; step--) await page.getByRole("button", { name: "Back" }).click();
+      await page.getByLabel(field).fill(field === "Name" ? "Old guide" : "old-guide");
+      await page.getByRole("button", { name: "Continue" }).click();
+      const error = page.locator("#wizard-slug-error");
+      await expect(error).toContainText("one of your drafts, created on 12 Dec 2026.");
+      await expect(error.getByRole("link", { name: "Open the draft" })).toBeVisible();
+      await expect(error.getByRole("button")).toHaveCount(0);
+      expect(api.calls).toEqual(["POST "]);
+    });
+  }
+
+  test("an older draft at the address of a lost create shows its date, and an edit withdraws it", async ({ page }) => {
+    const api = await createWhileOffline(page);
+    Object.assign(api, { live: "product_9", slug: "field-guide-pdf", created: "on 12 Dec 2026" });
+    await page.getByRole("button", { name: "Create and publish" }).click();
+    const error = page.locator("#wizard-slug-error");
+    await expect(error).toContainText("one of your drafts, created on 12 Dec 2026.");
+    await expect(error.getByRole("button", { name: "Continue with that draft" })).toBeVisible();
+    await page.getByLabel("Name").fill("Field guide, 2nd edition");
+    await expect(error).toHaveCount(0);
+    expect(api.calls).toEqual(["POST "]);
+  });
+
   test("another draft's web address is linked, not taken over", async ({ page }) => {
     const api = await mockProductApi(page);
-    api.live = "product_9";
+    Object.assign(api, { live: "product_9", slug: "field-guide-pdf" });
     await page.goto(`${adminOrigin}/b/products/admin/new`);
     await page.getByRole("button", { name: "Continue" }).click();
     await page.getByLabel("Name").fill("Field guide PDF");

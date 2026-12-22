@@ -10,10 +10,10 @@ var productWizardDirty=false;
 var productWizardReview=null;
 // The draft an unfinished save already created, and the offer definition last
 // saved to it. A retry carries on with that draft instead of making another.
-// `unanswered` is set when a create got no usable answer, so the server may
-// hold a draft whose id never arrived.
+// `unansweredSlug` is the web address of a create that got no usable answer, so
+// the server may hold a draft there whose id never arrived.
 var productWizardDraft=productWizardNoDraft();
-function productWizardNoDraft(){return {productId:'',definition:'',unanswered:false}}
+function productWizardNoDraft(){return {productId:'',definition:'',unansweredSlug:''}}
 
 function wizardById(id){return document.getElementById(id)}
 function productWizardTemplate(){
@@ -59,6 +59,9 @@ function productWizardEdited(field){
 function productWizardSlug(value){
   return value.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,wizardById('wizard-slug').maxLength).replace(/-+$/,'');
 }
+// The most a billing interval may count depends on its unit: the unit's
+// options carry it, and the count field's own limit follows the chosen one.
+function wizardIntervalChanged(select){wizardById(select.dataset.countField).max=select.selectedOptions[0].dataset.maxCount}
 function productWizardTemplateChanged(){
   var subscription=productWizardIsSubscription();
   var configurable=productWizardIsConfigurable();
@@ -113,7 +116,7 @@ async function productWizardCheckStep(step){
     });
     if(problem){
       productWizardShowError(problem.message,productWizardFieldFor(problem.field));
-      if(problem.draft_id)productWizardOfferDraft(problem.draft_id);
+      if(problem.draft_id)productWizardOfferDraft(problem.draft_id,body.product.slug);
       return false;
     }
     productWizardReview=checked.review;return true;
@@ -132,22 +135,23 @@ async function productWizardCheck(body){
     return ask();
   }
 }
-// The web address belongs to one of the user's own drafts: link to it beside
-// the error. When a create here went unanswered it is probably the draft that
-// create made, so the user may also carry on with it; the choice is theirs,
-// since a draft made elsewhere looks the same.
-function productWizardOfferDraft(id){
+// The web address `slug` belongs to one of the user's own drafts: link to it
+// beside the error. When an unanswered create here sent that address, and the
+// fields still give it, the draft may be the one it made, so the user may also
+// carry on with it. The choice is theirs, by the age the error states: an
+// older draft at that address looks the same.
+function productWizardOfferDraft(id,slug){
   var text=wizardById('wizard-slug-error'),link=document.createElement('a');
   link.href=window.__productWizardConfig.detail_base_url+encodeURIComponent(id);link.target='_blank';link.rel='noopener';link.textContent='Open the draft';
   text.append(' ',link);
-  if(!productWizardDraft.unanswered)return;
+  if(slug!==productWizardDraft.unansweredSlug||slug!==productWizardAddress())return;
   var resume=document.createElement('button');
-  resume.type='button';resume.className='btn btn--secondary btn--sm';resume.dataset.action='pw-continue-draft';resume.dataset.draftId=id;resume.textContent='Continue with the draft you just created';
+  resume.type='button';resume.className='btn btn--secondary btn--sm';resume.dataset.action='pw-continue-draft';resume.dataset.draftId=id;resume.textContent='Continue with that draft';
   text.append(' ',resume);
 }
 function productWizardContinueDraft(id){
   if(productWizardBusy)return;
-  productWizardDraft={productId:id,definition:'',unanswered:false};
+  productWizardDraft={productId:id,definition:'',unansweredSlug:''};
   productWizardShowDraft();return productWizardNext();
 }
 // The field a member of the check request came from, or undefined.
@@ -454,11 +458,12 @@ function buildProductWizardOffer(){
   });
   return offer;
 }
+// The web address the fields give: typed, or made from the name.
+function productWizardAddress(){return wizardById('wizard-slug').value.trim()||productWizardSlug(wizardById('wizard-name').value.trim())}
 function productWizardProduct(){
-  var nameField=wizardById('wizard-name'),slugField=wizardById('wizard-slug'),imageField=wizardById('wizard-image'),name=nameField.value.trim(),slug=slugField.value.trim();
+  var nameField=wizardById('wizard-name'),slugField=wizardById('wizard-slug'),imageField=wizardById('wizard-image'),name=nameField.value.trim(),slug=productWizardAddress();
   if(!name)wizardRefuse('Product name is required.',nameField);
-  if(slug&&!slugField.checkValidity())wizardRefuse('Web address may contain only lowercase letters, numbers, and single hyphens between them.',slugField);
-  if(!slug)slug=productWizardSlug(name);
+  if(slugField.value.trim()&&!slugField.checkValidity())wizardRefuse('Web address may contain only lowercase letters, numbers, and single hyphens between them.',slugField);
   if(!slug)wizardRefuse('Product name must contain at least one letter or number.',nameField);
   if(imageField.value&&!imageField.checkValidity())wizardRefuse('Image URL must be a valid absolute URL.',imageField);
   var tags=wizardById('wizard-tags').value.split(',').map(function(v){return v.trim()}).filter(Boolean);
@@ -501,8 +506,8 @@ async function productWizardSave(intent){
     try{
       created=await productWizardRequest(config.product_collection,'POST',product);
       if(!created.id)throw new Error('Product creation returned no product ID.');
-    }catch(error){productWizardDraft.unanswered=!error.status||error.status>=500;throw error}
-    productWizardDraft.productId=created.id;productWizardDraft.unanswered=false;
+    }catch(error){if(!error.status||error.status>=500)productWizardDraft.unansweredSlug=product.slug;throw error}
+    productWizardDraft.productId=created.id;productWizardDraft.unansweredSlug='';
   }
   var productUrl=config.product_collection+'/'+encodeURIComponent(productWizardDraft.productId),outcome='draft';
   var offerId=await productWizardSaveOffer(productUrl+'/offers',offer,resumed);
@@ -607,6 +612,7 @@ function initProductWizard(){productWizardTemplateChanged();productWizardShippin
     var action=el.getAttribute('data-action');
     if(action==='pw-template-changed')productWizardTemplateChanged();
     else if(action==='pw-variable-kind-changed')wizardVariableKindChanged(el.closest('.offer-row'));
+    else if(action==='pw-interval-changed')wizardIntervalChanged(el);
     else if(action==='pw-shipping-changed')productWizardShippingChanged();
   });
 })();

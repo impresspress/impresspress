@@ -207,8 +207,8 @@ function visualDraftManagerHtml(savedName?: string) {
       <label for="manager-visual-offer-name">Offer name</label><input id="manager-visual-offer-name">
       <label for="manager-visual-mode">Charge type</label><select id="manager-visual-mode" data-action="pm-visual-mode-changed"><option value="payment">Payment</option><option value="subscription">Subscription</option></select>
       <label for="manager-visual-currency">Currency</label><input id="manager-visual-currency">
-      <div data-manager-recurring><label for="manager-visual-interval">Billing interval</label><select id="manager-visual-interval"><option value="month">Month</option><option value="year">Year</option></select></div>
-      <div data-manager-recurring><label for="manager-visual-interval-count">Every</label><input id="manager-visual-interval-count" type="number"></div>
+      <div data-manager-recurring><label for="manager-visual-interval">Billing interval</label><select id="manager-visual-interval" data-action="pw-interval-changed" data-count-field="manager-visual-interval-count"><option value="month" data-max-count="36">Month</option><option value="year" data-max-count="3">Year</option></select></div>
+      <div data-manager-recurring><label for="manager-visual-interval-count">Every</label><input id="manager-visual-interval-count" type="number" min="1" max="36"></div>
       <button type="button" data-action="pw-add-variable">Add input</button>
       <div id="wizard-variables"></div>
       <button type="button" data-action="pw-add-component">Add row</button>
@@ -262,8 +262,8 @@ function addPriceManagerHtml(offerName?: string) {
       <label for="manager-visual-offer-name">Offer name</label><input id="manager-visual-offer-name">
       <label for="manager-visual-mode">Charge type</label><select id="manager-visual-mode" data-action="pm-visual-mode-changed"><option value="payment">Payment</option><option value="subscription">Subscription</option></select>
       <label for="manager-visual-currency">Currency</label><input id="manager-visual-currency">
-      <div data-manager-recurring><label for="manager-visual-interval">Billing interval</label><select id="manager-visual-interval"><option value="month">Month</option><option value="year">Year</option></select></div>
-      <div data-manager-recurring><label for="manager-visual-interval-count">Every</label><input id="manager-visual-interval-count" type="number"></div>
+      <div data-manager-recurring><label for="manager-visual-interval">Billing interval</label><select id="manager-visual-interval" data-action="pw-interval-changed" data-count-field="manager-visual-interval-count"><option value="month" data-max-count="36">Month</option><option value="year" data-max-count="3">Year</option></select></div>
+      <div data-manager-recurring><label for="manager-visual-interval-count">Every</label><input id="manager-visual-interval-count" type="number" min="1" max="36"></div>
       <div id="wizard-variables"></div>
       <div id="wizard-components"></div>
       <p id="manager-visual-error" role="alert" hidden></p>

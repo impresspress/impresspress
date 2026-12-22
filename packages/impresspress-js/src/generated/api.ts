@@ -4951,8 +4951,8 @@ export interface paths {
                     "application/json": {
                         category?: string | null;
                         /**
-                         * @description ISO 4217 currency, one of those the default-currency setting offers,
-                         *     in any letter case; stored and returned upper-case. A seller product defaults to the platform default
+                         * @description ISO 4217 currency, in any letter case; stored and returned
+                         *     upper-case. A seller product defaults to the platform default
                          *     currency when omitted.
                          */
                         currency?: string | null;
@@ -5305,8 +5305,8 @@ export interface paths {
                     "application/json": {
                         category?: string | null;
                         /**
-                         * @description ISO 4217 currency, one of those the default-currency setting offers,
-                         *     in any letter case; stored and returned upper-case.
+                         * @description ISO 4217 currency, in any letter case; stored and returned
+                         *     upper-case.
                          */
                         currency?: string | null;
                         description?: string | null;
@@ -7051,9 +7051,8 @@ export interface paths {
                             sort_order?: number;
                         }[];
                         /**
-                         * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`: one of those the
-                         *     default-currency setting offers. Accepted in any letter case and
-                         *     stored and returned upper-case. Every amount in the
+                         * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`. Accepted in any
+                         *     letter case and stored and returned upper-case. Every amount in the
                          *     offer is in this currency's minor units.
                          */
                         currency: string;
@@ -8539,9 +8538,8 @@ export interface paths {
                             sort_order?: number;
                         }[];
                         /**
-                         * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`: one of those the
-                         *     default-currency setting offers. Accepted in any letter case and
-                         *     stored and returned upper-case. Every amount in the
+                         * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`. Accepted in any
+                         *     letter case and stored and returned upper-case. Every amount in the
                          *     offer is in this currency's minor units.
                          */
                         currency: string;
@@ -10933,9 +10931,8 @@ export interface paths {
                                 sort_order?: number;
                             }[];
                             /**
-                             * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`: one of those the
-                             *     default-currency setting offers. Accepted in any letter case and
-                             *     stored and returned upper-case. Every amount in the
+                             * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`. Accepted in any
+                             *     letter case and stored and returned upper-case. Every amount in the
                              *     offer is in this currency's minor units.
                              */
                             currency: string;
@@ -11037,8 +11034,8 @@ export interface paths {
                         product: {
                             category?: string | null;
                             /**
-                             * @description ISO 4217 currency, one of those the default-currency setting offers,
-                             *     in any letter case; stored and returned upper-case. A seller product defaults to the platform default
+                             * @description ISO 4217 currency, in any letter case; stored and returned
+                             *     upper-case. A seller product defaults to the platform default
                              *     currency when omitted.
                              */
                             currency?: string | null;
@@ -11099,6 +11096,11 @@ export interface paths {
                         "application/json": {
                             /** @description Empty when the create endpoints would accept these values. */
                             problems: {
+                                /**
+                                 * @description When that draft was created. RFC 3339 UTC, e.g.
+                                 *     `2026-08-20T09:30:00Z`.
+                                 */
+                                draft_created_at?: string | null;
                                 /**
                                  * @description Id of the caller's own draft product that holds the web address, when
                                  *     that is the problem.
@@ -13008,8 +13010,8 @@ export interface paths {
                     "application/json": {
                         category?: string | null;
                         /**
-                         * @description ISO 4217 currency, one of those the default-currency setting offers,
-                         *     in any letter case; stored and returned upper-case. A seller product defaults to the platform default
+                         * @description ISO 4217 currency, in any letter case; stored and returned
+                         *     upper-case. A seller product defaults to the platform default
                          *     currency when omitted.
                          */
                         currency?: string | null;
@@ -13362,8 +13364,8 @@ export interface paths {
                     "application/json": {
                         category?: string | null;
                         /**
-                         * @description ISO 4217 currency, one of those the default-currency setting offers,
-                         *     in any letter case; stored and returned upper-case.
+                         * @description ISO 4217 currency, in any letter case; stored and returned
+                         *     upper-case.
                          */
                         currency?: string | null;
                         description?: string | null;
@@ -14816,9 +14818,8 @@ export interface paths {
                             sort_order?: number;
                         }[];
                         /**
-                         * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`: one of those the
-                         *     default-currency setting offers. Accepted in any letter case and
-                         *     stored and returned upper-case. Every amount in the
+                         * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`. Accepted in any
+                         *     letter case and stored and returned upper-case. Every amount in the
                          *     offer is in this currency's minor units.
                          */
                         currency: string;
@@ -16304,9 +16305,8 @@ export interface paths {
                             sort_order?: number;
                         }[];
                         /**
-                         * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`: one of those the
-                         *     default-currency setting offers. Accepted in any letter case and
-                         *     stored and returned upper-case. Every amount in the
+                         * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`. Accepted in any
+                         *     letter case and stored and returned upper-case. Every amount in the
                          *     offer is in this currency's minor units.
                          */
                         currency: string;
@@ -18698,9 +18698,8 @@ export interface paths {
                                 sort_order?: number;
                             }[];
                             /**
-                             * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`: one of those the
-                             *     default-currency setting offers. Accepted in any letter case and
-                             *     stored and returned upper-case. Every amount in the
+                             * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`. Accepted in any
+                             *     letter case and stored and returned upper-case. Every amount in the
                              *     offer is in this currency's minor units.
                              */
                             currency: string;
@@ -18802,8 +18801,8 @@ export interface paths {
                         product: {
                             category?: string | null;
                             /**
-                             * @description ISO 4217 currency, one of those the default-currency setting offers,
-                             *     in any letter case; stored and returned upper-case. A seller product defaults to the platform default
+                             * @description ISO 4217 currency, in any letter case; stored and returned
+                             *     upper-case. A seller product defaults to the platform default
                              *     currency when omitted.
                              */
                             currency?: string | null;
@@ -18864,6 +18863,11 @@ export interface paths {
                         "application/json": {
                             /** @description Empty when the create endpoints would accept these values. */
                             problems: {
+                                /**
+                                 * @description When that draft was created. RFC 3339 UTC, e.g.
+                                 *     `2026-08-20T09:30:00Z`.
+                                 */
+                                draft_created_at?: string | null;
                                 /**
                                  * @description Id of the caller's own draft product that holds the web address, when
                                  *     that is the problem.

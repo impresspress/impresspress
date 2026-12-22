@@ -1196,8 +1196,6 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             // one-shot read of the seeded catalog stops at the ceiling — the
             // fact the exhaustive read exists to defeat.
             "blocks/products/tests/bounded_read_tests.rs",
-            // stores a currency no write accepts, as an import can
-            "blocks/products/tests/product_check_tests.rs",
         ],
     ),
     (
@@ -1212,7 +1210,6 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             "blocks/products/tests/error_mapping_tests.rs",
             "blocks/products/tests/handler_tests.rs",
             "blocks/products/tests/offer_pricing_tests.rs",
-            "blocks/products/tests/product_check_tests.rs",
             "blocks/products/tests/stripe_tests.rs",
         ],
     ),

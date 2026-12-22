@@ -5,6 +5,8 @@
 //! anything, so its fields are held to the server's own rules and a value the
 //! server refuses is known before a draft exists.
 
+use chrono::Utc;
+use wafer_core::clients::database as db;
 use wafer_run::{context::Context, InputStream, Message, OutputStream};
 
 use super::{
@@ -24,6 +26,7 @@ use crate::{
         },
     },
     http::{err_bad_request, err_unauthenticated, ok_json},
+    ui::components,
     util::{wire_str, RecordExt},
 };
 
@@ -81,11 +84,12 @@ async fn check(
     };
 
     let mut problems = Vec::new();
-    let mut problem = |field: String, message: &str, draft_id: Option<String>| {
+    let mut problem = |field: String, message: &str, draft: Option<&db::Record>| {
         problems.push(ProductCheckProblem {
             field,
             message: sentence(message),
-            draft_id,
+            draft_id: draft.map(|draft| draft.id.clone()),
+            draft_created_at: draft.map(|draft| draft.str_field("created_at").to_string()),
         });
     };
 
@@ -99,14 +103,18 @@ async fn check(
             .map_err(|e| crud::db_error_internal(e, "Database error"))?;
         if let Some(holder) = holder {
             // Only the caller's own draft is named: it may be one they do not
-            // know about, left by a create whose answer never arrived.
+            // know about, left by a create whose answer never arrived. Its age
+            // tells that one from a draft they made earlier.
             own_draft = holder.str_field("created_by") == user_id
                 && holder.str_field("status") == wire_str(&ProductStatus::Draft);
             if own_draft {
+                let when = components::when(holder.str_field("created_at"), Utc::now());
                 problem(
                     "product.slug".to_string(),
-                    "that web address is already used by one of your drafts",
-                    Some(holder.id),
+                    &format!(
+                        "that web address is already used by one of your drafts, created {when}"
+                    ),
+                    Some(&holder),
                 );
             } else {
                 problem(
@@ -134,7 +142,7 @@ async fn check(
     {
         if let Some(message) = currency_refusal(ctx, currency, seller).await? {
             product_currency_refused = true;
-            problem("product.currency".to_string(), &message, None);
+            problem("product.currency".to_string(), message, None);
         }
     }
     if seller {
@@ -162,7 +170,7 @@ async fn check(
             }
             Ok(offer) => match currency_refusal(ctx, &offer.currency, seller).await? {
                 Some(_) if product_currency_refused => {}
-                Some(message) => problem("offer.currency".to_string(), &message, None),
+                Some(message) => problem("offer.currency".to_string(), message, None),
                 None => review = Some(offer_summary::review(&offer)),
             },
         }
@@ -174,15 +182,12 @@ async fn currency_refusal(
     ctx: &dyn Context,
     currency: &str,
     seller: bool,
-) -> Result<Option<String>, OutputStream> {
-    if let Err(message) = money::supported_currency(currency) {
-        return Ok(Some(message));
+) -> Result<Option<&'static str>, OutputStream> {
+    if seller {
+        seller_policy::currency_refusal(ctx, currency).await
+    } else {
+        Ok(money::normalize_currency(currency).err())
     }
-    if !seller {
-        return Ok(None);
-    }
-    let refusal = seller_policy::currency_refusal(ctx, currency).await?;
-    Ok(refusal.map(str::to_string))
 }
 
 /// A rule's message as a sentence to show beside a field: "must be a whole

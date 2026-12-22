@@ -38,4 +38,4 @@ pub use section::section_header;
 pub use stat::{stat_row, Stat, MAX_STATS};
 pub(crate) use table::fnv1a;
 pub use table::{breakable_id, data_table, DataTable, TableCol, TableRow, NO_VALUE};
-pub use time::timestamp;
+pub use time::{timestamp, when};

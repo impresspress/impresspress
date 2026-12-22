@@ -19,7 +19,7 @@ use super::{
         RecurringInterval, ResolvedComponent, VariableDefinition, VariableKind, VariableVisibility,
         COMMERCE_SCHEMA_VERSION,
     },
-    money::{normalize_currency, supported_currency, Decimal},
+    money::{normalize_currency, Decimal},
 };
 
 const MAX_CONDITION_DEPTH: usize = 32;
@@ -1260,8 +1260,6 @@ pub fn validate_offer(offer: &Offer) -> Result<(), PricingError> {
 /// an impossible range is refused only when the customer fills it in.
 pub(crate) fn validate_offer_definition(offer: &Offer) -> Result<(), PricingError> {
     validate_offer(offer)?;
-    supported_currency(&offer.currency)
-        .map_err(|message| PricingError::new("invalid_offer", Some("currency"), message))?;
     if let Some(interval) = offer.recurring_interval {
         let most = max_interval_count(interval);
         if offer.interval_count > most {

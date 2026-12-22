@@ -10,8 +10,9 @@ use wafer_run::ErrorCode;
 
 use super::harness::*;
 use crate::{
-    blocks::products::{money, offer_pricing, repo},
+    blocks::products::{contracts::RecurringInterval, money, offer_pricing, repo},
     test_support::TestContext,
+    util::wire_str,
 };
 
 const PRODUCTS: &str = "/b/products/api/admin/products";
@@ -98,6 +99,14 @@ async fn admin_refused(ctx: &TestContext, action: &str, path: &str, body: Value)
         ),
         Err(other) => panic!("{action} {path}: {other:?}"),
     }
+}
+
+async fn admin_patch(ctx: &TestContext, path: &str, body: Value) -> Value {
+    let (mut msg, input) = update_msg(path, "admin_1", body);
+    msg.set_meta("auth.user_roles", "admin");
+    let answer = output_to_json(dispatch(ctx, msg, input).await).await;
+    assert_ne!(answer, Value::Null, "PATCH {path} was refused");
+    answer
 }
 
 async fn create_product(ctx: &TestContext) -> String {
@@ -256,7 +265,11 @@ async fn a_billing_period_longer_than_three_years_is_refused() {
         offer
     };
     for (interval, most) in [("day", 1095), ("week", 156), ("month", 36), ("year", 3)] {
-        admin_post(&ctx, &offers, every(interval, most)).await;
+        let longest = admin_post(&ctx, &offers, every(interval, most)).await;
+        // The product page saves its edits to the same draft.
+        let draft = format!("{offers}/{}", longest["offer"]["id"].as_str().unwrap());
+        let edited = admin_patch(&ctx, &draft, every(interval, most)).await;
+        assert_eq!(edited["offer"]["interval_count"], most);
         let message = admin_refused(&ctx, "create", &offers, every(interval, most + 1)).await;
         assert!(message.starts_with("interval_count: "), "{message}");
     }
@@ -377,148 +390,75 @@ async fn the_seller_check_applies_the_seller_policy_and_ownership() {
     assert_eq!(checked["problems"], json!([]));
 }
 
-/// Products and offers are priced only in the currencies the wizard and the
-/// settings page list, in any letter case, stored upper-case.
+/// A shop may price in any well-formed code, named in the wizard's list or
+/// not, in any letter case; the check says what the writes say.
 #[tokio::test]
-async fn a_currency_outside_the_supported_list_is_refused() {
+async fn an_admin_can_sell_in_a_currency_the_wizard_has_no_name_for() {
     let ctx = ctx().await;
-    let id = create_product(&ctx).await;
-    let one = format!("{PRODUCTS}/{id}");
-    let offers = format!("{one}/offers");
+    let mut thai = product();
+    thai["currency"] = json!("thb");
+    let mut offer = subscription();
+    offer["currency"] = json!("thb");
+    let checked = admin_post(&ctx, CHECK, json!({"product": thai, "offer": offer})).await;
+    assert_eq!(checked["problems"], json!([]));
+
+    let made = admin_post(&ctx, PRODUCTS, thai).await;
+    assert_eq!(made["currency"], "THB");
+    let one = format!("{PRODUCTS}/{}", made["id"].as_str().unwrap());
+    let draft = admin_post(&ctx, &format!("{one}/offers"), offer.clone()).await;
+    assert_eq!(draft["offer"]["currency"], "THB");
+    let draft = format!("{one}/offers/{}", draft["offer"]["id"].as_str().unwrap());
+    admin_patch(&ctx, &draft, offer).await;
+    let edited = admin_patch(&ctx, &one, json!({"name": "Renamed", "currency": "THB"})).await;
+    assert_eq!(edited["currency"], "THB");
+    let published = admin_post(&ctx, &format!("{draft}/publish"), json!({})).await;
+    assert_eq!(published["status"], "active");
+    let live = admin_patch(&ctx, &one, json!({"status": "active"})).await;
+    assert_eq!(live["status"], "active");
+}
+
+/// The seller policy is the only list a price is held to, and it may name a
+/// currency the wizard has no name for.
+#[tokio::test]
+async fn a_seller_prices_only_in_currencies_their_policy_allows() {
+    let ctx = ctx_with(&[
+        ("WAFER_RUN_SHARED__ALLOW_USER_PRODUCTS", "true"),
+        ("IMPRESSPRESS__PRODUCTS__SELLER_ALLOWED_CURRENCIES", "THB"),
+        ("IMPRESSPRESS__PRODUCTS__DEFAULT_CURRENCY", "THB"),
+    ])
+    .await;
+    let products = "/b/products/api/products";
+    // No currency sent: the shop's default.
+    let (msg, input) = create_msg(
+        products,
+        "seller_1",
+        json!({"name": "Print", "slug": "print"}),
+    );
+    let own = output_to_json(dispatch(&ctx, msg, input).await).await;
+    assert_eq!(own["currency"], "THB");
+    let offers = format!("{products}/{}/offers", own["id"].as_str().unwrap());
     let priced_in = |currency: &str| {
         let mut offer = subscription();
         offer["currency"] = json!(currency);
         offer
     };
-    let mut other = product();
-    other["slug"] = json!("other");
-    other["currency"] = json!("zzz");
-    let draft = admin_post(&ctx, &offers, priced_in("USD")).await;
-    let draft = format!("{offers}/{}", draft["offer"]["id"].as_str().unwrap());
-    for (action, path, body) in [
-        ("create", PRODUCTS, other),
-        ("update", one.as_str(), json!({"currency": "ZZZ"})),
-        ("create", offers.as_str(), priced_in("ZZZ")),
-        ("update", draft.as_str(), priced_in("zzz")),
-    ] {
-        let message = admin_refused(&ctx, action, path, body).await;
-        assert!(
-            message.contains("currency ZZZ is not supported"),
-            "{action} {path}: {message}"
-        );
-    }
-
-    for (code, _) in money::CURRENCY_OPTIONS {
-        let offer = admin_post(&ctx, &offers, priced_in(&code.to_lowercase())).await;
-        assert_eq!(offer["offer"]["currency"], *code);
-        let made = admin_post(
-            &ctx,
-            PRODUCTS,
-            json!({"name": code, "slug": code.to_lowercase(), "currency": code.to_lowercase()}),
-        )
-        .await;
-        assert_eq!(made["currency"], *code);
-    }
-
-    let mut taken = product();
-    taken["slug"] = json!("free-address");
-    taken["currency"] = json!("ZZZ");
-    let checked = admin_post(
-        &ctx,
-        CHECK,
-        json!({"product": taken, "offer": priced_in("ZZZ")}),
-    )
-    .await;
-    assert_eq!(problem_fields(&checked), ["product.currency"]);
-}
-
-/// Rows from before the rule, or from an imported snapshot: the draft offer
-/// cannot be published, and the product stays editable without changing its
-/// currency.
-#[tokio::test]
-async fn a_stored_unsupported_currency_cannot_be_published_but_can_be_edited_around() {
-    let ctx = ctx().await;
-    let id = create_product(&ctx).await;
-    let offers = format!("{PRODUCTS}/{id}/offers");
-    let offer = admin_post(&ctx, &offers, subscription()).await;
-    let offer = offer["offer"]["id"].as_str().unwrap();
-    for (table, row) in [
-        (repo::products::TABLE, id.as_str()),
-        (repo::offers::TABLE, offer),
-    ] {
-        db::update(
-            &ctx.fixture(),
-            table,
-            row,
-            HashMap::from([("currency".to_string(), json!("ZZZ"))]),
-        )
-        .await
-        .unwrap();
-    }
-    let message = admin_refused(
-        &ctx,
-        "create",
-        &format!("{offers}/{offer}/publish"),
-        json!({}),
-    )
-    .await;
-    assert!(
-        message.contains("currency ZZZ is not supported"),
-        "{message}"
-    );
-
-    let (mut msg, input) = update_msg(
-        &format!("{PRODUCTS}/{id}"),
-        "admin_1",
-        json!({"name": "Renamed", "currency": "zzz"}),
-    );
-    msg.set_meta("auth.user_roles", "admin");
-    let renamed = output_to_json(dispatch(&ctx, msg, input).await).await;
-    assert_eq!(renamed["name"], "Renamed");
-    assert_eq!(renamed["currency"], "ZZZ");
-}
-
-/// A seller is held to the supported list and to the policy; a policy that
-/// names an unsupported code does not open it.
-#[tokio::test]
-async fn a_seller_prices_only_in_supported_currencies_their_policy_allows() {
-    let ctx = ctx_with(&[
-        ("WAFER_RUN_SHARED__ALLOW_USER_PRODUCTS", "true"),
+    let (msg, input) = create_msg(&offers, "seller_1", priced_in("thb"));
+    let offer = output_to_json(dispatch(&ctx, msg, input).await).await;
+    assert_eq!(offer["offer"]["currency"], "THB");
+    for (path, body) in [
+        (offers.as_str(), priced_in("USD")),
         (
-            "IMPRESSPRESS__PRODUCTS__SELLER_ALLOWED_CURRENCIES",
-            "NZD, ZZZ",
+            products,
+            json!({"name": "Other", "slug": "other", "currency": "USD"}),
         ),
-    ])
-    .await;
-    let (msg, input) = create_msg(
-        "/b/products/api/products",
-        "seller_1",
-        json!({"name": "Print", "slug": "print", "currency": "nzd"}),
-    );
-    let own = output_to_json(dispatch(&ctx, msg, input).await).await;
-    assert_eq!(own["currency"], "NZD");
-    let offers = format!(
-        "/b/products/api/products/{}/offers",
-        own["id"].as_str().unwrap()
-    );
-    for (currency, expected) in [("USD", "not allowed for sellers"), ("ZZZ", "not supported")] {
-        let mut offer = subscription();
-        offer["currency"] = json!(currency);
-        for (path, body) in [
-            (offers.as_str(), offer),
-            (
-                "/b/products/api/products",
-                json!({"name": "Other", "slug": "other", "currency": currency}),
-            ),
-        ] {
-            let (msg, input) = create_msg(path, "seller_1", body);
-            match dispatch(&ctx, msg, input).await.collect_buffered().await {
-                Err(wafer_run::streams::output::TerminalNotResponse::Error(error)) => {
-                    assert_eq!(error.code, ErrorCode::InvalidArgument);
-                    assert!(error.message.contains(expected), "{}", error.message);
-                }
-                other => panic!("{currency} on {path} was not refused: {other:?}"),
+    ] {
+        let (msg, input) = create_msg(path, "seller_1", body);
+        match dispatch(&ctx, msg, input).await.collect_buffered().await {
+            Err(wafer_run::streams::output::TerminalNotResponse::Error(error)) => {
+                assert_eq!(error.code, ErrorCode::InvalidArgument);
+                assert_eq!(error.message, "This currency is not allowed for sellers");
             }
+            other => panic!("USD on {path} was not refused: {other:?}"),
         }
     }
 }
@@ -538,19 +478,24 @@ async fn the_check_names_only_the_callers_own_draft() {
         msg.set_meta("auth.user_roles", "admin");
         dispatch(&ctx, msg, input)
     };
+    let (msg, input) = admin_get_msg(&format!("{PRODUCTS}/{id}"));
+    let made = output_to_json(dispatch(&ctx, msg, input).await).await;
     // `admin_create_msg`, which made the product, signs in as `admin_1`.
     let checked = output_to_json(ask("admin_1").await).await;
     assert_eq!(
         checked["problems"],
         json!([{
             "field": "product.slug",
-            "message": "That web address is already used by one of your drafts.",
-            "draft_id": id
+            "message": "That web address is already used by one of your drafts, \
+                        created less than a minute ago.",
+            "draft_id": id,
+            "draft_created_at": made["created_at"]
         }])
     );
     let checked = output_to_json(ask("admin_2").await).await;
     assert_eq!(problem_fields(&checked), ["product.slug"]);
     assert_eq!(checked["problems"][0]["draft_id"], Value::Null);
+    assert_eq!(checked["problems"][0]["draft_created_at"], Value::Null);
     let (mut msg, input) = update_msg(
         &format!("{PRODUCTS}/{id}"),
         "admin_1",
@@ -561,6 +506,7 @@ async fn the_check_names_only_the_callers_own_draft() {
     let checked = output_to_json(ask("admin_1").await).await;
     assert_eq!(problem_fields(&checked), ["product.slug"]);
     assert_eq!(checked["problems"][0]["draft_id"], Value::Null);
+    assert_eq!(checked["problems"][0]["draft_created_at"], Value::Null);
 
     // A seller whose only product is that draft hears about the draft, not
     // that their catalog is full.
@@ -575,11 +521,61 @@ async fn the_check_names_only_the_callers_own_draft() {
     assert_eq!(checked["problems"][0]["draft_id"], own["id"]);
 }
 
-/// The wizard's fields carry the server's limits and the settings page's
-/// currency list, not copies of them.
+/// The options of the wizard's Currency select.
+fn currency_options(html: &str) -> Vec<&str> {
+    let (_, select) = html.split_once(r#"id="wizard-currency""#).unwrap();
+    let (_, options) = select.split_once('>').unwrap();
+    let (options, _) = options.split_once("</select>").unwrap();
+    options.split_inclusive("</option>").collect()
+}
+
 #[tokio::test]
-async fn the_wizard_renders_the_servers_limits_and_currencies() {
-    let ctx = ctx_with(&[("IMPRESSPRESS__PRODUCTS__DEFAULT_CURRENCY", "THB")]).await;
+async fn the_wizard_offers_the_shops_default_first_and_the_common_currencies() {
+    for (default, first) in [
+        ("thb", r#"<option value="THB" selected>THB</option>"#),
+        (
+            "NZD",
+            r#"<option value="NZD" selected>NZD — New Zealand Dollar</option>"#,
+        ),
+    ] {
+        let ctx = ctx_with(&[("IMPRESSPRESS__PRODUCTS__DEFAULT_CURRENCY", default)]).await;
+        let (msg, input) = admin_get_msg("/b/products/admin/new");
+        let html = output_to_html(dispatch(&ctx, msg, input).await).await;
+        let default = default.to_uppercase();
+        let common = money::CURRENCY_OPTIONS
+            .iter()
+            .filter(|(code, _)| *code != default)
+            .map(|(code, label)| format!(r#"<option value="{code}">{label}</option>"#));
+        let expected: Vec<_> = std::iter::once(first.to_string()).chain(common).collect();
+        assert_eq!(currency_options(&html), expected);
+    }
+}
+
+#[tokio::test]
+async fn the_sellers_wizard_offers_exactly_the_policys_currencies() {
+    let ctx = ctx_with(&[
+        ("WAFER_RUN_SHARED__ALLOW_USER_PRODUCTS", "true"),
+        (
+            "IMPRESSPRESS__PRODUCTS__SELLER_ALLOWED_CURRENCIES",
+            "thb, KRW",
+        ),
+    ])
+    .await;
+    let (msg, input) = get_msg("/b/products/my-products/new", "seller_1");
+    let html = output_to_html(dispatch(&ctx, msg, input).await).await;
+    assert_eq!(
+        currency_options(&html),
+        [
+            r#"<option value="KRW">KRW</option>"#,
+            r#"<option value="THB">THB</option>"#
+        ]
+    );
+}
+
+/// The wizard's fields carry the server's limits, not copies of them.
+#[tokio::test]
+async fn the_wizard_renders_the_servers_limits() {
+    let ctx = ctx().await;
     let (msg, input) = admin_get_msg("/b/products/admin/new");
     let html = output_to_html(dispatch(&ctx, msg, input).await).await;
     assert!(
@@ -589,14 +585,50 @@ async fn the_wizard_renders_the_servers_limits_and_currencies() {
         )),
         "{html}"
     );
-    for (code, label) in money::CURRENCY_OPTIONS {
-        assert!(
-            html.contains(&format!(r#"<option value="{code}">{label}</option>"#)),
-            "{code}: {html}"
-        );
-    }
-    // A default the server would refuse is not offered.
-    assert!(!html.contains("THB"), "{html}");
     // A one-time payment's option, which the script hides for subscriptions.
     assert_eq!(html.matches("data-one-time-field").count(), 1, "{html}");
+}
+
+/// Both editors of a billing interval take each unit's limit from the server,
+/// so an offer made in one can be saved from the other.
+#[tokio::test]
+async fn the_wizard_and_the_product_page_render_the_same_interval_limits() {
+    let ctx = ctx().await;
+    let id = create_product(&ctx).await;
+    for (path, select, start) in [
+        (
+            "/b/products/admin/new".to_string(),
+            "wizard-interval",
+            RecurringInterval::Month,
+        ),
+        (
+            format!("/b/products/admin/products/{id}"),
+            "manager-visual-interval",
+            RecurringInterval::Day,
+        ),
+    ] {
+        let (msg, input) = admin_get_msg(&path);
+        let html = output_to_html(dispatch(&ctx, msg, input).await).await;
+        for unit in [
+            RecurringInterval::Day,
+            RecurringInterval::Week,
+            RecurringInterval::Month,
+            RecurringInterval::Year,
+        ] {
+            let option = format!(
+                r#"<option value="{}" data-max-count="{}">"#,
+                wire_str(&unit),
+                offer_pricing::max_interval_count(unit)
+            );
+            assert!(html.contains(&option), "{path}: {option}");
+        }
+        assert!(html.contains(&format!(r#"data-count-field="{select}-count""#)));
+        assert!(
+            html.contains(&format!(
+                r#"id="{select}-count" type="number" min="1" max="{}""#,
+                offer_pricing::max_interval_count(start)
+            )),
+            "{path}"
+        );
+    }
 }

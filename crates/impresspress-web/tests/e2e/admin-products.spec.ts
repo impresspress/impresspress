@@ -442,6 +442,71 @@ test.describe.serial('products admin pages', () => {
     await expect(page.locator('#product-pricing [data-offer-card]').getByRole('button', { name: 'Publish' })).toHaveCount(0);
   });
 
+  test('the pricing editor takes the longest billing interval the server does', async ({ page }) => {
+    const api = await playwrightRequest.newContext({
+      baseURL: test.info().project.use.baseURL,
+      storageState: { cookies: [], origins: [] },
+    });
+    const headers = { Authorization: await adminBearer(api) };
+    const made = await api.post(`/b/products/api/admin/products/${productId}/offers`, {
+      headers,
+      data: {
+        ...SHOP_OFFER,
+        recurring_interval: 'day',
+        interval_count: 90,
+        name: 'Every 90 days',
+        mode: 'subscription',
+        components: [
+          {
+            key: 'price',
+            label: 'Price',
+            required: true,
+            amount: { type: 'fixed', unit_amount_minor: 900 },
+            recurrence: { interval: 'day', interval_count: 90 },
+          },
+        ],
+        variables: [],
+        pricing_model: 'fixed',
+        checkout: {},
+      },
+    });
+    expect(made.status(), await made.text()).toBe(200);
+    await api.dispose();
+
+    await loginAsAdmin(page);
+    await page.goto(`/b/products/admin/products/${encodeURIComponent(productId)}`, { waitUntil: 'networkidle' });
+    const editor = page.locator('#product-manager-visual-editor');
+    const count = page.locator('#manager-visual-interval-count');
+    const save = editor.getByRole('button', { name: 'Save visual changes' });
+    const alert = editor.getByRole('alert');
+    const edit = page
+      .locator('[data-offer-card]', { hasText: 'Every 90 days' })
+      .getByRole('button', { name: 'Edit visually' });
+    await edit.click();
+    await expect(count).toHaveValue('90');
+    await save.click();
+    await expect(page.locator('.toast-success')).toContainText('Pricing draft saved');
+
+    // The limit is the chosen unit's.
+    await edit.click();
+    await page.locator('#manager-visual-interval').selectOption('week');
+    await count.fill('157');
+    await save.click();
+    await expect(alert).toHaveText('Every must be a whole number from 1 to 156.');
+    await page.locator('#manager-visual-interval').selectOption('day');
+    await count.fill('1096');
+    await save.click();
+    await expect(alert).toHaveText('Every must be a whole number from 1 to 1095.');
+    await expect(count).toBeFocused();
+
+    // A page that does not know the limit shows the server's refusal there.
+    await count.evaluate((field) => field.removeAttribute('max'));
+    await save.click();
+    await expect(alert).toHaveText('Every must be at most 1095 for this billing interval');
+    await expect(count).toBeFocused();
+    await expect(count).toHaveAttribute('aria-invalid', 'true');
+  });
+
   test('Manage filters with view links and searches in the filter row', async ({ page }) => {
     await loginAsAdmin(page);
     await page.goto('/b/products/admin/manage', { waitUntil: 'networkidle' });
