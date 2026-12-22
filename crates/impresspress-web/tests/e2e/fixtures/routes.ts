@@ -68,7 +68,7 @@ export const ADMIN_ROUTES: Route[] = [
   // No provider on this server: the empty list under the header's one
   // primary, whose empty-state copy is a secondary.
   { path: '/b/llm/providers', name: 'llm-providers' },
-  // The Privacy policy as a fresh server has it, not written yet: the empty
+  // The Privacy policy as a fresh server has it, with no version: the empty
   // state whose "Write the privacy policy" is the page's one primary.
   { path: '/b/legalpages/admin/privacy', name: 'legal-editor' },
   // Phase 5b PR-2: end-user file browser bucket list + cloudstorage shares.

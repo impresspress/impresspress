@@ -241,6 +241,10 @@ pub(super) fn editor_view<'a>(
             .data("legal-editor-action", "")
             .hidden(!started);
 
+    // The empty state's texts are true with archived versions behind them:
+    // deleting the live version leaves those, and the type is as unpublished
+    // as one nobody has written.
+    //
     // Not started, the empty state's "Write …" is the page's one visible
     // primary: the header's Publish waits hidden, and editor.js removes this
     // empty state as it reveals Save draft and Publish, so the two primaries
@@ -251,9 +255,9 @@ pub(super) fn editor_view<'a>(
             div #legal-editor-empty {
                 (components::empty_state(
                     icons::file_text(),
-                    &format!("No {lower} yet"),
-                    "Nothing has been saved or published yet, so the public page says the \
-                     document has not been published yet.",
+                    &format!("{name} not published"),
+                    "There is no draft and no published version, so the public page says this \
+                     document is not published.",
                     Some(Action::primary(&write, ActionTarget::Delegated("legalpages-start")).render()),
                 ))
             }
@@ -275,11 +279,10 @@ pub(super) fn editor_view<'a>(
                 div #unpublished-note {
                     (components::callout(
                         CalloutTone::Warning,
-                        "Not published yet",
+                        "Not published",
                         html! { p {
-                            "Nothing is live yet: visitors to the public page see that this \
-                             document has not been published. Press Publish when the text is \
-                             ready."
+                            "Nothing is live: visitors to the public page see that this \
+                             document is not published. Press Publish when the text is ready."
                         } },
                         None,
                     ))
@@ -299,7 +302,7 @@ pub(super) fn editor_view<'a>(
                 span #live-version .legal-editor__meta {
                     @match state.live_version {
                         Some(v) => { "Live: v" (v) }
-                        None => "Not published yet",
+                        None => "Not published",
                     }
                 }
                 span #next-version .legal-editor__meta { "Publishes as v" (state.next_version) }

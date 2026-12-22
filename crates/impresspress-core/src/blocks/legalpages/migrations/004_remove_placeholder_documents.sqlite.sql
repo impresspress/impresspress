@@ -5,8 +5,8 @@
 -- default privacy policy. Please update it in the admin panel." to visitors
 -- as the site's policy. Nobody wrote that text for the site, so it is not a
 -- document the site has: this file deletes it. Where nothing else is stored,
--- the public page says the document has not been published yet and the admin
--- editor offers to write it. 003 itself cannot change (a database refuses a
+-- the public page says the document is not published and the admin editor
+-- offers to write it. 003 itself cannot change (a database refuses a
 -- build whose shipped file differs from the one it recorded), so a fresh
 -- install runs both.
 --

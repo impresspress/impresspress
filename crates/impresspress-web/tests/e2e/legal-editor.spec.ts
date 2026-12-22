@@ -59,12 +59,12 @@ test.describe('legal editor', () => {
     // A fresh install has no document: the visitor is told so, and the page
     // offers to write one, titled by its type.
     const visitor = await page.request.get('/b/legalpages/terms');
-    expect(await visitor.text()).toContain('This document has not been published yet.');
-    await expect(page.getByRole('heading', { level: 2, name: 'No terms of service yet' })).toBeVisible();
+    expect(await visitor.text()).toContain('This document is not published.');
+    await expect(page.getByRole('heading', { level: 2, name: 'Terms of service not published' })).toBeVisible();
     await page.getByRole('button', { name: 'Write the terms of service' }).click();
     await expect(title).toHaveValue('Terms of service');
     await expect(content).toHaveValue('');
-    await expect(live).toHaveText('Not published yet');
+    await expect(live).toHaveText('Not published');
     await expect(status).toHaveText('Not saved');
 
     // Saved, it is a draft, and the page says that nothing is live. The note
@@ -78,7 +78,7 @@ test.describe('legal editor', () => {
     await page.reload({ waitUntil: 'networkidle' });
     await expect(content).toHaveValue('## Use\n\nThe first terms.');
     const note = page.locator('#unpublished-note');
-    await expect(note).toContainText('Nothing is live yet');
+    await expect(note).toContainText('Nothing is live');
     expect(
       await page.locator('.shell__body').evaluate((body) => body.scrollHeight - body.clientHeight),
     ).toBeLessThanOrEqual(0);
@@ -380,7 +380,7 @@ test.describe('legal editor', () => {
     await request.dispose();
 
     await page.goto(PRIVACY, { waitUntil: 'networkidle' });
-    await expect(page.getByRole('heading', { level: 2, name: 'No privacy policy yet' })).toBeVisible();
+    await expect(page.getByRole('heading', { level: 2, name: 'Privacy policy not published' })).toBeVisible();
     await expect(page.locator('#legal-editor')).toBeHidden();
     await expect(page.getByRole('button', { name: 'Save draft' })).toBeHidden();
     await expect(page.getByRole('button', { name: 'Publish' })).toBeHidden();

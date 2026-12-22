@@ -382,7 +382,7 @@
 .editor-textarea { display: block; width: 100%; min-height: max(20rem, calc(100dvh - 27rem)); padding: var(--space-4); border: none; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 1rem; line-height: 1.6; background: transparent; color: var(--text-primary); }
 .editor-textarea:focus-visible { outline-offset: -2px; }
 .preview-content { padding: var(--space-6); min-height: max(20rem, calc(100dvh - 27rem)); line-height: 1.8; }
-/* The note that nothing is published yet takes 7.5rem more. */
+/* The note that nothing is published takes 7.5rem more. */
 #legal-editor:has(.callout) :is(.editor-textarea, .preview-content) { min-height: max(20rem, calc(100dvh - 34.5rem)); }
 @media (max-width: 720px) {
 	.preview-content { padding: var(--space-4); }

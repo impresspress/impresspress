@@ -272,7 +272,7 @@ impl LegalPagesBlock {
         let (title, content, version, meta) = match published {
             None => (
                 doc_type.title().to_string(),
-                markdown_to_html("This document has not been published yet."),
+                markdown_to_html("This document is not published."),
                 0,
                 String::new(),
             ),
@@ -2246,7 +2246,7 @@ mod default_documents_tests {
 
     /// Both placeholders' last words, so a page holding either is caught.
     const PLACEHOLDER: &str = "in the admin panel.";
-    const NOT_PUBLISHED: &str = "<p>This document has not been published yet.</p>";
+    const NOT_PUBLISHED: &str = "<p>This document is not published.</p>";
     const DRAFT_BADGE: &str =
         r#"<span id="document-status"><span class="badge badge-warning">Draft"#;
     const PUBLISHED_BADGE: &str =
@@ -2314,7 +2314,7 @@ mod default_documents_tests {
             let editor = editor_page(&ctx, &wire).await;
             let lower = title.to_lowercase();
             assert!(
-                editor.contains(&format!("No {lower} yet")),
+                editor.contains(&format!("{title} not published")),
                 "{wire}: {editor}"
             );
             assert!(
@@ -2363,6 +2363,59 @@ mod default_documents_tests {
         .await;
         assert_editor_shows_live(&ctx, "privacy", "Our own policy.").await;
         assert_eq!(documents::count(&ctx).await.expect("count"), 2);
+    }
+
+    /// Deleting the live version leaves the ones it replaced, archived. The
+    /// document has been published before, so no page says "yet", and the next
+    /// publish is numbered after the archived version.
+    #[tokio::test]
+    async fn with_only_an_archived_version_the_pages_say_not_published() {
+        let ctx = test_ctx().await;
+        let mut live = String::new();
+        for content in ["The first policy.", "The second policy."] {
+            let published = send(
+                &ctx,
+                "create",
+                "/b/legalpages/admin/publish",
+                json!({"doc_type": "privacy", "doc_id": live, "title": "Privacy", "content": content}),
+            )
+            .await;
+            live = published["doc_id"].as_str().expect("doc_id").to_string();
+        }
+        send(
+            &ctx,
+            "delete",
+            &format!("/b/legalpages/api/documents/{live}"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(documents::count(&ctx).await.expect("count"), 1);
+
+        assert!(public_page(&ctx, "privacy").await.contains(NOT_PUBLISHED));
+        let editor = editor_page(&ctx, "privacy").await;
+        for text in [
+            "Privacy policy not published",
+            "There is no draft and no published version",
+            "Write the privacy policy",
+            "Publishes as v2",
+        ] {
+            assert!(editor.contains(text), "{text:?}: {editor}");
+        }
+
+        send(
+            &ctx,
+            "create",
+            "/b/legalpages/admin/save",
+            json!({"doc_type": "privacy", "doc_id": "", "title": "Privacy", "content": "A third."}),
+        )
+        .await;
+        let draft = editor_page(&ctx, "privacy").await;
+        assert!(draft.contains("Nothing is live: visitors"), "{draft}");
+        for html in [&editor, &draft] {
+            for claim in ["published yet", "live yet", "policy yet"] {
+                assert!(!html.contains(claim), "{claim:?}: {html}");
+            }
+        }
     }
 
     /// A database from the release that shipped 003, with its placeholders
@@ -2817,12 +2870,15 @@ mod tests {
         );
         let (actions, s) = split(view);
         assert!(
-            s.contains(r#"<h2 class="empty__title">No privacy policy yet</h2>"#),
+            s.contains(r#"<h2 class="empty__title">Privacy policy not published</h2>"#),
             "{s}"
         );
         assert!(s.contains(r#"data-action="legalpages-start">Write the privacy policy</button>"#));
         assert!(s.contains(r#"id="legal-editor" hidden"#), "{s}");
-        assert!(s.contains("Not published yet"));
+        assert!(
+            s.contains(r#"id="live-version">Not published</span>"#),
+            "{s}"
+        );
         for id in ["btn-save", "btn-publish"] {
             let at = actions
                 .find(&format!(r#"id="{id}""#))
