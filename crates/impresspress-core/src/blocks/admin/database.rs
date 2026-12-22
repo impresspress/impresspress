@@ -202,9 +202,9 @@ impl QueryValidationError {
 /// D1's own limit on one statement, so a longer query could not run on every
 /// backend. Values belong in the JSON route's `args`, which it does not count.
 ///
-/// The editor's textarea has it as `maxlength`, which counts UTF-16 units, so
-/// a query with characters beyond ASCII can pass there and be refused here.
-pub(in crate::blocks::admin) const MAX_QUERY_BYTES: usize = 100_000;
+/// The editor's textarea has no `maxlength`: a browser cuts a longer paste
+/// without a word, and what is left may be a query that means something else.
+const MAX_QUERY_BYTES: usize = 100_000;
 
 /// Refuse `query` unless its text is that of a read-only SQL statement of at
 /// most [`MAX_QUERY_BYTES`].
@@ -367,7 +367,13 @@ fn validate_text(query: &str) -> Result<(), QueryValidationError> {
         }
     }
 
-    let first_word = text.split_whitespace().next().unwrap_or("");
+    // `SELECT*` and `WITH"x"` start with the keyword on every backend. That is
+    // known of the code; in raw text the word has to stand alone.
+    let first_word = if is_code {
+        leading_word(&text).0
+    } else {
+        text.split_whitespace().next().unwrap_or("")
+    };
     match first_word {
         "SELECT" | "WITH" => Ok(()),
         "PRAGMA" if is_safe_pragma(&text["PRAGMA".len()..]) => Ok(()),
@@ -1053,6 +1059,8 @@ mod tests {
     fn validate_explains_only_a_select_or_a_with() {
         for sql in [
             "EXPLAIN SELECT* FROM t",
+            "EXPLAIN(ANALYZE)SELECT 1",
+            "EXPLAIN(ANALYZE)WITH\"x\"AS(SELECT 1)SELECT*FROM\"x\"",
             "explain query plan select 1",
             "EXPLAIN ANALYSE VERBOSE SELECT 1",
             "EXPLAIN /* c */ ( ANALYZE , FORMAT JSON ) /* c */ SELECT 1;",
@@ -1088,6 +1096,44 @@ mod tests {
                 "{sql}"
             );
             assert!(matches!(err, QueryValidationError::BadRequest(_)), "{sql}");
+        }
+    }
+
+    #[test]
+    fn validate_ends_the_first_word_where_an_identifier_ends() {
+        for sql in [
+            "SELECT* FROM t",
+            "SELECT(1)",
+            "SELECT'a'",
+            "SELECT\"a\"FROM t",
+            "SELECT-1",
+            "SELECT/**/1",
+            "WITH\"x\"AS(SELECT 1)SELECT*FROM\"x\"",
+        ] {
+            assert!(validate_readonly_query(sql).is_ok(), "{sql}");
+        }
+        for sql in [
+            "SELECTX 1",
+            "SELECT_ 1",
+            "SELECT1",
+            "SELECT$ 1",
+            "SELECTé 1",
+            "WITHX AS (SELECT 1) SELECT 1",
+            "EXPLAINX SELECT 1",
+            "PRAGMAX table_info(t)",
+            "1SELECT 1",
+            "(SELECT 1)",
+            "\"SELECT\" 1",
+            "*SELECT 1",
+            // No code view: the word stands alone or is not the keyword.
+            "SELECT* FROM `t`",
+        ] {
+            let err = validate_readonly_query(sql).unwrap_err();
+            assert_eq!(
+                err.message(),
+                "Only SELECT, PRAGMA, EXPLAIN, and WITH queries are allowed",
+                "{sql}"
+            );
         }
     }
 

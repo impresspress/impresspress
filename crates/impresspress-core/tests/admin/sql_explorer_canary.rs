@@ -76,6 +76,7 @@ async fn reads_that_only_mention_a_write_run() {
         "SELECT 'a;b' x",
         "-- today's roles\r\nSELECT * FROM impresspress__admin__roles",
         "SELECT name AS last_update, id AS delete_at FROM impresspress__admin__roles",
+        "SELECT* FROM impresspress__admin__audit_logs",
     ] {
         let (status, body) = run_json(&ctx, query).await;
         assert_eq!(status, 200, "{query}: {body}");
@@ -97,4 +98,28 @@ async fn nothing_to_run_says_so() {
         let html = run_editor(&ctx, query).await;
         assert!(html.contains("Enter a query to run"), "{query:?}: {html}");
     }
+}
+
+/// The editor takes a long query whole and shows why it is refused. With a
+/// `maxlength` the browser would cut a paste, and what is left could run.
+#[tokio::test]
+async fn an_over_long_query_is_refused_and_not_cut() {
+    const REFUSAL: &str = "This query is too long for the SQL editor (limit 100 KB)";
+    let ctx = explorer_ctx().await;
+    let query = format!("SELECT 1 -- {}", "x".repeat(150_000));
+    let (status, body) = run_json(&ctx, &query).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains(REFUSAL), "{body}");
+    let html = run_editor(&ctx, &query).await;
+    assert!(html.contains(REFUSAL), "{html}");
+
+    let mut page = admin_msg("retrieve", "/b/admin/database");
+    page.set_meta("req.query.tab", "sql");
+    let out = ctx.dispatch_resolved(page).await;
+    let parts = wafer_block::http_codec::collect_http_response(out).await;
+    let page = String::from_utf8_lossy(&parts.body);
+    let editor = &page[page.find("<textarea").expect("the SQL editor")..];
+    let tag = &editor[..editor.find('>').expect("a closed tag")];
+    assert!(tag.contains("name=\"query\""), "{tag}");
+    assert!(!tag.contains("maxlength"), "{tag}");
 }
