@@ -62,6 +62,7 @@ enum Route {
     ObjectListPage,
     FolderListPage,
     CloudStoragePage,
+    OpenFile,
     // User storage JSON API
     ListBuckets,
     CreateBucket,
@@ -85,7 +86,7 @@ enum Route {
 /// `req.param.*` for the handlers' `msg.var` readers.
 ///
 /// Order is dispatch order. The admin rows and the share link come first
-/// because `/b/storage/{bucket}/` and `/b/storage/{bucket}/{prefix...}/` at
+/// because `/b/storage/{bucket}/` and `/b/storage/{bucket}/{prefix...}/` near
 /// the end would otherwise claim `/b/storage/admin/` and every other
 /// slash-terminated path; the router's `endpoint_auth` is order-independent
 /// and takes the strictest matching row, so a generic row can never lower the
@@ -213,6 +214,10 @@ const ROUTES: &[EndpointRoute<Route>] = &[
         Route::CreateBucket,
     )
     .summary("Create bucket")
+    .description(
+        "A name is 3 to 63 lowercase letters, digits and hyphens. A name this service uses in \
+         its own addresses is refused with a 400 that lists them.",
+    )
     .output(response_schema_of::<contracts::BucketCreatedResponse>)
     .tags(&["storage"]),
     // Never declared before this PR; `storage/search.rs` scopes both by
@@ -244,9 +249,9 @@ const ROUTES: &[EndpointRoute<Route>] = &[
     // `serving::user_object_leading_meta` builds — the stored MIME type once
     // `normalized_content_type` has vetted it, `X-Content-Type-Options:
     // nosniff`, and a `Content-Disposition` that is `inline` only for the
-    // types that cannot carry script. The path schema alone surfaces the
-    // request shape in `/openapi.json` without mislabeling the response as
-    // `application/json`.
+    // types that cannot carry script and only without `?download=1`. The
+    // parameter schemas alone surface the request shape in `/openapi.json`
+    // without mislabeling the response as `application/json`.
     EndpointRoute::authenticated(
         HttpMethod::Get,
         "/b/storage/api/buckets/{name}/objects/{key...}",
@@ -255,6 +260,7 @@ const ROUTES: &[EndpointRoute<Route>] = &[
     .summary("Download file")
     .description("Returns the raw object bytes with the stored Content-Type — not a JSON envelope.")
     .path_params(object_path_schema)
+    .query_params(get_object_query_schema)
     .tags(&["storage"]),
     EndpointRoute::authenticated(
         HttpMethod::Delete,
@@ -287,6 +293,10 @@ const ROUTES: &[EndpointRoute<Route>] = &[
         Route::UploadObject,
     )
     .summary("Upload file")
+    .description(
+        "Stores the request body, or the file part of a multipart body, under `?key=`. A key \
+         that ends in `/` or has an empty folder name is refused with a 400.",
+    )
     .path_params(list_objects_path_schema)
     .output(response_schema_of::<contracts::ObjectUploadedResponse>)
     .tags(&["storage"]),
@@ -346,6 +356,22 @@ const ROUTES: &[EndpointRoute<Route>] = &[
         Route::FolderListPage,
     )
     .summary("Object list (nested)"),
+    // The object as a place a browser goes: what the file list links to, and
+    // with `?download=1` what its Download follows. The same handler as the
+    // API row above, whose address is the API's and so answers a refusal in
+    // JSON whoever asks (`ui::wants_page`); here a browser is shown a page, and
+    // sent to sign in when its session has ended.
+    //
+    // After the folder rows, which end in a slash: a folder page of a bucket
+    // named `files` is that page, and no file.
+    EndpointRoute::authenticated(
+        HttpMethod::Get,
+        "/b/storage/files/{name}/{key...}",
+        Route::OpenFile,
+    )
+    .summary("Open or download a file (user)")
+    .path_params(object_path_schema)
+    .query_params(get_object_query_schema),
 ];
 
 /// Whether a matched route runs the per-user preamble in `handle`: a session
@@ -372,6 +398,7 @@ const fn user_preamble(route: Route) -> bool {
         | Route::ObjectListPage
         | Route::FolderListPage
         | Route::CloudStoragePage
+        | Route::OpenFile
         | Route::ListBuckets
         | Route::CreateBucket
         | Route::DeleteBucket
@@ -429,6 +456,17 @@ fn object_path_schema() -> serde_json::Value {
         "properties": {
             "name": {"type": "string", "description": "Bucket name"},
             "key": {"type": "string", "description": "Object key (may contain '/')"}
+        }
+    })
+}
+
+/// Query-parameter schema for the object download; hand-written for the reason
+/// given on [`list_objects_path_schema`].
+fn get_object_query_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "download": {"type": "string", "enum": ["1"], "description": "`1` serves the file as an attachment, so a browser saves it. Without it, a type that is safe to show (an image, a PDF, plain text) is served inline."}
         }
     })
 }
@@ -560,7 +598,7 @@ crate::impresspress_feature_block! {
             Route::DeleteBucket => storage::handle_delete_bucket(ctx, &msg).await,
             Route::ListObjects => storage::handle_list_objects(ctx, &msg).await,
             Route::UploadObject => storage::handle_upload_object(ctx, &msg, input).await,
-            Route::GetObject => storage::handle_get_object(ctx, &msg).await,
+            Route::GetObject | Route::OpenFile => storage::handle_get_object(ctx, &msg).await,
             Route::DeleteObject => storage::handle_delete_object(ctx, &msg).await,
             Route::Search => storage::handle_search(ctx, &msg).await,
             Route::Recent => storage::handle_recent(ctx, &msg).await,
@@ -753,12 +791,8 @@ mod test_support {
         share_ctx_on(ctx, bucket, owner, Arc::new(InMemoryStorageService::new())).await
     }
 
-    async fn share_ctx_on(
-        mut ctx: TestContext,
-        bucket: &str,
-        owner: &str,
-        storage: Arc<dyn wafer_core::interfaces::storage::service::StorageService>,
-    ) -> TestContext {
+    /// The real `wafer-run/crypto` block, which draws a share's token.
+    pub(super) fn register_crypto(ctx: &mut TestContext) {
         let crypto_svc = Arc::new(
             wafer_block_crypto::service::Argon2JwtCryptoService::new(
                 // ≥ 32 bytes for the HMAC-SHA256 minimum-length check.
@@ -772,6 +806,15 @@ mod test_support {
                 crypto_svc,
             )),
         );
+    }
+
+    async fn share_ctx_on(
+        mut ctx: TestContext,
+        bucket: &str,
+        owner: &str,
+        storage: Arc<dyn wafer_core::interfaces::storage::service::StorageService>,
+    ) -> TestContext {
+        register_crypto(&mut ctx);
         ctx.register_block("wafer-run/storage", crate::blocks::storage::create(storage));
 
         let data = crate::util::json_map(serde_json::json!({
@@ -828,11 +871,12 @@ mod test_support {
         bucket: &str,
         key: &str,
     ) -> Result<(Vec<u8>, wafer_core::clients::storage::ObjectInfo), wafer_run::WaferError> {
-        let blob_key = super::repo::objects::find_blob_key(ctx, bucket, key)
+        let blob_key = super::repo::objects::find_stored(ctx, bucket, key)
             .await?
             .ok_or_else(|| {
                 wafer_run::WaferError::new(wafer_run::ErrorCode::NotFound, "no object row")
-            })?;
+            })?
+            .blob_key();
         wafer_core::clients::storage::get(ctx, bucket, &blob_key).await
     }
 
@@ -1055,6 +1099,156 @@ mod test_support {
 }
 
 #[cfg(test)]
+mod open_file_tests {
+    //! `GET /b/storage/files/{name}/{key...}` as a browser and as an API
+    //! client ask for it, through the central router and the block.
+
+    use std::sync::Arc;
+
+    use wafer_block::http_codec::{collect_http_response, HttpResponseParts};
+    use wafer_core::clients::storage as store;
+
+    use super::{
+        test_support::{share_ctx, upload},
+        *,
+    };
+    use crate::test_support::{anon_msg, auth_msg, TestContext};
+
+    const BROWSER: &str = "text/html,application/xhtml+xml,*/*;q=0.8";
+    const DOWNLOAD: &str = "/b/storage/files/photos/nested/a%20b.png";
+
+    async fn with_a_file() -> TestContext {
+        let mut ctx = share_ctx("photos", "alice").await;
+        upload(
+            &ctx,
+            "photos",
+            "nested/a b.png",
+            b"PNG",
+            "image/png",
+            "alice",
+        )
+        .await;
+        ctx.register_block(FilesBlock::BLOCK_NAME, Arc::new(FilesBlock::new()));
+        ctx
+    }
+
+    /// What `{path}?download=1` answers `user` (nobody when empty).
+    async fn get(ctx: &TestContext, path: &str, user: &str, accept: &str) -> HttpResponseParts {
+        let mut msg = if user.is_empty() {
+            anon_msg("retrieve", path)
+        } else {
+            auth_msg("retrieve", path, user)
+        };
+        msg.set_meta("http.header.accept", accept);
+        msg.set_meta("http.raw_query", "download=1");
+        msg.set_meta("req.query.download", "1");
+        collect_http_response(ctx.dispatch_resolved(msg).await).await
+    }
+
+    fn header<'a>(parts: &'a HttpResponseParts, name: &str) -> Option<&'a str> {
+        let found = parts
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name));
+        found.map(|(_, value)| value.as_str())
+    }
+
+    /// The refusal as a page for a browser and as JSON for an API client, with
+    /// one status.
+    async fn assert_refused(ctx: &TestContext, path: &str, user: &str, status: u16, says: &str) {
+        let page = get(ctx, path, user, BROWSER).await;
+        let html = String::from_utf8(page.body.clone()).expect("html");
+        assert_eq!(page.status, status, "{html}");
+        assert!(crate::ui::layout::is_document(&html), "{html}");
+        assert!(html.contains(says), "{says}: {html}");
+
+        let api = get(ctx, path, user, "application/json").await;
+        assert_eq!(api.status, status);
+        let json: serde_json::Value = serde_json::from_slice(&api.body).expect("JSON, not a page");
+        assert!(json["message"].is_string(), "{json}");
+    }
+
+    #[tokio::test]
+    async fn a_download_is_the_files_bytes_as_an_attachment() {
+        let ctx = with_a_file().await;
+        for accept in [BROWSER, "application/json"] {
+            let file = get(&ctx, DOWNLOAD, "alice", accept).await;
+            assert_eq!(file.status, 200);
+            assert_eq!(file.body, b"PNG");
+            assert_eq!(
+                header(&file, "Content-Disposition"),
+                Some("attachment; filename=\"a b.png\"")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_served_is_a_page_for_a_browser_and_json_for_a_client() {
+        let ctx = with_a_file().await;
+        let gone = "/b/storage/files/photos/gone.png";
+        assert_refused(&ctx, gone, "alice", 404, "It may have been deleted.").await;
+        assert_refused(&ctx, DOWNLOAD, "mallory", 403, "Access denied").await;
+
+        let blob_key = repo::objects::find_stored(&ctx, "photos", "nested/a b.png")
+            .await
+            .expect("lookup")
+            .expect("the object")
+            .blob_key();
+        store::delete(&ctx, "photos", &blob_key)
+            .await
+            .expect("take the bytes away");
+        assert_refused(&ctx, DOWNLOAD, "alice", 503, "can't be served right now").await;
+    }
+
+    /// A bucket and a key are the caller's words, and a folder named `api`
+    /// makes no address the API's: signed out, its files and its folder page
+    /// lead to the login page, and a file that is gone is a page. The API's own
+    /// addresses answer a browser in JSON.
+    #[tokio::test]
+    async fn a_folder_named_api_is_a_folder() {
+        let ctx = with_a_file().await;
+        for path in [
+            "/b/storage/files/photos/docs/api/spec.json",
+            "/b/storage/files/photos/api/spec.json",
+            "/b/storage/photos/api/",
+        ] {
+            let page = get(&ctx, path, "", BROWSER).await;
+            assert_eq!(page.status, 302, "{path}");
+            let login = header(&page, "Location").expect("a redirect");
+            assert!(login.starts_with("/b/auth/login?redirect="), "{login}");
+        }
+        for path in [
+            "/b/storage/files/photos/docs/api/spec.json",
+            "/b/storage/files/photos/api/spec.json",
+        ] {
+            assert_refused(&ctx, path, "alice", 404, "It may have been deleted.").await;
+        }
+        for path in ["/b/storage/api/buckets", "/b/storage/admin/api/stats"] {
+            let api = get(&ctx, path, "", BROWSER).await;
+            assert_eq!(api.status, 401, "{path}");
+            serde_json::from_slice::<serde_json::Value>(&api.body).expect("JSON, not a page");
+        }
+    }
+
+    /// A session that ended: a browser is sent to sign in, and comes back to
+    /// the download; a client is told to sign in.
+    #[tokio::test]
+    async fn a_signed_out_download_is_a_login_redirect_for_a_browser() {
+        let ctx = with_a_file().await;
+        let page = get(&ctx, DOWNLOAD, "", BROWSER).await;
+        assert_eq!(page.status, 302);
+        let login = format!(
+            "/b/auth/login?redirect={}",
+            crate::util::urlencode(&format!("{DOWNLOAD}?download=1"))
+        );
+        assert_eq!(header(&page, "Location"), Some(login.as_str()));
+
+        let api = get(&ctx, DOWNLOAD, "", "application/json").await;
+        assert_eq!(api.status, 401);
+    }
+}
+
+#[cfg(test)]
 mod table_tests {
     use wafer_run::{AuthLevel, Block as _, Message};
 
@@ -1072,6 +1266,21 @@ mod table_tests {
             assert_eq!(ep.path, row.template);
             assert_eq!(ep.auth, row.auth, "{}", row.template);
         }
+    }
+
+    /// A bucket's own pages are at `/b/storage/{bucket}/…`, so a name that is
+    /// a fixed segment there belongs to another route.
+    #[test]
+    fn the_reserved_bucket_names_are_the_fixed_segments_beside_a_buckets() {
+        let mut fixed: Vec<&str> = ROUTES
+            .iter()
+            .filter_map(|row| row.template.strip_prefix("/b/storage/"))
+            .filter_map(|rest| rest.split('/').next())
+            .filter(|segment| !segment.is_empty() && !segment.starts_with('{'))
+            .collect();
+        fixed.sort_unstable();
+        fixed.dedup();
+        assert_eq!(fixed, storage::RESERVED_BUCKET_NAMES);
     }
 
     fn resolve(action: &str, path: &str) -> (Option<Route>, Message) {
@@ -1216,6 +1425,19 @@ mod table_tests {
                 Route::FolderListPage,
                 &[("bucket", "photos"), ("prefix", "my files")],
             ),
+            (
+                "retrieve",
+                "/b/storage/files/photos/nested/b.png",
+                Route::OpenFile,
+                &[("name", "photos"), ("key", "nested/b.png")],
+            ),
+            // A bucket may be called `files`: its pages end in a slash.
+            (
+                "retrieve",
+                "/b/storage/files/nested/deep/",
+                Route::FolderListPage,
+                &[("bucket", "files"), ("prefix", "nested/deep")],
+            ),
             ("retrieve", "/b/cloudstorage", Route::CloudStoragePage, &[]),
             ("retrieve", "/b/cloudstorage/", Route::CloudStoragePage, &[]),
             (
@@ -1307,6 +1529,7 @@ mod table_tests {
             ("retrieve", "/b/storage/api/recent"),
             ("delete", "/b/storage/api/buckets/photos"),
             ("retrieve", "/b/storage/photos/nested/"),
+            ("retrieve", "/b/storage/files/photos/nested/b.png"),
             (
                 "retrieve",
                 "/b/storage/api/buckets/photos/objects/nested/b.png",

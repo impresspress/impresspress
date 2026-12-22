@@ -69,7 +69,7 @@ table.data-table { border-collapse: separate; border-spacing: 0; }
 	display: flex; align-items: center; min-height: var(--target-min); width: 100%;
 	padding: var(--space-2) var(--space-3); border: 0; border-radius: var(--radius-sm);
 	background: transparent; color: var(--text-primary);
-	font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer;
+	font: inherit; font-size: var(--text-sm); text-align: left; text-decoration: none; cursor: pointer;
 }
 .row-menu__item:hover, .row-menu__item:focus-visible { background: var(--bg-hover); }
 .row-menu__item--danger { color: var(--accent-danger-text); }
@@ -417,38 +417,39 @@ a.pagination__link:hover { background: var(--bg-hover); }
 
 /* The share-link tables (`blocks/files`: the owner's on /b/cloudstorage/,
    administration's on Storage › Shares) narrow by their own width, as the
-   grant tables do. Where a table is too narrow for its columns the row keeps
-   the file, the expiry, the access count and (the owner's) the revoke
-   control, and the rest is one line under the file (`.share-table__meta`):
-   the owner's table drops its 64-character token and the created date (the
-   line says when), administration's drops the token prefix and the owner
-   (the line names both). Without this the owner's table scrolled sideways
-   from 721 to about 900px with the revoke control out of view.
-
-   The thresholds are the tables' six- and five-column minimum widths in
-   CI's font (DejaVu Sans, wider than most): the owner's is about 43.5rem
-   with an expiry and a created date that do not wrap (695px in a 670px
-   container at 960 with a 40rem threshold), so it goes compact below
-   45rem.
+   grant tables do. Where a table is too narrow for its columns some of them
+   become one line under the file (`.share-table__meta`): first the owner's
+   created date, and administration's token prefix and owner; then, while the
+   rows are still a table and not the phone's cards, the expiry and the
+   accesses too (`.share-table__rest`). The file, the status and the owner's
+   copy and revoke controls always keep their place.
 
    Headers and cells are hidden by their column's label (`data-label`):
    a column renamed in `SHARE_COLUMNS` / `ADMIN_SHARE_COLUMNS` is renamed here too,
    and its place in the list does not matter. */
 .share-table { container: share-table / inline-size; }
+.share-table .data-table__cell--actions .btn { vertical-align: middle; }
 .share-table__meta {
 	display: none; margin-top: var(--space-1);
 	font-size: var(--text-sm); font-weight: 400; color: var(--text-secondary);
 }
-@container share-table (max-width: 45rem) {
-	.share-table--owner :is(th, td):is([data-label="Token"], [data-label="Created"]) { display: none; }
+.share-table__rest { display: none; }
+@container share-table (max-width: 54rem) {
+	.share-table--owner :is(th, td)[data-label="Created"] { display: none; }
 	.share-table--owner .share-table__meta { display: block; }
-	/* The expiry is the row's one date left in a column: it wraps between
-	   the day and the time rather than push Revoke out of view. */
-	.share-table--owner td[data-label="Expires"] .datetime { white-space: normal; }
 }
-@container share-table (max-width: 34rem) {
+@container share-table (max-width: 48rem) {
 	.share-table--admin :is(th, td):is([data-label="Token"], [data-label="Created by"]) { display: none; }
 	.share-table--admin .share-table__meta { display: block; }
+}
+@media (min-width: 721px) {
+	@container share-table (max-width: 45rem) {
+		.share-table :is(th, td):is([data-label="Expires"], [data-label="Accesses"]) { display: none; }
+		.share-table__rest { display: inline; }
+		/* Several dates in a narrow column: each may wrap between the day and
+		   the time. */
+		.share-table__meta .datetime { white-space: normal; }
+	}
 }
 
 /* A bucket's file list (`blocks/files/pages_user/objects.rs`) narrows by

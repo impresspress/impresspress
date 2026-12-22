@@ -124,9 +124,21 @@ fn upload_secondary() -> Markup {
         .render()
 }
 
+/// The address a browser opens the object at (`Route::OpenFile`): the file, or
+/// a page that says why there is none.
+fn file_path(bucket: &str, key: &str) -> String {
+    let key: Vec<String> = key.split('/').map(url_path_encode).collect();
+    format!(
+        "/b/storage/files/{}/{}",
+        url_path_encode(bucket),
+        key.join("/")
+    )
+}
+
 /// A file row's "more actions" trigger: the shared `.btn--icon` button, named
-/// after the file. `files-browser.js` opens the row's menu (Share / Copy link
-/// / Delete) from it and drives the menu from the keyboard.
+/// after the file. `files-browser.js` opens the row's menu (Share / Download /
+/// Delete) from it and drives the menu from the keyboard; Download is a link
+/// to `data-download`.
 fn row_menu_trigger(bucket: &str, key: &str, filename: &str) -> Markup {
     html! {
         button .btn .btn--quiet .btn--icon
@@ -134,6 +146,7 @@ fn row_menu_trigger(bucket: &str, key: &str, filename: &str) -> Markup {
             data-action-menu
             data-bucket=(bucket)
             data-key=(key)
+            data-download={(file_path(bucket, key)) "?download=1"}
             aria-haspopup="menu"
             aria-expanded="false"
             aria-label={"Actions for " (filename)}
@@ -172,8 +185,8 @@ fn render_bulk_bar() -> Markup {
 /// file's name (`.object-table__meta`), so the name keeps its room.
 ///
 /// Folder rows link into `/b/storage/{bucket}/{prefix}{folder}/`. File rows
-/// show the filename portion (after the `current_prefix`), link to the
-/// download route, carry a checkbox named after the file for bulk actions and
+/// show the filename portion (after the `current_prefix`), link to the file
+/// ([`file_path`]), carry a checkbox named after the file for bulk actions and
 /// a "more actions" menu trigger. A folder has neither, nor a size or date:
 /// those cells are empty, so a card drops them.
 pub fn render_objects_table(
@@ -197,15 +210,6 @@ pub fn render_objects_table(
     });
     let file_rows = listing.files.iter().map(|f| {
         let filename = f.key.strip_prefix(current_prefix).unwrap_or(&f.key);
-        let download_href = format!(
-            "/b/storage/api/buckets/{}/objects/{}",
-            url_path_encode(bucket),
-            f.key
-                .split('/')
-                .map(url_path_encode)
-                .collect::<Vec<_>>()
-                .join("/"),
-        );
         TableRow::new(vec![
             // The label is the checkbox's hit area and its name.
             html! {
@@ -215,7 +219,7 @@ pub fn render_objects_table(
                 }
             },
             html! {
-                a href=(download_href) { (filename) }
+                a href=(file_path(bucket, &f.key)) { (filename) }
                 span .object-table__meta { "Modified " (components::timestamp(&f.modified)) }
             },
             html! { (format_bytes(f.size)) },
@@ -244,10 +248,15 @@ pub fn render_objects_table(
     }
 }
 
-/// The "Create share link" modal a row's menu opens: the shared
-/// `components::modal` dialog. `files-browser.js` (`shareModal`) writes the
-/// object it is about into `#share-object` and opens it through chrome.js's
-/// `openModal` event; its form handler POSTs `/b/cloudstorage/shares`.
+/// The "Share link" modal a row's menu opens: the shared `components::modal`
+/// dialog, in one of two states. It opens on the form; `files-browser.js`
+/// (`shareModal`) writes the object it is about into `#share-object` and opens
+/// it through chrome.js's `openModal` event, and its form handler POSTs
+/// `/b/cloudstorage/shares`. Once the link exists the form gives way to
+/// `[data-share-result]`, which shows it in a read-only field and has nothing
+/// left to submit. The field is what makes the link obtainable where the
+/// browser gives a page no clipboard; Copy is chrome.js's `copy-text`, which
+/// selects the field when it cannot copy it.
 ///
 /// The expiry values are HOURS — the unit that endpoint takes in
 /// `expires_in_hours`; the labels are the days the user thinks in. There is
@@ -256,10 +265,13 @@ pub fn render_objects_table(
 /// (`IMPRESSPRESS__FILES__MAX_SHARE_EXPIRY_HOURS`), which the server applies
 /// to a request that names no expiry at all. The `cloud` tests read these
 /// options back out of this markup and hold them to the endpoint.
+///
+/// A refusal is shown in the form: at "Max accesses" when it is about that
+/// field, above the buttons otherwise.
 pub(crate) fn render_share_modal() -> Markup {
     components::modal(
         "share-link",
-        "Create share link",
+        "Share link",
         html! {
             form method="dialog" {
                 p .text-sm .text-muted .mb-3 { "Object: " code #share-object {} }
@@ -274,14 +286,34 @@ pub(crate) fn render_share_modal() -> Markup {
                 }
                 div .form-group {
                     label .form-label for="share-max" { "Max accesses" }
-                    input .form-input #share-max name="max" type="number" min="0"
-                        placeholder="Unlimited" aria-describedby="share-max-hint";
+                    input .form-input #share-max name="max" type="number"
+                        min="1" max=(repo::shares::MAX_ACCESS_COUNT)
+                        placeholder="Unlimited" aria-describedby="share-max-hint share-max-error";
                     p .form-hint #share-max-hint { "Leave empty for no limit." }
+                    p .form-error #share-max-error role="alert" hidden {}
                 }
+                p .form-error #share-error role="alert" hidden {}
                 (components::modal_footer(html! {
                     (components::modal_cancel())
                     (Action::primary("Create link", ActionTarget::Submit { form: None }).render())
                 }))
+            }
+            div data-share-result hidden {
+                p .mb-3 {
+                    "Share link created. Anyone who has it can open " code #share-link-file {} "."
+                }
+                div .form-group {
+                    label .form-label for="share-url" { "Link" }
+                    div .input-group {
+                        input .form-input #share-url type="text" readonly;
+                        (Action::secondary("Copy", ActionTarget::Delegated("copy-text"))
+                            .data("copy-source", "share-url")
+                            .render())
+                    }
+                }
+                (components::modal_footer(
+                    Action::primary("Done", ActionTarget::Delegated("modal-close")).render(),
+                ))
             }
         },
     )
@@ -634,7 +666,7 @@ mod tests {
         assert!(html.contains(">c.png<"), "filename portion missing: {html}");
         // The download link still uses the full key.
         assert!(
-            html.contains(r#"href="/b/storage/api/buckets/photos/objects/nested/sub/c.png""#),
+            html.contains(r#"href="/b/storage/files/photos/nested/sub/c.png""#),
             "download href wrong: {html}"
         );
     }
@@ -652,7 +684,7 @@ mod tests {
         };
         let html = render_objects_table("photos", "", &listing).into_string();
         assert!(
-            html.contains(r#"href="/b/storage/api/buckets/photos/objects/report%20Q2.pdf""#),
+            html.contains(r#"href="/b/storage/files/photos/report%20Q2.pdf""#),
             "download href not URL-encoded: {html}"
         );
         // Display text remains the raw filename (HTML-escaped by maud).
@@ -702,7 +734,7 @@ mod tests {
             "the row checkbox is labelled: {html}"
         );
         assert!(
-            html.contains(r#"<button class="btn btn--quiet btn--icon" type="button" data-action-menu data-bucket="photos" data-key="nested/report.pdf" aria-haspopup="menu" aria-expanded="false" aria-label="Actions for report.pdf"><svg"#),
+            html.contains(r#"<button class="btn btn--quiet btn--icon" type="button" data-action-menu data-bucket="photos" data-key="nested/report.pdf" data-download="/b/storage/files/photos/nested/report.pdf?download=1" aria-haspopup="menu" aria-expanded="false" aria-label="Actions for report.pdf"><svg"#),
             "the menu trigger is the shared icon button with an SVG and a name: {html}"
         );
         assert!(!html.contains('⋯'), "no text glyph for an icon: {html}");
@@ -748,7 +780,7 @@ mod tests {
         );
         assert!(
             html.contains(concat!(
-                r#"<a href="/b/storage/api/buckets/photos/objects/a.png">a.png</a>"#,
+                r#"<a href="/b/storage/files/photos/a.png">a.png</a>"#,
                 r#"<span class="object-table__meta">Modified <time class="datetime" datetime="2026-05-06T10:00:00.000Z""#
             )),
             "{html}"
@@ -806,6 +838,35 @@ mod tests {
             html.contains(r#"<button class="btn btn--primary" type="submit">Create link</button>"#),
             "{html}"
         );
+    }
+
+    /// The dialog's second state is in the page from the start, hidden: the
+    /// link in a read-only field, a way to copy it, and Done — no second
+    /// submit.
+    #[test]
+    fn the_share_dialog_has_a_result_that_shows_the_link() {
+        let html = render_share_modal().into_string();
+        let (form, result) = html
+            .split_once("<div data-share-result hidden>")
+            .expect("the result state is rendered, hidden");
+        assert!(
+            form.contains(r#"type="number" min="1" max="2147483647""#),
+            "zero is not a cap: {form}"
+        );
+        assert!(result.contains("Share link created."), "{result}");
+        assert!(
+            result.contains(r#"<input class="form-input" id="share-url" type="text" readonly"#),
+            "{result}"
+        );
+        assert!(
+            result.contains(r#"data-copy-source="share-url""#),
+            "{result}"
+        );
+        assert!(
+            result.contains(r#"data-action="modal-close">Done</button>"#),
+            "{result}"
+        );
+        assert!(!result.contains(r#"type="submit""#), "{result}");
     }
 
     #[test]

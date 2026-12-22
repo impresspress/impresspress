@@ -1633,7 +1633,7 @@ const CAUSE_DROPPED: &[(&str, usize, &str)] = &[
     ),
     (
         "files",
-        3,
+        1,
         "read: a share row with no expiry, an unparseable one, or no bucket or \
          key — the lookup succeeded, so there is no cause to carry",
     ),

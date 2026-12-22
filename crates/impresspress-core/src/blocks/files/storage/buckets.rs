@@ -5,7 +5,9 @@ use wafer_core::clients::storage as store;
 use wafer_run::{context::Context, ErrorCode, InputStream, Message, OutputStream};
 
 use super::{
-    access::require_bucket_access, params::extract_bucket_name, validation::is_valid_bucket_name,
+    access::require_bucket_access,
+    params::extract_bucket_name,
+    validation::{is_valid_bucket_name, RESERVED_BUCKET_NAMES},
 };
 use crate::{
     blocks::{
@@ -67,6 +69,13 @@ pub(in crate::blocks::files) async fn handle_create_bucket(
     }
     if !is_valid_bucket_name(&body.name) {
         return err_bad_request("Invalid bucket name");
+    }
+    if RESERVED_BUCKET_NAMES.contains(&body.name.as_str()) {
+        return err_bad_request(&format!(
+            "\"{}\" can't be a bucket name. These names are reserved: {}.",
+            body.name,
+            RESERVED_BUCKET_NAMES.join(", ")
+        ));
     }
 
     // The metadata row goes in FIRST, because it is the claim on the name:
@@ -338,6 +347,37 @@ mod integration_tests {
         );
     }
 
+    /// A name this block's own addresses use is refused before anything is
+    /// written, in a sentence that lists them all — what the "New bucket" form,
+    /// which posts here, shows. A bucket that has such a name keeps working.
+    #[tokio::test]
+    async fn a_reserved_bucket_name_is_refused_at_creation_only() {
+        let ctx = ctx_with_storage().await;
+        for name in RESERVED_BUCKET_NAMES {
+            let out = handle_create_bucket(
+                &ctx,
+                &create_bucket_msg("alice"),
+                create_bucket_body(name, false),
+            )
+            .await;
+            let parts = wafer_block::http_codec::collect_http_response(out).await;
+            assert_eq!(parts.status, 400, "{name}");
+            let body = String::from_utf8(parts.body).expect("utf-8");
+            for reserved in RESERVED_BUCKET_NAMES {
+                assert!(body.contains(reserved), "{name}: {body}");
+            }
+        }
+        let rows = repo::buckets::list_visible(&ctx, None).await.expect("list");
+        assert!(rows.rows.is_empty(), "nothing was created");
+
+        seed_bucket(&ctx, "files", "alice").await;
+        store::create_folder(&ctx, "files", false)
+            .await
+            .expect("create folder");
+        let out = handle_delete_bucket(&ctx, &delete_bucket_msg("files")).await;
+        assert_eq!(output_json(out).await["deleted"], serde_json::json!(true));
+    }
+
     /// The rollback deletes the row it inserted, not every row with that name.
     ///
     /// `RELEASE.md` anticipates code running before migration 002 has been
@@ -482,5 +522,53 @@ mod integration_tests {
             "the retry must complete the cleanup"
         );
         assert!(!bucket_row_exists(&ctx).await);
+    }
+
+    /// Deleting a bucket deletes the shares of the files it held and no
+    /// others, and a share clean-up that fails does not fail the delete.
+    #[tokio::test]
+    async fn deleting_a_bucket_deletes_the_shares_of_its_files() {
+        for clean_up_fails in [false, true] {
+            let ctx = ctx_with_owned_bucket().await;
+            seed_object_row(&ctx, "other", "pic.png", "alice", 7).await;
+            for bucket in ["assets", "other"] {
+                let object = repo::objects::find_by_bucket_key(&ctx, bucket, "pic.png")
+                    .await
+                    .expect("lookup")
+                    .expect("the object");
+                let share = crate::util::json_map(serde_json::json!({
+                    "token": bucket, "object_id": object.id, "bucket": bucket,
+                    "key": "pic.png", "created_by": "alice",
+                }));
+                repo::shares::seed(&ctx, share).await.expect("seed share");
+            }
+
+            let out = if clean_up_fails {
+                let failing = FailingDbOpContext::new(
+                    ctx.clone(),
+                    vec![("database.batch", repo::shares::TABLE)],
+                );
+                handle_delete_bucket(&failing, &delete_bucket_msg("assets")).await
+            } else {
+                handle_delete_bucket(&ctx, &delete_bucket_msg("assets")).await
+            };
+
+            assert_eq!(output_json(out).await["deleted"], serde_json::json!(true));
+            assert!(!bucket_row_exists(&ctx).await);
+            let mut left: Vec<String> = repo::shares::list_recent(&ctx, 10, 0)
+                .await
+                .expect("shares")
+                .rows
+                .into_iter()
+                .map(|share| share.bucket)
+                .collect();
+            left.sort();
+            let expected: &[&str] = if clean_up_fails {
+                &["assets", "other"]
+            } else {
+                &["other"]
+            };
+            assert_eq!(left, expected);
+        }
     }
 }

@@ -739,15 +739,26 @@ async fn viewer_status_page(
 /// ([`crate::http::err_unauthenticated`]): the status every client reads as
 /// "sign in", which the `403` of [`forbidden_response`] is not.
 ///
-/// The return path is form-encoded via [`crate::util::urlencode`] into a
-/// `?redirect=` query param — the exact param name and encoding the login page
-/// consumes (`is_safe_local_redirect` on the consumer side); the producer only
-/// needs to encode.
+/// The return path is the address asked for, its query included, so a link that
+/// says more than its path (`?download=1`) still says it after the sign-in. The
+/// login page drops an address [`crate::http::is_safe_local_redirect`] refuses,
+/// and a query may well hold one (`?q=https%3A%2F%2F…`), so the query is sent
+/// only where the whole passes. It is form-encoded via
+/// [`crate::util::urlencode`] into the `?redirect=` query param the login page
+/// reads.
 pub fn unauthenticated_response(msg: &wafer_run::Message) -> wafer_run::OutputStream {
     if wants_page(msg) {
+        let query = msg.get_meta("http.raw_query");
+        let mut asked_for = msg.path().to_string();
+        if !query.is_empty() {
+            let whole = format!("{asked_for}?{query}");
+            if crate::http::is_safe_local_redirect(&whole) {
+                asked_for = whole;
+            }
+        }
         let target = format!(
             "/b/auth/login?redirect={}",
-            crate::util::urlencode(msg.path())
+            crate::util::urlencode(&asked_for)
         );
         crate::http::redirect(302, &target)
     } else {
@@ -756,17 +767,34 @@ pub fn unauthenticated_response(msg: &wafer_run::Message) -> wafer_run::OutputSt
 }
 
 /// Whether `msg` is a browser asking for a page rather than an API call: it
-/// accepts HTML and not JSON, and its path is not under an `/api/` segment.
-/// An API path answers JSON whatever the client accepts — a browser tab
-/// opened on `/b/admin/api/nope` is still talking to the API.
+/// accepts HTML and not JSON, and its path is not an API address
+/// ([`is_api_address`]). An API path answers JSON whatever the client accepts
+/// — a browser tab opened on `/b/admin/api/nope` is still talking to the API.
 ///
-/// The one page-or-API decision every status answer here makes: the 401
-/// redirect, the 403, the 404, the 500 and a classified refusal.
-fn wants_page(msg: &wafer_run::Message) -> bool {
+/// The one page-or-API decision every status answer makes: here, the 401
+/// redirect, the 403, the 404, the 500 and a classified refusal; and the
+/// files block's page for a file or a share link that serves nothing.
+pub(crate) fn wants_page(msg: &wafer_run::Message) -> bool {
     let accept = msg.get_meta("http.header.accept");
     accept.contains("text/html")
         && !accept.contains("application/json")
-        && !msg.path().split('/').any(|segment| segment == "api")
+        && !is_api_address(msg.path())
+}
+
+/// Whether `path` is an address of a JSON API: `/b/{block}/api/…`, or
+/// `/b/{block}/admin/api/…`.
+///
+/// Only that fixed leading part is read. What follows it may be the caller's
+/// own words — a file kept in a folder named `api` is still opened as a page —
+/// so an `api` further along says nothing. Every declared route keeps to these
+/// two shapes, which `every_declared_api_route_is_an_api_address` checks.
+fn is_api_address(path: &str) -> bool {
+    let mut segments = path.split('/').skip(3);
+    match segments.next() {
+        Some("api") => true,
+        Some("admin") => segments.next() == Some("api"),
+        _ => false,
+    }
 }
 
 /// The heading every 404 page carries.
@@ -1770,6 +1798,105 @@ mod tests {
             .map(|e| e.value.as_str());
         assert_eq!(status, Some("302"));
         assert_eq!(location, Some("/b/auth/login?redirect=%2Fb%2Fchat%2Fhello"));
+
+        // The query is part of what was asked for.
+        msg.set_meta("http.raw_query", "page=2&q=a%20b");
+        let location =
+            crate::test_support::output_http_header(unauthenticated_response(&msg), "Location")
+                .await;
+        assert_eq!(
+            location.as_deref(),
+            Some("/b/auth/login?redirect=%2Fb%2Fchat%2Fhello%3Fpage%3D2%26q%3Da%2520b")
+        );
+    }
+
+    /// The login page returns to the address it is given or, refusing it, to
+    /// its default. So a query it would refuse is left out, and the reader still
+    /// lands on the page; a path it refuses is sent as it is, for it to refuse.
+    #[tokio::test]
+    async fn the_return_path_is_one_the_login_page_accepts_where_there_is_one() {
+        use crate::http::is_safe_local_redirect;
+        for (path, query, returns_to) in [
+            ("/b/storage/", "download=1", "/b/storage/?download=1"),
+            ("/b/storage/", "q=https%3A%2F%2Fexample.com", "/b/storage/"),
+            ("/b/storage/", "q=a%5Cb", "/b/storage/"),
+            ("/b/storage/", "q=caf\u{e9}", "/b/storage/"),
+            ("/b/storage/a%2F%2Fb/", "page=2", "/b/storage/a%2F%2Fb/"),
+        ] {
+            let mut msg = Message::new("http.request");
+            msg.set_meta("req.resource", path);
+            msg.set_meta("http.header.accept", "text/html");
+            msg.set_meta("http.raw_query", query);
+            let location =
+                crate::test_support::output_http_header(unauthenticated_response(&msg), "Location")
+                    .await
+                    .expect("a redirect");
+            let expected = format!(
+                "/b/auth/login?redirect={}",
+                crate::util::urlencode(returns_to)
+            );
+            assert_eq!(location, expected, "{path}?{query}");
+            assert_eq!(
+                is_safe_local_redirect(returns_to),
+                !path.contains("%2F%2F"),
+                "{returns_to}"
+            );
+        }
+    }
+
+    /// Only the fixed leading part of an address says it is the API's.
+    #[test]
+    fn a_segment_the_caller_chose_does_not_make_an_address_the_apis() {
+        for api in [
+            "/b/storage/api/buckets",
+            "/b/storage/api/nope",
+            "/b/storage/admin/api/stats",
+            "/b/admin/api/users",
+        ] {
+            assert!(is_api_address(api), "{api}");
+        }
+        for page in [
+            "/b/storage/photos/api/",
+            "/b/storage/files/photos/api/spec.json",
+            "/b/storage/files/photos/docs/api/spec.json",
+            "/b/storage/admin/buckets",
+            "/b/admin/api-keys",
+            "/api",
+            "/",
+            "",
+        ] {
+            assert!(!is_api_address(page), "{page}");
+        }
+    }
+
+    /// Every block's declared routes, judged as the router's answers judge
+    /// them: a route with a literal `api` segment is an API address, and no
+    /// other is. One declared with `api` anywhere else fails here, rather than
+    /// answer a browser pages where its callers read JSON.
+    #[cfg(all(
+        feature = "block-files",
+        feature = "block-messages",
+        feature = "block-products",
+        feature = "block-tickets",
+        feature = "block-llm",
+        feature = "block-vector"
+    ))]
+    #[test]
+    fn every_declared_api_route_is_an_api_address() {
+        let infos = crate::test_support::real_block_infos();
+        let routes: Vec<&str> = infos
+            .iter()
+            .flat_map(|info| info.endpoints.iter().map(|ep| ep.path.as_str()))
+            .collect();
+        assert!(
+            routes.iter().filter(|path| is_api_address(path)).count() > 100,
+            "the declared routes are read"
+        );
+        let misjudged: Vec<&&str> = routes
+            .iter()
+            .filter(|path| is_api_address(path) != path.split('/').any(|s| s == "api"))
+            .collect();
+        assert!(misjudged.is_empty(), "{misjudged:?}");
     }
 
     #[tokio::test]

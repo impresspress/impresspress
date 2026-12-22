@@ -635,9 +635,11 @@ document.addEventListener("input", function (e) {
 //                                              its value into that field — the
 //                                              colour swatch and its hex box
 //                                              each name the other
-//   copy-text     + data-copy-source="<id>"    put that element's text on the
-//                                              clipboard and flash "Copied" on
-//                                              the button for 1.5s
+//   copy-text     + data-copy-source="<id>"    copy that element's text, or
+//                                              that field's value, and flash
+//                                              "Copied" on the button for 1.5s;
+//                                              when it cannot be copied, show
+//                                              it (impresspressCopy, below)
 //   confirm-accept                             the shared confirm dialog's
 //                                              confirm button: close it, and
 //                                              answer what it asked with yes
@@ -916,6 +918,9 @@ document.addEventListener("input", function (e) {
         open.splice(open.indexOf(entry), 1);
         discardNote(entry.dialog, false);
         homeToasts();
+        // What it showed may be a secret shown once; it does not stay in the
+        // page after the reader is done with it.
+        if (entry.id === COPY_ID) document.getElementById(COPY_ID + "-text").defaultValue = "";
         if (refocus) focusOpenerOf(entry);
         if (asking && asking.dialog === entry.dialog) {
             var answered = asking;
@@ -1031,14 +1036,58 @@ document.addEventListener("input", function (e) {
         }
     }
 
+    // window.impresspressCopy(text[, {opener, field}]): the one way a script
+    // puts text on the clipboard. A promise of whether it got there.
+    //
+    // It may not: a browser gives a page no clipboard on a plain-http origin,
+    // and can refuse one anywhere. The reader still gets the text, selected
+    // and ready for the keyboard's own copy: in `field` when the page already
+    // shows it in one, with a toast that says why it is selected; otherwise in
+    // the shared copy dialog (`components::copy_dialog`), from which focus
+    // returns to `opener`.
+    var COPY_ID = "copy-dialog";
+    function copy(text, options) {
+        var o = options || {};
+        return new Promise(function (resolve) {
+            resolve(navigator.clipboard.writeText(text));
+        }).then(function () { return true; }, function () {
+            showToCopy(text, o);
+            return false;
+        });
+    }
+    window.impresspressCopy = copy;
+
+    function showToCopy(text, o) {
+        var field = o.field;
+        if (field) {
+            document.body.dispatchEvent(new CustomEvent("showToast", {
+                detail: { message: "Couldn't copy it. Select it and copy it yourself.", type: "error" }
+            }));
+        } else {
+            field = document.getElementById(COPY_ID + "-text");
+            if (!field) throw new Error("this page has no #" + COPY_ID + " to show the text in");
+            openModal(COPY_ID, o.opener instanceof Element ? o.opener : null);
+            // After opening it: the dialog may have just closed with its
+            // `close` event still queued, and `openModal` then finishes that
+            // closing first, which clears this field (`finishClose`).
+            // Its default, so Esc does not ask about unsaved changes.
+            field.defaultValue = text;
+        }
+        field.focus();
+        field.select();
+    }
+
     // The text is read out of the DOM rather than carried in the operand: a
     // secret that is only shown once should not also be written into an
     // attribute, and reading `innerText` needs no escaping at all.
     function copyText(btn) {
         var src = document.getElementById(btn.getAttribute("data-copy-source") || "");
-        var text = src ? src.innerText : "";
-        if (!text || !navigator.clipboard) return;
-        navigator.clipboard.writeText(text).then(function () {
+        if (!src) return;
+        var field = src.tagName === "INPUT" || src.tagName === "TEXTAREA" ? src : null;
+        var text = field ? field.value : src.innerText;
+        if (!text) return;
+        copy(text, { opener: btn, field: field }).then(function (copied) {
+            if (!copied) return;
             var was = btn.textContent;
             btn.textContent = "Copied";
             setTimeout(function () { btn.textContent = was; }, 1500);

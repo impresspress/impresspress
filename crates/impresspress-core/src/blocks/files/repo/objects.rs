@@ -16,10 +16,17 @@
 //! key within the bucket. Each reservation stores its bytes under a key of
 //! its own ([`claim_blob_key`]), so two uploads of one object key never write
 //! the same blob, and every reader resolves the bytes through the row
-//! ([`find_blob_key`]). A NULL `blob_key` is a row written before migration
+//! ([`StoredRow::blob_key`]). A NULL `blob_key` is a row written before migration
 //! 005, whose bytes are at the object's own key.
+//!
+//! A row's `id` is the object's identity, which is what a share link names
+//! (`repo::shares`): a replacement keeps the row, a delete removes it, and an
+//! upload under a deleted object's key inserts a row with another id. No
+//! statement changes a row's `bucket` or `key`. Deleting a row deletes its
+//! shares after it, once the delete is known to have removed it
+//! ([`delete_shares_of`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use wafer_block::{
     db::{Filter, FilterOp, ListOptions, SortField},
@@ -30,7 +37,7 @@ use wafer_run::{context::Context, ErrorCode, WaferError};
 
 use super::{
     super::{contracts::ObjectStatus, models::QuotaConfig},
-    Page,
+    shares, Page,
 };
 use crate::{
     db_read::{self, Bound},
@@ -165,24 +172,6 @@ fn stored_blob_key(key: &str, blob_key: Option<String>) -> String {
     blob_key.unwrap_or_else(|| key.to_string())
 }
 
-/// The storage key that holds the bytes of `(bucket, key)`, or `None` when
-/// the key has no row.
-///
-/// The one way a reader finds an object's bytes. The bytes are not at the
-/// object key: they are wherever the reservation that stored them put them,
-/// and the row names that place. A `Pending` row names the blob it serves
-/// until its upload completes — the object it is replacing, or, for a first
-/// upload, the blob that upload is writing, which is absent until it lands.
-pub async fn find_blob_key(
-    ctx: &dyn Context,
-    bucket: &str,
-    key: &str,
-) -> Result<Option<String>, WaferError> {
-    Ok(find_stored(ctx, bucket, key)
-        .await?
-        .map(|found| stored_blob_key(key, found.blob_key)))
-}
-
 /// The row for `(bucket, key)`, or `None` when the key holds no object.
 ///
 /// `(bucket, key)` is UNIQUE (`idx_objects_bucket_key`, migration 001), so
@@ -224,7 +213,8 @@ fn bucket_key_filters(bucket: &str, key: &str) -> Vec<Filter> {
 ///
 /// Two readers, one policy: [`reserve_upload`] refuses a key whose `Pending`
 /// row is younger than this and takes over one that is older, and
-/// `quota::sweep_stale_pending` deletes the uploader's rows past it.
+/// `quota::sweep_stale_pending` deletes the uploader's rows past it that
+/// never held an object ([`StoredRow::is_unfinished_first_upload`]).
 pub const PENDING_RESERVATION_TTL_SECONDS: i64 = 3600;
 
 /// The RFC 3339 instant before which a `Pending` row's `uploaded_at` makes it
@@ -237,8 +227,8 @@ pub fn pending_reservation_cutoff() -> String {
 /// The stored object a [`Reservation`] took the place of, as its row read
 /// before the reservation overwrote it. [`release_reservation`] writes it back
 /// when the storage upload fails. Always a `Complete` row: a reservation never
-/// takes over an upload still in flight, and a stale `Pending` row is not an
-/// object to restore.
+/// takes over an upload still in flight, and a stale `Pending` row describes
+/// an upload that never finished, not an object to restore.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplacedObject {
     pub size: i64,
@@ -362,7 +352,10 @@ impl From<WaferError> for ReserveError {
 ///   would leave that upload's completion nothing to settle. [`ReserveError::HeldByOwnEarlierUpload`] when that reservation is
 ///   this uploader's own, [`ReserveError::Held`] otherwise.
 /// - **`Pending`, older**: an orphan. Taken over as a fresh claim, with
-///   nothing to put back.
+///   nothing to put back — also when the orphan was itself replacing an
+///   object that is still stored, whose values the row does not have. That
+///   object is served until this claim is taken and is lost if this upload
+///   fails too.
 ///
 /// Also [`ReserveError::Held`] when another upload claimed the row between
 /// this one's read and its write (every take-over is conditional on the row
@@ -520,6 +513,38 @@ pub struct StoredRow {
 }
 
 impl StoredRow {
+    /// The storage key that holds the object's bytes.
+    ///
+    /// The one way a reader finds them. The bytes are not at the object key:
+    /// they are wherever the reservation that stored them put them, and the
+    /// row names that place. A `Pending` row names the blob it serves until
+    /// its upload completes — the object it is replacing, or, for a first
+    /// upload, the blob that upload is writing, which is absent until it
+    /// lands.
+    pub fn blob_key(&self) -> String {
+        stored_blob_key(&self.row.key, self.blob_key.clone())
+    }
+
+    /// Whether this row is a first upload that never completed, rather than a
+    /// row that holds an object.
+    ///
+    /// A `Pending` row is one of two things. A first upload names the blob it
+    /// is itself writing ([`claim_blob_key`] of its own claim), so nothing was
+    /// ever stored here before it. A replacement leaves the row naming the
+    /// blob of the object it replaces until it completes, so that object is
+    /// still there, served and shared, however its replacement ended.
+    ///
+    /// A `Pending` row from before the claim or the blob was recorded cannot
+    /// say which it is, and its bytes are at the object key, where a replaced
+    /// object's would be. It is not taken for a first upload.
+    pub fn is_unfinished_first_upload(&self) -> bool {
+        self.row.status == ObjectStatus::Pending
+            && self
+                .claim_id
+                .as_deref()
+                .is_some_and(|claim_id| self.blob_key() == claim_blob_key(&self.row.key, claim_id))
+    }
+
     /// Every blob this row may have caused to be stored — what must be
     /// deleted from storage once the row is gone: the one it serves; its
     /// object key, where a row from before migration 005 kept its bytes and
@@ -536,7 +561,7 @@ impl StoredRow {
     /// was never written at all — the release that minted it stored at the
     /// object key — so deleting it removes nothing.
     pub fn blobs(&self) -> Vec<String> {
-        let mut blobs = vec![stored_blob_key(&self.row.key, self.blob_key.clone())];
+        let mut blobs = vec![self.blob_key()];
         let mut add = |blob: String| {
             if !blobs.contains(&blob) {
                 blobs.push(blob);
@@ -564,6 +589,44 @@ pub async fn find_stored(
     )
     .await?;
     records.first().map(stored_row).transpose()
+}
+
+/// The row whose id is `id`, or `None` when that object was deleted.
+pub async fn find_stored_by_id(
+    ctx: &dyn Context,
+    id: &str,
+) -> Result<Option<StoredRow>, WaferError> {
+    match db::get(ctx, TABLE, id).await {
+        Ok(record) => stored_row(&record).map(Some),
+        Err(e) if e.code == ErrorCode::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Which of `ids` have a row. One statement; at most
+/// [`shares::IDS_PER_STATEMENT`] ids, which is what a page of shares names.
+pub(super) async fn existing_ids(
+    ctx: &dyn Context,
+    ids: &HashSet<&str>,
+) -> Result<HashSet<String>, WaferError> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let opts = ListOptions {
+        columns: Some(vec!["id".to_string()]),
+        filters: vec![Filter {
+            field: "id".to_string(),
+            operator: FilterOp::In,
+            value: serde_json::json!(ids),
+        }],
+        // No `limit`: it would be one bound parameter more than D1 takes for
+        // a full page, and `id` is the primary key.
+        limit: None,
+        skip_count: true,
+        ..Default::default()
+    };
+    let found = db::list(ctx, TABLE, &opts).await?;
+    Ok(found.records.into_iter().map(|record| record.id).collect())
 }
 
 /// Decode a record into a [`StoredRow`].
@@ -639,9 +702,9 @@ async fn claim_existing(
     }));
     // A replaced object stays the row's blob, and is what readers get, until
     // this upload completes: its bytes are still stored, and a failure puts
-    // its row back. An orphan has no object to serve — its bytes, if any
-    // landed, belong to an upload that lost the key — so the row stops naming
-    // them now.
+    // its row back. An orphan's row cannot be put back, so it stops naming
+    // what it named now: the bytes of an upload that lost the key, or an
+    // object whose replacement never completed.
     if replaced.is_none() {
         data.insert("blob_key".to_string(), serde_json::json!(claim.blob_key()));
     }
@@ -744,7 +807,9 @@ fn claim_lost() -> WaferError {
 ///
 /// Only while the row still carries this reservation's `claim_id`; otherwise
 /// [`ErrorCode::Aborted`] and nothing is written, because the row now belongs
-/// to whichever upload took it over.
+/// to whichever upload took it over. The row's shares go only with the row
+/// ([`delete_shares_of`]): a claim that was lost, or an object put back, keeps
+/// them.
 ///
 /// Putting a replaced object back is not held to the quota caps: its bytes
 /// are still stored, and the row describes them whatever the caps say. It can
@@ -758,7 +823,13 @@ pub async fn release_reservation(
 ) -> Result<(), WaferError> {
     let mine = still_claimed_by(&reservation.id, Some(&reservation.claim_id));
     let touched = match &reservation.replaced {
-        None => db::delete_by_filters_count(ctx, TABLE, mine).await?,
+        None => {
+            let deleted = db::delete_by_filters_count(ctx, TABLE, mine).await?;
+            if deleted > 0 {
+                delete_shares_of(ctx, &[&reservation.id]).await;
+            }
+            deleted
+        }
         Some(previous) => {
             let data = crate::util::json_map(serde_json::json!({
                 "size": previous.size,
@@ -803,9 +874,10 @@ pub enum Completion {
 /// [`Completion::Deleted`] when nothing does. A database failure is an `Err`,
 /// never one of those.
 ///
-/// A row left `pending` is swept within the hour
-/// (`quota::sweep_stale_pending`), so an `Err` means the upload is not
-/// recorded: the caller reports it rather than answering `uploaded: true`.
+/// An `Err` means the upload is not recorded: its row stays `pending`, to be
+/// swept once it is stale (`quota::sweep_stale_pending`) or, when it was
+/// replacing an object, to go on serving that object. The caller reports it
+/// rather than answering `uploaded: true`.
 pub async fn mark_complete(
     ctx: &dyn Context,
     reservation: &Reservation,
@@ -826,33 +898,71 @@ pub async fn mark_complete(
     )
 }
 
-/// Delete every object row in `bucket` (bucket-deletion metadata cleanup).
+/// Delete the shares of objects whose rows were just deleted.
+///
+/// Tidying, not what ends the links: a share opens the object its `object_id`
+/// names, and that object is gone. So a failure is logged and not returned —
+/// the delete has happened — and the share stays listed as "File deleted"
+/// until its owner removes it.
+async fn delete_shares_of(ctx: &dyn Context, object_ids: &[&str]) {
+    if let Err(e) = shares::delete_for_objects(ctx, object_ids).await {
+        tracing::error!(
+            error = %e,
+            objects = object_ids.len(),
+            "could not remove the share links of deleted objects",
+        );
+    }
+}
+
+/// Delete every object row in `bucket` (bucket-deletion metadata cleanup),
+/// and then the shares of the objects those rows were.
 pub async fn delete_for_bucket(ctx: &dyn Context, bucket: &str) -> Result<(), WaferError> {
+    // Read before the delete, so a file uploaded and shared in a bucket made
+    // under the same name since is not among them.
+    let shared = shares::object_ids_in_bucket(ctx, bucket).await;
     db::delete_by_field(
         ctx,
         TABLE,
         "bucket",
         serde_json::Value::String(bucket.to_string()),
     )
-    .await
+    .await?;
+    match shared {
+        Ok(ids) => {
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            delete_shares_of(ctx, &ids).await;
+        }
+        Err(e) => tracing::error!(
+            error = %e,
+            bucket,
+            "could not list the share links of a deleted bucket; they stay, naming no file",
+        ),
+    }
+    Ok(())
 }
 
 /// Delete `stored`'s row only while it is as it was read: the same
 /// reservation's `claim_id` and the same status. `false` when it has changed
 /// since — taken over, completed or put back — so the blobs the caller
-/// deleted from what it read may not be all the row names now, and the
-/// caller reads it again.
+/// deletes from what it read may not be all the row names, and the caller
+/// reads it again. The object's shares go once its row has
+/// ([`delete_shares_of`]), and stay when it has not.
 pub async fn delete_if_unchanged(
     ctx: &dyn Context,
     stored: &StoredRow,
 ) -> Result<bool, WaferError> {
     let mut unchanged = still_claimed_by(&stored.row.id, stored.claim_id.as_deref());
     unchanged.push(status_is(stored.row.status));
-    Ok(db::delete_by_filters_count(ctx, TABLE, unchanged).await? > 0)
+    if db::delete_by_filters_count(ctx, TABLE, unchanged).await? == 0 {
+        return Ok(false);
+    }
+    delete_shares_of(ctx, &[&stored.row.id]).await;
+    Ok(true)
 }
 
-/// Test helper: delete the object row for `(bucket, key)` outright, as a
-/// concurrent request deleting the object does to an upload's row.
+/// Test helper: delete the object row for `(bucket, key)` outright and leave
+/// its shares: a concurrent request's delete as far as an upload's row goes,
+/// and a delete whose share clean-up failed.
 #[cfg(test)]
 pub async fn delete_by_bucket_key(
     ctx: &dyn Context,
@@ -862,16 +972,17 @@ pub async fn delete_by_bucket_key(
     db::delete_by_filters_count(ctx, TABLE, bucket_key_filters(bucket, key)).await
 }
 
-/// Up to `limit` of `user_id`'s `pending`-status rows with `uploaded_at`
+/// Up to `limit` from `offset` of `user_id`'s `pending`-status rows with `uploaded_at`
 /// strictly before `cutoff` (an RFC 3339 timestamp, string-compared the same
-/// way the column is written), oldest first. `quota::sweep_stale_pending`
-/// deletes each with [`delete_if_unchanged`] and then its blobs; see it for
-/// the policy.
+/// way the column is written), oldest first. Both kinds of `pending` row are
+/// among them ([`StoredRow::is_unfinished_first_upload`]);
+/// `quota::sweep_stale_pending` says which it deletes.
 pub async fn list_stale_pending(
     ctx: &dyn Context,
     user_id: &str,
     cutoff: &str,
     limit: u32,
+    offset: i64,
 ) -> Result<Vec<StoredRow>, WaferError> {
     let filters = vec![
         Filter {
@@ -888,11 +999,15 @@ pub async fn list_stale_pending(
     ];
     let opts = ListOptions {
         filters,
-        sort: vec![SortField {
-            field: "uploaded_at".to_string(),
-            desc: false,
-        }],
+        // The id settles ties, so consecutive pages neither repeat nor skip.
+        sort: ["uploaded_at", "id"]
+            .map(|field| SortField {
+                field: field.to_string(),
+                desc: false,
+            })
+            .to_vec(),
         limit: Some(limit),
+        offset,
         skip_count: true,
         ..Default::default()
     };
@@ -1410,6 +1525,41 @@ mod tests {
             matches!(refused, Err(ReserveError::Held)),
             "carol's upload holds the key: {refused:?}"
         );
+    }
+
+    /// Which rows are a first upload that never completed, and so hold no
+    /// object.
+    #[test]
+    fn only_a_row_naming_its_own_claims_blob_is_an_unfinished_first_upload() {
+        let row = |status, claim_id: Option<&str>, blob_key: Option<&str>| {
+            stored_row(&record(&[
+                ("key", json!("a/b.txt")),
+                ("status", json!(status)),
+                ("claim_id", json!(claim_id)),
+                ("blob_key", json!(blob_key)),
+            ]))
+            .expect("a row")
+            .is_unfinished_first_upload()
+        };
+        let (pending, complete) = (ObjectStatus::Pending, ObjectStatus::Complete);
+        let own = claim_blob_key("a/b.txt", "c2");
+        let earlier = claim_blob_key("a/b.txt", "c1");
+
+        assert!(row(pending, Some("c2"), Some(&own)), "a first upload");
+        assert!(!row(complete, Some("c2"), Some(&own)), "a stored object");
+        assert!(
+            !row(pending, Some("c2"), Some(&earlier)),
+            "a replacement: the row names the object it replaces"
+        );
+        assert!(
+            !row(pending, Some("c2"), None),
+            "a replacement of an object stored at its own key"
+        );
+        assert!(
+            !row(pending, None, None),
+            "no claim recorded: it may be a replacement"
+        );
+        assert!(!row(complete, None, None), "a stored object without either");
     }
 
     /// A reservation settles only the row it still holds.

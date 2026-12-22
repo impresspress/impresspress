@@ -19,6 +19,105 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Files: a share link opens the file it was made for, and no other
+
+A share link named its file by bucket and key and stayed when the file was
+deleted, so a file uploaded later under the same name was open to anyone who
+still had the old link. A share now names its file by the id of the object's
+row, which a deleted file's name does not pass on. Deleting a file, or its
+bucket, also deletes its share links; should that clean-up fail, the link opens
+nothing and the Shares pages list it as "File deleted" until someone removes
+it. Uploading a new version over a file is not a delete: its links keep working
+and serve the new version.
+
+Nor is an upload over a file that failed and could not be cleaned up. The
+sweep of abandoned uploads used to delete such a file, an hour later, with the
+version it still served. It now deletes only first uploads that never
+completed.
+
+**Known limit: a replacement that failed and could not be undone.** Until the
+file is uploaded again or deleted:
+
+- it is served with its old bytes, and its links work and new ones can be made;
+- the file list and the object listing show the failed upload's size and date,
+  and the object listing its content type and the status `pending`;
+- `GET /b/storage/api/search` and the admin overview's file count and total size
+  (`GET /b/storage/admin/api/stats` too) leave it out;
+- it counts towards the quota of whoever started the failed upload, at that
+  upload's size;
+- while the next upload of it runs it answers 404, and if that upload fails as
+  well, the old version and the links can be lost.
+
+Undoing such a replacement is the next change to this block.
+
+A file can be shared as soon as it is stored, and while it is being replaced;
+sharing it during a replacement was refused with a 409. A first upload that has
+not completed is not a file yet: sharing it is still a 409, and opening it a 404.
+
+A link whose file exists, but whose bytes are missing or whose store is not
+answering, answers 503 and is kept, where it answered 404. A read that storage
+refuses is a 403 or a 429.
+
+Migration `files/006_share_object_id` adds the column `object_id` to
+`impresspress__files__cloud_shares`, fills it in for the links whose file is
+still there, and deletes the rest: links whose file is gone, including those
+whose file was deleted and uploaded again under the same name, and links for
+which the stored dates cannot show that. That takes a readable `created_at` on
+both rows (RFC 3339, with an offset) and a file no newer than the link. The
+migration cannot be undone, and an older release run against the migrated
+database makes links that open nothing once it is upgraded again. A link the
+migration deletes has to be created again.
+
+### Files: opening and downloading a file from the browser
+
+`GET /b/storage/files/{bucket}/{key}` is the address of a file for a browser:
+what the file list links to. It serves the same bytes as
+`GET /b/storage/api/buckets/{bucket}/objects/{key}`, and where there are none
+to serve it answers with a page, or sends a signed-out visitor to sign in,
+where the API route answers JSON. Both take `?download=1`, which serves the
+file as an attachment whatever its type.
+
+`GET /b/storage/api/buckets/{bucket}/objects/{key}` answers 503, not 404, for
+an object that exists and whose bytes are missing or whose store is not
+answering. A read that storage refuses is a 403 or a 429.
+
+### Files: reserved bucket names and keys that cannot be uploaded
+
+`POST /b/storage/api/buckets` refuses the names `admin`, `api`, `direct` and
+`files` with a 400: a bucket's pages are at `/b/storage/{bucket}/`, where those
+names belong to other pages. An existing bucket with one of them is not
+touched. Its objects are served by the API, and its page is reachable only
+where no other route has the address, so consider moving its files to a bucket
+with another name.
+
+An upload whose key ends in `/` or has an empty folder name (`a//b.txt`) is
+refused with a 400. An object already stored under a key that ends in `/` is
+still read and deleted through the API. One with an empty folder name can only
+be deleted: storage refuses to read such a path.
+
+### Sign-in: a return address that is a download
+
+Signing in from a download link saves the file, and the browser stays on the
+login page. After three seconds the page now says that the visitor is signed in
+and offers "Continue", to where a sign-in without a return address goes. The
+signup page does the same.
+
+### Pages: which addresses answer JSON to a browser
+
+An address is the API's when it starts `/b/{block}/api/` or
+`/b/{block}/admin/api/`. An `api` further along, such as a folder of that name
+in a bucket, no longer makes one: a browser gets pages there, and the login
+page when signed out.
+
+### Files: a share's `max_access_count` must be a cap
+
+`POST /b/cloudstorage/shares` stored `max_access_count: 0` (or a negative
+number) and served the link without a limit. It now refuses anything that is
+not a whole number from 1 to 2147483647 with a 400 whose `code` is
+`invalid_max_access_count`. A client that sent `0` for "no limit" must leave
+the field out (or send `null`). Links already stored with such a value keep
+working without a limit.
+
 ### Cloudflare: `/health` says whether D1 failed the last attempt (`backend`); wafer-run #483
 
 **What was wrong.** Since a retry checks D1 before it rebuilds (the entry

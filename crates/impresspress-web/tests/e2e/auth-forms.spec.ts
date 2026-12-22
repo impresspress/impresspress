@@ -1,4 +1,6 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
+import { ADMIN_EMAIL, ADMIN_PASSWORD } from './fixtures/global-setup';
+import { seedBucket } from './fixtures/storage';
 
 /**
  * The signed-out auth forms in a browser: what a click does. The markup
@@ -37,5 +39,44 @@ test.describe('auth forms', () => {
     await expect(toggle).toHaveAttribute('aria-pressed', 'true');
     await toggle.click();
     await expect(password).toHaveAttribute('type', 'password');
+  });
+
+  async function signIn(page: Page) {
+    await page.getByLabel('Email').fill(ADMIN_EMAIL);
+    await page.getByLabel('Password', { exact: true }).fill(ADMIN_PASSWORD);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+  }
+
+  test('signing in to a download saves the file and says how to go on', async ({ page, baseURL }) => {
+    const { bucket } = await seedBucket(baseURL, ['notes.txt']);
+    await page.goto(`/b/storage/files/${bucket}/notes.txt?download=1`);
+    await expect(page).toHaveURL(/\/b\/auth\/login\?redirect=/);
+
+    const saving = page.waitForEvent('download');
+    await signIn(page);
+    expect((await saving).suggestedFilename()).toBe('notes.txt');
+
+    await expect(page.getByRole('status').filter({ hasText: /you're signed in.*download/i })).toBeVisible();
+    await expect(page.locator('#form')).toBeHidden();
+    const next = page.getByRole('link', { name: 'Continue' });
+    await expect(next).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL(/\/b\/admin\/$/);
+  });
+
+  test('signing in to an ordinary page lands on it, also when it is slow', async ({ page }) => {
+    await page.goto('/b/auth/login?redirect=%2Fb%2Fstorage%2F');
+    await signIn(page);
+    await expect(page).toHaveURL(/\/b\/storage\/$/);
+
+    await page.context().clearCookies();
+    // Longer than the login page waits before it says it is still showing.
+    await page.route('**/b/storage/', async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+      await route.continue();
+    });
+    await page.goto('/b/auth/login?redirect=%2Fb%2Fstorage%2F');
+    await signIn(page);
+    await page.waitForURL('**/b/storage/');
   });
 });

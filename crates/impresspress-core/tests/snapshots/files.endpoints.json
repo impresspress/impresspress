@@ -22,6 +22,7 @@
   "GET /b/storage/api/recent authenticated",
   "GET /b/storage/api/search authenticated",
   "GET /b/storage/direct/{token} public",
+  "GET /b/storage/files/{name}/{key...} authenticated",
   "GET /b/storage/{bucket}/ authenticated",
   "GET /b/storage/{bucket}/{prefix...}/ authenticated",
   "PATCH /b/cloudstorage/admin/quotas/{id} admin",

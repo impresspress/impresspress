@@ -854,9 +854,13 @@ mod tests {
         assert_eq!(heading_outline(&html), vec![(1, "Title".to_string())]);
         let (page, per_dialog) = visible_primaries(&html);
         assert!(page.is_empty());
-        // The page's own dialog, then the shared confirm dialog every
-        // document carries, whose confirm buttons are hidden until it asks.
-        assert_eq!(per_dialog, vec![vec![primary("Ok")], vec![]]);
+        // The page's own dialog, then the two every document carries: the
+        // shared confirm dialog, whose confirm buttons are hidden until it
+        // asks, and the shared copy dialog.
+        assert_eq!(
+            per_dialog,
+            vec![vec![primary("Ok")], vec![], vec![primary("Done")]]
+        );
         assert_eq!(confirm_problems(&html), Vec::<String>::new());
     }
 

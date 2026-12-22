@@ -374,23 +374,32 @@ const LITERAL_ALLOWED: &[(&str, &[&str])] = &[
     ("request_logs", &["platform_state/request_logs.rs"]),
     ("user_roles", &["platform_state/user_roles.rs"]),
     // The files doors. Each is its own `repo/<module>.rs` and nothing else,
-    // with one exception on the objects table: the WRAP-grant loader's
-    // fixture seeds a grant whose target IS a table name on the wire, and
-    // resolving it back through `files::repo::objects::TABLE` would make the
-    // platform-state test depend on the files block to say what it is
-    // testing.
+    // with exceptions noted where they are. On the objects table, the
+    // WRAP-grant loader's fixture seeds a grant whose target IS a table name
+    // on the wire, and resolving it back through
+    // `files::repo::objects::TABLE` would make the platform-state test
+    // depend on the files block to say what it is testing.
     ("buckets", &["blocks/files/repo/buckets.rs"]),
     (
         "objects",
         &[
             "blocks/files/repo/objects.rs",
+            // the test of 006 builds both tables with a nullable
+            // `created_at`, which no door function can, and spells them as
+            // the `.sql` file does
+            "blocks/files/migrations/mod.rs",
             "platform_state/wrap_grants.rs",
+            // the migration-history seed, which names the table as the states
+            // it rebuilds created it, in builds without the files block too
+            "test_support/migration_history.rs",
         ],
     ),
     (
         "shares",
         &[
             "blocks/files/repo/shares.rs",
+            // the test of 006; see the note on `objects` above
+            "blocks/files/migrations/mod.rs",
             // the admin SQL explorer's refusal list names these two as
             // literals because their owning module is behind a block
             // feature and the table outlives the build that created it;
@@ -398,6 +407,8 @@ const LITERAL_ALLOWED: &[(&str, &[&str])] = &[
             // constant in a `#[cfg(feature = ..)]` test, and issues no
             // query against either
             "secret_tables.rs",
+            // the migration-history seed; see the note on `objects` above
+            "test_support/migration_history.rs",
         ],
     ),
     ("share_access_logs", &["blocks/files/repo/shares.rs"]),
@@ -1065,6 +1076,11 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             // `("database.insert_guarded", objects::TABLE)` — the upload's
             // fail-closed test for the reservation that enforces the quota
             "blocks/files/storage/objects.rs",
+            // `("database.get", objects::TABLE)` — the public link's lookup of
+            // its file: failing, and with the file replaced just after it;
+            // and `("database.list", objects::TABLE)` — the lookup of the file
+            // a link is made for, with the file deleted just after it
+            "blocks/files/share.rs",
             // `("database.sum", objects::TABLE)` — the same, through the
             // `/b/cloudstorage/quota` handler
             "blocks/files/cloud.rs",
@@ -1089,6 +1105,10 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             // the `variables` door above
             "secret_tables.rs",
             "blocks/files/mod.rs",
+            // `("database.batch", shares::TABLE)` — the object and bucket
+            // deletes whose clean-up of the share links fails
+            "blocks/files/storage/objects.rs",
+            "blocks/files/storage/buckets.rs",
             // `("database.get", shares::TABLE)` — the share-delete
             // authorization test: a failed ownership read must stop the
             // request rather than skip the check
@@ -1099,7 +1119,9 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             // `("database.list"/"database.increment_field_where",
             // shares::TABLE)` — the public link's outage tests: a lookup
             // that failed must not read as a revoked link, and an access
-            // the counter could not record must not be served
+            // the counter could not record must not be served; and
+            // `("database.batch", shares::TABLE)` — a share that outlives its
+            // file because the clean-up failed
             "blocks/files/share.rs",
             // category 2: `files/error_mapping_tests.rs` aims each WRAP
             // denial at the one read or write its route site makes

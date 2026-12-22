@@ -852,6 +852,7 @@
         ]
       },
       "post": {
+        "description": "A name is 3 to 63 lowercase letters, digits and hyphens. A name this service uses in its own addresses is refused with a 400 that lists them.",
         "responses": {
           "200": {
             "content": {
@@ -1047,6 +1048,7 @@
         ]
       },
       "post": {
+        "description": "Stores the request body, or the file part of a multipart body, under `?key=`. A key that ends in `/` or has an empty folder name is refused with a 400.",
         "parameters": [
           {
             "in": "path",
@@ -1174,6 +1176,18 @@
             "required": true,
             "schema": {
               "description": "Bucket name",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "download",
+            "required": false,
+            "schema": {
+              "description": "`1` serves the file as an attachment, so a browser saves it. Without it, a type that is safe to show (an image, a PDF, plain text) is served inline.",
+              "enum": [
+                "1"
+              ],
               "type": "string"
             }
           }
@@ -1414,6 +1428,53 @@
         "tags": [
           "storage"
         ]
+      }
+    },
+    "/b/storage/files/{name}/{key}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "description": "Object key (may contain '/')",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "description": "Bucket name",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "download",
+            "required": false,
+            "schema": {
+              "description": "`1` serves the file as an attachment, so a browser saves it. Without it, a type that is safe to show (an image, a PDF, plain text) is served inline.",
+              "enum": [
+                "1"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Open or download a file (user)"
       }
     }
   }

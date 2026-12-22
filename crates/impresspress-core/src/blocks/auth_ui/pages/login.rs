@@ -5,11 +5,12 @@ use wafer_run::{context::Context, Message, OutputStream};
 
 use super::{
     api_post_script, login_script, oauth_button_script, oauth_provider_configured,
-    oauth_provider_icon, site_config,
+    oauth_provider_icon, signed_in_notice, signed_in_script, site_config,
 };
 use crate::{
-    blocks::auth_ui::{oauth, redirect::is_safe_local_redirect},
+    blocks::auth_ui::oauth,
     config_vars::{ALLOW_SIGNUP_KEY, ENABLE_OAUTH_KEY},
+    http::is_safe_local_redirect,
     ui::{
         self,
         components::{
@@ -53,7 +54,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
     let signup_redirect = if redirect.is_empty() {
         String::new()
     } else {
-        format!("?redirect={redirect}")
+        format!("?redirect={}", crate::util::urlencode(&redirect))
     };
 
     // OAuth buttons appear only when ENABLE_OAUTH is on AND the provider's
@@ -99,21 +100,22 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
             html! {
                 div .auth-form {
                     h2 .auth-form__title { "Welcome back" }
-                    p .auth-form__subtitle { "Sign in to continue." }
+                    p .auth-form__subtitle data-until-signed-in { "Sign in to continue." }
 
                     (alert(AlertVariant::Error, "error", ""))
                     (alert(AlertVariant::Success, "info", ""))
+                    (signed_in_notice())
 
                     @if !oauth_providers.is_empty() {
-                        div .oauth-buttons {
+                        div .oauth-buttons data-until-signed-in {
                             @for provider in &oauth_providers {
                                 (oauth_button(provider.name, provider.label, oauth_provider_icon(provider.name)))
                             }
                         }
-                        div .auth-divider { "or" }
+                        div .auth-divider data-until-signed-in { "or" }
                     }
 
-                    form #form .login-form {
+                    form #form .login-form data-until-signed-in {
                         input type="hidden" #redirect value=(redirect);
 
                         div .form-group {
@@ -136,7 +138,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
                     }
 
                     @if allow_signup {
-                        div .signup-link {
+                        div .signup-link data-until-signed-in {
                             "Don't have an account? "
                             a href={"/b/auth/signup" (signup_redirect)} { "Sign up" }
                         }
@@ -144,6 +146,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
                 }
 
                 script { (PreEscaped(api_post_script())) }
+                script { (PreEscaped(signed_in_script())) }
                 script { (PreEscaped(login_script())) }
                 @if !oauth_providers.is_empty() {
                     script { (PreEscaped(oauth_button_script())) }
@@ -277,6 +280,27 @@ mod tests {
         assert!(
             html.contains(r#"id="redirect" type="hidden" value="/b/userportal/profile""#),
             "safe redirect must be rendered into the hidden field: {html}"
+        );
+    }
+
+    /// The link to the other form carries the whole return address, its query
+    /// included.
+    #[tokio::test]
+    async fn the_signup_link_keeps_the_whole_return_address() {
+        let ctx = TestContext::new()
+            .await
+            .running_as(crate::blocks::auth_ui::AUTH_UI_BLOCK_ID);
+        let msg = login_msg(&[("redirect", "/b/storage/?page=2&q=a")]);
+        let encoded = "?redirect=%2Fb%2Fstorage%2F%3Fpage%3D2%26q%3Da";
+        let html = output_html(handle(&ctx, &msg).await).await;
+        assert!(
+            html.contains(&format!(r#"href="/b/auth/signup{encoded}""#)),
+            "{html}"
+        );
+        let html = output_html(super::super::signup::handle(&ctx, &msg).await).await;
+        assert!(
+            html.contains(&format!(r#"href="/b/auth/login{encoded}""#)),
+            "{html}"
         );
     }
 

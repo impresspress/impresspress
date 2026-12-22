@@ -95,6 +95,42 @@ const SQL_004_POSTGRES: &str = include_str!("004_object_claim_id.postgres.sql");
 const SQL_005_SQLITE: &str = include_str!("005_object_blob_key.sqlite.sql");
 #[cfg(any(feature = "postgres", test))]
 const SQL_005_POSTGRES: &str = include_str!("005_object_blob_key.postgres.sql");
+// 006 binds a share to the object row it was made for.
+//
+// A share named its file by `(bucket, key)`, so one that outlived the file was
+// a public link to whatever was stored under that name next. An object's row
+// is the file's identity: replacing the file keeps the row, deleting it
+// removes the row, and an upload under the freed name gets a row with another
+// id. `object_id` is that id, and the public link opens the object that has it
+// and no other.
+//
+// A share from before the column takes the id of the row that holds its
+// `(bucket, key)`, but only of a row no newer than the share: a row keeps its
+// `created_at` through every replacement, and only a stored object can be
+// shared, so a row created after the share belongs to a later file that took
+// the name. A share left without one is deleted, and that cannot be undone: it
+// names a file that is gone, or nothing shows that the file is still the one
+// it was made for.
+//
+// So both timestamps have to be readable. Each file checks that before it
+// compares, and reads what this workspace has ever written into the two
+// columns: an RFC 3339 instant with a `T` and an offset. The check is also
+// what keeps PostgreSQL's cast from raising, which would fail the migration,
+// and SQLite from reading `now` or a bare number as a date. The comparison is
+// between instants, to the millisecond on SQLite and the microsecond on
+// PostgreSQL, so `Z` and `+00:00`, with or without a fraction, are one
+// spelling. `006_share_object_id.cases.tsv` holds both to the same answers.
+//
+// The column is nullable because neither SQLite nor D1 adds a NOT NULL column
+// without a default, and a default would name an object. Every insert names an
+// id (`repo::shares::NewShare`), and a share that recorded none would open
+// nothing.
+//
+// The index is what a deleted object's shares are found by
+// (`repo::shares::delete_for_objects`).
+const SQL_006_SQLITE: &str = include_str!("006_share_object_id.sqlite.sql");
+#[cfg(any(feature = "postgres", test))]
+const SQL_006_POSTGRES: &str = include_str!("006_share_object_id.postgres.sql");
 
 // The unused `cloud_quotas.reset_period_days` column.
 //
@@ -119,11 +155,16 @@ pub(crate) const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
     (LEGACY_SHARE_TOKEN_EXPIRY, SQL_003_SQLITE),
     ("004_object_claim_id", SQL_004_SQLITE),
     ("005_object_blob_key", SQL_005_SQLITE),
+    (SHARE_OBJECT_ID, SQL_006_SQLITE),
 ];
 
 /// Basename of the share-expiry repair, named once so the migration list and
 /// the tests that slice it cannot drift apart.
 pub(crate) const LEGACY_SHARE_TOKEN_EXPIRY: &str = "003_legacy_share_token_expiry";
+
+/// Basename of the share's binding to its object row, named for the same
+/// reason.
+pub(crate) const SHARE_OBJECT_ID: &str = "006_share_object_id";
 
 /// The PostgreSQL scripts, one per entry in [`SQLITE_MIGRATIONS`] and in the
 /// same order.
@@ -139,6 +180,7 @@ const POSTGRES_MIGRATION_FILES: &[(&str, &str)] = &[
     (LEGACY_SHARE_TOKEN_EXPIRY, SQL_003_POSTGRES),
     ("004_object_claim_id", SQL_004_POSTGRES),
     ("005_object_blob_key", SQL_005_POSTGRES),
+    (SHARE_OBJECT_ID, SQL_006_POSTGRES),
 ];
 
 /// Ordered PostgreSQL migration scripts, matching [`SQLITE_MIGRATIONS`]. Empty
@@ -244,6 +286,193 @@ mod tests {
 }
 
 #[cfg(test)]
+mod share_object_id_tests {
+    //! What `006_share_object_id` does to the shares of a deployment whose
+    //! shares named their file by bucket and key.
+    //!
+    //! The PostgreSQL dialect is held to the same cases by the "Migration
+    //! files/006" step of `.github/workflows/ci-shared.yml`.
+
+    use serde_json::json;
+
+    use super::{SHARE_OBJECT_ID, SQLITE_MIGRATIONS};
+    use crate::{blocks::files::repo, migration_helper, test_support::TestContext};
+
+    /// Seed one `photos` object per `(key, created_at)` and one share per
+    /// `(bucket, key, created_at)` on the schema before 006, apply 006, and
+    /// answer the shares that are left as `(bucket/key, the key of the object
+    /// they name)`.
+    async fn migrate(
+        objects: &[(&str, &str)],
+        shares: &[(&str, &str, &str)],
+    ) -> Vec<(String, String)> {
+        let block = crate::blocks::files::FilesBlock::BLOCK_NAME;
+        let mut ctx = TestContext::with_auth().await.running_as(block);
+        let at = SQLITE_MIGRATIONS
+            .iter()
+            .position(|(name, _)| *name == SHARE_OBJECT_ID)
+            .expect("006 is wired");
+        migration_helper::apply_pending(&ctx, block, &SQLITE_MIGRATIONS[..at], &[])
+            .await
+            .expect("the list before 006");
+        let mut keys = std::collections::HashMap::new();
+        for (key, created_at) in objects {
+            let row = repo::objects::seed(
+                &ctx,
+                crate::util::json_map(json!({
+                    "bucket": "photos", "key": key, "size": 1,
+                    "uploaded_by": "alice", "created_at": created_at,
+                })),
+            )
+            .await
+            .expect("seed object");
+            keys.insert(row.id, key.to_string());
+        }
+        for (bucket, key, created_at) in shares {
+            repo::shares::seed(
+                &ctx,
+                crate::util::json_map(json!({
+                    "token": format!("{bucket}-{key}"), "bucket": bucket, "key": key,
+                    "created_by": "alice", "created_at": created_at,
+                    "expires_at": "2099-01-01T00:00:00Z",
+                })),
+            )
+            .await
+            .expect("seed share");
+        }
+
+        ctx.set_config(migration_helper::RUN_MIGRATIONS_KEY, "1");
+        migration_helper::apply_pending(&ctx, block, SQLITE_MIGRATIONS, &[])
+            .await
+            .expect("006 applies");
+
+        let mut left: Vec<(String, String)> = repo::shares::list_for_user(&ctx, "alice", 100, 0)
+            .await
+            .expect("shares")
+            .rows
+            .into_iter()
+            .map(|share| {
+                (
+                    format!("{}/{}", share.bucket, share.key),
+                    keys.get(&share.object_id).cloned().unwrap_or_default(),
+                )
+            })
+            .collect();
+        left.sort();
+        left
+    }
+
+    const SHARED: &str = "2026-05-02T10:00:00+00:00";
+
+    fn named(keys: &[&str]) -> Vec<(String, String)> {
+        keys.iter()
+            .map(|key| (format!("photos/{key}"), key.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_share_of_a_live_file_takes_its_rows_id_and_one_whose_file_is_gone_is_removed() {
+        let left = migrate(
+            &[
+                ("a.png", "2026-05-01T10:00:00.123456789+00:00"),
+                ("b.png", "2026-05-01T10:00:00Z"),
+            ],
+            &[
+                ("photos", "a.png", SHARED),
+                ("photos", "b.png", SHARED),
+                ("photos", "deleted.png", SHARED),
+                // The key is live in another bucket.
+                ("other", "a.png", SHARED),
+            ],
+        )
+        .await;
+        assert_eq!(left, named(&["a.png", "b.png"]));
+    }
+
+    #[tokio::test]
+    async fn a_share_older_than_the_row_that_holds_its_name_is_removed() {
+        let left = migrate(
+            &[("a.png", "2026-05-02T10:00:00.5+00:00")],
+            &[("photos", "a.png", SHARED)],
+        )
+        .await;
+        assert_eq!(left, []);
+    }
+
+    /// Every row of `006_share_object_id.cases.tsv`. The tables are rebuilt
+    /// with a nullable `created_at`, as a table made before the migrations
+    /// declared it has, so the NULL rows can be stored.
+    #[tokio::test]
+    async fn a_share_is_bound_only_when_both_dates_show_its_file_is_the_one() {
+        use wafer_core::clients::database as db;
+        let cases: Vec<Vec<&str>> = include_str!("006_share_object_id.cases.tsv")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| line.split('\t').collect())
+            .collect();
+        assert!(cases.len() > 30, "the cases are read");
+        let value = |field: &str| match field {
+            "\\N" => serde_json::Value::Null,
+            text => json!(text),
+        };
+
+        let ctx = TestContext::with_auth().await.fixture();
+        for sql in [
+            "CREATE TABLE impresspress__files__objects \
+             (id TEXT PRIMARY KEY, bucket TEXT, key TEXT, created_at TEXT, updated_at TEXT)",
+            "CREATE TABLE impresspress__files__cloud_shares \
+             (id TEXT PRIMARY KEY, bucket TEXT, key TEXT, created_at TEXT, updated_at TEXT)",
+        ] {
+            db::exec_raw(&ctx, sql, &[]).await.expect("a bare table");
+        }
+        for case in &cases {
+            let [name, object, share, _] = case[..] else {
+                panic!("four fields: {case:?}")
+            };
+            for (table, created_at) in [
+                ("impresspress__files__objects", object),
+                ("impresspress__files__cloud_shares", share),
+            ] {
+                db::exec_raw(
+                    &ctx,
+                    &format!(
+                        "INSERT INTO {table} (id, bucket, key, created_at) VALUES (?, 'b', ?, ?)"
+                    ),
+                    &[json!(name), json!(name), value(created_at)],
+                )
+                .await
+                .expect("seed");
+            }
+        }
+
+        for statement in migration_helper::executable_statements(super::SQL_006_SQLITE) {
+            db::exec_raw(&ctx, &statement, &[]).await.expect("006 runs");
+        }
+
+        let left = db::query_raw(
+            &ctx,
+            "SELECT id, object_id FROM impresspress__files__cloud_shares",
+            &[],
+        )
+        .await
+        .expect("the shares left");
+        let bound: std::collections::BTreeSet<&str> = left
+            .iter()
+            .map(|row| {
+                assert_eq!(row.data["object_id"], json!(row.id), "its own object");
+                row.id.as_str()
+            })
+            .collect();
+        let expected: std::collections::BTreeSet<&str> = cases
+            .iter()
+            .filter(|case| case[3] == "bound")
+            .map(|case| case[0])
+            .collect();
+        assert_eq!(bound, expected);
+    }
+}
+
+#[cfg(test)]
 mod legacy_share_expiry_tests {
     //! What `003_legacy_share_token_expiry` does to the rows of a deployment
     //! upgraded into the opaque-token scheme.
@@ -309,13 +538,13 @@ mod legacy_share_expiry_tests {
         ctx
     }
 
-    /// The upgrade: the shipped list, whose pending files are the repair and
-    /// what follows it.
+    /// The upgrade as far as the repair: the shipped list up to and including
+    /// it, so the shares seeded here need no stored file to outlive 006.
     async fn apply_the_repair(ctx: &TestContext) {
         migration_helper::apply_pending(
             ctx,
             crate::blocks::files::FilesBlock::BLOCK_NAME,
-            SQLITE_MIGRATIONS,
+            &SQLITE_MIGRATIONS[..=before_the_repair().len()],
             &[],
         )
         .await

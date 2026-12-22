@@ -2680,7 +2680,7 @@ async fn admin_product_manager_renders_product_offer_lifecycle_and_payment_link_
     )));
     // Copy-to-clipboard is the bundle's; the page's half is loading it.
     #[cfg(feature = "embed-assets")]
-    assert!(loaded_bundle(&html, "products-manager.js").contains("navigator.clipboard"));
+    assert!(loaded_bundle(&html, "products-manager.js").contains("window.impresspressCopy("));
 
     wafer_core::clients::database::update(
         &test_ctx,

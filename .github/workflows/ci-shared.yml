@@ -424,6 +424,13 @@ jobs:
       - name: Run LLM chat unit tests (node --test)
         run: node --test crates/impresspress-core/src/blocks/llm/assets/test/*.test.mjs
 
+      # `files-browser.js` creates share links. What these pin: creating a
+      # link and copying it are separate outcomes, so a page with no clipboard
+      # still shows the one link it made; a refusal is said in the dialog,
+      # and at the field when it is about the field.
+      - name: Run files browser unit tests (node --test)
+        run: node --test crates/impresspress-core/src/blocks/files/assets/test/*.test.mjs
+
   # A job of its own because this one command recompiles `impresspress-core`
   # under other features and reruns its whole unit suite, about a quarter of an
   # hour, and as a step of `test` that time was added to `test`'s. It shares
@@ -2317,6 +2324,30 @@ jobs:
           # repair turns on, and the two dialects spell it differently.
           test "$(psql --tuples-only --no-align --command "SELECT expires_at FROM impresspress__files__cloud_shares WHERE id = 'boundary_in'")" = "2026-06-13T05:43:03Z"
           test "$(psql --tuples-only --no-align --command "SELECT expires_at FROM impresspress__files__cloud_shares WHERE id = 'boundary_before'")" = "2027-05-14T05:43:02Z"
+
+      # Files 006 gives every share the id of the object row it was made for,
+      # and removes those with none: no row has the name, or the one that has
+      # it was created after the share was, which is a later file under the
+      # same name. `created_at` is compared as an instant and each dialect
+      # parses it its own way, so the rows are asserted here as
+      # `blocks/files/migrations` asserts them on SQLite. 006 already ran above
+      # against an empty table.
+      - name: Migration files/006 binds each share to its file
+        env:
+          CASES: crates/impresspress-core/src/blocks/files/migrations/006_share_object_id.cases.tsv
+        run: |
+          psql --set ON_ERROR_STOP=1 --command "CREATE TABLE files_006_cases (name TEXT PRIMARY KEY, object TEXT, share TEXT, outcome TEXT NOT NULL CHECK (outcome IN ('bound', 'removed')))"
+          grep -v '^#' "${CASES}" | psql --set ON_ERROR_STOP=1 --command "\copy files_006_cases FROM pstdin"
+          test "$(psql --tuples-only --no-align --command "SELECT count(*) FROM files_006_cases")" -eq "$(grep -vc '^#' "${CASES}")"
+          for table in objects cloud_shares; do
+            psql --set ON_ERROR_STOP=1 --command "ALTER TABLE impresspress__files__${table} ALTER COLUMN created_at DROP NOT NULL"
+          done
+          psql --set ON_ERROR_STOP=1 --command "INSERT INTO impresspress__files__objects (id, bucket, key, created_at, updated_at) SELECT name, 'cases', name, object, '' FROM files_006_cases"
+          psql --set ON_ERROR_STOP=1 --command "INSERT INTO impresspress__files__cloud_shares (id, token, bucket, key, created_at, updated_at) SELECT name, 'tok_' || name, 'cases', name, share, '' FROM files_006_cases UNION ALL VALUES ('no-file', 'tok_no-file', 'cases', 'no-file', '2026-05-02T10:00:00Z', '')"
+          psql --set ON_ERROR_STOP=1 --file crates/impresspress-core/src/blocks/files/migrations/006_share_object_id.postgres.sql
+          psql --set ON_ERROR_STOP=1 --command "SELECT c.*, s.object_id FROM files_006_cases c LEFT JOIN impresspress__files__cloud_shares s ON s.id = c.name WHERE s.object_id IS DISTINCT FROM CASE c.outcome WHEN 'bound' THEN c.name END"
+          test "$(psql --tuples-only --no-align --command "SELECT string_agg(id, ',' ORDER BY id COLLATE \"C\") FROM impresspress__files__cloud_shares WHERE bucket = 'cases' AND object_id = id")" = "$(psql --tuples-only --no-align --command "SELECT string_agg(name, ',' ORDER BY name COLLATE \"C\") FROM files_006_cases WHERE outcome = 'bound'")"
+          test "$(psql --tuples-only --no-align --command "SELECT count(*) FROM impresspress__files__cloud_shares WHERE bucket = 'cases'")" -eq "$(grep -c 'bound$' "${CASES}")"
 
       # Auth 015 respells readable UTC API-key expiries and revokes the keys
       # whose expiry `repo::parse_iso` cannot read. The line between the two

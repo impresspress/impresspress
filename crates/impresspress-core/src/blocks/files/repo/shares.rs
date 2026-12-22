@@ -5,16 +5,31 @@
 //! optional expiry / access cap, running `access_count`). Every recorded
 //! access appends an access-log row ([`log_access`]). Both tables are
 //! owned here because the log rows are meaningless without their share.
+//!
+//! A share names its file by `object_id`, the id of the object's row
+//! (`repo::objects`): the file's identity. A replacement keeps the row, so the
+//! link serves the new version; a delete removes it, and a file uploaded under
+//! the same name later has another id, so no link reaches a file it was not
+//! made for. That holds whether or not the share of a deleted file was cleaned
+//! up ([`delete_for_objects`]); one that was not is
+//! [`ShareState::FileDeleted`].
+//!
+//! `bucket` and `key` are the name the file had when it was shared, for the
+//! tables that list shares. No statement renames an object or moves it to
+//! another bucket, so the copy is exact for as long as the object's row lives,
+//! and it is all that is left to show once the row is gone.
 
-use wafer_block::db::{Filter, FilterOp, ListOptions, SortField};
+use std::collections::HashSet;
+
+use wafer_block::{
+    db::{Filter, FilterOp, ListOptions, SortField},
+    wire::database::BatchWrite,
+};
 use wafer_core::clients::database::{self as db, Record};
 use wafer_run::{context::Context, WaferError};
 
-use super::Page;
-use crate::{
-    db_read::{self, CappedList},
-    util::RecordExt,
-};
+use super::{objects, Page};
+use crate::util::RecordExt;
 
 /// Public share-link table — one row per generated token.
 pub const TABLE: &str = "impresspress__files__cloud_shares";
@@ -33,6 +48,9 @@ pub struct ShareRow {
     /// This share is what it addresses, and what decides whether the link
     /// still works. No two shares have the same token.
     pub token: String,
+    // Empty for a stored `NULL`, which no row's id is: see migration 006.
+    /// Id of the object row this share opens.
+    pub object_id: String,
     pub bucket: String,
     pub key: String,
     // The ownership key `handle_delete_share` checks.
@@ -67,6 +85,7 @@ impl ShareRow {
         Self {
             id: rec.id.clone(),
             token: rec.str_field("token").to_string(),
+            object_id: rec.str_field("object_id").to_string(),
             bucket: rec.str_field("bucket").to_string(),
             key: rec.str_field("key").to_string(),
             created_by: rec.str_field("created_by").to_string(),
@@ -77,6 +96,117 @@ impl ShareRow {
             updated_at: rec.str_field("updated_at").to_string(),
         }
     }
+}
+
+/// Whether a share link still opens, and what stops it when it does not.
+///
+/// The one classification of a share, read by everything that has to agree on
+/// it: the public link's handler refuses on [`ShareRow::own_state`] and then
+/// on the object's row, and the owner's and administration's share tables
+/// badge the same two answers ([`listing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareState {
+    /// The link opens.
+    Active,
+    /// Opened as often as its access cap allows.
+    UsedUp,
+    /// Past its `expires_at`.
+    Expired,
+    /// Its file was deleted: no object row has its `object_id`.
+    FileDeleted,
+    /// The row cannot be shown to be live — it records no end, or an end that
+    /// does not parse — so the link is refused as a fault.
+    Unavailable,
+}
+
+impl ShareRow {
+    /// The state the share's own row gives it at `now`, in the order the
+    /// public link checks it. [`ShareState::FileDeleted`] is not one of them:
+    /// that is for the object's row to say.
+    pub fn own_state(&self, now: chrono::DateTime<chrono::Utc>) -> ShareState {
+        let Some(Ok(expires)) = self
+            .expires_at
+            .as_deref()
+            .map(chrono::DateTime::parse_from_rfc3339)
+        else {
+            return ShareState::Unavailable;
+        };
+        if expires < now {
+            return ShareState::Expired;
+        }
+        if self
+            .max_access_count
+            .is_some_and(|max| self.access_count >= max)
+        {
+            return ShareState::UsedUp;
+        }
+        ShareState::Active
+    }
+}
+
+/// How many shares a page of either share table lists. No more than
+/// [`IDS_PER_STATEMENT`], because one statement asks after all their files.
+pub const SHARES_PER_PAGE: u32 = 100;
+const _: () = assert!(SHARES_PER_PAGE as usize <= IDS_PER_STATEMENT);
+
+/// One page of a share table: what [`listing`] read.
+#[derive(Debug, Clone)]
+pub struct Listing {
+    /// The shares on this page, newest first, each with its state.
+    pub shares: Vec<(ShareRow, ShareState)>,
+    /// 1-based index of this page.
+    pub page: u32,
+    /// Share links on all pages.
+    pub total: i64,
+}
+
+/// Page `page` of `created_by`'s shares, or of everyone's, as the share
+/// tables show it. A page past the end — its last share was just revoked — is
+/// answered with the last one.
+///
+/// Two statements whatever the page holds: the shares, and which of their
+/// files exist.
+pub async fn listing(
+    ctx: &dyn Context,
+    created_by: Option<&str>,
+    page: u32,
+) -> Result<Listing, WaferError> {
+    let read = |page: u32| async move {
+        let offset = i64::from(page - 1) * i64::from(SHARES_PER_PAGE);
+        match created_by {
+            Some(user_id) => list_for_user(ctx, user_id, SHARES_PER_PAGE, offset).await,
+            None => list_recent(ctx, SHARES_PER_PAGE, offset).await,
+        }
+    };
+    let mut page = page.max(1);
+    let mut listed = read(page).await?;
+    if listed.rows.is_empty() && page > 1 {
+        let pages = u64::try_from(listed.total)
+            .unwrap_or(0)
+            .div_ceil(u64::from(SHARES_PER_PAGE));
+        page = u32::try_from(pages).unwrap_or(u32::MAX).max(1);
+        listed = read(page).await?;
+    }
+
+    let now = chrono::Utc::now();
+    let ids: HashSet<&str> = listed.rows.iter().map(|s| s.object_id.as_str()).collect();
+    let stored = objects::existing_ids(ctx, &ids).await?;
+    let shares = listed
+        .rows
+        .into_iter()
+        .map(|share| {
+            let state = match share.own_state(now) {
+                ShareState::Active if !stored.contains(&share.object_id) => ShareState::FileDeleted,
+                state => state,
+            };
+            (share, state)
+        })
+        .collect();
+    Ok(Listing {
+        shares,
+        page,
+        total: listed.total,
+    })
 }
 
 // The child audit table of a share: a log row is meaningless without the
@@ -110,12 +240,19 @@ impl AccessLogRow {
     }
 }
 
+/// The most accesses a share can be capped at: what the `INTEGER` column
+/// holds on Postgres.
+pub const MAX_ACCESS_COUNT: i64 = i32::MAX as i64;
+
 /// Insert payload for [`insert`]. Borrowed fields — the caller keeps
 /// ownership. `created_at` is caller-supplied (not stamped here) because
 /// the share's `expires_at` is derived from the same instant.
 #[derive(Debug, Clone, Copy)]
 pub struct NewShare<'a> {
     pub token: &'a str,
+    /// Id of the object row the link opens.
+    pub object_id: &'a str,
+    /// The name of that object, as the share tables show it.
     pub bucket: &'a str,
     pub key: &'a str,
     pub created_by: &'a str,
@@ -135,6 +272,7 @@ pub struct NewShare<'a> {
 pub async fn insert(ctx: &dyn Context, new: NewShare<'_>) -> Result<ShareRow, WaferError> {
     let mut data = crate::util::json_map(serde_json::json!({
         "token": new.token,
+        "object_id": new.object_id,
         "bucket": new.bucket,
         "key": new.key,
         "created_by": new.created_by,
@@ -178,11 +316,12 @@ pub async fn delete(ctx: &dyn Context, id: &str) -> Result<(), WaferError> {
     db::delete(ctx, TABLE, id).await
 }
 
-/// Up to `limit` of `user_id`'s shares, newest first (JSON API listing).
+/// Up to `limit` of `user_id`'s shares from `offset`, newest first.
 pub async fn list_for_user(
     ctx: &dyn Context,
     user_id: &str,
     limit: u32,
+    offset: i64,
 ) -> Result<Page<ShareRow>, WaferError> {
     let opts = ListOptions {
         filters: vec![Filter {
@@ -195,38 +334,13 @@ pub async fn list_for_user(
             desc: true,
         }],
         limit: Some(limit),
+        offset,
         ..Default::default()
     };
     Ok(Page::decode(
         db::list(ctx, TABLE, &opts).await?,
         ShareRow::from_record,
     ))
-}
-
-/// `user_id`'s shares, newest first, for the SSR shares page — and whether
-/// there are more than the page lists.
-///
-/// A user can share every object they own, so the set grows with their
-/// storage; the page has to be able to say it is showing a prefix.
-pub async fn list_all_for_user(
-    ctx: &dyn Context,
-    user_id: &str,
-) -> Result<CappedList<ShareRow>, WaferError> {
-    let records = db_read::list_capped_sorted(
-        ctx,
-        TABLE,
-        vec![Filter {
-            field: "created_by".to_string(),
-            operator: FilterOp::Equal,
-            value: serde_json::Value::String(user_id.to_string()),
-        }],
-        vec![SortField {
-            field: "created_at".to_string(),
-            desc: true,
-        }],
-    )
-    .await?;
-    Ok(records.map(|record| ShareRow::from_record(&record)))
 }
 
 /// Newest shares across ALL users (admin listing).
@@ -250,9 +364,53 @@ pub async fn list_recent(
     ))
 }
 
-/// Total number of share rows (admin stats).
+/// How many share links there are, working or not (admin stats): what the
+/// admin listing ([`list_recent`]) pages through.
 pub async fn count_all(ctx: &dyn Context) -> Result<i64, WaferError> {
     db::count(ctx, TABLE, &[]).await
+}
+
+/// The ids of the objects that have a share naming `bucket`.
+pub(super) async fn object_ids_in_bucket(
+    ctx: &dyn Context,
+    bucket: &str,
+) -> Result<HashSet<String>, WaferError> {
+    let in_bucket = vec![Filter {
+        field: "bucket".to_string(),
+        operator: FilterOp::Equal,
+        value: serde_json::Value::String(bucket.to_string()),
+    }];
+    Ok(crate::db_read::list_every(ctx, TABLE, in_bucket)
+        .await?
+        .iter()
+        .map(|record| ShareRow::from_record(record).object_id)
+        .collect())
+}
+
+/// Object ids named by one statement: D1 binds at most 100 parameters.
+pub(super) const IDS_PER_STATEMENT: usize = 100;
+
+/// Delete the shares of `object_ids`, whose rows are gone. One database call
+/// however many ids there are, and none for none.
+pub(super) async fn delete_for_objects(
+    ctx: &dyn Context,
+    object_ids: &[&str],
+) -> Result<(), WaferError> {
+    let deletes: Vec<BatchWrite> = object_ids
+        .chunks(IDS_PER_STATEMENT)
+        .map(|ids| BatchWrite::DeleteWhere {
+            collection: TABLE.to_string(),
+            filters: crate::util::to_wire_filters(&[Filter {
+                field: "object_id".to_string(),
+                operator: FilterOp::In,
+                value: serde_json::json!(ids),
+            }]),
+        })
+        .collect();
+    if deletes.is_empty() {
+        return Ok(());
+    }
+    db::batch(ctx, deletes).await.map(drop)
 }
 
 /// CAS-style increment of `access_count` for a share row. Returns `Ok(true)`
@@ -357,6 +515,31 @@ mod tests {
 
     use super::*;
 
+    /// Every state the row alone decides, and the order they are checked in:
+    /// a link both expired and used up says it expired, as its page does.
+    #[test]
+    fn own_state_is_what_the_public_link_answers() {
+        let now = chrono::Utc::now();
+        let ahead = (now + chrono::Duration::hours(1)).to_rfc3339();
+        let past = (now - chrono::Duration::hours(1)).to_rfc3339();
+        let state = |expires: serde_json::Value, count: i64, max: serde_json::Value| {
+            ShareRow::from_record(&record(&[
+                ("expires_at", expires),
+                ("access_count", json!(count)),
+                ("max_access_count", max),
+            ]))
+            .own_state(now)
+        };
+        assert_eq!(state(json!(ahead), 0, json!(1)), ShareState::Active);
+        assert_eq!(state(json!(ahead), 9, json!(null)), ShareState::Active);
+        assert_eq!(state(json!(ahead), 1, json!(1)), ShareState::UsedUp);
+        assert_eq!(state(json!(past), 0, json!(null)), ShareState::Expired);
+        assert_eq!(state(json!(past), 1, json!(1)), ShareState::Expired);
+        for expires in [json!(null), json!("soon")] {
+            assert_eq!(state(expires, 0, json!(null)), ShareState::Unavailable);
+        }
+    }
+
     fn record(data: &[(&str, serde_json::Value)]) -> Record {
         Record {
             id: "s1".to_string(),
@@ -371,6 +554,7 @@ mod tests {
     fn from_record_decodes_the_whole_row() {
         let row = ShareRow::from_record(&record(&[
             ("token", json!("tok12345abcdef")),
+            ("object_id", json!("o1")),
             ("bucket", json!("photos")),
             ("key", json!("a.png")),
             ("created_by", json!("alice-1234")),
@@ -385,6 +569,7 @@ mod tests {
             ShareRow {
                 id: "s1".to_string(),
                 token: "tok12345abcdef".to_string(),
+                object_id: "o1".to_string(),
                 bucket: "photos".to_string(),
                 key: "a.png".to_string(),
                 created_by: "alice-1234".to_string(),

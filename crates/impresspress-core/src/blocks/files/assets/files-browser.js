@@ -199,7 +199,8 @@
   }
 
   // A delete — a selection, or one file from its menu — asks first: "Delete
-  // 40 files? This can't be undone." While the deletes run, "Delete
+  // 40 files? Share links to them stop working. This can't be undone."
+  // (deleting a file deletes its links, whether or not it has any). While the deletes run, "Delete
   // selected" is disabled and busy, so a second click cannot start them
   // twice.
   let deleting = false;
@@ -208,10 +209,15 @@
     const boot = readBootstrap() || {};
     if (!boot.bucket || !keys.length || deleting) return;
     const bucket = boot.bucket;
-    const name = keys.length === 1 ? keys[0].split('/').pop() : plural(keys.length, 'file');
+    const one = keys.length === 1;
+    const name = one ? keys[0].split('/').pop() : plural(keys.length, 'file');
     askToConfirm(
-      'Delete ' + name + "? This can't be undone.",
-      keys.length === 1 ? 'Delete file' : 'Delete files',
+      'Delete ' +
+        name +
+        '? Share links to ' +
+        (one ? 'it' : 'them') +
+        " stop working. This can't be undone.",
+      one ? 'Delete file' : 'Delete files',
       opener,
       () => deleteKeys(bucket, keys, opener)
     );
@@ -259,7 +265,7 @@
 
   // A file row's "more actions" menu. The trigger is a button with
   // `aria-haspopup="menu"`; the menu is a `role="menu"` list of
-  // `role="menuitem"` buttons, opened under it and driven from the keyboard
+  // `role="menuitem"` buttons and links, opened under it and driven from the keyboard
   // the way the ARIA menu-button pattern describes: Enter, Space or
   // ArrowDown open it on the first item (ArrowUp on the last), the arrows,
   // Home and End move between items, Escape closes it and returns focus to
@@ -302,17 +308,31 @@
     if (restoreFocus) trigger.focus();
   }
 
-  function menuItem(label, onSelect, danger) {
-    const item = document.createElement('button');
-    item.type = 'button';
+  function menuEntry(tag, label, onSelect) {
+    const item = document.createElement(tag);
     item.setAttribute('role', 'menuitem');
     item.tabIndex = -1;
-    item.className = 'row-menu__item' + (danger ? ' row-menu__item--danger' : '');
+    item.className = 'row-menu__item';
     item.textContent = label;
     item.addEventListener('click', () => {
       closeMenu(false);
       onSelect();
     });
+    return item;
+  }
+
+  function menuItem(label, onSelect, danger) {
+    const item = menuEntry('button', label, onSelect);
+    item.type = 'button';
+    if (danger) item.className += ' row-menu__item--danger';
+    return item;
+  }
+
+  // An item that is a link: the browser follows it, and focus goes back to
+  // the trigger for when it stays on the page (a file it saves).
+  function menuLink(label, href, trigger) {
+    const item = menuEntry('a', label, () => trigger.focus());
+    item.setAttribute('href', href);
     return item;
   }
 
@@ -327,17 +347,7 @@
     menu.setAttribute('aria-label', trigger.getAttribute('aria-label') || 'Actions');
     menu.append(
       menuItem('Share', () => shareModal(bucket, key, trigger)),
-      menuItem('Copy link', () => {
-        const url =
-          window.location.origin +
-          '/b/storage/api/buckets/' +
-          encodeURIComponent(bucket) +
-          '/objects/' +
-          encodeURIComponent(key);
-        navigator.clipboard.writeText(url);
-        showToast('Link copied', 'success');
-        trigger.focus();
-      }),
+      menuLink('Download', trigger.dataset.download, trigger),
       menuItem('Delete', () => askToDelete([key], trigger), true)
     );
     const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
@@ -348,7 +358,12 @@
       else if (e.key === 'ArrowUp') next = (at - 1 + items.length) % items.length;
       else if (e.key === 'Home') next = 0;
       else if (e.key === 'End') next = items.length - 1;
-      else if (e.key === 'Escape') {
+      else if (e.key === ' ' && at >= 0 && items[at].hasAttribute('href')) {
+        // Space activates a menu item; a browser gives a link only Enter.
+        e.preventDefault();
+        items[at].click();
+        return;
+      } else if (e.key === 'Escape') {
         e.preventDefault();
         closeMenu(true);
         return;
@@ -415,59 +430,142 @@
     }
   }
 
-  // The share modal is server-rendered next to the object table
-  // (`pages_user::objects::render_share_modal`) as the shared
-  // `components::modal` <dialog>. This fills in which object it is about and
-  // asks chrome.js to open it — through the same `openModal` event the htmx
-  // trigger header uses — with the row's menu trigger as the control focus returns
-  // to (the menu item that was clicked is gone by the time the modal closes).
+  // Fill in the link panel of the share dialog `dlg` and leave the URL
+  // selected, ready for the keyboard's own copy; its Copy is chrome.js's
+  // `copy-text`. textContent and an attribute, never innerHTML: `file` is
+  // user-chosen. The URL is the field's default value, so chrome.js does not
+  // take it for unsaved input and ask before Esc closes the dialog.
+  function showShareLink(dlg, url, file) {
+    dlg.querySelector('#share-link-file').textContent = file;
+    const field = dlg.querySelector('#share-url');
+    field.setAttribute('value', url);
+    field.focus();
+    field.select();
+  }
+
+  // A share row's "Copy link" (`cloudstorage::render_shares_table`). Where the
+  // browser refuses, `impresspressCopy` (ui/assets/chrome.js) shows the link.
+  function copyLinks() {
+    document.addEventListener('click', async (e) => {
+      const row = e.target.closest('[data-action="copy-share-link"]');
+      if (!row) return;
+      const url = window.location.origin + row.dataset.shareLink;
+      if (await window.impresspressCopy(url, { opener: row })) showToast('Link copied', 'success');
+    });
+  }
+
+  // The file list's dialog creates a link (`objects::render_share_modal`).
+  // `shareTarget` is the file it is open for, a fresh object per opening, so
+  // an answer that arrives after the dialog moved on is told apart.
   let shareTarget = null;
 
   function shareModal(bucket, key, opener) {
     const dlg = document.getElementById('share-link');
     if (!dlg) return;
     shareTarget = { bucket: bucket, key: key };
-    dlg.querySelector('form').reset();
+    const form = dlg.querySelector('form');
+    form.reset();
+    form.hidden = false;
+    form.querySelector('button[type="submit"]').disabled = false;
+    dlg.querySelector('[data-share-result]').hidden = true;
+    shareErrors(dlg, '', '');
     // textContent, never innerHTML: bucket and key are user-chosen names.
     dlg.querySelector('#share-object').textContent = bucket + '/' + key;
+    // chrome.js opens it, and returns focus to `opener` when it closes.
     document.body.dispatchEvent(
       new CustomEvent('openModal', { detail: { id: 'share-link', opener: opener } })
     );
   }
 
+  // Say why no link was created: `field` at "Max accesses", `general` above
+  // the buttons. An empty message hides its line.
+  function shareErrors(dlg, field, general) {
+    for (const [id, message] of [
+      ['#share-max-error', field],
+      ['#share-error', general],
+    ]) {
+      const line = dlg.querySelector(id);
+      line.textContent = message;
+      line.hidden = !message;
+    }
+  }
+
+  const CHECK_SHARES = 'Check Shares for the link before you try again.';
+
   function shareForm() {
     const dlg = document.getElementById('share-link');
-    if (!dlg) return;
-    dlg.querySelector('form').addEventListener('submit', async (e) => {
+    const form = dlg && dlg.querySelector('form');
+    if (!form) return;
+    // However it closed, it is no longer open for that file.
+    dlg.addEventListener('close', () => {
+      if (!dlg.open) shareTarget = null;
+    });
+    form.addEventListener('submit', async (e) => {
       e.preventDefault();
-      if (!shareTarget) return;
-      const bucket = shareTarget.bucket;
-      const key = shareTarget.key;
+      const target = shareTarget;
+      const submit = form.querySelector('button[type="submit"]');
+      if (!target || submit.disabled) return;
       const hours = dlg.querySelector('select[name="expires"]').value;
       const max = dlg.querySelector('input[name="max"]').value;
       // Only the fields the endpoint declares: it rejects unknown ones
       // rather than minting a share that ignores them. Every option carries
       // an expiry, so one is always sent.
-      const body = { bucket: bucket, key: key, expires_in_hours: Number(hours) };
+      const body = { bucket: target.bucket, key: target.key, expires_in_hours: Number(hours) };
       if (max) body.max_access_count = Number(max);
+      submit.disabled = true;
+      shareErrors(dlg, '', '');
+      let created = null;
+      let refusal = null;
+      let unknown = false;
       try {
         const resp = await fetch('/b/cloudstorage/shares', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         });
-        if (resp.ok) {
-          const json = await resp.json();
-          const url = window.location.origin + '/b/storage/direct/' + json.token;
-          await navigator.clipboard.writeText(url);
-          showToast('Share link copied', 'success');
-          dlg.close();
-        } else {
-          showToast('Share creation failed', 'error');
-        }
+        if (resp.ok) created = await resp.json();
+        else refusal = await resp.json();
       } catch (err) {
-        showToast('Share creation failed', 'error');
+        // No answer that can be read, so whether a link exists is unknown.
+        unknown = true;
       }
+      const file = target.bucket + '/' + target.key;
+      if (shareTarget !== target) {
+        // Closed, or open for another file.
+        if (created) {
+          showToast('Share link for ' + file + ' created. It is listed in Shares.', 'success');
+        } else if (unknown) {
+          showToast(
+            'No answer from the server about the share link for ' + file + '. ' + CHECK_SHARES,
+            'error'
+          );
+        } else {
+          showToast(
+            'The share link for ' +
+              file +
+              " couldn't be created" +
+              (refusal.message ? ': ' + refusal.message : '.'),
+            'error'
+          );
+        }
+        return;
+      }
+      if (!created) {
+        submit.disabled = false;
+        const message = unknown
+          ? 'No answer from the server. ' + CHECK_SHARES
+          : refusal.message || "The share link couldn't be created.";
+        const aboutMax = !unknown && refusal.code === 'invalid_max_access_count';
+        shareErrors(dlg, aboutMax ? message : '', aboutMax ? '' : message);
+        if (aboutMax) dlg.querySelector('input[name="max"]').focus();
+        return;
+      }
+      // Reset, so chrome.js does not ask before Esc discards a form that has
+      // done its work. The submit stays disabled until the next opening.
+      form.reset();
+      form.hidden = true;
+      dlg.querySelector('[data-share-result]').hidden = false;
+      showShareLink(dlg, window.location.origin + created.direct_url, file);
     });
   }
 
@@ -558,11 +656,12 @@
   window.impresspressFilesBrowser = {
     init: function () {
       const boot = readBootstrap();
-      // The row menus and revoke buttons need no bootstrap (the shares page
-      // has none).
+      // The row menus, the revoke and the copy links need no bootstrap (the
+      // shares page names no bucket).
       rowMenus();
       revokeButtons();
-      // The share modal lives on the object list; the bucket-create modal on
+      copyLinks();
+      // The share form lives on the object list; the bucket-create modal on
       // the bucket lists (no boot bucket). Each binds only where it is.
       shareForm();
       bucketCreateForm();

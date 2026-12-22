@@ -803,13 +803,14 @@ mod integration_tests {
         );
         // The header's "Create index" is the page's one primary; the empty
         // state's copy is a secondary, and the dialog has its own. The
-        // shared confirm dialog shows none until it asks.
+        // shared confirm dialog shows none until it asks; the shared copy
+        // dialog has its Done.
         let (page, dialogs) = crate::test_support::dom::visible_primaries(&body);
         assert_eq!(page.len(), 1, "{page:?}");
         assert!(page[0].contains("Create index"), "{page:?}");
         assert_eq!(
             dialogs.iter().map(Vec::len).collect::<Vec<_>>(),
-            vec![1, 0],
+            vec![1, 0, 1],
             "{dialogs:?}"
         );
     }

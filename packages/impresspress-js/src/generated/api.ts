@@ -21285,7 +21285,10 @@ export interface paths {
             };
         };
         put?: never;
-        /** Create bucket */
+        /**
+         * Create bucket
+         * @description A name is 3 to 63 lowercase letters, digits and hyphens. A name this service uses in its own addresses is refused with a 400 that lists them.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -21415,7 +21418,10 @@ export interface paths {
             };
         };
         put?: never;
-        /** Upload file */
+        /**
+         * Upload file
+         * @description Stores the request body, or the file part of a multipart body, under `?key=`. A key that ends in `/` or has an empty folder name is refused with a 400.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -21466,7 +21472,9 @@ export interface paths {
          */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    download?: "1";
+                };
                 header?: never;
                 path: {
                     key: string;
@@ -21652,6 +21660,45 @@ export interface paths {
                             total_count: number;
                         };
                     };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/b/storage/files/{name}/{key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Open or download a file (user) */
+        get: {
+            parameters: {
+                query?: {
+                    download?: "1";
+                };
+                header?: never;
+                path: {
+                    key: string;
+                    name: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
                 };
             };
         };

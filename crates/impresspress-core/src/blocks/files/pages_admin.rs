@@ -3,7 +3,14 @@
 use maud::{html, Markup};
 use wafer_run::{context::Context, Message, OutputStream};
 
-use super::{models::QuotaConfig, repo};
+use super::{
+    models::QuotaConfig,
+    pages_user::cloudstorage::{
+        share_accesses, share_expiry, share_page_of, share_pagination, share_rest,
+        share_state_badge,
+    },
+    repo::{self, shares::ShareState},
+};
 use crate::{
     ui::{
         self,
@@ -17,6 +24,9 @@ use crate::{
 /// trail's root on the others.
 const OVERVIEW: &str = "/b/storage/admin/";
 
+/// The Shares sub-page.
+const SHARES: &str = "/b/storage/admin/shares";
+
 /// The Buckets sub-page, which owns the "New bucket" modal.
 const BUCKETS: &str = "/b/storage/admin/buckets";
 
@@ -27,7 +37,7 @@ pub(crate) fn admin_sections(active: &str) -> Markup {
     let items: [(&str, &str); 4] = [
         ("Overview", OVERVIEW),
         ("Buckets", BUCKETS),
-        ("Shares", "/b/storage/admin/shares"),
+        ("Shares", SHARES),
         ("Quotas", "/b/storage/admin/quotas"),
     ];
     components::subnav(
@@ -119,12 +129,13 @@ pub struct AdminStats {
     pub buckets: i64,
     pub files: i64,
     pub total_size_bytes: i64,
+    /// Every share link, working or not: what the Shares table lists.
     pub shares: i64,
     pub quotas_count: i64,
 }
 
 /// The admin storage overview's stat row: Buckets, Files, Total size and
-/// Active shares. Pure helper — no `Context` access.
+/// Share links. Pure helper — no `Context` access.
 pub fn render_admin_overview_stats(stats: &AdminStats) -> Markup {
     let buckets = stats.buckets.to_string();
     let files = stats.files.to_string();
@@ -134,7 +145,7 @@ pub fn render_admin_overview_stats(stats: &AdminStats) -> Markup {
         components::Stat::new("Buckets", &buckets),
         components::Stat::new("Files", &files),
         components::Stat::new("Total size", &total_size),
-        components::Stat::new("Active shares", &shares),
+        components::Stat::new("Share links", &shares),
     ])
 }
 
@@ -322,8 +333,9 @@ pub async fn buckets(ctx: &dyn Context, msg: &Message) -> OutputStream {
 // Shares
 // ---------------------------------------------------------------------------
 
-/// A render-side projection of [`repo::shares::ShareRow`]: the token and the
-/// owner id cut for the admin table's narrow columns. It holds no decoding —
+/// A render-side projection of [`repo::shares::ShareRow`] and its
+/// [`ShareState`]: the token and the owner id cut for the admin table's narrow
+/// columns. It holds no decoding —
 /// `max_access_count` is the row's already-normalised `Option`.
 #[derive(Clone, Debug)]
 pub struct AdminShareRow {
@@ -334,10 +346,11 @@ pub struct AdminShareRow {
     pub max_access_count: Option<i64>,
     pub expires_at: Option<String>,
     pub owner_short: String,
+    pub state: ShareState,
 }
 
-impl From<&repo::shares::ShareRow> for AdminShareRow {
-    fn from(row: &repo::shares::ShareRow) -> Self {
+impl From<&(repo::shares::ShareRow, ShareState)> for AdminShareRow {
+    fn from((row, state): &(repo::shares::ShareRow, ShareState)) -> Self {
         Self {
             token_short: row.token.get(..12).unwrap_or("—").to_string(),
             bucket: row.bucket.clone(),
@@ -346,14 +359,16 @@ impl From<&repo::shares::ShareRow> for AdminShareRow {
             max_access_count: row.max_access_count,
             expires_at: row.expires_at.clone(),
             owner_short: short_id(&row.created_by),
+            state: *state,
         }
     }
 }
 
 /// table.css `.share-table--admin` hides headers and cells by their label, so a
 /// column renamed here is renamed there.
-const ADMIN_SHARE_COLUMNS: [TableCol<'static>; 5] = [
+const ADMIN_SHARE_COLUMNS: [TableCol<'static>; 6] = [
     TableCol::new("File").primary(),
+    TableCol::new("Status"),
     TableCol::new("Token"),
     TableCol::new("Accesses"),
     TableCol::new("Expires"),
@@ -361,12 +376,13 @@ const ADMIN_SHARE_COLUMNS: [TableCol<'static>; 5] = [
 ];
 
 /// Render the admin Shares table (or empty state). The token is a short
-/// prefix in a `<code>`; the access count carries its cap ("4 / 10") when one
-/// is set; a share with no expiry says "Never".
+/// prefix in a `<code>`; the status, the accesses and the expiry read as they
+/// do on the owner's page.
 ///
 /// The table narrows by its own width (table.css `.share-table`): where it is
-/// too narrow for five columns, the token and the owner drop out of the row
-/// and become one line under the file (`.share-table__meta`).
+/// too narrow for six columns, the token and the owner drop out of the row
+/// and become one line under the file (`.share-table__meta`), and narrower
+/// still the expiry and the accesses join it ([`share_rest`]).
 pub fn render_admin_shares_table(rows: &[AdminShareRow]) -> Markup {
     let table = DataTable::new(&ADMIN_SHARE_COLUMNS)
         .rows(
@@ -378,19 +394,13 @@ pub fn render_admin_shares_table(rows: &[AdminShareRow]) -> Markup {
                             span .share-table__meta {
                                 code { (r.token_short) "…" } " · by "
                                 span .font-mono { (r.owner_short) }
+                                (share_rest(r.expires_at.as_deref(), r.access_count, r.max_access_count))
                             }
                         },
+                        share_state_badge(r.state),
                         html! { code { (r.token_short) "…" } },
-                        html! {
-                            (r.access_count)
-                            @if let Some(max) = r.max_access_count.filter(|m| *m > 0) {
-                                " / " (max)
-                            }
-                        },
-                        match &r.expires_at {
-                            Some(exp) => components::timestamp(exp),
-                            None => html! { "Never" },
-                        },
+                        html! { (share_accesses(r.access_count, r.max_access_count)) },
+                        share_expiry(r.expires_at.as_deref()),
                         html! { span .font-mono .text-sm { (r.owner_short) } },
                     ])
                 })
@@ -406,10 +416,11 @@ pub fn render_admin_shares_table(rows: &[AdminShareRow]) -> Markup {
 }
 
 pub async fn shares(ctx: &dyn Context, msg: &Message) -> OutputStream {
-    let rows: Vec<AdminShareRow> = match repo::shares::list_recent(ctx, 100, 0).await {
-        Ok(page) => page.rows.iter().map(AdminShareRow::from).collect(),
+    let shares = match repo::shares::listing(ctx, None, share_page_of(msg)).await {
+        Ok(shares) => shares,
         Err(e) => return error_page(ctx, msg, e, "storage admin shares").await,
     };
+    let rows: Vec<AdminShareRow> = shares.shares.iter().map(AdminShareRow::from).collect();
 
     files_page(
         ctx,
@@ -417,7 +428,10 @@ pub async fn shares(ctx: &dyn Context, msg: &Message) -> OutputStream {
         "Shares",
         "Public file share links",
         None,
-        render_admin_shares_table(&rows),
+        html! {
+            (render_admin_shares_table(&rows))
+            (share_pagination(&shares, SHARES))
+        },
     )
     .await
 }
@@ -552,7 +566,7 @@ mod tests {
             ("Buckets", "3"),
             ("Files", "42"),
             ("Total size", &format_bytes(2_500_000_000)),
-            ("Active shares", "5"),
+            ("Share links", "5"),
         ] {
             assert!(
                 html.contains(&format!(
@@ -818,8 +832,7 @@ mod tests {
     /// so a capped share rendered as uncapped.
     #[test]
     fn admin_share_projection_shapes_only_what_the_table_renders() {
-        let row = sample_share_row();
-        let projected = AdminShareRow::from(&row);
+        let projected = AdminShareRow::from(&(sample_share_row(), ShareState::Active));
         assert_eq!(projected.token_short, "tok12345abcd");
         assert_eq!(projected.bucket, "photos");
         assert_eq!(projected.key, "a.png");
@@ -851,6 +864,7 @@ mod tests {
             max_access_count: Some(10),
             expires_at: Some("2026-06-06T10:00:00Z".into()),
             owner_short: "admin_1".into(),
+            state: ShareState::Active,
         }];
         let html = render_admin_shares_table(&rows).into_string();
         assert!(
@@ -860,24 +874,20 @@ mod tests {
             "the table narrows in its own container (table.css `.share-table`): {html}"
         );
         assert!(
-            html.contains(r#"<span class="share-table__meta"><code>tok12345abc1…</code> · by <span class="font-mono">admin_1</span></span>"#),
+            html.contains(r#"<span class="share-table__meta"><code>tok12345abc1…</code> · by <span class="font-mono">admin_1</span><span class="share-table__rest">"#),
             "the token and owner also sit under the file, for the narrow table: {html}"
         );
         assert!(html.contains("tok12345abc1"));
         assert!(html.contains("photos/<wbr>a.png"), "file missing: {html}");
-        // access_count and max rendered together as "4 / 10"
-        assert!(
-            html.contains("4 / 10"),
-            "access count + max missing: {html}"
-        );
-        // max_access_count rendered as "/ 10"
-        assert!(html.contains("/ 10"));
+        assert!(html.contains(">4 of 10<"), "accesses missing: {html}");
         assert!(html.contains("2026-06-06 10:00 UTC"));
         assert!(html.contains("admin_1"));
     }
 
+    /// A share that records no end is one the public link refuses, so the row
+    /// says neither that it never expires nor that it is live.
     #[test]
-    fn render_admin_shares_table_no_expires_renders_never() {
+    fn render_admin_shares_table_with_no_recorded_end_is_unavailable() {
         let rows = vec![AdminShareRow {
             token_short: "abc".into(),
             bucket: "b".into(),
@@ -886,17 +896,14 @@ mod tests {
             max_access_count: None,
             expires_at: None,
             owner_short: "u".into(),
+            state: ShareState::Unavailable,
         }];
         let html = render_admin_shares_table(&rows).into_string();
         assert!(
-            html.contains("Never"),
-            "missing 'Never' for null expires: {html}"
+            html.contains(">Not recorded<") && html.contains(">Unavailable<"),
+            "{html}"
         );
-        // No "/ N" segment when max_access_count is None.
-        assert!(
-            !html.contains("/ "),
-            "should not show max divisor when None: {html}"
-        );
+        assert!(html.contains(">0 (no limit)<"), "{html}");
     }
 
     /// The admin quota projection cuts the user id to 8 and reads the three
@@ -1019,6 +1026,39 @@ mod b13_visibility_tests {
 
     use super::*;
     use crate::test_support::{admin_msg, output_html, TestContext};
+
+    /// The overview's database calls do not grow with what is stored: 120
+    /// shares over 60 buckets cost what none do.
+    #[tokio::test]
+    async fn the_overview_makes_the_same_database_calls_however_many_shares() {
+        use crate::test_support::CountingDbContext;
+
+        async fn overview_calls(ctx: &TestContext) -> (usize, String) {
+            let counting = CountingDbContext::new(ctx.clone());
+            let msg = admin_msg("retrieve", "/b/storage/admin/");
+            let html = output_html(overview(&counting, &msg).await).await;
+            (counting.calls(), html)
+        }
+        let ctx = TestContext::with_files().await;
+        let (empty, _) = overview_calls(&ctx).await;
+        for n in 0..120 {
+            let share = crate::util::json_map(serde_json::json!({
+                "token": format!("tok{n}"), "bucket": format!("bucket-{}", n % 60),
+                "key": format!("{n}.png"), "created_by": "admin_1",
+                "expires_at": (chrono::Utc::now() + chrono::Duration::days(7)).to_rfc3339(),
+            }));
+            repo::shares::seed(&ctx, share).await.expect("seed share");
+        }
+
+        let (full, html) = overview_calls(&ctx).await;
+
+        assert!(
+            html.contains(r#"Share links</div><div class="stat__value">120</div>"#),
+            "{html}"
+        );
+        assert!(empty > 0, "the calls are counted");
+        assert_eq!(full, empty);
+    }
 
     /// One bucket row whose `public` column arrived in `shape`.
     fn row_with_public(shape: serde_json::Value) -> repo::buckets::BucketRow {
