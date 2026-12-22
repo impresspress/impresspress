@@ -850,7 +850,7 @@ impl Block for LlmBlock {
         // no `user_id`/`is_admin` preamble and the provider/model handlers no
         // longer re-check `is_admin`. `{id}`/`{backend_id}`/`{model_id}` are
         // bound into `req.param.*` for the handlers' `msg.var` readers.
-        let route = match endpoint_match::resolve(&mut msg, ROUTES) {
+        let route = match endpoint_match::resolve(ctx, &mut msg, ROUTES).await {
             Ok(route) => route,
             Err(not_found) => return not_found,
         };

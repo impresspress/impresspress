@@ -693,7 +693,7 @@ crate::impresspress_feature_block! {
         // endpoint `AuthLevel` (public reads, admin everything else) — the
         // block holds no `is_admin` preamble. Dispatch matches the same
         // declared templates, extracting `{id}` into `req.param.id`.
-        let route = match endpoint_match::resolve(&mut msg, ROUTES) {
+        let route = match endpoint_match::resolve(ctx, &mut msg, ROUTES).await {
             Ok(route) => route,
             Err(not_found) => return not_found,
         };

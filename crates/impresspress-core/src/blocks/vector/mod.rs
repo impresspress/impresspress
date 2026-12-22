@@ -216,7 +216,7 @@ crate::impresspress_feature_block! {
         // endpoint `AuthLevel` (every row → Admin; see `ROUTES`), so the
         // block holds no `user_id`/`is_admin` preamble. The matcher binds
         // `{name}`/`{index}`/`{id}` into `req.param.*`.
-        let route = match endpoint_match::resolve(&mut msg, ROUTES) {
+        let route = match endpoint_match::resolve(ctx, &mut msg, ROUTES).await {
             Ok(route) => route,
             Err(not_found) => return not_found,
         };

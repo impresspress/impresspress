@@ -219,7 +219,7 @@ pub async fn bucket_list_page(ctx: &dyn Context, msg: &Message) -> OutputStream 
     let user_id = msg.user_id().to_string();
     // The handle() above us already enforces auth; this guard is defensive.
     if user_id.is_empty() {
-        return ui::not_found_response(msg);
+        return ui::not_found_response(ctx, msg).await;
     }
 
     let rows = match list_buckets_for_user(ctx, &user_id).await {
