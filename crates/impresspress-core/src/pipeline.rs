@@ -16,6 +16,7 @@ use wafer_run::{
 };
 
 use crate::{
+    capability,
     config_vars::{APP_NAME_KEY, DEFAULT_APP_NAME, ENVIRONMENT_KEY},
     endpoint_match,
     features::FeatureConfig,
@@ -749,96 +750,6 @@ fn spells(segment: &str, expected: &str) -> bool {
         || crate::util::url_path_decode(segment).eq_ignore_ascii_case(expected)
 }
 
-/// How a request path is claimed by a block that declares a capability route.
-#[derive(Debug, PartialEq)]
-enum CapabilityBlockClaim<'a> {
-    /// By an all-literal template: nothing in the path is a variable's value.
-    Literal,
-    /// By this template, which has variables.
-    Variable(&'a str),
-}
-
-/// The most specific claim on `path` by an endpoint of a block that also
-/// declares a capability route, or `None` when no such block claims it.
-///
-/// An all-literal template beats one with variables. Among the rest, the one
-/// whose rest variable binds the fewest segments of `path`, then the one with
-/// the most literal segments, then the first declared.
-fn capability_block_claim<'a, B: Borrow<BlockInfo>>(
-    path: &str,
-    block_infos: &'a [B],
-) -> Option<CapabilityBlockClaim<'a>> {
-    let normalized = normalize_for_match(path);
-    let path_len = template_segments(&normalized).len();
-    block_infos
-        .iter()
-        .map(Borrow::borrow)
-        .filter(|info: &&BlockInfo| {
-            info.endpoints
-                .iter()
-                .any(|endpoint| endpoint.path.split('/').any(binds_capability))
-        })
-        .flat_map(|info| info.endpoints.iter())
-        .map(|endpoint| endpoint.path.as_str())
-        .filter(|template| loosely_matches(template, &normalized))
-        .min_by_key(|template| {
-            let segments = template_segments(template);
-            let variables = segments
-                .iter()
-                .filter(|s| template_var(s).is_some())
-                .count();
-            let bound_to_rest = segments
-                .iter()
-                .position(|s| matches!(template_var(s), Some((_, true))))
-                .map_or(0, |at| path_len.saturating_sub(at));
-            let literals = segments.len() - variables;
-            (variables > 0, bound_to_rest, std::cmp::Reverse(literals))
-        })
-        .map(|template| {
-            if template_segments(template)
-                .iter()
-                .any(|s| template_var(s).is_some())
-            {
-                CapabilityBlockClaim::Variable(template)
-            } else {
-                CapabilityBlockClaim::Literal
-            }
-        })
-}
-
-/// Whether the end of a capability route is spelled out further inside
-/// `path`: at any offset after the first segment, the last literal before a
-/// template's capability, whatever follows it up to the capability, and at
-/// least one segment there. `…/direct/<x>` for `/b/storage/direct/{token}`,
-/// and so `…/storage/direct/<x>` and `…/b/storage/direct/<x>` too, which is
-/// what a browser makes of a share link written without its leading slash.
-///
-/// The cost is that a served path with a folder literally named `direct` and
-/// something under it is stored as its template. What it does not find is a
-/// token with none of the route around it (`/b/storage/photos/<token>`).
-fn nests_a_capability_route<B: Borrow<BlockInfo>>(path: &str, block_infos: &[B]) -> bool {
-    let request = request_segments(path);
-    capability_path_templates(block_infos)
-        .into_iter()
-        .any(|template| {
-            let segments = template_segments(template);
-            let Some(capability_at) = capability_position(&segments) else {
-                return false;
-            };
-            let Some(last_literal) = segments[..capability_at]
-                .iter()
-                .rposition(|s| template_var(s).is_none())
-            else {
-                return false;
-            };
-            let route_end = &segments[last_literal..capability_at];
-            request
-                .windows(route_end.len() + 1)
-                .skip(1)
-                .any(|window| window.iter().zip(route_end).all(|(s, e)| spells(s, e)))
-        })
-}
-
 /// Stands in a stored path for whatever a request carried beyond the shape of
 /// the capability route it sits under. Fixed text, so it says that the request
 /// had more to it, which is what explains its 404, without echoing any of it.
@@ -1045,11 +956,9 @@ fn splits_on_encoded_separator(segment: &str) -> bool {
 /// and `redaction_keeps_every_other_segment` pin that it does not grow into
 /// redacting identifiers.
 ///
-/// It recognises a capability by its position, so it does not find one under a
-/// misspelled or missing prefix, or in another route's variable. Those
-/// requests are the second rule of [`stored_path`]. Nor does it find one the
-/// router binds to an ORDINARY variable of a capability route that has some:
-/// `/b/x/<token>/y` is, to `/b/x/{bucket}/{token}`, a bucket and a token.
+/// It goes by position, so it covers a token of any shape on its own route,
+/// one cut short or garbled included, and finds none anywhere else.
+/// [`stored_path`] looks for those by their shape.
 fn redact_capability_path_vars<B: Borrow<BlockInfo>>(
     path: &str,
     block_infos: &[B],
@@ -1088,7 +997,7 @@ pub const UNMATCHED_PATH_LABEL: &str = "<unmatched>";
 /// trailing slashes ignored on both sides), because this decides what is worth
 /// writing down, not what to serve. A path that ALMOST names a route is a
 /// user's mistake and keeps its row; only one that names nothing at all
-/// collapses. It does not look for credentials; [`stored_path`] asks it last.
+/// collapses. It does not look for credentials; [`stored_path`] does.
 ///
 /// Three things count as naming a route, because a block's declared
 /// `BlockEndpoint`s are not all of the routing table:
@@ -1135,76 +1044,37 @@ fn resembles_a_declared_route<B: Borrow<BlockInfo>>(
         .any(|endpoint| loosely_matches(&endpoint.path, &normalized))
 }
 
-/// The `path` a request-log row stores for a request to `path` answered with
-/// `status_code`. The first rule that applies decides:
+/// The `path` a request-log row stores for a request to `path`:
 ///
 ///  1. **Under a capability route's prefix**, everything from the capability
-///     on is replaced ([`redact_capability_path_vars`]).
-///  2. **Claimed by a block that declares a capability route**
-///     ([`capability_block_claim`]), the request keeps its text when an
-///     all-literal template claims it (`/b/storage/admin/`) or it was answered
-///     with a 2xx. Otherwise the row stores the claiming template
-///     (`/b/storage/{bucket}/`, `/b/cloudstorage/shares/{id}`), never a
-///     variable's value.
+///     on is template text ([`redact_capability_path_vars`]).
+///  2. **Resembling no declared route** ([`resembles_a_declared_route`]), it
+///     is [`UNMATCHED_PATH_LABEL`].
+///  3. **Otherwise** it is the path as it arrived.
 ///
-///     The unit is the block because the mistake is not tied to a place in the
-///     path. A block that declares a capability route issues credentials that
-///     travel in URLs, and any of its routes can be handed one: a link that
-///     lost or misspelled a segment (`/b/storage/<token>`), a token sent where
-///     an id belongs (`/b/cloudstorage/shares/<token>`). Nothing in the path
-///     tells it from a name, so the answer decides. Only a 2xx says the path
-///     named something: a signed-out page request gets a 302 to the login page
-///     whatever it asked for.
+/// Whatever rule 1 or 3 keeps of the request, each segment that carries a
+/// capability is replaced by [`capability::REDACTED`]: a share link that lost
+/// or misspelled a segment, one pasted beneath a folder or an [`ExtraRoute`]
+/// prefix, a token sent where an id belongs.
 ///
-///     The row keeps the route and the status, which is what explains the
-///     refusal. What is lost is the bucket, folder, object or share id that a
-///     refused request named. Two other tables can hold a bucket and key: the
-///     storage access log, for an operation that got as far as storage, and
-///     the files block's views table, which notes a download before the object
-///     is looked up.
-///  3. **Resembling a declared route** ([`resembles_a_declared_route`]), it is
-///     stored as it arrived; anything else is [`UNMATCHED_PATH_LABEL`].
-///
-/// # Where a 2xx proves nothing
-///
-/// Some routes of the files block answer 2xx for a name that does not exist,
-/// and a token in that place is stored as it arrived:
-///
-///  * the folder page, for any folder name in a bucket the caller owns
-///    (`/b/storage/photos/<token>`). A path that spells out the end of a
-///    capability route there is stored as its template all the same
-///    ([`nests_a_capability_route`]);
-///  * for an admin, who is not asked to own the bucket, listing an unknown
-///    bucket's objects, uploading into one and deleting one;
-///  * for an admin, setting the quota of a user id that names nobody.
+/// A capability is recognised by its shape ([`crate::capability`]), because
+/// neither its place nor the answer tells it from a name. A token can sit in
+/// any variable of any route, and a folder page answers 200 for a folder that
+/// does not exist, so a rule built on either misses some. Widening such a rule
+/// until it misses none costs the row the bucket, key or id of every refused
+/// request, which is what an operator opens the log for.
 fn stored_path<'a, B: Borrow<BlockInfo>>(
     path: &'a str,
-    status_code: i64,
-    block_infos: &'a [B],
+    block_infos: &[B],
     extra_routes: &[ExtraRoute],
 ) -> Cow<'a, str> {
     if let Some(redacted) = redact_capability_path_vars(path, block_infos) {
-        return Cow::Owned(redacted);
+        return Cow::Owned(capability::redact_path(&redacted).into_owned());
     }
-    match capability_block_claim(path, block_infos) {
-        Some(CapabilityBlockClaim::Literal) => return Cow::Borrowed(path),
-        Some(CapabilityBlockClaim::Variable(template)) => {
-            let served = (200..300).contains(&status_code);
-            return Cow::Borrowed(if served && !nests_a_capability_route(path, block_infos) {
-                path
-            } else {
-                template
-            });
-        }
-        None => {}
+    if !resembles_a_declared_route(path, block_infos, extra_routes) {
+        return Cow::Borrowed(UNMATCHED_PATH_LABEL);
     }
-    Cow::Borrowed(
-        if resembles_a_declared_route(path, block_infos, extra_routes) {
-            path
-        } else {
-            UNMATCHED_PATH_LABEL
-        },
-    )
+    capability::redact_path(path)
 }
 
 /// The HTTP method the client sent, as `http_codec::build_http_message`
@@ -1389,8 +1259,16 @@ async fn write_request_log<B: Borrow<BlockInfo>>(
     // branch are covered by the one rule — and so is every consumer of the
     // table downstream (the admin Logs page, the Network page, the SQL
     // explorer), because the secret never enters the row in the first place.
-    let path = stored_path(row.path, row.status_code, block_infos, extra_routes);
-    let row = NewRequestLog { path: &path, ..row };
+    //
+    // An error message is a block's own text, and may quote the request. The
+    // other columns hold nothing of the URL.
+    let path = stored_path(row.path, block_infos, extra_routes);
+    let error_message = capability::redact_text(row.error_message);
+    let row = NewRequestLog {
+        path: &path,
+        error_message: &error_message,
+        ..row
+    };
     // Queued when the platform runs this request inside an
     // `after_response::scope` (Cloudflare: the row is written after the
     // response, from room held back for it); inserted here otherwise.
@@ -3730,9 +3608,11 @@ mod secret_path_redaction_tests {
     //! it, not a boundary.
     //!
     //! Redaction happens where the row is written, so every consumer is fixed
-    //! by the one change, and it is derived from the route templates rather
-    //! than from a hardcoded path: any endpoint that binds a `{token}` /
-    //! `{*_token}` variable is covered the day it is declared.
+    //! by the one change. On a capability's own route it is derived from the
+    //! route templates rather than from a hardcoded path: any endpoint that
+    //! binds a `{token}` / `{*_token}` variable is covered the day it is
+    //! declared. Anywhere else the capability is found by its shape
+    //! ([`crate::capability`]).
 
     use super::*;
     use crate::{
@@ -4084,11 +3964,31 @@ mod secret_path_redaction_tests {
         }
     }
 
+    /// A capability as the build mints them.
+    async fn minted_token() -> String {
+        capability::mint(&TestContext::with_auth_and_crypto().await)
+            .await
+            .expect("mint a capability")
+    }
+
+    /// Asserts that no column of `rows` holds `token` or a piece of it long
+    /// enough to be recognised.
+    fn assert_free_of(rows: &[request_logs::RequestLogRow], token: &str, request: &str) {
+        // `RequestLogRow` holds every column of the table.
+        let stored = format!("{rows:?}").to_ascii_lowercase();
+        for at in 0..=token.len() - 40 {
+            let piece = &token[at..at + 40];
+            assert!(!stored.contains(piece), "{request}: {rows:?}");
+        }
+    }
+
     /// Every capability route the build declares, under every way of nearly
-    /// spelling it, driven through the pipeline to the stored row.
+    /// spelling it, and the capability in every variable of the routes beside
+    /// it, driven through the pipeline to the stored row.
     #[tokio::test]
     async fn no_declared_capability_reaches_a_stored_row() {
         let infos = real_block_infos();
+        let token = minted_token().await;
         let templates = capability_path_templates(&infos);
         assert!(!templates.is_empty(), "the build declares a share route");
         // One database for every request: each writes one row, read back
@@ -4105,7 +4005,7 @@ mod secret_path_redaction_tests {
                 segments
                     .iter()
                     .map(|s| match template_var(s) {
-                        Some(_) if binds_capability(s) => SHARE_TOKEN,
+                        Some(_) if binds_capability(s) => token.as_str(),
                         Some(_) => "sample",
                         None => s,
                     })
@@ -4144,7 +4044,7 @@ mod secret_path_redaction_tests {
                     format!("/{before}/{literal}x/{after}"),
                     format!("/{before}/sample/{rest}"),
                     format!("/{before}/sample/{prefix}/{tail}"),
-                    format!("/{before}/{SHARE_TOKEN}/{prefix}/{tail}"),
+                    format!("/{before}/{token}/{prefix}/{tail}"),
                 ] {
                     // `before` is empty for the first literal.
                     let path = path.replacen("//", "/", 1);
@@ -4172,7 +4072,7 @@ mod secret_path_redaction_tests {
                         .iter()
                         .enumerate()
                         .map(|(i, s)| match template_var(s) {
-                            Some(_) if i == at => SHARE_TOKEN,
+                            Some(_) if i == at => token.as_str(),
                             Some(_) => "sample",
                             None => s,
                         })
@@ -4201,11 +4101,7 @@ mod secret_path_redaction_tests {
                             .await
                             .expect("list request_logs");
                     assert_eq!(page.total_count, driven, "{action} {path} wrote one row");
-                    let rows = page.rows;
-                    assert!(
-                        !format!("{rows:?}").contains(SHARE_TOKEN),
-                        "{action} {path} (declared {template}): {rows:?}"
-                    );
+                    assert_free_of(&page.rows, &token, &format!("{action} {path}"));
                 }
             }
         }
@@ -4251,182 +4147,84 @@ mod secret_path_redaction_tests {
         ]
     }
 
+    /// Wherever a capability lands, its segment is replaced and the rest of the
+    /// path is kept; a path without one is stored as it arrived.
     #[test]
-    fn the_most_specific_template_of_a_capability_block_claims_a_path() {
-        use CapabilityBlockClaim::{Literal, Variable};
-        // Widest first, so the choice is not the declaration order's.
-        let mut infos = declaring(&[
-            "/b/s/{path...}/",
-            "/b/s/{bucket}/{prefix...}/",
-            "/b/s/{bucket}/{name}",
-            "/b/s/{bucket}/edit",
-            "/b/s/{bucket}/",
-            "/b/s/{other}",
-            "/b/s/admin/",
-            "/b/s/direct/{token}",
-        ]);
-        infos.extend(declaring(&["/b/v/{name}/", "/b/v/{path...}/"]));
-        for (path, claim) in [
-            ("/b/s/admin", Some(Literal)),
-            ("/B/S/Admin/", Some(Literal)),
-            // First declared of two equals.
-            ("/b/s/photos", Some(Variable("/b/s/{bucket}/"))),
-            // More literals before fewer, no rest variable before one.
-            ("/b/s/photos/edit", Some(Variable("/b/s/{bucket}/edit"))),
-            ("/b/s/photos/2026", Some(Variable("/b/s/{bucket}/{name}"))),
-            // The rest variable that binds less.
-            (
-                "/b/s/photos/2026/may/",
-                Some(Variable("/b/s/{bucket}/{prefix...}/")),
-            ),
-            ("/b/s", None),
-            ("/b/zzz", None),
-            // A block that declares no capability route.
-            ("/b/v/thing/", None),
-        ] {
-            assert_eq!(capability_block_claim(path, &infos), claim, "{path}");
-        }
-    }
-
-    /// What a row stores for a path claimed by a block that issues URL
-    /// credentials, by how the request was answered.
-    #[test]
-    fn a_refused_request_to_a_capability_block_is_stored_as_its_template() {
-        const SERVED: [i64; 2] = [200, 204];
-        const REFUSED: [i64; 7] = [302, 304, 400, 401, 403, 404, 500];
-        let share: &[&str] = &[
-            "/b/x/{bucket}/",
-            "/b/x/{bucket}/{prefix...}/",
-            "/b/x/direct/{token}",
-            "/b/x/admin/",
-            "/b/x/api/shares/{id}",
-        ];
-        let deep: &[&str] = &[
-            "/b/files/share/direct/{token}",
-            "/b/files/{bucket}/",
-            "/b/files/{bucket}/{prefix...}/",
-        ];
-        let rest: &[&str] = &["/b/s/share/direct/{token}", "/b/s/{path...}"];
-        let bucket: &[&str] = &["/b/x/{bucket}/{token}", "/b/x/{bucket}/"];
-        for (templates, path, refused) in [
-            (share, "/b/x/TOK", "/b/x/{bucket}/"),
-            (share, "/b/x/dircet/TOK", "/b/x/{bucket}/{prefix...}/"),
-            (share, "/b/x/direct%252FTOK", "/b/x/{bucket}/"),
-            (share, "/b/x/api/shares/TOK", "/b/x/api/shares/{id}"),
-            (share, "/b/x/API/shares/TOK/", "/b/x/api/shares/{id}"),
-            (
-                deep,
-                "/b/files/share/dircet/TOK",
-                "/b/files/{bucket}/{prefix...}/",
-            ),
-            (deep, "/b/files/share/TOK", "/b/files/{bucket}/{prefix...}/"),
-            (deep, "/b/files/TOK", "/b/files/{bucket}/"),
-            (rest, "/b/s/share/dircet/TOK", "/b/s/{path...}"),
-            (bucket, "/b/x/TOK", "/b/x/{bucket}/"),
-        ] {
-            let path = path.replace("TOK", SHARE_TOKEN);
-            let infos = declaring(templates);
-            for status in REFUSED {
-                assert_eq!(
-                    stored_path(&path, status, &infos, &[]),
-                    refused,
-                    "{path} {status}"
-                );
-            }
-            for status in SERVED {
-                assert_eq!(stored_path(&path, status, &infos, &[]), path, "{status}");
-            }
-            // The same routes in a block that declares no capability route.
-            let without: Vec<&str> = templates
-                .iter()
-                .copied()
-                .filter(|template| !template.split('/').any(binds_capability))
-                .collect();
-            for status in SERVED.into_iter().chain(REFUSED) {
-                assert_eq!(
-                    stored_path(&path, status, &declaring(&without), &[]),
-                    path,
-                    "{status}"
-                );
-            }
-        }
-        let infos = declaring(share);
-        for status in SERVED.into_iter().chain(REFUSED) {
-            assert_eq!(
-                stored_path("/b/x/admin/", status, &infos, &[]),
-                "/b/x/admin/",
-                "{status}"
-            );
-            assert_eq!(
-                stored_path("/b/x/direct/abc", status, &infos, &[]),
-                "/b/x/direct/{token}",
-                "{status}"
-            );
-            assert_eq!(
-                stored_path("/b/zzz", status, &infos, &[]),
-                UNMATCHED_PATH_LABEL,
-                "{status}"
-            );
-        }
-        // An extra route's prefix cannot vouch for a path the block claims.
+    fn a_capability_is_replaced_wherever_it_lands() {
+        const TOKEN: &str = "9f3c21aa77b4e5d10c86fe42ab915d370e6b28c4d1f7935a8b60e2479cad31f5";
+        let infos = real_block_infos();
         let extra = [ExtraRoute::new(
-            "/b/x",
-            "t/x",
+            "/app",
+            "t/app",
             crate::routing::RouteAccess::Public,
         )];
+        for (path, stored) in [
+            ("/b/storage/direct/TOK", "/b/storage/direct/{token}"),
+            ("/b/storage/direct/TOK/a.pdf", "/b/storage/direct/{token}/…"),
+            // Its own route covers a token of any shape.
+            ("/b/storage/direct/9f3c21", "/b/storage/direct/{token}"),
+            ("/b/storage/TOK", "/b/storage/<redacted>"),
+            ("/b/storage/direct%252FTOK", "/b/storage/<redacted>"),
+            ("/b/storage/dircet/TOK", "/b/storage/dircet/<redacted>"),
+            ("/b/storage/photos/TOK/", "/b/storage/photos/<redacted>/"),
+            (
+                "/b/storage/photos/b/storage/direct/TOK",
+                "/b/storage/photos/b/storage/direct/<redacted>",
+            ),
+            (
+                "/b/storage/photos/direct%252FTOK",
+                "/b/storage/photos/<redacted>",
+            ),
+            (
+                "/b/cloudstorage/shares/TOK",
+                "/b/cloudstorage/shares/<redacted>",
+            ),
+            (
+                "/app/b/storage/direct/TOK",
+                "/app/b/storage/direct/<redacted>",
+            ),
+            ("/zzz/TOK", UNMATCHED_PATH_LABEL),
+            (
+                "/b/storage/api/buckets/photos/objects/big.bin",
+                "/b/storage/api/buckets/photos/objects/big.bin",
+            ),
+            ("/b/storage/nope/", "/b/storage/nope/"),
+            (
+                "/b/cloudstorage/shares/01a29c75-11cd-7823-b265-fe6847e2872c",
+                "/b/cloudstorage/shares/01a29c75-11cd-7823-b265-fe6847e2872c",
+            ),
+        ] {
+            let path = path.replace("TOK", TOKEN);
+            assert_eq!(stored_path(&path, &infos, &extra), stored, "{path}");
+        }
+        // In an ordinary variable of a capability route.
+        let infos = declaring(&["/b/x/{bucket}/{token}"]);
         assert_eq!(
-            stored_path("/b/x/abc", 404, &infos, &extra),
-            "/b/x/{bucket}/"
+            stored_path(&format!("/b/x/{TOKEN}/abc"), &infos, &[]),
+            "/b/x/<redacted>/{token}"
         );
     }
 
-    /// A served path that spells out the end of a capability route is stored
-    /// as its template: a folder page answers 200 for any folder name.
-    #[test]
-    fn a_served_path_that_nests_a_capability_route_is_stored_as_its_template() {
-        let infos = declaring(&[
-            "/b/storage/direct/{token}",
-            "/b/storage/{bucket}/{prefix...}/",
-        ]);
-        for path in [
-            "/b/storage/photos/direct/TOK",
-            "/b/storage/photos/direct/TOK/",
-            "/b/storage/photos/Direct/TOK/report.pdf",
-            "/b/storage/photos/storage/direct/TOK",
-            "/b/storage/photos/b/storage/direct/TOK",
-            "/b/storage/photos/2026/b/storage//direct%2FTOK",
-        ] {
-            assert_eq!(
-                stored_path(&path.replace("TOK", SHARE_TOKEN), 200, &infos, &[]),
-                "/b/storage/{bucket}/{prefix...}/",
-                "{path}"
-            );
-        }
-        for path in [
-            "/b/storage/photos/2026/",
-            "/b/storage/photos/direct/",
-            "/b/storage/photos/directions/a/",
-        ] {
-            assert_eq!(stored_path(path, 200, &infos, &[]), path);
-        }
-        // Variables between the last literal and the capability.
-        let infos = declaring(&["/b/x/share/{id}/{token}", "/b/x/{path...}"]);
-        assert_eq!(
-            stored_path("/b/x/a/share/7/abc", 200, &infos, &[]),
-            "/b/x/{path...}"
-        );
-        assert_eq!(
-            stored_path("/b/x/a/share/7", 200, &infos, &[]),
-            "/b/x/a/share/7"
-        );
-    }
-
-    /// The files block's own routes over a bucket created through it: a
-    /// request that was served keeps its path, a refused one becomes its
-    /// template, and neither a share link pasted beneath the caller's own
-    /// bucket nor a token sent as a share id is stored.
+    /// An error message that quotes the request loses the capability too.
     #[tokio::test]
-    async fn a_served_bucket_page_keeps_its_path_and_a_refused_one_does_not() {
+    async fn an_error_message_is_stored_without_a_capability() {
+        let ctx = router_ctx().await;
+        let token = minted_token().await;
+        let error = WaferError::new(
+            ErrorCode::Internal,
+            format!("get photos/{token}: timed out"),
+        );
+        let msg = anon_msg("retrieve", "/b/storage/photos/");
+        let _ = refuse_unchecked_credential(&ctx, &msg, error, &real_block_infos(), &[]).await;
+        let rows = newest_rows(&ctx, 50).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].error_message, "get photos/<redacted> timed out");
+        assert_free_of(&rows, &token, "error message");
+    }
+
+    /// The files block behind the router over a real store, with a signed-in
+    /// user who owns the bucket `photos`.
+    async fn files_site() -> (TestContext, crate::test_support::Session) {
         let mut ctx = TestContext::with_files().await.with_sign_in_added();
         ctx.register_block(
             "wafer-run/storage",
@@ -4455,76 +4253,164 @@ mod secret_path_redaction_tests {
             .await;
         let created = http_codec::collect_http_response(created).await;
         assert!((200..300).contains(&created.status), "{}", created.status);
+        (ctx, session)
+    }
+
+    /// Upload `photos/a.txt` as `session`.
+    async fn upload_a_txt(ctx: &TestContext, session: &crate::test_support::Session) {
+        let mut msg = session.bearer(anon_msg("create", "/b/storage/api/buckets/photos/objects"));
+        msg.set_meta("req.query.key", "a.txt");
+        msg.set_meta("http.header.content-type", "text/plain");
+        let uploaded = ctx
+            .request_with_input(msg, InputStream::from_bytes(b"hello".to_vec()))
+            .await;
+        let uploaded = http_codec::collect_http_response(uploaded).await;
+        assert_eq!(uploaded.status, 200);
+    }
+
+    /// The token of a share of `photos/a.txt`, made through the create route.
+    async fn share_a_txt(ctx: &TestContext, session: &crate::test_support::Session) -> String {
+        let shared = ctx
+            .request_json(
+                session.bearer(anon_msg("create", "/b/cloudstorage/shares")),
+                &serde_json::json!({ "bucket": "photos", "key": "a.txt" }),
+            )
+            .await;
+        let shared = http_codec::collect_http_response(shared).await;
+        assert_eq!(shared.status, 200);
+        let shared: serde_json::Value =
+            serde_json::from_slice(&shared.body).expect("the share is JSON");
+        shared["token"]
+            .as_str()
+            .expect("the share has a token")
+            .to_string()
+    }
+
+    /// The two halves of [`crate::capability`] meet in the files block: what
+    /// its create route hands out is what the log recognises.
+    #[tokio::test]
+    async fn a_share_links_token_has_the_shape_the_log_recognises() {
+        let (ctx, session) = files_site().await;
+        upload_a_txt(&ctx, &session).await;
+        let token = share_a_txt(&ctx, &session).await;
+        assert_eq!(
+            capability::redact_path(&token),
+            capability::REDACTED,
+            "the files block issued a share token ({} characters) that the request log does \
+             not recognise, so a mistyped share link would be stored with its token. If the \
+             token's format changed, change the recogniser in `capability.rs` with it.",
+            token.len()
+        );
+    }
+
+    /// The files block's own rows: served or refused, a request keeps the
+    /// bucket, key and id it named, and a share link's token is in none.
+    #[tokio::test]
+    async fn the_files_blocks_rows_keep_names_and_lose_tokens() {
+        let (ctx, session) = files_site().await;
+        upload_a_txt(&ctx, &session).await;
+        let token = share_a_txt(&ctx, &session).await;
 
         for (action, path, status, stored) in [
+            ("retrieve", "/b/storage/photos/", 200, "/b/storage/photos/"),
             (
                 "retrieve",
-                "/b/storage/photos/".to_string(),
-                200,
-                "/b/storage/photos/",
-            ),
-            (
-                "retrieve",
-                "/b/storage/photos/2026/may/".to_string(),
+                "/b/storage/photos/2026/may/",
                 200,
                 "/b/storage/photos/2026/may/",
             ),
+            ("retrieve", "/b/storage/nope/", 404, "/b/storage/nope/"),
             (
                 "retrieve",
-                "/b/storage/nope/".to_string(),
-                404,
-                "/b/storage/{bucket}/",
-            ),
-            (
-                "retrieve",
-                "/b/storage/nope/2026/".to_string(),
-                404,
-                "/b/storage/{bucket}/{prefix...}/",
-            ),
-            (
-                "retrieve",
-                format!("/b/storage/{SHARE_TOKEN}"),
-                404,
-                "/b/storage/{bucket}/",
-            ),
-            (
-                "retrieve",
-                format!("/b/storage/photos/b/storage/direct/{SHARE_TOKEN}"),
-                200,
-                "/b/storage/{bucket}/{prefix...}/",
-            ),
-            (
-                "retrieve",
-                "/b/storage/api/buckets/photos/objects".to_string(),
-                200,
-                "/b/storage/api/buckets/photos/objects",
-            ),
-            (
-                "retrieve",
-                "/b/storage/api/buckets/nope/objects".to_string(),
+                "/b/storage/api/buckets/nope/objects",
                 403,
-                "/b/storage/api/buckets/{name}/objects",
+                "/b/storage/api/buckets/nope/objects",
+            ),
+            (
+                "retrieve",
+                "/b/storage/api/buckets/photos/objects/big.bin",
+                404,
+                "/b/storage/api/buckets/photos/objects/big.bin",
             ),
             (
                 "delete",
-                format!("/b/cloudstorage/shares/{SHARE_TOKEN}"),
+                "/b/cloudstorage/shares/no-such-share",
                 404,
-                "/b/cloudstorage/shares/{id}",
+                "/b/cloudstorage/shares/no-such-share",
+            ),
+            (
+                "retrieve",
+                "/b/storage/direct/TOK",
+                200,
+                "/b/storage/direct/{token}",
+            ),
+            ("retrieve", "/b/storage/TOK", 404, "/b/storage/<redacted>"),
+            // The owner's folder page answers for any folder name.
+            (
+                "retrieve",
+                "/b/storage/photos/TOK/",
+                200,
+                "/b/storage/photos/<redacted>/",
+            ),
+            (
+                "retrieve",
+                "/b/storage/photos/b/storage/direct/TOK",
+                200,
+                "/b/storage/photos/b/storage/direct/<redacted>",
+            ),
+            (
+                "delete",
+                "/b/cloudstorage/shares/TOK",
+                404,
+                "/b/cloudstorage/shares/<redacted>",
             ),
         ] {
+            let path = path.replace("TOK", &token);
             let mut msg = session.bearer(anon_msg(action, &path));
             msg.set_meta("http.header.accept", "text/html");
             let served = http_codec::collect_http_response(ctx.request(msg).await).await;
             assert_eq!(served.status, status, "{action} {path}");
-            let rows =
-                request_logs::paginated(&ctx.fixture(), 1, 1, "", request_logs::ErrorFilter::NONE)
-                    .await
-                    .expect("list request_logs")
-                    .rows;
+            let rows = newest_rows(&ctx.fixture(), 1).await;
             assert_eq!(rows[0].path, stored, "{action} {path}");
             assert_eq!(rows[0].status_code, i64::from(status), "{action} {path}");
-            assert!(!format!("{rows:?}").contains(SHARE_TOKEN), "{rows:?}");
+            assert_free_of(&rows, &token, &path);
         }
+    }
+
+    /// The Network page groups rows by method and path, so a route's failures
+    /// are counted beside its successes.
+    #[tokio::test]
+    async fn a_files_routes_failures_share_a_row_with_its_successes() {
+        const OBJECT: &str = "/b/storage/api/buckets/photos/objects/a.txt";
+        let (ctx, session) = files_site().await;
+        let download = || async {
+            let msg = session.bearer(anon_msg("retrieve", OBJECT));
+            http_codec::collect_http_response(ctx.request(msg).await)
+                .await
+                .status
+        };
+        assert_eq!(download().await, 404);
+        upload_a_txt(&ctx, &session).await;
+        assert_eq!(download().await, 200);
+
+        let page = request_logs::route_page(
+            &ctx.fixture(),
+            request_logs::RouteQuery {
+                search: "/objects/",
+                sort: request_logs::PathSort::Requests,
+                errors_only: false,
+                limit: 50,
+                offset: 0,
+            },
+        )
+        .await
+        .expect("summarise request_logs");
+        let counts: Vec<_> = page
+            .rows
+            .iter()
+            .map(|row| (row.path.as_str(), row.count, row.client_errors))
+            .collect();
+        assert_eq!(counts, [(OBJECT, 2, 1)]);
     }
 }
 
@@ -5277,7 +5163,17 @@ mod request_log_policy_tests {
     }
 }
 
-#[cfg(test)]
+// Driven through `test_support::real_block_infos()`, which needs the full
+// block set, so the audit row is judged against the routes a build declares.
+#[cfg(all(
+    test,
+    feature = "block-files",
+    feature = "block-messages",
+    feature = "block-products",
+    feature = "block-tickets",
+    feature = "block-llm",
+    feature = "block-vector"
+))]
 mod oversized_body_tests {
     //! What a body the transport refused to carry becomes.
     //!
@@ -5294,24 +5190,11 @@ mod oversized_body_tests {
     use crate::{
         features::AllEnabled,
         platform_state::request_logs,
-        routing::{ExtraRoute, RouteAccess},
         streaming::{BODY_TOO_LARGE_VALUE, META_REQ_BODY_TOO_LARGE},
-        test_support::{anon_msg, TestContext},
+        test_support::{anon_msg, real_block_infos, TestContext},
     };
 
-    const UPLOAD_PATH: &str = "/b/storage/api/buckets/p/objects";
-
-    /// A route declaration covering [`UPLOAD_PATH`], so the audit row keeps the
-    /// path instead of collapsing to [`UNMATCHED_PATH_LABEL`] — this suite
-    /// passes no `block_infos`, and an upload path nothing declares is exactly
-    /// the traffic that collapse exists for.
-    fn upload_route() -> Vec<ExtraRoute> {
-        vec![ExtraRoute::new(
-            "/b/storage/",
-            "impresspress/files",
-            RouteAccess::Public,
-        )]
-    }
+    const UPLOAD_PATH: &str = "/b/storage/api/buckets/photos/objects";
 
     fn marked(path: &str) -> Message {
         let mut msg = anon_msg("create", path);
@@ -5320,7 +5203,7 @@ mod oversized_body_tests {
     }
 
     async fn drive(ctx: &TestContext, msg: Message) -> OutputStream {
-        handle_request::<BlockInfo>(
+        handle_request(
             ctx,
             msg,
             InputStream::empty(),
@@ -5328,8 +5211,8 @@ mod oversized_body_tests {
             "test-secret",
             false,
             &AllEnabled,
+            &real_block_infos(),
             &[],
-            &upload_route(),
         )
         .await
     }

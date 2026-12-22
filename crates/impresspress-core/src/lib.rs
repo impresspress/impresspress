@@ -55,6 +55,7 @@ pub mod blocks;
 pub mod builder;
 pub mod cache;
 pub mod cache_key;
+pub mod capability;
 pub mod config_generation;
 pub mod config_source;
 pub mod config_vars;

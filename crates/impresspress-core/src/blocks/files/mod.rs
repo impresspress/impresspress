@@ -472,7 +472,7 @@ crate::impresspress_feature_block! {
             .instance_mode(InstanceMode::Singleton)
             // `wafer-run/crypto`: a share link's token is 256 bits of CSPRNG
             // output, drawn by `share::generate_share_token` through
-            // `crypto::random_bytes`. Without the entry,
+            // `capability::mint`. Without the entry,
             // `POST /b/cloudstorage/shares` is refused at the `call_block`
             // boundary — above every grant check — and sharing is dead.
             .requires(vec!["wafer-run/database".into(), "wafer-run/storage".into(), "wafer-run/config".into(), "wafer-run/crypto".into()])
