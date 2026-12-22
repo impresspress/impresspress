@@ -390,7 +390,7 @@ crate::impresspress_feature_block! {
         // `{offer_id}`, `{preset_id}` and `{link_id}` into `req.param.*` for
         // the handlers' `msg.var` readers; nothing else in this block reads
         // a path.
-        let route = match endpoint_match::resolve(&mut msg, routes::ROUTES) {
+        let route = match endpoint_match::resolve(ctx, &mut msg, routes::ROUTES).await {
             Ok(route) => route,
             Err(not_found) => return not_found,
         };

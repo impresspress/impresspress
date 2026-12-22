@@ -577,9 +577,9 @@ pub async fn shell_document(
     .document(msg))
 }
 
-/// Minimal `SiteConfig` used by the status-page helpers. They render
-/// before context is available, so they can't load real config; fixed
-/// branding + no embedded scripts is the right shape.
+/// Minimal `SiteConfig` for the bare status page ([`status_response`]). That
+/// page is also the answer when the site config cannot be read, so it reads
+/// none: fixed branding and no embedded scripts.
 fn minimal_config() -> SiteConfig {
     SiteConfig {
         app_name: DEFAULT_APP_NAME.to_string(),
@@ -638,13 +638,10 @@ pub enum SignedOutAction {
 /// for an API caller and the body of the page for a browser, decided by
 /// [`wants_page`] — the same decision the 404 makes.
 ///
-/// A signed-in viewer sees the page inside the shell they normally work in
-/// (the admin sidebar for an administrator, the portal's for anyone else)
-/// with a link back to that shell's home; the denied page's own frame is not
-/// one this viewer is entitled to. A signed-out viewer gets the bare status
-/// page with the `signed_out` action — the caller knows whether signing in
-/// could change the answer. The bare page is also the answer when the chrome
-/// cannot be drawn (its site-config read failed).
+/// The page is [`viewer_status_page`]: in the viewer's own shell when signed
+/// in, because the denied page's own frame is not one this viewer is entitled
+/// to, and bare with the `signed_out` action otherwise — the caller knows
+/// whether signing in could change the answer.
 pub async fn forbidden_response(
     ctx: &dyn wafer_run::context::Context,
     msg: &wafer_run::Message,
@@ -654,43 +651,83 @@ pub async fn forbidden_response(
     if !wants_page(msg) {
         return crate::http::err_forbidden(reason);
     }
+    viewer_status_page(
+        ctx,
+        msg,
+        ViewerStatus {
+            status: 403,
+            title: FORBIDDEN_TITLE,
+            panel_title: FORBIDDEN_PANEL_TITLE,
+            body: reason,
+            signed_out: match signed_out {
+                SignedOutAction::SignIn => ("Sign in", "/b/auth/login"),
+                SignedOutAction::GoHome => ("Go home", "/"),
+            },
+        },
+    )
+    .await
+}
+
+/// What [`viewer_status_page`] says.
+struct ViewerStatus<'a> {
+    /// The HTTP status, also the code shown large.
+    status: u16,
+    /// The page's title and its `h1`.
+    title: &'a str,
+    /// The panel's heading inside the shell, where the topbar already says
+    /// `title`.
+    panel_title: &'a str,
+    /// One sentence under the heading.
+    body: &'a str,
+    /// Label and href of the bare page's action for a signed-out viewer.
+    signed_out: (&'a str, &'a str),
+}
+
+/// The page a browser gets when the page it asked for is not one this viewer
+/// can be shown: the 403 and the 404.
+///
+/// A signed-in viewer sees it inside the shell they normally work in (the
+/// admin sidebar for an administrator, the portal's for anyone else) with a
+/// link back to that shell's home. A signed-out viewer gets the bare status
+/// page with the `signed_out` action. The bare page is also the answer when
+/// the chrome cannot be drawn (its site-config read failed).
+async fn viewer_status_page(
+    ctx: &dyn wafer_run::context::Context,
+    msg: &wafer_run::Message,
+    page: ViewerStatus<'_>,
+) -> wafer_run::OutputStream {
+    let code = page.status.to_string();
+    let bare = |action| {
+        status_response(
+            page.status,
+            page.title,
+            &code,
+            page.title,
+            page.body,
+            action,
+        )
+    };
     let Some(user) = UserInfo::from_message(msg) else {
-        let action = match signed_out {
-            SignedOutAction::SignIn => ("Sign in", "/b/auth/login"),
-            SignedOutAction::GoHome => ("Go home", "/"),
-        };
-        return status_response(403, FORBIDDEN_TITLE, "403", FORBIDDEN_TITLE, reason, action);
+        return bare(page.signed_out);
     };
     let (shell, back) = if user.is_admin() {
         (
-            Shell::admin(FORBIDDEN_TITLE, FORBIDDEN_TITLE),
+            Shell::admin(page.title, page.title),
             BackLink::ADMIN_DASHBOARD,
         )
     } else {
-        (
-            Shell::portal(FORBIDDEN_TITLE, FORBIDDEN_TITLE),
-            BackLink::PORTAL_HOME,
-        )
+        (Shell::portal(page.title, page.title), BackLink::PORTAL_HOME)
     };
-    let body = templates::status_panel(
-        "403",
-        FORBIDDEN_PANEL_TITLE,
-        reason,
-        (back.label, back.href),
-    );
-    match shell_document(ctx, msg, shell, body).await {
-        Ok(document) => crate::http::ResponseBuilder::new().status(403).body(
-            document.into_string().into_bytes(),
-            "text/html; charset=utf-8",
-        ),
-        Err(_) => status_response(
-            403,
-            FORBIDDEN_TITLE,
-            "403",
-            FORBIDDEN_TITLE,
-            reason,
-            ("Go home", "/"),
-        ),
+    let panel =
+        templates::status_panel(&code, page.panel_title, page.body, (back.label, back.href));
+    match shell_document(ctx, msg, shell, panel).await {
+        Ok(document) => crate::http::ResponseBuilder::new()
+            .status(page.status)
+            .body(
+                document.into_string().into_bytes(),
+                "text/html; charset=utf-8",
+            ),
+        Err(_) => bare(("Go home", "/")),
     }
 }
 
@@ -732,23 +769,40 @@ fn wants_page(msg: &wafer_run::Message) -> bool {
         && !msg.path().split('/').any(|segment| segment == "api")
 }
 
+/// The heading every 404 page carries.
+const NOT_FOUND_TITLE: &str = "Not found";
+
+/// The 404 panel's heading inside the shell, where the topbar already says
+/// [`NOT_FOUND_TITLE`].
+const NOT_FOUND_PANEL_TITLE: &str = "Page not found";
+
 /// Return styled 404 for browser requests, JSON for API requests (by
 /// `Accept` and path — see [`wants_page`]). The answer every block gives a
 /// path its route table does not match ([`crate::endpoint_match::resolve`])
-/// and the router gives a path no block owns.
-pub fn not_found_response(msg: &wafer_run::Message) -> wafer_run::OutputStream {
-    if wants_page(msg) {
-        status_response(
-            404,
-            "Not found",
-            "404",
-            "Not found",
-            "We couldn't find that page.",
-            ("Go home", "/"),
-        )
-    } else {
-        crate::http::err_not_found("endpoint not found")
+/// or a record that is not there, and the router gives a path no block owns
+/// or a disabled block's path.
+///
+/// The page is [`viewer_status_page`]: in the viewer's own shell when signed
+/// in, bare with "Go home" otherwise.
+pub async fn not_found_response(
+    ctx: &dyn wafer_run::context::Context,
+    msg: &wafer_run::Message,
+) -> wafer_run::OutputStream {
+    if !wants_page(msg) {
+        return crate::http::err_not_found("endpoint not found");
     }
+    viewer_status_page(
+        ctx,
+        msg,
+        ViewerStatus {
+            status: 404,
+            title: NOT_FOUND_TITLE,
+            panel_title: NOT_FOUND_PANEL_TITLE,
+            body: "We couldn't find that page.",
+            signed_out: ("Go home", "/"),
+        },
+    )
+    .await
 }
 
 /// Return styled 500 for browser requests, JSON for API requests (see
@@ -1463,24 +1517,6 @@ mod tests {
         assert!(!partial_body.contains(r#"class="shell""#));
     }
 
-    #[tokio::test]
-    async fn not_found_response_uses_status_template() {
-        let mut msg = Message::new("http.request");
-        msg.set_meta("http.header.accept", "text/html");
-        let out = not_found_response(&msg);
-        let buf = out.collect_buffered().await.unwrap();
-        let body = String::from_utf8(buf.body).unwrap_or_default();
-        assert!(
-            body.contains("status-page"),
-            "body should contain status-page class"
-        );
-        assert!(body.contains(">404<"), "body should contain 404 code");
-        assert!(
-            body.contains("Go home"),
-            "body should contain Go home action"
-        );
-    }
-
     /// [`forbidden_response`] for `msg`: its status and body.
     async fn forbidden_page(
         msg: wafer_run::Message,
@@ -1492,11 +1528,24 @@ mod tests {
         let ctx = crate::test_support::TestContext::new()
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        let out = forbidden_response(&ctx, &msg, reason, signed_out).await;
+        page_parts(forbidden_response(&ctx, &msg, reason, signed_out).await).await
+    }
+
+    /// [`not_found_response`] for `msg`, run as [`forbidden_page`] runs: its
+    /// status and body.
+    async fn not_found_page(msg: wafer_run::Message) -> (u16, String) {
+        let ctx = crate::test_support::TestContext::new()
+            .await
+            .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
+        page_parts(not_found_response(&ctx, &msg).await).await
+    }
+
+    /// A status page's HTTP status and body.
+    async fn page_parts(out: wafer_run::OutputStream) -> (u16, String) {
         let buf = out
             .collect_buffered()
             .await
-            .expect("a 403 page is a response");
+            .expect("a status page is a response");
         let status = buf
             .meta
             .iter()
@@ -1607,6 +1656,94 @@ mod tests {
         assert!(body.contains(REASON), "{body}");
         assert!(body.contains("Back to the dashboard"), "{body}");
         assert!(!body.contains("Sign in"), "{body}");
+    }
+
+    /// A signed-in viewer's 404 keeps the shell they work in: the admin's
+    /// for an administrator, the portal's for anyone else, with one `h1`, a
+    /// link back to that shell's home and no sidebar item claiming a path
+    /// that no item covers.
+    #[tokio::test]
+    async fn not_found_response_renders_in_the_viewers_shell_when_signed_in() {
+        let admin = crate::test_support::admin_msg("retrieve", "/b/admin/zzz-nope");
+        let user = crate::test_support::auth_msg("retrieve", "/b/userportal/zzz-nope", "u1");
+        for (msg, nav, back) in [
+            (
+                admin,
+                "admin",
+                r#"<a class="btn btn--primary" href="/b/admin/">Back to the dashboard</a>"#,
+            ),
+            (
+                user,
+                "portal",
+                r#"<a class="btn btn--primary" href="/b/userportal/">Back to your account</a>"#,
+            ),
+        ] {
+            let (status, body) = not_found_page(browser(msg)).await;
+            assert_eq!(status, 404, "{nav}");
+            assert!(body.contains(&format!(r#"data-nav="{nav}""#)), "{body}");
+            assert!(body.contains("status-page--in-shell"), "{body}");
+            assert!(body.contains(">404<"), "{body}");
+            assert!(body.contains("We couldn't find that page."), "{body}");
+            assert!(body.contains(back), "{body}");
+            assert!(!body.contains("Go home"), "{body}");
+            assert_eq!(body.matches("<h1").count(), 1, "{body}");
+            assert!(!body.contains(r#"aria-current="page""#), "{body}");
+        }
+    }
+
+    /// A signed-out browser gets the bare status page and the way home.
+    #[tokio::test]
+    async fn not_found_response_is_the_bare_page_when_signed_out() {
+        let msg = browser(crate::test_support::anon_msg("retrieve", "/zzz-nope"));
+        let (status, body) = not_found_page(msg).await;
+        assert_eq!(status, 404);
+        assert!(body.contains(r#"class="status-page""#), "{body}");
+        assert!(body.contains(">404<"), "{body}");
+        assert!(
+            body.contains(r#"<a class="btn btn--primary" href="/">Go home</a>"#),
+            "{body}"
+        );
+        assert!(!body.contains(r#"class="shell""#), "{body}");
+    }
+
+    /// When the site config cannot be read there is no chrome to draw, and a
+    /// signed-in viewer gets the bare page, still a 404.
+    #[tokio::test]
+    async fn not_found_response_is_the_bare_page_when_the_chrome_cannot_be_drawn() {
+        // An unframed context is refused every guarded resource, the site
+        // config among them.
+        let ctx = crate::test_support::TestContext::new().await;
+        let msg = browser(crate::test_support::admin_msg("retrieve", "/b/admin/nope"));
+        assert!(
+            SiteConfig::load(&ctx).await.is_err(),
+            "the site-config read must fail for this test to mean anything"
+        );
+        let (status, body) = page_parts(not_found_response(&ctx, &msg).await).await;
+        assert_eq!(status, 404);
+        assert!(body.contains(r#"class="status-page""#), "{body}");
+        assert!(body.contains("Go home"), "{body}");
+    }
+
+    /// An API caller gets the JSON 404, signed in or not, by `Accept` and by
+    /// an `/api/` path.
+    #[tokio::test]
+    async fn not_found_response_is_json_for_an_api_request() {
+        let ctx = crate::test_support::TestContext::new().await;
+        let mut json = crate::test_support::admin_msg("retrieve", "/b/admin/nope");
+        json.set_meta("http.header.accept", "application/json");
+        let api_path = browser(crate::test_support::admin_msg(
+            "retrieve",
+            "/b/admin/api/nope",
+        ));
+        for msg in [json, api_path] {
+            let out = not_found_response(&ctx, &msg).await;
+            match out.collect_buffered().await {
+                Err(wafer_run::streams::output::TerminalNotResponse::Error(error)) => {
+                    assert_eq!(error.code, wafer_run::ErrorCode::NotFound);
+                }
+                _ => panic!("{} must answer the JSON error, not a page", msg.path()),
+            }
+        }
     }
 
     #[tokio::test]

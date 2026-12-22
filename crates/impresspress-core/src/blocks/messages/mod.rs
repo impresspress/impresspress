@@ -274,7 +274,7 @@ crate::impresspress_feature_block! {
         // per-handler `user_id`/`is_admin` preamble is needed here. Dispatch
         // matches the same declared endpoint templates, extracting `{id}` into
         // `req.param.id` for the sub-handlers.
-        let route = match endpoint_match::resolve(&mut msg, ROUTES) {
+        let route = match endpoint_match::resolve(ctx, &mut msg, ROUTES).await {
             Ok(route) => route,
             Err(not_found) => return not_found,
         };

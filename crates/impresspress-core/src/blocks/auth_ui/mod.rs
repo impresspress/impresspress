@@ -511,7 +511,7 @@ crate::impresspress_feature_block! {
         // Auth is enforced centrally by `route_to_block` from each row's
         // declared `AuthLevel`. `{id}` is bound into `req.param.*` for the
         // api-key handlers' `msg.var` reader.
-        let route = match endpoint_match::resolve(&mut msg, ROUTES) {
+        let route = match endpoint_match::resolve(ctx, &mut msg, ROUTES).await {
             Ok(route) => route,
             Err(not_found) => return not_found,
         };

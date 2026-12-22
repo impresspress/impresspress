@@ -204,7 +204,7 @@ async fn list_shares_for_user(
 pub async fn cloudstorage_page(ctx: &dyn Context, msg: &Message) -> OutputStream {
     let user_id = msg.user_id().to_string();
     if user_id.is_empty() {
-        return crate::ui::not_found_response(msg);
+        return crate::ui::not_found_response(ctx, msg).await;
     }
 
     let shares = match list_shares_for_user(ctx, &user_id).await {

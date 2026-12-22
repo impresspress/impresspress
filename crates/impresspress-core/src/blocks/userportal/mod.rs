@@ -160,7 +160,7 @@ crate::impresspress_feature_block! {
         // declared `AuthLevel`; the block holds no `user_id` / `is_admin`
         // preamble. `{family}` / `{id}` are bound into `req.param.*` for the
         // handlers' `msg.var` readers.
-        let route = match endpoint_match::resolve(&mut msg, ROUTES) {
+        let route = match endpoint_match::resolve(ctx, &mut msg, ROUTES).await {
             Ok(route) => route,
             Err(not_found) => return not_found,
         };

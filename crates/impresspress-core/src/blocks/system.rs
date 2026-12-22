@@ -80,7 +80,7 @@ crate::impresspress_feature_block! {
             .endpoints(endpoint_match::declare(ROUTES))
     },
     handle: |_this, ctx, mut msg, _input| {
-        let route = match endpoint_match::resolve(&mut msg, ROUTES) {
+        let route = match endpoint_match::resolve(ctx, &mut msg, ROUTES).await {
             Ok(route) => route,
             Err(not_found) => return not_found,
         };
