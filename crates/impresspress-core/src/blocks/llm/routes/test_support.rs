@@ -15,7 +15,9 @@ use wafer_run::{
 };
 
 use crate::blocks::llm::{
-    provider_admin::ProviderAdmin, providers::config::ProviderConfig, LlmBlock,
+    provider_admin::{DiscoveryError, ProviderAdmin},
+    providers::config::ProviderConfig,
+    LlmBlock,
 };
 
 /// Minimal Context that panics on `call_block` — the bad-request tests must
@@ -324,10 +326,13 @@ impl ProviderAdmin for RecordingProviderAdmin {
         self.configured.lock().expect("configured lock").clone()
     }
 
-    async fn discover_models(&self, provider_name: &str) -> Result<Vec<ModelInfo>, LlmError> {
+    async fn discover_models(
+        &self,
+        provider: &ProviderConfig,
+    ) -> Result<Vec<ModelInfo>, DiscoveryError> {
         Ok(vec![
-            ModelInfo::new(provider_name, "gpt-4o", "GPT-4o"),
-            ModelInfo::new(provider_name, "gpt-4o-mini", "GPT-4o mini"),
+            ModelInfo::new(&provider.name, "gpt-4o", "GPT-4o"),
+            ModelInfo::new(&provider.name, "gpt-4o-mini", "GPT-4o mini"),
         ])
     }
 }

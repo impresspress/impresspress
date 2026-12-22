@@ -5,6 +5,7 @@
 //! per-(backend_id, model_id) ops forwarded verbatim. These handlers only
 //! marshal HTTP ⇄ service-block JSON — no business logic here.
 
+use futures::StreamExt;
 use wafer_core::clients::llm::{
     self as llm_client, LoadModelRequest, StatusRequest, UnloadModelRequest,
 };
@@ -19,6 +20,7 @@ use crate::{
                 ModelInfoView, ModelListResponse, ModelStateView, ModelStatusResponse,
                 ModelStatusView, ModelUnloadResponse,
             },
+            provider_admin::ProviderAdmin,
             LlmBlock,
         },
     },
@@ -61,10 +63,11 @@ pub(in crate::blocks::llm) async fn list_models(
 /// caller naming a backend that does not exist was told the site had failed —
 /// what the 2026-09-10 live run recorded as 500s on non-existent ids.
 ///
-/// Everything except the caller-actionable `InvalidArgument` goes through
-/// `crud::db_error`, which is the only place in `blocks/` allowed to map an
-/// error by hand (`tests/error_door.rs` enforces that). It is also what makes
-/// the rest correct rather than merely classified:
+/// Everything except the caller-actionable `InvalidArgument` and
+/// `Unimplemented` goes through `crud::db_error`, which is the only place in
+/// `blocks/` allowed to map an error by hand (`tests/error_door.rs` enforces
+/// that). It is also what makes the rest correct rather than merely
+/// classified:
 ///
 /// - a `NotFound` answers with OUR label, so the runtime's
 ///   `"block not found: wafer-run/llm"` — what a deployment missing the llm
@@ -75,13 +78,38 @@ pub(in crate::blocks::llm) async fn list_models(
 ///   an internal error: sanitized, logged, with a correlation id. A wrong
 ///   provider API key is an operator's problem, and answering the caller 401
 ///   would read as their own session expiring.
+///
+/// `Unimplemented` is the backend saying it has no such operation: a 501
+/// naming that, since retrying or looking for a fault here is no use.
 fn llm_service_error(context: &str, error: WaferError) -> OutputStream {
     match error.code {
+        ErrorCode::Unimplemented => operation_unsupported(),
         ErrorCode::InvalidArgument | ErrorCode::FailedPrecondition => {
             err_bad_request(&error.message)
         }
         _ => crud::db_error(error, "Model not found", context),
     }
+}
+
+/// The refusal of a load or unload the model's backend does not implement.
+fn operation_unsupported() -> OutputStream {
+    OutputStream::error(WaferError::new(
+        ErrorCode::Unimplemented,
+        "This model's backend does not support that operation",
+    ))
+}
+
+/// Refuse to load or unload a model a remote provider hosts, before the
+/// service is called. The service would refuse too, but a load refuses inside
+/// its stream, after the response has started as a 200.
+fn require_local_model(admin: &dyn ProviderAdmin, backend_id: &str) -> Result<(), OutputStream> {
+    if !admin.hosts_remotely(backend_id) {
+        return Ok(());
+    }
+    Err(OutputStream::error(WaferError::new(
+        ErrorCode::Unimplemented,
+        format!("\"{backend_id}\" hosts its own models: there is nothing to load or unload here"),
+    )))
 }
 
 pub(in crate::blocks::llm) async fn model_status(
@@ -97,41 +125,38 @@ pub(in crate::blocks::llm) async fn model_status(
         backend_id,
         model_id,
     };
-    let htmx = crate::ui::is_htmx(msg);
     // One URL, two representations chosen by `HX-Request`: a cache must key
     // on it, or the page's badge and an API caller's JSON could be served to
     // each other.
     let response = ResponseBuilder::new().set_header("Vary", "HX-Request");
-    match llm_client::status(ctx, &req).await {
-        Ok(status) if htmx => response.body(
-            status_badge(&ModelStatusView::from(status))
-                .into_string()
-                .into_bytes(),
+    if crate::ui::is_htmx(msg) {
+        return response.body(
+            status_cell(ctx, &req).await.into_string().into_bytes(),
             "text/html; charset=utf-8",
-        ),
+        );
+    }
+    match llm_client::status(ctx, &req).await {
         Ok(status) => response.json(&ModelStatusResponse {
             status: ModelStatusView::from(status),
         }),
-        // The models page's status cell asked. htmx swaps only a 2xx, and
-        // the cell must not read "Checking…" for good: it says the status
-        // could not be read, and the cause goes to the log rather than into
-        // the page.
-        Err(e) if htmx => {
-            tracing::warn!(error = %e, "llm status failed");
-            response.body(
-                components::badge(BadgeVariant::Danger, "Unavailable")
-                    .into_string()
-                    .into_bytes(),
-                "text/html; charset=utf-8",
-            )
-        }
         Err(e) => llm_service_error("llm status failed", e),
     }
 }
 
-/// The models page's status cell (`blocks::llm::ui::model_cells`), which
-/// loads itself from this route and swaps the answer over itself — so an
-/// htmx request is answered with the badge, not with the JSON body.
+/// The content of the models page's status cell. A status that cannot be read
+/// is a badge saying so, with the cause in the log: htmx swaps only a 2xx, and
+/// the cell must not read "Checking…" for good.
+async fn status_cell(ctx: &dyn Context, req: &StatusRequest) -> maud::Markup {
+    match llm_client::status(ctx, req).await {
+        Ok(status) => status_badge(&ModelStatusView::from(status)),
+        Err(e) => {
+            tracing::warn!(error = %e, "llm status failed");
+            components::badge(BadgeVariant::Danger, "Unavailable")
+        }
+    }
+}
+
+/// One model state as a badge, for [`status_cell`].
 fn status_badge(status: &ModelStatusView) -> maud::Markup {
     match &status.state {
         ModelStateView::Ready => components::badge(BadgeVariant::Success, "Ready"),
@@ -151,8 +176,12 @@ fn status_badge(status: &ModelStatusView) -> maud::Markup {
 
 /// `POST /b/llm/api/models/:backend_id/:model_id/load` — start a model
 /// load, streaming `LoadProgress` events as SSE. Admin-only.
+///
+/// The models page's Load button cannot read an event stream, so an htmx
+/// request is answered once the load has ended: with the model's status for
+/// its cell and a toast, or with the error the load ended in.
 pub(in crate::blocks::llm) async fn load_model(
-    _block: &LlmBlock,
+    block: &LlmBlock,
     ctx: &dyn Context,
     msg: &Message,
 ) -> OutputStream {
@@ -160,37 +189,78 @@ pub(in crate::blocks::llm) async fn load_model(
     if backend_id.is_empty() || model_id.is_empty() {
         return err_bad_request("Missing backend_id or model_id");
     }
+    if let Err(refusal) = require_local_model(block.provider_admin.as_ref(), &backend_id) {
+        return refusal;
+    }
     let req = LoadModelRequest {
         backend_id,
         model_id,
     };
-    let stream = match llm_client::load_model_stream(ctx, &req).await {
+    let mut stream = match llm_client::load_model_stream(ctx, &req).await {
         Ok(s) => s,
         Err(e) => return llm_service_error("llm load_model failed", e),
     };
+
+    if crate::ui::is_htmx(msg) {
+        while let Some(progress) = stream.next().await {
+            if let Err(e) = progress {
+                return llm_service_error("llm load_model failed", e);
+            }
+        }
+        let done = format!("Model \"{}\" loaded", req.model_id);
+        return action_done(ctx, req.backend_id, req.model_id, &done).await;
+    }
 
     sse_json_response(stream)
 }
 
 /// `POST /b/llm/api/models/:backend_id/:model_id/unload` — buffered unload.
-/// Admin-only.
+/// Admin-only. An htmx request (the models page's Unload button) is answered
+/// with the model's status for its cell and a toast.
 pub(in crate::blocks::llm) async fn unload_model(
-    _block: &LlmBlock,
+    block: &LlmBlock,
     ctx: &dyn Context,
     msg: &Message,
 ) -> OutputStream {
     let (backend_id, model_id) = extract_model_path(msg);
     if backend_id.is_empty() || model_id.is_empty() {
         return err_bad_request("Missing backend_id or model_id");
+    }
+    if let Err(refusal) = require_local_model(block.provider_admin.as_ref(), &backend_id) {
+        return refusal;
     }
     let req = UnloadModelRequest {
         backend_id,
         model_id,
     };
     match llm_client::unload_model(ctx, &req).await {
+        Ok(()) if crate::ui::is_htmx(msg) => {
+            let done = format!("Model \"{}\" unloaded", req.model_id);
+            action_done(ctx, req.backend_id, req.model_id, &done).await
+        }
         Ok(()) => ok_json(&ModelUnloadResponse { unloaded: true }),
         Err(e) => llm_service_error("llm unload_model failed", e),
     }
+}
+
+/// What a finished Load or Unload answers the models page: the model's status
+/// as it is now, for the button's target (the row's status cell), and a `done`
+/// toast.
+async fn action_done(
+    ctx: &dyn Context,
+    backend_id: String,
+    model_id: String,
+    done: &str,
+) -> OutputStream {
+    let status = status_cell(
+        ctx,
+        &StatusRequest {
+            backend_id,
+            model_id,
+        },
+    )
+    .await;
+    crate::ui::html_response_with_toast(status, done, "success")
 }
 
 #[cfg(test)]
@@ -334,7 +404,7 @@ mod tests {
         (String::from_utf8(buf.body).expect("utf-8"), vary)
     }
 
-    /// Each state is a badge the cell swaps over itself — never the JSON
+    /// Each state is a badge the cell swaps in — never the JSON
     /// body as text — and every answer says it varies on `HX-Request`.
     #[tokio::test]
     async fn an_htmx_status_request_is_answered_with_a_badge_per_state() {

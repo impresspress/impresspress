@@ -612,6 +612,14 @@ a.pagination__link:hover { background: var(--bg-hover); }
 	.llm-table--overrides :is(th, td):is([data-label="Provider"], [data-label="Model"], [data-label="Updated"]) { display: none; }
 	.llm-table--overrides .llm-table__meta { display: block; }
 }
+/* On a card, a provider's or a local model's worded actions beside the title
+   leave it a few characters per line, so they take a row of their own under
+   it. */
+@media (max-width: 720px) {
+	.llm-table:is(.llm-table--providers, .llm-table--models) .data-table td.data-table__cell--actions {
+		grid-row: auto; grid-column: 1 / -1; margin-left: 0;
+	}
+}
 
 /* The tickets lists (`blocks/tickets/pages.rs`) narrow by their own width
    the same way: the inbox moves a ticket's type, source and date, and the
