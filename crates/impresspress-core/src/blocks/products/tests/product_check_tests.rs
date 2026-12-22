@@ -9,7 +9,10 @@ use wafer_core::clients::database as db;
 use wafer_run::ErrorCode;
 
 use super::harness::*;
-use crate::{blocks::products::repo, test_support::TestContext};
+use crate::{
+    blocks::products::{money, offer_pricing, repo},
+    test_support::TestContext,
+};
 
 const PRODUCTS: &str = "/b/products/api/admin/products";
 const CHECK: &str = "/b/products/api/admin/products/check";
@@ -300,11 +303,6 @@ async fn the_check_reports_a_taken_web_address_except_the_products_own() {
     let id = create_product(&ctx).await;
     let checked = admin_post(&ctx, CHECK, json!({"product": product()})).await;
     assert_eq!(problem_fields(&checked), ["product.slug"]);
-    assert_eq!(
-        checked["problems"][0]["message"],
-        "A product with the web address \"pro-plan\" already exists. \
-         Choose a different web address."
-    );
     let checked = admin_post(&ctx, CHECK, json!({"product": product(), "product_id": id})).await;
     assert_eq!(checked["problems"], json!([]));
 
@@ -364,7 +362,11 @@ async fn the_seller_check_applies_the_seller_policy_and_ownership() {
     let own = output_to_json(dispatch(&ctx, msg, input).await).await;
     assert!(
         output_is_error(
-            ask("seller_1", json!({"product": nzd})).await,
+            ask(
+                "seller_1",
+                json!({"product": {"name": "Another", "slug": "another"}})
+            )
+            .await,
             ErrorCode::InvalidArgument
         )
         .await
@@ -375,12 +377,208 @@ async fn the_seller_check_applies_the_seller_policy_and_ownership() {
     assert_eq!(checked["problems"], json!([]));
 }
 
+/// Products and offers are priced only in the currencies the wizard and the
+/// settings page list, in any letter case, stored upper-case.
+#[tokio::test]
+async fn a_currency_outside_the_supported_list_is_refused() {
+    let ctx = ctx().await;
+    let id = create_product(&ctx).await;
+    let one = format!("{PRODUCTS}/{id}");
+    let offers = format!("{one}/offers");
+    let priced_in = |currency: &str| {
+        let mut offer = subscription();
+        offer["currency"] = json!(currency);
+        offer
+    };
+    let mut other = product();
+    other["slug"] = json!("other");
+    other["currency"] = json!("zzz");
+    let draft = admin_post(&ctx, &offers, priced_in("USD")).await;
+    let draft = format!("{offers}/{}", draft["offer"]["id"].as_str().unwrap());
+    for (action, path, body) in [
+        ("create", PRODUCTS, other),
+        ("update", one.as_str(), json!({"currency": "ZZZ"})),
+        ("create", offers.as_str(), priced_in("ZZZ")),
+        ("update", draft.as_str(), priced_in("zzz")),
+    ] {
+        let message = admin_refused(&ctx, action, path, body).await;
+        assert!(
+            message.contains("currency ZZZ is not supported"),
+            "{action} {path}: {message}"
+        );
+    }
+
+    for (code, _) in money::CURRENCY_OPTIONS {
+        let offer = admin_post(&ctx, &offers, priced_in(&code.to_lowercase())).await;
+        assert_eq!(offer["offer"]["currency"], *code);
+        let made = admin_post(
+            &ctx,
+            PRODUCTS,
+            json!({"name": code, "slug": code.to_lowercase(), "currency": code.to_lowercase()}),
+        )
+        .await;
+        assert_eq!(made["currency"], *code);
+    }
+
+    let mut taken = product();
+    taken["slug"] = json!("free-address");
+    taken["currency"] = json!("ZZZ");
+    let checked = admin_post(
+        &ctx,
+        CHECK,
+        json!({"product": taken, "offer": priced_in("ZZZ")}),
+    )
+    .await;
+    assert_eq!(problem_fields(&checked), ["product.currency"]);
+}
+
+/// Rows from before the rule, or from an imported snapshot: the draft offer
+/// cannot be published, and the product stays editable without changing its
+/// currency.
+#[tokio::test]
+async fn a_stored_unsupported_currency_cannot_be_published_but_can_be_edited_around() {
+    let ctx = ctx().await;
+    let id = create_product(&ctx).await;
+    let offers = format!("{PRODUCTS}/{id}/offers");
+    let offer = admin_post(&ctx, &offers, subscription()).await;
+    let offer = offer["offer"]["id"].as_str().unwrap();
+    for (table, row) in [
+        (repo::products::TABLE, id.as_str()),
+        (repo::offers::TABLE, offer),
+    ] {
+        db::update(
+            &ctx.fixture(),
+            table,
+            row,
+            HashMap::from([("currency".to_string(), json!("ZZZ"))]),
+        )
+        .await
+        .unwrap();
+    }
+    let message = admin_refused(
+        &ctx,
+        "create",
+        &format!("{offers}/{offer}/publish"),
+        json!({}),
+    )
+    .await;
+    assert!(
+        message.contains("currency ZZZ is not supported"),
+        "{message}"
+    );
+
+    let (mut msg, input) = update_msg(
+        &format!("{PRODUCTS}/{id}"),
+        "admin_1",
+        json!({"name": "Renamed", "currency": "zzz"}),
+    );
+    msg.set_meta("auth.user_roles", "admin");
+    let renamed = output_to_json(dispatch(&ctx, msg, input).await).await;
+    assert_eq!(renamed["name"], "Renamed");
+    assert_eq!(renamed["currency"], "ZZZ");
+}
+
+/// A seller is held to the supported list and to the policy; a policy that
+/// names an unsupported code does not open it.
+#[tokio::test]
+async fn a_seller_prices_only_in_supported_currencies_their_policy_allows() {
+    let ctx = ctx_with(&[
+        ("WAFER_RUN_SHARED__ALLOW_USER_PRODUCTS", "true"),
+        (
+            "IMPRESSPRESS__PRODUCTS__SELLER_ALLOWED_CURRENCIES",
+            "NZD, ZZZ",
+        ),
+    ])
+    .await;
+    let (msg, input) = create_msg(
+        "/b/products/api/products",
+        "seller_1",
+        json!({"name": "Print", "slug": "print", "currency": "nzd"}),
+    );
+    let own = output_to_json(dispatch(&ctx, msg, input).await).await;
+    assert_eq!(own["currency"], "NZD");
+    let offers = format!(
+        "/b/products/api/products/{}/offers",
+        own["id"].as_str().unwrap()
+    );
+    for (currency, expected) in [("USD", "not allowed for sellers"), ("ZZZ", "not supported")] {
+        let mut offer = subscription();
+        offer["currency"] = json!(currency);
+        for (path, body) in [
+            (offers.as_str(), offer),
+            (
+                "/b/products/api/products",
+                json!({"name": "Other", "slug": "other", "currency": currency}),
+            ),
+        ] {
+            let (msg, input) = create_msg(path, "seller_1", body);
+            match dispatch(&ctx, msg, input).await.collect_buffered().await {
+                Err(wafer_run::streams::output::TerminalNotResponse::Error(error)) => {
+                    assert_eq!(error.code, ErrorCode::InvalidArgument);
+                    assert!(error.message.contains(expected), "{}", error.message);
+                }
+                other => panic!("{currency} on {path} was not refused: {other:?}"),
+            }
+        }
+    }
+}
+
+/// A web address held by the caller's own draft comes with the draft's id;
+/// one held by anything else does not.
+#[tokio::test]
+async fn the_check_names_only_the_callers_own_draft() {
+    let ctx = ctx_with(&[
+        ("WAFER_RUN_SHARED__ALLOW_USER_PRODUCTS", "true"),
+        ("IMPRESSPRESS__PRODUCTS__SELLER_MAX_PRODUCTS", "1"),
+    ])
+    .await;
+    let id = create_product(&ctx).await;
+    let ask = |user: &'static str| {
+        let (mut msg, input) = create_msg(CHECK, user, json!({"product": product()}));
+        msg.set_meta("auth.user_roles", "admin");
+        dispatch(&ctx, msg, input)
+    };
+    // `admin_create_msg`, which made the product, signs in as `admin_1`.
+    let checked = output_to_json(ask("admin_1").await).await;
+    assert_eq!(
+        checked["problems"],
+        json!([{
+            "field": "product.slug",
+            "message": "That web address is already used by one of your drafts.",
+            "draft_id": id
+        }])
+    );
+    let checked = output_to_json(ask("admin_2").await).await;
+    assert_eq!(problem_fields(&checked), ["product.slug"]);
+    assert_eq!(checked["problems"][0]["draft_id"], Value::Null);
+    let (mut msg, input) = update_msg(
+        &format!("{PRODUCTS}/{id}"),
+        "admin_1",
+        json!({"status": "active"}),
+    );
+    msg.set_meta("auth.user_roles", "admin");
+    output_to_json(dispatch(&ctx, msg, input).await).await;
+    let checked = output_to_json(ask("admin_1").await).await;
+    assert_eq!(problem_fields(&checked), ["product.slug"]);
+    assert_eq!(checked["problems"][0]["draft_id"], Value::Null);
+
+    // A seller whose only product is that draft hears about the draft, not
+    // that their catalog is full.
+    let (msg, input) = create_msg("/b/products/api/products", "seller_1", product());
+    let own = output_to_json(dispatch(&ctx, msg, input).await).await;
+    let (msg, input) = create_msg(
+        "/b/products/api/products/check",
+        "seller_1",
+        json!({"product": product()}),
+    );
+    let checked = output_to_json(dispatch(&ctx, msg, input).await).await;
+    assert_eq!(checked["problems"][0]["draft_id"], own["id"]);
+}
+
 /// The wizard's fields carry the server's limits and the settings page's
 /// currency list, not copies of them.
 #[tokio::test]
 async fn the_wizard_renders_the_servers_limits_and_currencies() {
-    use crate::blocks::products::{money, offer_pricing};
-
     let ctx = ctx_with(&[("IMPRESSPRESS__PRODUCTS__DEFAULT_CURRENCY", "THB")]).await;
     let (msg, input) = admin_get_msg("/b/products/admin/new");
     let html = output_to_html(dispatch(&ctx, msg, input).await).await;
@@ -397,11 +595,8 @@ async fn the_wizard_renders_the_servers_limits_and_currencies() {
             "{code}: {html}"
         );
     }
-    // A deployment default from outside the list is still what it starts on.
-    assert!(
-        html.contains(r#"<option value="THB" selected>THB</option>"#),
-        "{html}"
-    );
+    // A default the server would refuse is not offered.
+    assert!(!html.contains("THB"), "{html}");
     // A one-time payment's option, which the script hides for subscriptions.
     assert_eq!(html.matches("data-one-time-field").count(), 1, "{html}");
 }

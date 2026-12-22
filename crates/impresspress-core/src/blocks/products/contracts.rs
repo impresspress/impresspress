@@ -621,8 +621,9 @@ pub struct OfferDefinitionRequest {
     pub name: String,
     /// `payment` for a one-off purchase, `subscription` for a recurring one.
     pub mode: OfferMode,
-    /// Three-letter ISO 4217 currency code, e.g. `"NZD"`. Accepted in any
-    /// letter case and stored and returned upper-case. Every amount in the
+    /// Three-letter ISO 4217 currency code, e.g. `"NZD"`: one of those the
+    /// default-currency setting offers. Accepted in any letter case and
+    /// stored and returned upper-case. Every amount in the
     /// offer is in this currency's minor units.
     pub currency: String,
     /// `fixed` requires exactly one component with a `fixed` amount;
@@ -2300,8 +2301,8 @@ pub struct CreateProductRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = PRODUCT_SLUG_MAX_LEN), regex(pattern = PRODUCT_SLUG_PATTERN))]
     pub slug: Option<String>,
-    /// ISO 4217 currency, in any letter case; stored and returned
-    /// upper-case. A seller product defaults to the platform default
+    /// ISO 4217 currency, one of those the default-currency setting offers,
+    /// in any letter case; stored and returned upper-case. A seller product defaults to the platform default
     /// currency when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub currency: Option<String>,
@@ -2369,6 +2370,10 @@ pub struct ProductCheckProblem {
     /// `offer.variables.quantity.maximum`.
     pub field: String,
     pub message: String,
+    /// Id of the caller's own draft product that holds the web address, when
+    /// that is the problem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
 }
 
 /// Response body of the product check endpoints. Nothing is written.
@@ -2412,8 +2417,8 @@ pub struct UpdateProductRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = PRODUCT_SLUG_MAX_LEN), regex(pattern = PRODUCT_SLUG_PATTERN))]
     pub slug: Option<String>,
-    /// ISO 4217 currency, in any letter case; stored and returned
-    /// upper-case.
+    /// ISO 4217 currency, one of those the default-currency setting offers,
+    /// in any letter case; stored and returned upper-case.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub currency: Option<String>,
     /// Publication state. A seller may set `draft`, `active` or `archived`;

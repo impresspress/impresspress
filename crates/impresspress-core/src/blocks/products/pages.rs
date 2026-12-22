@@ -1487,8 +1487,6 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
                 .await
             }
         };
-    let mut default_currency = super::money::normalize_currency(&configured_currency)
-        .unwrap_or_else(|_| "USD".to_string());
     let template_definitions = [
         (
             "simple_product",
@@ -1541,11 +1539,11 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
         .first()
         .map(|(id, _, _)| *id)
         .unwrap_or("");
-    let mut seller_currencies = if admin {
-        Vec::new()
+    let seller_currencies = if admin {
+        std::collections::HashSet::new()
     } else {
         match super::handlers::seller_policy::allowed_currencies(ctx).await {
-            Ok(currencies) => currencies.into_iter().collect::<Vec<_>>(),
+            Ok(currencies) => currencies,
             Err(e) => {
                 return error_page(
                     ctx,
@@ -1563,10 +1561,6 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
             }
         }
     };
-    seller_currencies.sort();
-    if !seller_currencies.is_empty() && !seller_currencies.contains(&default_currency) {
-        default_currency = seller_currencies[0].clone();
-    }
     let automatic_tax = match super::stripe::automatic_tax_enabled(ctx).await {
         Ok(enabled) => enabled,
         Err(e) => {
@@ -1609,6 +1603,7 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
         form #product-wizard-form novalidate {
             p #product-wizard-error .text-sm role="alert" aria-live="assertive" hidden .text-danger .mt-0 {}
             p #product-wizard-draft .text-sm .mt-0 hidden { "Setup did not finish, but the product is saved as a draft. Try again here, or " a { "open the draft" } "." }
+            p #product-wizard-draft-gone .text-sm .mt-0 role="status" hidden { "The draft from your last attempt was deleted, so this will be saved as a new product." }
 
             (step("1", "What are you selling?", html! {
                 @if template_definitions.is_empty() {
@@ -1685,8 +1680,11 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
                     div .form-group {
                         label .form-label .required for="wizard-currency" { "Currency" }
                         select #wizard-currency .form-select required {
-                            @for (code, label) in wizard_currencies(&default_currency, &seller_currencies) {
-                                option value=(code) selected[code == default_currency] { (label) }
+                            // A default that is not offered leaves the first one selected.
+                            @for (code, label) in money::CURRENCY_OPTIONS.iter().filter(|(code, _)| {
+                                seller_currencies.is_empty() || seller_currencies.contains(*code)
+                            }) {
+                                option value=(code) selected[configured_currency.trim().eq_ignore_ascii_case(code)] { (label) }
                             }
                         }
                     }
@@ -2005,31 +2003,6 @@ pub(super) fn offer_row_templates() -> Markup {
             }
         }
     }
-}
-
-/// The currencies the wizard's Currency field lists, as `(code, label)`: the
-/// seller policy's when it names any, else the ones the default-currency
-/// setting offers. A deployment default from outside that list is listed too,
-/// so the field can start on it.
-fn wizard_currencies(default: &str, seller_policy: &[String]) -> Vec<(String, String)> {
-    let labelled = |code: &str| {
-        let label = money::CURRENCY_OPTIONS
-            .iter()
-            .find(|(option, _)| *option == code)
-            .map_or(code, |(_, label)| label);
-        (code.to_string(), label.to_string())
-    };
-    if !seller_policy.is_empty() {
-        return seller_policy.iter().map(|code| labelled(code)).collect();
-    }
-    let mut currencies: Vec<_> = money::CURRENCY_OPTIONS
-        .iter()
-        .map(|(code, _)| labelled(code))
-        .collect();
-    if !currencies.iter().any(|(code, _)| code == default) {
-        currencies.insert(0, labelled(default));
-    }
-    currencies
 }
 
 /// Where a product's own page lives; its id follows.

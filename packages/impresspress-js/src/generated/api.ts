@@ -4951,8 +4951,8 @@ export interface paths {
                     "application/json": {
                         category?: string | null;
                         /**
-                         * @description ISO 4217 currency, in any letter case; stored and returned
-                         *     upper-case. A seller product defaults to the platform default
+                         * @description ISO 4217 currency, one of those the default-currency setting offers,
+                         *     in any letter case; stored and returned upper-case. A seller product defaults to the platform default
                          *     currency when omitted.
                          */
                         currency?: string | null;
@@ -5305,8 +5305,8 @@ export interface paths {
                     "application/json": {
                         category?: string | null;
                         /**
-                         * @description ISO 4217 currency, in any letter case; stored and returned
-                         *     upper-case.
+                         * @description ISO 4217 currency, one of those the default-currency setting offers,
+                         *     in any letter case; stored and returned upper-case.
                          */
                         currency?: string | null;
                         description?: string | null;
@@ -7051,8 +7051,9 @@ export interface paths {
                             sort_order?: number;
                         }[];
                         /**
-                         * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`. Accepted in any
-                         *     letter case and stored and returned upper-case. Every amount in the
+                         * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`: one of those the
+                         *     default-currency setting offers. Accepted in any letter case and
+                         *     stored and returned upper-case. Every amount in the
                          *     offer is in this currency's minor units.
                          */
                         currency: string;
@@ -8538,8 +8539,9 @@ export interface paths {
                             sort_order?: number;
                         }[];
                         /**
-                         * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`. Accepted in any
-                         *     letter case and stored and returned upper-case. Every amount in the
+                         * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`: one of those the
+                         *     default-currency setting offers. Accepted in any letter case and
+                         *     stored and returned upper-case. Every amount in the
                          *     offer is in this currency's minor units.
                          */
                         currency: string;
@@ -10650,6 +10652,498 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/b/products/api/admin/products/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check a new product and its first offer without saving
+         * @description Answers with the values the create endpoints would refuse, each with the field it is about, and the offer's terms in words. Writes nothing.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        /**
+                         * @description Request body that creates or replaces an offer: a price for a product,
+                         *     made of one or more priced `components`.
+                         * @default null
+                         */
+                        offer?: {
+                            /**
+                             * @description Must be `tiered` when any component's amount is `graduated` or
+                             *     `volume`.
+                             * @enum {string}
+                             */
+                            billing_scheme: "per_unit" | "tiered";
+                            /**
+                             * @description How checkout behaves for an offer. Every field is optional; leaving the
+                             *     whole object out uses the defaults.
+                             * @default {
+                             *       "allow_promotion_codes": false,
+                             *       "allowed_shipping_countries": [],
+                             *       "automatic_tax": false,
+                             *       "collect_billing_address": false,
+                             *       "collect_shipping_address": false,
+                             *       "create_customer": false,
+                             *       "maximum_total_minor": null,
+                             *       "minimum_total_minor": null,
+                             *       "require_terms_consent": false,
+                             *       "shipping_options": [],
+                             *       "trial_days": 0
+                             *     }
+                             */
+                            checkout?: {
+                                /** @default false */
+                                allow_promotion_codes?: boolean;
+                                /** @default [] */
+                                allowed_shipping_countries?: string[];
+                                /** @default false */
+                                automatic_tax?: boolean;
+                                /** @default false */
+                                collect_billing_address?: boolean;
+                                /** @default false */
+                                collect_shipping_address?: boolean;
+                                /** @default false */
+                                create_customer?: boolean;
+                                /**
+                                 * Format: int64
+                                 * @description Maximum evaluated item total before provider discounts, tax, or
+                                 *     shipping, in integer minor units (cents).
+                                 * @default null
+                                 */
+                                maximum_total_minor?: number | null;
+                                /**
+                                 * Format: int64
+                                 * @description Minimum evaluated item total before provider discounts, tax, or
+                                 *     shipping, in integer minor units (cents).
+                                 * @default null
+                                 */
+                                minimum_total_minor?: number | null;
+                                /** @default false */
+                                require_terms_consent?: boolean;
+                                /** @default [] */
+                                shipping_options?: {
+                                    /** Format: int64 */
+                                    amount_minor: number;
+                                    /** @default null */
+                                    delivery_estimate?: {
+                                        /**
+                                         * Format: uint32
+                                         * @default null
+                                         */
+                                        maximum?: number | null;
+                                        /**
+                                         * Format: uint32
+                                         * @default null
+                                         */
+                                        minimum?: number | null;
+                                        /** @enum {string} */
+                                        unit: "hour" | "day" | "business_day" | "week" | "month";
+                                    } | null;
+                                    display_name: string;
+                                    /** @default  */
+                                    stripe_shipping_rate_id?: string;
+                                    /**
+                                     * @default unspecified
+                                     * @enum {string}
+                                     */
+                                    tax_behavior?: "unspecified" | "inclusive" | "exclusive";
+                                }[];
+                                /**
+                                 * Format: uint32
+                                 * @description Free-trial length in days, at most 730. Applies only to a
+                                 *     `subscription` offer.
+                                 * @default 0
+                                 */
+                                trial_days?: number;
+                            };
+                            /** @description The offer's priced lines; at least one. */
+                            components: {
+                                /**
+                                 * @description How this line's price is computed. `{"type": "fixed",
+                                 *     "unit_amount_minor": 1450}` is a fixed price of 14.50 in the offer's
+                                 *     currency; the other `type`s price from a customer input.
+                                 */
+                                amount: {
+                                    /** @constant */
+                                    type: "fixed";
+                                    /** Format: int64 */
+                                    unit_amount_minor: number;
+                                } | {
+                                    input: string;
+                                    /** @constant */
+                                    type: "per_unit";
+                                    /** Format: int64 */
+                                    unit_amount_minor: number;
+                                } | {
+                                    /** Format: int64 */
+                                    base_amount_minor: number;
+                                    input: string;
+                                    /** @constant */
+                                    type: "flat_plus_per_unit";
+                                    /** Format: int64 */
+                                    unit_amount_minor: number;
+                                } | {
+                                    input: string;
+                                    prices: {
+                                        [key: string]: number;
+                                    };
+                                    /** @constant */
+                                    type: "lookup";
+                                } | {
+                                    input: string;
+                                    tiers: {
+                                        /**
+                                         * Format: int64
+                                         * @description Flat amount added once when this tier applies, in integer minor units
+                                         *     (cents).
+                                         * @default 0
+                                         */
+                                        flat_amount_minor?: number;
+                                        /**
+                                         * Format: int64
+                                         * @description Price per unit in this tier, in integer minor units (cents).
+                                         */
+                                        unit_amount_minor: number;
+                                        /**
+                                         * Format: uint64
+                                         * @description Inclusive upper bound for this tier. Only the final tier may omit it.
+                                         * @default null
+                                         */
+                                        up_to?: number | null;
+                                    }[];
+                                    /** @constant */
+                                    type: "graduated";
+                                } | {
+                                    input: string;
+                                    tiers: {
+                                        /**
+                                         * Format: int64
+                                         * @description Flat amount added once when this tier applies, in integer minor units
+                                         *     (cents).
+                                         * @default 0
+                                         */
+                                        flat_amount_minor?: number;
+                                        /**
+                                         * Format: int64
+                                         * @description Price per unit in this tier, in integer minor units (cents).
+                                         */
+                                        unit_amount_minor: number;
+                                        /**
+                                         * Format: uint64
+                                         * @description Inclusive upper bound for this tier. Only the final tier may omit it.
+                                         * @default null
+                                         */
+                                        up_to?: number | null;
+                                    }[];
+                                    /** @constant */
+                                    type: "volume";
+                                } | {
+                                    input: string;
+                                    /** Format: int64 */
+                                    package_amount_minor: number;
+                                    /** @default up */
+                                    rounding?: "up" | "exact";
+                                    /** @constant */
+                                    type: "package";
+                                    /** Format: uint64 */
+                                    units_per_package: number;
+                                };
+                                /**
+                                 * @description When this line applies; `{"op": "always"}` by default.
+                                 * @default {
+                                 *       "op": "always"
+                                 *     }
+                                 */
+                                condition?: components["schemas"]["Condition"];
+                                /** @default  */
+                                description?: string;
+                                /**
+                                 * @description Stable identifier for this line within the offer, e.g. `"bag"`.
+                                 *     Must be non-empty and unique within the offer.
+                                 */
+                                key: string;
+                                /** @description What the buyer sees on the line, e.g. `"250 g bag"`. */
+                                label: string;
+                                /** @default {} */
+                                metadata?: {
+                                    [key: string]: unknown;
+                                };
+                                /**
+                                 * @description How many units of this line are charged; one by default.
+                                 * @default {
+                                 *       "type": "fixed",
+                                 *       "value": 1
+                                 *     }
+                                 */
+                                quantity?: {
+                                    /** @constant */
+                                    type: "fixed";
+                                    /** Format: uint64 */
+                                    value: number;
+                                } | {
+                                    input: string;
+                                    /**
+                                     * Format: uint64
+                                     * @default null
+                                     */
+                                    maximum?: number | null;
+                                    /**
+                                     * Format: uint64
+                                     * @default 1
+                                     */
+                                    minimum?: number;
+                                    /** @constant */
+                                    type: "from_input";
+                                };
+                                /**
+                                 * @description A subscription line's billing interval. Leave it out for a `payment`
+                                 *     offer; on a `subscription` offer its `interval` and `interval_count`
+                                 *     must equal the offer's `recurring_interval` and `interval_count`.
+                                 * @default null
+                                 */
+                                recurrence?: {
+                                    /** @enum {string} */
+                                    interval: "day" | "week" | "month" | "year";
+                                    /**
+                                     * Format: uint32
+                                     * @default 1
+                                     */
+                                    interval_count?: number;
+                                } | null;
+                                /** @default false */
+                                required?: boolean;
+                                /**
+                                 * Format: int32
+                                 * @description Position of this line among the offer's components, lowest first.
+                                 * @default 0
+                                 */
+                                sort_order?: number;
+                            }[];
+                            /**
+                             * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`: one of those the
+                             *     default-currency setting offers. Accepted in any letter case and
+                             *     stored and returned upper-case. Every amount in the
+                             *     offer is in this currency's minor units.
+                             */
+                            currency: string;
+                            /**
+                             * Format: uint32
+                             * @description Number of `recurring_interval`s between charges; 1 by default.
+                             * @default 1
+                             */
+                            interval_count?: number;
+                            /**
+                             * @description `payment` for a one-off purchase, `subscription` for a recurring one.
+                             * @enum {string}
+                             */
+                            mode: "payment" | "subscription";
+                            /** @description Name of the offer, e.g. `"250 g bag"`. */
+                            name: string;
+                            /**
+                             * @description `fixed` requires exactly one component with a `fixed` amount;
+                             *     `components` allows any number of components and amount rules.
+                             * @enum {string}
+                             */
+                            pricing_model: "fixed" | "components";
+                            /**
+                             * @description Billing interval of a `subscription` offer. Required for
+                             *     `subscription`, and must be left out for `payment`.
+                             * @default null
+                             * @enum {string|null}
+                             */
+                            recurring_interval?: "day" | "week" | "month" | "year" | null;
+                            /** @enum {string} */
+                            tax_behavior: "unspecified" | "inclusive" | "exclusive";
+                            /** @enum {string} */
+                            usage_type: "licensed" | "metered";
+                            /**
+                             * @description Inputs the customer fills in at checkout, which amount rules and
+                             *     conditions read by `key`. Not needed for a `fixed` amount.
+                             * @default []
+                             */
+                            variables?: {
+                                /**
+                                 * @description The choices of a `select` or `multi_select` input; required for those
+                                 *     kinds.
+                                 * @default []
+                                 */
+                                allowed_values?: string[];
+                                /** @default null */
+                                default_value?: unknown;
+                                /** @default  */
+                                help_text?: string;
+                                /**
+                                 * @description Name that amount rules and conditions use to read this input, e.g.
+                                 *     `"kilograms"`. One or more ASCII letters, digits or underscores, and
+                                 *     unique within the offer; an offer write with any other key is refused.
+                                 */
+                                key: string;
+                                /**
+                                 * @description Kind of value the customer enters. `per_unit`, `flat_plus_per_unit`,
+                                 *     `graduated`, `volume` and `package` amounts need `number` or
+                                 *     `integer`; `lookup` needs `select` or `text`.
+                                 * @enum {string}
+                                 */
+                                kind: "number" | "integer" | "boolean" | "date" | "date_time" | "select" | "multi_select" | "text";
+                                /** @description What the customer sees beside the input. */
+                                label: string;
+                                /** @default null */
+                                maximum?: string | null;
+                                /**
+                                 * Format: uint
+                                 * @default null
+                                 */
+                                maximum_length?: number | null;
+                                /** @default null */
+                                minimum?: string | null;
+                                /**
+                                 * @description Whether pricing is refused when the customer leaves this input out
+                                 *     and it has no `default_value`.
+                                 * @default false
+                                 */
+                                required?: boolean;
+                                /**
+                                 * Format: int32
+                                 * @default 0
+                                 */
+                                sort_order?: number;
+                                /** @default null */
+                                step?: string | null;
+                                /**
+                                 * @default public
+                                 * @enum {string}
+                                 */
+                                visibility?: "public" | "hidden" | "admin_only";
+                            }[];
+                        } | null;
+                        /**
+                         * @description `POST /b/products/api/admin/products` and `POST /b/products/api/products`
+                         *     request body. Ownership, moderation and provider fields are set by the
+                         *     server and cannot be supplied.
+                         */
+                        product: {
+                            category?: string | null;
+                            /**
+                             * @description ISO 4217 currency, one of those the default-currency setting offers,
+                             *     in any letter case; stored and returned upper-case. A seller product defaults to the platform default
+                             *     currency when omitted.
+                             */
+                            currency?: string | null;
+                            description?: string | null;
+                            /** @enum {string|null} */
+                            fulfillment_kind?: "none" | "manual" | "download" | "entitlement" | "webhook" | null;
+                            /**
+                             * @description Group to list the product under. A seller may only use a group they
+                             *     own.
+                             */
+                            group_id?: string | null;
+                            group_template_id?: string | null;
+                            image_url?: string | null;
+                            /** @description Free-form key/value metadata. */
+                            metadata?: {
+                                [key: string]: unknown;
+                            } | null;
+                            name: string;
+                            /**
+                             * @description Product builder template. A seller product defaults to the seeded
+                             *     `default` template when omitted.
+                             */
+                            product_template_id?: string | null;
+                            /** @description Id of a product the buyer must already own before checkout. */
+                            requires?: string | null;
+                            /**
+                             * @description Web address of the product: lowercase letters and digits in runs
+                             *     joined by single hyphens, at most 160 characters. Empty means none.
+                             */
+                            slug?: string | null;
+                            /**
+                             * @description Initial publication state. Defaults to `draft`; a seller product is
+                             *     always created as `draft` regardless of this value.
+                             * @enum {string|null}
+                             */
+                            status?: "draft" | "pending_review" | "active" | "archived" | null;
+                            /** Format: int64 */
+                            stock?: number | null;
+                            tags?: string[] | null;
+                            type_id?: string | null;
+                        };
+                        /**
+                         * @description Id of an existing product these values will be saved to instead of a
+                         *     new one. That product's own web address then does not count as taken.
+                         * @default null
+                         */
+                        product_id?: string | null;
+                    };
+                };
+            };
+            responses: {
+                /** @description Successful response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description Empty when the create endpoints would accept these values. */
+                            problems: {
+                                /**
+                                 * @description Id of the caller's own draft product that holds the web address, when
+                                 *     that is the problem.
+                                 */
+                                draft_id?: string | null;
+                                /**
+                                 * @description The member of the request body the problem is about, e.g.
+                                 *     `product.slug`, `offer.checkout.trial_days` or
+                                 *     `offer.variables.quantity.maximum`.
+                                 */
+                                field: string;
+                                message: string;
+                            }[];
+                            /**
+                             * @description The offer in words, when one was sent and it has no problem.
+                             * @default null
+                             */
+                            review: {
+                                /**
+                                 * @description What checkout asks for and applies, e.g. a shipping address, automatic
+                                 *     tax or a free trial.
+                                 */
+                                checkout: string;
+                                /**
+                                 * @description One line for each price component, e.g. `"Team plan: 9.99 NZD every
+                                 *     month"`.
+                                 */
+                                price_rows: string[];
+                                /**
+                                 * @description How it is charged, e.g. `"Subscription · fixed pricing · NZD ·
+                                 *     every month"`.
+                                 */
+                                terms: string;
+                            } | null;
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/b/products/api/admin/provider-operations": {
         parameters: {
             query?: never;
@@ -12514,8 +13008,8 @@ export interface paths {
                     "application/json": {
                         category?: string | null;
                         /**
-                         * @description ISO 4217 currency, in any letter case; stored and returned
-                         *     upper-case. A seller product defaults to the platform default
+                         * @description ISO 4217 currency, one of those the default-currency setting offers,
+                         *     in any letter case; stored and returned upper-case. A seller product defaults to the platform default
                          *     currency when omitted.
                          */
                         currency?: string | null;
@@ -12868,8 +13362,8 @@ export interface paths {
                     "application/json": {
                         category?: string | null;
                         /**
-                         * @description ISO 4217 currency, in any letter case; stored and returned
-                         *     upper-case.
+                         * @description ISO 4217 currency, one of those the default-currency setting offers,
+                         *     in any letter case; stored and returned upper-case.
                          */
                         currency?: string | null;
                         description?: string | null;
@@ -14322,8 +14816,9 @@ export interface paths {
                             sort_order?: number;
                         }[];
                         /**
-                         * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`. Accepted in any
-                         *     letter case and stored and returned upper-case. Every amount in the
+                         * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`: one of those the
+                         *     default-currency setting offers. Accepted in any letter case and
+                         *     stored and returned upper-case. Every amount in the
                          *     offer is in this currency's minor units.
                          */
                         currency: string;
@@ -15809,8 +16304,9 @@ export interface paths {
                             sort_order?: number;
                         }[];
                         /**
-                         * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`. Accepted in any
-                         *     letter case and stored and returned upper-case. Every amount in the
+                         * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`: one of those the
+                         *     default-currency setting offers. Accepted in any letter case and
+                         *     stored and returned upper-case. Every amount in the
                          *     offer is in this currency's minor units.
                          */
                         currency: string;
@@ -17910,6 +18406,498 @@ export interface paths {
                              * @enum {string}
                              */
                             sync_status: "not_synced" | "syncing" | "synced" | "failed";
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/b/products/api/products/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check a new product and its first offer without saving
+         * @description Answers with the values the create endpoints would refuse, each with the field it is about, and the offer's terms in words. Writes nothing.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        /**
+                         * @description Request body that creates or replaces an offer: a price for a product,
+                         *     made of one or more priced `components`.
+                         * @default null
+                         */
+                        offer?: {
+                            /**
+                             * @description Must be `tiered` when any component's amount is `graduated` or
+                             *     `volume`.
+                             * @enum {string}
+                             */
+                            billing_scheme: "per_unit" | "tiered";
+                            /**
+                             * @description How checkout behaves for an offer. Every field is optional; leaving the
+                             *     whole object out uses the defaults.
+                             * @default {
+                             *       "allow_promotion_codes": false,
+                             *       "allowed_shipping_countries": [],
+                             *       "automatic_tax": false,
+                             *       "collect_billing_address": false,
+                             *       "collect_shipping_address": false,
+                             *       "create_customer": false,
+                             *       "maximum_total_minor": null,
+                             *       "minimum_total_minor": null,
+                             *       "require_terms_consent": false,
+                             *       "shipping_options": [],
+                             *       "trial_days": 0
+                             *     }
+                             */
+                            checkout?: {
+                                /** @default false */
+                                allow_promotion_codes?: boolean;
+                                /** @default [] */
+                                allowed_shipping_countries?: string[];
+                                /** @default false */
+                                automatic_tax?: boolean;
+                                /** @default false */
+                                collect_billing_address?: boolean;
+                                /** @default false */
+                                collect_shipping_address?: boolean;
+                                /** @default false */
+                                create_customer?: boolean;
+                                /**
+                                 * Format: int64
+                                 * @description Maximum evaluated item total before provider discounts, tax, or
+                                 *     shipping, in integer minor units (cents).
+                                 * @default null
+                                 */
+                                maximum_total_minor?: number | null;
+                                /**
+                                 * Format: int64
+                                 * @description Minimum evaluated item total before provider discounts, tax, or
+                                 *     shipping, in integer minor units (cents).
+                                 * @default null
+                                 */
+                                minimum_total_minor?: number | null;
+                                /** @default false */
+                                require_terms_consent?: boolean;
+                                /** @default [] */
+                                shipping_options?: {
+                                    /** Format: int64 */
+                                    amount_minor: number;
+                                    /** @default null */
+                                    delivery_estimate?: {
+                                        /**
+                                         * Format: uint32
+                                         * @default null
+                                         */
+                                        maximum?: number | null;
+                                        /**
+                                         * Format: uint32
+                                         * @default null
+                                         */
+                                        minimum?: number | null;
+                                        /** @enum {string} */
+                                        unit: "hour" | "day" | "business_day" | "week" | "month";
+                                    } | null;
+                                    display_name: string;
+                                    /** @default  */
+                                    stripe_shipping_rate_id?: string;
+                                    /**
+                                     * @default unspecified
+                                     * @enum {string}
+                                     */
+                                    tax_behavior?: "unspecified" | "inclusive" | "exclusive";
+                                }[];
+                                /**
+                                 * Format: uint32
+                                 * @description Free-trial length in days, at most 730. Applies only to a
+                                 *     `subscription` offer.
+                                 * @default 0
+                                 */
+                                trial_days?: number;
+                            };
+                            /** @description The offer's priced lines; at least one. */
+                            components: {
+                                /**
+                                 * @description How this line's price is computed. `{"type": "fixed",
+                                 *     "unit_amount_minor": 1450}` is a fixed price of 14.50 in the offer's
+                                 *     currency; the other `type`s price from a customer input.
+                                 */
+                                amount: {
+                                    /** @constant */
+                                    type: "fixed";
+                                    /** Format: int64 */
+                                    unit_amount_minor: number;
+                                } | {
+                                    input: string;
+                                    /** @constant */
+                                    type: "per_unit";
+                                    /** Format: int64 */
+                                    unit_amount_minor: number;
+                                } | {
+                                    /** Format: int64 */
+                                    base_amount_minor: number;
+                                    input: string;
+                                    /** @constant */
+                                    type: "flat_plus_per_unit";
+                                    /** Format: int64 */
+                                    unit_amount_minor: number;
+                                } | {
+                                    input: string;
+                                    prices: {
+                                        [key: string]: number;
+                                    };
+                                    /** @constant */
+                                    type: "lookup";
+                                } | {
+                                    input: string;
+                                    tiers: {
+                                        /**
+                                         * Format: int64
+                                         * @description Flat amount added once when this tier applies, in integer minor units
+                                         *     (cents).
+                                         * @default 0
+                                         */
+                                        flat_amount_minor?: number;
+                                        /**
+                                         * Format: int64
+                                         * @description Price per unit in this tier, in integer minor units (cents).
+                                         */
+                                        unit_amount_minor: number;
+                                        /**
+                                         * Format: uint64
+                                         * @description Inclusive upper bound for this tier. Only the final tier may omit it.
+                                         * @default null
+                                         */
+                                        up_to?: number | null;
+                                    }[];
+                                    /** @constant */
+                                    type: "graduated";
+                                } | {
+                                    input: string;
+                                    tiers: {
+                                        /**
+                                         * Format: int64
+                                         * @description Flat amount added once when this tier applies, in integer minor units
+                                         *     (cents).
+                                         * @default 0
+                                         */
+                                        flat_amount_minor?: number;
+                                        /**
+                                         * Format: int64
+                                         * @description Price per unit in this tier, in integer minor units (cents).
+                                         */
+                                        unit_amount_minor: number;
+                                        /**
+                                         * Format: uint64
+                                         * @description Inclusive upper bound for this tier. Only the final tier may omit it.
+                                         * @default null
+                                         */
+                                        up_to?: number | null;
+                                    }[];
+                                    /** @constant */
+                                    type: "volume";
+                                } | {
+                                    input: string;
+                                    /** Format: int64 */
+                                    package_amount_minor: number;
+                                    /** @default up */
+                                    rounding?: "up" | "exact";
+                                    /** @constant */
+                                    type: "package";
+                                    /** Format: uint64 */
+                                    units_per_package: number;
+                                };
+                                /**
+                                 * @description When this line applies; `{"op": "always"}` by default.
+                                 * @default {
+                                 *       "op": "always"
+                                 *     }
+                                 */
+                                condition?: components["schemas"]["Condition"];
+                                /** @default  */
+                                description?: string;
+                                /**
+                                 * @description Stable identifier for this line within the offer, e.g. `"bag"`.
+                                 *     Must be non-empty and unique within the offer.
+                                 */
+                                key: string;
+                                /** @description What the buyer sees on the line, e.g. `"250 g bag"`. */
+                                label: string;
+                                /** @default {} */
+                                metadata?: {
+                                    [key: string]: unknown;
+                                };
+                                /**
+                                 * @description How many units of this line are charged; one by default.
+                                 * @default {
+                                 *       "type": "fixed",
+                                 *       "value": 1
+                                 *     }
+                                 */
+                                quantity?: {
+                                    /** @constant */
+                                    type: "fixed";
+                                    /** Format: uint64 */
+                                    value: number;
+                                } | {
+                                    input: string;
+                                    /**
+                                     * Format: uint64
+                                     * @default null
+                                     */
+                                    maximum?: number | null;
+                                    /**
+                                     * Format: uint64
+                                     * @default 1
+                                     */
+                                    minimum?: number;
+                                    /** @constant */
+                                    type: "from_input";
+                                };
+                                /**
+                                 * @description A subscription line's billing interval. Leave it out for a `payment`
+                                 *     offer; on a `subscription` offer its `interval` and `interval_count`
+                                 *     must equal the offer's `recurring_interval` and `interval_count`.
+                                 * @default null
+                                 */
+                                recurrence?: {
+                                    /** @enum {string} */
+                                    interval: "day" | "week" | "month" | "year";
+                                    /**
+                                     * Format: uint32
+                                     * @default 1
+                                     */
+                                    interval_count?: number;
+                                } | null;
+                                /** @default false */
+                                required?: boolean;
+                                /**
+                                 * Format: int32
+                                 * @description Position of this line among the offer's components, lowest first.
+                                 * @default 0
+                                 */
+                                sort_order?: number;
+                            }[];
+                            /**
+                             * @description Three-letter ISO 4217 currency code, e.g. `"NZD"`: one of those the
+                             *     default-currency setting offers. Accepted in any letter case and
+                             *     stored and returned upper-case. Every amount in the
+                             *     offer is in this currency's minor units.
+                             */
+                            currency: string;
+                            /**
+                             * Format: uint32
+                             * @description Number of `recurring_interval`s between charges; 1 by default.
+                             * @default 1
+                             */
+                            interval_count?: number;
+                            /**
+                             * @description `payment` for a one-off purchase, `subscription` for a recurring one.
+                             * @enum {string}
+                             */
+                            mode: "payment" | "subscription";
+                            /** @description Name of the offer, e.g. `"250 g bag"`. */
+                            name: string;
+                            /**
+                             * @description `fixed` requires exactly one component with a `fixed` amount;
+                             *     `components` allows any number of components and amount rules.
+                             * @enum {string}
+                             */
+                            pricing_model: "fixed" | "components";
+                            /**
+                             * @description Billing interval of a `subscription` offer. Required for
+                             *     `subscription`, and must be left out for `payment`.
+                             * @default null
+                             * @enum {string|null}
+                             */
+                            recurring_interval?: "day" | "week" | "month" | "year" | null;
+                            /** @enum {string} */
+                            tax_behavior: "unspecified" | "inclusive" | "exclusive";
+                            /** @enum {string} */
+                            usage_type: "licensed" | "metered";
+                            /**
+                             * @description Inputs the customer fills in at checkout, which amount rules and
+                             *     conditions read by `key`. Not needed for a `fixed` amount.
+                             * @default []
+                             */
+                            variables?: {
+                                /**
+                                 * @description The choices of a `select` or `multi_select` input; required for those
+                                 *     kinds.
+                                 * @default []
+                                 */
+                                allowed_values?: string[];
+                                /** @default null */
+                                default_value?: unknown;
+                                /** @default  */
+                                help_text?: string;
+                                /**
+                                 * @description Name that amount rules and conditions use to read this input, e.g.
+                                 *     `"kilograms"`. One or more ASCII letters, digits or underscores, and
+                                 *     unique within the offer; an offer write with any other key is refused.
+                                 */
+                                key: string;
+                                /**
+                                 * @description Kind of value the customer enters. `per_unit`, `flat_plus_per_unit`,
+                                 *     `graduated`, `volume` and `package` amounts need `number` or
+                                 *     `integer`; `lookup` needs `select` or `text`.
+                                 * @enum {string}
+                                 */
+                                kind: "number" | "integer" | "boolean" | "date" | "date_time" | "select" | "multi_select" | "text";
+                                /** @description What the customer sees beside the input. */
+                                label: string;
+                                /** @default null */
+                                maximum?: string | null;
+                                /**
+                                 * Format: uint
+                                 * @default null
+                                 */
+                                maximum_length?: number | null;
+                                /** @default null */
+                                minimum?: string | null;
+                                /**
+                                 * @description Whether pricing is refused when the customer leaves this input out
+                                 *     and it has no `default_value`.
+                                 * @default false
+                                 */
+                                required?: boolean;
+                                /**
+                                 * Format: int32
+                                 * @default 0
+                                 */
+                                sort_order?: number;
+                                /** @default null */
+                                step?: string | null;
+                                /**
+                                 * @default public
+                                 * @enum {string}
+                                 */
+                                visibility?: "public" | "hidden" | "admin_only";
+                            }[];
+                        } | null;
+                        /**
+                         * @description `POST /b/products/api/admin/products` and `POST /b/products/api/products`
+                         *     request body. Ownership, moderation and provider fields are set by the
+                         *     server and cannot be supplied.
+                         */
+                        product: {
+                            category?: string | null;
+                            /**
+                             * @description ISO 4217 currency, one of those the default-currency setting offers,
+                             *     in any letter case; stored and returned upper-case. A seller product defaults to the platform default
+                             *     currency when omitted.
+                             */
+                            currency?: string | null;
+                            description?: string | null;
+                            /** @enum {string|null} */
+                            fulfillment_kind?: "none" | "manual" | "download" | "entitlement" | "webhook" | null;
+                            /**
+                             * @description Group to list the product under. A seller may only use a group they
+                             *     own.
+                             */
+                            group_id?: string | null;
+                            group_template_id?: string | null;
+                            image_url?: string | null;
+                            /** @description Free-form key/value metadata. */
+                            metadata?: {
+                                [key: string]: unknown;
+                            } | null;
+                            name: string;
+                            /**
+                             * @description Product builder template. A seller product defaults to the seeded
+                             *     `default` template when omitted.
+                             */
+                            product_template_id?: string | null;
+                            /** @description Id of a product the buyer must already own before checkout. */
+                            requires?: string | null;
+                            /**
+                             * @description Web address of the product: lowercase letters and digits in runs
+                             *     joined by single hyphens, at most 160 characters. Empty means none.
+                             */
+                            slug?: string | null;
+                            /**
+                             * @description Initial publication state. Defaults to `draft`; a seller product is
+                             *     always created as `draft` regardless of this value.
+                             * @enum {string|null}
+                             */
+                            status?: "draft" | "pending_review" | "active" | "archived" | null;
+                            /** Format: int64 */
+                            stock?: number | null;
+                            tags?: string[] | null;
+                            type_id?: string | null;
+                        };
+                        /**
+                         * @description Id of an existing product these values will be saved to instead of a
+                         *     new one. That product's own web address then does not count as taken.
+                         * @default null
+                         */
+                        product_id?: string | null;
+                    };
+                };
+            };
+            responses: {
+                /** @description Successful response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description Empty when the create endpoints would accept these values. */
+                            problems: {
+                                /**
+                                 * @description Id of the caller's own draft product that holds the web address, when
+                                 *     that is the problem.
+                                 */
+                                draft_id?: string | null;
+                                /**
+                                 * @description The member of the request body the problem is about, e.g.
+                                 *     `product.slug`, `offer.checkout.trial_days` or
+                                 *     `offer.variables.quantity.maximum`.
+                                 */
+                                field: string;
+                                message: string;
+                            }[];
+                            /**
+                             * @description The offer in words, when one was sent and it has no problem.
+                             * @default null
+                             */
+                            review: {
+                                /**
+                                 * @description What checkout asks for and applies, e.g. a shipping address, automatic
+                                 *     tax or a free trial.
+                                 */
+                                checkout: string;
+                                /**
+                                 * @description One line for each price component, e.g. `"Team plan: 9.99 NZD every
+                                 *     month"`.
+                                 */
+                                price_rows: string[];
+                                /**
+                                 * @description How it is charged, e.g. `"Subscription · fixed pricing · NZD ·
+                                 *     every month"`.
+                                 */
+                                terms: string;
+                            } | null;
                         };
                     };
                 };

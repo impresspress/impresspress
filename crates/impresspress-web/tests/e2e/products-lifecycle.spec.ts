@@ -65,6 +65,7 @@ function wizardHtml(template: "simple_product" | "simple_subscription", seller =
     <form id="product-wizard-form" novalidate>
       <p id="product-wizard-error" role="alert" aria-live="assertive" hidden></p>
       <p id="product-wizard-draft" hidden>The product is saved as a draft. <a>open the draft</a></p>
+      <p id="product-wizard-draft-gone" role="status" hidden>The draft was deleted.</p>
       <section class="card" data-wizard-step="1"><fieldset><legend>Choose a template</legend>${radio("simple_product", "Simple product")}${radio("simple_subscription", "Simple subscription")}</fieldset></section>
       <section class="card" data-wizard-step="2" hidden><div class="grid">
         <div class="form-group"><label for="wizard-name">Name</label><input id="wizard-name" required></div>
@@ -450,6 +451,182 @@ test.describe("products complete browser lifecycles", () => {
       "POST /product_1/offers/offer_2/publish",
       "PATCH /product_1",
     ]);
+  });
+
+  /**
+   * The admin product API with one product at a time, as the wizard sees it.
+   * `answer` may take over a request by handling it and returning true.
+   */
+  async function mockProductApi(
+    page: Page,
+    answer: (route: Route, call: string) => Promise<boolean> | boolean = () => false,
+  ) {
+    const api = { live: "", made: 0, calls: [] as string[] };
+    await page.route(`${adminOrigin}/**`, async (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      const call = `${request.method()} ${path.split("/admin/products")[1] ?? path}`;
+      if (request.resourceType() === "document" && path.endsWith("/new")) {
+        return route.fulfill({ status: 200, contentType: "text/html", body: wizardHtml("simple_product") });
+      }
+      const body = request.postData() ? request.postDataJSON() : undefined;
+      const check = path.endsWith("/check");
+      if (!check) api.calls.push(call);
+      const about = check ? body.product_id : path.split("/admin/products/")[1]?.split("/")[0];
+      if (request.resourceType() !== "document" && about && about !== api.live) {
+        return json(route, { error: "not_found", message: "Product not found" }, 404);
+      }
+      if (call === "POST ") api.live = `product_${++api.made}`;
+      if (await answer(route, call)) return;
+      if (request.resourceType() === "document") {
+        return route.fulfill({ status: 200, contentType: "text/html", body: managedListHtml("Field guide PDF", "active") });
+      }
+      if (check) {
+        const taken = api.live && !body.product_id;
+        const problem = { field: "product.slug", message: "That web address is already used by one of your drafts.", draft_id: api.live };
+        return json(route, taken ? { problems: [problem], review: null } : accepted);
+      }
+      if (request.method() === "GET") return json(route, { offers: [] });
+      if (path.endsWith("/publish")) return json(route, { status: "active", offer: { id: "offer_1" } });
+      if (path.endsWith("/offers")) return json(route, { status: "draft", offer: { id: "offer_1" } });
+      return json(route, { id: api.live, status: body.status ?? "draft" });
+    });
+    return api;
+  }
+
+  /** Answers the first request that is `call` with a 503. */
+  const failOnce = (call: string) => {
+    let failed = false;
+    return async (route: Route, made: string) => {
+      if (failed || made !== call) return false;
+      failed = true;
+      await json(route, { error: "unavailable", message: "The database is busy." }, 503);
+      return true;
+    };
+  };
+
+  for (const button of ["Continue", "Create and publish"]) {
+    test(`a draft deleted after a failed save does not block "${button}"`, async ({ page }) => {
+      const api = await mockProductApi(page, failOnce("POST /product_1/offers"));
+      await page.goto(`${adminOrigin}/b/products/admin/new`);
+      await completeWizard(page, "Field guide PDF", "49.00");
+      const publish = page.getByRole("button", { name: "Create and publish" });
+      await publish.click();
+      await expect(page.getByRole("alert")).toHaveText("The database is busy.");
+      await expect(page.locator("#product-wizard-draft")).toBeVisible();
+
+      api.live = "";
+      api.calls.length = 0;
+      if (button === "Continue") {
+        await page.getByRole("button", { name: "Back" }).click();
+        await page.getByRole("button", { name: "Continue" }).click();
+        await expect(publish).toBeVisible();
+        await expect(page.getByRole("status")).toHaveText("The draft was deleted.");
+        await expect(page.locator("#product-wizard-draft")).toBeHidden();
+        await expect(page.getByRole("alert")).toHaveCount(0);
+        expect(api.calls).toEqual([]);
+      }
+      await publish.click();
+      await expect(page).toHaveURL(/\/admin\/products\/product_2\?created=active$/);
+      expect(api.calls.slice(0, 4)).toEqual([
+        "POST ",
+        "POST /product_2/offers",
+        "POST /product_2/offers/offer_1/publish",
+        "PATCH /product_2",
+      ]);
+    });
+  }
+
+  test("a draft deleted during a retry is replaced", async ({ page }) => {
+    const fail = failOnce("POST /product_1/offers");
+    const api = await mockProductApi(page, async (route, call) => {
+      if (await fail(route, call)) return true;
+      if (call !== "GET /product_1/offers") return false;
+      api.live = "";
+      await json(route, { error: "not_found", message: "Product not found" }, 404);
+      return true;
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    await completeWizard(page, "Field guide PDF", "49.00");
+    await page.getByRole("button", { name: "Create and publish" }).click();
+    await expect(page.getByRole("alert")).toHaveText("The database is busy.");
+    await page.getByRole("button", { name: "Create and publish" }).click();
+    await expect(page).toHaveURL(/\/admin\/products\/product_2\?created=active$/);
+  });
+
+  test("a finished save stays finished while the next page loads", async ({ page }) => {
+    let leaving = false;
+    const api = await mockProductApi(page, async (route) => {
+      if (route.request().resourceType() !== "document") return false;
+      // An answer with no page in it: the browser stays on the wizard.
+      await route.fulfill({ status: 204 });
+      leaving = true;
+      return true;
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    await completeWizard(page, "Field guide PDF", "49.00");
+    const publish = page.getByRole("button", { name: "Create and publish" });
+    await publish.click();
+    await expect.poll(() => leaving).toBe(true);
+    const made = [...api.calls];
+    for (const name of ["Create and publish", "Save draft", "Back"]) {
+      await expect(page.getByRole("button", { name })).toBeDisabled();
+    }
+    await expect(page.locator("#product-wizard-draft")).toBeHidden();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await publish.dispatchEvent("click");
+    expect(api.calls).toEqual(made);
+
+    // Restored by the browser's Back, it starts afresh instead of staying busy.
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+    await expect(page.locator('[data-wizard-step="1"]')).toBeVisible();
+    await expect(page.getByRole("button", { name: "Continue" })).toBeEnabled();
+  });
+
+  for (const [kind, lose, message] of [
+    ["lost", (route: Route) => route.abort("connectionreset"), "The server did not answer. Check your connection and try again."],
+    ["cut off", (route: Route) => route.fulfill({ status: 201, body: '{"id":' }), "Product creation returned no product ID."],
+  ] as const) test(`a create whose answer is ${kind} can be carried on with`, async ({ page }) => {
+    let lost = false;
+    const api = await mockProductApi(page, async (route, call) => {
+      if (lost || call !== "POST ") return false;
+      lost = true;
+      await lose(route);
+      return true;
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    await completeWizard(page, "Field guide PDF", "49.00");
+    await page.getByRole("button", { name: "Create and publish" }).click();
+    await expect(page.getByRole("alert")).toHaveText(message);
+    await page.getByRole("button", { name: "Create and publish" }).click();
+    const error = page.locator("#wizard-slug-error");
+    await expect(error).toContainText("already used by one of your drafts.");
+    await expect(error.getByRole("link", { name: "Open the draft" })).toHaveAttribute(
+      "href",
+      "/b/products/admin/products/product_1",
+    );
+    expect(api.calls).toEqual(["POST "]);
+
+    await error.getByRole("button", { name: "Continue with the draft you just created" }).click();
+    await expect(page.locator('[data-wizard-step="3"]')).toBeVisible();
+    await page.getByRole("button", { name: "Continue" }).click();
+    await expect(page.locator('[data-wizard-step="4"]')).toBeVisible();
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.getByRole("button", { name: "Create and publish" }).click();
+    await expect(page).toHaveURL(/\/admin\/products\/product_1\?created=active$/);
+    expect(api.made).toBe(1);
+  });
+
+  test("another draft's web address is linked, not taken over", async ({ page }) => {
+    const api = await mockProductApi(page);
+    api.live = "product_9";
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.getByLabel("Name").fill("Field guide PDF");
+    await page.getByRole("button", { name: "Continue" }).click();
+    const error = page.locator("#wizard-slug-error");
+    await expect(error.getByRole("link", { name: "Open the draft" })).toBeVisible();
+    await expect(error.getByRole("button")).toHaveCount(0);
   });
 
   test("subscription: create, checkout, out-of-order recovery and Billing Portal", async ({ page }) => {

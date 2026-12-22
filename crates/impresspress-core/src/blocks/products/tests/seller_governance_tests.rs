@@ -784,7 +784,7 @@ async fn admin_seller_policy_is_enforced_by_apis_and_reflected_in_the_wizard() {
     assert!(!html.contains("value=\"configurable_product\""));
     // Only the allowed currency can be picked.
     assert!(
-        html.contains("<option value=\"NZD\" selected>NZD — New Zealand Dollar</option></select>"),
+        html.contains("<option value=\"NZD\">NZD — New Zealand Dollar</option></select>"),
         "{html}"
     );
     assert!(!html.contains("<option value=\"USD\""), "{html}");

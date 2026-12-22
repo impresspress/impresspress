@@ -112,7 +112,11 @@ fn reject_unsettable_fields(data: &HashMap<String, serde_json::Value>) -> Result
 /// Bring a written `currency` into the one spelling every currency is
 /// stored and answered in: the upper-case ISO 4217 code
 /// [`money::normalize_currency`] returns, which offers, price previews and
-/// orders already carry. A value that is not a three-letter code is a 400.
+/// orders already carry. A value that is not a three-letter code is a 400,
+/// and so is one outside [`money::CURRENCY_OPTIONS`], unless it is what the
+/// updated row already holds: the edit form sends the currency with every
+/// save, and a row can hold an unsupported one (a data-snapshot import
+/// restores rows as they were exported).
 ///
 /// All four product create and update handlers run this on the caller's
 /// columns before the write, so a product created with `nzd` answers `NZD`
@@ -121,14 +125,24 @@ fn reject_unsettable_fields(data: &HashMap<String, serde_json::Value>) -> Result
 /// the data-snapshot import normalises a bundle's rows the same way, and
 /// migration 023 brought older rows into this spelling, so a duplicate
 /// copies a canonical value.
-fn canonical_currency(data: &mut HashMap<String, serde_json::Value>) -> Result<(), OutputStream> {
+async fn canonical_currency(
+    ctx: &dyn Context,
+    data: &mut HashMap<String, serde_json::Value>,
+    target: WriteTarget<'_>,
+) -> Result<(), OutputStream> {
     let Some(value) = data.get_mut("currency") else {
         return Ok(());
     };
     let Some(sent) = value.as_str() else {
         return Err(err_bad_request("currency must be a string"));
     };
-    *value = serde_json::Value::String(money::normalize_currency(sent).map_err(err_bad_request)?);
+    let currency = money::normalize_currency(sent).map_err(err_bad_request)?;
+    if let Err(message) = money::supported_currency(&currency) {
+        if !target.holds(ctx, "currency", &currency).await? {
+            return Err(err_bad_request(&message));
+        }
+    }
+    *value = serde_json::Value::String(currency);
     Ok(())
 }
 
@@ -327,14 +341,34 @@ async fn read_write_body<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&raw).map_err(|e| err_bad_request(&format!("Invalid body: {e}")))
 }
 
-/// The row a product write replaces, for [`refuse_new_invalid_slug`].
-enum SlugOwner<'a> {
-    /// A create: there is no stored slug.
+/// The row a product write replaces, for the rules that accept a value the
+/// row already holds: [`refuse_new_invalid_slug`] and [`canonical_currency`].
+enum WriteTarget<'a> {
+    /// A create: nothing is stored yet.
     New,
     /// An update of this row, already read by the handler.
     Row(&'a db::Record),
     /// An update of the row with this id, read only if it is needed.
     Id(&'a str),
+}
+
+impl WriteTarget<'_> {
+    /// Whether the row already holds `value` in the text column `column`.
+    async fn holds(
+        &self,
+        ctx: &dyn Context,
+        column: &str,
+        value: &str,
+    ) -> Result<bool, OutputStream> {
+        match self {
+            Self::New => Ok(false),
+            Self::Row(row) => Ok(row.str_field(column) == value),
+            Self::Id(id) => match repo::products::get(ctx, id).await {
+                Ok(row) => Ok(row.str_field(column) == value),
+                Err(e) => Err(crud::db_error(e, "Product not found", "Database error")),
+            },
+        }
+    }
 }
 
 /// Refuse a write that sets a slug outside the grammar
@@ -350,7 +384,7 @@ enum SlugOwner<'a> {
 async fn refuse_new_invalid_slug(
     ctx: &dyn Context,
     slug: Option<&str>,
-    owner: SlugOwner<'_>,
+    target: WriteTarget<'_>,
 ) -> Result<(), OutputStream> {
     let Some(slug) = slug else {
         return Ok(());
@@ -358,15 +392,7 @@ async fn refuse_new_invalid_slug(
     let Err(message) = check_product_slug(slug) else {
         return Ok(());
     };
-    let unchanged = match owner {
-        SlugOwner::New => false,
-        SlugOwner::Row(row) => row.str_field("slug") == slug,
-        SlugOwner::Id(id) => match repo::products::get(ctx, id).await {
-            Ok(row) => row.str_field("slug") == slug,
-            Err(e) => return Err(crud::db_error(e, "Product not found", "Database error")),
-        },
-    };
-    if unchanged {
+    if target.holds(ctx, "slug", slug).await? {
         Ok(())
     } else {
         Err(err_bad_request(&message))
@@ -468,12 +494,12 @@ pub(super) async fn handle_create_product(
         Err(response) => return response,
     };
     if let Err(response) =
-        refuse_new_invalid_slug(ctx, request.slug.as_deref(), SlugOwner::New).await
+        refuse_new_invalid_slug(ctx, request.slug.as_deref(), WriteTarget::New).await
     {
         return response;
     }
     let mut data = request.into_columns();
-    if let Err(response) = canonical_currency(&mut data) {
+    if let Err(response) = canonical_currency(ctx, &mut data, WriteTarget::New).await {
         return response;
     }
     stamp_created(&mut data);
@@ -516,13 +542,13 @@ pub(super) async fn handle_update_product(
         Err(response) => return response,
     };
     if let Err(response) =
-        refuse_new_invalid_slug(ctx, request.slug.as_deref(), SlugOwner::Id(id)).await
+        refuse_new_invalid_slug(ctx, request.slug.as_deref(), WriteTarget::Id(id)).await
     {
         return response;
     }
     let activates = request.status == Some(ProductStatus::Active);
     let mut data = request.into_columns();
-    if let Err(response) = canonical_currency(&mut data) {
+    if let Err(response) = canonical_currency(ctx, &mut data, WriteTarget::Id(id)).await {
         return response;
     }
     // Publishing stamps `published_at` in the same write, as the seller
@@ -774,28 +800,28 @@ async fn restore_slug_conflict(ctx: &dyn Context, id: &str) -> SlugProbe {
         deleted.str_field("owner_kind"),
         deleted.str_field("owner_id"),
     );
-    match slug_is_claimed(ctx, owner, &slug, None).await {
-        Ok(true) => SlugProbe::Claimed(slug),
-        Ok(false) => SlugProbe::Clear(slug),
+    match slug_holder(ctx, owner, &slug, None).await {
+        Ok(Some(_)) => SlugProbe::Claimed(slug),
+        Ok(None) => SlugProbe::Clear(slug),
         Err(_) => SlugProbe::Unknown,
     }
 }
 
-/// Whether a LIVE product of `owner` (`owner_kind`, `owner_id`) other than
-/// the one with the id `except` already holds the non-empty `slug`.
+/// The LIVE product of `owner` (`owner_kind`, `owner_id`), other than the one
+/// with the id `except`, that already holds the non-empty `slug`.
 ///
 /// Keyed on `(owner_kind, owner_id, slug)` because that is the unique index's
 /// own key.
 ///
-/// A read failure is returned, not folded into `Ok(false)`: "no collision"
+/// A read failure is returned, not folded into `Ok(None)`: "no collision"
 /// and "could not tell" are different answers, and only the caller knows what
 /// to do with the second one.
-pub(super) async fn slug_is_claimed(
+pub(super) async fn slug_holder(
     ctx: &dyn Context,
     (owner_kind, owner_id): (&str, &str),
     slug: &str,
     except: Option<&str>,
-) -> Result<bool, wafer_run::WaferError> {
+) -> Result<Option<db::Record>, wafer_run::WaferError> {
     let mut filters = vec![
         eq_filter("owner_kind", owner_kind),
         eq_filter("owner_id", owner_id),
@@ -808,10 +834,10 @@ pub(super) async fn slug_is_claimed(
             value: serde_json::Value::String(id.to_string()),
         });
     }
-    // `count` appends the live-only filter, so a second soft-deleted row
-    // sharing the slug is correctly not a collision. A count, not a row read:
-    // the question is only whether the key is taken.
-    Ok(repo::products::count(ctx, &filters).await? > 0)
+    // `list_page` appends the live-only filter, so a second soft-deleted row
+    // sharing the slug is correctly not a collision.
+    let page = repo::products::list_page(ctx, 1, 1, filters, None).await?;
+    Ok(page.records.into_iter().next())
 }
 
 fn eq_filter(field: &str, value: &str) -> Filter {
@@ -1059,7 +1085,7 @@ pub(super) async fn handle_user_create_product(
         Err(response) => return response,
     };
     if let Err(response) =
-        refuse_new_invalid_slug(ctx, request.slug.as_deref(), SlugOwner::New).await
+        refuse_new_invalid_slug(ctx, request.slug.as_deref(), WriteTarget::New).await
     {
         return response;
     }
@@ -1105,17 +1131,17 @@ pub(super) async fn handle_user_create_product(
             Ok(currency) => currency,
             Err(e) => return crud::db_error_internal(e, "Could not read the default currency"),
         };
-        // A malformed default is the operator's to fix, not the seller's: a
+        // An unusable default is the operator's to fix, not the seller's: a
         // 500 naming the setting rather than a 400 about a field they never
         // sent.
-        let currency = match money::normalize_currency(&currency) {
+        let currency = match money::supported_currency(&currency) {
             Ok(currency) => currency,
             Err(error) => {
                 return err_internal("The default product currency is misconfigured", error)
             }
         };
         data.insert("currency".to_string(), serde_json::json!(currency));
-    } else if let Err(response) = canonical_currency(&mut data) {
+    } else if let Err(response) = canonical_currency(ctx, &mut data, WriteTarget::New).await {
         return response;
     }
     stamp_created(&mut data);
@@ -1176,7 +1202,7 @@ pub(super) async fn handle_user_update_product(
         Err(response) => return response,
     };
     if let Err(response) =
-        refuse_new_invalid_slug(ctx, request.slug.as_deref(), SlugOwner::Row(&current)).await
+        refuse_new_invalid_slug(ctx, request.slug.as_deref(), WriteTarget::Row(&current)).await
     {
         return response;
     }
@@ -1186,7 +1212,7 @@ pub(super) async fn handle_user_update_product(
     // rather than dropping it silently.
     let requested_status = request.status;
     let mut data = request.into_columns();
-    if let Err(response) = canonical_currency(&mut data) {
+    if let Err(response) = canonical_currency(ctx, &mut data, WriteTarget::Row(&current)).await {
         return response;
     }
     if let Err(response) = seller_policy::validate_product_fields(ctx, &data).await {

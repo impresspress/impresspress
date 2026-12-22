@@ -39,9 +39,10 @@ pub fn normalize_currency(value: &str) -> Result<String, &'static str> {
     Ok(value.to_ascii_uppercase())
 }
 
-/// The currencies the pages offer, as `(code, label)`: the default-currency
-/// setting and the product wizard's Currency field both list these. The API
-/// accepts any code [`normalize_currency`] does.
+/// The currencies products and offers may be priced in, as `(code, label)`.
+/// The default-currency setting and the product wizard's Currency field list
+/// these, and [`supported_currency`] holds every product and offer write to
+/// them.
 pub(super) const CURRENCY_OPTIONS: &[(&str, &str)] = &[
     ("USD", "USD — US Dollar"),
     ("EUR", "EUR — Euro"),
@@ -64,6 +65,23 @@ pub(super) const CURRENCY_OPTIONS: &[(&str, &str)] = &[
     ("AED", "AED — UAE Dirham"),
     ("ZAR", "ZAR — South African Rand"),
 ];
+
+/// [`normalize_currency`], refusing a code outside [`CURRENCY_OPTIONS`].
+///
+/// For a currency being chosen. Stored orders, provider events and prices
+/// already published are read with [`normalize_currency`] alone: they stay
+/// readable whatever they were made in.
+pub(super) fn supported_currency(value: &str) -> Result<String, String> {
+    let currency = normalize_currency(value)?;
+    if CURRENCY_OPTIONS.iter().any(|(code, _)| *code == currency) {
+        return Ok(currency);
+    }
+    let codes: Vec<_> = CURRENCY_OPTIONS.iter().map(|(code, _)| *code).collect();
+    Err(format!(
+        "currency {currency} is not supported; use one of {}",
+        codes.join(", ")
+    ))
+}
 
 /// Return the number of decimal places used for charge amounts in a currency.
 ///

@@ -9,7 +9,7 @@ use wafer_run::{context::Context, InputStream, Message, OutputStream};
 
 use super::{
     offers::OfferAccess,
-    product::{slug_is_claimed, verify_group, verify_product_owner},
+    product::{slug_holder, verify_group, verify_product_owner},
     seller_policy,
 };
 use crate::{
@@ -18,12 +18,13 @@ use crate::{
         products::{
             contracts::{
                 check_product_slug, ProductCheckProblem, ProductCheckRequest, ProductCheckResponse,
+                ProductStatus,
             },
             money, offer_summary, repo,
         },
     },
     http::{err_bad_request, err_unauthenticated, ok_json},
-    util::RecordExt,
+    util::{wire_str, RecordExt},
 };
 
 pub(super) async fn handle(
@@ -75,33 +76,51 @@ async fn check(
                 row.str_field("owner_id").to_string(),
             )
         }
-        None if seller => {
-            seller_policy::ensure_product_capacity(ctx, user_id).await?;
-            ("user".to_string(), user_id.to_string())
-        }
+        None if seller => ("user".to_string(), user_id.to_string()),
         None => ("platform".to_string(), String::new()),
     };
 
     let mut problems = Vec::new();
-    let mut problem = |field: String, message: &str| {
+    let mut problem = |field: String, message: &str, draft_id: Option<String>| {
         problems.push(ProductCheckProblem {
             field,
             message: sentence(message),
+            draft_id,
         });
     };
 
     let slug = request.product.slug.as_deref().unwrap_or_default();
+    let mut own_draft = false;
     if let Err(message) = check_product_slug(slug) {
-        problem("product.slug".to_string(), &message);
-    } else if !slug.is_empty()
-        && slug_is_claimed(ctx, (&owner_kind, &owner_id), slug, product_id)
+        problem("product.slug".to_string(), &message, None);
+    } else if !slug.is_empty() {
+        let holder = slug_holder(ctx, (&owner_kind, &owner_id), slug, product_id)
             .await
-            .map_err(|e| crud::db_error_internal(e, "Database error"))?
-    {
-        problem(
-            "product.slug".to_string(),
-            &crud::TakenKey::new("product", "web address", slug).conflict_message(),
-        );
+            .map_err(|e| crud::db_error_internal(e, "Database error"))?;
+        if let Some(holder) = holder {
+            // Only the caller's own draft is named: it may be one they do not
+            // know about, left by a create whose answer never arrived.
+            own_draft = holder.str_field("created_by") == user_id
+                && holder.str_field("status") == wire_str(&ProductStatus::Draft);
+            if own_draft {
+                problem(
+                    "product.slug".to_string(),
+                    "that web address is already used by one of your drafts",
+                    Some(holder.id),
+                );
+            } else {
+                problem(
+                    "product.slug".to_string(),
+                    &crud::TakenKey::new("product", "web address", slug).conflict_message(),
+                    None,
+                );
+            }
+        }
+    }
+    // A draft the caller may carry on with is part of what fills the
+    // catalog, so its problem is answered before a full one is.
+    if seller && product_id.is_none() && !own_draft {
+        seller_policy::ensure_product_capacity(ctx, user_id).await?;
     }
 
     let mut product_currency_refused = false;
@@ -115,7 +134,7 @@ async fn check(
     {
         if let Some(message) = currency_refusal(ctx, currency, seller).await? {
             product_currency_refused = true;
-            problem("product.currency".to_string(), message);
+            problem("product.currency".to_string(), &message, None);
         }
     }
     if seller {
@@ -130,18 +149,20 @@ async fn check(
     let mut review = None;
     if let Some(definition) = &request.offer {
         match repo::offers::check_definition(definition) {
+            // One field sets both currencies in the wizard; do not say the
+            // same thing twice.
+            Err(error)
+                if product_currency_refused && error.field.as_deref() == Some("currency") => {}
             Err(error) => {
                 let field = match &error.field {
                     Some(field) => format!("offer.{field}"),
                     None => "offer".to_string(),
                 };
-                problem(field, &error.message);
+                problem(field, &error.message, None);
             }
             Ok(offer) => match currency_refusal(ctx, &offer.currency, seller).await? {
-                // One field sets both currencies in the wizard; do not say
-                // the same thing twice.
                 Some(_) if product_currency_refused => {}
-                Some(message) => problem("offer.currency".to_string(), message),
+                Some(message) => problem("offer.currency".to_string(), &message, None),
                 None => review = Some(offer_summary::review(&offer)),
             },
         }
@@ -153,12 +174,15 @@ async fn currency_refusal(
     ctx: &dyn Context,
     currency: &str,
     seller: bool,
-) -> Result<Option<&'static str>, OutputStream> {
-    if seller {
-        seller_policy::currency_refusal(ctx, currency).await
-    } else {
-        Ok(money::normalize_currency(currency).err())
+) -> Result<Option<String>, OutputStream> {
+    if let Err(message) = money::supported_currency(currency) {
+        return Ok(Some(message));
     }
+    if !seller {
+        return Ok(None);
+    }
+    let refusal = seller_policy::currency_refusal(ctx, currency).await?;
+    Ok(refusal.map(str::to_string))
 }
 
 /// A rule's message as a sentence to show beside a field: "must be a whole

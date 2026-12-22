@@ -10,7 +10,10 @@ var productWizardDirty=false;
 var productWizardReview=null;
 // The draft an unfinished save already created, and the offer definition last
 // saved to it. A retry carries on with that draft instead of making another.
-var productWizardDraft={productId:'',definition:''};
+// `unanswered` is set when a create got no usable answer, so the server may
+// hold a draft whose id never arrived.
+var productWizardDraft=productWizardNoDraft();
+function productWizardNoDraft(){return {productId:'',definition:'',unanswered:false}}
 
 function wizardById(id){return document.getElementById(id)}
 function productWizardTemplate(){
@@ -100,18 +103,52 @@ function productWizardShowStep(step,scrollToStep){
 async function productWizardCheckStep(step){
   productWizardClearErrors(wizardById('product-wizard-form'));
   try{
-    var product=productWizardProduct(),body={product:product};
+    var body={product:productWizardProduct()};
     if(step>=3)body.offer=step===3?productWizardPricing():buildProductWizardOffer();
-    if(productWizardDraft.productId)body.product_id=productWizardDraft.productId;
-    var checked=await productWizardRequest(window.__productWizardConfig.check_url,'POST',body);
+    var checked=await productWizardCheck(body);
     // A later step's field is not up for judgement yet.
     var problem=checked.problems.find(function(problem){
       var field=productWizardFieldFor(problem.field);
       return !field||Number(field.closest('[data-wizard-step]').dataset.wizardStep)<=step;
     });
-    if(problem){productWizardShowError(problem.message,productWizardFieldFor(problem.field));return false}
+    if(problem){
+      productWizardShowError(problem.message,productWizardFieldFor(problem.field));
+      if(problem.draft_id)productWizardOfferDraft(problem.draft_id);
+      return false;
+    }
     productWizardReview=checked.review;return true;
   }catch(error){productWizardShowError(error.message,error.focus);return false}
+}
+// Ask about `body`, as an update of the draft an earlier save left. When that
+// draft has been deleted since, it is forgotten and `body` is a new product.
+async function productWizardCheck(body){
+  var ask=function(id){return productWizardRequest(window.__productWizardConfig.check_url,'POST',id?Object.assign({product_id:id},body):body)};
+  if(!productWizardDraft.productId)return ask();
+  try{return await ask(productWizardDraft.productId)}
+  catch(error){
+    if(error.status!==404)throw error;
+    productWizardDraft=productWizardNoDraft();productWizardShowDraft();
+    wizardById('product-wizard-draft-gone').hidden=false;
+    return ask();
+  }
+}
+// The web address belongs to one of the user's own drafts: link to it beside
+// the error. When a create here went unanswered it is probably the draft that
+// create made, so the user may also carry on with it; the choice is theirs,
+// since a draft made elsewhere looks the same.
+function productWizardOfferDraft(id){
+  var text=wizardById('wizard-slug-error'),link=document.createElement('a');
+  link.href=window.__productWizardConfig.detail_base_url+encodeURIComponent(id);link.target='_blank';link.rel='noopener';link.textContent='Open the draft';
+  text.append(' ',link);
+  if(!productWizardDraft.unanswered)return;
+  var resume=document.createElement('button');
+  resume.type='button';resume.className='btn btn--secondary btn--sm';resume.dataset.action='pw-continue-draft';resume.dataset.draftId=id;resume.textContent='Continue with the draft you just created';
+  text.append(' ',resume);
+}
+function productWizardContinueDraft(id){
+  if(productWizardBusy)return;
+  productWizardDraft={productId:id,definition:'',unanswered:false};
+  productWizardShowDraft();return productWizardNext();
 }
 // The field a member of the check request came from, or undefined.
 function productWizardFieldFor(path){
@@ -435,7 +472,10 @@ function renderProductWizardReview(){
   target.append(line('h4',wizardById('wizard-name').value.trim()),line('p',review.terms,'text-muted text-sm'),rows,line('p',review.checkout,'text-muted text-sm'));
 }
 async function productWizardRequest(path,method,body){
-  var response=await fetch(path,{method:method,credentials:'same-origin',headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});var data={};try{data=await response.json()}catch(_){}
+  var response;
+  try{response=await fetch(path,{method:method,credentials:'same-origin',headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)})}
+  catch(_){throw new Error('The server did not answer. Check your connection and try again.')}
+  var data={};try{data=await response.json()}catch(_){}
   if(!response.ok)throw Object.assign(new Error(data.message||data.error||'The server rejected the product configuration.'),{status:response.status});return data;
 }
 // Save the offer to the draft product, whatever an earlier attempt left
@@ -451,40 +491,59 @@ async function productWizardSaveOffer(offers,offer,resumed){
   if(!managed.offer||!managed.offer.id)throw new Error('Pricing creation returned no offer ID.');
   productWizardDraft.definition=definition;return managed.offer.id;
 }
+// Write the product, its offer and, for "publish", their publication.
+// Returns the address of the page to end on.
+async function productWizardSave(intent){
+  var config=window.__productWizardConfig,product=productWizardProduct(),offer=buildProductWizardOffer(),resumed=productWizardDraft.productId!=='';
+  if(resumed)await productWizardRequest(config.product_collection+'/'+encodeURIComponent(productWizardDraft.productId),'PATCH',product);
+  else{
+    var created;
+    try{
+      created=await productWizardRequest(config.product_collection,'POST',product);
+      if(!created.id)throw new Error('Product creation returned no product ID.');
+    }catch(error){productWizardDraft.unanswered=!error.status||error.status>=500;throw error}
+    productWizardDraft.productId=created.id;productWizardDraft.unanswered=false;
+  }
+  var productUrl=config.product_collection+'/'+encodeURIComponent(productWizardDraft.productId),outcome='draft';
+  var offerId=await productWizardSaveOffer(productUrl+'/offers',offer,resumed);
+  if(intent==='publish'){
+    // Publishing an offer that is already published changes nothing.
+    await productWizardRequest(productUrl+'/offers/'+encodeURIComponent(offerId)+'/publish','POST',{});
+    outcome=(await productWizardRequest(productUrl,'PATCH',{status:'active'})).status;
+  }
+  return config.detail_base_url+encodeURIComponent(productWizardDraft.productId)+'?created='+encodeURIComponent(outcome);
+}
 async function submitProductWizard(intent){
   if(productWizardBusy)return;
   productWizardSetBusy(true);
+  var destination='';
   try{
     // Everything is checked again before anything is written, so a value the
     // server refuses never leaves a draft behind.
-    if(!(await productWizardCheckStep(5)))return;
-    var config=window.__productWizardConfig,product=productWizardProduct(),offer=buildProductWizardOffer(),resumed=productWizardDraft.productId!=='';
-    if(resumed)await productWizardRequest(config.product_collection+'/'+encodeURIComponent(productWizardDraft.productId),'PATCH',product);
-    else{
-      var created=await productWizardRequest(config.product_collection,'POST',product);
-      if(!created.id)throw new Error('Product creation returned no product ID.');
-      productWizardDraft.productId=created.id;
+    if(await productWizardCheckStep(5)){
+      try{destination=await productWizardSave(intent)}
+      catch(error){
+        if(error.status!==404)throw error;
+        // Something was deleted under the save. The check finds out whether
+        // it was the draft; the save then runs once more on what is left.
+        if(await productWizardCheckStep(5))destination=await productWizardSave(intent);
+      }
     }
-    var productUrl=config.product_collection+'/'+encodeURIComponent(productWizardDraft.productId),outcome='draft';
-    var offerId=await productWizardSaveOffer(productUrl+'/offers',offer,resumed);
-    if(intent==='publish'){
-      // Publishing an offer that is already published changes nothing.
-      await productWizardRequest(productUrl+'/offers/'+encodeURIComponent(offerId)+'/publish','POST',{});
-      outcome=(await productWizardRequest(productUrl,'PATCH',{status:'active'})).status;
-    }
-    productWizardDirty=false;
-    window.location.assign(config.detail_base_url+encodeURIComponent(productWizardDraft.productId)+'?created='+encodeURIComponent(outcome));
   }catch(error){
-    // The draft was deleted meanwhile: the next attempt makes a new one.
-    if(error.status===404)productWizardDraft={productId:'',definition:''};
+    productWizardShowDraft();
     productWizardShowError(error.message||'Product setup failed.',error.focus);
-  }finally{productWizardSetBusy(false);productWizardShowDraft()}
+  }
+  if(!destination){productWizardSetBusy(false);return}
+  // Saved: the page stays busy until the browser has left it.
+  productWizardDirty=false;
+  window.location.assign(destination);
 }
 // Once a save has got as far as a draft, the page links to it until the
 // wizard is finished.
 function productWizardShowDraft(){
   var notice=wizardById('product-wizard-draft'),id=productWizardDraft.productId;
   notice.hidden=!id;
+  if(id)wizardById('product-wizard-draft-gone').hidden=true;
   if(id)notice.querySelector('a').href=window.__productWizardConfig.detail_base_url+encodeURIComponent(id);
 }
 // The product page the wizard ends on says what happened, once: `created` is
@@ -519,6 +578,7 @@ function initProductWizard(){productWizardTemplateChanged();productWizardShippin
     if(!el)return;
     var action=el.getAttribute('data-action');
     if(action==='pw-add-variable')addWizardVariable();
+    else if(action==='pw-continue-draft')productWizardContinueDraft(el.dataset.draftId);
     else if(action==='pw-add-component')addWizardComponent();
     else if(action==='pw-remove-row'){productWizardDirty=true;el.closest('.offer-row').remove()}
     else if(action==='pw-previous')productWizardPrevious();
@@ -530,6 +590,10 @@ function initProductWizard(){productWizardTemplateChanged();productWizardShippin
   document.addEventListener('keydown',function(e){
     if(e.key!=='Enter'||e.isComposing||!(e.target instanceof HTMLInputElement)||!e.target.closest('#product-wizard-form'))return;
     e.preventDefault();productWizardNext();
+  });
+  // Back to a wizard that finished, restored as it was left: start afresh.
+  window.addEventListener('pageshow',function(e){
+    if(e.persisted&&window.__productWizardConfig&&productWizardBusy)window.location.reload();
   });
   document.addEventListener('input',function(e){
     if(e.target instanceof Element&&e.target.closest('#product-wizard-form'))productWizardEdited(e.target);
