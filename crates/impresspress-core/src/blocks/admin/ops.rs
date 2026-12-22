@@ -673,7 +673,12 @@ pub(super) enum VariableRefusal {
     /// A variable with this key is already stored: a 409.
     KeyTaken(String),
     /// The value is refused for this key: a 400.
-    Value(String),
+    Value {
+        /// The whole sentence, naming the key: what the API answers.
+        message: String,
+        /// What a form says under Value, beside the field holding the key.
+        field_message: String,
+    },
     /// The key may not be un-marked as sensitive: a 400.
     Flag(String),
     /// A failure the request cannot fix (the database could not be read or
@@ -693,8 +698,16 @@ impl VariableRefusal {
         TakenKey::new("variable", "key", key)
     }
 
-    /// The field this refusal is about and the sentence to show under it —
-    /// the same sentence the API's 400 or 409 carries. `None` for a failure
+    /// A refused value whose one sentence serves the API and the form alike.
+    fn value(message: String) -> Self {
+        Self::Value {
+            field_message: message.clone(),
+            message,
+        }
+    }
+
+    /// The field this refusal is about and the sentence to show under it: the
+    /// API's own for a key, the `field_message` for a value. `None` for a failure
     /// no field caused, and for [`Self::Flag`]: the edit form locks the control
     /// for a key that must stay sensitive, so only a request that skipped the
     /// form meets that one.
@@ -702,7 +715,9 @@ impl VariableRefusal {
         match self {
             Self::Key(message) => Some((VariableField::Key, message.clone())),
             Self::KeyTaken(key) => Some((VariableField::Key, Self::taken(key).conflict_message())),
-            Self::Value(message) => Some((VariableField::Value, message.clone())),
+            Self::Value { field_message, .. } => {
+                Some((VariableField::Value, field_message.clone()))
+            }
             Self::Flag(_) | Self::Failed(_) => None,
         }
     }
@@ -710,7 +725,7 @@ impl VariableRefusal {
     /// The refusal as the API answers it.
     pub(super) fn into_response(self) -> OutputStream {
         match self {
-            Self::Key(message) | Self::Value(message) | Self::Flag(message) => {
+            Self::Key(message) | Self::Value { message, .. } | Self::Flag(message) => {
                 err_bad_request(&message)
             }
             Self::KeyTaken(key) => Self::taken(&key).conflict(),
@@ -1109,14 +1124,14 @@ pub(super) async fn create_variable(
         && !is_clearable_provisioning_credential(ctx, key).await
         && is_sensitive_key(key, 0)
     {
-        return Err(VariableRefusal::Value(format!(
+        return Err(VariableRefusal::value(format!(
             "Cannot create {key} with an empty value"
         )));
     }
 
     // The per-key value rule (URL/SSRF, bounded lifetimes) on both surfaces.
     if let Err(e) = validate_config_value(key, value) {
-        return Err(VariableRefusal::Value(format!(
+        return Err(VariableRefusal::value(format!(
             "Invalid value for {key}: {e}"
         )));
     }
@@ -1235,7 +1250,7 @@ pub(super) async fn update_variable(
                 .await
                 .map_err(VariableRefusal::Failed)?;
             if is_masked_submission(key, stored_flag, value) {
-                return Err(VariableRefusal::Value(format!(
+                return Err(VariableRefusal::value(format!(
                     "{MASKED_VALUE} is the mask {key} reads back as, not its value: storing \
                      it would destroy the secret. Send the real value to change it, or leave \
                      the value out of the request to keep the stored one."
@@ -1290,15 +1305,16 @@ pub(super) async fn update_variable(
                     .map_err(VariableRefusal::Failed)?,
             )
         {
-            return Err(VariableRefusal::Value(format!(
+            return Err(VariableRefusal::value(format!(
                 "Cannot set {key} to an empty value"
             )));
         }
         // The per-key value rule (URL/SSRF, bounded lifetimes) on both surfaces.
         if let Err(e) = validate_config_value(key, value) {
-            return Err(VariableRefusal::Value(format!(
-                "Invalid value for {key}: {e}"
-            )));
+            return Err(VariableRefusal::Value {
+                message: format!("Invalid value for {key}: {e}"),
+                field_message: format!("Not saved: {e}"),
+            });
         }
     } else if variables::get_by_key(ctx, key)
         .await
@@ -1319,9 +1335,10 @@ pub(super) async fn update_variable(
         // other fields of a variable that exists" and "bring a variable into
         // existence" are different requests, and only the second needs a value
         // — so the second is the one that has to supply it.
-        return Err(VariableRefusal::Value(format!(
-            "{key} has no stored value yet, so a value is required to save it."
-        )));
+        return Err(VariableRefusal::Value {
+            message: format!("{key} has no stored value yet, so a value is required to save it."),
+            field_message: "Enter a value: this variable has none stored yet.".to_string(),
+        });
     }
 
     // A PUT to a not-yet-present key takes `upsert_by_key`'s create branch,

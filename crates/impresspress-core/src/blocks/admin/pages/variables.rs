@@ -16,7 +16,7 @@ use crate::{
         components::{self, Badge, BadgeVariant},
         icons,
     },
-    util::{parse_form_body, url_path_encode, urlencode},
+    util::{parse_form_body, url_path_encode},
 };
 
 /// The Variables page.
@@ -28,8 +28,16 @@ const SEARCH_PARAM: &str = "search";
 /// The Variables page searched for `search`: where a page that shows a
 /// variable's value sends an admin to change it. The page opens the groups
 /// that hold a match and hides every other row ([`VAR_FILTER_JS`]).
+///
+/// Its callers are the LLM and Tickets settings pages, so it is compiled with
+/// either block; a page of another optional block that links here adds its
+/// feature to this list, the re-export's in `admin/mod.rs` and the link tests'.
+#[cfg(any(feature = "block-llm", feature = "block-tickets"))]
 pub(crate) fn variables_search_href(search: &str) -> String {
-    format!("{VARIABLES_PATH}?{SEARCH_PARAM}={}", urlencode(search))
+    format!(
+        "{VARIABLES_PATH}?{SEARCH_PARAM}={}",
+        crate::util::urlencode(search)
+    )
 }
 
 /// Render JUST the variables settings body. The parent `settings_page`
@@ -1120,11 +1128,13 @@ pub async fn handle_edit_variable_form(ctx: &dyn Context, msg: &Message) -> Outp
 }
 
 /// What the Edit variable form holds: the variable as stored when it opens,
-/// and what the operator submitted, plus the refusal, when
-/// [`handle_update_variable`] answers with the form again.
+/// and what the operator submitted (a masked value excepted), plus the
+/// refusal, when [`handle_update_variable`] answers with the form again.
 struct EditVarForm<'a> {
     key: &'a str,
     var: &'a KnownVar,
+    /// What an unmasked value field holds. A masked one is `""`: neither the
+    /// stored secret nor a refused one is written into the page (SEC-060).
     value: &'a str,
     description: &'a str,
     sensitive: bool,
@@ -1180,9 +1190,9 @@ fn edit_variable_form(form: &EditVarForm<'_>) -> Markup {
             div .form-group {
                 label .form-label for="edit-value" { "Value" }
                 @if var.is_masked(key) {
-                    // Blank unless the operator typed the value it holds
-                    // ([`EditVarForm::value`]); the placeholder says whether
-                    // one is stored. The toggle shows what is being typed.
+                    // Always blank, on open and after a refused save; the
+                    // placeholder says whether a value is stored. The toggle
+                    // shows what is being typed.
                     div .value-reveal-wrapper {
                         input .form-input #edit-value
                             type="password"
@@ -1332,15 +1342,20 @@ pub async fn handle_update_variable(
     };
     if let Err(refusal) = ops::update_variable(ctx, msg, var_key, update).await {
         // From the modal, a refused value is the form again with the sentence
-        // under Value and what was typed still in it. Only what this request
-        // itself carried is echoed, never the stored value. Anything else gets
-        // the status the JSON API answers.
+        // under Value. An unmasked field keeps what was typed. A masked one
+        // comes back blank, as it first opened: SEC-060 covers a secret just
+        // typed as much as a stored one. Anything else gets the status the
+        // JSON API answers.
         return match refusal.field_error() {
             Some((ops::VariableField::Value, message)) if ui::is_htmx(msg) => {
                 let form = edit_variable_form(&EditVarForm {
                     key: var_key,
                     var: &var,
-                    value: value.unwrap_or_default(),
+                    value: if var.is_masked(var_key) {
+                        ""
+                    } else {
+                        value.unwrap_or_default()
+                    },
                     description: description.unwrap_or_else(|| var.description()),
                     sensitive: sensitive.unwrap_or_else(|| var.is_masked(var_key)),
                     error: Some(&message),
@@ -3197,10 +3212,44 @@ mod unset_variable_tests {
         let ctx = full_ctx().await;
         let html =
             assert_value_refused(&ctx, LOGO_URL, "value=not-a-url&sensitive=1", "not-a-url").await;
-        assert!(html.contains("invalid URL"), "{html}");
+        assert!(
+            html.contains(">Not saved: invalid URL: relative URL without a base<"),
+            "the reason alone, beside the key's own field: {html}"
+        );
         assert!(
             html.contains(r#"name="sensitive" value="1" checked"#),
             "the box stays as it was submitted: {html}"
+        );
+    }
+
+    /// SEC-060: a refused secret is no more written back into the page than a
+    /// stored one. The field returns as it opened, with the reason under it.
+    #[tokio::test]
+    async fn a_refused_secret_is_not_in_the_response() {
+        let ctx = full_ctx().await;
+        const KEY: &str = fixture_keys::WEBHOOK_URL;
+        ctx.store_variable(KEY, "https://example.com/stored-token", true)
+            .await;
+        let buf =
+            collect_or_panic(save(&ctx, KEY, "value=typed-secret-token&sensitive=1").await).await;
+        let html = String::from_utf8(buf.body).expect("utf-8");
+        assert!(
+            html.contains(r#"id="edit-value-error" role="alert""#),
+            "{html}"
+        );
+        assert!(!html.contains("typed-secret-token"), "{html}");
+        assert!(!html.contains("stored-token"), "{html}");
+        assert!(
+            html.contains(r#"type="password" name="value" value="" placeholder="******** (set)""#),
+            "{html}"
+        );
+        assert_eq!(
+            variables::get_by_key(&ctx, KEY)
+                .await
+                .expect("read")
+                .expect("stored")
+                .value,
+            "https://example.com/stored-token"
         );
     }
 
@@ -3233,6 +3282,7 @@ mod unset_variable_tests {
     /// Follow `href`, a [`variables_search_href`] another page links to, and
     /// check the page opens searched for it with a row for each of `keys`
     /// among the matches.
+    #[cfg(any(feature = "block-llm", feature = "block-tickets"))]
     async fn assert_search_link_lists(href: &str, keys: &[&str]) {
         let (path, query) = href.split_once('?').expect("a searched link");
         assert_eq!(path, VARIABLES_PATH);
@@ -3260,6 +3310,7 @@ mod unset_variable_tests {
         }
     }
 
+    #[cfg(any(feature = "block-llm", feature = "block-tickets"))]
     fn edit_in_variables_href(html: &str) -> String {
         html.split("<a ")
             .find(|tag| tag.contains(">Edit in variables</a>"))
