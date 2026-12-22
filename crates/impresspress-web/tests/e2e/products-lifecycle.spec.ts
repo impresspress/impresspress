@@ -75,14 +75,14 @@ function wizardHtml(
       <p id="product-wizard-error" role="alert" aria-live="assertive" hidden></p>
       <p id="product-wizard-draft" hidden>The product was saved. <a>open the product</a></p>
       <p id="product-wizard-draft-gone" role="status" hidden>The draft was deleted.</p>
-      <section class="card" data-wizard-step="1"><fieldset><legend>Choose a template</legend>${radio("simple_product", "Simple product")}${radio("simple_subscription", "Simple subscription")}${radio("configurable_subscription", "Configurable subscription")}</fieldset></section>
-      <section class="card" data-wizard-step="2" hidden><div class="grid">
+      <section class="card" data-wizard-step="1"><h2>What are you selling?</h2><fieldset><legend>Choose a template</legend>${radio("simple_product", "Simple product")}${radio("simple_subscription", "Simple subscription")}${radio("configurable_subscription", "Configurable subscription")}</fieldset></section>
+      <section class="card" data-wizard-step="2" hidden><h2>Product details</h2><div class="grid">
         <div class="form-group"><label for="wizard-name">Name</label><input id="wizard-name" required></div>
         <div class="form-group"><label for="wizard-slug">Web address</label><input id="wizard-slug" maxlength="160" pattern="[a-z0-9]+(?:-[a-z0-9]+)*"></div>
         <div class="form-group"><label for="wizard-image">Image URL</label><input id="wizard-image" type="url"></div>
         <div class="form-group"><label for="wizard-fulfillment">Fulfillment</label><select id="wizard-fulfillment"><option value="download">Digital download</option><option value="entitlement">Access entitlement</option></select></div>
       </div><div class="form-group"><label for="wizard-description">Description</label><textarea id="wizard-description"></textarea></div><div class="form-group"><label for="wizard-tags">Tags</label><input id="wizard-tags"></div></section>
-      <section class="card" data-wizard-step="3" hidden><div class="grid">
+      <section class="card" data-wizard-step="3" hidden><h2>Pricing</h2><div class="grid">
         <div class="form-group"><label for="wizard-currency">Currency</label><input id="wizard-currency" value="NZD"></div>
         <div class="form-group" data-simple-pricing><label for="wizard-price">Price</label><input id="wizard-price" value="0.00"></div>
         <div class="form-group"><label for="wizard-tax-behavior">Tax behavior</label><select id="wizard-tax-behavior"><option value="exclusive">Tax exclusive</option></select></div>
@@ -91,7 +91,7 @@ function wizardHtml(
         <div class="form-group" data-subscription-field><label for="wizard-interval">Interval</label><select id="wizard-interval" data-action="pw-interval-changed" data-count-field="wizard-interval-count"><option value="month" data-max-count="36">Monthly</option><option value="year" data-max-count="3">Yearly</option><option value="week" data-max-count="156">Weekly</option><option value="day" data-max-count="1095">Daily</option></select></div>
         <div class="form-group" data-subscription-field><label for="wizard-interval-count">Every</label><input id="wizard-interval-count" value="1" type="number" min="1" max="36"></div>
       </div><div id="wizard-advanced-pricing" hidden><div id="wizard-variables"></div><div id="wizard-components"></div></div></section>
-      <section class="card" data-wizard-step="4" hidden><div class="grid">
+      <section class="card" data-wizard-step="4" hidden><h2>Checkout</h2><div class="grid">
         <label><input id="wizard-promotions" type="checkbox"> Allow promotions</label><label><input id="wizard-automatic-tax" type="checkbox"> Automatic tax</label>
         <label><input id="wizard-billing-address" type="checkbox"> Billing address</label><label><input id="wizard-shipping-address" type="checkbox" data-action="pw-shipping-changed"> Shipping address</label>
         <label data-one-time-field><input id="wizard-create-customer" type="checkbox"> Create customer</label><label><input id="wizard-terms" type="checkbox"> Terms consent</label>
@@ -1241,6 +1241,42 @@ test.describe("products complete browser lifecycles", () => {
     await next.click();
     await expect(page.locator('[data-wizard-step="5"]')).toBeVisible();
     expect(asked.at(-1).offer).toMatchObject({ interval_count: 3, checkout: { trial_days: 10 } });
+  });
+
+  test("moving to another step puts the focus on its heading", async ({ page }) => {
+    let down = false;
+    await page.route(`${adminOrigin}/**`, (route) => {
+      if (route.request().resourceType() === "document") {
+        return route.fulfill({ status: 200, contentType: "text/html", body: wizardHtml("simple_product") });
+      }
+      return down ? route.abort("connectionreset") : json(route, accepted);
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    const next = page.getByRole("button", { name: "Continue" });
+    const arrived = async (step: number, first: string) => {
+      const heading = page.locator(`[data-wizard-step="${step}"] h2`);
+      await expect(heading).toBeFocused();
+      await expect(next).toBeEnabled();
+      await page.keyboard.press("Tab");
+      await expect(page.locator(first)).toBeFocused();
+    };
+    await expect(page.locator("body")).toBeFocused();
+    await next.click();
+    await arrived(2, "#wizard-name");
+    await page.locator("#wizard-name").fill("Field guide PDF");
+    await page.locator("#wizard-name").press("Enter");
+    await arrived(3, "#wizard-currency");
+    await page.locator("#wizard-price").fill("49.00");
+    await next.click();
+    await arrived(4, "#wizard-promotions");
+    await page.getByRole("button", { name: "Back" }).click();
+    await arrived(3, "#wizard-currency");
+
+    // Nothing to move to: the button that asked keeps the focus.
+    down = true;
+    await next.click();
+    await expect(page.locator("#product-wizard-error")).toContainText("The server did not answer");
+    await expect(next).toBeFocused();
   });
 
   test("Enter in a one-line field does what Continue does", async ({ page }) => {

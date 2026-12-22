@@ -3,6 +3,8 @@ var productWizardVariableIndex=0;
 var productWizardComponentIndex=0;
 // Set while a check or a save is on its way: the buttons are off.
 var productWizardBusy=false;
+// The button that had the keyboard focus when they were turned off.
+var productWizardPressed=null;
 // Set once a save is complete and the browser is on its way to the next page.
 var productWizardFinished=false;
 // Whether leaving the page would lose something typed.
@@ -37,13 +39,10 @@ function wizardFieldText(field){var text=field.value.trim();if(text!==field.valu
 // when it is about no one field.
 function productWizardShowError(message,field){
   var step=field&&field.closest('[data-wizard-step]');
-  if(step&&Number(step.dataset.wizardStep)!==productWizardStep)productWizardShowStep(Number(step.dataset.wizardStep));
+  if(step){productWizardShowStep(Number(step.dataset.wizardStep),{field:field,message:message});return}
   productWizardClearErrors(wizardById('product-wizard-form'));
-  if(!step){
-    var error=wizardById('product-wizard-error');
-    error.textContent=message;error.hidden=false;error.scrollIntoView({block:'center'});return;
-  }
-  wizardFieldError(field,message);
+  var error=wizardById('product-wizard-error');
+  error.textContent=message;error.hidden=false;error.scrollIntoView({block:'center'});
 }
 // Show `message` under `field` and go there, opening the closed sections it
 // is in: a field in one cannot take focus.
@@ -98,7 +97,16 @@ function productWizardSeedTemplateRows(){
 }
 // A template has been picked: by the author, or by the page for a new product.
 function productWizardTemplatePicked(){productWizardShowTemplateFields();productWizardSeedTemplateRows()}
-function productWizardShowStep(step,scrollToStep){
+// Show `step` and put the keyboard focus on it: at the field of `refusal`
+// (`field`, `message`) when that is why it is shown, else on its heading, from
+// where Tab enters its first control.
+function productWizardShowStep(step,refusal){
+  productWizardDisplayStep(step);
+  if(refusal){wizardFieldError(refusal.field,refusal.message);return}
+  var heading=document.querySelector('[data-wizard-step="'+productWizardStep+'"] h2');
+  heading.tabIndex=-1;heading.focus({preventScroll:true});heading.closest('[data-wizard-step]').scrollIntoView({block:'start'});
+}
+function productWizardDisplayStep(step){
   productWizardStep=Math.max(1,Math.min(5,step));
   document.querySelectorAll('[data-wizard-step]').forEach(function(el){el.hidden=Number(el.dataset.wizardStep)!==productWizardStep});
   // The current step is `aria-current="step"`; a finished one shows its
@@ -119,8 +127,6 @@ function productWizardShowStep(step,scrollToStep){
   wizardById('wizard-publish').hidden=productWizardStep!==5;
   if(productWizardStep===5)renderProductWizardReview();
   productWizardClearErrors(wizardById('product-wizard-form'));
-  var current=document.querySelector('[data-wizard-step="'+productWizardStep+'"]');
-  if(current&&scrollToStep!==false)current.scrollIntoView({block:'start'});
 }
 // Ask the server whether it would accept everything up to `step`, and show the
 // first refusal at its field. The browser only refuses what it cannot turn
@@ -202,9 +208,15 @@ function wizardRowFieldFor(path){
   if(parts[4]==='condition'&&row.querySelector('[data-component-condition]').value==='advanced_preserved')member='component-condition';
   return member&&row.querySelector('[data-'+member+']');
 }
+// Turn the wizard's buttons off while the server is asked, and on again. A
+// button loses the keyboard focus when it is turned off, so it gets it back
+// unless something else has taken it since.
 function productWizardSetBusy(busy){
+  var buttons=['wizard-previous','wizard-next','wizard-save-draft','wizard-publish'].map(wizardById);
+  if(busy)productWizardPressed=buttons.find(function(button){return button===document.activeElement})||null;
   productWizardBusy=busy;
-  ['wizard-previous','wizard-next','wizard-save-draft','wizard-publish'].forEach(function(id){wizardById(id).disabled=busy});
+  buttons.forEach(function(button){button.disabled=busy});
+  if(!busy&&productWizardPressed&&!productWizardPressed.hidden&&document.activeElement===document.body)productWizardPressed.focus({preventScroll:true});
 }
 async function productWizardNext(){
   if(productWizardBusy||productWizardStep===5)return;
@@ -687,7 +699,7 @@ function productWizardDeriveFromFields(){
   document.querySelectorAll('select[data-count-field]').forEach(wizardIntervalChanged);
   if(window.__productWizardConfig){productWizardShowTemplateFields();productWizardShippingChanged()}
 }
-function initProductWizard(){productWizardTemplatePicked();productWizardShowStep(1,false)}
+function initProductWizard(){productWizardTemplatePicked();productWizardDisplayStep(1)}
 // The wizard's controls, delegated. They used to be `onclick`/`onchange`
 // attributes; see the rule in ui/assets/chrome.js. The verbs are `pw-`
 // prefixed because `data-action` is one namespace shared by every script on
