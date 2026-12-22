@@ -520,9 +520,10 @@ pub struct AdminExtensionView {
 /// `POST /b/admin/api/database/query` request body.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AdminSqlQueryRequest {
-    /// One read-only statement: `SELECT`, `WITH`, `EXPLAIN` or a whitelisted
-    /// `PRAGMA`. Anything else, more than one statement, or a statement that
-    /// names a table holding credentials is refused.
+    /// One read-only statement of at most 100 KB (100,000 bytes): `SELECT`,
+    /// `WITH`, an `EXPLAIN` of either, or a whitelisted `PRAGMA`. Anything
+    /// else, more than one statement, or a statement that names a table
+    /// holding credentials is refused.
     pub query: String,
     /// Positional bind values for the statement's `?` placeholders. Empty
     /// when omitted.

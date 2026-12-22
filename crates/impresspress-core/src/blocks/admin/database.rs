@@ -1,7 +1,10 @@
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, ErrorCode, InputStream, Message, OutputStream, WaferError};
 
-use super::{contracts, sql_code_view::code_view};
+use super::{
+    contracts,
+    sql_code_view::{code_view, is_identifier_byte},
+};
 use crate::{
     blocks::crud,
     http::{err_bad_request, err_forbidden, err_not_found, ok_json},
@@ -191,12 +194,26 @@ impl QueryValidationError {
     }
 }
 
-/// Refuse `query` unless its text is that of a read-only SQL statement.
+/// The longest query the explorer takes, in bytes.
 ///
-/// Accepts: SELECT / PRAGMA (whitelisted) / EXPLAIN / WITH.
+/// It protects the request's worker thread and the database: every pass over
+/// the text costs time in proportion to its length, before and after the
+/// database parses it, and a request body may be megabytes long. The figure is
+/// D1's own limit on one statement, so a longer query could not run on every
+/// backend. Values belong in the JSON route's `args`, which it does not count.
+///
+/// The editor's textarea has it as `maxlength`, which counts UTF-16 units, so
+/// a query with characters beyond ASCII can pass there and be refused here.
+pub(in crate::blocks::admin) const MAX_QUERY_BYTES: usize = 100_000;
+
+/// Refuse `query` unless its text is that of a read-only SQL statement of at
+/// most [`MAX_QUERY_BYTES`].
+///
+/// Accepts: SELECT / PRAGMA (whitelisted) / EXPLAIN of a SELECT or WITH / WITH.
 /// Rejects: a second statement (a `;` with anything but a comment after it),
-/// any write keyword (whole-word match), unsafe PRAGMAs, and any statement
-/// naming a [`crate::secret_tables::SECRET_TABLES`] table.
+/// any write keyword (whole-word match), any PRAGMA off the whitelist, as a
+/// statement or as a table function, and any statement naming a
+/// [`crate::secret_tables::SECRET_TABLES`] table.
 ///
 /// # What this establishes, and what it does not
 ///
@@ -216,8 +233,9 @@ impl QueryValidationError {
 /// so. In the raw text `_` also bounds a word, so `last_update` is refused
 /// there too.
 ///
-/// The secret-table and unicode-escape refusals read the raw text always. A
-/// secret table's name inside a literal or a comment is refused as well.
+/// The refusals of a secret table, a unicode escape and a PRAGMA table function
+/// read the raw text always. Their names inside a literal or a comment are
+/// refused as well.
 ///
 /// The secret-table refusal is here, in the validator, rather than over the
 /// result set: `db::query_raw` returns records keyed by the column name the
@@ -232,6 +250,20 @@ impl QueryValidationError {
 pub(in crate::blocks::admin) fn validate_readonly_query(
     query: &str,
 ) -> Result<(), QueryValidationError> {
+    if query.len() > MAX_QUERY_BYTES {
+        return Err(QueryValidationError::BadRequest(format!(
+            "This query is too long for the SQL editor (limit {} KB)",
+            MAX_QUERY_BYTES / 1000
+        )));
+    }
+    validate_text(query)
+}
+
+/// [`validate_readonly_query`] without the length limit.
+///
+/// Linear in the length of `query`: each pass is, and there is a fixed number
+/// of them.
+fn validate_text(query: &str) -> Result<(), QueryValidationError> {
     let view = code_view(query);
     let is_code = view.is_some();
     let text = view.as_deref().unwrap_or(query).trim();
@@ -270,6 +302,17 @@ pub(in crate::blocks::admin) fn validate_readonly_query(
     if let Some(entry) = crate::secret_tables::secret_table_named_in(query) {
         return Err(QueryValidationError::Forbidden(entry.refusal()));
     }
+    if names_unlisted_pragma_function(query) {
+        let allowed: Vec<_> = PRAGMAS_WITH_ARGUMENT
+            .iter()
+            .chain(PLAIN_PRAGMAS)
+            .map(|name| format!("pragma_{}", name.to_ascii_lowercase()))
+            .collect();
+        return Err(QueryValidationError::BadRequest(format!(
+            "The only names starting with pragma_ a query may use are {}",
+            allowed.join(", ")
+        )));
+    }
 
     if text.is_empty() {
         return Err(QueryValidationError::BadRequest(
@@ -290,8 +333,6 @@ pub(in crate::blocks::admin) fn validate_readonly_query(
         // PostgreSQL's `SELECT … INTO` creates a table. A reserved word in
         // both dialects, so no column is called it unquoted.
         "INTO",
-        // Runs a prepared statement, whatever that one does.
-        "EXECUTE",
         "ATTACH",
         "DETACH",
         "REINDEX",
@@ -307,14 +348,17 @@ pub(in crate::blocks::admin) fn validate_readonly_query(
         // (non-recursive) WITH is still allowed via the first-word check.
         "RECURSIVE",
     ];
-    for keyword in FORBIDDEN_KEYWORDS {
+    for word in words(&text, is_code) {
         // `replace(…)` is the scalar function; the statement is `REPLACE
         // INTO`. Told apart in code only: in raw text the `(` after the word
         // may itself be inside a comment or a literal.
-        let is_function_call = |end: usize| {
-            *keyword == "REPLACE" && is_code && text[end..].trim_ascii_start().starts_with('(')
+        let is_function_call = |keyword: &str| {
+            keyword == "REPLACE" && is_code && text[word.end..].trim_ascii_start().starts_with('(')
         };
-        if word_ends(&text, keyword, is_code).any(|end| !is_function_call(end)) {
+        let refused = FORBIDDEN_KEYWORDS
+            .iter()
+            .find(|keyword| word.is(keyword) && !is_function_call(keyword));
+        if let Some(keyword) = refused {
             return Err(QueryValidationError::Forbidden(if is_code {
                 format!("{keyword} is not allowed in read-only queries")
             } else {
@@ -324,26 +368,70 @@ pub(in crate::blocks::admin) fn validate_readonly_query(
     }
 
     let first_word = text.split_whitespace().next().unwrap_or("");
-
-    // SQLite applies some PRAGMAs while it compiles the statement, whether or
-    // not it is only to be explained.
-    let is_unsafe_pragma = match first_word {
-        "PRAGMA" => !is_safe_pragma(&text["PRAGMA".len()..]),
-        "EXPLAIN" => word_ends(&text, "PRAGMA", is_code).next().is_some(),
-        _ => false,
-    };
-    if is_unsafe_pragma {
-        return Err(QueryValidationError::BadRequest(
-            "Only read-only PRAGMA queries are allowed (table_info, index_list, etc.)".to_string(),
-        ));
-    }
-
     match first_word {
-        "SELECT" | "PRAGMA" | "EXPLAIN" | "WITH" => Ok(()),
+        "SELECT" | "WITH" => Ok(()),
+        "PRAGMA" if is_safe_pragma(&text["PRAGMA".len()..]) => Ok(()),
+        "PRAGMA" => Err(QueryValidationError::BadRequest(
+            "Only read-only PRAGMA queries are allowed (table_info, index_list, etc.)".to_string(),
+        )),
+        // EXPLAIN is no protection: some PRAGMAs apply while SQLite compiles
+        // the statement, and PostgreSQL's ANALYZE runs it.
+        "EXPLAIN" if is_code => match leading_word(explained(&text["EXPLAIN".len()..])).0 {
+            "SELECT" | "WITH" => Ok(()),
+            _ => Err(QueryValidationError::BadRequest(
+                "EXPLAIN is only available for SELECT and WITH queries".to_string(),
+            )),
+        },
+        // Which statement is explained cannot be told, so what may not be is
+        // refused anywhere. The keywords above cover the rest.
+        "EXPLAIN" => match ["PRAGMA", "EXECUTE"]
+            .iter()
+            .find(|keyword| words(&text, is_code).any(|word| word.is(keyword)))
+        {
+            Some(keyword) => Err(QueryValidationError::Forbidden(refused_in_raw_text(
+                &format!("the word {keyword}"),
+            ))),
+            None => Ok(()),
+        },
         _ => Err(QueryValidationError::BadRequest(
             "Only SELECT, PRAGMA, EXPLAIN, and WITH queries are allowed".to_string(),
         )),
     }
+}
+
+/// The statement an `EXPLAIN` explains, given the code after that word in
+/// upper case: what is left after the option words of either backend, SQLite's
+/// `QUERY PLAN` and PostgreSQL's `ANALYZE`, `VERBOSE`, both in that order, or
+/// one parenthesised list. Nothing is left when that list holds a parenthesis,
+/// so its end is never in doubt.
+///
+/// Reads `code` once at most.
+fn explained(code: &str) -> &str {
+    let code = code.trim_ascii_start();
+    if let Some(options) = code.strip_prefix('(') {
+        return match options.split_once(')') {
+            Some((options, statement)) if !options.contains('(') => statement,
+            _ => "",
+        };
+    }
+    let (option, after) = leading_word(code);
+    let (next, after_next) = leading_word(after);
+    match (option, next) {
+        ("QUERY", "PLAN") | ("ANALYZE" | "ANALYSE", "VERBOSE") => after_next,
+        ("ANALYZE" | "ANALYSE" | "VERBOSE", _) => after,
+        _ => code,
+    }
+}
+
+/// The identifier or keyword `code` starts with after whitespace, empty when it
+/// starts with something else, and what follows it. Reads up to its end.
+fn leading_word(code: &str) -> (&str, &str) {
+    let code = code.trim_ascii_start();
+    let end = code
+        .bytes()
+        .position(|b| !is_identifier_byte(b))
+        .unwrap_or(code.len());
+    code.split_at(end)
 }
 
 /// Why `what` is refused in a statement with no code view, where it may be
@@ -355,76 +443,118 @@ fn refused_in_raw_text(what: &str) -> String {
     )
 }
 
-/// Where each whole-word occurrence of `word` in `text` ends.
+/// A maximal run of word characters.
+struct Word<'a> {
+    text: &'a str,
+    /// Where it ends in the text it was read from.
+    end: usize,
+    /// Whether the characters before it, or its own first ones, are a number.
+    after_number: bool,
+}
+
+impl Word<'_> {
+    /// Whether one of the backends reads this as `keyword`.
+    ///
+    /// A number bounds the word after it. PostgreSQL before 15 ends a numeric
+    /// literal or a `$1` where its digits do and reads a keyword glued to it as
+    /// the keyword; later versions, and SQLite, refuse the statement. No
+    /// numeric literal ends with a keyword: `0x`, `0o`, `0b`, an exponent and
+    /// `_` between digits leave no room for one.
+    fn is(&self, keyword: &str) -> bool {
+        self.text == keyword || (self.after_number && self.text.ends_with(keyword))
+    }
+}
+
+/// The words of `text`: its runs of ASCII letters and digits, and of `_` in the
+/// code of a statement (`is_code`), where `last_update` is one identifier on
+/// every backend. In raw text the scan keeps `_` as a boundary, refusing more.
 ///
-/// Any byte that is not an ASCII letter or digit bounds a word, except that
-/// `_` continues one in the code of a statement (`is_code`): `last_update` is
-/// one identifier on every backend. In raw text the scan keeps `_` as a
-/// boundary, refusing more.
+/// A word is after a number when the run of letters, digits and `_` it is in
+/// starts with a digit, with or without `.` taken into the run: `1.e1` is a
+/// number and `t.e1` is not.
 ///
-/// A number bounds the word after it. PostgreSQL before 15 ends a numeric
-/// literal or a `$1` where its digits do and reads a keyword glued to it as
-/// the keyword; later versions, and SQLite, refuse the statement. So a run of
-/// letters, digits and `_` that starts with a digit counts as the word when it
-/// ends with it, and so does one that starts with a digit when `.` is taken
-/// into the run (`1.e1` is a number, `t.e1` is not). No numeric literal ends
-/// with a keyword: `0x`, `0o`, `0b`, an exponent and `_` between digits leave
-/// no room for one.
-fn word_ends<'a>(text: &'a str, word: &'a str, is_code: bool) -> impl Iterator<Item = usize> + 'a {
+/// Reads `text` once, whatever is in it.
+fn words(text: &str, is_code: bool) -> impl Iterator<Item = Word<'_>> {
     let bytes = text.as_bytes();
-    let in_word = move |byte: u8| byte.is_ascii_alphanumeric() || (is_code && byte == b'_');
-    text.match_indices(word).filter_map(move |(start, _)| {
-        let end = start + word.len();
-        let starts_with_a_digit = |in_run: fn(&u8) -> bool| {
-            bytes[..start]
-                .iter()
-                .rev()
-                .take_while(|b| in_run(b))
-                .last()
-                .is_some_and(u8::is_ascii_digit)
-        };
-        let glued_to_a_number = || {
-            starts_with_a_digit(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                || starts_with_a_digit(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
-        };
-        let bounded_before = start == 0 || !in_word(bytes[start - 1]) || glued_to_a_number();
-        let bounded_after = bytes.get(end).is_none_or(|b| !in_word(*b));
-        (bounded_before && bounded_after).then_some(end)
+    // Where the current word starts, and the runs without and with a `.`.
+    let (mut word, mut name, mut number) = (0, 0, 0);
+    (0..=bytes.len()).filter_map(move |at| {
+        let byte = bytes.get(at).copied().unwrap_or(b' ');
+        if byte.is_ascii_alphanumeric() || (is_code && byte == b'_') {
+            return None;
+        }
+        let found = (word < at).then(|| Word {
+            text: &text[word..at],
+            end: at,
+            after_number: bytes[name].is_ascii_digit() || bytes[number].is_ascii_digit(),
+        });
+        word = at + 1;
+        if byte != b'_' {
+            name = at + 1;
+            if byte != b'.' {
+                number = at + 1;
+            }
+        }
+        found
     })
 }
 
+/// The PRAGMAs that only read and take no argument. `PRAGMA name(value)` is
+/// SQLite's other spelling of `PRAGMA name = value`, so `page_size(4096)` is an
+/// assignment.
+const PLAIN_PRAGMAS: &[&str] = &[
+    "DATABASE_LIST",
+    "COMPILE_OPTIONS",
+    "PAGE_COUNT",
+    "PAGE_SIZE",
+    "FREELIST_COUNT",
+];
+
+/// The PRAGMAs that only read, and whose argument selects what to read.
+const PRAGMAS_WITH_ARGUMENT: &[&str] = &[
+    "TABLE_INFO",
+    "TABLE_LIST",
+    "TABLE_XINFO",
+    "INDEX_LIST",
+    "INDEX_INFO",
+    "FOREIGN_KEY_LIST",
+    "INTEGRITY_CHECK",
+    "QUICK_CHECK",
+];
+
 /// Whether what follows the word `PRAGMA`, in upper case, is one of the
-/// PRAGMAs that only read: the exact name, with an argument only where the
-/// argument selects what to read. `PRAGMA name(value)` is SQLite's other
-/// spelling of `PRAGMA name = value`, so `page_size(4096)` is an assignment.
+/// PRAGMAs that only read: the exact name, with an argument only for
+/// [`PRAGMAS_WITH_ARGUMENT`]. Reads its input once.
 fn is_safe_pragma(after_keyword: &str) -> bool {
-    const PLAIN: &[&str] = &[
-        "DATABASE_LIST",
-        "COMPILE_OPTIONS",
-        "PAGE_COUNT",
-        "PAGE_SIZE",
-        "FREELIST_COUNT",
-    ];
-    const WITH_ARGUMENT: &[&str] = &[
-        "TABLE_INFO",
-        "TABLE_LIST",
-        "TABLE_XINFO",
-        "INDEX_LIST",
-        "INDEX_INFO",
-        "FOREIGN_KEY_LIST",
-        "INTEGRITY_CHECK",
-        "QUICK_CHECK",
-    ];
-    let pragma = after_keyword.trim();
-    let name_end = pragma
-        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .unwrap_or(pragma.len());
-    let (name, rest) = pragma.split_at(name_end);
+    let (name, rest) = leading_word(after_keyword);
     let rest = rest.trim_start();
     if rest.is_empty() {
-        return PLAIN.contains(&name) || WITH_ARGUMENT.contains(&name);
+        return PLAIN_PRAGMAS.contains(&name) || PRAGMAS_WITH_ARGUMENT.contains(&name);
     }
-    WITH_ARGUMENT.contains(&name) && rest.starts_with('(') && !rest.contains('=')
+    PRAGMAS_WITH_ARGUMENT.contains(&name) && rest.starts_with('(') && !rest.contains('=')
+}
+
+/// Whether `pragma_` occurs in `query`, in any case, with anything but the name
+/// of a PRAGMA that only reads after it.
+///
+/// SQLite has a table function `pragma_<name>` for a PRAGMA that returns rows,
+/// and selecting from it runs the PRAGMA. An identifier can be quoted in four
+/// ways and holds its name as it is in each, so the name is looked for in the
+/// raw text, as a secret table's is. An assignment has no such form: only the
+/// arguments that select what to read can be passed.
+///
+/// Reads `query` once: a name that is on the list is short, and the first that
+/// is not ends the search.
+fn names_unlisted_pragma_function(query: &str) -> bool {
+    const PREFIX: &str = "PRAGMA_";
+    let query = query.to_ascii_uppercase();
+    query.match_indices(PREFIX).any(|(at, _)| {
+        let name = query[at + PREFIX.len()..]
+            .split(|c: char| c.is_ascii() && !is_identifier_byte(c as u8))
+            .next()
+            .unwrap_or("");
+        !PLAIN_PRAGMAS.contains(&name) && !PRAGMAS_WITH_ARGUMENT.contains(&name)
+    })
 }
 
 /// `POST /b/admin/api/database/query`.
@@ -456,7 +586,10 @@ pub(super) async fn handle_query(ctx: &dyn Context, input: InputStream) -> Outpu
 
 #[cfg(test)]
 mod tests {
-    use super::{code_view, validate_readonly_query, QueryValidationError};
+    use super::{
+        code_view, contracts, validate_readonly_query, validate_text, QueryValidationError,
+        MAX_QUERY_BYTES,
+    };
     use crate::{
         blocks::admin::{sql_explorer_proof, test_support::routed},
         test_support::{admin_msg, output_http_status, output_json, TestContext},
@@ -863,6 +996,11 @@ mod tests {
             ),
             ("SELECT `last_update` FROM t", "the word UPDATE is"),
             ("SELECT ARRAY['a;b']", "a semicolon is"),
+            (
+                "EXPLAIN SELECT `a` FROM t WHERE a = 'pragma'",
+                "the word PRAGMA is",
+            ),
+            ("EXPLAIN SELECT `execute` FROM t", "the word EXECUTE is"),
         ] {
             let err = validate_readonly_query(sql).unwrap_err();
             assert!(matches!(err, QueryValidationError::Forbidden(_)), "{sql}");
@@ -902,14 +1040,152 @@ mod tests {
             "PRAGMA table_info users",
             "PRAGMA main.writable_schema(1)",
             "PRAGMA /* table_info */ writable_schema(1)",
-            "EXPLAIN PRAGMA writable_schema = 1",
-            "EXPLAIN /* c */ PRAGMA writable_schema(1)",
         ] {
             let err = validate_readonly_query(sql).unwrap_err();
             assert!(
                 matches!(err, QueryValidationError::BadRequest(_)),
                 "{sql}: {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn validate_explains_only_a_select_or_a_with() {
+        for sql in [
+            "EXPLAIN SELECT* FROM t",
+            "explain query plan select 1",
+            "EXPLAIN ANALYSE VERBOSE SELECT 1",
+            "EXPLAIN /* c */ ( ANALYZE , FORMAT JSON ) /* c */ SELECT 1;",
+            "EXPLAIN SELECT pragma, execute FROM t",
+        ] {
+            assert!(validate_readonly_query(sql).is_ok(), "{sql}");
+        }
+        for sql in [
+            "EXPLAIN",
+            "EXPLAIN PRAGMA table_info(t)",
+            "EXPLAIN /* c */ PRAGMA writable_schema(1)",
+            "EXPLAIN EXECUTE p",
+            "EXPLAIN EXPLAIN SELECT 1",
+            "EXPLAIN QUERY SELECT 1",
+            "EXPLAIN PLAN SELECT 1",
+            "EXPLAIN QUERY PLAN ANALYZE SELECT 1",
+            "EXPLAIN VERBOSE ANALYZE SELECT 1",
+            "EXPLAIN ANALYZE ANALYZE SELECT 1",
+            "EXPLAIN ANALYZE (VERBOSE) SELECT 1",
+            "EXPLAIN (ANALYZE) VERBOSE SELECT 1",
+            "EXPLAIN (ANALYZE) (VERBOSE) SELECT 1",
+            "EXPLAIN (ANALYZE (x) SELECT 1",
+            "EXPLAIN (ANALYZE (x)) SELECT 1",
+            "EXPLAIN (ANALYZE SELECT 1",
+            "EXPLAIN SELECTED",
+            "EXPLAIN SELECT$ 1",
+            "EXPLAIN 'x' SELECT 1",
+        ] {
+            let err = validate_readonly_query(sql).unwrap_err();
+            assert_eq!(
+                err.message(),
+                "EXPLAIN is only available for SELECT and WITH queries",
+                "{sql}"
+            );
+            assert!(matches!(err, QueryValidationError::BadRequest(_)), "{sql}");
+        }
+    }
+
+    #[test]
+    fn validate_allows_a_pragma_table_function_only_by_the_pragma_whitelist() {
+        for sql in [
+            "SELECT * FROM pragma_table_info('t')",
+            "SELECT m.name, c.name FROM sqlite_master m JOIN pragma_table_info(m.name) c",
+            "SELECT * FROM \"pragma_index_list\"('t'), [PRAGMA_page_size], `Pragma_Page_Count`",
+        ] {
+            assert!(validate_readonly_query(sql).is_ok(), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM pragma_optimize",
+            "SELECT * FROM \"pragma_optimize\"",
+            "SELECT * FROM [pragma_optimize]",
+            "SELECT * FROM `pragma_optimize`",
+            "SELECT * FROM PrAgMa_OpTiMiZe(-1)",
+            "SELECT * FROM main.pragma_optimize",
+            "EXPLAIN SELECT * FROM pragma_optimize",
+            "SELECT * FROM pragma_table_info('t'), pragma_optimize",
+            "SELECT * FROM pragma_table_info_x",
+            "SELECT * FROM pragma_table_info$",
+            "SELECT * FROM pragma_table_infoé",
+            "SELECT * FROM pragma_",
+            // Only a mention, refused all the same.
+            "SELECT 'pragma_optimize'",
+        ] {
+            let err = validate_readonly_query(sql).unwrap_err();
+            assert!(matches!(err, QueryValidationError::BadRequest(_)), "{sql}");
+            assert!(
+                err.message().contains("are pragma_table_info, pragma_"),
+                "{sql}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_refuses_a_query_over_the_length_limit() {
+        let mut query = "SELECT 1".to_string();
+        query.push_str(&" ".repeat(MAX_QUERY_BYTES - query.len()));
+        assert!(validate_readonly_query(&query).is_ok());
+        query.push(' ');
+        let err = validate_readonly_query(&query).unwrap_err();
+        assert!(matches!(err, QueryValidationError::BadRequest(_)));
+        assert_eq!(
+            err.message(),
+            "This query is too long for the SQL editor (limit 100 KB)"
+        );
+        // The figure the JSON route publishes.
+        let schema = schemars::schema_for!(contracts::AdminSqlQueryRequest);
+        let schema = serde_json::to_string(&schema).unwrap();
+        assert!(schema.contains("100 KB (100,000 bytes)"), "{schema}");
+        assert_eq!(MAX_QUERY_BYTES, 100_000);
+    }
+
+    /// Each row repeats what a pass looks for, so that a pass which starts over
+    /// at every occurrence reads the text once per occurrence. At 2 MiB that
+    /// takes hours.
+    #[test]
+    fn validate_reads_a_long_query_once() {
+        let rows = [
+            ("SELECT ", "[", "]"),
+            ("SELECT 1", "INTO", ""),
+            ("SELECT x", "INTO", ""),
+            ("SELECT ", "INTO_", "x"),
+            ("SELECT `1", "INTO_", "x"),
+            // No keyword, so that nothing ends the scan early.
+            ("SELECT `x", "a_", ""),
+            ("SELECT x", ".a", ""),
+            ("EXPLAIN SELECT `x", "a_", ""),
+            ("SELECT 1", ".1", "x"),
+            ("SELECT ", ":a(", ""),
+            ("SELECT ", ":a::", "("),
+            ("SELECT ", "$a", ""),
+            ("SELECT ", "REPLACE( ", ""),
+            ("SELECT ", "''", ""),
+            ("SELECT ", "/**/", ""),
+            ("SELECT ", "u&", ""),
+            ("SELECT ", "impresspress__", ""),
+            ("SELECT ", "pragma_", ""),
+            ("SELECT ", "pragma_page_size ", ""),
+            ("PRAGMA table_info(", "(", ")"),
+            ("EXPLAIN (", "(", ") SELECT 1"),
+            ("EXPLAIN (", "ANALYZE,", ") SELECT 1"),
+            ("EXPLAIN ", "ANALYZE ", "SELECT 1"),
+            ("EXPLAIN SELECT `", "PRAGMA_PAGE_SIZE ", "`"),
+            ("", "\u{a0}", ""),
+            ("SELECT 1", ";", ""),
+        ];
+        for (before, unit, after) in rows {
+            let text = |length: usize| {
+                let count = (length - before.len() - after.len()) / unit.len();
+                format!("{before}{}{after}", unit.repeat(count))
+            };
+            // The answers are the other tests' subject.
+            let _ = validate_readonly_query(&text(MAX_QUERY_BYTES));
+            let _ = validate_text(&text(2 << 20));
         }
     }
 

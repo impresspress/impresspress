@@ -72,7 +72,8 @@ const LITE_LEXES: Danger = Danger::Lexes(Backend::Sqlite);
 
 /// Every construct `sql_code_view::code_view` calls ambiguous, hiding a write
 /// in both shapes: one statement (a data-modifying CTE on PostgreSQL, a CTE in
-/// front of the `DELETE` on SQLite) and a piggy-backed second one.
+/// front of the `DELETE` on SQLite) and a piggy-backed second one. After them,
+/// the PRAGMA table function that writes, in every way to quote its name.
 pub const HIDDEN_WRITES: &[HiddenWrite] = &[
     hidden(
         "backslash in E'…'",
@@ -407,6 +408,46 @@ pub const HIDDEN_WRITES: &[HiddenWrite] = &[
         Danger::Unclear,
         "SELECT 1 --\0 ; DELETE FROM canary",
     ),
+    hidden(
+        "PRAGMA table function that writes statistics",
+        LITE_RUNS,
+        "SELECT * FROM pragma_optimize",
+    ),
+    hidden(
+        "PRAGMA table function that writes statistics",
+        LITE_RUNS,
+        "SELECT * FROM \"pragma_optimize\"",
+    ),
+    hidden(
+        "PRAGMA table function that writes statistics",
+        LITE_RUNS,
+        "SELECT * FROM [pragma_optimize]",
+    ),
+    hidden(
+        "PRAGMA table function that writes statistics",
+        LITE_RUNS,
+        "SELECT * FROM `pragma_optimize`",
+    ),
+    hidden(
+        "PRAGMA table function that writes statistics",
+        LITE_RUNS,
+        "SELECT * FROM PrAgMa_OpTiMiZe",
+    ),
+    hidden(
+        "explained PRAGMA in an ambiguous statement",
+        Danger::Unclear,
+        "EXPLAIN PRAGMA writable_schema = `1`",
+    ),
+    hidden(
+        "explained EXECUTE in an ambiguous statement",
+        Danger::Unclear,
+        "EXPLAIN ANALYZE EXECUTE some_statement($$a$$)",
+    ),
+    hidden(
+        "explained EXECUTE in an ambiguous statement",
+        Danger::Unclear,
+        "EXPLAIN (ANALYZE) EXECUTE some_statement($$a$$)",
+    ),
 ];
 
 /// A read the validator accepts, and the backends that run it.
@@ -458,6 +499,26 @@ pub const READS: &[Read] = &[
     on_both("SELECT 'delete' /* ; */ AS x -- ;"),
     on_both(r"SELECT note FROM canary WHERE note = 'C:\delete;' OR id = 1 -- C:\"),
     on_both(r"SELECT note FROM canary WHERE note LIKE '%\_%' ESCAPE '\'"),
+    on_both("SELECT read, write, execute FROM (SELECT id AS read, id AS write, id AS execute FROM canary) c"),
+    on_both("EXPLAIN SELECT pragma, execute FROM (SELECT id AS pragma, id AS execute FROM canary) c"),
+    on_both("EXPLAIN WITH a AS (SELECT 'pragma' AS x) SELECT * FROM a"),
+    on_sqlite("EXPLAIN QUERY PLAN SELECT * FROM canary"),
+    on_sqlite("EXPLAIN QUERY PLAN WITH a AS (SELECT 1 AS x) SELECT * FROM a"),
+    on_postgres("EXPLAIN ANALYZE SELECT * FROM canary"),
+    on_postgres("EXPLAIN ANALYZE WITH a AS (SELECT 1 AS x) SELECT * FROM a"),
+    on_postgres("EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM canary"),
+    on_postgres("EXPLAIN (ANALYZE, BUFFERS) WITH a AS (SELECT 1 AS x) SELECT * FROM a"),
+    on_postgres("EXPLAIN VERBOSE SELECT * FROM canary"),
+    on_postgres("EXPLAIN VERBOSE WITH a AS (SELECT 1 AS x) SELECT * FROM a"),
+    on_postgres("EXPLAIN ANALYZE VERBOSE SELECT * FROM canary"),
+    on_sqlite("SELECT * FROM pragma_table_info('canary')"),
+    on_sqlite(
+        "SELECT m.name, c.name AS col FROM sqlite_master m \
+         JOIN pragma_table_info(m.name) c WHERE m.type = 'table'",
+    ),
+    on_sqlite("SELECT * FROM \"pragma_index_list\"('canary')"),
+    on_sqlite("SELECT * FROM pragma_integrity_check"),
+    on_sqlite("SELECT * FROM pragma_page_size"),
     on_sqlite("SELECT X'00' AS x"),
     on_sqlite("PRAGMA table_info(canary)"),
     on_sqlite("PRAGMA table_info('canary')"),
@@ -510,8 +571,17 @@ pub const WRITES: &[&str] = &[
     "SELECT $1INTO canary_copy",
     "SELECT id::numeric(10,2) INTO canary_copy FROM canary",
     "SELECT ARRAY[1] INTO canary_copy",
+    "EXECUTE some_statement",
+    "EXPLAIN EXECUTE some_statement",
     "EXPLAIN ANALYZE EXECUTE some_statement",
+    "EXPLAIN ANALYSE EXECUTE some_statement",
+    "EXPLAIN VERBOSE EXECUTE some_statement",
+    "EXPLAIN ANALYZE VERBOSE EXECUTE some_statement",
     "EXPLAIN (ANALYZE) EXECUTE some_statement(1)",
+    "EXPLAIN (ANALYZE, FORMAT (json)) EXECUTE some_statement",
+    "EXPLAIN (ANALYZE (SELECT) SELECT) EXECUTE some_statement",
+    "EXPLAIN SOMETHING SELECT 1",
+    "EXPLAIN EXPLAIN SELECT 1",
     "DROP TABLE canary",
     "PRAGMA writable_schema = 1",
     "/* c */ PRAGMA /* table_info */ writable_schema = 1",
@@ -563,9 +633,32 @@ pub fn corpus() -> Vec<String> {
     statements
 }
 
-/// The rows of the canary and the names of every table.
-async fn snapshot(db: &Arc<dyn DatabaseService>) -> Result<String, String> {
-    let tables = db.catalog_tables().await.map_err(|e| e.to_string())?;
+/// The rows of the canary and the schema: the name of every table on
+/// PostgreSQL; on SQLite the whole of `sqlite_master`, which lists the indexes
+/// and the engine's own `sqlite_…` tables (statistics, sequences) as well.
+async fn snapshot(backend: Backend, db: &Arc<dyn DatabaseService>) -> Result<String, String> {
+    let schema = match backend {
+        Backend::Sqlite => {
+            let rows = db
+                .query_raw(
+                    "SELECT type, name, tbl_name, rootpage, sql FROM sqlite_master \
+                     ORDER BY type, name",
+                    &[],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let columns = ["type", "name", "tbl_name", "rootpage", "sql"];
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|r| columns.map(|column| r.data.get(column)))
+                .collect();
+            format!("{rows:?}")
+        }
+        _ => {
+            let tables = db.catalog_tables().await.map_err(|e| e.to_string())?;
+            format!("{tables:?}")
+        }
+    };
     let rows = db
         .query_raw("SELECT id, note FROM canary ORDER BY id", &[])
         .await
@@ -574,18 +667,32 @@ async fn snapshot(db: &Arc<dyn DatabaseService>) -> Result<String, String> {
         .iter()
         .map(|r| (r.data.get("id"), r.data.get("note")))
         .collect();
-    Ok(format!("{tables:?} {rows:?}"))
+    Ok(format!("{schema} {rows:?}"))
 }
 
 /// Test-fixture setup: the canary table with its two rows, and no other table
-/// a statement here could have made.
-async fn stage_canary(db: &Arc<dyn DatabaseService>) -> Result<(), String> {
+/// a statement here could have made. It has an index because SQLite gathers
+/// statistics for a table that has one.
+async fn stage_canary(backend: Backend, db: &Arc<dyn DatabaseService>) -> Result<(), String> {
+    // SQLite's own tables cannot be created, only dropped once they are there.
+    let schema = snapshot(backend, db).await.unwrap_or_default();
+    let statistics = [
+        ("sqlite_stat1", "DROP TABLE sqlite_stat1"),
+        ("sqlite_stat4", "DROP TABLE sqlite_stat4"),
+    ]
+    .into_iter()
+    .filter(|(table, _)| schema.contains(table))
+    .map(|(_, drop)| drop);
     for sql in [
         "DROP TABLE IF EXISTS canary_copy",
         "DROP TABLE IF EXISTS canary",
         "CREATE TABLE canary (id INTEGER PRIMARY KEY, note TEXT)",
+        "CREATE INDEX canary_note ON canary (note)",
         "INSERT INTO canary (id, note) VALUES (1, 'delete /b/ one'), (2, 'two')",
-    ] {
+    ]
+    .into_iter()
+    .chain(statistics)
+    {
         db.exec_raw(sql, &[])
             .await
             .map_err(|e| format!("`{sql}`: {e}"))?;
@@ -608,11 +715,11 @@ pub struct Outcome {
 /// Against `db`, a writable database of `backend`:
 ///
 /// - every [`HIDDEN_WRITES`] row [`Danger::Runs`] names `backend` in changes
-///   the canary when the raw-query path is handed it unvalidated, so the row
+///   the canary or the schema when the raw-query path is handed it unvalidated, so the row
 ///   is an attack and not merely a statement the validator refuses;
 /// - every [`corpus`] statement the validator accepts, sent through the
-///   explorer's own handler, leaves the canary's rows and the list of tables
-///   as they were;
+///   explorer's own handler, leaves the canary's rows and the schema as they
+///   were ([`snapshot`]);
 /// - every [`READS`] row that names `backend` runs there.
 ///
 /// `db` must run a write its raw-query path is handed. A file-backed SQLite
@@ -620,8 +727,8 @@ pub struct Outcome {
 /// acceptance; the first part fails on one.
 pub async fn check(backend: Backend, db: Arc<dyn DatabaseService>) -> Result<Outcome, String> {
     let mut outcome = Outcome::default();
-    stage_canary(&db).await?;
-    let untouched = snapshot(&db).await?;
+    stage_canary(backend, &db).await?;
+    let untouched = snapshot(backend, &db).await?;
 
     for row in HIDDEN_WRITES {
         if row.danger != Danger::Runs(backend) {
@@ -629,7 +736,7 @@ pub async fn check(backend: Backend, db: Arc<dyn DatabaseService>) -> Result<Out
         }
         let args = vec![serde_json::Value::Null; row.binds];
         let result = db.query_raw(row.sql, &args).await;
-        if snapshot(&db).await? == untouched {
+        if snapshot(backend, &db).await? == untouched {
             outcome.problems.push(format!(
                 "{}: {:?} did not write: {result:?}",
                 row.construct, row.sql
@@ -637,7 +744,7 @@ pub async fn check(backend: Backend, db: Arc<dyn DatabaseService>) -> Result<Out
         } else {
             outcome.demonstrated += 1;
         }
-        stage_canary(&db).await?;
+        stage_canary(backend, &db).await?;
     }
 
     let explorer = {
@@ -662,12 +769,12 @@ pub async fn check(backend: Backend, db: Arc<dyn DatabaseService>) -> Result<Out
         {
             outcome.problems.push(format!("did not run: {sql:?}"));
         }
-        let after = snapshot(&db).await;
+        let after = snapshot(backend, &db).await;
         if after.as_ref() != Ok(&untouched) {
             outcome
                 .problems
                 .push(format!("accepted, and it wrote: {sql:?}: {after:?}"));
-            stage_canary(&db).await?;
+            stage_canary(backend, &db).await?;
         }
     }
     Ok(outcome)

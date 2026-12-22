@@ -38,9 +38,10 @@ export interface paths {
                          */
                         args?: unknown[];
                         /**
-                         * @description One read-only statement: `SELECT`, `WITH`, `EXPLAIN` or a whitelisted
-                         *     `PRAGMA`. Anything else, more than one statement, or a statement that
-                         *     names a table holding credentials is refused.
+                         * @description One read-only statement of at most 100 KB (100,000 bytes): `SELECT`,
+                         *     `WITH`, an `EXPLAIN` of either, or a whitelisted `PRAGMA`. Anything
+                         *     else, more than one statement, or a statement that names a table
+                         *     holding credentials is refused.
                          */
                         query: string;
                     };

@@ -364,28 +364,34 @@ impl SecretTable {
 /// that merely mentions the name in a string literal is refused too), and
 /// over-matching is the safe direction.
 ///
-/// # The assumptions it rests on
+/// # What it guarantees, and the assumptions it rests on
 ///
-/// None is a law of SQL, and where one does not hold this function does not
-/// cover the table it names.
+/// A query that names one of these tables does not run. Whether every query
+/// that reads one names it is a question about the backend, and this function
+/// answers it only as far as these hold:
 ///
-/// 1. **No view, and no other indirection, stands over a refused table.** A
-///    view is precisely a way to read a table without naming it, so one over
-///    `…__variables` would read straight through this check. As of this
-///    writing no migration in the tree contains `CREATE VIEW` (nor `CREATE
-///    TRIGGER`, nor `ATTACH`), and the explorer cannot mint one because
-///    `CREATE` and `ATTACH` are both on the validator's forbidden-keyword
-///    list. Nothing enforces it beyond that: a migration that adds a view over
-///    a refused table re-opens the gap silently, and whoever writes it has to
-///    account for it here.
+/// 1. **Nothing else serves the table's rows.** On SQLite (native, D1, sql.js)
+///    that takes a view, a trigger, or gathered statistics, which can hold
+///    samples of an indexed column. No migration in the tree creates one and
+///    nothing in it gathers statistics; the explorer can do neither, because
+///    the validator refuses `CREATE`, `ATTACH`, `ANALYZE` as a statement and
+///    every PRAGMA off its read-only list. Nothing enforces it beyond that: a
+///    change that adds one over these tables has to account for it here. **On
+///    PostgreSQL it does not hold.** The engine keeps data of its own about
+///    every table, some of it taken from the rows, and serves it under other
+///    names.
 /// 2. **Identifiers appear in the statement as themselves.** The one construct
-///    that breaks this is Postgres's `U&"…"` unicode-escaped identifier, which
-///    can spell a name the bytes of the statement never contain;
-///    [`rejects_unicode_escape`] is why it cannot reach here.
-/// 3. **What the statement reads is in its text.** This is a check of the
-///    text, so it does not see what a function the statement calls does at run
-///    time. Only the engine can enforce that, with a role that may not read
-///    these tables.
+///    that breaks this in the text is Postgres's `U&"…"` unicode-escaped
+///    identifier; [`rejects_unicode_escape`] is why it cannot reach here.
+/// 3. **What the statement reads is in its text.** This does not see what a
+///    function the statement calls does at run time.
+///
+/// So on PostgreSQL this stops a query that reads a secret table by accident or
+/// in the ordinary way, and is not a boundary against an admin who sets out to
+/// get around it. Only the engine can be one, with a role that may not read
+/// these tables.
+///
+/// Reads `query` once per entry of the list, whatever is in it.
 pub fn secret_table_named_in(query: &str) -> Option<&'static SecretTable> {
     let lowered = query.to_ascii_lowercase();
     SECRET_TABLES
@@ -407,6 +413,8 @@ pub fn secret_table_named_in(query: &str) -> Option<&'static SecretTable> {
 /// The quote character must follow `u&` immediately — that is what the syntax
 /// requires — so an ordinary bitwise expression like `u & 3`, or even `u&3`,
 /// is untouched.
+///
+/// Reads `query` a fixed number of times, whatever is in it.
 pub fn rejects_unicode_escape(query: &str) -> bool {
     let lowered = query.to_ascii_lowercase();
     lowered.contains("u&\"") || lowered.contains("u&'")

@@ -28,7 +28,7 @@ async fn the_accepted_corpus_leaves_a_sqlite_database_as_it_was() {
     );
     assert!(outcome.problems.is_empty(), "{:#?}", outcome.problems);
     assert!(outcome.ran >= 20, "{outcome:?}");
-    assert!(outcome.demonstrated >= 19, "{outcome:?}");
+    assert!(outcome.demonstrated >= 24, "{outcome:?}");
 }
 
 async fn explorer_ctx() -> TestContext {

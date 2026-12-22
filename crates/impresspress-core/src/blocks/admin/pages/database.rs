@@ -21,7 +21,7 @@ use crate::{
         contracts::result_columns,
         database::{
             introspect_columns, introspect_table_summaries, validate_readonly_query,
-            IntrospectError, TableSummary,
+            IntrospectError, TableSummary, MAX_QUERY_BYTES,
         },
     },
     ui::{
@@ -388,6 +388,7 @@ fn sql_panel(selected: Option<&str>, query: Option<&str>, result: Option<Markup>
             }
             textarea name="query" rows="6" .db-sql__input
                 spellcheck="false"
+                maxlength=(MAX_QUERY_BYTES)
                 placeholder="SELECT … FROM …"
             { (initial) }
             div .db-sql__actions {

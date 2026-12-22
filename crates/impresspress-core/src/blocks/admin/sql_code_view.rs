@@ -29,13 +29,14 @@
 ///   quote between the delimiters is content to one and a delimiter to the
 ///   other. `$1` opens nothing.
 /// - **A quote or a comment opener inside `[…]`**, which SQLite reads as one
-///   quoted identifier and PostgreSQL as a subscript with an expression in it;
-///   and a `[` never closed.
+///   quoted identifier and PostgreSQL as a subscript with an expression in it.
+///   A `[` never closed reaches to the end of the statement.
 /// - **A quote or a comment opener inside `:name(…)`**, or after `@`, `#` or
 ///   `$` in place of the `:`. SQLite reads a bind variable with a
-///   parenthesised suffix as one token, up to the first `)` or whitespace. The
-///   cast in `x::numeric(10,2)` has that shape and holds no opener; `@>`,
-///   `#>>` and `::date` do not have it.
+///   parenthesised suffix as one token, up to the first `)` or whitespace. Its
+///   name takes `::` in; any `:` is taken here, which covers more. The cast in
+///   `x::numeric(10,2)` has that shape and holds no opener; `@>`, `#>>` and
+///   `::date` do not have it.
 /// - **A backtick.** SQLite quotes identifiers with it; to PostgreSQL it is an
 ///   operator character.
 /// - **`/*` inside a block comment.** PostgreSQL nests block comments, SQLite
@@ -58,13 +59,21 @@
 /// just one of them has (a dollar-quoted string, a backticked or bracketed
 /// identifier, a variable's suffix) had opened earlier and still ran. Each of
 /// those opens at a byte the scan also met in code, and there it returned
-/// `None` unless the token was free of openers. The scan steps byte by byte
-/// through such a token instead of over it, so this holds without deciding
-/// whether the byte really starts one.
+/// `None`, or for a bracket or a variable remembered how far the token reaches
+/// (`swallowed`), and returns `None` at an opener before that. The scan steps
+/// byte by byte through such a token instead of over it, so this holds without
+/// deciding whether the byte really starts one.
 ///
 /// A literal both are in ends alike: a doubled quote is a quote inside it, and
 /// a `B`, `E`, `N` or `X` prefix moves neither end without a `\'`. A `--` or
 /// `/*` also opens a comment directly after an operator character.
+///
+/// # Cost
+///
+/// Linear in the statement. The scan only moves forward, a literal or comment
+/// is read once to find its end and once for what may not be in it, and each
+/// search ahead (the next `]`, the end of a name, the end of a variable's
+/// suffix) starts where the previous one of its kind stopped ([`next_at`]).
 ///
 /// Sources: SQLite's `sqlite3GetToken` (`tokenize.c`); PostgreSQL's
 /// `src/backend/parser/scan.l` and "Lexical Structure" in its manual.
@@ -77,10 +86,17 @@ pub(super) fn code_view(statement: &str) -> Option<String> {
     // Where the code not yet copied to `view` starts.
     let mut code = 0;
     let mut at = 0;
+    // Where the bracketed identifiers and variable suffixes met so far end, at
+    // the furthest: a literal or comment opening before it is content to one
+    // backend.
+    let mut swallowed = 0;
+    let (mut bracket, mut name_end, mut suffix_end) = (0, 0, 0);
     // Every index below is at an ASCII byte or just past one, so the slices
     // are on character boundaries.
     while let Some(&byte) = bytes.get(at) {
+        let next = bytes.get(at + 1);
         let (end, stands_for) = match byte {
+            b'\'' | b'"' | b'-' | b'/' if at < swallowed && opens(byte, next) => return None,
             b'\'' => {
                 let end = literal_end(bytes, at)?;
                 if statement[at..end].contains("\\'") {
@@ -89,18 +105,29 @@ pub(super) fn code_view(statement: &str) -> Option<String> {
                 (end, "''")
             }
             b'"' => (literal_end(bytes, at)?, "\"\""),
-            b'-' if bytes.get(at + 1) == Some(&b'-') => (line_comment_end(bytes, at)?, " "),
-            b'/' if bytes.get(at + 1) == Some(&b'*') => (block_comment_end(statement, at)?, " "),
+            b'-' if opens(byte, next) => (line_comment_end(bytes, at)?, " "),
+            b'/' if opens(byte, next) => (block_comment_end(statement, at)?, " "),
             _ => {
-                let ambiguous = match byte {
-                    b'`' => true,
-                    b'$' if is_dollar_quote(bytes, at) => true,
-                    b'$' | b':' | b'@' | b'#' => holds_opener(variable_suffix(statement, at)),
-                    b'[' => holds_opener(&statement[at..at + statement[at..].find(']')?]),
-                    _ => false,
-                };
-                if ambiguous {
-                    return None;
+                match byte {
+                    b'`' => return None,
+                    b'$' if is_dollar_quote(bytes, at) => return None,
+                    b'$' | b':' | b'@' | b'#' => {
+                        let name = at + 1;
+                        let end = next_at(&mut name_end, bytes, name, |b| {
+                            !is_identifier_byte(b) && b != b':'
+                        });
+                        if name < end && bytes.get(end) == Some(&b'(') {
+                            let end = next_at(&mut suffix_end, bytes, end, |b| {
+                                matches!(b, b')' | b' ' | b'\t'..=b'\r')
+                            });
+                            swallowed = swallowed.max(end);
+                        }
+                    }
+                    b'[' => {
+                        let end = next_at(&mut bracket, bytes, at + 1, |b| b == b']');
+                        swallowed = swallowed.max(end);
+                    }
+                    _ => {}
                 }
                 at += 1;
                 continue;
@@ -115,13 +142,40 @@ pub(super) fn code_view(statement: &str) -> Option<String> {
     Some(view)
 }
 
-/// Whether a literal or a comment both backends have could open in `text`.
-fn holds_opener(text: &str) -> bool {
-    text.contains(['\'', '"']) || text.contains("--") || text.contains("/*")
+/// Whether `byte`, followed by `next`, opens a literal or a comment both
+/// backends have.
+fn opens(byte: u8, next: Option<&u8>) -> bool {
+    match byte {
+        b'\'' | b'"' => true,
+        b'-' => next == Some(&b'-'),
+        b'/' => next == Some(&b'*'),
+        _ => false,
+    }
+}
+
+/// Whether an identifier may hold `byte` on either backend.
+pub(super) fn is_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || !byte.is_ascii()
+}
+
+/// The first byte `wanted` at or after `from`, or the end of `bytes`. `known`
+/// is the answer the previous search of the same kind gave, for an earlier
+/// `from`, and still holds when `from` has not passed it. `from` is never 0.
+///
+/// All searches of one kind together read `bytes` once.
+fn next_at(known: &mut usize, bytes: &[u8], from: usize, wanted: fn(u8) -> bool) -> usize {
+    if *known < from {
+        *known = bytes[from..]
+            .iter()
+            .position(|b| wanted(*b))
+            .map_or(bytes.len(), |length| from + length);
+    }
+    *known
 }
 
 /// Whether the `$` at `at` starts a PostgreSQL dollar-quote delimiter, `$$` or
 /// `$tag$`. A tag is an identifier without a `$`, so it starts with no digit.
+/// It reads up to the next `$`, so all calls together read the text once.
 fn is_dollar_quote(bytes: &[u8], at: usize) -> bool {
     let tag = &bytes[at + 1..];
     let length = tag
@@ -129,29 +183,6 @@ fn is_dollar_quote(bytes: &[u8], at: usize) -> bool {
         .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || !b.is_ascii())
         .count();
     tag.get(length) == Some(&b'$') && !tag[0].is_ascii_digit()
-}
-
-/// The `(…` SQLite reads as part of the bind variable whose first character is
-/// at `at`, without the `)` or whitespace that ends it; empty when the variable
-/// has none. The name is at least one identifier character, `::` among them.
-fn variable_suffix(statement: &str, at: usize) -> &str {
-    let bytes = statement.as_bytes();
-    let mut end = at + 1;
-    let mut named = false;
-    loop {
-        match bytes.get(end) {
-            Some(b) if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || !b.is_ascii() => {
-                named = true;
-                end += 1;
-            }
-            Some(b':') if bytes.get(end + 1) == Some(&b':') => end += 2,
-            Some(b'(') if named => break,
-            _ => return "",
-        }
-    }
-    let suffix = &statement[end..];
-    let length = suffix.find([')', ' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
-    &suffix[..length.unwrap_or(suffix.len())]
 }
 
 /// Just past the quote that closes the literal opened at `open`, a doubled
@@ -201,6 +232,22 @@ mod tests {
         code_view(statement).unwrap_or_else(|| panic!("ambiguous: {statement:?}"))
     }
 
+    /// Each opener repeated, so that a scan which looks ahead from every one of
+    /// them afresh reads the text once per opener. At 2 MiB that takes hours.
+    #[test]
+    fn a_long_statement_is_read_once() {
+        for unit in [
+            "[", "[]", ":a(", ":a()", ":a::", ":", "$a", "$1", "@a", "#a(", "''", "\"\"", "'",
+            "'\n", "-", "--\n", "--\r\n", "/", "/**/", "/*", "/* ", "`",
+        ] {
+            let text = unit.repeat((2 << 20) / unit.len());
+            for statement in [text.clone(), format!("{text}]"), format!("SELECT '{text}")] {
+                // Whether there is a view is for the tests below.
+                let _ = code_view(&statement);
+            }
+        }
+    }
+
     #[test]
     fn literals_are_emptied_and_comments_become_a_space() {
         for (statement, expected) in [
@@ -236,6 +283,7 @@ mod tests {
             ("SELECT a @> ';' b #>> ';'", "SELECT a @> '' b #>> ''"),
             ("SELECT a[1], b[1:2], ';'", "SELECT a[1], b[1:2], ''"),
             ("SELECT [a b], ';'", "SELECT [a b], ''"),
+            ("SELECT a[1; DELETE", "SELECT a[1; DELETE"),
         ] {
             assert_eq!(view(statement), expected, "{statement:?}");
         }
@@ -266,7 +314,7 @@ mod tests {
             "SELECT [a--]",
             "SELECT [a/*]",
             "SELECT ARRAY['a']",
-            "SELECT a[1",
+            "SELECT a[1, 'x'",
             "SELECT `a`",
             "SELECT 1 /* /* */",
             "SELECT 1 /* /* */ */",

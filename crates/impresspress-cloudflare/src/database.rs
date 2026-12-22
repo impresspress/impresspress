@@ -620,8 +620,9 @@ impl DbExec for D1DatabaseService {
     ///   ledger row). The KV decorator forwards both, and
     ///   the shared [`DbExec::exec_raw`] and `DbExec::exec_raw_transaction`
     ///   clear the whole cache after statements they cannot attribute to a
-    ///   table. (The admin SQL explorer changes no schema:
-    ///   `validate_readonly_query` refuses every DDL keyword.)
+    ///   table. (The admin SQL explorer's statements take neither path.
+    ///   `validate_readonly_query` refuses one whose text has a DDL keyword or
+    ///   a PRAGMA off its read-only list.)
     /// - **`ensure_schema_table`, `schema_add_column`, `schema_drop_table`**
     ///   are refused on D1 (see their impls below): the schema is
     ///   migration-owned, so a block cannot mutate it around the path above.
