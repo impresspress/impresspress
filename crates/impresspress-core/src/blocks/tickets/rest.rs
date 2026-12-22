@@ -234,7 +234,7 @@ pub(super) fn too_large() -> OutputStream {
 
 /// The one mapping from a service failure to a response.
 ///
-/// The two domain arms are the service's own vocabulary; the third is a
+/// The domain arms are the service's own vocabulary; the last is a
 /// database failure and is classified by [`crud::db_error`], which is what
 /// makes a WRAP refusal on `impresspress__tickets__*` a **403** instead of
 /// the `500 Internal server error (ref: …)` this function used to answer for
@@ -242,6 +242,7 @@ pub(super) fn too_large() -> OutputStream {
 pub(super) fn service_error(error: service::ServiceError) -> OutputStream {
     match error {
         service::ServiceError::Validation(message) => err_bad_request(&message),
+        service::ServiceError::Workflow(refusal) => err_bad_request(&refusal.message),
         service::ServiceError::Conflict(message) => err_conflict(&message),
         service::ServiceError::Db(error) => {
             crud::db_error(error, "Resource not found", "Database error")

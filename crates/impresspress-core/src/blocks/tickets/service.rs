@@ -10,9 +10,9 @@ use super::{
     models::{
         validate_metadata, validate_note, ActorType, AnalysisInput, CreateTicketInput, Priority,
         TicketSource, TicketStatus, TicketTypeInput, TicketTypeUpdate, ValidCreateTicket,
-        WorkflowUpdate,
+        WorkflowField, WorkflowRefusal, WorkflowUpdate,
     },
-    repo,
+    people, repo,
 };
 use crate::{
     blocks::tickets::config::{
@@ -332,6 +332,79 @@ impl WorkflowOutcome {
 pub const REASON_WITHOUT_CHANGE: &str =
     "Nothing changed. To record a comment, add an internal note.";
 
+/// The key of a workflow event's metadata that holds the values its change
+/// replaced. Entries recorded without it say only what was set.
+pub const PREVIOUS: &str = "previous";
+
+fn refused(field: WorkflowField, message: impl Into<String>) -> ServiceError {
+    ServiceError::Workflow(WorkflowRefusal::new(field, message))
+}
+
+/// The ticket `id`'s duplicate target once its status is `status`: `stored`
+/// is the target it has, `requested` what the request sent for it (a ticket
+/// number or id).
+///
+/// A duplicate always names an existing other ticket, and no other status
+/// names one: leaving Duplicate drops the target. A target the request sends
+/// that would be dropped is refused rather than ignored, unless it is the
+/// stored one, which a form re-sends as it shows it. The stored target is not
+/// looked up again: its ticket may since have been deleted by retention.
+async fn duplicate_target(
+    ctx: &dyn Context,
+    id: &str,
+    status: TicketStatus,
+    stored: Option<&str>,
+    requested: Option<&str>,
+) -> Result<Option<String>, ServiceError> {
+    let is_duplicate = status == TicketStatus::Duplicate;
+    let requested = match requested {
+        Some(text) if !text.is_empty() => text,
+        None if is_duplicate && stored.is_some() => return Ok(stored.map(str::to_string)),
+        _ if is_duplicate => {
+            return Err(refused(
+                WorkflowField::DuplicateOf,
+                "Enter the number of the original ticket. It starts with TKT- and is in the \
+                 title of that ticket's page.",
+            ))
+        }
+        _ => return Ok(None),
+    };
+    let target = if Some(requested) == stored {
+        Some(requested.to_string())
+    } else {
+        repo::find_ticket_id(ctx, requested)
+            .await
+            .map_err(ServiceError::Db)?
+    };
+    if !is_duplicate {
+        if target.is_some() && target.as_deref() == stored {
+            return Ok(None);
+        }
+        return Err(refused(
+            WorkflowField::DuplicateOf,
+            "Only a ticket with the status Duplicate has an original. Set the status to \
+             Duplicate, or clear this field.",
+        ));
+    }
+    match target {
+        None => Err(refused(
+            WorkflowField::DuplicateOf,
+            format!(
+                "There is no ticket \u{201c}{requested}\u{201d}. Check the number in the title of the \
+                 original's page."
+            ),
+        )),
+        Some(target) if target == id => Err(refused(
+            WorkflowField::DuplicateOf,
+            "A ticket cannot be a duplicate of itself. Enter the number of the original ticket.",
+        )),
+        Some(target) => Ok(Some(target)),
+    }
+}
+
+/// Change a ticket's workflow fields, and record the change on its timeline.
+/// The one writer of `status`, `priority`, `assignee_id`, `duplicate_of` and
+/// `legal_hold` after creation; the page form and the JSON API both call it.
 pub async fn update_workflow(
     ctx: &dyn Context,
     id: &str,
@@ -343,51 +416,22 @@ pub async fn update_workflow(
     let current_status =
         TicketStatus::from_str(str_field(&current, "status")).map_err(ServiceError::Validation)?;
     let requested_status = input
-        .validate(id, current_status)
-        .map_err(ServiceError::Validation)?;
+        .validate(current_status)
+        .map_err(ServiceError::Workflow)?;
     let status_changed = requested_status.filter(|status| *status != current_status);
 
     let current_duplicate = nullable_str_field(&current, "duplicate_of")
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    let requested_duplicate = input
-        .duplicate_of
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
     let effective_status = status_changed.unwrap_or(current_status);
-    let effective_duplicate =
-        if status_changed.is_some() && effective_status != TicketStatus::Duplicate {
-            None
-        } else if input.duplicate_of.is_some() {
-            requested_duplicate
-        } else {
-            current_duplicate.clone()
-        };
-    if effective_status == TicketStatus::Duplicate {
-        let duplicate_id = effective_duplicate.as_deref().ok_or_else(|| {
-            ServiceError::Validation("duplicate tickets require a duplicate target".into())
-        })?;
-        if duplicate_id == id {
-            return Err(ServiceError::Validation(
-                "a ticket cannot duplicate itself".into(),
-            ));
-        }
-        match repo::get_ticket(ctx, duplicate_id).await {
-            Ok(_) => {}
-            Err(error) if error.code == wafer_run::ErrorCode::NotFound => {
-                return Err(ServiceError::Validation(
-                    "duplicate target does not exist".into(),
-                ));
-            }
-            Err(error) => return Err(ServiceError::Db(error)),
-        }
-    } else if effective_duplicate.is_some() {
-        return Err(ServiceError::Validation(
-            "duplicate_of is only valid for duplicate tickets".into(),
-        ));
-    }
+    let effective_duplicate = duplicate_target(
+        ctx,
+        id,
+        effective_status,
+        current_duplicate.as_deref(),
+        input.duplicate_of.as_deref().map(str::trim),
+    )
+    .await?;
 
     // Only the fields this request changes are written and recorded: a form
     // that re-sends every field it shows must not log the unchanged ones.
@@ -398,46 +442,79 @@ pub async fn update_workflow(
     let assignee_changed = input
         .assignee_id
         .as_deref()
+        .map(str::trim)
         .filter(|assignee| *assignee != str_field(&current, "assignee_id"));
+    if let Some(assignee) = assignee_changed.filter(|assignee| !assignee.is_empty()) {
+        // Judged only when it changes: a form re-sends the assignee it was
+        // drawn with, and a person who has since lost the role must not make
+        // every other field of their tickets unsaveable.
+        let assignable = people::assignable(ctx).await.map_err(ServiceError::Db)?;
+        if !assignable.iter().any(|person| person.id == assignee) {
+            return Err(refused(
+                WorkflowField::Assignee,
+                "A ticket can only be assigned to an administrator with an active account.",
+            ));
+        }
+    }
     let duplicate_changed = effective_duplicate != current_duplicate;
     let current_hold = bool_field(&current, "legal_hold");
     let effective_hold = input.legal_hold.unwrap_or(current_hold);
     let hold_changed = effective_hold != current_hold;
 
     let mut data = HashMap::new();
-    let mut changes = serde_json::Map::new();
+    let mut previous = serde_json::Map::new();
+    let mut change = |field: &str, from: serde_json::Value, to: serde_json::Value| {
+        data.insert(field.to_string(), to);
+        previous.insert(field.to_string(), from);
+    };
     if let Some(status) = status_changed {
-        data.insert("status".into(), serde_json::json!(status.as_str()));
-        changes.insert("status".into(), serde_json::json!(status.as_str()));
+        change(
+            "status",
+            serde_json::json!(current_status.as_str()),
+            serde_json::json!(status.as_str()),
+        );
     }
     if let Some(priority) = priority_changed {
-        data.insert("priority".into(), serde_json::json!(priority));
-        changes.insert("priority".into(), serde_json::json!(priority));
+        change(
+            "priority",
+            serde_json::json!(str_field(&current, "priority")),
+            serde_json::json!(priority),
+        );
     }
     if let Some(assignee) = assignee_changed {
-        data.insert("assignee_id".into(), serde_json::json!(assignee));
-        changes.insert("assignee_id".into(), serde_json::json!(assignee));
+        change(
+            "assignee_id",
+            serde_json::json!(str_field(&current, "assignee_id")),
+            serde_json::json!(assignee),
+        );
     }
     if duplicate_changed {
-        data.insert(
-            "duplicate_of".into(),
-            serde_json::json!(effective_duplicate),
-        );
-        changes.insert(
-            "duplicate_of".into(),
+        change(
+            "duplicate_of",
+            serde_json::json!(current_duplicate),
             serde_json::json!(effective_duplicate),
         );
     }
     if hold_changed {
-        data.insert("legal_hold".into(), serde_json::json!(effective_hold));
-        changes.insert("legal_hold".into(), serde_json::json!(effective_hold));
+        change(
+            "legal_hold",
+            serde_json::json!(current_hold),
+            serde_json::json!(effective_hold),
+        );
     }
     if data.is_empty() {
         if !input.reason.trim().is_empty() {
-            return Err(ServiceError::Validation(REASON_WITHOUT_CHANGE.into()));
+            return Err(refused(WorkflowField::Reason, REASON_WITHOUT_CHANGE));
         }
         return Ok(WorkflowOutcome::Unchanged(current));
     }
+    // The timeline entry: each value set, and the ones they replaced under
+    // `PREVIOUS`. Built before the derived columns below join `data`.
+    let mut changes: serde_json::Map<String, serde_json::Value> = data
+        .iter()
+        .map(|(field, value)| (field.clone(), value.clone()))
+        .collect();
+    changes.insert(PREVIOUS.into(), serde_json::Value::Object(previous));
 
     let now = crate::util::now_rfc3339();
     let lifecycle_changed = status_changed.is_some() || hold_changed;
@@ -689,7 +766,7 @@ fn new_reference() -> String {
         .simple()
         .to_string()
         .to_ascii_uppercase();
-    format!("TKT-{}", &random[..16])
+    format!("{}{}", repo::REFERENCE_PREFIX, &random[..16])
 }
 
 pub fn str_field<'a>(record: &'a db::Record, name: &str) -> &'a str {
@@ -739,6 +816,9 @@ fn insert_opt_trimmed(
 pub enum ServiceError {
     #[error("{0}")]
     Validation(String),
+    /// A workflow change refused for one of its fields.
+    #[error("{0}")]
+    Workflow(WorkflowRefusal),
     #[error("{0}")]
     Conflict(String),
     #[error("{0}")]

@@ -7,7 +7,7 @@ use wafer_core::clients::database as db;
 use wafer_run::{context::Context, WaferError};
 
 use super::models::{ActorType, AnalysisInput, TicketSource, ValidTicketType};
-use crate::util::json_map;
+use crate::util::{json_map, RecordExt};
 
 pub const TYPES: &str = "impresspress__tickets__types";
 pub const TICKETS: &str = "impresspress__tickets__tickets";
@@ -112,12 +112,17 @@ pub async fn update_type(
     db::update(ctx, TYPES, id, data).await
 }
 
+/// The `assignee_id` filter value that selects tickets with no assignee; an
+/// empty filter means "any". Account ids are UUIDs, so none is this word.
+pub const UNASSIGNED: &str = "unassigned";
+
 #[derive(Debug, Default)]
 pub struct TicketFilters<'a> {
     pub status: Option<&'a str>,
     pub priority: Option<&'a str>,
     pub type_id: Option<&'a str>,
     pub source: Option<&'a str>,
+    /// An account id, or [`UNASSIGNED`].
     pub assignee_id: Option<&'a str>,
 }
 
@@ -128,7 +133,11 @@ impl TicketFilters<'_> {
         push_filter(&mut filters, "priority", self.priority);
         push_filter(&mut filters, "type_id", self.type_id);
         push_filter(&mut filters, "source", self.source);
-        push_filter(&mut filters, "assignee_id", self.assignee_id);
+        if self.assignee_id == Some(UNASSIGNED) {
+            filters.push(eq("assignee_id", ""));
+        } else {
+            push_filter(&mut filters, "assignee_id", self.assignee_id);
+        }
         filters
     }
 }
@@ -160,6 +169,76 @@ pub async fn list_tickets(
 
 pub async fn get_ticket(ctx: &dyn Context, id: &str) -> Result<db::Record, WaferError> {
     db::get(ctx, TICKETS, id).await
+}
+
+/// What every ticket number (the `reference` column) starts with.
+pub const REFERENCE_PREFIX: &str = "TKT-";
+
+/// The id of the ticket `text` names: its number as the pages show it, in
+/// any letter case, or its id. `None` when there is no such ticket.
+pub async fn find_ticket_id(ctx: &dyn Context, text: &str) -> Result<Option<String>, WaferError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let reference = text.to_ascii_uppercase();
+    let filter = if reference.starts_with(REFERENCE_PREFIX) {
+        eq("reference", reference)
+    } else {
+        eq("id", text)
+    };
+    let rows = db::list(
+        ctx,
+        TICKETS,
+        &ListOptions {
+            filters: vec![filter],
+            limit: Some(1),
+            skip_count: true,
+            columns: Some(vec!["id".into()]),
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(rows.records.into_iter().next().map(|row| row.id))
+}
+
+/// Ids bound to one [`references_by_id`] statement: under D1's cap of 100
+/// bound parameters per statement.
+const REFERENCES_PER_STATEMENT: usize = 90;
+
+/// The number of each ticket among `ids`, keyed by id. An id with no ticket
+/// (one deleted when its retention ran out) is absent. No ids, no query.
+pub async fn references_by_id(
+    ctx: &dyn Context,
+    ids: &[&str],
+) -> Result<HashMap<String, String>, WaferError> {
+    let mut wanted: Vec<&str> = ids.iter().copied().filter(|id| !id.is_empty()).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut found = HashMap::with_capacity(wanted.len());
+    for chunk in wanted.chunks(REFERENCES_PER_STATEMENT) {
+        let rows = db::list(
+            ctx,
+            TICKETS,
+            &ListOptions {
+                filters: vec![Filter {
+                    field: "id".into(),
+                    operator: FilterOp::In,
+                    value: serde_json::json!(chunk),
+                }],
+                limit: Some(REFERENCES_PER_STATEMENT as u32),
+                skip_count: true,
+                columns: Some(vec!["id".into(), "reference".into()]),
+                ..Default::default()
+            },
+        )
+        .await?;
+        for row in rows.records {
+            let reference = row.str_field("reference").to_string();
+            found.insert(row.id, reference);
+        }
+    }
+    Ok(found)
 }
 
 pub async fn find_by_dedupe(

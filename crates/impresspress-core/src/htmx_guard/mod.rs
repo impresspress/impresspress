@@ -824,8 +824,7 @@ async fn headings_descend_without_skipping() {
 }
 
 /// Labels the crawl shows that are a value, written as it is stored, not
-/// words the page writes: `(kind, text with each number written N, what it
-/// is)`. Each must still be seen, so an entry does not outlive its page.
+/// words the page writes: `(kind, its text by [`stable_label`], what it is)`. Each must still be seen, so an entry does not outlive its page.
 const DATA_LABELS: &[(&str, &str, &str)] = &[
     #[cfg(feature = "block-files")]
     (
@@ -838,6 +837,12 @@ const DATA_LABELS: &[(&str, &str, &str)] = &[
         "heading",
         "docs",
         "the fixture's vector index, its name the page's title",
+    ),
+    #[cfg(feature = "block-tickets")]
+    (
+        "heading",
+        "{ticket}: Opening hours are incorrect",
+        "the fixture's ticket, its number and its reporter's subject the page's title",
     ),
     (
         "summary",
@@ -866,12 +871,10 @@ async fn every_label_is_in_sentence_case() {
     for RenderedPage { url, html, .. } in rendered_pages().await {
         for (kind, text) in crate::test_support::dom::ui_labels(html) {
             checked += 1;
-            // Counts follow the schema, so a data label is matched with
-            // each number written `N` ("admin impresspress N").
-            let counted = stable_status(&format!("status {text}"))["status ".len()..].to_string();
+            let stable = stable_label(&text);
             if let Some((k, p, _)) = DATA_LABELS
                 .iter()
-                .find(|(k, p, _)| *k == kind && *p == counted)
+                .find(|(k, p, _)| *k == kind && *p == stable)
             {
                 seen_data.insert((k, p));
                 continue;
@@ -951,6 +954,20 @@ fn stable_url(url: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// A label as [`DATA_LABELS`] writes it: without what the schema or the
+/// fixture's random numbers decide. A ticket's number at its start is
+/// `{ticket}`, and any other number is `N` ("admin impresspress N").
+fn stable_label(text: &str) -> String {
+    let (ticket, rest) = match text.split_once(':') {
+        Some((number, rest)) if number.starts_with("TKT-") => ("{ticket}:", rest),
+        _ => ("", text),
+    };
+    format!(
+        "{ticket}{}",
+        &stable_status(&format!("status {rest}"))["status ".len()..]
+    )
 }
 
 /// A status item with its counts written `N` ("SQLite · N tables"): the

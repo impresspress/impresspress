@@ -704,9 +704,12 @@
 	.ticket-filters-disclosure__summary { display: none; }
 	.ticket-filters-disclosure::details-content { content-visibility: visible; display: contents; }
 }
-.ticket-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: var(--space-3); align-items: end; width: 100%; }
-.ticket-filters .form-group { margin: 0; }
-.ticket-filters__actions { display: flex; gap: var(--space-2); flex-wrap: wrap; }
+/* The controls share the row and the buttons keep their own width beside
+   them, so Apply filters and Clear stay on one line; what does not fit goes
+   to the next row, the two buttons together. */
+.ticket-filters { display: flex; flex-wrap: wrap; gap: var(--space-3); align-items: flex-end; width: 100%; }
+.ticket-filters .form-group { flex: 1 1 9rem; min-width: 0; margin: 0; }
+.ticket-filters__actions { flex: none; display: flex; gap: var(--space-2); }
 .ticket-ref, .ticket-setting-key { display: block; margin-top: 2px; font-family: ui-monospace, Menlo, monospace; font-size: var(--text-sm); font-weight: 400; color: var(--text-muted); }
 .ticket-section__intro { margin: 0 0 var(--space-4); font-size: var(--text-sm); color: var(--text-secondary); max-width: 68ch; }
 .ticket-report { margin: 0; line-height: 1.6; max-width: 72ch; overflow-wrap: anywhere; }
@@ -714,9 +717,10 @@
 .ticket-workflow__grid .form-group, .ticket-workflow__grid .form-group:last-child { margin-bottom: var(--space-5); }
 @media (max-width: 720px) { .ticket-workflow__grid { grid-template-columns: minmax(0, 1fr); } }
 .ticket-link { display: inline-flex; align-items: center; min-height: var(--target-min); color: var(--primary-button); font-weight: 500; text-decoration: none; }
+.ticket-badges { display: inline-flex; flex-wrap: wrap; gap: var(--space-1); }
 /* The legal-hold box: a 24px box in its label row, all of it the target. */
 .ticket-detail .form-checkbox input { width: 1.5rem; height: 1.5rem; flex: none; }
-/* Below the two-column width the metadata comes first, under the hero. */
+/* Below the two-column width the metadata comes first, under the page header. */
 @media (max-width: 1023px) { .ticket-detail .detail-meta { order: -1; } }
 .ticket-link:hover { text-decoration: underline; }
 .ticket-form-actions { display: flex; justify-content: flex-start; margin-top: var(--space-3); }
@@ -726,6 +730,7 @@
 .ticket-event__head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); font-size: var(--text-sm); }
 .ticket-event__actor { color: var(--text-secondary); }
 .ticket-event__head .datetime { color: var(--text-muted); }
+.ticket-event__changes { list-style: disc; margin: var(--space-1) 0 0; padding-left: 1.25rem; font-size: var(--text-sm); overflow-wrap: anywhere; }
 .ticket-event__body { margin: var(--space-1) 0 0; overflow-wrap: anywhere; }
 /* Everything in an analysis is what the analysing system sent (a model
    path, a summary quoting ids): it breaks anywhere rather than run past the

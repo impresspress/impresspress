@@ -2,9 +2,10 @@
 //!
 //! Each one reads the form body a browser posts, makes the same service call
 //! as its JSON twin in `rest`, and answers with what the page swaps in: the
-//! re-rendered region and a toast, or a redirect. A refusal is the JSON error
-//! envelope `rest` answers, which htmx does not swap and the shared chrome
-//! turns into an error toast.
+//! re-rendered region and a toast, or a redirect. A refused workflow change is
+//! the form again, as it was sent, with the refusal at its field. Any other
+//! refusal is the JSON error envelope `rest` answers, which htmx does not swap
+//! and the shared chrome turns into an error toast.
 
 use std::collections::HashMap;
 
@@ -13,9 +14,9 @@ use wafer_run::{context::Context, InputStream, Message, OutputStream};
 use super::{
     models::{
         ActorType, CreateTicketInput, TicketSource, TicketTypeInput, TicketTypeUpdate,
-        WorkflowUpdate,
+        WorkflowRefusal, WorkflowUpdate,
     },
-    pages::{self, TicketPage},
+    pages::{self, TicketPage, WorkflowValues},
     repo, rest, service,
 };
 use crate::{
@@ -65,8 +66,9 @@ pub async fn create_ticket(ctx: &dyn Context, msg: &Message, input: InputStream)
 ///
 /// The form always carries the status and priority it was rendered with, so
 /// an unchanged select is the current value, which the service treats as no
-/// change. An empty Duplicate of is left out rather than sent empty: it keeps
-/// a duplicate ticket's target, and moving to any other status clears it.
+/// change. An assignee or an original it did not send at all is left alone; one
+/// sent empty is empty, which unassigns the ticket, and which a duplicate
+/// ticket's original may not be.
 pub async fn update_ticket(ctx: &dyn Context, msg: &Message, input: InputStream) -> OutputStream {
     let form = match read_form(input).await {
         Ok(form) => form,
@@ -76,8 +78,8 @@ pub async fn update_ticket(ctx: &dyn Context, msg: &Message, input: InputStream)
     let update = WorkflowUpdate {
         status: chosen(&form, "status"),
         priority: chosen(&form, "priority"),
-        assignee_id: Some(text(&form, "assignee_id").trim().to_string()),
-        duplicate_of: chosen(&form, "duplicate_of"),
+        assignee_id: form.get("assignee_id").cloned(),
+        duplicate_of: form.get("duplicate_of").cloned(),
         legal_hold: Some(checked(&form, "legal_hold")),
         reason: text(&form, "reason"),
     };
@@ -88,8 +90,43 @@ pub async fn update_ticket(ctx: &dyn Context, msg: &Message, input: InputStream)
         Ok(service::WorkflowOutcome::Unchanged(_)) => {
             ticket_swap(ctx, id, "No changes to save", "info").await
         }
+        Err(service::ServiceError::Workflow(refusal)) if ui::is_htmx(msg) => {
+            workflow_refused(ctx, id, &form, &refusal).await
+        }
         Err(error) => rest::service_error(error),
     }
+}
+
+/// A refused workflow change, as the form that was sent with `refusal` at its
+/// field. htmx swaps only a 2xx, so it is a 200, and it replaces the form
+/// alone: a note being written beside it stays.
+async fn workflow_refused(
+    ctx: &dyn Context,
+    id: &str,
+    form: &HashMap<String, String>,
+    refusal: &WorkflowRefusal,
+) -> OutputStream {
+    let view = match TicketPage::load(ctx, id).await {
+        Ok(view) => view,
+        Err(error) => return rest::service_error(service::ServiceError::Db(error)),
+    };
+    let sent = WorkflowValues {
+        status: text(form, "status"),
+        priority: text(form, "priority"),
+        assignee_id: text(form, "assignee_id"),
+        duplicate_of: text(form, "duplicate_of"),
+        reason: text(form, "reason"),
+        legal_hold: checked(form, "legal_hold"),
+    };
+    ResponseBuilder::new()
+        .set_header("HX-Retarget", &format!("#{}", pages::WORKFLOW_FORM))
+        .set_header("HX-Reswap", "outerHTML")
+        .body(
+            pages::workflow_form(&view, &sent, Some(refusal))
+                .into_string()
+                .into_bytes(),
+            "text/html; charset=utf-8",
+        )
 }
 
 /// `POST /b/tickets/admin/tickets/{id}/notes`: the ticket page's note form.
@@ -268,10 +305,600 @@ mod tests {
 
     use super::*;
     use crate::{
-        blocks::tickets::{pages::render_tests::seeded, TicketsBlock},
+        blocks::{
+            auth::repo::users::{self, InitialRole},
+            tickets::{
+                pages::render_tests::{page, seeded},
+                TicketsBlock,
+            },
+        },
         endpoint_match,
-        test_support::{admin_msg, TestContext},
+        test_support::{admin_msg, seed_user, TestContext},
     };
+
+    /// An active administrator called `name`, by id.
+    async fn administrator(ctx: &TestContext, email: &str, name: &str) -> String {
+        seed_user(email)
+            .display_name(name)
+            .role(InitialRole::Admin)
+            .insert(&ctx.fixture())
+            .await
+            .id
+    }
+
+    /// `PATCH` the ticket through the JSON API with `body`.
+    async fn api_update(
+        ctx: &TestContext,
+        ticket: &str,
+        body: serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let mut msg = admin_msg("update", &format!("/b/tickets/api/admin/tickets/{ticket}"));
+        assert!(endpoint_match::dispatch(&mut msg, crate::blocks::tickets::ROUTES).is_some());
+        let parts = wafer_block::http_codec::collect_http_response(
+            TicketsBlock::new()
+                .handle(
+                    ctx,
+                    msg,
+                    InputStream::from_bytes(body.to_string().into_bytes()),
+                )
+                .await,
+        )
+        .await;
+        (
+            parts.status,
+            serde_json::from_slice(&parts.body).unwrap_or_default(),
+        )
+    }
+
+    /// A second ticket of the type `kind`: `(id, number)`.
+    async fn another_ticket(ctx: &TestContext, kind: &str) -> (String, String) {
+        let record = service::create_ticket(
+            ctx,
+            CreateTicketInput {
+                type_id: kind.into(),
+                subject: "The original report".into(),
+                description: "The listing says Monday opening is 8am, but it is 9am.".into(),
+                source_path: String::new(),
+                subject_type: String::new(),
+                subject_id: String::new(),
+                evidence_url: String::new(),
+                reporter_email: String::new(),
+                reporter_wants_reply: false,
+                priority: None,
+            },
+            TicketSource::Api,
+            ActorType::Api,
+            "admin_1",
+            None,
+        )
+        .await
+        .expect("create ticket");
+        let reference = service::str_field(&record, "reference").to_string();
+        (record.id, reference)
+    }
+
+    /// The text of the timeline's newest entry, tags dropped.
+    fn newest_entry(html: &str) -> String {
+        let entry = html
+            .split(r#"<li class="ticket-event">"#)
+            .nth(1)
+            .expect("a timeline entry");
+        let entry = entry.split("</ol>").next().unwrap_or(entry);
+        let mut text = String::new();
+        let mut in_tag = false;
+        for c in entry.chars() {
+            match c {
+                '<' => {
+                    in_tag = true;
+                    text.push(' ');
+                }
+                '>' => in_tag = false,
+                c if !in_tag => text.push(c),
+                _ => {}
+            }
+        }
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Every refusal of the Workflow form is the form as it was sent, in
+    /// place of the form, with one sentence at the one field it is about —
+    /// and the JSON API answers the same sentence as a 400. Nothing is
+    /// written either way.
+    #[tokio::test]
+    async fn a_refused_workflow_change_is_said_at_its_field() {
+        let (ctx, _, ticket) = seeded().await;
+        let own = repo::get_ticket(&ctx, &ticket).await.expect("ticket");
+        let own_reference = service::str_field(&own, "reference").to_string();
+        let user = seed_user("user@example.com")
+            .insert(&ctx.fixture())
+            .await
+            .id;
+        let disabled = administrator(&ctx, "off@example.com", "Off").await;
+        users::set_disabled(&ctx.fixture(), &disabled, true)
+            .await
+            .expect("disable");
+        let not_assignable =
+            "A ticket can only be assigned to an administrator with an active account.";
+        let no_original = "Enter the number of the original ticket.";
+
+        // (status, assignee, duplicate of, reason) → (field, sentence).
+        let cases: [([&str; 4], &str, &str); 9] = [
+            (
+                ["resolved", "", "", ""],
+                "workflow-reason",
+                "Enter a reason for closing this ticket as Resolved.",
+            ),
+            (
+                ["resolved", "", "", "  "],
+                "workflow-reason",
+                "Enter a reason for closing this ticket as Resolved.",
+            ),
+            (
+                ["triaged", "nobody", "", "Why"],
+                "workflow-assignee",
+                not_assignable,
+            ),
+            (
+                ["triaged", &user, "", "Why"],
+                "workflow-assignee",
+                not_assignable,
+            ),
+            (
+                ["triaged", &disabled, "", "Why"],
+                "workflow-assignee",
+                not_assignable,
+            ),
+            (
+                ["duplicate", "", "", "Same report"],
+                "workflow-duplicate",
+                no_original,
+            ),
+            (
+                ["duplicate", "", "TKT-0000000000000000", "Same report"],
+                "workflow-duplicate",
+                "There is no ticket \u{201c}TKT-0000000000000000\u{201d}.",
+            ),
+            (
+                ["duplicate", "", &own_reference, "Same report"],
+                "workflow-duplicate",
+                "A ticket cannot be a duplicate of itself.",
+            ),
+            (
+                ["triaged", "", "TKT-0000000000000000", "Why"],
+                "workflow-duplicate",
+                "Only a ticket with the status Duplicate has an original.",
+            ),
+        ];
+        for ([status, assignee, duplicate, reason], field, sentence) in cases {
+            let case = format!("{status}/{assignee}/{duplicate}/{reason}");
+            let parts = submit(
+                &ctx,
+                "update",
+                &format!("{}/{ticket}", pages::INBOX),
+                &[
+                    ("status", status),
+                    ("priority", "urgent"),
+                    ("assignee_id", assignee),
+                    ("duplicate_of", duplicate),
+                    ("reason", reason),
+                    ("legal_hold", "true"),
+                ],
+            )
+            .await;
+            let html = String::from_utf8_lossy(&parts.body);
+            assert_eq!(parts.status, 200, "{case}: {html}");
+            assert_eq!(header(&parts, "HX-Retarget"), "#ticket-workflow", "{case}");
+            assert_eq!(header(&parts, "HX-Reswap"), "outerHTML", "{case}");
+            assert!(header(&parts, "HX-Trigger").is_empty(), "{case}: no toast");
+            assert!(
+                html.starts_with(r#"<form id="ticket-workflow""#),
+                "{case}: {html}"
+            );
+            assert_eq!(html.matches(r#"role="alert""#).count(), 1, "{case}: {html}");
+            assert_eq!(html.matches("aria-invalid").count(), 1, "{case}: {html}");
+            assert_eq!(html.matches(" autofocus").count(), 1, "{case}: {html}");
+            assert!(
+                html.contains(&format!(
+                    r#"<p class="form-error" id="{field}-error" role="alert">{sentence}"#
+                )),
+                "{case}: {html}"
+            );
+            let control = &html[html.find(&format!(r#"id="{field}""#)).expect("control")..];
+            let control = &control[..control.find('>').expect("closed")];
+            assert!(
+                control.contains(r#"aria-invalid="true""#)
+                    && control.contains(&format!("{field}-error"))
+                    && control.contains("autofocus"),
+                "{case}: the marked control is not {field}: {control}"
+            );
+            // As sent.
+            for kept in [
+                format!(r#"<option value="{status}" selected>"#),
+                r#"<option value="urgent" selected>"#.to_string(),
+                format!(r#"<option value="{assignee}" selected>"#),
+                format!(r#"name="duplicate_of" maxlength="160" value="{duplicate}""#),
+                format!(">{reason}</textarea>"),
+                r#"name="legal_hold" value="true" checked"#.to_string(),
+            ] {
+                assert!(html.contains(&kept), "{case}: lost {kept}: {html}");
+            }
+
+            let (code, body) = api_update(
+                &ctx,
+                &ticket,
+                serde_json::json!({
+                    "status": status,
+                    "assignee_id": assignee,
+                    "duplicate_of": duplicate,
+                    "reason": reason,
+                }),
+            )
+            .await;
+            assert_eq!(code, 400, "{case}: {body}");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .is_some_and(|message| message.starts_with(sentence)),
+                "{case}: {body}"
+            );
+            let stored = repo::get_ticket(&ctx, &ticket).await.expect("ticket");
+            assert_eq!(service::str_field(&stored, "status"), "new", "{case}");
+            assert_eq!(service::str_field(&stored, "assignee_id"), "", "{case}");
+        }
+    }
+
+    /// The ticket was closed while the form was open: the status that was sent
+    /// is refused at the status, and stays selected though the ticket cannot
+    /// move to it.
+    #[tokio::test]
+    async fn a_status_the_ticket_can_no_longer_take_is_refused_at_the_status() {
+        let (ctx, _, ticket) = seeded().await;
+        let (code, _) = api_update(
+            &ctx,
+            &ticket,
+            serde_json::json!({"status": "resolved", "reason": "Fixed"}),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let parts = submit(
+            &ctx,
+            "update",
+            &format!("{}/{ticket}", pages::INBOX),
+            &[
+                ("status", "investigating"),
+                ("priority", "urgent"),
+                ("assignee_id", ""),
+                ("duplicate_of", ""),
+                ("reason", "Looking"),
+            ],
+        )
+        .await;
+        let html = String::from_utf8_lossy(&parts.body);
+        assert!(
+            html.contains(
+                r#"id="workflow-status-error" role="alert">This ticket is closed as Resolved."#
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"<option value="investigating" selected>Investigating</option>"#),
+            "{html}"
+        );
+        assert!(html.contains(">Looking</textarea>"), "{html}");
+    }
+
+    /// Both ways in take a ticket's number, in any letter case, and its id;
+    /// the id is what is stored, and the page shows the number. The form
+    /// re-sends the number it shows, which is no change; emptying the field
+    /// of a duplicate is refused; reopening drops the original.
+    #[tokio::test]
+    async fn an_original_is_named_by_its_number_or_id() {
+        let (ctx, kind, ticket) = seeded().await;
+        let (original, number) = another_ticket(&ctx, &kind).await;
+        let path = format!("{}/{ticket}", pages::INBOX);
+        let save = |status: &'static str, original: String, reason: &'static str| {
+            let (ctx, path) = (&ctx, &path);
+            async move {
+                let parts = submit(
+                    ctx,
+                    "update",
+                    path,
+                    &[
+                        ("status", status),
+                        ("priority", "urgent"),
+                        ("assignee_id", ""),
+                        ("duplicate_of", &original),
+                        ("reason", reason),
+                    ],
+                )
+                .await;
+                (
+                    header(&parts, "HX-Trigger").to_string(),
+                    String::from_utf8_lossy(&parts.body).into_owned(),
+                )
+            }
+        };
+        let stored = || async {
+            let row = repo::get_ticket(&ctx, &ticket).await.expect("ticket");
+            service::str_field(&row, "duplicate_of").to_string()
+        };
+
+        let sent = format!(" {} ", number.to_lowercase());
+        let (trigger, html) = save("duplicate", sent, "Same report").await;
+        assert!(trigger.contains("Ticket updated"), "{html}");
+        assert_eq!(stored().await, original);
+        assert!(
+            html.contains(&format!(
+                r#"name="duplicate_of" maxlength="160" value="{number}""#
+            )),
+            "{html}"
+        );
+        assert_eq!(
+            html.matches(&format!(r#"href="{}/{original}""#, pages::INBOX))
+                .count(),
+            1,
+            "{html}"
+        );
+        let entry = newest_entry(&html);
+        assert!(
+            entry.starts_with("Moved from New to Duplicate by Unknown (admin_1)")
+                && entry.contains(&format!("Duplicate of {number}"))
+                && entry.contains("Same report"),
+            "{entry}"
+        );
+
+        let (trigger, html) = save("duplicate", number.clone(), "").await;
+        assert!(trigger.contains("No changes to save"), "{html}");
+        let (_, html) = save("duplicate", String::new(), "").await;
+        assert!(html.contains(r#"id="workflow-duplicate-error""#), "{html}");
+        assert_eq!(stored().await, original);
+
+        let (trigger, html) = save("triaged", number.clone(), "").await;
+        assert!(trigger.contains("Ticket updated"), "{html}");
+        assert_eq!(stored().await, "");
+        assert!(
+            newest_entry(&html).contains(&format!("No longer a duplicate of {number}")),
+            "{html}"
+        );
+
+        for named in [number.clone(), original.clone()] {
+            let (code, body) = api_update(
+                &ctx,
+                &ticket,
+                serde_json::json!({
+                    "status": "duplicate", "duplicate_of": named, "reason": "Same report",
+                }),
+            )
+            .await;
+            assert_eq!(code, 200, "{body}");
+            assert_eq!(body["duplicate_of"], serde_json::json!(original));
+            let (code, _) =
+                api_update(&ctx, &ticket, serde_json::json!({"status": "triaged"})).await;
+            assert_eq!(code, 200);
+        }
+    }
+
+    /// A duplicate whose original was deleted by retention can still be
+    /// worked, and its page says the original is gone.
+    #[tokio::test]
+    async fn a_duplicate_outlives_its_original() {
+        let (ctx, kind, ticket) = seeded().await;
+        let (original, number) = another_ticket(&ctx, &kind).await;
+        let (code, _) = api_update(
+            &ctx,
+            &ticket,
+            serde_json::json!({
+                "status": "duplicate", "duplicate_of": number, "reason": "Same report",
+            }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        wafer_core::clients::database::delete(&ctx, repo::TICKETS, &original)
+            .await
+            .expect("delete the original");
+
+        let path = format!("{}/{ticket}", pages::INBOX);
+        let html = page(&ctx, &path).await;
+        assert!(html.contains("A deleted ticket ("), "{html}");
+        assert!(html.contains(&format!(r#"value="{original}""#)), "{html}");
+        let parts = submit(
+            &ctx,
+            "update",
+            &path,
+            &[
+                ("status", "duplicate"),
+                ("priority", "low"),
+                ("assignee_id", ""),
+                ("duplicate_of", &original),
+                ("reason", ""),
+            ],
+        )
+        .await;
+        assert!(
+            header(&parts, "HX-Trigger").contains("Ticket updated"),
+            "{}",
+            String::from_utf8_lossy(&parts.body)
+        );
+    }
+
+    /// An assignee stored before the rule, or who has since lost the role,
+    /// stays selected as what they are, and does not stop another field from
+    /// being saved.
+    #[tokio::test]
+    async fn a_stored_assignee_who_cannot_be_chosen_is_shown_and_kept() {
+        let (ctx, _, ticket) = seeded().await;
+        let path = format!("{}/{ticket}", pages::INBOX);
+        let left = administrator(&ctx, "left@example.com", "Lee Left").await;
+        users::set_disabled(&ctx.fixture(), &left, true)
+            .await
+            .expect("disable");
+        let left_name = "Lee Left (left@example.com) \u{2013} not an active administrator";
+        for (stored, name, priority) in [
+            ("nobody", "Unknown (nobody)", "low"),
+            (left.as_str(), left_name, "high"),
+        ] {
+            repo::update_ticket(
+                &ctx,
+                &ticket,
+                HashMap::from([("assignee_id".to_string(), serde_json::json!(stored))]),
+            )
+            .await
+            .expect("store the assignee");
+            let html = page(&ctx, &path).await;
+            assert!(
+                html.contains(&format!(
+                    r#"<option value="{stored}" selected>{name}</option>"#
+                )),
+                "{html}"
+            );
+            let parts = submit(
+                &ctx,
+                "update",
+                &path,
+                &[
+                    ("status", "new"),
+                    ("priority", priority),
+                    ("assignee_id", stored),
+                    ("duplicate_of", ""),
+                    ("reason", ""),
+                ],
+            )
+            .await;
+            assert!(header(&parts, "HX-Trigger").contains("Ticket updated"));
+            let row = repo::get_ticket(&ctx, &ticket).await.expect("ticket");
+            assert_eq!(service::str_field(&row, "priority"), priority);
+            assert_eq!(service::str_field(&row, "assignee_id"), stored);
+        }
+    }
+
+    /// Each entry says what changed, from what to what, and who did it; one
+    /// save that changes several things says each. An entry recorded without
+    /// the replaced values says only what it set.
+    #[tokio::test]
+    async fn the_timeline_says_what_changed_and_who_did_it() {
+        let (ctx, _, ticket) = seeded().await;
+        let ana = administrator(&ctx, "ana@example.com", "Ana Lopez").await;
+        let bo = administrator(&ctx, "bo@example.com", "Bo Chen").await;
+        let change = |body: serde_json::Value| {
+            let (ctx, ticket, ana) = (&ctx, &ticket, &ana);
+            async move {
+                let update = serde_json::from_value(body).expect("a workflow update");
+                service::update_workflow(ctx, ticket, update, ActorType::Admin, ana)
+                    .await
+                    .expect("update");
+                newest_entry(&page(ctx, &format!("{}/{ticket}", pages::INBOX)).await)
+            }
+        };
+        let by = "by Ana Lopez";
+        for (body, said) in [
+            (
+                serde_json::json!({"assignee_id": ana}),
+                format!("Assigned to Ana Lopez (ana@example.com) {by}"),
+            ),
+            (
+                serde_json::json!({"assignee_id": bo}),
+                format!(
+                    "Reassigned from Ana Lopez (ana@example.com) to Bo Chen (bo@example.com) {by}"
+                ),
+            ),
+            (
+                serde_json::json!({"assignee_id": ""}),
+                format!("Unassigned from Bo Chen (bo@example.com) {by}"),
+            ),
+            (
+                serde_json::json!({"priority": "low"}),
+                format!("Priority changed from Urgent to Low {by}"),
+            ),
+        ] {
+            let entry = change(body).await;
+            assert!(entry.starts_with(&said), "{said}: {entry}");
+        }
+        let resolved = change(
+            serde_json::json!({"status": "resolved", "legal_hold": true, "reason": "Fixed"}),
+        )
+        .await;
+        assert!(
+            resolved.starts_with(&format!("Moved from New to Resolved {by}"))
+                && resolved.contains("Legal hold placed Fixed"),
+            "{resolved}"
+        );
+
+        repo::append_event(
+            &ctx,
+            &ticket,
+            "resolved",
+            ActorType::Admin,
+            "gone",
+            "",
+            &serde_json::json!({"status": "resolved", "assignee_id": "nobody"}),
+            None,
+        )
+        .await
+        .expect("an entry without the replaced values");
+        let entry = newest_entry(&page(&ctx, &format!("{}/{ticket}", pages::INBOX)).await);
+        assert!(
+            entry.starts_with("Moved to Resolved by Unknown (gone)")
+                && entry.contains("Assigned to Unknown (nobody)"),
+            "{entry}"
+        );
+    }
+
+    /// The first entry names the way the ticket came in, for each of them.
+    #[tokio::test]
+    async fn a_created_entry_names_its_origin() {
+        let (ctx, kind, _) = seeded().await;
+        for (source, actor, id, said) in [
+            (
+                TicketSource::PublicForm,
+                ActorType::Public,
+                "",
+                "Created from the public form by the reporter",
+            ),
+            (
+                TicketSource::Admin,
+                ActorType::Admin,
+                "gone",
+                "Created in the admin by Unknown (gone)",
+            ),
+            (
+                TicketSource::Api,
+                ActorType::Api,
+                "gone",
+                "Created via API by Unknown (gone)",
+            ),
+            (
+                TicketSource::Ai,
+                ActorType::Ai,
+                "gone",
+                "Created via AI by Unknown (gone)",
+            ),
+        ] {
+            let ticket = service::create_ticket(
+                &ctx,
+                CreateTicketInput {
+                    type_id: kind.clone(),
+                    subject: "Footer link is broken".into(),
+                    description: "The privacy link in the footer answers 404.".into(),
+                    source_path: String::new(),
+                    subject_type: String::new(),
+                    subject_id: String::new(),
+                    evidence_url: String::new(),
+                    reporter_email: String::new(),
+                    reporter_wants_reply: false,
+                    priority: None,
+                },
+                source,
+                actor,
+                id,
+                None,
+            )
+            .await
+            .expect("create ticket");
+            let html = page(&ctx, &format!("{}/{}", pages::INBOX, ticket.id)).await;
+            let entry = newest_entry(&html);
+            assert!(entry.starts_with(said), "{said}: {entry}");
+        }
+    }
 
     /// Post `fields` to `path` the way htmx submits a form, through the
     /// block's own dispatch.
@@ -373,6 +1000,7 @@ mod tests {
     #[tokio::test]
     async fn the_workflow_form_moves_the_ticket_and_re_renders_it() {
         let (ctx, _, ticket) = seeded().await;
+        let ana = administrator(&ctx, "ana@example.com", "Ana Lopez").await;
         let parts = submit(
             &ctx,
             "update",
@@ -380,7 +1008,7 @@ mod tests {
             &[
                 ("status", "investigating"),
                 ("priority", "high"),
-                ("assignee_id", "admin_1"),
+                ("assignee_id", &ana),
                 ("duplicate_of", ""),
                 ("reason", "Picked up"),
                 ("legal_hold", "true"),
@@ -398,7 +1026,7 @@ mod tests {
         assert!(header(&parts, "HX-Trigger").contains("Ticket updated"));
         let stored = repo::get_ticket(&ctx, &ticket).await.expect("ticket");
         assert_eq!(service::str_field(&stored, "status"), "investigating");
-        assert_eq!(service::str_field(&stored, "assignee_id"), "admin_1");
+        assert_eq!(service::str_field(&stored, "assignee_id"), ana);
         assert!(service::bool_field(&stored, "legal_hold"));
     }
 
@@ -430,13 +1058,19 @@ mod tests {
         let after = repo::list_events(&ctx, &ticket, 50).await.expect("events");
         assert_eq!(after.len(), before, "an unchanged save is not an event");
 
-        // A reason with no change is refused, not dropped: the form keeps
-        // it (a refusal is not swapped) and says where a comment goes.
+        // A reason with no change is refused, not dropped: the form comes
+        // back holding it and says where a comment goes.
         let mut reason_only = unchanged;
         reason_only[4] = ("reason", "Just a comment");
         let refused = submit(&ctx, "update", &path, &reason_only).await;
-        assert_eq!(refused.status, 400);
-        assert!(String::from_utf8_lossy(&refused.body).contains(service::REASON_WITHOUT_CHANGE));
+        let html = String::from_utf8_lossy(&refused.body);
+        assert!(
+            html.contains(&format!(
+                r#"id="workflow-reason-error" role="alert">{}"#,
+                service::REASON_WITHOUT_CHANGE
+            )) && html.contains(">Just a comment</textarea>"),
+            "{html}"
+        );
         let after = repo::list_events(&ctx, &ticket, 50).await.expect("events");
         assert_eq!(after.len(), before, "a refused save is not an event");
 
@@ -457,7 +1091,7 @@ mod tests {
         };
         assert_eq!(
             metadata,
-            serde_json::json!({ "priority": "low" }),
+            serde_json::json!({ "priority": "low", "previous": { "priority": "urgent" } }),
             "{:?}",
             events[0]
         );
@@ -503,28 +1137,6 @@ mod tests {
             .expect("events")
             .len();
         assert_eq!(after, before);
-    }
-
-    /// Closing without a reason is refused with the service's sentence, and
-    /// nothing changes.
-    #[tokio::test]
-    async fn closing_without_a_reason_is_refused() {
-        let (ctx, _, ticket) = seeded().await;
-        let parts = submit(
-            &ctx,
-            "update",
-            &format!("{}/{ticket}", pages::INBOX),
-            &[
-                ("status", "resolved"),
-                ("priority", "urgent"),
-                ("assignee_id", ""),
-            ],
-        )
-        .await;
-        assert_eq!(parts.status, 400);
-        assert!(String::from_utf8_lossy(&parts.body).contains("a reason is required"));
-        let stored = repo::get_ticket(&ctx, &ticket).await.expect("ticket");
-        assert_eq!(service::str_field(&stored, "status"), "new");
     }
 
     #[tokio::test]

@@ -4,6 +4,8 @@ use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ui::components::humanize;
+
 macro_rules! string_enum {
     ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +308,37 @@ impl CreateTicketInput {
     }
 }
 
+/// The field of a workflow change a refusal is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowField {
+    Status,
+    Priority,
+    Assignee,
+    DuplicateOf,
+    Reason,
+}
+
+/// A refused workflow change: the one field it is about and the sentence
+/// shown beside it (and answered as the message by the JSON API).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct WorkflowRefusal {
+    pub field: WorkflowField,
+    pub message: String,
+}
+
+impl WorkflowRefusal {
+    pub fn new(field: WorkflowField, message: impl Into<String>) -> Self {
+        Self {
+            field,
+            message: message.into(),
+        }
+    }
+}
+
+/// The longest reason a workflow change records, in characters.
+pub const REASON_MAX_CHARS: usize = 4_000;
+
 /// Request body of `PATCH /b/tickets/api/admin/tickets/{id}`.
 ///
 /// Only workflow fields are mutable. The original report is immutable: no
@@ -320,10 +353,13 @@ pub struct WorkflowUpdate {
     pub status: Option<String>,
     /// `"low"`, `"normal"`, `"high"` or `"urgent"`.
     pub priority: Option<String>,
-    /// Id of the reviewer to assign, or `""` to unassign.
+    /// Account id of the person to assign, or `""` to unassign. Must be an
+    /// administrator whose account is active; the assignee the ticket already
+    /// has is always accepted.
     pub assignee_id: Option<String>,
-    /// Id of the ticket this one duplicates. Required when moving to
-    /// `"duplicate"`, and must name an existing, different ticket.
+    /// The ticket this one duplicates: its number (`"TKT-…"`) or its id.
+    /// Required when moving to `"duplicate"`, refused with any other status,
+    /// and must name an existing, different ticket.
     pub duplicate_of: Option<String>,
     /// Suspend retention for this ticket. A ticket under hold never expires.
     pub legal_hold: Option<bool>,
@@ -336,49 +372,54 @@ pub struct WorkflowUpdate {
 }
 
 impl WorkflowUpdate {
-    pub fn validate(
-        &self,
-        ticket_id: &str,
-        current: TicketStatus,
-    ) -> Result<Option<TicketStatus>, String> {
-        let next = self.status.as_deref().map(str::parse).transpose()?;
+    /// The checks that need nothing but the request and the ticket's status;
+    /// answers the requested status. Who may be assigned and which ticket
+    /// `duplicate_of` names are looked up by `service::update_workflow`.
+    pub fn validate(&self, current: TicketStatus) -> Result<Option<TicketStatus>, WorkflowRefusal> {
+        let next = self
+            .status
+            .as_deref()
+            .map(|status| {
+                status.parse::<TicketStatus>().map_err(|_| {
+                    WorkflowRefusal::new(
+                        WorkflowField::Status,
+                        "Choose one of the ticket statuses.",
+                    )
+                })
+            })
+            .transpose()?;
+        if let Some(priority) = &self.priority {
+            priority.parse::<Priority>().map_err(|_| {
+                WorkflowRefusal::new(WorkflowField::Priority, "Choose one of the priorities.")
+            })?;
+        }
         if let Some(next) = next {
             if !current.can_transition_to(next) {
-                return Err(format!("cannot move {current} to {next}"));
+                return Err(WorkflowRefusal::new(
+                    WorkflowField::Status,
+                    format!(
+                        "This ticket is closed as {}. A closed ticket can only be reopened as \
+                         Triaged.",
+                        humanize(current.as_str())
+                    ),
+                ));
             }
             if next != current && next.requires_reason() && self.reason.trim().is_empty() {
-                return Err(format!("a reason is required when moving to {next}"));
-            }
-            if next == TicketStatus::Duplicate && current != TicketStatus::Duplicate {
-                let duplicate = self
-                    .duplicate_of
-                    .as_deref()
-                    .filter(|v| !v.is_empty())
-                    .ok_or_else(|| "duplicate_of is required".to_string())?;
-                if duplicate == ticket_id {
-                    return Err("a ticket cannot duplicate itself".into());
-                }
+                return Err(WorkflowRefusal::new(
+                    WorkflowField::Reason,
+                    format!(
+                        "Enter a reason for closing this ticket as {}.",
+                        humanize(next.as_str())
+                    ),
+                ));
             }
         }
-        if let Some(duplicate) = self
-            .duplicate_of
-            .as_deref()
-            .filter(|value| !value.is_empty())
-        {
-            validate_identifier(duplicate, 1, 160, "duplicate target")?;
-            if duplicate == ticket_id {
-                return Err("a ticket cannot duplicate itself".into());
-            }
-        }
-        if let Some(priority) = &self.priority {
-            priority.parse::<Priority>()?;
-        }
-        if let Some(assignee) = &self.assignee_id {
-            if !assignee.is_empty() {
-                validate_identifier(assignee, 1, 160, "assignee id")?;
-            }
-        }
-        validate_chars(&self.reason, 0, 4_000, "reason")?;
+        validate_chars(&self.reason, 0, REASON_MAX_CHARS, "reason").map_err(|_| {
+            WorkflowRefusal::new(
+                WorkflowField::Reason,
+                format!("The reason must be plain text of at most {REASON_MAX_CHARS} characters."),
+            )
+        })?;
         Ok(next)
     }
 }
@@ -600,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn workflow_closure_and_duplicate_require_context() {
+    fn workflow_closure_requires_a_reason() {
         let update = WorkflowUpdate {
             status: Some("duplicate".into()),
             priority: None,
@@ -610,13 +651,23 @@ mod tests {
             reason: "Same report".into(),
         };
         assert_eq!(
-            update.validate("self", TicketStatus::New).unwrap(),
+            update.validate(TicketStatus::New).unwrap(),
             Some(TicketStatus::Duplicate)
         );
 
         let mut invalid = update;
         invalid.reason.clear();
-        assert!(invalid.validate("self", TicketStatus::New).is_err());
+        assert_eq!(
+            invalid.validate(TicketStatus::New).unwrap_err(),
+            WorkflowRefusal::new(
+                WorkflowField::Reason,
+                "Enter a reason for closing this ticket as Duplicate."
+            )
+        );
+        assert_eq!(
+            invalid.validate(TicketStatus::Resolved).unwrap_err().field,
+            WorkflowField::Status
+        );
     }
 
     #[test]

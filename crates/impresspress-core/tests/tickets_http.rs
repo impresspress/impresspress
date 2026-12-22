@@ -14,6 +14,9 @@ use wafer_core::{
 };
 use wafer_run::{Block, InputStream, Message};
 
+/// As long as the setting's rule asks for.
+const IDENTITY_SECRET: &str = "independent-identity-secret-0123456789";
+
 #[derive(Clone)]
 struct TurnstileNetwork {
     hostname: String,
@@ -89,7 +92,7 @@ async fn ready_context(
         (config::PUBLIC_ENABLED, "true"),
         (config::TURNSTILE_SITE_KEY, "site-key"),
         (config::TURNSTILE_SECRET_KEY, "turnstile-secret"),
-        (config::IDENTITY_SECRET, "independent-identity-secret"),
+        (config::IDENTITY_SECRET, IDENTITY_SECRET),
         (config::IDENTITY_MAX, "3"),
         (config::IDENTITY_WINDOW, "3600"),
         (config::GLOBAL_MAX, "100"),
@@ -138,7 +141,7 @@ fn valid_submission(type_id: &str) -> Value {
         "reporter_email": "",
         "reporter_wants_reply": false,
         "form_token": abuse::issue_form_token(
-            "independent-identity-secret",
+            IDENTITY_SECRET,
             abuse::now_secs(),
         ),
         "turnstile_token": "single-use-test-token",
@@ -206,6 +209,14 @@ async fn form_escapes_type_copy_and_is_unavailable_without_readiness() {
     let unavailable_html = String::from_utf8(unavailable.body).unwrap();
     assert!(unavailable_html.contains("Reporting is temporarily unavailable"));
     assert!(!unavailable_html.contains("challenges.cloudflare.com/turnstile"));
+    // The text and, in this debug build, the reasons are the card's content.
+    assert!(
+        unavailable_html.contains(concat!(
+            r#"<div class="public-page__content"><p>Please try again later.</p>"#,
+            "<ul><li>Public submissions are disabled</li>"
+        )),
+        "{unavailable_html}"
+    );
 
     let (ctx, _, _) = ready_context("example.test", "<script>alert(1)</script>").await;
     service::create_type(
@@ -238,7 +249,7 @@ async fn form_escapes_type_copy_and_is_unavailable_without_readiness() {
     assert!(html.contains("consent.required = requiresContact"));
     assert!(html.contains("Evidence URL (recommended)"));
     assert!(!html.contains("turnstile-secret"));
-    assert!(!html.contains("independent-identity-secret"));
+    assert!(!html.contains(IDENTITY_SECRET));
 }
 
 #[tokio::test]
