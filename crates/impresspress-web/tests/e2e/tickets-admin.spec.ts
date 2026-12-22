@@ -103,11 +103,10 @@ test.describe('tickets admin', () => {
 
         // A created ticket opens on its own page.
         await expect(page).toHaveURL(/\/b\/tickets\/admin\/tickets\/[^/?]+$/);
-        await expect(page.getByRole('heading', { level: 1 })).toHaveText(/^TKT-/);
-        await expect(page.getByRole('heading', { level: 2, name: subject })).toBeVisible();
-        const hero = page.locator('.detail-hero');
-        await expect(hero.getByText('New', { exact: true })).toBeVisible();
-        await expect(hero.getByText('High', { exact: true })).toBeVisible();
+        await expect(page.getByRole('heading', { level: 1 })).toHaveText(new RegExp(`^TKT-[0-9A-F]{16}: ${subject}$`));
+        const rail = page.getByRole('complementary', { name: 'Details' });
+        await expect(rail.getByText('New', { exact: true })).toBeVisible();
+        await expect(rail.getByText('High', { exact: true })).toBeVisible();
 
         // An internal note lands on the timeline, with a toast.
         await page.getByRole('textbox', { name: 'Internal note' }).fill('Checked the footer template.');
@@ -127,19 +126,33 @@ test.describe('tickets admin', () => {
         await page.getByRole('combobox', { name: 'Status' }).selectOption('investigating');
         await saveChanges(page);
         await expect(page.locator('.toast-success', { hasText: 'Ticket updated' })).toBeVisible();
-        await expect(hero.getByText('Investigating', { exact: true })).toBeVisible();
-        await expect(page.locator('.ticket-timeline')).toContainText('Moved to Investigating');
+        await expect(rail.getByText('Investigating', { exact: true })).toBeVisible();
+        await expect(page.locator('.ticket-timeline')).toContainText('Moved from New to Investigating');
 
-        // Closing without a reason is refused with the server's sentence, and
-        // nothing changes.
+        // Closing without a reason is refused at the Reason field, which has
+        // the focus; the form is as it was sent, a note being written beside
+        // it stays, and nothing changes.
+        const assignee = page.getByRole('combobox', { name: 'Assignee' });
+        await assignee.selectOption({ index: 1 });
+        const chosen = await assignee.inputValue();
+        await page.getByRole('textbox', { name: 'Internal note' }).fill('Half a thought');
         await page.getByRole('combobox', { name: 'Status' }).selectOption('resolved');
         await saveChanges(page);
-        await expect(page.locator('.toast-error', { hasText: 'a reason is required' })).toBeVisible();
-        await expect(hero.getByText('Investigating', { exact: true })).toBeVisible();
+        const reason = page.getByRole('textbox', { name: 'Reason' });
+        await expect(page.getByRole('alert').filter({ hasText: 'Enter a reason for closing this ticket as Resolved.' })).toBeVisible();
+        await expect(reason).toBeFocused();
+        await expect(reason).toBeInViewport();
+        await expect(reason).toHaveAccessibleDescription(/Enter a reason for closing this ticket as Resolved\./);
+        await expect(page.locator('.toast-error')).toHaveCount(0);
+        await expect(page.getByRole('combobox', { name: 'Status' })).toHaveValue('resolved');
+        await expect(assignee).toHaveValue(chosen);
+        await expect(page.getByRole('textbox', { name: 'Internal note' })).toHaveValue('Half a thought');
+        await expect(rail.getByText('Investigating', { exact: true })).toBeVisible();
 
-        await page.getByRole('textbox', { name: 'Reason' }).fill('Fixed the link.');
+        await reason.fill('Fixed the link.');
         await saveChanges(page);
-        await expect(hero.getByText('Resolved', { exact: true })).toBeVisible();
+        await expect(rail.getByText('Resolved', { exact: true })).toBeVisible();
+        await expect(page.locator('.ticket-timeline')).toContainText('Assigned to');
 
         // The inbox filters by the real status set.
         await page.goto('/b/tickets/admin/tickets', { waitUntil: 'networkidle' });
@@ -149,6 +162,12 @@ test.describe('tickets admin', () => {
         await expect(page).toHaveURL(/status=resolved/);
         const row = page.locator('.data-table__row', { hasText: subject });
         await expect(row).toBeVisible();
+
+        // With a filter on, Apply filters and Clear sit on one line.
+        await openFilters(page);
+        const apply = await page.getByRole('button', { name: 'Apply filters' }).boundingBox();
+        const clear = await page.getByRole('link', { name: 'Clear', exact: true }).boundingBox();
+        expect(clear?.y).toBeCloseTo(apply?.y ?? -1, 0);
 
         await openFilters(page);
         await page.getByRole('combobox', { name: 'Status' }).selectOption('spam');
@@ -160,13 +179,13 @@ test.describe('tickets admin', () => {
 
         // A row opens its ticket.
         await page.locator('.data-table__row', { hasText: subject }).click();
-        await expect(page.getByRole('heading', { level: 2, name: subject })).toBeVisible();
+        await expect(page.getByRole('heading', { level: 1, name: subject })).toBeVisible();
       });
     });
   }
 
   // The pages with the long values a real deployment holds — a type title
-  // in parentheses, a subject, an assignee id and a page path with no space,
+  // in parentheses, a subject, an assignee's name and a page path with no space,
   // a subject that is a pasted URL,
   // an analysis quoting ids — at every width from the phone to 1280: no page
   // scrolls sideways, no record table scrolls inside its frame, no card
@@ -216,9 +235,26 @@ test.describe('tickets admin', () => {
     });
     expect(pasted.ok(), await pasted.text()).toBe(true);
     const pastedId = ((await pasted.json()) as { id: string }).id;
+    // A ticket is assigned to an administrator, so the long name is a real
+    // one's.
+    const signup = await api.post('/b/auth/api/signup', {
+      headers,
+      data: {
+        email: `ana.lucia.fernandez-gonzalez-${UNIQUE}@northwind-traders-production.example.com`,
+        password: 'Correct-Horse-9271',
+        name: 'Ana Lucía Fernández-González de la Vega y Montemayor',
+      },
+    });
+    expect(signup.ok(), await signup.text()).toBe(true);
+    const assigneeId = ((await signup.json()) as { user: { id: string } }).user.id;
+    const granted = await api.post('/b/admin/api/iam/user-roles', {
+      headers,
+      data: { user_id: assigneeId, role: 'admin' },
+    });
+    expect(granted.ok(), await granted.text()).toBe(true);
     const assigned = await api.patch(`/b/tickets/api/admin/tickets/${ticketId}`, {
       headers,
-      data: { assignee_id: 'user_01HZX9Q2KZp7a9XyTqAbCdEfGh-ana.lucia.fernandez-gonzalez', reason: '' },
+      data: { assignee_id: assigneeId, reason: '' },
     });
     expect(assigned.ok(), await assigned.text()).toBe(true);
     const analysis = await api.post(`/b/tickets/api/admin/tickets/${ticketId}/analyses`, {
