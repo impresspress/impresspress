@@ -696,16 +696,33 @@ fn capability_path_templates<B: Borrow<BlockInfo>>(block_infos: &[B]) -> Vec<&st
         .collect()
 }
 
-/// A path in the shape [`redact_capability_path_vars`] compares against a
-/// route template: lowercased, with trailing slashes removed.
+/// A request path, route template or route prefix in the shape the request
+/// log compares: lowercased, with trailing slashes removed.
 ///
-/// Neither transformation is what the ROUTER does — routing is case-sensitive
-/// and `/b/storage/direct/x/` genuinely resolves to nothing. That asymmetry is
+/// Both sides of a comparison take this shape ([`loosely_matches`] for
+/// templates). A template may itself end in `/` (`/b/admin/`,
+/// `/b/storage/{bucket}/{prefix...}/`), and nothing stops a block declaring a
+/// literal segment with capitals in it; normalising the path alone would leave
+/// such a template unable to match even the request that names it exactly.
+///
+/// The ROUTER is stricter: routing is case-sensitive, and
+/// `/b/storage/direct/x/` genuinely resolves to nothing. That asymmetry is
 /// the point: the router's job is to decide what to serve, and this one's is
-/// to decide what must not be written down, which has to be the more
-/// suspicious of the two.
+/// to decide what may be written down, which has to be the more suspicious of
+/// the two.
 fn normalize_for_match(path: &str) -> String {
     path.trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Whether a path already in [`normalize_for_match`] shape matches `template`
+/// once the template is put in that shape too: the one rule both
+/// [`redact_capability_path_vars`] and [`resembles_a_declared_route`] match by.
+///
+/// Every request the router matches to a template matches it here, with one
+/// exception: a path whose `{rest...}` value is nothing but slashes
+/// (`/b/x//`), which the trim leaves with no value to bind.
+fn loosely_matches(template: &str, normalized_path: &str) -> bool {
+    endpoint_match::match_template(&normalize_for_match(template), normalized_path).is_some()
 }
 
 /// `path` with every capability-bound segment replaced by the variable's own
@@ -728,11 +745,12 @@ fn normalize_for_match(path: &str) -> String {
 /// host-style prefix. Both 404 — no file is served — and both would otherwise
 /// put the capability into the audit table in the clear.
 ///
-/// So the match runs against a normalised path ([`normalize_for_match`]:
-/// lowercased, trailing slashes trimmed) while the REBUILD takes its literal
-/// and non-capability segments from the path as it arrived. The row therefore
-/// keeps the casing that explains why the request missed, and loses only the
-/// stray trailing slash and the credential.
+/// So the match compares path and template with both normalised
+/// ([`loosely_matches`]: lowercased, trailing slashes trimmed) while the
+/// REBUILD takes its literal and non-capability segments from the path as it
+/// arrived. The row therefore keeps the casing that explains why the request
+/// missed. Its trailing slash is the template's rather than the request's, so
+/// the slashed and bare spellings of one route are stored alike.
 ///
 /// Over-matching here is the cheap direction: the worst it can do is print
 /// `{token}` in place of one segment of a path that was never going to serve
@@ -751,13 +769,13 @@ fn redact_capability_path_vars<B: Borrow<BlockInfo>>(
 ) -> Option<String> {
     let normalized = normalize_for_match(path);
     for template in capability_path_templates(block_infos) {
-        if endpoint_match::match_template(template, &normalized).is_none() {
+        if !loosely_matches(template, &normalized) {
             continue;
         }
-        let template_segments: Vec<&str> = template.split('/').collect();
         // Rebuilt from the path as it ARRIVED, not from the normalised copy,
-        // so the row keeps the request's own casing. The trailing-slash trim
-        // is what makes the two align segment for segment.
+        // so the row keeps the request's own casing. Trimming the trailing
+        // slashes of both is what makes the two align segment for segment.
+        let template_segments: Vec<&str> = template.trim_end_matches('/').split('/').collect();
         let path_segments: Vec<&str> = path.trim_end_matches('/').split('/').collect();
         let mut out: Vec<&str> = Vec::with_capacity(path_segments.len());
         for (i, segment) in template_segments.iter().enumerate() {
@@ -785,7 +803,11 @@ fn redact_capability_path_vars<B: Borrow<BlockInfo>>(
                 out.push(path_segments.get(i).copied().unwrap_or(segment));
             }
         }
-        return Some(out.join("/"));
+        let mut rebuilt = out.join("/");
+        if template.ends_with('/') {
+            rebuilt.push('/');
+        }
+        return Some(rebuilt);
     }
     None
 }
@@ -809,8 +831,9 @@ pub const UNMATCHED_PATH_LABEL: &str = "<unmatched>";
 
 /// Whether `path` resembles a route this build serves.
 ///
-/// Matched the same loose way [`redact_capability_path_vars`] matches, and for
-/// the same reason: this decides what is worth writing down, not what to
+/// Matched by the rule [`redact_capability_path_vars`] matches by
+/// ([`loosely_matches`]: case and trailing slashes ignored on both sides), and
+/// for the same reason: this decides what is worth writing down, not what to
 /// serve, so it must be the more generous of the two. A path that ALMOST names
 /// a route is a user's mistake and keeps its row; only one that names nothing
 /// at all collapses.
@@ -857,7 +880,7 @@ fn resembles_a_declared_route<B: Borrow<BlockInfo>>(
         .iter()
         .map(Borrow::borrow)
         .flat_map(|info: &BlockInfo| info.endpoints.iter())
-        .any(|endpoint| endpoint_match::match_template(&endpoint.path, &normalized).is_some())
+        .any(|endpoint| loosely_matches(&endpoint.path, &normalized))
 }
 
 /// The HTTP method the client sent, as `http_codec::build_http_message`
@@ -3600,6 +3623,42 @@ mod secret_path_redaction_tests {
         );
         assert_eq!(redact_capability_path_vars("/b/x/photos", &infos), None);
     }
+
+    /// A template's own trailing slash or capitals must not hide the
+    /// capability it binds, and the rebuilt row must keep its shape: every
+    /// segment in place, the trailing slash the template's.
+    #[test]
+    fn a_template_ending_in_a_slash_has_its_capability_redacted() {
+        for (template, path, stored) in [
+            ("/b/x/{token}/", "/b/x/abc123", "/b/x/{token}/"),
+            ("/b/Share/{token}", "/b/Share/abc123", "/b/Share/{token}"),
+            (
+                "/b/x/{token}/{rest...}/",
+                "/b/X/abc123/Docs/2026",
+                "/b/X/{token}/Docs/2026/",
+            ),
+            (
+                "/b/x/{bucket}/{token...}/",
+                "/b/x/photos/abc/123",
+                "/b/x/photos/{token...}/",
+            ),
+        ] {
+            let infos = vec![
+                BlockInfo::new("t/x", "0", "http-handler@v1", "probe").endpoints(vec![
+                    wafer_run::BlockEndpoint::get(template)
+                        .auth(wafer_run::AuthLevel::Public)
+                        .summary("probe"),
+                ]),
+            ];
+            for path in [path.to_string(), format!("{path}/")] {
+                assert_eq!(
+                    redact_capability_path_vars(&path, &infos).as_deref(),
+                    Some(stored),
+                    "{path} against {template}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4133,8 +4192,136 @@ mod request_log_policy_tests {
         );
     }
 
-    // The only test in this module driven through the real block set — see
-    // `discovery_tests` for why that needs every block compiled.
+    /// The slashed and bare spellings of a route are one route to the log,
+    /// whichever of the two its template declares.
+    #[test]
+    fn a_template_ending_in_a_slash_is_resembled_with_and_without_it() {
+        let infos = vec![
+            BlockInfo::new("t/x", "0", "http-handler@v1", "probe").endpoints(
+                [
+                    "/b/x/",
+                    "/b/x/files/{bucket}/{prefix...}/",
+                    "/b/x/plain",
+                    "/b/x/Mixed",
+                ]
+                .map(|template| {
+                    wafer_run::BlockEndpoint::get(template)
+                        .auth(wafer_run::AuthLevel::Public)
+                        .summary("probe")
+                })
+                .to_vec(),
+            ),
+        ];
+        for path in [
+            "/b/x",
+            "/b/x/",
+            "/B/X/",
+            "/b/x/files/photos/2026",
+            "/b/x/files/photos/2026/",
+            "/b/x/files/photos/2026/may/",
+            "/b/x/plain",
+            "/b/x/plain/",
+            "/b/x/Mixed",
+            "/b/x/mixed/",
+        ] {
+            assert!(resembles_a_declared_route(path, &infos, &[]), "{path}");
+        }
+        for path in [
+            "/b",
+            "/b/x/zzz-nope",
+            "/b/x/zzz-nope/",
+            // `{prefix...}/` binds a non-empty remainder.
+            "/b/x/files/photos/",
+            "/zzz",
+        ] {
+            assert!(!resembles_a_declared_route(path, &infos, &[]), "{path}");
+        }
+    }
+
+    // The tests below run against the real block set — see `discovery_tests`
+    // for why that needs every block compiled.
+
+    /// Every route the build declares is one its own log recognises, spelled
+    /// with or without a trailing slash.
+    #[cfg(all(
+        feature = "block-files",
+        feature = "block-messages",
+        feature = "block-products",
+        feature = "block-tickets",
+        feature = "block-llm",
+        feature = "block-vector"
+    ))]
+    #[test]
+    fn every_declared_route_resembles_a_declared_route() {
+        let infos = crate::test_support::real_block_infos();
+        let mut missed: Vec<String> = Vec::new();
+        let mut checked = 0;
+        for endpoint in infos.iter().flat_map(|info| &info.endpoints) {
+            let path = endpoint
+                .path
+                .split('/')
+                .map(|segment| match segment.strip_prefix('{') {
+                    Some(var) if var.ends_with("...}") => "sample/deeper",
+                    Some(_) => "sample",
+                    None => segment,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            let bare = path.trim_end_matches('/');
+            for candidate in [path.clone(), bare.to_string(), format!("{bare}/")] {
+                checked += 1;
+                if !resembles_a_declared_route(&candidate, &infos, &[]) {
+                    missed.push(format!("{candidate} (declared {})", endpoint.path));
+                }
+            }
+        }
+        assert!(checked > 0, "the real block set declares endpoints");
+        assert!(missed.is_empty(), "logged as unmatched: {missed:#?}");
+    }
+
+    /// A section landing page keeps its own path in the stored row; a made-up
+    /// path beneath the same section does not.
+    #[cfg(all(
+        feature = "block-files",
+        feature = "block-messages",
+        feature = "block-products",
+        feature = "block-tickets",
+        feature = "block-llm",
+        feature = "block-vector"
+    ))]
+    #[tokio::test]
+    async fn a_landing_page_is_stored_by_its_own_path() {
+        let infos = crate::test_support::real_block_infos();
+        for (path, stored) in [
+            ("/b/admin/", "/b/admin/"),
+            ("/b/admin", "/b/admin"),
+            ("/b/storage/admin/", "/b/storage/admin/"),
+            ("/b/admin/zzz-nope", UNMATCHED_PATH_LABEL),
+        ] {
+            let ctx = ctx_with(Some("all")).await;
+            reset_request_log_budget_for_test();
+            let out = handle_request(
+                &ctx,
+                crate::test_support::admin_msg("retrieve", path),
+                InputStream::empty(),
+                None,
+                "test-secret",
+                false,
+                &AllEnabled,
+                &infos,
+                &[],
+            )
+            .await;
+            let _ = out.collect_buffered().await;
+            let rows = logged(&ctx).await;
+            assert_eq!(
+                rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+                vec![stored],
+                "GET {path}: {rows:?}"
+            );
+        }
+    }
+
     #[cfg(all(
         feature = "block-files",
         feature = "block-messages",
