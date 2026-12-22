@@ -230,6 +230,30 @@ test.describe.serial('products admin pages', () => {
     await expect(page.locator('[data-wizard-step="4"]')).toBeVisible();
   });
 
+  test('a maximum item total of zero is refused at the maximum, not the minimum', async ({ page }) => {
+    await loginAsAdmin(page);
+    await page.goto('/b/products/admin/new', { waitUntil: 'networkidle' });
+    const next = page.getByRole('button', { name: 'Continue' });
+    await next.click();
+    await page.locator('#wizard-name').fill(`Zero maximum ${Date.now()}`);
+    await next.click();
+    await page.locator('#wizard-price').fill('9.00');
+    await page.getByText('Advanced price settings (optional)').click();
+    const maximum = page.locator('#wizard-maximum-total');
+    const minimum = page.locator('#wizard-minimum-total');
+    await maximum.fill('0');
+    await next.click();
+    await expect(page.locator('#wizard-maximum-total-error')).toHaveText('The maximum item total must be greater than zero.');
+    await expect(maximum).toBeFocused();
+    await expect(maximum).toHaveAttribute('aria-invalid', 'true');
+    await expect(minimum).not.toHaveAttribute('aria-invalid');
+    await minimum.fill('20');
+    await maximum.fill('10');
+    await next.click();
+    await expect(page.locator('#wizard-maximum-total-error')).toContainText('greater than or equal to the minimum item total');
+    await expect(minimum).not.toHaveAttribute('aria-invalid');
+  });
+
   test('the wizard asks before it loses what was typed', async ({ page }) => {
     await loginAsAdmin(page);
     const asked: string[] = [];

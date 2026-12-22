@@ -682,7 +682,7 @@ fn checkout_shipping_policy_is_strict_and_bounded() {
     assert!(validate_offer(&invalid)
         .unwrap_err()
         .message
-        .contains("require shipping-address collection"));
+        .contains("shipping-address collection must be on"));
 
     let mut invalid = offer.clone();
     invalid.checkout.allowed_shipping_countries = vec!["NZ".to_string(), "nz".to_string()];
@@ -700,7 +700,7 @@ fn checkout_shipping_policy_is_strict_and_bounded() {
     assert!(validate_offer(&invalid)
         .unwrap_err()
         .message
-        .contains("positive and ordered"));
+        .contains("must not be below its minimum"));
 
     let mut invalid = offer.clone();
     invalid.checkout.shipping_options[0].stripe_shipping_rate_id = "rate_wrong".to_string();

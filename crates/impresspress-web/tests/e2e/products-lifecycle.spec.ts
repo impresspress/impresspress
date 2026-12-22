@@ -54,7 +54,16 @@ function shell(title: string, body: string, nav = "") {
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title}</title><style>${styles}</style></head><body><header class="app"><strong>ImpressPress Commerce</strong><nav>${nav}</nav></header><main><h1>${title}</h1>${body}</main></body></html>`;
 }
 
-function wizardHtml(template: "simple_product" | "simple_subscription", seller = false) {
+/** The offer editor's row templates, as `pages::offer_row_templates` renders them. */
+const offerRowTemplates = readFileSync(
+  fileURLToPath(new URL("./fixtures/offer-row-templates.html", import.meta.url)),
+  "utf8",
+);
+
+function wizardHtml(
+  template: "simple_product" | "simple_subscription" | "configurable_subscription",
+  seller = false,
+) {
   const radio = (value: string, label: string) =>
     `<label><input type="radio" name="product_template" value="${value}" ${value === template ? "checked" : ""} data-action="pw-template-changed"> ${label}</label>`;
   return shell(
@@ -66,7 +75,7 @@ function wizardHtml(template: "simple_product" | "simple_subscription", seller =
       <p id="product-wizard-error" role="alert" aria-live="assertive" hidden></p>
       <p id="product-wizard-draft" hidden>The product was saved. <a>open the product</a></p>
       <p id="product-wizard-draft-gone" role="status" hidden>The draft was deleted.</p>
-      <section class="card" data-wizard-step="1"><fieldset><legend>Choose a template</legend>${radio("simple_product", "Simple product")}${radio("simple_subscription", "Simple subscription")}</fieldset></section>
+      <section class="card" data-wizard-step="1"><fieldset><legend>Choose a template</legend>${radio("simple_product", "Simple product")}${radio("simple_subscription", "Simple subscription")}${radio("configurable_subscription", "Configurable subscription")}</fieldset></section>
       <section class="card" data-wizard-step="2" hidden><div class="grid">
         <div class="form-group"><label for="wizard-name">Name</label><input id="wizard-name" required></div>
         <div class="form-group"><label for="wizard-slug">Web address</label><input id="wizard-slug" maxlength="160" pattern="[a-z0-9]+(?:-[a-z0-9]+)*"></div>
@@ -90,7 +99,7 @@ function wizardHtml(template: "simple_product" | "simple_subscription", seller =
       </div><div id="wizard-shipping-settings" hidden><label for="wizard-shipping-countries">Countries</label><input id="wizard-shipping-countries" value="NZ"><label for="wizard-shipping-options">Rates</label><textarea id="wizard-shipping-options"></textarea></div></section>
       <section class="card" data-wizard-step="5" hidden><h2>Review</h2><div id="wizard-review" aria-live="polite"></div></section>
       <div class="actions"><button id="wizard-previous" type="button" data-action="pw-previous" hidden>Back</button><button id="wizard-next" type="button" data-action="pw-next">Continue</button><button id="wizard-save-draft" type="button" data-action="pw-submit" data-wizard-intent="draft" hidden>Save draft</button><button id="wizard-publish" type="button" data-action="pw-submit" data-wizard-intent="publish" hidden>${seller ? "Submit for publication" : "Create and publish"}</button></div>
-    </form><script>window.__productWizardConfig={admin:${!seller},product_collection:"/b/products/api/${seller ? "products" : "admin/products"}",check_url:"/b/products/api/${seller ? "products" : "admin/products"}/check",detail_base_url:"/b/products/${seller ? "my-products" : "admin/products"}/"};${productWizardScript}</script>`,
+    </form>${offerRowTemplates}<script>window.__productWizardConfig={admin:${!seller},product_collection:"/b/products/api/${seller ? "products" : "admin/products"}",check_url:"/b/products/api/${seller ? "products" : "admin/products"}/check",detail_base_url:"/b/products/${seller ? "my-products" : "admin/products"}/"};${productWizardScript}</script>`,
     `<a href="/b/products/admin/manage">Products</a><a href="/b/products/admin/stripe">Stripe</a>`,
   );
 }
@@ -941,6 +950,114 @@ test.describe("products complete browser lifecycles", () => {
     await page.getByRole("button", { name: "Save draft" }).click();
     await expect(page).toHaveURL(/already=active$/);
     expect(api.standing()).toEqual(["by_hand active 1000"]);
+  });
+
+  test("a blank number is refused at its field unless the form says what it means", async ({ page }) => {
+    const offers: any[] = [];
+    await page.route(`${adminOrigin}/**`, (route) => {
+      if (route.request().resourceType() === "document") {
+        return route.fulfill({ status: 200, contentType: "text/html", body: wizardHtml("configurable_subscription") });
+      }
+      offers.push(route.request().postDataJSON().offer);
+      return json(route, accepted);
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    const next = page.getByRole("button", { name: "Continue" });
+    await next.click();
+    await page.getByLabel("Name").fill("Tiles");
+    await next.click();
+    await expect(page.locator('[data-wizard-step="3"]')).toBeVisible();
+    await page.evaluate(() => {
+      const w = window as any;
+      w.addWizardVariable({ key: "note", label: "Note", kind: "text" });
+      w.addWizardComponent({ key: "tiles", label: "Tiles", amount_type: "package", amount: "10.00", input: "quantity", units_per_package: 12 });
+    });
+    offers.length = 0;
+    const size = page.locator("[data-component-package-size]").last();
+    const every = page.locator("#wizard-interval-count");
+    for (const [field, value, message] of [
+      [size, "12", "Units per package must be a whole number of at least 1."],
+      [every, "3", "Every must be a whole number from 1 to 36."],
+    ] as const) {
+      await field.evaluate((input: HTMLInputElement) => (input.value = ""));
+      await next.click();
+      await expect(page.getByRole("alert")).toHaveText(message);
+      await expect(field).toBeFocused();
+      await expect(field).toHaveAttribute("aria-invalid", "true");
+      expect(offers).toEqual([]);
+      await field.fill(value);
+    }
+    await next.click();
+    const trial = page.getByLabel("Trial days");
+    await trial.fill("");
+    await next.click();
+    await expect(page.locator('[data-wizard-step="5"]')).toBeVisible();
+    const offer = offers.at(-1);
+    expect(offer.interval_count).toBe(3);
+    expect(offer.components.at(-1).amount.units_per_package).toBe(12);
+    expect(offer.checkout.trial_days).toBe(0);
+    expect(offer.variables.at(-1)).not.toHaveProperty("maximum_length");
+  });
+
+  test("every member of an offer the wizard has a field for is found", async ({ page }) => {
+    await page.route(`${adminOrigin}/**`, (route) =>
+      route.fulfill({ status: 200, contentType: "text/html", body: wizardHtml("configurable_subscription") }),
+    );
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    // The page starts with `quantity` for input, and `base` and `quantity` for prices.
+    await page.evaluate(() => {
+      const w = window as any;
+      w.addWizardVariable({ key: "size", label: "Size", kind: "select", allowed_values: ["a"] });
+      w.addWizardComponent({ key: "tiers", label: "Tiers", amount_type: "volume", input: "quantity" });
+    });
+    const found = await page.evaluate(
+      (paths) => paths.map((path) => {
+        const field = (window as any).productWizardFieldFor(`offer.${path}`);
+        return `${path} => ${field ? field.id : "above the steps"}`;
+      }),
+      [
+        "name", "currency", "recurring_interval", "interval_count",
+        "checkout.minimum_total_minor", "checkout.maximum_total_minor", "checkout.trial_days",
+        "checkout.collect_shipping_address", "checkout.allowed_shipping_countries", "checkout.shipping_options[2]",
+        "variables[1].key", "variables[1].label", "variables.size.allowed_values", "variables.quantity.step",
+        "components[1].key", "components[1].label", "components.base.condition", "components.base.amount",
+        "components.base.amount.base_amount_minor", "components.base.amount.units_per_package",
+        "components.base.amount.input", "components.tiers.amount", "components.tiers.amount.tiers", "components.tiers.amount.prices",
+        "version", "pricing_model", "billing_scheme", "components", "components.base.recurrence", "components.base.quantity",
+      ],
+    );
+    expect(found).toEqual([
+      "name => wizard-name",
+      "currency => wizard-currency",
+      "recurring_interval => wizard-interval",
+      "interval_count => wizard-interval-count",
+      "checkout.minimum_total_minor => wizard-minimum-total",
+      "checkout.maximum_total_minor => wizard-maximum-total",
+      "checkout.trial_days => wizard-trial-days",
+      "checkout.collect_shipping_address => wizard-shipping-address",
+      "checkout.allowed_shipping_countries => wizard-shipping-countries",
+      "checkout.shipping_options[2] => wizard-shipping-options",
+      "variables[1].key => wizard-variable-key-1",
+      "variables[1].label => wizard-variable-label-1",
+      "variables.size.allowed_values => wizard-variable-options-1",
+      "variables.quantity.step => wizard-variable-step-0",
+      "components[1].key => wizard-component-key-1",
+      "components[1].label => wizard-component-label-1",
+      "components.base.condition => wizard-condition-input-0",
+      "components.base.amount => wizard-component-amount-0",
+      "components.base.amount.base_amount_minor => wizard-component-base-0",
+      "components.base.amount.units_per_package => wizard-component-package-size-0",
+      "components.base.amount.input => wizard-component-input-0",
+      "components.tiers.amount => wizard-component-details-2",
+      "components.tiers.amount.tiers => wizard-component-details-2",
+      "components.tiers.amount.prices => wizard-component-details-2",
+      "version => above the steps",
+      "pricing_model => above the steps",
+      "billing_scheme => above the steps",
+      "components => above the steps",
+      "components.base.recurrence => above the steps",
+      "components.base.quantity => above the steps",
+    ]);
   });
 
   test("a restored form is held to the limit of the unit it shows", async ({ page }) => {

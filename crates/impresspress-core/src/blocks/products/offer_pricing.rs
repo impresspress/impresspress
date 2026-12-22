@@ -48,11 +48,13 @@ pub(crate) const fn max_interval_count(interval: RecurringInterval) -> u32 {
 pub struct PricingError {
     pub code: &'static str,
     /// What the refusal is about. For a refused customer input, its key. For
-    /// a definition [`validate_offer_definition`] itself refuses, the member
-    /// of the offer definition: `name`, `interval_count`,
+    /// a definition [`validate_offer_definition`] refuses, the one member of
+    /// the offer definition the message is about: `name`, `interval_count`,
     /// `checkout.trial_days`, `variables.{key}.maximum`,
-    /// `components.{key}.amount`. The rules [`validate_offer`] shares with
-    /// evaluation name an input or price row by its bare key.
+    /// `components.{key}.amount`. A problem with a key itself names its row
+    /// by position instead, `components[1].key`. A message leaves out what it
+    /// is about ("must not be negative") only when both offer editors have a
+    /// field for that member to show it at.
     pub field: Option<String>,
     pub message: String,
 }
@@ -468,19 +470,25 @@ pub(crate) fn validate_variable_definitions(
     definitions: &[VariableDefinition],
 ) -> Result<BTreeMap<&str, &VariableDefinition>, PricingError> {
     let mut by_key = BTreeMap::new();
-    for definition in definitions {
+    for (index, definition) in definitions.iter().enumerate() {
         if !is_variable_key(&definition.key) {
             return Err(PricingError::new(
                 "invalid_offer",
-                Some(&definition.key),
-                "variable key may contain only letters, numbers, and underscores",
+                Some(&format!("variables[{index}].key")),
+                format!(
+                    "the key {:?} may contain only letters, numbers, and underscores",
+                    definition.key
+                ),
             ));
         }
         if by_key.insert(definition.key.as_str(), definition).is_some() {
             return Err(PricingError::new(
                 "invalid_offer",
-                Some(&definition.key),
-                "variable key is duplicated",
+                Some(&format!("variables[{index}].key")),
+                format!(
+                    "the key {:?} is used by an earlier customer input",
+                    definition.key
+                ),
             ));
         }
         if matches!(
@@ -490,7 +498,7 @@ pub(crate) fn validate_variable_definitions(
         {
             return Err(PricingError::new(
                 "invalid_offer",
-                Some(&definition.key),
+                Some(&format!("variables.{}.allowed_values", definition.key)),
                 "select variables require allowed values",
             ));
         }
@@ -959,13 +967,18 @@ fn recurrence_matches(
 
 fn validate_checkout_policy(offer: &Offer) -> Result<(), PricingError> {
     let policy = &offer.checkout;
-    if policy.minimum_total_minor.is_some_and(|amount| amount < 0)
-        || policy.maximum_total_minor.is_some_and(|amount| amount <= 0)
-    {
+    if policy.minimum_total_minor.is_some_and(|amount| amount < 0) {
         return Err(PricingError::new(
             "invalid_offer",
             Some("checkout.minimum_total_minor"),
-            "minimum total must not be negative and maximum total must be greater than zero",
+            "the minimum item total must not be negative",
+        ));
+    }
+    if policy.maximum_total_minor.is_some_and(|amount| amount <= 0) {
+        return Err(PricingError::new(
+            "invalid_offer",
+            Some("checkout.maximum_total_minor"),
+            "the maximum item total must be greater than zero",
         ));
     }
     if matches!(
@@ -975,7 +988,7 @@ fn validate_checkout_policy(offer: &Offer) -> Result<(), PricingError> {
         return Err(PricingError::new(
             "invalid_offer",
             Some("checkout.maximum_total_minor"),
-            "maximum total must be greater than or equal to the minimum total",
+            "the maximum item total must be greater than or equal to the minimum item total",
         ));
     }
     if policy.trial_days > MAX_TRIAL_DAYS {
@@ -991,7 +1004,7 @@ fn validate_checkout_policy(offer: &Offer) -> Result<(), PricingError> {
         return Err(PricingError::new(
             "invalid_offer",
             Some("checkout.collect_shipping_address"),
-            "shipping countries and rates require shipping-address collection",
+            "shipping-address collection must be on to use shipping countries or rates",
         ));
     }
     if policy.allowed_shipping_countries.len() > 50 {
@@ -1064,14 +1077,18 @@ fn validate_checkout_policy(offer: &Offer) -> Result<(), PricingError> {
                     "a delivery estimate needs a minimum or maximum",
                 ));
             }
-            if estimate.minimum == Some(0)
-                || estimate.maximum == Some(0)
-                || matches!((estimate.minimum, estimate.maximum), (Some(min), Some(max)) if min > max)
-            {
+            if estimate.minimum == Some(0) || estimate.maximum == Some(0) {
                 return Err(PricingError::new(
                     "invalid_offer",
                     Some(&field),
-                    "delivery estimates must be positive and ordered",
+                    "delivery estimates must be greater than zero",
+                ));
+            }
+            if matches!((estimate.minimum, estimate.maximum), (Some(min), Some(max)) if min > max) {
+                return Err(PricingError::new(
+                    "invalid_offer",
+                    Some(&field),
+                    "a delivery estimate's maximum must not be below its minimum",
                 ));
             }
         }
@@ -1082,21 +1099,32 @@ fn validate_checkout_policy(offer: &Offer) -> Result<(), PricingError> {
 pub fn validate_offer(offer: &Offer) -> Result<(), PricingError> {
     normalize_currency(&offer.currency)
         .map_err(|message| PricingError::new("invalid_offer", Some("currency"), message))?;
-    if offer.version == 0 || offer.interval_count == 0 || offer.components.is_empty() {
-        return Err(PricingError::new(
-            "invalid_offer",
-            None,
-            "offer requires a version, interval count, and at least one component",
-        ));
+    let refuse = |member: &str, message: &str| {
+        Err(PricingError::new("invalid_offer", Some(member), message))
+    };
+    if offer.version == 0 {
+        return refuse("version", "the offer version must be at least 1");
     }
-    if matches!(offer.mode, OfferMode::Payment) && offer.recurring_interval.is_some()
-        || matches!(offer.mode, OfferMode::Subscription) && offer.recurring_interval.is_none()
-    {
-        return Err(PricingError::new(
-            "invalid_offer",
-            Some("recurring_interval"),
-            "recurrence does not match the offer mode",
-        ));
+    if offer.interval_count == 0 {
+        return refuse("interval_count", "must be at least 1");
+    }
+    if offer.components.is_empty() {
+        return refuse("components", "an offer needs at least one price row");
+    }
+    match (offer.mode, offer.recurring_interval) {
+        (OfferMode::Payment, Some(_)) => {
+            return refuse(
+                "recurring_interval",
+                "a one-time offer must not have a billing interval",
+            );
+        }
+        (OfferMode::Subscription, None) => {
+            return refuse(
+                "recurring_interval",
+                "a subscription needs a billing interval",
+            );
+        }
+        _ => {}
     }
     validate_checkout_policy(offer)?;
     let keys: BTreeSet<_> = validate_variable_definitions(&offer.variables)?
@@ -1104,30 +1132,44 @@ pub fn validate_offer(offer: &Offer) -> Result<(), PricingError> {
         .collect();
     let mut component_keys = BTreeSet::new();
     let mut has_tiered_amount = false;
-    for component in &offer.components {
-        if !component_keys.insert(component.key.as_str())
-            || !condition_keys_exist(&component.condition, &keys)
-            || !recurrence_matches(
-                offer.mode,
-                offer.recurring_interval,
-                offer.interval_count,
-                component,
-            )
-        {
+    for (index, component) in offer.components.iter().enumerate() {
+        let key = &component.key;
+        let refuse = |member: &str, message: &str| {
+            Err(PricingError::new(
+                "invalid_offer",
+                Some(&format!("components.{key}.{member}")),
+                message,
+            ))
+        };
+        if !component_keys.insert(key.as_str()) {
             return Err(PricingError::new(
                 "invalid_offer",
-                Some(&component.key),
-                "component key, condition, or recurrence is invalid",
+                Some(&format!("components[{index}].key")),
+                format!("the key {key:?} is used by an earlier price row"),
             ));
         }
-        let amount_key = match &component.amount {
+        if !condition_keys_exist(&component.condition, &keys) {
+            return refuse(
+                "condition",
+                "the condition refers to a customer input that does not exist",
+            );
+        }
+        if !recurrence_matches(
+            offer.mode,
+            offer.recurring_interval,
+            offer.interval_count,
+            component,
+        ) {
+            return refuse(
+                "recurrence",
+                &format!("the billing interval of price row {key:?} must be the offer's own"),
+            );
+        }
+        let negative = "must not be negative";
+        let amount_input = match &component.amount {
             AmountRule::Fixed { unit_amount_minor } => {
                 if *unit_amount_minor < 0 {
-                    return Err(PricingError::new(
-                        "invalid_offer",
-                        Some(&component.key),
-                        "component amount must not be negative",
-                    ));
+                    return refuse("amount", negative);
                 }
                 None
             }
@@ -1136,11 +1178,7 @@ pub fn validate_offer(offer: &Offer) -> Result<(), PricingError> {
                 unit_amount_minor,
             } => {
                 if *unit_amount_minor < 0 {
-                    return Err(PricingError::new(
-                        "invalid_offer",
-                        Some(&component.key),
-                        "component amount must not be negative",
-                    ));
+                    return refuse("amount", negative);
                 }
                 Some(input)
             }
@@ -1149,29 +1187,27 @@ pub fn validate_offer(offer: &Offer) -> Result<(), PricingError> {
                 input,
                 unit_amount_minor,
             } => {
-                if *base_amount_minor < 0 || *unit_amount_minor < 0 {
-                    return Err(PricingError::new(
-                        "invalid_offer",
-                        Some(&component.key),
-                        "component amount must not be negative",
-                    ));
+                if *base_amount_minor < 0 {
+                    return refuse("amount.base_amount_minor", negative);
+                }
+                if *unit_amount_minor < 0 {
+                    return refuse("amount", negative);
                 }
                 Some(input)
             }
             AmountRule::Lookup { input, prices } => {
-                if prices.is_empty() || prices.values().any(|price| *price < 0) {
-                    return Err(PricingError::new(
-                        "invalid_offer",
-                        Some(&component.key),
-                        "lookup prices must be non-empty and non-negative",
-                    ));
+                if prices.is_empty() {
+                    return refuse("amount.prices", "at least one lookup price is needed");
+                }
+                if prices.values().any(|price| *price < 0) {
+                    return refuse("amount.prices", "lookup prices must not be negative");
                 }
                 Some(input)
             }
             AmountRule::Graduated { input, tiers } | AmountRule::Volume { input, tiers } => {
-                validate_tiers(tiers).map_err(|message| {
-                    PricingError::new("invalid_offer", Some(&component.key), message)
-                })?;
+                if let Err(message) = validate_tiers(tiers) {
+                    return refuse("amount.tiers", message);
+                }
                 has_tiered_amount = true;
                 Some(input)
             }
@@ -1181,42 +1217,34 @@ pub fn validate_offer(offer: &Offer) -> Result<(), PricingError> {
                 package_amount_minor,
                 ..
             } => {
-                if *units_per_package == 0 || *package_amount_minor < 0 {
-                    return Err(PricingError::new(
-                        "invalid_offer",
-                        Some(&component.key),
-                        "package size must be positive and its amount must not be negative",
-                    ));
+                if *units_per_package == 0 {
+                    return refuse("amount.units_per_package", "must be at least 1");
+                }
+                if *package_amount_minor < 0 {
+                    return refuse("amount", negative);
                 }
                 Some(input)
             }
         };
-        if amount_key.is_some_and(|key| !keys.contains(key.as_str())) {
-            return Err(PricingError::new(
-                "invalid_offer",
-                Some(&component.key),
-                "amount rule references an undefined input",
-            ));
-        }
-        if let Some(key) = amount_key {
-            let kind = offer
+        if let Some(input) = amount_input {
+            let Some(variable) = offer
                 .variables
                 .iter()
-                .find(|variable| variable.key == *key)
-                .map(|variable| variable.kind);
+                .find(|variable| variable.key == *input)
+            else {
+                return refuse("amount.input", "amount rule references an undefined input");
+            };
             let kind_matches = match &component.amount {
                 AmountRule::Lookup { .. } => {
-                    matches!(kind, Some(VariableKind::Select | VariableKind::Text))
+                    matches!(variable.kind, VariableKind::Select | VariableKind::Text)
                 }
-                AmountRule::Fixed { .. } => true,
-                _ => matches!(kind, Some(VariableKind::Number | VariableKind::Integer)),
+                _ => matches!(variable.kind, VariableKind::Number | VariableKind::Integer),
             };
             if !kind_matches {
-                return Err(PricingError::new(
-                    "invalid_offer",
-                    Some(&component.key),
+                return refuse(
+                    "amount.input",
                     "amount rule references an incompatible input type",
-                ));
+                );
             }
         }
         if let QuantityRule::FromInput {
@@ -1225,19 +1253,29 @@ pub fn validate_offer(offer: &Offer) -> Result<(), PricingError> {
             maximum,
         } = &component.quantity
         {
-            if !keys.contains(input.as_str())
-                || *minimum == 0
-                || maximum.is_some_and(|maximum| maximum < *minimum)
-                || !offer.variables.iter().any(|variable| {
-                    variable.key == *input
-                        && matches!(variable.kind, VariableKind::Number | VariableKind::Integer)
-                })
+            // Neither editor has fields for this rule, so the message names
+            // the row.
+            let refuse = |problem: &str| {
+                refuse(
+                    "quantity",
+                    &format!("the quantity rule of price row {key:?} {problem}"),
+                )
+            };
+            match offer
+                .variables
+                .iter()
+                .find(|variable| variable.key == *input)
+                .map(|variable| variable.kind)
             {
-                return Err(PricingError::new(
-                    "invalid_offer",
-                    Some(&component.key),
-                    "quantity rule is invalid",
-                ));
+                None => return refuse("refers to a customer input that does not exist"),
+                Some(VariableKind::Number | VariableKind::Integer) => {}
+                Some(_) => return refuse("must refer to a number input"),
+            }
+            if *minimum == 0 {
+                return refuse("must have a minimum of at least 1");
+            }
+            if maximum.is_some_and(|maximum| maximum < *minimum) {
+                return refuse("must not have a maximum below its minimum");
             }
         }
     }

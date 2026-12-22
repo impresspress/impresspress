@@ -672,6 +672,59 @@ test.describe("products manager Stripe catalog actions", () => {
       maximum_total_minor: 100000,
     });
   });
+  test("a blank number is refused at its field and a refusal is shown at the field it names", async ({ page }) => {
+    const bodies: any[] = [];
+    let refusal = "";
+    await page.route(`${adminOrigin}/**`, async (route) => {
+      const request = route.request();
+      if (request.method() !== "PATCH") {
+        return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: visualDraftManagerHtml() });
+      }
+      bodies.push(request.postDataJSON());
+      return json(route, { message: refusal }, 400);
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/products/product_1`);
+    await page.getByRole("button", { name: "Edit visually" }).click();
+    const save = page.getByRole("button", { name: "Save visual changes" });
+    const alert = page.locator("#product-manager-visual-editor").getByRole("alert");
+    const row = page.locator("[data-component-row]").first();
+    const size = row.locator("[data-component-package-size]");
+    await row.locator("[data-component-type]").selectOption("package");
+    await row.locator("[data-component-input]").fill("seats");
+    // In a closed section, which the refusal opens.
+    await expect(size).toBeHidden();
+    for (const [field, value, message] of [
+      [size, "12", "Units per package must be a whole number of at least 1."],
+      [page.locator("#manager-visual-interval-count"), "1", "Every must be a whole number from 1 to 36."],
+    ] as const) {
+      await field.evaluate((input: HTMLInputElement) => (input.value = ""));
+      await save.click();
+      await expect(alert).toHaveText(message);
+      await expect(field).toBeFocused();
+      expect(bodies).toEqual([]);
+      await field.fill(value);
+    }
+
+    for (const [answer, shown, field] of [
+      ["components.base.amount.units_per_package: must be at least 1", "Units per package must be at least 1", size],
+      ["components[1].key: the key \"base\" is used by an earlier price row", 'The key "base" is used by an earlier price row', page.locator("[data-component-key]").nth(1)],
+      ["variables.seats.maximum: must not be below the minimum", "Maximum must not be below the minimum", page.locator("[data-variable-max]").first()],
+      ["currency: currency must be a three-letter ISO code", "Currency must be a three-letter ISO code", page.locator("#manager-visual-currency")],
+      ["checkout.maximum_total_minor: the maximum item total must be greater than zero", "The maximum item total must be greater than zero", null],
+    ] as const) {
+      refusal = answer;
+      await save.click();
+      await expect(alert).toHaveText(shown);
+      if (field) {
+        await expect(field).toBeFocused();
+        // Under the field, not at the end of the editor.
+        await expect(field.locator("+ .form-error")).toHaveText(shown);
+      }
+      await expect(page.locator('#product-manager-visual-editor [aria-invalid="true"]')).toHaveCount(field ? 1 : 0);
+    }
+    expect(bodies[0].components[0].amount.units_per_package).toBe(12);
+  });
+
   test("a restored billing interval is held to the limit of the unit it shows", async ({ page }) => {
     const bodies: any[] = [];
     await page.route(`${adminOrigin}/**`, async (route) => {
@@ -747,12 +800,12 @@ test.describe("products manager Stripe catalog actions", () => {
     await page.getByRole("button", { name: "Add a price" }).click();
     await expect(amount).toBeFocused();
 
-    // A client-side refusal: no amount yet. Inline, beside Save, on the
+    // A client-side refusal: no amount yet. Shown under the
     // field; nothing sent.
     await page.getByRole("button", { name: "Create price" }).click();
-    await expect(page.locator("#manager-visual-error")).toHaveText("Enter an amount");
+    await expect(page.locator("#product-manager-visual-editor").getByRole("alert")).toHaveText("Enter an amount");
     await expect(amount).toHaveAttribute("aria-invalid", "true");
-    await expect(amount).toHaveAttribute("aria-describedby", "manager-visual-error");
+    await expect(amount).toHaveAccessibleDescription("Enter an amount");
     await expect(amount).toBeFocused();
     expect(bodies).toHaveLength(0);
 
@@ -760,7 +813,7 @@ test.describe("products manager Stripe catalog actions", () => {
     await page.locator("#manager-visual-offer-name").fill("Poster print");
     await amount.fill("25.00");
     await page.getByRole("button", { name: "Create price" }).click();
-    await expect(page.locator("#manager-visual-error")).toHaveText(
+    await expect(page.locator("#product-manager-visual-editor").getByRole("alert")).toHaveText(
       "This currency is not allowed for sellers",
     );
     await expect(page.locator("#product-manager-error")).toBeHidden();

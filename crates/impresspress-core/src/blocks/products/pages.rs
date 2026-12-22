@@ -1762,7 +1762,7 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
                     }
                     div .form-group data-subscription-field hidden {
                         label .form-label for="wizard-trial-days" { "Free trial days" }
-                        input #wizard-trial-days .form-input type="number" min="0" max=(offer_pricing::MAX_TRIAL_DAYS) value="0";
+                        input #wizard-trial-days .form-input type="number" min="0" max=(offer_pricing::MAX_TRIAL_DAYS) value="0" placeholder="No free trial";
                     }
                 }
                 // A part of this step, not a card of its own: a divided
@@ -1929,9 +1929,9 @@ pub(super) fn offer_row_templates() -> Markup {
                             }
                         }
                     }))
-                    div .form-group data-variable-min-wrap { label .form-label for="wizard-variable-min" { "Minimum" } input #wizard-variable-min .form-input data-variable-min inputmode="decimal"; }
-                    div .form-group data-variable-max-wrap { label .form-label for="wizard-variable-max" { "Maximum" } input #wizard-variable-max .form-input data-variable-max inputmode="decimal"; }
-                    div .form-group data-variable-step-wrap { label .form-label for="wizard-variable-step" { "Step" } input #wizard-variable-step .form-input data-variable-step inputmode="decimal"; }
+                    div .form-group data-variable-min-wrap { label .form-label for="wizard-variable-min" { "Minimum" } input #wizard-variable-min .form-input data-variable-min inputmode="decimal" placeholder="No minimum"; }
+                    div .form-group data-variable-max-wrap { label .form-label for="wizard-variable-max" { "Maximum" } input #wizard-variable-max .form-input data-variable-max inputmode="decimal" placeholder="No maximum"; }
+                    div .form-group data-variable-step-wrap { label .form-label for="wizard-variable-step" { "Step" } input #wizard-variable-step .form-input data-variable-step inputmode="decimal" placeholder="Any step"; }
                     div .form-group data-variable-options-wrap { label .form-label for="wizard-variable-options" { "Choices" } input #wizard-variable-options .form-input data-variable-options placeholder="small, medium, large"; }
                     (field("wizard-variable-visibility", "Visibility", false, html! {
                         select #wizard-variable-visibility .form-select data-variable-visibility {
@@ -1941,7 +1941,7 @@ pub(super) fn offer_row_templates() -> Markup {
                         }
                     }))
                     (field("wizard-variable-default", "Default value", false, html! { input #wizard-variable-default .form-input data-variable-default placeholder="Optional"; }))
-                    div .form-group data-variable-length-wrap { label .form-label for="wizard-variable-length" { "Maximum text length" } input #wizard-variable-length .form-input data-variable-length type="number" min="1" max=(offer_pricing::MAX_TEXT_LENGTH); }
+                    div .form-group data-variable-length-wrap { label .form-label for="wizard-variable-length" { "Maximum text length" } input #wizard-variable-length .form-input data-variable-length type="number" min="1" max=(offer_pricing::MAX_TEXT_LENGTH) placeholder=(format!("Up to {}", offer_pricing::MAX_TEXT_LENGTH)); }
                 }
                 label .offer-row__check { input type="checkbox" data-variable-required; "Required" }
                 (field("wizard-variable-help", "Help text", false, html! { input #wizard-variable-help .form-input data-variable-help maxlength="500" placeholder="Shown beside this input"; }))
@@ -1995,7 +1995,7 @@ pub(super) fn offer_row_templates() -> Markup {
                     (field("wizard-component-details", "Lookup prices or tiers", false, html! {
                         textarea #wizard-component-details .form-textarea data-component-details rows="4" placeholder="Lookup: small = 10.00\nTier: 10 | 1.00 | 0.00\nFinal tier: * | 0.80 | 0.00" {}
                         p .text-muted .text-sm {
-                            "Lookup rows use " code { "choice = amount" } ". Tier rows use " code { "upper bound | unit amount | flat amount" } "; use " code { "*" } " for the final open tier."
+                            "Lookup rows use " code { "choice = amount" } ". Tier rows use " code { "upper bound | unit amount | optional flat amount" } "; use " code { "*" } " for the final open tier."
                         }
                     }))
                 }
@@ -2660,8 +2660,8 @@ pub async fn product_manager(
             "Fixed, per-unit, lookup, tiered, package, and conditional rows are supported.",
         ))
         p .text-muted .text-sm { "Checkout collection, shipping, tax, and fulfillment settings remain unchanged. Advanced nested conditions and quantity rules are preserved when saved." }
-        // The editor's own outcome, next to the button that caused
-        // it, in both modes: what to fix, or why the server refused.
+        // A refusal about no one field, next to the button that caused it,
+        // in both modes. One about a field is shown under that field.
         p #manager-visual-error .login-error .mt-4 role="alert" hidden {}
         div .form-actions .mt-4 {
             (Action::secondary("Save visual changes", ActionTarget::Delegated("pm-save-visual-offer")).id("manager-visual-save").render())

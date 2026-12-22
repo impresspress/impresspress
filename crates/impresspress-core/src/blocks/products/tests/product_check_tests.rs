@@ -252,6 +252,310 @@ async fn an_offer_that_can_never_charge_is_refused() {
     admin_post(&ctx, &offers, free).await;
 }
 
+/// Every rule of an offer definition names the one member it is about, with a
+/// sentence about that member only, so the wizard can show it at that field.
+#[tokio::test]
+async fn each_offer_problem_names_the_one_member_it_is_about() {
+    let ctx = ctx().await;
+    let offers = format!("{PRODUCTS}/{}/offers", create_product(&ctx).await);
+    let base = || {
+        let mut offer = per_unit_offer(quantity(json!({})));
+        offer["variables"].as_array_mut().unwrap().push(json!({
+            "key": "gift", "kind": "boolean", "label": "Gift", "sort_order": 1
+        }));
+        offer
+    };
+    admin_post(&ctx, &offers, base()).await;
+    let with = |pointer: &str, value: Value| {
+        let mut offer = base();
+        let (parent, member) = pointer.rsplit_once('/').unwrap();
+        offer.pointer_mut(parent).unwrap()[member] = value;
+        offer
+    };
+    let amount = |amount: Value| with("/components/0/amount", amount);
+    let checkout = |policy: Value| with("/checkout", policy);
+    let shipping = |options: Value| {
+        checkout(json!({"collect_shipping_address": true, "shipping_options": options}))
+    };
+    let per_unit =
+        |input: &str| json!({"type": "per_unit", "input": input, "unit_amount_minor": 5});
+    let from_input = |rule: Value| {
+        let mut quantity = json!({"type": "from_input", "input": "quantity"});
+        quantity
+            .as_object_mut()
+            .unwrap()
+            .extend(rule.as_object().unwrap().clone());
+        with("/components/0/quantity", quantity)
+    };
+    let twice = |rows: &str| {
+        let row = base()[rows][0].clone();
+        with(&format!("/{rows}"), json!([row, row]))
+    };
+    let country = |codes: Value| {
+        checkout(json!({"collect_shipping_address": true, "allowed_shipping_countries": codes}))
+    };
+    let estimate = |minimum: u32, maximum: u32| {
+        shipping(json!([{"display_name": "Post", "amount_minor": 0,
+            "delivery_estimate": {"minimum": minimum, "maximum": maximum, "unit": "day"}}]))
+    };
+    for (offer, field, message) in [
+        (with("/name", json!(" ")), "name", "Offer name is required."),
+        (
+            with("/currency", json!("DOLLAR")),
+            "currency",
+            "Currency must be a three-letter ISO code.",
+        ),
+        (with("/pricing_model", json!("fixed")), "pricing_model", ""),
+        (
+            with("/interval_count", json!(0)),
+            "interval_count",
+            "Must be at least 1.",
+        ),
+        (
+            with("/components", json!([])),
+            "components",
+            "An offer needs at least one price row.",
+        ),
+        (
+            with("/recurring_interval", json!("month")),
+            "recurring_interval",
+            "A one-time offer must not have a billing interval.",
+        ),
+        (
+            with("/mode", json!("subscription")),
+            "recurring_interval",
+            "A subscription needs a billing interval.",
+        ),
+        (
+            checkout(json!({"minimum_total_minor": -1})),
+            "checkout.minimum_total_minor",
+            "The minimum item total must not be negative.",
+        ),
+        (
+            checkout(json!({"maximum_total_minor": 0})),
+            "checkout.maximum_total_minor",
+            "The maximum item total must be greater than zero.",
+        ),
+        (
+            checkout(json!({"minimum_total_minor": 200, "maximum_total_minor": 100})),
+            "checkout.maximum_total_minor",
+            "The maximum item total must be greater than or equal to the minimum item total.",
+        ),
+        (
+            checkout(json!({"trial_days": 731})),
+            "checkout.trial_days",
+            "Trial days must not exceed 730.",
+        ),
+        (
+            checkout(json!({"allowed_shipping_countries": ["NZ"]})),
+            "checkout.collect_shipping_address",
+            "Shipping-address collection must be on to use shipping countries or rates.",
+        ),
+        (
+            country(json!(["NZL"])),
+            "checkout.allowed_shipping_countries",
+            "Shipping countries must be two-letter country codes.",
+        ),
+        (
+            country(json!(["NZ", "nz"])),
+            "checkout.allowed_shipping_countries",
+            "Shipping countries must be unique.",
+        ),
+        (
+            shipping(json!([{"display_name": "", "amount_minor": 0}])),
+            "checkout.shipping_options[0]",
+            "Shipping option names must contain between 1 and 100 characters.",
+        ),
+        (
+            shipping(json!([{"display_name": "Post", "amount_minor": -1}])),
+            "checkout.shipping_options[0]",
+            "Shipping amounts must not be negative.",
+        ),
+        (
+            estimate(0, 2),
+            "checkout.shipping_options[0]",
+            "Delivery estimates must be greater than zero.",
+        ),
+        (
+            estimate(3, 2),
+            "checkout.shipping_options[0]",
+            "A delivery estimate's maximum must not be below its minimum.",
+        ),
+        (
+            with("/variables/1/key", json!(" ")),
+            "variables[1].key",
+            "Every customer input needs a key.",
+        ),
+        (
+            with("/variables/1/label", json!("")),
+            "variables[1].label",
+            "Every customer input needs a label.",
+        ),
+        (
+            with("/variables/1/key", json!("a-b")),
+            "variables[1].key",
+            r#"The key "a-b" may contain only letters, numbers, and underscores."#,
+        ),
+        (
+            twice("variables"),
+            "variables[1].key",
+            r#"The key "quantity" is used by an earlier customer input."#,
+        ),
+        (
+            with("/variables/1/kind", json!("select")),
+            "variables.gift.allowed_values",
+            "Select variables require allowed values.",
+        ),
+        (
+            with("/components/0/key", json!("")),
+            "components[0].key",
+            "Every price row needs a key.",
+        ),
+        (
+            with("/components/0/label", json!("")),
+            "components[0].label",
+            "Every price row needs a label.",
+        ),
+        (
+            twice("components"),
+            "components[1].key",
+            r#"The key "base" is used by an earlier price row."#,
+        ),
+        (
+            with(
+                "/components/0/condition",
+                json!({"op": "present", "input": "gone"}),
+            ),
+            "components.base.condition",
+            "The condition refers to a customer input that does not exist.",
+        ),
+        (
+            with(
+                "/components/0/recurrence",
+                json!({"interval": "month", "interval_count": 1}),
+            ),
+            "components.base.recurrence",
+            r#"The billing interval of price row "base" must be the offer's own."#,
+        ),
+        (
+            amount(json!({"type": "fixed", "unit_amount_minor": -1})),
+            "components.base.amount",
+            "Must not be negative.",
+        ),
+        (
+            amount(
+                json!({"type": "flat_plus_per_unit", "input": "quantity", "base_amount_minor": -1, "unit_amount_minor": 5}),
+            ),
+            "components.base.amount.base_amount_minor",
+            "Must not be negative.",
+        ),
+        (
+            amount(
+                json!({"type": "flat_plus_per_unit", "input": "quantity", "base_amount_minor": 5, "unit_amount_minor": -1}),
+            ),
+            "components.base.amount",
+            "Must not be negative.",
+        ),
+        (
+            amount(json!({"type": "lookup", "input": "quantity", "prices": {}})),
+            "components.base.amount.prices",
+            "At least one lookup price is needed.",
+        ),
+        (
+            amount(json!({"type": "lookup", "input": "quantity", "prices": {"a": -1}})),
+            "components.base.amount.prices",
+            "Lookup prices must not be negative.",
+        ),
+        (
+            amount(json!({"type": "volume", "input": "quantity", "tiers": []})),
+            "components.base.amount.tiers",
+            "Tiers must not be empty.",
+        ),
+        (
+            amount(
+                json!({"type": "package", "input": "quantity", "units_per_package": 0, "package_amount_minor": 5}),
+            ),
+            "components.base.amount.units_per_package",
+            "Must be at least 1.",
+        ),
+        (
+            amount(
+                json!({"type": "package", "input": "quantity", "units_per_package": 1, "package_amount_minor": -5}),
+            ),
+            "components.base.amount",
+            "Must not be negative.",
+        ),
+        (
+            amount(per_unit("gone")),
+            "components.base.amount.input",
+            "Amount rule references an undefined input.",
+        ),
+        (
+            amount(per_unit("gift")),
+            "components.base.amount.input",
+            "Amount rule references an incompatible input type.",
+        ),
+        (
+            amount(
+                json!({"type": "volume", "input": "quantity", "tiers": [{"unit_amount_minor": 5}]}),
+            ),
+            "billing_scheme",
+            "Graduated and volume rules require the tiered billing scheme.",
+        ),
+        (
+            from_input(json!({"input": "gone"})),
+            "components.base.quantity",
+            r#"The quantity rule of price row "base" refers to a customer input that does not exist."#,
+        ),
+        (
+            from_input(json!({"input": "gift"})),
+            "components.base.quantity",
+            r#"The quantity rule of price row "base" must refer to a number input."#,
+        ),
+        (
+            from_input(json!({"minimum": 0})),
+            "components.base.quantity",
+            r#"The quantity rule of price row "base" must have a minimum of at least 1."#,
+        ),
+        (
+            from_input(json!({"minimum": 3, "maximum": 2})),
+            "components.base.quantity",
+            r#"The quantity rule of price row "base" must not have a maximum below its minimum."#,
+        ),
+        (
+            amount(json!({"type": "fixed", "unit_amount_minor": 0})),
+            "components.base.amount",
+            "Must be greater than zero: checkout cannot sell a free offer.",
+        ),
+    ] {
+        // The one message about the fixed model needs a second row to appear.
+        let (offer, message) = if field == "pricing_model" {
+            let mut offer = offer;
+            offer["components"][0]["amount"] = per_unit("quantity");
+            (
+                offer,
+                "Fixed pricing requires exactly one fixed-amount component.",
+            )
+        } else {
+            (offer, message)
+        };
+        let checked = admin_post(
+            &ctx,
+            CHECK,
+            json!({"product": {"name": "Seats"}, "offer": offer}),
+        )
+        .await;
+        assert_eq!(
+            checked["problems"],
+            json!([{"field": format!("offer.{field}"), "message": message}]),
+            "{offer}"
+        );
+        // The product page's editor reads the same member off the refusal.
+        let refusal = admin_refused(&ctx, "create", &offers, offer).await;
+        assert!(refusal.starts_with(&format!("{field}: ")), "{refusal}");
+    }
+}
+
 #[tokio::test]
 async fn a_billing_period_longer_than_three_years_is_refused() {
     let ctx = ctx().await;

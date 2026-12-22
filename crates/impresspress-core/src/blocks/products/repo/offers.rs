@@ -374,29 +374,39 @@ fn build_offer(
     version: u32,
     definition: &OfferDefinitionRequest,
 ) -> Result<Offer, PricingError> {
-    let refuse = |message: &str| PricingError::new("invalid_offer", None, message);
+    let refuse =
+        |member: &str, message: &str| PricingError::new("invalid_offer", Some(member), message);
     if definition.name.trim().is_empty() {
-        return Err(refuse("offer name is required"));
+        return Err(refuse("name", "offer name is required"));
     }
-    if definition
+    let rows = definition
         .variables
         .iter()
-        .any(|variable| variable.key.trim().is_empty() || variable.label.trim().is_empty())
-    {
-        return Err(refuse("variable keys and labels are required"));
-    }
-    if definition
-        .components
-        .iter()
-        .any(|component| component.key.trim().is_empty() || component.label.trim().is_empty())
-    {
-        return Err(refuse("component keys and labels are required"));
+        .map(|row| ("customer input", "variables", &row.key, &row.label))
+        .enumerate()
+        .chain(
+            definition
+                .components
+                .iter()
+                .map(|row| ("price row", "components", &row.key, &row.label))
+                .enumerate(),
+        );
+    for (index, (row, rows, key, label)) in rows {
+        for (member, value) in [("key", key), ("label", label)] {
+            if value.trim().is_empty() {
+                return Err(refuse(
+                    &format!("{rows}[{index}].{member}"),
+                    &format!("every {row} needs a {member}"),
+                ));
+            }
+        }
     }
     if matches!(definition.pricing_model, PricingModel::Fixed)
         && (definition.components.len() != 1
             || !matches!(definition.components[0].amount, AmountRule::Fixed { .. }))
     {
         return Err(refuse(
+            "pricing_model",
             "fixed pricing requires exactly one fixed-amount component",
         ));
     }

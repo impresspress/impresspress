@@ -2572,7 +2572,7 @@ async fn admin_product_wizard_exposes_simple_and_advanced_templates() {
     assert!(html.contains(r#"value="graduated""#));
     assert!(html.contains(r#"value="volume""#));
     assert!(html.contains(r#"value="package""#));
-    assert!(html.contains("upper bound | unit amount | flat amount"));
+    assert!(html.contains("upper bound | unit amount | optional flat amount"));
     #[cfg(feature = "embed-assets")]
     {
         let js = loaded_bundle(&html, "products-wizard.js");
