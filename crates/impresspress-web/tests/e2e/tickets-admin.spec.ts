@@ -96,6 +96,19 @@ test.describe('tickets admin', () => {
         const dialog = page.getByRole('dialog', { name: 'New internal ticket' });
         await expect(dialog).toBeVisible();
         await dialog.getByLabel('Type').selectOption({ label: typeTitle });
+
+        // Spaces satisfy the browser's own checks, so the server refuses
+        // them: at the field, in the open modal, with the rest as typed.
+        await dialog.getByLabel('Subject').fill('       ');
+        await dialog.getByLabel('Description').fill('The privacy link in the footer answers 404 on every page.');
+        await dialog.getByLabel('Priority').selectOption('low');
+        await dialog.getByRole('button', { name: 'Create ticket' }).click();
+        await expect(dialog.getByRole('alert')).toHaveText('Enter a subject.');
+        await expect(dialog.getByLabel('Subject')).toBeFocused();
+        await expect(dialog.getByLabel('Description')).toHaveValue('The privacy link in the footer answers 404 on every page.');
+        await expect(dialog.getByLabel('Priority')).toHaveValue('low');
+        await expect(page.locator('.toast-error')).toHaveCount(0);
+
         await dialog.getByLabel('Subject').fill(subject);
         await dialog.getByLabel('Description').fill('The privacy link in the footer answers 404 on every page.');
         await dialog.getByLabel('Priority').selectOption('high');
@@ -108,8 +121,18 @@ test.describe('tickets admin', () => {
         await expect(rail.getByText('New', { exact: true })).toBeVisible();
         await expect(rail.getByText('High', { exact: true })).toBeVisible();
 
-        // An internal note lands on the timeline, with a toast.
-        await page.getByRole('textbox', { name: 'Internal note' }).fill('Checked the footer template.');
+        // A blank note is refused at the note.
+        const note = page.getByRole('textbox', { name: 'Internal note' });
+        await note.fill('   ');
+        await page.getByRole('button', { name: 'Add note' }).click();
+        await expect(page.getByRole('alert').filter({ hasText: 'Enter a note.' })).toBeVisible();
+        await expect(note).toBeFocused();
+        await expect(page.locator('.toast-error')).toHaveCount(0);
+
+        // An internal note lands on the timeline, with a toast; a reason
+        // being written in the other form stays.
+        await page.getByRole('textbox', { name: 'Reason' }).fill('Half a reason');
+        await note.fill('Checked the footer template.');
         await page.getByRole('button', { name: 'Add note' }).click();
         const noted = page.locator('.toast-success', { hasText: 'Note added' });
         await expect(noted).toBeVisible();
@@ -121,13 +144,20 @@ test.describe('tickets admin', () => {
         expect(dismiss?.width).toBeGreaterThan(floor - 0.5);
         expect(dismiss?.height).toBeGreaterThan(floor - 0.5);
         await expect(page.locator('.ticket-timeline')).toContainText('Checked the footer template.');
+        await expect(note).toHaveValue('');
+        await expect(page.getByRole('textbox', { name: 'Reason' })).toHaveValue('Half a reason');
 
-        // Moving to Investigating re-renders the ticket with its new badge.
+        // Moving to Investigating re-renders the ticket with its new badge,
+        // and a note being written stays.
+        await note.fill('Half a note');
         await page.getByRole('combobox', { name: 'Status' }).selectOption('investigating');
         await saveChanges(page);
         await expect(page.locator('.toast-success', { hasText: 'Ticket updated' })).toBeVisible();
         await expect(rail.getByText('Investigating', { exact: true })).toBeVisible();
         await expect(page.locator('.ticket-timeline')).toContainText('Moved from New to Investigating');
+        await expect(page.locator('.ticket-timeline')).toContainText('Reason: Half a reason');
+        await expect(note).toHaveValue('Half a note');
+        await expect(page.getByRole('textbox', { name: 'Reason' })).toHaveValue('');
 
         // Closing without a reason is refused at the Reason field, which has
         // the focus; the form is as it was sent, a note being written beside
@@ -135,7 +165,7 @@ test.describe('tickets admin', () => {
         const assignee = page.getByRole('combobox', { name: 'Assignee' });
         await assignee.selectOption({ index: 1 });
         const chosen = await assignee.inputValue();
-        await page.getByRole('textbox', { name: 'Internal note' }).fill('Half a thought');
+        await note.fill('Half a thought');
         await page.getByRole('combobox', { name: 'Status' }).selectOption('resolved');
         await saveChanges(page);
         const reason = page.getByRole('textbox', { name: 'Reason' });
@@ -146,7 +176,7 @@ test.describe('tickets admin', () => {
         await expect(page.locator('.toast-error')).toHaveCount(0);
         await expect(page.getByRole('combobox', { name: 'Status' })).toHaveValue('resolved');
         await expect(assignee).toHaveValue(chosen);
-        await expect(page.getByRole('textbox', { name: 'Internal note' })).toHaveValue('Half a thought');
+        await expect(note).toHaveValue('Half a thought');
         await expect(rail.getByText('Investigating', { exact: true })).toBeVisible();
 
         await reason.fill('Fixed the link.');
@@ -183,6 +213,56 @@ test.describe('tickets admin', () => {
       });
     });
   }
+
+  // An administrator who leaves takes no ticket along: one filter option
+  // lists what they held, and reassigning a ticket takes it off that list.
+  test('a ticket whose assignee left is found and reassigned', async ({ page, baseURL }) => {
+    const { api, headers } = await seeder(baseURL);
+    const post = async (path: string, data: unknown) => {
+      const answer = await api.post(path, { headers, data });
+      expect(answer.ok(), await answer.text()).toBe(true);
+      return (await answer.json()) as { id: string; user: { id: string } };
+    };
+    const email = `leaving-${UNIQUE}@example.com`;
+    const leaving = (await post('/b/auth/api/signup', { email, password: 'Correct-Horse-9271', name: 'Lee Left' })).user.id;
+    await post('/b/admin/api/iam/user-roles', { user_id: leaving, role: 'admin' });
+    const type = await post('/b/tickets/api/admin/types', { key: `leaving-${UNIQUE}`.slice(0, 48), title: `Leaving ${UNIQUE}` });
+    const subject = `Left behind ${UNIQUE}`;
+    const ticket = await post('/b/tickets/api/admin/tickets', {
+      source: 'api',
+      type_id: type.id,
+      subject,
+      description: 'The privacy link in the footer answers 404 on every page.',
+    });
+    const assigned = await api.patch(`/b/tickets/api/admin/tickets/${ticket.id}`, { headers, data: { assignee_id: leaving } });
+    expect(assigned.ok(), await assigned.text()).toBe(true);
+
+    const listLeft = async () => {
+      await page.goto('/b/tickets/admin/tickets', { waitUntil: 'networkidle' });
+      await page.getByRole('combobox', { name: 'Assignee' }).selectOption('Not an active administrator');
+      await page.getByRole('button', { name: 'Apply filters' }).click();
+      await expect(page).toHaveURL(/assignee_id=not-administrator/);
+      await expect(page.getByRole('combobox', { name: 'Assignee' })).toHaveValue('not-administrator');
+    };
+    const row = page.locator('.data-table__row', { hasText: subject });
+    await listLeft();
+    await expect(row).toHaveCount(0);
+
+    const disabled = await api.patch(`/b/admin/api/users/${leaving}`, { headers, data: { disabled: true } });
+    expect(disabled.ok(), await disabled.text()).toBe(true);
+    await api.dispose();
+    await listLeft();
+    await expect(row).toBeVisible();
+
+    await row.click();
+    const assignee = page.getByRole('combobox', { name: 'Assignee' });
+    await expect(assignee.locator('option:checked')).toHaveText(`Lee Left (${email}) – not an active administrator`);
+    await assignee.selectOption({ index: 1 });
+    await saveChanges(page);
+    await expect(page.locator('.toast-success', { hasText: 'Ticket updated' })).toBeVisible();
+    await listLeft();
+    await expect(row).toHaveCount(0);
+  });
 
   // The pages with the long values a real deployment holds — a type title
   // in parentheses, a subject, an assignee's name and a page path with no space,
