@@ -274,7 +274,7 @@ test.describe('htmx after-success effects under the served CSP', () => {
     await page.locator('.messages-new__form button[type="submit"]').click();
 
     await expect(page.locator('#context-list')).toContainText(title);
-    // The swap put a row in the list, so the "No contexts yet" line is gone
+    // The swap put a row in the list, so the "No messages yet" line is gone
     // whether or not it was there before this run.
     await expect(page.locator('#context-list-empty')).toHaveCount(0);
     await expect(titleField).toHaveValue('');

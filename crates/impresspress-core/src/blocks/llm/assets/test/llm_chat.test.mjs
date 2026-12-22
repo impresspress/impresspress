@@ -200,7 +200,13 @@ test('message cards use the shared card and badge classes, with no inline style'
   assert.equal(userBadge.textContent, 'User');
   assert.equal(assistant.querySelector('.badge').textContent, 'Assistant');
   assert.equal(system.querySelector('.badge').className, 'badge badge-warning');
-  assert.equal(user.querySelector('.message-card__date').textContent, '2026-10-06');
+  // The markup of the server's `components::timestamp`: the time, not only
+  // the day.
+  const time = user.querySelector('.message-card__date').children[0];
+  assert.equal(time.tagName, 'TIME');
+  assert.equal(time.className, 'datetime');
+  assert.equal(time.getAttribute('datetime'), '2026-10-06T10:00:00.000Z');
+  assert.equal(time.textContent, '2026-10-06 10:00 UTC');
 
   // A user turn is text, never markup; an assistant turn is sanitized markdown.
   const userBody = user.querySelector('.message-card__content');
@@ -315,6 +321,20 @@ test('a chat the server answers is shown as the reply', async () => {
   assert.equal(last.querySelector('.message-card__content').innerHTML, '<p>hello</p>');
 });
 
+test('a blank reply reads "No response"', async () => {
+  const h = harness({
+    reply: (url) => (url === '/b/llm/api/chat'
+      ? { status: 200, body: { content: '\n', message_id: null, model: 'm', truncated: false } }
+      : null),
+  });
+  h.hidden.value = 't-1';
+  h.input.value = 'hi';
+  h.submit();
+  await settled();
+  const last = h.area.children[h.area.children.length - 1];
+  assert.equal(last.querySelector('.message-card__content').innerHTML, '<p>No response</p>');
+});
+
 test('New thread adds a thread link, not a card, and drops the empty note', async () => {
   const h = harness({
     reply: (url, init) => (url === '/b/messages/api/contexts' && init?.method === 'POST'
@@ -339,5 +359,7 @@ test('New thread adds a thread link, not a card, and drops the empty note', asyn
   assert.ok(!link.className.split(/\s+/).includes('card'), link.className);
   assert.equal(link.dataset.threadId, 't-9');
   assert.equal(link.querySelector('.thread-card__title').textContent, 'New chat');
-  assert.equal(link.querySelector('.thread-card__date').className, 'text-muted thread-card__date');
+  const when = link.querySelector('.thread-card__date');
+  assert.equal(when.className, 'text-muted thread-card__date');
+  assert.match(when.children[0].textContent, /^\d{4}-\d\d-\d\d \d\d:\d\d UTC$/);
 });

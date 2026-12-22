@@ -23,7 +23,7 @@ use self::provider_admin::ProviderAdmin;
 use crate::{
     blocks::{
         crud,
-        messages::contracts::{EntryKind, EntryRole},
+        messages::contracts::{EntryContent, EntryKind, EntryRole},
     },
     endpoint_match::{self, request_schema_of, response_schema_of, EndpointRoute},
     http::{err_bad_request, ok_json},
@@ -403,6 +403,15 @@ pub(super) async fn messages_list_contexts(
             updated_at: record_field(record, "updated_at").to_string(),
         })
         .collect())
+}
+
+/// Why the messages block would refuse `content` as a chat message, by its own
+/// rule ([`EntryContent`]). Asked before the write, because a refusal there
+/// reaches this block as a failed call and would be answered as a fault: a
+/// person's blank message is a 400 that says so, and a model's blank reply is
+/// not stored at all.
+pub(super) fn message_refusal(content: &str) -> Option<String> {
+    EntryContent::parse(EntryKind::Message, content).err()
 }
 
 /// Call the messages block to create an entry in a context, returning the id

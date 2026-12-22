@@ -9,6 +9,7 @@ use wafer_block::ServiceOp;
 use wafer_run::{Block, ErrorCode, InputStream, WaferError};
 
 use super::{
+    contracts::Title,
     service::{self, CONTEXTS_TABLE, ENTRIES_TABLE},
     test_support::ctx_with_messages,
     MessagesBlock,
@@ -53,8 +54,9 @@ async fn expect_refused_page(
 #[tokio::test]
 async fn refused_page_reads_are_the_403_page() {
     let ctx = ctx_with_messages().await;
+    let title = Title::parse("T").expect("a title");
     let conversation =
-        service::create_context(&ctx, "user-a", "conversation", "T", "", "", None, None)
+        service::create_context(&ctx, "user-a", "conversation", &title, "", "", None, None)
             .await
             .expect("seed a conversation");
     let detail = format!("/b/messages/contexts/{}", conversation.id);

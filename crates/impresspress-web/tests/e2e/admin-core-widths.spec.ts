@@ -68,7 +68,7 @@ import { visiblePrimaries } from './fixtures/primaries';
  *   conversation keeps at least 360px wherever it is shown: the chat lays
  *   itself out by its own width (`.chat-page` in layouts/page.css), the rail
  *   a toolbar above the conversation below 60rem and one pane at a time
- *   below 40rem, and the toolbar is one row. The New context form's type
+ *   below 40rem, and the toolbar is one row. The new-item form's type
  *   picker shows its whole option. The legal editor's Edit / Preview tabs are the top edge of
  *   the pane they switch, and at 1280 the editor fits the screen. This
  *   server has no thread, provider or context, so the seeded states (long
@@ -409,7 +409,7 @@ test.describe('admin core pages at in-between widths', () => {
         expect(chat.above && chat.height < 80, `the rail is a one-row toolbar: ${JSON.stringify(chat)}`).toBe(true);
       }
 
-      // The New context form's type picker shows its whole option.
+      // The new-item form's type picker shows its whole option.
       await page.goto('/b/messages/', { waitUntil: 'networkidle' });
       const picker = await page.locator('#new-context-type').evaluate((select: HTMLSelectElement) => {
         const natural = select.cloneNode(true) as HTMLSelectElement;

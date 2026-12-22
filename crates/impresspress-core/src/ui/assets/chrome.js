@@ -1275,8 +1275,14 @@ document.addEventListener("input", function (e) {
 //   data-reload-on-success          reload the page — for an `hx-swap="none"`
 //                                   action whose result only a fresh render
 //                                   shows (a created row, a restored product)
-//   data-reset-on-success           reset the form, so the next entry starts
-//                                   empty
+//   data-reset-on-success           empty the form, so the next entry starts
+//                                   fresh. A form redrawn with a refusal has
+//                                   what was refused as its defaults, which a
+//                                   plain reset returns to; it carries its
+//                                   blank fields in a
+//                                   `<template data-blank-form>` (see
+//                                   `ui::components::blank_form`), and those
+//                                   are put in place instead
 //   data-remove-on-success="<id>"   remove that element — an empty-state line
 //                                   the swap has just contradicted
 //   data-scroll-on-success="<id>"   scroll that element to its bottom — the
@@ -1293,11 +1299,37 @@ document.addEventListener("input", function (e) {
 // policy, and `ui::tests::pages_carry_no_htmx_eval_attributes` keeps them out
 // of the markup.
 //
+// One attribute here is about the page rather than a request: a list whose
+// newest item is its last opens showing it.
+//
+//   data-open-at-end="<id>"         on load, scroll that element to its bottom
+//
 // Only the issuing element's own attributes count, read from
 // `detail.elt`. A failed request does none of this; section 3 above toasts it.
 (function () {
     if (window.__successEffectsInit) return;
     window.__successEffectsInit = true;
+
+    // Replace the form's fields with the blank ones, keeping keyboard focus on
+    // the control it was on: the one with the same id, or the submit button.
+    function putBackBlankFields(form, blank) {
+        var focused = form.contains(document.activeElement) ? document.activeElement : null;
+        form.replaceChildren(blank.content);
+        if (!focused) return;
+        var next = focused.id
+            ? document.getElementById(focused.id)
+            : form.querySelector('[type="submit"]');
+        if (next) next.focus();
+    }
+
+    function scrollToEnd(id) {
+        var list = id ? document.getElementById(id) : null;
+        if (list) list.scrollTop = list.scrollHeight;
+    }
+
+    Array.prototype.forEach.call(document.querySelectorAll("[data-open-at-end]"), function (el) {
+        scrollToEnd(el.getAttribute("data-open-at-end"));
+    });
 
     document.body.addEventListener("htmx:afterRequest", function (e) {
         var detail = e.detail || {};
@@ -1311,13 +1343,14 @@ document.addEventListener("input", function (e) {
             if (gone) gone.remove();
         }
         if (el.hasAttribute("data-reset-on-success") && typeof el.reset === "function") {
-            el.reset();
+            var blank = el.querySelector("template[data-blank-form]");
+            if (blank) {
+                putBackBlankFields(el, blank);
+            } else {
+                el.reset();
+            }
         }
-        var scrollId = el.getAttribute("data-scroll-on-success");
-        if (scrollId) {
-            var list = document.getElementById(scrollId);
-            if (list) list.scrollTop = list.scrollHeight;
-        }
+        scrollToEnd(el.getAttribute("data-scroll-on-success"));
         if (el.hasAttribute("data-reload-on-success")) {
             window.location.reload();
         }

@@ -248,6 +248,17 @@ pub fn password_field(id: &str, placeholder: &str, purpose: PasswordPurpose) -> 
     }
 }
 
+/// The blank `fields` of a `data-reset-on-success` form, for a form redrawn
+/// with a refusal to carry. That form's defaults are what was refused, so the
+/// browser's own reset would bring the refused text back; `ui/assets/chrome.js`
+/// (section 5) puts these in its place once a submit succeeds. A `<template>`
+/// is inert: its fields are not submitted and its ids are not the document's.
+pub fn blank_form(fields: Markup) -> Markup {
+    html! {
+        template data-blank-form { (fields) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

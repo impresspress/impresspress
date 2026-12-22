@@ -29,7 +29,9 @@ pub use card::Card;
 pub use chart::{ChartCard, ChartHistory};
 pub use empty::{empty_note, empty_state};
 pub use endpoints::endpoint_table;
-pub use form::{password_field, reveal_toggle, FilterInput, PasswordPurpose, SearchInput};
+pub use form::{
+    blank_form, password_field, reveal_toggle, FilterInput, PasswordPurpose, SearchInput,
+};
 pub use modal::{
     confirm_dialog, modal, modal_cancel, modal_footer, Modal, ModalSize, CONFIRM_DIALOG_ID,
 };

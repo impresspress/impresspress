@@ -68,6 +68,27 @@ pub enum ActionTarget<'a> {
     Submit { form: Option<&'a str> },
     /// Fetch `url` with htmx and swap it into `target`.
     HxGet { url: &'a str, target: &'a str },
+    /// `PATCH url` with htmx, setting `field` to `value`. Nothing is swapped:
+    /// the handler answers with where the page goes next (`HX-Refresh`,
+    /// `HX-Redirect`).
+    HxPatch {
+        url: &'a str,
+        field: &'a str,
+        value: &'a str,
+    },
+    /// `DELETE url` with htmx, once the shared confirm dialog has asked
+    /// `question` and its danger button, `confirm_label`, was pressed.
+    /// Nothing is swapped, as for [`ActionTarget::HxPatch`].
+    HxDelete {
+        url: &'a str,
+        question: &'a str,
+        confirm_label: &'a str,
+    },
+}
+
+/// `text` as a JSON string literal, quotes included.
+fn json_string(text: &str) -> String {
+    serde_json::Value::from(text).to_string()
 }
 
 /// One action, rendered as a `.btn`.
@@ -270,6 +291,21 @@ impl<'a> Action<'a> {
                     type="button" hx-get=(url) hx-target=(target) disabled[disabled]
                 { (content) }
             },
+            ActionTarget::HxPatch { url, field, value } => html! {
+                button class=(class) id=[id] hidden[hidden] title=[title] aria-keyshortcuts=[keys] autofocus[autofocus]
+                    type="button" hx-patch=(url) hx-vals={ "{" (json_string(field)) ":" (json_string(value)) "}" } hx-swap="none" disabled[disabled]
+                { (content) }
+            },
+            ActionTarget::HxDelete {
+                url,
+                question,
+                confirm_label,
+            } => html! {
+                button class=(class) id=[id] hidden[hidden] title=[title] aria-keyshortcuts=[keys] autofocus[autofocus]
+                    type="button" hx-delete=(url) hx-swap="none" hx-confirm=(question)
+                    data-confirm-label=(confirm_label) data-confirm-tone="danger" disabled[disabled]
+                { (content) }
+            },
         };
         with_data_attributes(element, &self.data)
     }
@@ -418,6 +454,22 @@ mod tests {
                 target: "#content"
             }),
             r##"<button class="btn btn--secondary" type="button" hx-get="/b/admin/logs?tab=audit" hx-target="#content">Do</button>"##
+        );
+        assert_eq!(
+            s(ActionTarget::HxPatch {
+                url: "/x/1",
+                field: "status",
+                value: "closed"
+            }),
+            r#"<button class="btn btn--secondary" type="button" hx-patch="/x/1" hx-vals="{&quot;status&quot;:&quot;closed&quot;}" hx-swap="none">Do</button>"#
+        );
+        assert_eq!(
+            s(ActionTarget::HxDelete {
+                url: "/x/1",
+                question: "Delete it?",
+                confirm_label: "Delete task"
+            }),
+            r#"<button class="btn btn--secondary" type="button" hx-delete="/x/1" hx-swap="none" hx-confirm="Delete it?" data-confirm-label="Delete task" data-confirm-tone="danger">Do</button>"#
         );
     }
 

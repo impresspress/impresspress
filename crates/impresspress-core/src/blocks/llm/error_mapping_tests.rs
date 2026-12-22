@@ -307,7 +307,7 @@ async fn chat_fixture_with(service: Arc<dyn Block>) -> (TestContext, String) {
         &ctx.fixture(),
         "user-a",
         "conversation",
-        "T",
+        &crate::blocks::messages::contracts::Title::parse("T").expect("a title"),
         "",
         "",
         None,

@@ -4,9 +4,9 @@
 //! in-function `Body` structs `rest::create_context` / `rest::add_entry`
 //! already deserialized into — they were already real deserialize targets,
 //! just not named or reachable from `mod.rs`, so the schema next to the
-//! endpoint declaration had to be hand-written independently. Same field
-//! list, same `#[serde(...)]` attributes, so `.input::<T>()` describes
-//! exactly what these handlers already accepted.
+//! endpoint declaration had to be hand-written independently. What a title
+//! and an entry's text may be is [`Title`]'s and [`EntryContent`]'s rule,
+//! which the handlers apply to these bodies.
 //!
 //! [`UpdateContextRequest`] is the one genuine "write the struct" fix:
 //! `rest::update_context` used to deserialize the body into
@@ -93,13 +93,79 @@ impl EntryRole {
     }
 }
 
+/// The longest title a conversation, task or notification may have, in
+/// UTF-16 code units: what the browser's own `maxlength` counts, so the page's
+/// title boxes and [`Title::parse`] stop at the same place. An ordinary letter
+/// is one; most emoji are two.
+pub const TITLE_MAX_LEN: usize = 160;
+
+/// A title the block may store: trimmed, not blank, and at most
+/// [`TITLE_MAX_LEN`] long.
+///
+/// `service::create_context` and `service::update_context` take this type and
+/// [`Title::parse`] is its only constructor, so no path writes a title that
+/// has not passed the rule. Reading does not go through it: a row stored
+/// before the rule existed still lists and opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Title(String);
+
+impl Title {
+    /// `raw` as a title, or the sentence to show the person who typed it.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let title = raw.trim();
+        if title.is_empty() {
+            return Err("Enter a title.".to_string());
+        }
+        if title.encode_utf16().count() > TITLE_MAX_LEN {
+            return Err(format!(
+                "Use a title of {TITLE_MAX_LEN} characters or fewer."
+            ));
+        }
+        Ok(Self(title.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The text of an entry the block may store: never blank.
+///
+/// `service::add_entry` takes this type and [`EntryContent::parse`] is its
+/// only constructor, so no path stores an entry with nothing in it. An
+/// artifact is kept exactly as sent, because a file's first indent and last
+/// newline are part of it; every other kind is trimmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryContent(String);
+
+impl EntryContent {
+    /// `raw` as the text of an entry of `kind`, or the sentence to show the
+    /// person who typed it.
+    pub fn parse(kind: EntryKind, raw: &str) -> Result<Self, String> {
+        let text = raw.trim();
+        if text.is_empty() {
+            return Err("Enter a message.".to_string());
+        }
+        Ok(Self(match kind {
+            EntryKind::Artifact => raw.to_string(),
+            EntryKind::Message | EntryKind::Notification | EntryKind::Status => text.to_string(),
+        }))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// `POST /b/messages/api/contexts` request body.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CreateContextRequest {
     /// Context type: conversation, task, notification, etc.
     #[serde(rename = "type")]
     pub context_type: String,
-    #[serde(default)]
+    /// Trimmed before it is stored; a blank title is refused with a 400.
+    /// The limit counts UTF-16 code units, as an HTML `maxlength` does.
+    #[schemars(length(min = 1, max = TITLE_MAX_LEN))]
     pub title: String,
     #[serde(default)]
     pub sender_id: String,
@@ -117,6 +183,8 @@ pub struct CreateContextRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct UpdateContextRequest {
     pub status: Option<String>,
+    /// Held to the same rule as a new title.
+    #[schemars(length(min = 1, max = TITLE_MAX_LEN))]
     pub title: Option<String>,
     pub metadata: Option<serde_json::Value>,
 }
@@ -133,7 +201,9 @@ pub struct AddEntryRequest {
     pub role: EntryRole,
     #[serde(default)]
     pub sender_id: String,
-    #[serde(default)]
+    /// The entry's text. A blank one is refused with a 400; an artifact is
+    /// stored as sent, any other kind trimmed.
+    #[schemars(length(min = 1))]
     pub content: String,
     /// MIME type of `content`. Defaults to `text/plain` when omitted or
     /// explicitly `null`.

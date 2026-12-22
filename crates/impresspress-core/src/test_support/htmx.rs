@@ -5,9 +5,9 @@
 //! request: a `<form hx-post>` is submitted as
 //! `application/x-www-form-urlencoded` with the fields a browser serializes
 //! (no encoding extension ships with the chrome), a bare `hx-post` /
-//! `hx-delete` button sends no fields, and htmx 2 puts a `DELETE`'s fields in
-//! the query string rather than the body (`methodsThatUseUrlParams` is
-//! `["get", "delete"]`). The handler decides the answer, and htmx swaps a 2xx
+//! `hx-patch` / `hx-delete` button sends only its `hx-vals`, and htmx 2 puts a
+//! `DELETE`'s fields in the query string rather than the body
+//! (`methodsThatUseUrlParams` is `["get", "delete"]`). The handler decides the answer, and htmx swaps a 2xx
 //! answer into the page unless the control says `hx-swap="none"` — the
 //! chrome registers no `htmx:beforeSwap` filter — so an answer that is not
 //! HTML is inserted as its own source text. Neither half can see the other:
@@ -327,15 +327,24 @@ pub fn settings_form_submission(html: &str) -> Option<(String, serde_json::Value
 }
 
 /// The `application/x-www-form-urlencoded` fields htmx sends for `control`:
-/// none for a bare button, the form's fields otherwise — with `operator_input`
-/// standing in for what the operator fills in.
+/// a bare button's `hx-vals` (none without it), the form's fields otherwise —
+/// with `operator_input` standing in for what the operator fills in.
 ///
 /// Panics on a required field the page leaves empty and `operator_input` does
 /// not name: a new form should say what an operator puts there, rather than
 /// the guard posting it blank and testing the refusal instead of the form.
 pub fn encoded_fields(control: &Control, operator_input: &[(&str, &str)]) -> String {
     let Some(inner) = control.form.as_deref() else {
-        return String::new();
+        let Some(vals) = attr_value(&control.tag, "hx-vals") else {
+            return String::new();
+        };
+        let vals: std::collections::BTreeMap<String, String> = serde_json::from_str(&vals)
+            .unwrap_or_else(|e| {
+                panic!("{}: hx-vals is not an object of strings: {e}", control.tag)
+            });
+        return url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(&vals)
+            .finish();
     };
     let mut fields = serialize_form(inner);
     for (name, typed) in operator_input {

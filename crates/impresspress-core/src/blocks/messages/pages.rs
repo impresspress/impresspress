@@ -9,20 +9,53 @@ use wafer_core::clients::database as db;
 use wafer_run::{context::Context, ErrorCode, Message, OutputStream, WaferError};
 
 use super::{
-    contracts::{EntryKind, EntryRole},
+    contracts::{EntryKind, EntryRole, TITLE_MAX_LEN},
     service::{self, ListContextsParams, ListEntriesParams},
 };
 use crate::{
     ui::{
         self,
         components::{
-            self, humanize, Action, ActionTarget, Badge, BadgeVariant, Card, HeaderStatus,
+            self, humanize, Action, ActionTarget, Badge, BadgeVariant, Card, HeaderAction,
+            HeaderStatus, Modal,
         },
         icons,
         shell::Crumb,
     },
     util::{enum_column_or, wire_str, RecordExt},
 };
+
+/// The list page, where a context page's trail and its Delete lead.
+pub const LIST_PATH: &str = "/b/messages/";
+
+/// The `id`s of the block's three forms: a refusal redraws the form over
+/// itself by them (`rest::refused_field`).
+pub const NEW_FORM_ID: &str = "new-context-form";
+pub const ENTRY_FORM_ID: &str = "entry-form";
+pub const RENAME_FORM_ID: &str = "rename-form";
+
+const RENAME_MODAL_ID: &str = "rename-context";
+
+/// The two statuses the page itself writes: the one `service::create_context`
+/// gives a new context, and that of one its owner has closed. The column holds
+/// any string an API caller sets.
+const ACTIVE: &str = "active";
+const CLOSED: &str = "closed";
+
+/// How many entries a context page draws: the newest ones.
+const ENTRIES_SHOWN: u32 = 200;
+
+/// What a context of this type is called in a sentence. "Context" is the
+/// API's word for all of them and never appears on a page. A type is any
+/// string an API caller sends, so one the page does not offer is an "item".
+fn noun(context_type: &str) -> &'static str {
+    match context_type {
+        "conversation" => "conversation",
+        "task" => "task",
+        "notification" => "notification",
+        _ => "item",
+    }
+}
 
 /// Render one context as the list page's row.
 ///
@@ -120,7 +153,7 @@ pub async fn context_list_page(ctx: &dyn Context, msg: &Message) -> OutputStream
         offset: 0,
     };
 
-    // "No contexts yet — create one above." is the empty state a fresh
+    // "No messages yet" is the empty state a fresh
     // deployment renders; a failed read must never reach it.
     let contexts = match service::list_contexts(ctx, &params).await {
         Ok(r) => r.records,
@@ -139,36 +172,7 @@ pub async fn context_list_page(ctx: &dyn Context, msg: &Message) -> OutputStream
     };
 
     let content = html! {
-        (Card::titled("New context", html! {
-            form .messages-new__form
-                hx-post="/b/messages/api/contexts"
-                hx-target="#context-list"
-                hx-swap="afterbegin"
-                // The swap has just put a row in the list, so the empty
-                // state is now false. It is removed here rather than
-                // re-rendered server-side: the response is one row, and
-                // re-sending the whole list to delete one sentence would
-                // cost every reader the scroll position. The effects are
-                // applied by `ui/assets/chrome.js` (section 5).
-                data-reset-on-success
-                data-remove-on-success="context-list-empty"
-            {
-                div .form-group {
-                    label .form-label for="new-context-type" { "Type" }
-                    select .form-input #new-context-type name="type" {
-                        option value="conversation" { "Conversation" }
-                        option value="task" { "Task" }
-                        option value="notification" { "Notification" }
-                    }
-                }
-                div .form-group {
-                    label .form-label for="new-context-title" { "Title" }
-                    input .form-input #new-context-title type="text" name="title" placeholder="e.g. Deploy planning" required;
-                }
-                // The page's one primary.
-                (Action::primary("Create", ActionTarget::Submit { form: None }).render())
-            }
-        }).render())
+        (Card::titled("New conversation, task or notification", new_form("conversation", "", None)).render())
 
         div #context-list .messages-list {
             @if contexts.is_empty() {
@@ -191,6 +195,95 @@ pub async fn context_list_page(ctx: &dyn Context, msg: &Message) -> OutputStream
     ui::shell_page(ctx, msg, list_shell(), content).await
 }
 
+/// The list page's form for a new conversation, task or notification, with
+/// `context_type` chosen and `title` typed.
+///
+/// `error` is the refusal of that title: `rest::create_context` answers a
+/// refused submit with this form as it was sent and the sentence under the
+/// title box.
+pub fn new_form(context_type: &str, title: &str, error: Option<&str>) -> Markup {
+    html! {
+        form #(NEW_FORM_ID) .messages-new__form
+            hx-post="/b/messages/api/contexts"
+            hx-target="#context-list"
+            hx-swap="afterbegin"
+            // The swap has just put a row in the list, so the empty
+            // state is now false. It is removed here rather than
+            // re-rendered server-side: the response is one row, and
+            // re-sending the whole list to delete one sentence would
+            // cost every reader the scroll position. The effects are
+            // applied by `ui/assets/chrome.js` (section 5).
+            data-reset-on-success
+            data-remove-on-success="context-list-empty"
+        {
+            (new_fields(context_type, title, error))
+            @if error.is_some() {
+                (components::blank_form(new_fields("conversation", "", None)))
+            }
+        }
+    }
+}
+
+fn new_fields(context_type: &str, title: &str, error: Option<&str>) -> Markup {
+    html! {
+        div .form-group .messages-new__type {
+            label .form-label for="new-context-type" { "Type" }
+            select .form-input #new-context-type name="type" {
+                @for value in ["conversation", "task", "notification"] {
+                    option value=(value) selected[value == context_type] { (humanize(value)) }
+                }
+            }
+        }
+        div .form-group .messages-new__title {
+            label .form-label for="new-context-title" { "Title" }
+            (title_input("new-context-title", title, error))
+        }
+        @if let Some(message) = error {
+            p .form-error #new-context-title-error role="alert" { (message) }
+        }
+        // The page's one primary.
+        (Action::primary("Create", ActionTarget::Submit { form: None }).render())
+    }
+}
+
+/// A title box: `maxlength` is the server's own limit, counted the same way
+/// (`contracts::TITLE_MAX_LEN`). The browser applies it to what is typed, so a
+/// longer title stored before the limit existed is shown whole and can be
+/// shortened.
+///
+/// With an `error`, the box names the element `{id}-error` that the caller
+/// renders the sentence in, and takes focus.
+fn title_input(id: &str, title: &str, error: Option<&str>) -> Markup {
+    let error_id = format!("{id}-error");
+    html! {
+        input .form-input id=(id) type="text" name="title" value=(title)
+            placeholder="e.g. Deploy planning" maxlength=(TITLE_MAX_LEN) required
+            aria-invalid=[error.map(|_| "true")]
+            aria-describedby=[error.map(|_| error_id.as_str())]
+            autofocus[error.is_some()];
+    }
+}
+
+/// The Rename form, inside its modal, with `title` in the box. `error` is the
+/// refusal of that title, drawn as [`new_form`] draws one.
+pub fn rename_form(context_id: &str, title: &str, error: Option<&str>) -> Markup {
+    html! {
+        form #(RENAME_FORM_ID) hx-patch={"/b/messages/api/contexts/" (context_id)} hx-swap="none" {
+            div .form-group {
+                label .form-label for="rename-title" { "Title" }
+                (title_input("rename-title", title, error))
+                @if let Some(message) = error {
+                    p .form-error #rename-title-error role="alert" { (message) }
+                }
+            }
+            (components::modal_footer(html! {
+                (components::modal_cancel())
+                (Action::primary("Rename", ActionTarget::Submit { form: None }).render())
+            }))
+        }
+    }
+}
+
 /// The context list's chrome — its page and its error page share it. Named
 /// "Messages", as the sidebar names it.
 fn list_shell() -> ui::Shell<'static> {
@@ -203,7 +296,7 @@ fn detail_trail(title: &str) -> Vec<Crumb<'_>> {
     vec![
         Crumb {
             label: "Messages",
-            href: Some("/b/messages/"),
+            href: Some(LIST_PATH),
         },
         Crumb {
             label: title,
@@ -223,11 +316,11 @@ async fn detail_error_page(
     ui::shell_error_page(
         ctx,
         msg,
-        ui::Shell::admin("Messages", "Messages").trail(detail_trail("Context")),
+        ui::Shell::admin("Messages", "Messages").trail(detail_trail("Details")),
         None,
         ui::BackLink {
             label: "Back to Messages",
-            href: "/b/messages/",
+            href: LIST_PATH,
         },
         error,
         context,
@@ -257,14 +350,20 @@ pub async fn context_detail_page(ctx: &dyn Context, msg: &Message) -> OutputStre
     let entries_params = ListEntriesParams {
         kind: None,
         role: None,
-        page_size: 200,
+        newest_first: true,
+        page_size: ENTRIES_SHOWN,
         offset: 0,
     };
 
     // A conversation rendered with no messages in it is what an empty
     // conversation looks like, so the read failing has to fail the page.
-    let entries = match service::list_entries(ctx, context_id, &entries_params).await {
-        Ok(r) => r.records,
+    let (entries, total) = match service::list_entries(ctx, context_id, &entries_params).await {
+        // Read newest first, so that a context with more than one page of
+        // entries shows its end; drawn oldest first, as it is read.
+        Ok(mut r) => {
+            r.records.reverse();
+            (r.records, r.total_count)
+        }
         Err(e) => {
             return detail_error_page(ctx, msg, e, "messages detail page: entry list failed").await
         }
@@ -303,7 +402,7 @@ pub async fn context_detail_page(ctx: &dyn Context, msg: &Message) -> OutputStre
         context_title
     };
 
-    let body = match render_context_detail_body(&context, &entries, &siblings, context_id) {
+    let body = match render_context_detail_body(&context, &entries, total, &siblings, context_id) {
         Ok(body) => body,
         Err(e) => {
             return detail_error_page(ctx, msg, e, "messages detail page: entry decode failed")
@@ -311,20 +410,67 @@ pub async fn context_detail_page(ctx: &dyn Context, msg: &Message) -> OutputStre
         }
     };
 
-    // A task or notification shows its type and status beside its title; a
-    // conversation is a chat, and needs neither. Both read in sentence case:
-    // the type through `humanize`, the status through `status_badge`, which
-    // labels with the same function.
-    let shell = ui::Shell::admin(display_title, display_title).trail(detail_trail(display_title));
-    let shell = if context.str_field("type") == "conversation" {
-        shell
+    // A task or notification shows its type and status beside its title. A
+    // conversation is a chat and shows neither while it is active, but says so
+    // when it is not. Both read in sentence case: the type through `humanize`,
+    // the status through `status_badge`, which labels with the same function.
+    let context_type = context.str_field("type");
+    let status = context.str_field("status");
+    let mut shell =
+        ui::Shell::admin(display_title, display_title).trail(detail_trail(display_title));
+    if context_type != "conversation" {
+        shell = shell.status(HeaderStatus::badge(
+            Badge::new(BadgeVariant::Secondary),
+            &humanize(context_type),
+        ));
+    }
+    if context_type != "conversation" || status != ACTIVE {
+        shell = shell.status(HeaderStatus::status(status));
+    }
+
+    // This page shows every user's contexts, and the API changes only the
+    // caller's own (`rest::owned_record`), so the controls are drawn only for
+    // the owner.
+    if context.str_field("owner_id") != msg.user_id() {
+        return ui::shell_page(ctx, msg, shell, body).await;
+    }
+    let url = format!("/b/messages/api/contexts/{context_id}");
+    let noun = noun(context_type);
+    let (toggle, new_status) = if status == CLOSED {
+        ("Reopen", ACTIVE)
     } else {
-        shell
-            .status(HeaderStatus::badge(
-                Badge::new(BadgeVariant::Secondary),
-                &humanize(context.str_field("type")),
-            ))
-            .status(HeaderStatus::status(context.str_field("status")))
+        ("Mark as closed", CLOSED)
+    };
+    let question = format!(
+        "Delete \u{201c}{display_title}\u{201d} and everything in it? This cannot be undone."
+    );
+    let delete_label = format!("Delete {noun}");
+    let shell = shell
+        .secondary_action(HeaderAction::new(
+            "Rename",
+            ActionTarget::Modal(RENAME_MODAL_ID),
+        ))
+        .secondary_action(HeaderAction::new(
+            toggle,
+            ActionTarget::HxPatch {
+                url: &url,
+                field: "status",
+                value: new_status,
+            },
+        ))
+        .secondary_action(HeaderAction::new(
+            "Delete",
+            ActionTarget::HxDelete {
+                url: &url,
+                question: &question,
+                confirm_label: &delete_label,
+            },
+        ));
+    let rename_title = format!("Rename {noun}");
+    let body = html! {
+        (body)
+        (Modal::new(RENAME_MODAL_ID, &rename_title)
+            .render(rename_form(context_id, context_title, None)))
     };
     ui::shell_page(ctx, msg, shell, body).await
 }
@@ -338,6 +484,7 @@ pub async fn context_detail_page(ctx: &dyn Context, msg: &Message) -> OutputStre
 fn render_context_detail_body(
     context: &db::Record,
     entries: &[db::Record],
+    total: i64,
     siblings: &[db::Record],
     context_id: &str,
 ) -> Result<Markup, WaferError> {
@@ -348,11 +495,11 @@ fn render_context_detail_body(
     // block's /b/llm/ surface uses. Other types (task, notification) hold
     // artifacts and status updates that don't fit a chat composer.
     if context_type == "conversation" {
-        return render_conversation_view(context, entries, siblings, context_id);
+        return render_conversation_view(context, entries, total, siblings, context_id);
     }
 
     // Existing single-pane render path for non-conversation types.
-    render_default_view(entries, context_id)
+    render_default_view(context, entries, total)
 }
 
 /// Conversation-type view: chat_page template with sibling thread list,
@@ -360,11 +507,10 @@ fn render_context_detail_body(
 fn render_conversation_view(
     context: &db::Record,
     entries: &[db::Record],
+    total: i64,
     siblings: &[db::Record],
     context_id: &str,
 ) -> Result<Markup, WaferError> {
-    let post_url = format!("/b/messages/api/contexts/{context_id}/entries");
-
     // Ensure the active context is always present in the thread list (a
     // freshly created conversation may not yet appear in the sibling query
     // results; without this the active marker would have nothing to attach
@@ -376,8 +522,8 @@ fn render_conversation_view(
     combined.extend(siblings.iter());
 
     let thread_list = render_conversation_thread_list(&combined, context_id);
-    let messages_pane = render_conversation_messages(entries)?;
-    let composer = render_conversation_composer(&post_url);
+    let messages_pane = render_conversation_messages(entries, total)?;
+    let composer = entry_form(context, &EntryDraft::EMPTY);
 
     Ok(crate::ui::templates::chat_page(
         crate::ui::templates::ChatFocus::Conversation,
@@ -392,7 +538,11 @@ fn render_conversation_view(
 }
 
 /// Default single-pane view for task/notification/etc.
-fn render_default_view(entries: &[db::Record], context_id: &str) -> Result<Markup, WaferError> {
+fn render_default_view(
+    context: &db::Record,
+    entries: &[db::Record],
+    total: i64,
+) -> Result<Markup, WaferError> {
     // Rendered up front rather than inside the `@for`: maud's loop body has
     // no way to carry a `?` out, and a card that cannot be decoded must stop
     // the page rather than be skipped.
@@ -400,15 +550,18 @@ fn render_default_view(entries: &[db::Record], context_id: &str) -> Result<Marku
         .iter()
         .map(entry_card)
         .collect::<Result<Vec<_>, _>>()?;
-    let post_url = format!("/b/messages/api/contexts/{context_id}/entries");
+    let card_title = format!("Add to this {}", noun(context.str_field("type")));
 
     Ok(html! {
-        div #entries-list .entries-list--scroll .mb-6 {
+        // The newest entry is the last one: `data-open-at-end` opens the list
+        // there (`ui/assets/chrome.js`, section 5).
+        div #entries-list .entries-list--scroll .mb-6 data-open-at-end="entries-list" {
+            (earlier_note(entries.len(), total))
             @if entries.is_empty() {
                 // One line in the list, not a framed surface: the entries are
                 // the list's, and the form under it is how one is added.
                 div #entries-empty {
-                    (components::empty_note("No entries yet. Add the first one below.", None))
+                    (components::empty_note("Nothing here yet. Add the first message below.", None))
                 }
             } @else {
                 @for card in &cards {
@@ -417,72 +570,146 @@ fn render_default_view(entries: &[db::Record], context_id: &str) -> Result<Marku
             }
         }
 
-        (Card::titled("Add entry", html! {
-            form
-                hx-post=(post_url)
-                hx-target="#entries-list"
-                hx-swap="beforeend"
-                // `#entries-empty` is the "No entries yet" line, now
-                // contradicted by the entry this swap appended. The effects
-                // are applied by `ui/assets/chrome.js` (section 5).
-                data-reset-on-success
-                data-remove-on-success="entries-empty"
-                data-scroll-on-success="entries-list"
-            {
-                div .entry-form__meta {
-                    div .form-group {
-                        label .form-label for="entry-kind" { "Kind" }
-                        select .form-input #entry-kind name="kind" {
-                            option value="message" { "Message" }
-                            option value="artifact" { "Artifact" }
-                            option value="notification" { "Notification" }
-                            option value="status" { "Status" }
-                        }
-                    }
-                    div .form-group {
-                        label .form-label for="entry-role" { "Role" }
-                        select .form-input #entry-role name="role" {
-                            option value="user" { "User" }
-                            // `assistant`, not `agent`: both reach the same
-                            // stored value (`agent` is a deserialisation
-                            // alias of it) and this is the spelling the
-                            // column holds and the schema publishes.
-                            option value="assistant" { "Assistant" }
-                            option value="system" { "System" }
-                        }
-                    }
-                }
-                (composer_row("entry-content", "Entry", "Entry content", "Add", false))
-            }
-        }).render())
+        (Card::titled(&card_title, entry_form(context, &EntryDraft::EMPTY)).render())
     })
 }
 
-/// A composer's text box and its submit button on one row: the box takes
+/// The line above the entries when the page leaves earlier ones out.
+fn earlier_note(shown: usize, total: i64) -> Markup {
+    html! {
+        @if total > shown as i64 {
+            p .text-muted { "Showing the latest " (shown) " of " (total) " messages." }
+        }
+    }
+}
+
+/// What an entry form holds when it is drawn.
+pub struct EntryDraft<'a> {
+    pub kind: EntryKind,
+    pub role: EntryRole,
+    pub content: &'a str,
+    /// Why `content` was refused, shown under its box.
+    pub error: Option<&'a str>,
+}
+
+impl EntryDraft<'_> {
+    /// The form as a page opens with it.
+    const EMPTY: EntryDraft<'static> = EntryDraft {
+        kind: EntryKind::message(),
+        role: EntryRole::user(),
+        content: "",
+        error: None,
+    };
+}
+
+/// The form that adds an entry to `context`: a conversation's composer, or a
+/// task's or notification's, which also asks what is being added and who it
+/// is from.
+///
+/// `rest::add_entry` answers a refused submit with this form as it was sent
+/// and the sentence under the text box.
+pub fn entry_form(context: &db::Record, draft: &EntryDraft<'_>) -> Markup {
+    let conversation = context.str_field("type") == "conversation";
+    // What scrolls: the `chat_page` template's pane around `#entries-list` in
+    // a conversation (see `render_conversation_messages`), the list itself
+    // elsewhere.
+    let scroller = if conversation {
+        crate::ui::templates::CHAT_MESSAGES_ID
+    } else {
+        "entries-list"
+    };
+    html! {
+        form #(ENTRY_FORM_ID)
+            hx-post={"/b/messages/api/contexts/" (context.id) "/entries"}
+            hx-target="#entries-list"
+            hx-swap="beforeend"
+            // `#entries-empty` is the line saying there is nothing yet,
+            // contradicted by the entry this swap appended. The effects are
+            // applied by `ui/assets/chrome.js` (section 5).
+            data-reset-on-success
+            data-remove-on-success="entries-empty"
+            data-scroll-on-success=(scroller)
+        {
+            (entry_fields(conversation, draft))
+            @if draft.error.is_some() {
+                (components::blank_form(entry_fields(conversation, &EntryDraft::EMPTY)))
+            }
+        }
+    }
+}
+
+fn entry_fields(conversation: bool, draft: &EntryDraft<'_>) -> Markup {
+    let (kind, role) = (wire_str(&draft.kind), wire_str(&draft.role));
+    html! {
+        @if conversation {
+            // A conversation's composer sends one thing, a message from
+            // the person; the API can post the other kinds and roles.
+            input type="hidden" name="kind" value=(kind);
+            input type="hidden" name="role" value=(role);
+            (composer("message-content", "Type your message…", "Send", draft))
+        } @else {
+            div .entry-form__meta {
+                div .form-group {
+                    label .form-label for="entry-kind" { "Type" }
+                    select .form-input #entry-kind name="kind" {
+                        @for value in ["message", "artifact", "notification", "status"] {
+                            option value=(value) selected[value == kind] { (humanize(value)) }
+                        }
+                    }
+                }
+                div .form-group {
+                    label .form-label for="entry-role" { "From" }
+                    select .form-input #entry-role name="role" {
+                        // `assistant`, not `agent`: both reach the same
+                        // stored value (`agent` is a deserialisation
+                        // alias of it) and this is the spelling the
+                        // column holds and the schema publishes.
+                        @for value in ["user", "assistant", "system"] {
+                            option value=(value) selected[value == role] { (humanize(value)) }
+                        }
+                    }
+                }
+            }
+            (composer("entry-content", "Write a message…", "Add", draft))
+        }
+    }
+}
+
+/// An entry form's text box and its submit button on one row: the box takes
 /// the width, the button keeps its own and sits at the box's bottom edge. The
 /// box is named by a visually hidden label — a placeholder is not a name.
 /// The button is the page's one primary (Send, or Add on a task).
-/// `submit_on_enter` makes Enter send (Shift+Enter for a new line), for a
-/// chat; a free-form entry keeps Enter as a line break.
-fn composer_row(
-    id: &str,
-    label: &str,
-    placeholder: &str,
-    submit: &str,
-    submit_on_enter: bool,
-) -> Markup {
+///
+/// Every composer follows one rule, stated under the box: Enter submits,
+/// Shift+Enter starts a new line (`data-submit-on-enter`, `chrome.js`).
+fn composer(id: &str, placeholder: &str, submit: &str, draft: &EntryDraft<'_>) -> Markup {
+    let hint_id = format!("{id}-hint");
+    let error_id = format!("{id}-error");
+    let described_by = match draft.error {
+        Some(_) => format!("{hint_id} {error_id}"),
+        None => hint_id.clone(),
+    };
     html! {
         div .composer {
-            label .sr-only for=(id) { (label) }
+            label .sr-only for=(id) { "Message" }
             textarea .form-input .composer__input
                 id=(id)
                 name="content"
                 placeholder=(placeholder)
                 rows="3"
                 required
-                data-submit-on-enter[submit_on_enter]
-            {}
+                data-submit-on-enter
+                aria-invalid=[draft.error.map(|_| "true")]
+                aria-describedby=(described_by)
+                autofocus[draft.error.is_some()]
+            { (draft.content) }
             (Action::primary(submit, ActionTarget::Submit { form: None }).render())
+        }
+        @if let Some(message) = draft.error {
+            p .form-error id=(error_id) role="alert" { (message) }
+        }
+        p .form-hint id=(hint_id) {
+            "Enter to " (submit.to_lowercase()) ", Shift+Enter for a new line"
         }
     }
 }
@@ -503,7 +730,6 @@ fn render_conversation_thread_list(siblings: &[&db::Record], active_id: &str) ->
                         @let id = c.id.as_str();
                         @let title = c.str_field("title");
                         @let updated_at = c.str_field("updated_at");
-                        @let date = updated_at.get(..10).unwrap_or(updated_at);
                         @let is_active = id == active_id;
                         a
                             .thread-card
@@ -516,8 +742,10 @@ fn render_conversation_thread_list(siblings: &[&db::Record], active_id: &str) ->
                                 span .thread-card__title {
                                     @if title.is_empty() { "Untitled" } @else { (title) }
                                 }
-                                @if !date.is_empty() {
-                                    span .text-muted .thread-card__date { (date) }
+                                @if !updated_at.is_empty() {
+                                    span .text-muted .thread-card__date {
+                                        (components::timestamp(updated_at))
+                                    }
                                 }
                             }
                         }
@@ -528,7 +756,7 @@ fn render_conversation_thread_list(siblings: &[&db::Record], active_id: &str) ->
     }
 }
 
-fn render_conversation_messages(entries: &[db::Record]) -> Result<Markup, WaferError> {
+fn render_conversation_messages(entries: &[db::Record], total: i64) -> Result<Markup, WaferError> {
     // See `render_default_view`: the cards are decoded before the markup so
     // a bad row is an error, not a silently missing message.
     let cards = entries
@@ -542,7 +770,10 @@ fn render_conversation_messages(entries: &[db::Record]) -> Result<Markup, WaferE
     // for the htmx composer's hx-target — no extra scroll container or
     // we double-scroll and end up with a boxed-inside-boxed look.
     Ok(html! {
-        div #entries-list {
+        // The newest message is the last one: `data-open-at-end` opens the
+        // pane there (`ui/assets/chrome.js`, section 5).
+        div #entries-list data-open-at-end=(crate::ui::templates::CHAT_MESSAGES_ID) {
+            (earlier_note(entries.len(), total))
             @if cards.is_empty() {
                 // The pane is the chat's framed surface already: one line in
                 // it, as the LLM chat's placeholder is.
@@ -556,32 +787,6 @@ fn render_conversation_messages(entries: &[db::Record]) -> Result<Markup, WaferE
             }
         }
     })
-}
-
-fn render_conversation_composer(post_url: &str) -> Markup {
-    html! {
-        form
-            hx-post=(post_url)
-            hx-target="#entries-list"
-            hx-swap="beforeend"
-            // Scroll `#chat-messages` (the chat_page template's pane
-            // wrapper) — `#entries-list` itself is not a scroll container in
-            // the conversation view (see render_conversation_messages).
-            // `#entries-empty` is the "No messages yet" line, now
-            // contradicted by the message this swap appended. The effects
-            // are applied by `ui/assets/chrome.js` (section 5).
-            data-reset-on-success
-            data-remove-on-success="entries-empty"
-            data-scroll-on-success=(crate::ui::templates::CHAT_MESSAGES_ID)
-        {
-            // Hidden defaults: kind=message, role=user. Conversation lens is
-            // an opinionated view — composers below the fold (settings page,
-            // direct API) can still post other kinds/roles.
-            input type="hidden" name="kind" value="message";
-            input type="hidden" name="role" value="user";
-            (composer_row("message-content", "Message", "Type your message…", "Send", true))
-        }
-    }
 }
 
 #[cfg(test)]
@@ -608,7 +813,7 @@ mod tests {
             .data
             .insert("status".to_string(), serde_json::json!("active"));
 
-        let html = render_context_detail_body(&ctx_rec, &[], &[], "ctx-1")
+        let html = render_context_detail_body(&ctx_rec, &[], 0, &[], "ctx-1")
             .expect("the fixture rows decode")
             .into_string();
         assert!(
@@ -635,7 +840,7 @@ mod tests {
             .data
             .insert("status".to_string(), serde_json::json!("open"));
 
-        let html = render_context_detail_body(&ctx_rec, &[], &[], "ctx-1")
+        let html = render_context_detail_body(&ctx_rec, &[], 0, &[], "ctx-1")
             .expect("the fixture rows decode")
             .into_string();
         assert!(
@@ -649,23 +854,23 @@ mod tests {
         // The title is the topbar's; the body repeats no heading for it and
         // draws no second way back beside the trail.
         assert!(!html.contains("Do thing"), "{html}");
-        // The body's one heading is the "Add entry" card's, an h2 under the
+        // The body's one heading is the "Add to this task" card's, an h2 under the
         // topbar's h1; the entries sit beside that card, not in it, and an
         // empty list is one line, not a framed surface.
         assert_eq!(
             crate::test_support::dom::heading_outline(&html),
-            vec![(2, "Add entry".to_string())],
+            vec![(2, "Add to this task".to_string())],
             "{html}"
         );
         assert!(
             html.contains(concat!(
                 r#"<div id="entries-empty"><p class="empty-note">"#,
-                "No entries yet. Add the first one below.</p></div>"
+                "Nothing here yet. Add the first message below.</p></div>"
             )),
             "{html}"
         );
         assert!(
-            html.contains(r#"<h2 class="card__title">Add entry</h2>"#),
+            html.contains(r#"<h2 class="card__title">Add to this task</h2>"#),
             "the form is a titled card: {html}"
         );
         assert!(
@@ -674,16 +879,16 @@ mod tests {
         );
         // Both pickers are labelled, and the composer is the shared row.
         assert!(
-            html.contains(r#"<label class="form-label" for="entry-kind">Kind</label>"#),
+            html.contains(r#"<label class="form-label" for="entry-kind">Type</label>"#),
             "{html}"
         );
         assert!(
-            html.contains(r#"<label class="form-label" for="entry-role">Role</label>"#),
+            html.contains(r#"<label class="form-label" for="entry-role">From</label>"#),
             "{html}"
         );
         assert!(
             html.contains(
-                r#"<div class="composer"><label class="sr-only" for="entry-content">Entry</label>"#
+                r#"<div class="composer"><label class="sr-only" for="entry-content">Message</label>"#
             ),
             "{html}"
         );
@@ -775,7 +980,7 @@ mod tests {
         );
 
         let html =
-            render_context_detail_body(&active, &[], std::slice::from_ref(&sibling), "ctx-1")
+            render_context_detail_body(&active, &[], 0, std::slice::from_ref(&sibling), "ctx-1")
                 .expect("the fixture rows decode")
                 .into_string();
         assert!(
@@ -804,7 +1009,7 @@ mod tests {
         ctx_rec
             .data
             .insert("type".to_string(), serde_json::json!("conversation"));
-        let html = render_context_detail_body(&ctx_rec, &[], &[], "ctx-1")
+        let html = render_context_detail_body(&ctx_rec, &[], 0, &[], "ctx-1")
             .expect("the fixture rows decode")
             .into_string();
         assert!(
@@ -832,7 +1037,7 @@ mod tests {
             .data
             .insert("title".to_string(), serde_json::json!("Hello"));
 
-        let html = render_context_detail_body(&ctx_rec, &[], &[], "ctx-1")
+        let html = render_context_detail_body(&ctx_rec, &[], 0, &[], "ctx-1")
             .expect("the fixture rows decode")
             .into_string();
 
@@ -872,6 +1077,7 @@ mod outage_tests {
     use super::*;
     use crate::{
         blocks::messages::{
+            contracts::Title,
             service::{self, CONTEXTS_TABLE, ENTRIES_TABLE},
             test_support::{ctx_with_messages, routed},
         },
@@ -883,7 +1089,7 @@ mod outage_tests {
             ctx,
             "admin_1",
             "conversation",
-            "Renewal",
+            &Title::parse("Renewal").expect("a title"),
             "",
             "",
             None,
@@ -951,7 +1157,10 @@ mod form_contract_tests {
 
     use super::*;
     use crate::{
-        blocks::messages::test_support::{ctx_with_messages, routed},
+        blocks::messages::{
+            contracts::Title,
+            test_support::{ctx_with_messages, routed},
+        },
         test_support::{admin_msg, output_html},
     };
 
@@ -1015,7 +1224,6 @@ mod form_contract_tests {
             html.contains(r#"<h1 class="topbar__title">Messages</h1>"#),
             "{html}"
         );
-        assert!(!html.contains("Contexts"), "{html}");
         assert!(
             html.contains(r#"<h2 class="empty__title">No messages yet</h2>"#),
             "{html}"
@@ -1027,21 +1235,209 @@ mod form_contract_tests {
         assert_eq!(
             crate::test_support::dom::visible_primaries(&html).0,
             vec![r#"button.btn.btn--primary "Create""#.to_string()],
-            "the New context form's Create is the page's one primary: {html}"
+            "the form's Create is the page's one primary: {html}"
         );
-        // The form is the "New context" card; the list and its empty state
+        // The form is its own card; the list and its empty state
         // sit beside it on the page, not inside it.
         assert_eq!(
             crate::test_support::dom::heading_outline(&html),
             vec![
                 (1, "Messages".to_string()),
-                (2, "New context".to_string()),
+                (2, "New conversation, task or notification".to_string()),
                 (2, "No messages yet".to_string())
             ],
             "{html}"
         );
         assert!(
             crate::test_support::dom::card_level_inside_card(&html).is_empty(),
+            "{html}"
+        );
+    }
+
+    /// "Context" and "entry" are the API's words. Neither reaches a reader:
+    /// checked on the text of all three pages, outside the tags that carry
+    /// ids and URLs.
+    #[tokio::test]
+    async fn no_page_says_context_or_entry() {
+        let ctx = ctx_with_messages().await;
+        let mut paths = vec!["/b/messages/".to_string()];
+        for context_type in ["conversation", "task", "notification"] {
+            let id = owned_by_admin(&ctx, context_type).await;
+            paths.push(format!("/b/messages/contexts/{id}"));
+        }
+        for path in paths {
+            let html = page(&ctx, &path).await;
+            let main = &html[html.find("<header class=\"topbar\"").expect("a topbar")..];
+            let text: String = main
+                .split('<')
+                .filter_map(|chunk| chunk.split_once('>').map(|(_, text)| text))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            for word in ["context", "entry", "entries"] {
+                assert!(!text.contains(word), "{path} says {word:?}: {text}");
+            }
+        }
+    }
+
+    /// The admin's own row, through the service.
+    async fn owned_by_admin(ctx: &crate::test_support::TestContext, context_type: &str) -> String {
+        owned_by(
+            ctx,
+            admin_msg("retrieve", "/b/messages/").user_id(),
+            context_type,
+        )
+        .await
+    }
+
+    async fn owned_by(
+        ctx: &crate::test_support::TestContext,
+        owner: &str,
+        context_type: &str,
+    ) -> String {
+        let title = Title::parse("Renewal").expect("a title");
+        service::create_context(ctx, owner, context_type, &title, "", "", None, None)
+            .await
+            .expect("seed a row")
+            .id
+    }
+
+    async fn page(ctx: &crate::test_support::TestContext, path: &str) -> String {
+        let msg = routed(admin_msg("retrieve", path));
+        output_html(if path == LIST_PATH {
+            context_list_page(ctx, &msg).await
+        } else {
+            context_detail_page(ctx, &msg).await
+        })
+        .await
+    }
+
+    /// The owner gets Rename, Mark as closed and Delete in the header; the
+    /// API refuses them to anyone else, so another admin is offered none.
+    #[tokio::test]
+    async fn only_the_owner_is_offered_the_controls() {
+        let ctx = ctx_with_messages().await;
+        for context_type in ["conversation", "task", "notification"] {
+            let id = owned_by_admin(&ctx, context_type).await;
+            let html = page(&ctx, &format!("/b/messages/contexts/{id}")).await;
+            let url = format!("/b/messages/api/contexts/{id}");
+            for expected in [
+                r#"data-modal-target="rename-context">Rename</button>"#.to_string(),
+                format!(r#"<form id="rename-form" hx-patch="{url}""#),
+                format!(
+                    r#"hx-patch="{url}" hx-vals="{{&quot;status&quot;:&quot;closed&quot;}}" hx-swap="none">Mark as closed</button>"#
+                ),
+                format!(r#"hx-delete="{url}""#),
+                format!(r#"data-confirm-label="Delete {context_type}""#),
+            ] {
+                assert!(html.contains(&expected), "{expected} missing: {html}");
+            }
+
+            let other = owned_by(&ctx, "someone-else", context_type).await;
+            let html = page(&ctx, &format!("/b/messages/contexts/{other}")).await;
+            for control in ["Rename", "Mark as closed", "hx-delete", "hx-patch"] {
+                assert!(!html.contains(control), "{control} offered: {html}");
+            }
+        }
+    }
+
+    /// A closed conversation says so and offers Reopen.
+    #[tokio::test]
+    async fn a_closed_conversation_shows_its_status_and_reopens() {
+        let ctx = ctx_with_messages().await;
+        let id = owned_by_admin(&ctx, "conversation").await;
+        let path = format!("/b/messages/contexts/{id}");
+        assert!(!page(&ctx, &path).await.contains("topbar__status"));
+        service::update_context(&ctx, &id, Some(CLOSED.to_string()), None, None)
+            .await
+            .expect("close it");
+        let html = page(&ctx, &path).await;
+        assert!(
+            html.contains(r#"<span class="badge badge-info">Closed</span>"#),
+            "{html}"
+        );
+        assert!(html.contains(">Reopen</button>"), "{html}");
+        assert!(!html.contains("Mark as closed"), "{html}");
+    }
+
+    /// A context with more entries than one page shows its newest, oldest
+    /// first, says how many it leaves out, and names what scrolls to the end.
+    #[tokio::test]
+    async fn a_long_context_opens_at_its_newest_entries() {
+        let ctx = ctx_with_messages().await;
+        for (context_type, scroller) in
+            [("conversation", "chat-messages"), ("task", "entries-list")]
+        {
+            let id = owned_by_admin(&ctx, context_type).await;
+            for n in 0..=ENTRIES_SHOWN {
+                wafer_core::clients::database::create(
+                    &ctx,
+                    service::ENTRIES_TABLE,
+                    crate::util::json_map(serde_json::json!({
+                        "context_id": id,
+                        "kind": "message",
+                        "role": "user",
+                        "content": format!("entry-{n:03}."),
+                        "created_at": format!("2026-01-01T{:02}:{:02}:00Z", n / 60, n % 60),
+                    })),
+                )
+                .await
+                .expect("seed an entry");
+            }
+            let html = page(&ctx, &format!("/b/messages/contexts/{id}")).await;
+            assert!(
+                !html.contains("entry-000."),
+                "the oldest is the one left out"
+            );
+            let first = html.find("entry-001.").expect("the second oldest is shown");
+            let last = html.find("entry-200.").expect("the newest is shown");
+            assert!(first < last, "drawn oldest first");
+            assert!(
+                html.contains("Showing the latest 200 of 201 messages."),
+                "{html}"
+            );
+            assert!(
+                html.contains(&format!(r#"data-open-at-end="{scroller}""#))
+                    && html.contains(&format!(r#"id="{scroller}""#)),
+                "{html}"
+            );
+        }
+    }
+
+    /// Enter submits in both composers, and both say so under the box.
+    #[test]
+    fn both_composers_follow_one_enter_rule() {
+        for (context_type, hint) in [
+            ("conversation", "Enter to send, Shift+Enter for a new line"),
+            ("task", "Enter to add, Shift+Enter for a new line"),
+        ] {
+            let html = entry_form(&context_of_type(context_type), &EntryDraft::EMPTY).into_string();
+            assert!(html.contains("data-submit-on-enter"), "{html}");
+            assert!(html.contains(hint), "{html}");
+        }
+    }
+
+    /// The conversation list shows the time beside the date.
+    #[test]
+    fn the_conversation_list_shows_the_time() {
+        let mut record = context_of_type("conversation");
+        record.data.insert(
+            "updated_at".to_string(),
+            serde_json::json!("2026-05-04T10:07:00Z"),
+        );
+        let html = render_conversation_thread_list(&[&record], "ctx-1").into_string();
+        assert!(html.contains("2026-05-04 10:07 UTC</time>"), "{html}");
+    }
+
+    /// A title stored before the limit existed is drawn whole in the Rename
+    /// box, where it can be shortened.
+    #[test]
+    fn an_over_long_stored_title_is_whole_in_the_rename_box() {
+        let long = "L".repeat(TITLE_MAX_LEN + 1);
+        let html = rename_form("ctx-1", &long, None).into_string();
+        assert!(html.contains(&format!(r#"value="{long}""#)), "{html}");
+        assert!(
+            html.contains(&format!(r#"maxlength="{TITLE_MAX_LEN}""#)),
             "{html}"
         );
     }
@@ -1059,9 +1455,10 @@ mod form_contract_tests {
 
     #[test]
     fn the_conversation_composer_posts_the_fields_add_entry_reads() {
-        let html = render_context_detail_body(&context_of_type("conversation"), &[], &[], "ctx-1")
-            .expect("the fixture row decodes")
-            .into_string();
+        let html =
+            render_context_detail_body(&context_of_type("conversation"), &[], 0, &[], "ctx-1")
+                .expect("the fixture row decodes")
+                .into_string();
         assert_posts_form_fields(
             &html,
             "/b/messages/api/contexts/ctx-1/entries",
@@ -1072,7 +1469,7 @@ mod form_contract_tests {
 
     #[test]
     fn the_default_view_composer_posts_the_fields_add_entry_reads() {
-        let html = render_context_detail_body(&context_of_type("task"), &[], &[], "ctx-1")
+        let html = render_context_detail_body(&context_of_type("task"), &[], 0, &[], "ctx-1")
             .expect("the fixture row decodes")
             .into_string();
         assert_posts_form_fields(

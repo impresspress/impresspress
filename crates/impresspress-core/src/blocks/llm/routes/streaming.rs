@@ -24,7 +24,10 @@ use wafer_run::{context::Context, Message, OutputStream};
 
 use super::chat::MAX_BUFFERED_RESPONSE_BYTES;
 use crate::{
-    blocks::{llm::messages_create, messages::contracts::EntryRole},
+    blocks::{
+        llm::{message_refusal, messages_create},
+        messages::contracts::EntryRole,
+    },
     sse::{event_stream, json_frame, EventSink, Pulled, DONE_FRAME, ERROR_FRAME},
 };
 
@@ -125,6 +128,12 @@ where
                 cap = MAX_BUFFERED_RESPONSE_BYTES,
                 "llm streamed response exceeded persistence cap — stored assistant message truncated"
             );
+        }
+
+        // A blank reply is an answer with nothing to keep.
+        if message_refusal(&content).is_some() {
+            events.finish(DONE_FRAME).await;
+            return;
         }
 
         // Natural end-of-stream: persist the assistant turn before
@@ -254,6 +263,23 @@ mod tests {
             serde_json::from_slice(&call.body).expect("persistence body is JSON");
         assert_eq!(body_json["role"], "assistant");
         assert_eq!(body_json["content"], "Hello");
+    }
+
+    /// A reply with no text in it ends the stream normally and is not stored.
+    #[tokio::test]
+    async fn sse_chat_response_stores_no_blank_reply() {
+        let ctx = RecordingCtx::default();
+        let chunks: Vec<Result<ChatChunk, wafer_run::WaferError>> = vec![Ok(ChatChunk::text(" "))];
+        let out = sse_chat_response(
+            futures::stream::iter(chunks),
+            ctx.clone_arc(),
+            Message::new("create:/b/llm/api/chat/stream"),
+            "thread-1".to_string(),
+        );
+        let buf = out.collect_buffered().await.expect("stream completes");
+        let body = String::from_utf8(buf.body).expect("SSE body is utf8");
+        assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+        assert_eq!(ctx.calls().len(), 0, "a blank reply is not stored");
     }
 
     #[tokio::test]

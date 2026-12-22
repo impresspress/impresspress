@@ -8,7 +8,7 @@ use wafer_block::db::{Filter, FilterOp, ListOptions, SortField};
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, WaferError};
 
-use super::contracts::{EntryKind, EntryRole};
+use super::contracts::{EntryContent, EntryKind, EntryRole, Title};
 use crate::util::json_map;
 
 /// Table backing `impresspress/messages` contexts (conversations, tasks,
@@ -47,7 +47,7 @@ pub async fn create_context(
     ctx: &dyn Context,
     owner_id: &str,
     context_type: &str,
-    title: &str,
+    title: &Title,
     sender_id: &str,
     recipient_id: &str,
     parent_id: Option<&str>,
@@ -58,7 +58,7 @@ pub async fn create_context(
     let mut data = json_map(serde_json::json!({
         "type": context_type,
         "status": "active",
-        "title": title,
+        "title": title.as_str(),
         "owner_id": owner_id,
         "sender_id": sender_id,
         "recipient_id": recipient_id,
@@ -125,7 +125,7 @@ pub async fn update_context(
     ctx: &dyn Context,
     id: &str,
     status: Option<String>,
-    title: Option<String>,
+    title: Option<Title>,
     metadata: Option<serde_json::Value>,
 ) -> Result<db::Record, WaferError> {
     let mut data = std::collections::HashMap::new();
@@ -133,7 +133,7 @@ pub async fn update_context(
         data.insert("status".to_string(), serde_json::Value::String(status));
     }
     if let Some(title) = title {
-        data.insert("title".to_string(), serde_json::Value::String(title));
+        data.insert("title".to_string(), title.as_str().into());
     }
     if let Some(metadata) = metadata {
         data.insert("metadata".to_string(), metadata);
@@ -174,7 +174,7 @@ pub async fn add_entry(
     kind: EntryKind,
     role: EntryRole,
     sender_id: &str,
-    content: &str,
+    content: &EntryContent,
     content_type: Option<&str>,
     metadata: Option<serde_json::Value>,
 ) -> Result<db::Record, WaferError> {
@@ -189,7 +189,7 @@ pub async fn add_entry(
         "status": "",
         "owner_id": owner_id,
         "sender_id": sender_id,
-        "content": content,
+        "content": content.as_str(),
         "content_type": content_type,
         "metadata": metadata,
         "created_at": now,
@@ -210,6 +210,9 @@ pub async fn add_entry(
 pub struct ListEntriesParams {
     pub kind: Option<EntryKind>,
     pub role: Option<EntryRole>,
+    /// Which end of the context `offset` counts from: the newest entries
+    /// first when true, the oldest first when false.
+    pub newest_first: bool,
     pub page_size: u32,
     pub offset: i64,
 }
@@ -244,7 +247,7 @@ pub async fn list_entries(
         filters,
         sort: vec![SortField {
             field: "created_at".to_string(),
-            desc: false,
+            desc: params.newest_first,
         }],
         limit: Some(params.page_size),
         offset: params.offset,

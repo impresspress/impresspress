@@ -3478,11 +3478,12 @@ export interface paths {
                              */
                             content: string;
                             /**
-                             * @description Id of the assistant entry persisted in the messages block. Always
-                             *     populated: a reply the store refused is answered with a 500, not a
-                             *     body.
+                             * @description Id of the assistant entry persisted in the messages block. `null` only
+                             *     when `content` is blank: the model answered with no text, and a thread
+                             *     stores no empty messages. A reply the store refused is answered with a
+                             *     500, not a body.
                              */
-                            message_id: string;
+                            message_id: string | null;
                             /**
                              * @description The model the request was served by, after per-thread and default
                              *     resolution.
@@ -4350,8 +4351,11 @@ export interface paths {
                         recipient_id?: string;
                         /** @default  */
                         sender_id?: string;
-                        /** @default  */
-                        title?: string;
+                        /**
+                         * @description Trimmed before it is stored; a blank title is refused with a 400.
+                         *     The limit counts UTF-16 code units, as an HTML `maxlength` does.
+                         */
+                        title: string;
                         /** @description Context type: conversation, task, notification, etc. */
                         type: string;
                     };
@@ -4419,6 +4423,7 @@ export interface paths {
                     "application/json": {
                         metadata?: unknown;
                         status?: string | null;
+                        /** @description Held to the same rule as a new title. */
                         title?: string | null;
                     };
                 };
@@ -4482,8 +4487,11 @@ export interface paths {
             requestBody: {
                 content: {
                     "application/json": {
-                        /** @default  */
-                        content?: string;
+                        /**
+                         * @description The entry's text. A blank one is refused with a 400; an artifact is
+                         *     stored as sent, any other kind trimmed.
+                         */
+                        content: string;
                         /**
                          * @description MIME type of `content`. Defaults to `text/plain` when omitted or
                          *     explicitly `null`.
