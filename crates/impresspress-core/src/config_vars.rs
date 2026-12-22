@@ -415,6 +415,8 @@ pub fn config_value_rules() -> Vec<ConfigValueRule> {
         check: check_csp_directives,
     }];
     rules.extend(crate::blocks::auth::config::config_value_rules());
+    #[cfg(feature = "block-tickets")]
+    rules.extend(crate::blocks::tickets::config::config_value_rules());
     rules
 }
 
