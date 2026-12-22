@@ -1605,7 +1605,7 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
         @if !template_definitions.is_empty() { (wizard_progress()) }
         form #product-wizard-form novalidate {
             p #product-wizard-error .text-sm role="alert" aria-live="assertive" hidden .text-danger .mt-0 {}
-            p #product-wizard-draft .text-sm .mt-0 hidden { "Setup did not finish, but the product is saved as a draft. Try again here, or " a { "open the draft" } "." }
+            p #product-wizard-draft .text-sm .mt-0 hidden { "Setup did not finish, but the product was saved. Try again here, or " a { "open the product" } "." }
             p #product-wizard-draft-gone .text-sm .mt-0 role="status" hidden { "The draft from your last attempt was deleted, so this will be saved as a new product." }
 
             (step("1", "What are you selling?", html! {

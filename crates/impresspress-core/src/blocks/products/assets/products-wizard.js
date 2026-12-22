@@ -486,37 +486,66 @@ async function productWizardRequest(path,method,body){
 // Save the offer to the draft product, whatever an earlier attempt left
 // there: nothing, a draft to update, or an offer it had already published.
 // A published offer cannot be edited, so when the pricing has changed since,
-// it is archived and replaced. Returns the offer's id.
+// it is archived and replaced. Returns the offer and its status.
 async function productWizardSaveOffer(offers,offer,resumed){
   var definition=JSON.stringify(offer),existing;
   if(resumed)existing=(await productWizardRequest(offers,'GET')).offers.find(function(managed){return managed.status!=='archived'});
-  if(existing&&existing.status==='active'&&definition===productWizardDraft.definition)return existing.offer.id;
+  if(existing&&existing.status==='active'&&definition===productWizardDraft.definition)return existing;
   if(existing&&existing.status==='active'){await productWizardRequest(offers+'/'+encodeURIComponent(existing.offer.id),'DELETE');existing=null}
   var managed=existing?await productWizardRequest(offers+'/'+encodeURIComponent(existing.offer.id),'PATCH',offer):await productWizardRequest(offers,'POST',offer);
   if(!managed.offer||!managed.offer.id)throw new Error('Pricing creation returned no offer ID.');
-  productWizardDraft.definition=definition;return managed.offer.id;
+  productWizardDraft.definition=definition;return managed;
+}
+// What the server says the product's status is.
+async function productWizardStatus(productUrl){
+  var status=(await productWizardRequest(productUrl,'GET')).status;
+  if(!status)throw new Error('The server did not say whether the product is published. Try again.');
+  return status;
+}
+// Make a change and return the status the server confirms. When its answer is
+// lost or cut off the change may have been made all the same, so `ask` finds
+// out before anything is said about it; `wanted` are the statuses that mean it
+// was.
+async function productWizardConfirm(change,ask,wanted){
+  var failure=new Error('The server did not confirm the change. Try again.'),status;
+  try{status=(await change()).status}
+  catch(error){if(error.status&&error.status<500)throw error;failure=error}
+  if(!status)status=await ask();
+  if(wanted.indexOf(status)===-1)throw failure;
+  return status;
 }
 // Write the product, its offer and, for "publish", their publication.
-// Returns the address of the page to end on.
+// Returns the address of the page to end on, which carries the status the
+// server gave: an earlier attempt may have got further than its answers did.
 async function productWizardSave(intent){
-  var config=window.__productWizardConfig,product=productWizardProduct(),offer=buildProductWizardOffer(),resumed=productWizardDraft.productId!=='';
-  if(resumed)await productWizardRequest(config.product_collection+'/'+encodeURIComponent(productWizardDraft.productId),'PATCH',product);
+  var config=window.__productWizardConfig,product=productWizardProduct(),offer=buildProductWizardOffer(),resumed=productWizardDraft.productId!=='',status;
+  if(resumed)status=(await productWizardRequest(config.product_collection+'/'+encodeURIComponent(productWizardDraft.productId),'PATCH',product)).status;
   else{
     var created;
     try{
       created=await productWizardRequest(config.product_collection,'POST',product);
       if(!created.id)throw new Error('Product creation returned no product ID.');
     }catch(error){if(!error.status||error.status>=500)productWizardDraft.unansweredSlug=product.slug;throw error}
-    productWizardDraft.productId=created.id;productWizardDraft.unansweredSlug='';
+    productWizardDraft.productId=created.id;productWizardDraft.unansweredSlug='';status=created.status;
   }
-  var productUrl=config.product_collection+'/'+encodeURIComponent(productWizardDraft.productId),outcome='draft';
-  var offerId=await productWizardSaveOffer(productUrl+'/offers',offer,resumed);
+  var id=encodeURIComponent(productWizardDraft.productId),productUrl=config.product_collection+'/'+id,page=config.detail_base_url+id;
+  if(!status)status=await productWizardStatus(productUrl);
+  if(intent==='draft'&&status!=='draft'){
+    // The product page has no way back to a draft, so neither has this: its
+    // status and its offer stay as they are.
+    if(JSON.stringify(offer)!==productWizardDraft.definition)throw new Error(productWizardStanding(status)+' The changed pricing was not saved; prices are changed on the product\u2019s page.');
+    return page+'?already='+encodeURIComponent(status);
+  }
+  var offers=productUrl+'/offers',managed=await productWizardSaveOffer(offers,offer,resumed);
   if(intent==='publish'){
-    // Publishing an offer that is already published changes nothing.
-    await productWizardRequest(productUrl+'/offers/'+encodeURIComponent(offerId)+'/publish','POST',{});
-    outcome=(await productWizardRequest(productUrl,'PATCH',{status:'active'})).status;
+    if(managed.status!=='active')await productWizardConfirm(function(){return productWizardRequest(offers+'/'+encodeURIComponent(managed.offer.id)+'/publish','POST',{})},async function(){
+      var now=(await productWizardRequest(offers,'GET')).offers.find(function(listed){return listed.offer.id===managed.offer.id});
+      return now&&now.status;
+    },['active']);
+    var published=['active','pending_review'];
+    if(published.indexOf(status)===-1)status=await productWizardConfirm(function(){return productWizardRequest(productUrl,'PATCH',{status:'active'})},function(){return productWizardStatus(productUrl)},published);
   }
-  return config.detail_base_url+encodeURIComponent(productWizardDraft.productId)+'?created='+encodeURIComponent(outcome);
+  return page+'?created='+encodeURIComponent(status);
 }
 async function submitProductWizard(intent){
   if(productWizardBusy)return;
@@ -543,7 +572,7 @@ async function submitProductWizard(intent){
   productWizardDirty=false;
   window.location.assign(destination);
 }
-// Once a save has got as far as a draft, the page links to it until the
+// Once a save has got as far as a product, the page links to it until the
 // wizard is finished.
 function productWizardShowDraft(){
   var notice=wizardById('product-wizard-draft'),id=productWizardDraft.productId;
@@ -551,14 +580,19 @@ function productWizardShowDraft(){
   if(id)wizardById('product-wizard-draft-gone').hidden=true;
   if(id)notice.querySelector('a').href=window.__productWizardConfig.detail_base_url+encodeURIComponent(id);
 }
+// Where a product stands when "Save draft" finds it is no draft any more.
+function productWizardStanding(status){
+  return {active:'This product is already published.',pending_review:'This product is already submitted for review.',archived:'This product is archived.'}[status]||'This product is no longer a draft.';
+}
 // The product page the wizard ends on says what happened, once: `created` is
-// the product's status, dropped from the address so a reload stays quiet.
-// The toast listener is in chrome.js, a deferred script.
+// the status the save gave the product, `already` the one it found and left.
+// Both are dropped from the address so a reload stays quiet. The toast
+// listener is in chrome.js, a deferred script.
 function productWizardAnnounceCreated(){
-  var url=new URL(window.location.href),message={draft:'Product saved as a draft.',active:'Product created and published.',pending_review:'Product created and submitted for review.'}[url.searchParams.get('created')];
+  var url=new URL(window.location.href),already=url.searchParams.get('already'),message=already?productWizardStanding(already):{draft:'Product saved as a draft.',active:'Product created and published.',pending_review:'Product created and submitted for review.'}[url.searchParams.get('created')];
   if(!message)return;
-  url.searchParams.delete('created');window.history.replaceState(window.history.state,'',url);
-  document.body.dispatchEvent(new CustomEvent('showToast',{detail:{message:message,type:'success'}}));
+  url.searchParams.delete('created');url.searchParams.delete('already');window.history.replaceState(window.history.state,'',url);
+  document.body.dispatchEvent(new CustomEvent('showToast',{detail:{message:message,type:already?'info':'success'}}));
 }
 function initProductWizard(){productWizardTemplateChanged();productWizardShippingChanged();productWizardShowStep(1,false)}
 // The wizard's controls, delegated. They used to be `onclick`/`onchange`

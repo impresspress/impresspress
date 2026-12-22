@@ -64,7 +64,7 @@ function wizardHtml(template: "simple_product" | "simple_subscription", seller =
       .join("")}</nav>
     <form id="product-wizard-form" novalidate>
       <p id="product-wizard-error" role="alert" aria-live="assertive" hidden></p>
-      <p id="product-wizard-draft" hidden>The product is saved as a draft. <a>open the draft</a></p>
+      <p id="product-wizard-draft" hidden>The product was saved. <a>open the product</a></p>
       <p id="product-wizard-draft-gone" role="status" hidden>The draft was deleted.</p>
       <section class="card" data-wizard-step="1"><fieldset><legend>Choose a template</legend>${radio("simple_product", "Simple product")}${radio("simple_subscription", "Simple subscription")}</fieldset></section>
       <section class="card" data-wizard-step="2" hidden><div class="grid">
@@ -271,9 +271,9 @@ test.describe("products complete browser lifecycles", () => {
       const body = request.postData() ? request.postDataJSON() : undefined;
       if (url.pathname.endsWith("/check")) return json(route, accepted);
       calls.push({ method: request.method(), path: url.pathname, body });
-      if (request.method() === "POST" && url.pathname.endsWith("/admin/products")) return json(route, { id: "product_1" });
-      if (request.method() === "POST" && url.pathname.endsWith("/product_1/offers")) return json(route, { offer: { id: "offer_1" } });
-      if (request.method() === "POST" && url.pathname.endsWith("/offer_1/publish")) return json(route, { offer: { id: "offer_1", status: "active" } });
+      if (request.method() === "POST" && url.pathname.endsWith("/admin/products")) return json(route, { id: "product_1", status: "draft" });
+      if (request.method() === "POST" && url.pathname.endsWith("/product_1/offers")) return json(route, { status: "draft", offer: { id: "offer_1" } });
+      if (request.method() === "POST" && url.pathname.endsWith("/offer_1/publish")) return json(route, { status: "active", offer: { id: "offer_1" } });
       if (request.method() === "PATCH" && url.pathname.endsWith("/product_1")) return json(route, { id: "product_1", status: "active" });
       if (request.method() === "POST" && url.pathname.endsWith("/refund")) {
         refunded = true;
@@ -371,14 +371,14 @@ test.describe("products complete browser lifecycles", () => {
         offer = { status: "draft", offer: { id: `offer_${++offers}` } };
         return json(route, offer);
       }
-      return json(route, { id: "product_1", status: "active" });
+      return json(route, { id: "product_1", status: calls.at(-1)!.body.status ?? "draft" });
     });
     const made = () => calls.splice(0).map(({ method, path }) => `${method} ${path.replace("/b/products/api/admin/products", "")}`);
 
     await page.goto(`${adminOrigin}/b/products/admin/new`);
     await completeWizard(page, "Field guide PDF", "49.00");
     const publish = page.getByRole("button", { name: "Create and publish" });
-    const draft = page.getByRole("link", { name: "open the draft" });
+    const draft = page.getByRole("link", { name: "open the product" });
     await expect(draft).toBeHidden();
     await publish.click();
     await expect(page.getByRole("alert")).toHaveText("The database is busy.");
@@ -416,6 +416,7 @@ test.describe("products complete browser lifecycles", () => {
       const body = request.postData() ? request.postDataJSON() : undefined;
       calls.push(`${request.method()} ${path.split("/admin/products")[1]}`);
       if (path.endsWith("/admin/products")) return json(route, { id: "product_1", status: "draft" });
+      if (request.method() === "GET" && path.endsWith("/product_1")) return json(route, { id: "product_1", status: "draft" });
       if (request.method() === "GET") return json(route, { offers: [{ status, offer: { id: "offer_1" } }] });
       if (request.method() === "DELETE") return json(route, { status: "archived", offer: { id: "offer_1" } });
       if (path.endsWith("/publish")) {
@@ -427,7 +428,7 @@ test.describe("products complete browser lifecycles", () => {
         refuse = false;
         return json(route, { error: "unavailable", message: "The database is busy." }, 503);
       }
-      return json(route, { id: "product_1", status: "active" });
+      return json(route, { id: "product_1", status: body.status ?? "draft" });
     });
     await page.goto(`${adminOrigin}/b/products/admin/new`);
     await completeWizard(page, "Field guide PDF", "49.00");
@@ -453,16 +454,24 @@ test.describe("products complete browser lifecycles", () => {
     ]);
   });
 
+  type Answer = boolean | "lost";
+
   /**
    * The admin product API with one product at a time, as the wizard sees it:
-   * the user's own draft `live`, holding the address `slug`.
-   * `answer` may take over a request by handling it and returning true.
+   * the user's own draft `live`, holding the address `slug`, and its offer.
+   * `answer` may take over a request by handling it and returning true, or
+   * have it carried out and its answer lost by returning "lost".
    */
   async function mockProductApi(
     page: Page,
-    answer: (route: Route, call: string) => Promise<boolean> | boolean = () => false,
+    answer: (route: Route, call: string) => Promise<Answer> | Answer = () => false,
   ) {
-    const api = { live: "", slug: "", created: "less than a minute ago", made: 0, calls: [] as string[] };
+    const api = {
+      status: "draft",
+      offer: null as { status: string; offer: { id: string } } | null,
+      offers: 0,
+      live: "", slug: "", created: "less than a minute ago", made: 0, calls: [] as string[],
+    };
     await page.route(`${adminOrigin}/**`, async (route) => {
       const request = route.request();
       const path = new URL(request.url()).pathname;
@@ -477,8 +486,9 @@ test.describe("products complete browser lifecycles", () => {
       if (request.resourceType() !== "document" && about && about !== api.live) {
         return json(route, { error: "not_found", message: "Product not found" }, 404);
       }
-      if (call === "POST ") Object.assign(api, { live: `product_${++api.made}`, slug: body.slug });
-      if (await answer(route, call)) return;
+      if (call === "POST ") Object.assign(api, { live: `product_${++api.made}`, slug: body.slug, status: "draft", offer: null });
+      const answered = await answer(route, call);
+      if (answered === true) return;
       if (request.resourceType() === "document") {
         return route.fulfill({ status: 200, contentType: "text/html", body: managedListHtml("Field guide PDF", "active") });
       }
@@ -492,10 +502,14 @@ test.describe("products complete browser lifecycles", () => {
         };
         return json(route, taken ? { problems: [problem], review: null } : accepted);
       }
-      if (request.method() === "GET") return json(route, { offers: [] });
-      if (path.endsWith("/publish")) return json(route, { status: "active", offer: { id: "offer_1" } });
-      if (path.endsWith("/offers")) return json(route, { status: "draft", offer: { id: "offer_1" } });
-      return json(route, { id: api.live, status: body.status ?? "draft" });
+      const offers = path.endsWith("/offers");
+      if (request.method() === "PATCH" && body.status) api.status = body.status;
+      else if (request.method() === "POST" && offers) api.offer = { status: "draft", offer: { id: `offer_${++api.offers}` } };
+      else if (path.endsWith("/publish")) api.offer!.status = "active";
+      else if (request.method() === "DELETE") api.offer!.status = "archived";
+      if (answered === "lost") return route.abort("connectionreset");
+      if (request.method() === "GET" && offers) return json(route, { offers: api.offer ? [api.offer] : [] });
+      return json(route, path.includes("/offers") ? api.offer : { id: api.live, status: api.status });
     });
     return api;
   }
@@ -667,6 +681,122 @@ test.describe("products complete browser lifecycles", () => {
     expect(api.calls).toEqual(["POST "]);
   });
 
+  const fullPublish = [
+    "POST ",
+    "POST /product_1/offers",
+    "POST /product_1/offers/offer_1/publish",
+    "PATCH /product_1",
+  ];
+  /** The toast the product page shows for the address the wizard ended on. */
+  async function announced(page: Page) {
+    const { search } = new URL(page.url());
+    await page.goto(`${adminOrigin}/b/products/admin/new${search}`);
+    return page.evaluate(() => {
+      let message = "";
+      document.body.addEventListener("showToast", (event) => (message = (event as CustomEvent).detail.message));
+      (window as any).productWizardAnnounceCreated();
+      return message;
+    });
+  }
+
+  test("a publish whose last answer is lost asks where the product stands", async ({ page }) => {
+    let published = 0;
+    const api = await mockProductApi(page, (_route, call) => call === "PATCH /product_1" && !published++ && "lost");
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    await completeWizard(page, "Field guide PDF", "49.00");
+    await page.getByRole("button", { name: "Create and publish" }).click();
+    await expect(page).toHaveURL(/\/product_1\?created=active$/);
+    expect(api.calls.slice(0, 5)).toEqual([...fullPublish, "GET /product_1"]);
+    expect(await announced(page)).toBe("Product created and published.");
+  });
+
+  test("a publish that did not happen is not reported as one", async ({ page }) => {
+    let failed = false;
+    const api = await mockProductApi(page, async (route, call) => {
+      if (failed || call !== "PATCH /product_1") return false;
+      failed = true;
+      await route.abort("connectionreset");
+      return true;
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    await completeWizard(page, "Field guide PDF", "49.00");
+    await page.getByRole("button", { name: "Create and publish" }).click();
+    await expect(page.getByRole("alert")).toContainText("The server did not answer.");
+    await expect(page).toHaveURL(/\/new$/);
+    // The product is a draft with a published offer, and stays one.
+    await page.getByRole("button", { name: "Save draft" }).click();
+    await expect(page).toHaveURL(/\/product_1\?created=draft$/);
+    expect(api.status).toBe("draft");
+    expect(await announced(page)).toBe("Product saved as a draft.");
+  });
+
+  for (const [button, end, sentence] of [
+    ["Save draft", "already=active", "This product is already published."],
+    ["Create and publish", "created=active", "Product created and published."],
+  ]) {
+    test(`"${button}" after a publish the wizard never heard of tells the truth`, async ({ page }) => {
+      let offline = false;
+      const api = await mockProductApi(page, async (route, call) => {
+        // The publish lands, and neither its answer nor the question after it.
+        if (call === "PATCH /product_1" && api.status === "draft") {
+          offline = true;
+          return "lost";
+        }
+        if (!offline || call !== "GET /product_1") return false;
+        offline = false;
+        await route.abort("internetdisconnected");
+        return true;
+      });
+      await page.goto(`${adminOrigin}/b/products/admin/new`);
+      await completeWizard(page, "Field guide PDF", "49.00");
+      await page.getByRole("button", { name: "Create and publish" }).click();
+      await expect(page.getByRole("alert")).toContainText("The server did not answer.");
+      expect(api.status).toBe("active");
+      api.calls.length = 0;
+      await page.getByRole("button", { name: button }).click();
+      await expect(page).toHaveURL(new RegExp(`/product_1\\?${end}$`));
+      // Nothing is published twice, archived or replaced.
+      const writes = api.calls.filter((call) => !call.startsWith("GET "));
+      expect(writes).toEqual(["PATCH /product_1"]);
+      expect(api.offer).toEqual({ status: "active", offer: { id: "offer_1" } });
+      expect(api.status).toBe("active");
+      expect(await announced(page)).toBe(sentence);
+    });
+  }
+
+  test("changed pricing is not saved as a draft over a published product", async ({ page }) => {
+    let lost = 0;
+    const api = await mockProductApi(page, (_route, call) => call === "PATCH /product_1" && !lost++ && "lost");
+    // The wizard's own question goes unanswered too.
+    await page.route("**/admin/products/product_1", (route) =>
+      route.request().method() === "GET" && api.calls.length === 4 ? route.abort() : route.fallback(),
+    );
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    await completeWizard(page, "Field guide PDF", "49.00");
+    await page.getByRole("button", { name: "Create and publish" }).click();
+    await expect(page.getByRole("alert")).toContainText("The server did not answer.");
+    await page.getByRole("button", { name: "Back" }).click();
+    await page.getByRole("button", { name: "Back" }).click();
+    await page.getByLabel("Price").fill("59.00");
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.getByRole("button", { name: "Save draft" }).click();
+    await expect(page.getByRole("alert")).toContainText(
+      "This product is already published. The changed pricing was not saved",
+    );
+    await expect(page.getByRole("link", { name: "open the product" })).toBeVisible();
+    expect(api.offer).toEqual({ status: "active", offer: { id: "offer_1" } });
+  });
+
+  test("an ordinary save lands on the draft it made", async ({ page }) => {
+    const api = await mockProductApi(page);
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    await completeWizard(page, "Field guide PDF", "49.00");
+    await page.getByRole("button", { name: "Save draft" }).click();
+    await expect(page).toHaveURL(/\/product_1\?created=draft$/);
+    expect(api.calls.slice(0, 2)).toEqual(["POST ", "POST /product_1/offers"]);
+  });
+
   test("another draft's web address is linked, not taken over", async ({ page }) => {
     const api = await mockProductApi(page);
     Object.assign(api, { live: "product_9", slug: "field-guide-pdf" });
@@ -693,9 +823,9 @@ test.describe("products complete browser lifecycles", () => {
       const body = request.postData() ? request.postDataJSON() : undefined;
       if (url.pathname.endsWith("/check")) return json(route, accepted);
       calls.push({ method: request.method(), path: url.pathname, body });
-      if (request.method() === "POST" && url.pathname.endsWith("/admin/products")) return json(route, { id: "product_sub" });
-      if (request.method() === "POST" && url.pathname.endsWith("/product_sub/offers")) return json(route, { offer: { id: "offer_sub" } });
-      if (url.pathname.endsWith("/offer_sub/publish")) return json(route, { offer: { id: "offer_sub", status: "active" } });
+      if (request.method() === "POST" && url.pathname.endsWith("/admin/products")) return json(route, { id: "product_sub", status: "draft" });
+      if (request.method() === "POST" && url.pathname.endsWith("/product_sub/offers")) return json(route, { status: "draft", offer: { id: "offer_sub" } });
+      if (url.pathname.endsWith("/offer_sub/publish")) return json(route, { status: "active", offer: { id: "offer_sub" } });
       if (request.method() === "PATCH" && url.pathname.endsWith("/product_sub")) return json(route, { id: "product_sub", status: "active" });
       if (url.pathname.endsWith("/billing-portal")) return json(route, { url: `${billingOrigin}/session/sub_1` });
       return json(route, { message: "Unexpected admin route" }, 404);
@@ -784,9 +914,9 @@ test.describe("products complete browser lifecycles", () => {
         connected = true;
         return json(route, { url: `${connectOrigin}/onboarding/acct_seller_1`, expires_at: 1900000000, account: { status: "pending" } });
       }
-      if (request.method() === "POST" && url.pathname.endsWith("/api/products")) return json(route, { id: "seller_product_1" });
-      if (request.method() === "POST" && url.pathname.endsWith("/seller_product_1/offers")) return json(route, { offer: { id: "seller_offer_1" } });
-      if (url.pathname.endsWith("/seller_offer_1/publish")) return json(route, { offer: { id: "seller_offer_1", status: "active" } });
+      if (request.method() === "POST" && url.pathname.endsWith("/api/products")) return json(route, { id: "seller_product_1", status: "draft" });
+      if (request.method() === "POST" && url.pathname.endsWith("/seller_product_1/offers")) return json(route, { status: "draft", offer: { id: "seller_offer_1" } });
+      if (url.pathname.endsWith("/seller_offer_1/publish")) return json(route, { status: "active", offer: { id: "seller_offer_1" } });
       if (request.method() === "PATCH" && url.pathname.endsWith("/seller_product_1")) {
         productStatus = "pending_review";
         return json(route, { id: "seller_product_1", status: productStatus });
