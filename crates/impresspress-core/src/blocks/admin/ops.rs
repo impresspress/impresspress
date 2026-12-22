@@ -26,12 +26,6 @@ use wafer_core::clients::database as db;
 use wafer_run::{context::Context, ErrorCode, Message, OutputStream};
 
 use super::{logs::audit_log, ROLES_TABLE};
-/// The config-value write rule. The single implementation lives in
-/// [`crate::util::validate_config_value`]; re-exported here so the admin
-/// variable create/update paths, the `config.set` writer and the generic
-/// settings form (`ui::settings_form::save_settings`) validate through the
-/// exact same impl and can't diverge on what a value is allowed to be.
-pub(super) use crate::util::validate_config_value;
 /// `MASKED_VALUE` / `is_sensitive_key`: the single source of truth lives in
 /// [`crate::util`] so the generic ConfigVar-driven settings form
 /// (`ui::settings_form`) can share it too — masking on a DB `sensitive` flag
@@ -56,7 +50,7 @@ use crate::{
         user_roles,
         variables::{self, NewVariable, VariablePatch, VariableRow},
     },
-    util::RecordExt,
+    util::{validate_config_value, validate_declared_config_value, RecordExt},
 };
 
 /// Every config var this runtime declares, by key: the shared set and each
@@ -663,6 +657,17 @@ fn check_writable_key(key: &str) -> Result<(), String> {
     crate::config_vars::check_variable_key(key)
 }
 
+/// The value rule for every variable write on the admin surface. A declared
+/// variable is checked against its declaration, as the settings form checks it,
+/// so an `InputType::Url` variable gets the URL/SSRF rule whatever its key is
+/// called. A key no declaration names has only its spelling to go by.
+fn check_value(ctx: &dyn Context, key: &str, value: &str) -> Result<(), String> {
+    match declared_vars(ctx).get(key) {
+        Some(var) => validate_declared_config_value(var, value),
+        None => validate_config_value(key, value),
+    }
+}
+
 /// Why [`create_variable`] or [`update_variable`] refused, kept apart by FIELD
 /// so each surface can answer in its own shape: the JSON API with the status
 /// ([`VariableRefusal::into_response`]), the Add and Edit variable modals with
@@ -1082,7 +1087,7 @@ pub(super) async fn delete_variable(
 }
 
 /// Create a config variable, writing an audit-log row. Validates the value
-/// with [`validate_config_value`] (SSRF for `_URL` keys, bounded lifetimes).
+/// with [`check_value`] (SSRF for URL variables, bounded lifetimes).
 /// `key` must pass [`check_writable_key`]: well-formed and namespaced, and not
 /// a key the runtime owns. Every refusal is a [`VariableRefusal`] naming the
 /// field it is about.
@@ -1130,7 +1135,7 @@ pub(super) async fn create_variable(
     }
 
     // The per-key value rule (URL/SSRF, bounded lifetimes) on both surfaces.
-    if let Err(e) = validate_config_value(key, value) {
+    if let Err(e) = check_value(ctx, key, value) {
         return Err(VariableRefusal::value(format!(
             "Invalid value for {key}: {e}"
         )));
@@ -1213,7 +1218,7 @@ async fn stored_sensitive_flag(ctx: &dyn Context, key: &str) -> Result<i64, Outp
 /// says, which is what covers Password-typed declared vars; the exception is a
 /// SPENT provisioning credential, which [`is_clearable_provisioning_credential`]
 /// names and which must stay clearable because nothing can delete it either)
-/// and the [`validate_config_value`] rule (`_URL` SSRF, bounded lifetimes) on
+/// and the [`check_value`] rule (SSRF for URL variables, bounded lifetimes) on
 /// both surfaces.
 ///
 /// Also refuses a value that is the mask a read path emitted rather than a
@@ -1310,7 +1315,7 @@ pub(super) async fn update_variable(
             )));
         }
         // The per-key value rule (URL/SSRF, bounded lifetimes) on both surfaces.
-        if let Err(e) = validate_config_value(key, value) {
+        if let Err(e) = check_value(ctx, key, value) {
             return Err(VariableRefusal::Value {
                 message: format!("Invalid value for {key}: {e}"),
                 field_message: format!("Not saved: {e}"),

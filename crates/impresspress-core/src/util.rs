@@ -629,12 +629,11 @@ pub(crate) fn validate_url_value(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The write rule for a config value, keyed by its key: the single check
-/// every config-value write surface runs before storing anything — the admin
-/// variables create/update paths (`blocks::admin::ops`) and the `config.set`
-/// writer (`blocks::config`) — so a value one surface refuses cannot be stored
-/// through another. The settings form runs [`validate_declared_config_value`],
-/// the same rule with the var's declaration in hand.
+/// The write rule for a config value judged by its key alone: what the
+/// `config.set` writer (`blocks::config`) runs, and the admin variables
+/// create/update paths (`blocks::admin::ops`) for a key nothing declares. Those
+/// paths and the settings form run [`validate_declared_config_value`] for a
+/// declared var.
 ///
 /// - A `_URL` key runs [`validate_url_value`] (SSRF).
 /// - A key with a declared [`crate::config_vars::ConfigValueRule`] runs it,
