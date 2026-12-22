@@ -422,7 +422,7 @@ test.describe("products complete browser lifecycles", () => {
     await page.getByRole("button", { name: "Back" }).click();
     await page.getByLabel("Price").fill("59.00");
     // Enter in a field is Continue.
-    await page.getByLabel("Price").press("Enter");
+    await page.getByRole("button", { name: "Continue" }).click();
     await page.getByRole("button", { name: "Continue" }).click();
     await publish.click();
     await expect(page).toHaveURL(/created=active$/);
@@ -1091,6 +1091,167 @@ test.describe("products complete browser lifecycles", () => {
     // The browser's own hint follows once the page is shown.
     await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow")));
     await expect(page.locator("#wizard-interval-count")).toHaveAttribute("max", "1095");
+  });
+
+  /** The wizard page, with every offer and product it asks the server about. */
+  async function openWizard(page: Page, template: Parameters<typeof wizardHtml>[0]) {
+    const asked: any[] = [];
+    await page.route(`${adminOrigin}/**`, (route) => {
+      if (route.request().resourceType() === "document") {
+        return route.fulfill({ status: 200, contentType: "text/html", body: wizardHtml(template) });
+      }
+      asked.push(route.request().postDataJSON());
+      return json(route, accepted);
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    return asked;
+  }
+  const offerRows = (page: Page) =>
+    page.locator("[data-variable-row],[data-component-row]").evaluateAll((rows) =>
+      rows.map((row) => Array.from(row.querySelectorAll("input,select,textarea"), (field: any) => [field.id, field.type === "checkbox" ? field.checked : field.value])),
+    );
+  /** As the browser announces a page it kept in its back-forward cache. */
+  const restorePage = (page: Page) =>
+    page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+
+  test("a field is checked, sent and shown without the spaces around it", async ({ page }) => {
+    const saved: Record<string, any> = {};
+    await mockProductApi(page, (route, call) => {
+      if (call.startsWith("POST ")) saved[call] ??= route.request().postDataJSON();
+      return false;
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    const next = page.getByRole("button", { name: "Continue" });
+    await next.click();
+    // Set as a paste leaves it.
+    const paste = (id: string, text: string) =>
+      page.locator(id).evaluate((field: HTMLInputElement, text) => (field.value = text), text);
+    await paste("#wizard-name", "  Team plan ");
+    await paste("#wizard-slug", "\tteam-plan ");
+    await paste("#wizard-image", " https://shop.example/a.png ");
+    await paste("#wizard-description", "\n Five seats. \n");
+    await paste("#wizard-tags", " team, premium ");
+    await next.click();
+    await expect(page.locator('[data-wizard-step="3"]')).toBeVisible();
+    for (const [id, text] of [
+      ["#wizard-name", "Team plan"],
+      ["#wizard-slug", "team-plan"],
+      ["#wizard-image", "https://shop.example/a.png"],
+      ["#wizard-description", "Five seats."],
+      ["#wizard-tags", "team, premium"],
+    ]) await expect(page.locator(id)).toHaveValue(text);
+    await paste("#wizard-price", " 49.00 ");
+    await next.click();
+    await expect(page.locator("#wizard-price")).toHaveValue("49.00");
+    await next.click();
+    await page.getByRole("button", { name: "Save draft" }).click();
+    await expect(page).toHaveURL(/\/product_1\?created=draft$/);
+    expect(saved["POST "]).toMatchObject({
+      name: "Team plan", slug: "team-plan", image_url: "https://shop.example/a.png",
+      description: "Five seats.", tags: ["team", "premium"],
+    });
+    expect(saved["POST /product_1/offers"].components[0].amount.unit_amount_minor).toBe(4900);
+  });
+
+  test("a page restored from the back-forward cache leaves an edited offer alone", async ({ page }) => {
+    const asked = await openWizard(page, "configurable_subscription");
+    const next = page.getByRole("button", { name: "Continue" });
+    await next.click();
+    await page.getByLabel("Name").fill("Studio membership");
+    await next.click();
+    // Every price is fixed: no Quantity input, and no row that uses one.
+    const rows = page.locator("[data-component-row]");
+    await page.locator('[data-variable-row] [data-action="pw-remove-row"]').click();
+    await rows.nth(1).locator('[data-action="pw-remove-row"]').click();
+    await rows.locator("[data-component-amount]").fill("25.00");
+    const edited = await offerRows(page);
+    expect(edited).toHaveLength(1);
+    await restorePage(page);
+    expect(await offerRows(page)).toEqual(edited);
+    // Nor does picking a template write beside rows the author has.
+    for (const template of ["simple_subscription", "configurable_subscription"]) {
+      await page.locator(`input[value="${template}"]`).evaluate((radio: HTMLInputElement) => {
+        radio.checked = true;
+        radio.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    }
+    expect(await offerRows(page)).toEqual(edited);
+    await next.click();
+    await expect(page.locator('[data-wizard-step="4"]')).toBeVisible();
+    expect(asked.at(-1).offer.variables).toEqual([]);
+    expect(asked.at(-1).offer.components.map((row: any) => row.key)).toEqual(["base"]);
+    // An emptied offer stays empty too.
+    await page.getByRole("button", { name: "Back" }).click();
+    await rows.locator('[data-action="pw-remove-row"]').click();
+    await restorePage(page);
+    expect(await offerRows(page)).toEqual([]);
+  });
+
+  test("a configurable template starts with its rows, picked by the author or by the page", async ({ page }) => {
+    const keys = () =>
+      page.locator("[data-variable-key],[data-component-key]").evaluateAll((fields) => fields.map((field: any) => field.value));
+    await openWizard(page, "configurable_subscription");
+    expect(await keys()).toEqual(["quantity", "base", "quantity"]);
+    await page.unrouteAll();
+    await openWizard(page, "simple_product");
+    expect(await keys()).toEqual([]);
+    await page.getByLabel("Configurable subscription").check();
+    expect(await keys()).toEqual(["quantity", "base", "quantity"]);
+  });
+
+  test("a page restored while it waits for the server keeps what was typed", async ({ page }) => {
+    let answer = () => {};
+    let loads = 0;
+    await page.route(`${adminOrigin}/**`, async (route) => {
+      if (route.request().resourceType() === "document") {
+        loads++;
+        return route.fulfill({ status: 200, contentType: "text/html", body: wizardHtml("simple_product") });
+      }
+      await new Promise<void>((resolve) => (answer = resolve));
+      return json(route, accepted);
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    const next = page.getByRole("button", { name: "Continue" });
+    await next.click();
+    await page.getByLabel("Name").fill("Field guide PDF");
+    const request = page.waitForRequest(/\/check$/);
+    await next.click();
+    await request;
+    await restorePage(page);
+    answer();
+    await expect(page.locator('[data-wizard-step="3"]')).toBeVisible();
+    await expect(page.locator("#wizard-name")).toHaveValue("Field guide PDF");
+    expect(loads).toBe(1);
+  });
+
+  test("a whole number may be written any way the browser's number field takes", async ({ page }) => {
+    const asked = await openWizard(page, "simple_subscription");
+    const next = page.getByRole("button", { name: "Continue" });
+    await next.click();
+    await page.getByLabel("Name").fill("Studio membership");
+    await next.click();
+    await page.getByLabel("Price").fill("49.00");
+    const every = page.locator("#wizard-interval-count");
+    await every.fill("2.5");
+    await next.click();
+    await expect(page.getByRole("alert")).toHaveText("Every must be a whole number from 1 to 36.");
+    await every.fill("3.0");
+    await next.click();
+    await page.getByLabel("Trial days").fill("1e1");
+    await next.click();
+    await expect(page.locator('[data-wizard-step="5"]')).toBeVisible();
+    expect(asked.at(-1).offer).toMatchObject({ interval_count: 3, checkout: { trial_days: 10 } });
+  });
+
+  test("Enter in a field does not leave the step", async ({ page }) => {
+    const asked = await openWizard(page, "simple_product");
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.getByLabel("Name").fill("Field guide PDF");
+    await page.getByLabel("Name").press("Enter");
+    // Outlast a check, had one been sent.
+    await page.evaluate(() => fetch("/b/products/api/admin/products/check", { method: "POST", body: "{}" }));
+    expect(asked).toEqual([{}]);
+    await expect(page.locator('[data-wizard-step="2"]')).toBeVisible();
   });
 
   test("an ordinary save lands on the draft it made", async ({ page }) => {

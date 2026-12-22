@@ -1,9 +1,10 @@
 var productWizardStep=1;
 var productWizardVariableIndex=0;
 var productWizardComponentIndex=0;
-// Set while a check or a save is on its way: the buttons are off, and Enter
-// does nothing.
+// Set while a check or a save is on its way: the buttons are off.
 var productWizardBusy=false;
+// Set once a save is complete and the browser is on its way to the next page.
+var productWizardFinished=false;
 // Whether leaving the page would lose something typed.
 var productWizardDirty=false;
 // The offer in words, from the server's last check: what the review shows.
@@ -28,6 +29,10 @@ function productWizardIsConfigurable(){return productWizardTemplate().indexOf('c
 // sees the text.
 function wizardRefuse(message,field){throw Object.assign(new Error(message),{focus:field})}
 function wizardAt(field,read){try{return read()}catch(error){if(!error.focus)error.focus=field;throw error}}
+// The text of `field` as a request sends it: without the spaces around it.
+// The field is left showing exactly that, so what is checked, by this script
+// or by the browser, is what is sent and what the author sees.
+function wizardFieldText(field){var text=field.value.trim();if(text!==field.value)field.value=text;return text}
 // Show `message` at `field`, on the step that holds it, or above the steps
 // when it is about no one field.
 function productWizardShowError(message,field){
@@ -73,19 +78,26 @@ function productWizardSlug(value){
 // field's `max` is only the browser's hint.
 function wizardIntervalChanged(select){wizardById(select.dataset.countField).max=select.selectedOptions[0].dataset.maxCount}
 function wizardIntervalCount(select){return wizardWholeNumber(wizardById(select.dataset.countField),'Every',select.selectedOptions[0].dataset.maxCount)}
-function productWizardTemplateChanged(){
+// Show the fields the picked template uses. It writes nothing into them.
+function productWizardShowTemplateFields(){
   var subscription=productWizardIsSubscription();
   var configurable=productWizardIsConfigurable();
   document.querySelectorAll('[data-subscription-field]').forEach(function(el){el.hidden=!subscription});
   document.querySelectorAll('[data-one-time-field]').forEach(function(el){el.hidden=subscription});
   document.querySelectorAll('[data-simple-pricing]').forEach(function(el){el.hidden=configurable});
   wizardById('wizard-advanced-pricing').hidden=!configurable;
-  if(configurable&&wizardById('wizard-variables').children.length===0){
-    addWizardVariable({key:'quantity',label:'Quantity',kind:'integer',required:true,minimum:'1',maximum:'100',step:'1'});
-    addWizardComponent({key:'base',label:'Base price',amount_type:'fixed',amount:'0.00',required:true});
-    addWizardComponent({key:'quantity',label:'Quantity',amount_type:'per_unit',amount:'0.00',input:'quantity',required:true});
-  }
 }
+// Start a configurable template off with an input and the two price rows that
+// use it. Rows the author already has are left as they are, in either list:
+// the three belong together.
+function productWizardSeedTemplateRows(){
+  if(!productWizardIsConfigurable()||wizardById('wizard-variables').children.length>0||wizardById('wizard-components').children.length>0)return;
+  addWizardVariable({key:'quantity',label:'Quantity',kind:'integer',required:true,minimum:'1',maximum:'100',step:'1'});
+  addWizardComponent({key:'base',label:'Base price',amount_type:'fixed',amount:'0.00',required:true});
+  addWizardComponent({key:'quantity',label:'Quantity',amount_type:'per_unit',amount:'0.00',input:'quantity',required:true});
+}
+// A template has been picked: by the author, or by the page for a new product.
+function productWizardTemplatePicked(){productWizardShowTemplateFields();productWizardSeedTemplateRows()}
 function productWizardShowStep(step,scrollToStep){
   productWizardStep=Math.max(1,Math.min(5,step));
   document.querySelectorAll('[data-wizard-step]').forEach(function(el){el.hidden=Number(el.dataset.wizardStep)!==productWizardStep});
@@ -279,23 +291,24 @@ function wizardMoneyToMinor(raw,currency){
 // and either refusal carries the field (`focus`) so the caller can mark and
 // focus it.
 function wizardFieldMoney(field,currency){
-  if(!field.value.trim())throw Object.assign(new Error('Enter an amount'),{focus:field});
-  return wizardAt(field,function(){return wizardMoneyToMinor(field.value,currency)});
+  var raw=wizardFieldText(field);
+  if(!raw)throw Object.assign(new Error('Enter an amount'),{focus:field});
+  return wizardAt(field,function(){return wizardMoneyToMinor(raw,currency)});
 }
 // A whole number within the field's own `min` and `max`, which the page
 // renders from the server's limits; `most` is the maximum when the field's own
 // does not decide it. A blank field is refused like any other.
 function wizardWholeNumber(field,label,most){
-  var raw=field.value.trim(),minimum=field.getAttribute('min'),maximum=most===undefined?field.getAttribute('max'):most;
+  var raw=wizardFieldText(field),minimum=field.getAttribute('min'),maximum=most===undefined?field.getAttribute('max'):most;
   var value=Number(raw);
-  if(!/^-?\d+$/.test(raw)||!Number.isSafeInteger(value)||(minimum!==null&&value<Number(minimum))||(maximum!==null&&value>Number(maximum)))
+  if(raw===''||!Number.isSafeInteger(value)||(minimum!==null&&value<Number(minimum))||(maximum!==null&&value>Number(maximum)))
     wizardRefuse(label+' must be a whole number'+(minimum!==null&&maximum!==null?' from '+minimum+' to '+maximum:minimum!==null?' of at least '+minimum:'')+'.',field);
   return value;
 }
 // The same for a field whose placeholder says what leaving it blank means:
 // `blank` then. A browser reports text it cannot read as blank too.
 function wizardOptionalWholeNumber(field,label,blank){
-  return field.value.trim()===''&&!field.validity.badInput?blank:wizardWholeNumber(field,label);
+  return wizardFieldText(field)===''&&!field.validity.badInput?blank:wizardWholeNumber(field,label);
 }
 function wizardMinorToDisplay(minor,currency){
   var exponent=wizardCurrencyExponent(currency),raw=String(minor).padStart(exponent+1,'0');
@@ -304,20 +317,20 @@ function wizardMinorToDisplay(minor,currency){
 function collectWizardVariables(){
   var variables=[],keys=new Set();
   document.querySelectorAll('[data-variable-row]').forEach(function(row,index){
-    var key=row.querySelector('[data-variable-key]').value.trim();var label=row.querySelector('[data-variable-label]').value.trim();var kind=row.querySelector('[data-variable-kind]').value;
+    var key=wizardFieldText(row.querySelector('[data-variable-key]'));var label=wizardFieldText(row.querySelector('[data-variable-label]'));var kind=row.querySelector('[data-variable-kind]').value;
     if(!/^[A-Za-z0-9_]+$/.test(key))wizardRefuse('Each customer input needs a unique key using letters, numbers, and underscores.',row.querySelector('[data-variable-key]'));
     if(keys.has(key))wizardRefuse('Customer input keys must be unique: '+key,row.querySelector('[data-variable-key]'));keys.add(key);
     if(!label)wizardRefuse('Each customer input needs a label.',row.querySelector('[data-variable-label]'));
     var variable={key:key,kind:kind,label:label,required:row.querySelector('[data-variable-required]').checked,visibility:row.querySelector('[data-variable-visibility]').value,sort_order:index};
-    var minimum=row.querySelector('[data-variable-min]').value.trim(),maximum=row.querySelector('[data-variable-max]').value.trim(),step=row.querySelector('[data-variable-step]').value.trim();
+    var minimum=wizardFieldText(row.querySelector('[data-variable-min]')),maximum=wizardFieldText(row.querySelector('[data-variable-max]')),step=wizardFieldText(row.querySelector('[data-variable-step]'));
     if((kind==='integer'||kind==='number'||kind==='date'||kind==='date_time')&&minimum)variable.minimum=minimum;
     if((kind==='integer'||kind==='number'||kind==='date'||kind==='date_time')&&maximum)variable.maximum=maximum;
     if((kind==='integer'||kind==='number')&&step)variable.step=step;
     if(kind==='select'||kind==='multi_select'){
-      variable.allowed_values=row.querySelector('[data-variable-options]').value.split(',').map(function(v){return v.trim()}).filter(Boolean);
+      variable.allowed_values=wizardFieldText(row.querySelector('[data-variable-options]')).split(',').map(function(v){return v.trim()}).filter(Boolean);
       if(variable.allowed_values.length===0)wizardRefuse('Choice input '+key+' needs at least one allowed value.',row.querySelector('[data-variable-options]'));
     }
-    var help=row.querySelector('[data-variable-help]').value.trim(),defaultRaw=row.querySelector('[data-variable-default]').value.trim();
+    var help=wizardFieldText(row.querySelector('[data-variable-help]')),defaultRaw=wizardFieldText(row.querySelector('[data-variable-default]'));
     if(help)variable.help_text=help;
     if(kind==='text'){var maximumLength=wizardOptionalWholeNumber(row.querySelector('[data-variable-length]'),'Maximum text length',null);if(maximumLength!==null)variable.maximum_length=maximumLength}
     if(defaultRaw!==''){
@@ -401,10 +414,10 @@ function wizardParseShippingOptions(raw,currency,taxBehavior){
 function collectWizardComponents(variables,currency,subscription,interval,intervalCount){
   var components=[],keys=new Set(),byKey={};variables.forEach(function(v){byKey[v.key]=v});
   document.querySelectorAll('[data-component-row]').forEach(function(row,index){
-    var key=row.querySelector('[data-component-key]').value.trim(),label=row.querySelector('[data-component-label]').value.trim();
+    var key=wizardFieldText(row.querySelector('[data-component-key]')),label=wizardFieldText(row.querySelector('[data-component-label]'));
     if(!/^[A-Za-z][A-Za-z0-9_]*$/.test(key)||keys.has(key))wizardRefuse('Each price row needs a unique key using letters, numbers, and underscores.',row.querySelector('[data-component-key]'));keys.add(key);
     if(!label)wizardRefuse('Each price row needs a label.',row.querySelector('[data-component-label]'));
-    var type=row.querySelector('[data-component-type]').value,inputField=row.querySelector('[data-component-input]'),input=inputField.value.trim(),details=row.querySelector('[data-component-details]'),amount;
+    var type=row.querySelector('[data-component-type]').value,inputField=row.querySelector('[data-component-input]'),input=wizardFieldText(inputField),details=row.querySelector('[data-component-details]'),amount;
     var numeric=type==='per_unit'||type==='flat_plus_per_unit'||type==='graduated'||type==='volume'||type==='package';
     if(type!=='fixed'&&!byKey[input])wizardRefuse('Price row '+key+' must reference an existing input.',inputField);
     if(numeric&&byKey[input].kind!=='integer'&&byKey[input].kind!=='number')wizardRefuse('Price row '+key+' must reference a number input.',inputField);
@@ -413,13 +426,13 @@ function collectWizardComponents(variables,currency,subscription,interval,interv
     else if(type==='flat_plus_per_unit')amount={type:'flat_plus_per_unit',base_amount_minor:wizardFieldMoney(row.querySelector('[data-component-base]'),currency),input:input,unit_amount_minor:wizardFieldMoney(row.querySelector('[data-component-amount]'),currency)};
     else if(type==='lookup'){
       if(byKey[input].kind!=='select'&&byKey[input].kind!=='text')wizardRefuse('Lookup row '+key+' must reference a choice or text input.',inputField);
-      amount={type:'lookup',input:input,prices:wizardAt(details,function(){return wizardParseLookup(details.value,currency,key)})};
-    }else if(type==='graduated'||type==='volume')amount={type:type,input:input,tiers:wizardAt(details,function(){return wizardParseTiers(details.value,currency,key)})};
+      amount={type:'lookup',input:input,prices:wizardAt(details,function(){return wizardParseLookup(wizardFieldText(details),currency,key)})};
+    }else if(type==='graduated'||type==='volume')amount={type:type,input:input,tiers:wizardAt(details,function(){return wizardParseTiers(wizardFieldText(details),currency,key)})};
     else if(type==='package'){
       var packageSize=wizardWholeNumber(row.querySelector('[data-component-package-size]'),'Units per package');
       amount={type:'package',input:input,units_per_package:packageSize,package_amount_minor:wizardFieldMoney(row.querySelector('[data-component-amount]'),currency),rounding:row.querySelector('[data-component-rounding]').value};
     }else throw new Error('Price row '+key+' uses an unknown calculation.');
-    var conditionType=row.querySelector('[data-component-condition]').value,conditionField=row.querySelector('[data-condition-input]'),conditionInput=conditionField.value.trim(),valueField=row.querySelector('[data-condition-value]'),rawCondition=valueField.value.trim();var condition={op:'always'};
+    var conditionType=row.querySelector('[data-component-condition]').value,conditionField=row.querySelector('[data-condition-input]'),conditionInput=wizardFieldText(conditionField),valueField=row.querySelector('[data-condition-value]'),rawCondition=wizardFieldText(valueField);var condition={op:'always'};
     if(conditionType==='advanced_preserved'){
       try{condition=JSON.parse(row.dataset.preservedCondition)}catch(_error){throw new Error('Advanced condition on '+key+' could not be preserved.')}
     }else if(conditionType!=='always'){
@@ -437,7 +450,7 @@ function collectWizardComponents(variables,currency,subscription,interval,interv
     var quantity={type:'fixed',value:1},metadata={};
     if(row.dataset.preservedQuantity){try{quantity=JSON.parse(row.dataset.preservedQuantity)}catch(_error){throw new Error('Advanced quantity rule on '+key+' could not be preserved.')}}
     if(row.dataset.preservedMetadata){try{metadata=JSON.parse(row.dataset.preservedMetadata)}catch(_error){throw new Error('Metadata on '+key+' could not be preserved.')}}
-    var component={key:key,label:label,description:row.querySelector('[data-component-description]').value.trim(),sort_order:index,required:row.querySelector('[data-component-required]').checked,amount:amount,quantity:quantity,condition:condition,metadata:metadata};
+    var component={key:key,label:label,description:wizardFieldText(row.querySelector('[data-component-description]')),sort_order:index,required:row.querySelector('[data-component-required]').checked,amount:amount,quantity:quantity,condition:condition,metadata:metadata};
     if(subscription)component.recurrence={interval:interval,interval_count:intervalCount};
     components.push(component);
   });
@@ -447,21 +460,21 @@ function collectWizardComponents(variables,currency,subscription,interval,interv
 // only checkout options.
 function productWizardPricing(){
   var subscription=productWizardIsSubscription(),configurable=productWizardIsConfigurable();
-  var currency=wizardById('wizard-currency').value.trim().toUpperCase();
+  var currency=wizardFieldText(wizardById('wizard-currency')).toUpperCase();
   if(!/^[A-Z]{3}$/.test(currency))wizardRefuse('Currency must be a three-letter ISO code.',wizardById('wizard-currency'));
   var unit=wizardById('wizard-interval'),interval=unit.value,intervalCount=subscription?wizardIntervalCount(unit):1;
   var variables=[],components=[];
   if(configurable){variables=collectWizardVariables();components=collectWizardComponents(variables,currency,subscription,interval,intervalCount)}
   else{
     var amount=wizardFieldMoney(wizardById('wizard-price'),currency);
-    var component={key:'price',label:wizardById('wizard-name').value.trim()||'Price',sort_order:0,required:true,amount:{type:'fixed',unit_amount_minor:amount},quantity:{type:'fixed',value:1},condition:{op:'always'}};
+    var component={key:'price',label:wizardFieldText(wizardById('wizard-name'))||'Price',sort_order:0,required:true,amount:{type:'fixed',unit_amount_minor:amount},quantity:{type:'fixed',value:1},condition:{op:'always'}};
     if(subscription)component.recurrence={interval:interval,interval_count:intervalCount};components=[component];
   }
   var tiered=components.some(function(component){return component.amount.type==='graduated'||component.amount.type==='volume'});
   var minimumField=wizardById('wizard-minimum-total'),maximumField=wizardById('wizard-maximum-total'),checkout={};
-  if(minimumField.value.trim())checkout.minimum_total_minor=wizardFieldMoney(minimumField,currency);
-  if(maximumField.value.trim())checkout.maximum_total_minor=wizardFieldMoney(maximumField,currency);
-  return {name:wizardById('wizard-name').value.trim()||'New offer',mode:subscription?'subscription':'payment',currency:currency,pricing_model:configurable?'components':'fixed',recurring_interval:subscription?interval:null,interval_count:intervalCount,usage_type:'licensed',billing_scheme:tiered?'tiered':'per_unit',tax_behavior:wizardById('wizard-tax-behavior').value,variables:variables,components:components,checkout:checkout};
+  if(wizardFieldText(minimumField))checkout.minimum_total_minor=wizardFieldMoney(minimumField,currency);
+  if(wizardFieldText(maximumField))checkout.maximum_total_minor=wizardFieldMoney(maximumField,currency);
+  return {name:wizardFieldText(wizardById('wizard-name'))||'New offer',mode:subscription?'subscription':'payment',currency:currency,pricing_model:configurable?'components':'fixed',recurring_interval:subscription?interval:null,interval_count:intervalCount,usage_type:'licensed',billing_scheme:tiered?'tiered':'per_unit',tax_behavior:wizardById('wizard-tax-behavior').value,variables:variables,components:components,checkout:checkout};
 }
 // The whole offer: the pricing step's, with the checkout step's options.
 function buildProductWizardOffer(){
@@ -472,8 +485,8 @@ function buildProductWizardOffer(){
     automatic_tax:wizardById('wizard-automatic-tax').checked,
     collect_billing_address:wizardById('wizard-billing-address').checked,
     collect_shipping_address:collectShipping,
-    allowed_shipping_countries:collectShipping?wizardAt(countries,function(){return wizardParseShippingCountries(countries.value)}):[],
-    shipping_options:collectShipping?wizardAt(options,function(){return wizardParseShippingOptions(options.value,offer.currency,offer.tax_behavior)}):[],
+    allowed_shipping_countries:collectShipping?wizardAt(countries,function(){return wizardParseShippingCountries(wizardFieldText(countries))}):[],
+    shipping_options:collectShipping?wizardAt(options,function(){return wizardParseShippingOptions(wizardFieldText(options),offer.currency,offer.tax_behavior)}):[],
     create_customer:!subscription&&wizardById('wizard-create-customer').checked,
     require_terms_consent:wizardById('wizard-terms').checked,
     trial_days:subscription?wizardOptionalWholeNumber(wizardById('wizard-trial-days'),'Free trial days',0):0
@@ -481,22 +494,22 @@ function buildProductWizardOffer(){
   return offer;
 }
 // The web address the fields give: typed, or made from the name.
-function productWizardAddress(){return wizardById('wizard-slug').value.trim()||productWizardSlug(wizardById('wizard-name').value.trim())}
+function productWizardAddress(){return wizardFieldText(wizardById('wizard-slug'))||productWizardSlug(wizardFieldText(wizardById('wizard-name')))}
 function productWizardProduct(){
-  var nameField=wizardById('wizard-name'),slugField=wizardById('wizard-slug'),imageField=wizardById('wizard-image'),name=nameField.value.trim(),slug=productWizardAddress();
+  var nameField=wizardById('wizard-name'),slugField=wizardById('wizard-slug'),imageField=wizardById('wizard-image'),name=wizardFieldText(nameField),slug=productWizardAddress();
   if(!name)wizardRefuse('Product name is required.',nameField);
-  if(slugField.value.trim()&&!slugField.checkValidity())wizardRefuse('Web address may contain only lowercase letters, numbers, and single hyphens between them.',slugField);
+  if(wizardFieldText(slugField)&&!slugField.checkValidity())wizardRefuse('Web address may contain only lowercase letters, numbers, and single hyphens between them.',slugField);
   if(!slug)wizardRefuse('Product name must contain at least one letter or number.',nameField);
-  if(imageField.value&&!imageField.checkValidity())wizardRefuse('Image URL must be a valid absolute URL.',imageField);
-  var tags=wizardById('wizard-tags').value.split(',').map(function(v){return v.trim()}).filter(Boolean);
-  return {name:name,slug:slug,description:wizardById('wizard-description').value.trim(),image_url:imageField.value.trim(),tags:tags,currency:wizardById('wizard-currency').value.trim().toUpperCase(),fulfillment_kind:wizardById('wizard-fulfillment').value,product_template_id:productWizardTemplate(),metadata:{impresspress_template:productWizardTemplate()}};
+  if(wizardFieldText(imageField)&&!imageField.checkValidity())wizardRefuse('Image URL must be a valid absolute URL.',imageField);
+  var tags=wizardFieldText(wizardById('wizard-tags')).split(',').map(function(v){return v.trim()}).filter(Boolean);
+  return {name:name,slug:slug,description:wizardFieldText(wizardById('wizard-description')),image_url:wizardFieldText(imageField),tags:tags,currency:wizardFieldText(wizardById('wizard-currency')).toUpperCase(),fulfillment_kind:wizardById('wizard-fulfillment').value,product_template_id:productWizardTemplate(),metadata:{impresspress_template:productWizardTemplate()}};
 }
 function renderProductWizardReview(){
   var target=wizardById('wizard-review'),review=productWizardReview;target.replaceChildren();
   if(!review)return;
   var line=function(tag,text,className){var el=document.createElement(tag);if(className)el.className=className;el.textContent=text;return el};
   var rows=document.createElement('ul');rows.className='product-wizard-review__rows';review.price_rows.forEach(function(row){rows.appendChild(line('li',row))});
-  target.append(line('h4',wizardById('wizard-name').value.trim()),line('p',review.terms,'text-muted text-sm'),rows,line('p',review.checkout,'text-muted text-sm'));
+  target.append(line('h4',wizardFieldText(wizardById('wizard-name'))),line('p',review.terms,'text-muted text-sm'),rows,line('p',review.checkout,'text-muted text-sm'));
 }
 async function productWizardRequest(path,method,body){
   var response;
@@ -640,7 +653,7 @@ async function submitProductWizard(intent){
   }
   if(!destination){productWizardSetBusy(false);return}
   // Saved: the page stays busy until the browser has left it.
-  productWizardDirty=false;
+  productWizardDirty=false;productWizardFinished=true;
   window.location.assign(destination);
 }
 // Once a save has got as far as a product, the page links to it until the
@@ -665,13 +678,16 @@ function productWizardAnnounceCreated(){
   url.searchParams.delete('created');url.searchParams.delete('already');window.history.replaceState(window.history.state,'',url);
   document.body.dispatchEvent(new CustomEvent('showToast',{detail:{message:message,type:already?'info':'success'}}));
 }
-// What the page shows for the values its fields hold. A browser may put back
+// Bring what the page derives from its fields in line with the values they
+// hold: which fields show, and the limit a count takes. A browser may put back
 // earlier values without a change event, and only after this script has run.
-function productWizardFollowFields(){
+// This runs whenever the page is shown again, so it never writes to a field
+// or a list.
+function productWizardDeriveFromFields(){
   document.querySelectorAll('select[data-count-field]').forEach(wizardIntervalChanged);
-  if(window.__productWizardConfig){productWizardTemplateChanged();productWizardShippingChanged()}
+  if(window.__productWizardConfig){productWizardShowTemplateFields();productWizardShippingChanged()}
 }
-function initProductWizard(){productWizardShowStep(1,false)}
+function initProductWizard(){productWizardTemplatePicked();productWizardShowStep(1,false)}
 // The wizard's controls, delegated. They used to be `onclick`/`onchange`
 // attributes; see the rule in ui/assets/chrome.js. The verbs are `pw-`
 // prefixed because `data-action` is one namespace shared by every script on
@@ -701,16 +717,10 @@ function initProductWizard(){productWizardShowStep(1,false)}
     else if(action==='pw-next')productWizardNext();
     else if(action==='pw-submit')submitProductWizard(el.getAttribute('data-wizard-intent'));
   });
-  // Enter in a one-line field moves on, as it submits any other form. The
-  // steps' buttons are not submit buttons, so the browser does not do it.
-  document.addEventListener('keydown',function(e){
-    if(e.key!=='Enter'||e.isComposing||!(e.target instanceof HTMLInputElement)||!e.target.closest('#product-wizard-form'))return;
-    e.preventDefault();productWizardNext();
-  });
   // Back to a wizard that finished, restored as it was left: start afresh.
   window.addEventListener('pageshow',function(e){
-    if(e.persisted&&window.__productWizardConfig&&productWizardBusy)window.location.reload();
-    else productWizardFollowFields();
+    if(e.persisted&&window.__productWizardConfig&&productWizardFinished)window.location.reload();
+    else productWizardDeriveFromFields();
   });
   document.addEventListener('input',function(e){
     if(e.target instanceof Element&&e.target.closest('#product-wizard-form'))productWizardEdited(e.target);
@@ -722,7 +732,7 @@ function initProductWizard(){productWizardShowStep(1,false)}
     var el=e.target;
     if(!(el instanceof Element))return;
     var action=el.getAttribute('data-action');
-    if(action==='pw-template-changed')productWizardTemplateChanged();
+    if(action==='pw-template-changed')productWizardTemplatePicked();
     else if(action==='pw-variable-kind-changed')wizardVariableKindChanged(el.closest('.offer-row'));
     else if(action==='pw-interval-changed')wizardIntervalChanged(el);
     else if(action==='pw-shipping-changed')productWizardShippingChanged();
@@ -744,7 +754,7 @@ function initProductWizard(){productWizardShowStep(1,false)}
 // htmx-boosted, loading the wizard and then swapping to the manager would
 // leave a stale truthy global and init the wizard against the manager's DOM.
 // Today both pages are reached by plain links, so each gets a fresh document.
-productWizardFollowFields();
+productWizardDeriveFromFields();
 if(window.__productWizardConfig)initProductWizard();
 else if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',productWizardAnnounceCreated);
 else productWizardAnnounceCreated();

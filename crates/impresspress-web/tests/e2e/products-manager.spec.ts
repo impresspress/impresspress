@@ -100,6 +100,7 @@ function configurableManagerHtml() {
       </section>
     </main>
     ${confirmChrome}
+    <script>${bundle("products-wizard.js")}</script>
     <script>${bundle("products-manager.js")}</script>
   </body>
 </html>`;
@@ -723,6 +724,70 @@ test.describe("products manager Stripe catalog actions", () => {
       await expect(page.locator('#product-manager-visual-editor [aria-invalid="true"]')).toHaveCount(field ? 1 : 0);
     }
     expect(bodies[0].components[0].amount.units_per_package).toBe(12);
+  });
+
+  test("a field is checked, sent and shown without the spaces around it", async ({ page }) => {
+    const sent: Array<[string, any]> = [];
+    const form = `<form id="product-manager-form">
+      <label for="manager-product-name">Product name</label><input id="manager-product-name" maxlength="160" required value="Team plan">
+      <textarea id="manager-product-description"></textarea>
+      <input id="manager-product-slug" maxlength="160" value="team-plan">
+      <input id="manager-product-image" type="url">
+      <select id="manager-product-fulfillment"><option value="manual">By hand</option></select>
+      <button type="submit">Save product details</button></form>
+      <script>window.__productManagerConfig={product_url:"/b/products/api/admin/products/product_1"}</script>`;
+    await page.route(`${adminOrigin}/**`, async (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (request.resourceType() === "document") {
+        const body = path.endsWith("/visual") ? visualDraftManagerHtml() : configurableManagerHtml().replace("<main>", `${form}<main>`);
+        return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body });
+      }
+      if (request.method() === "GET") return json(route, { presets: [], payment_links: [] });
+      sent.push([path.split("/product_1")[1], request.postDataJSON()]);
+      return json(route, { id: "preset_1", status: "draft" });
+    });
+    const paste = (id: string, text: string) =>
+      page.locator(id).evaluate((field: HTMLInputElement, text) => (field.value = text), text);
+
+    await page.goto(`${adminOrigin}/b/products/admin/products/product_1`);
+    await paste("#preset-name", " Five seats ");
+    await paste("#preset-slug", " team-five ");
+    await page.locator("#preset-seats").fill("5");
+    await page.getByRole("button", { name: "Create or reuse payment link" }).click();
+    await expect.poll(() => sent.length).toBe(2);
+    expect(sent[0]).toEqual(["/offers/offer_1/presets", { name: "Five seats", slug: "team-five", inputs: { seats: 5 } }]);
+    await expect(page.locator("#preset-slug")).toHaveValue("team-five");
+
+    // The product's own fields: a name of spaces is no name, and a padded
+    // address is the address.
+    sent.length = 0;
+    const save = page.getByRole("button", { name: "Save product details" });
+    await paste("#manager-product-name", "   ");
+    await save.click();
+    await expect(page.locator("#manager-product-name")).toBeFocused();
+    await expect(save).toBeEnabled();
+    expect(sent).toEqual([]);
+    await paste("#manager-product-name", " Team plan ");
+    await paste("#manager-product-slug", " team-plan ");
+    // The page reloads once the save is answered.
+    const reloaded = page.waitForEvent("load");
+    await save.click();
+    await reloaded;
+    expect(sent).toHaveLength(1);
+    expect(sent[0][1]).toMatchObject({ name: "Team plan", slug: "team-plan" });
+
+    sent.length = 0;
+    await page.goto(`${adminOrigin}/b/products/admin/products/product_1/visual`);
+    await page.getByRole("button", { name: "Edit visually" }).click();
+    await paste("#manager-visual-offer-name", " Team plan ");
+    await paste("#manager-visual-currency", " nzd ");
+    await page.locator("[data-component-label]").first().fill(" Base fee ");
+    await page.getByRole("button", { name: "Save visual changes" }).click();
+    await expect.poll(() => sent.length).toBe(1);
+    expect(sent[0][1]).toMatchObject({ name: "Team plan", currency: "NZD" });
+    expect(sent[0][1].components[0].label).toBe("Base fee");
+    await expect(page.locator("#manager-visual-currency")).toHaveValue("NZD");
   });
 
   test("a restored billing interval is held to the limit of the unit it shows", async ({ page }) => {

@@ -170,7 +170,8 @@ test.describe.serial('products admin pages', () => {
     await next.click();
     await page.getByLabel('Product name').fill('Wizard trial');
     await page.getByText('More product details (optional)').click();
-    await page.locator('#wizard-slug').fill(slug);
+    // Pasted with a space: the spaces around a field are not part of it.
+    await page.locator('#wizard-slug').fill(`${slug} `);
     await next.click();
 
     // A price nobody can be charged is refused on the pricing step.
@@ -203,6 +204,7 @@ test.describe.serial('products admin pages', () => {
     await page.getByRole('button', { name: 'Create and publish' }).click();
     await expect(page).toHaveURL(/\/b\/products\/admin\/products\/[^/?]+$/);
     await expect(page.locator('h1')).toHaveText('Wizard trial');
+    await expect(page.locator('#manager-product-slug')).toHaveValue(slug);
     await expect(page.getByText('Product created and published.')).toBeVisible();
     expect(saves).toHaveLength(1);
   });
