@@ -110,8 +110,6 @@ mod tests {
 
     use super::*;
     use crate::{
-        platform_state::request_logs,
-        routing::RouteAccess,
         streaming::{BODY_TOO_LARGE_VALUE, META_REQ_BODY_TOO_LARGE},
         test_support::{anon_msg, TestContext},
     };
@@ -147,26 +145,28 @@ mod tests {
     /// `<unmatched>` collapse — which is the only reason this block is built
     /// with the route declarations at all. An operator looking into a failed
     /// upload needs to see which upload.
+    // `real_block_infos` needs every block compiled.
+    #[cfg(all(
+        feature = "block-files",
+        feature = "block-messages",
+        feature = "block-products",
+        feature = "block-tickets",
+        feature = "block-llm",
+        feature = "block-vector"
+    ))]
     #[tokio::test]
     async fn the_refusal_is_audited_under_its_own_path() {
+        use crate::{platform_state::request_logs, test_support::real_block_infos};
+
+        const UPLOAD_PATH: &str = "/b/storage/api/buckets/photos/objects";
         let ctx = TestContext::with_admin()
             .await
             .running_as(crate::blocks::body_limit::BLOCK_NAME);
-        let block = BodyLimitBlock::new(
-            Vec::new(),
-            Arc::new(vec![ExtraRoute::new(
-                "/b/storage/",
-                "impresspress/files",
-                RouteAccess::Public,
-            )]),
-        );
+        let infos: Vec<Arc<BlockInfo>> = real_block_infos().into_iter().map(Arc::new).collect();
+        let block = BodyLimitBlock::new(infos, Arc::new(Vec::new()));
 
         let out = block
-            .handle(
-                &ctx,
-                marked("/b/storage/api/buckets/p/objects"),
-                InputStream::empty(),
-            )
+            .handle(&ctx, marked(UPLOAD_PATH), InputStream::empty())
             .await;
         let _ = out.collect_buffered().await;
 
@@ -175,11 +175,9 @@ mod tests {
                 .await
                 .expect("read request_logs")
                 .rows;
-        let row = rows
-            .iter()
-            .find(|r| r.path == "/b/storage/api/buckets/p/objects")
-            .expect("the refused upload is audited under its own path");
-        assert_eq!(row.status_code, 413);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].path, UPLOAD_PATH);
+        assert_eq!(rows[0].status_code, 413);
     }
 
     /// An ordinary request continues to the next step untouched — the block is
