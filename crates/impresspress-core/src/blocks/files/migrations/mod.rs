@@ -108,9 +108,18 @@ const SQL_005_POSTGRES: &str = include_str!("005_object_blob_key.postgres.sql");
 // `(bucket, key)`, but only of a row no newer than the share: a row keeps its
 // `created_at` through every replacement, and only a stored object can be
 // shared, so a row created after the share belongs to a later file that took
-// the name. A timestamp that does not parse decides nothing, and the share
-// takes the id. A share left without one names a file that is gone, and is
-// deleted; that cannot be undone.
+// the name. A share left without one is deleted, and that cannot be undone: it
+// names a file that is gone, or nothing shows that the file is still the one
+// it was made for.
+//
+// So both timestamps have to be readable. Each file checks that before it
+// compares, and reads what this workspace has ever written into the two
+// columns: an RFC 3339 instant with a `T` and an offset. The check is also
+// what keeps PostgreSQL's cast from raising, which would fail the migration,
+// and SQLite from reading `now` or a bare number as a date. The comparison is
+// between instants, to the millisecond on SQLite and the microsecond on
+// PostgreSQL, so `Z` and `+00:00`, with or without a fraction, are one
+// spelling. `006_share_object_id.cases.tsv` holds both to the same answers.
 //
 // The column is nullable because neither SQLite nor D1 adds a NOT NULL column
 // without a default, and a default would name an object. Every insert names an
@@ -390,18 +399,76 @@ mod share_object_id_tests {
         assert_eq!(left, []);
     }
 
+    /// Every row of `006_share_object_id.cases.tsv`. The tables are rebuilt
+    /// with a nullable `created_at`, as a table made before the migrations
+    /// declared it has, so the NULL rows can be stored.
     #[tokio::test]
-    async fn an_unreadable_created_at_keeps_the_share_while_a_file_has_its_name() {
-        let left = migrate(
-            &[("undated-file.png", "soon"), ("undated-share.png", SHARED)],
-            &[
-                ("photos", "undated-file.png", SHARED),
-                ("photos", "undated-share.png", "soon"),
-                ("photos", "undated-deleted.png", "soon"),
-            ],
+    async fn a_share_is_bound_only_when_both_dates_show_its_file_is_the_one() {
+        use wafer_core::clients::database as db;
+        let cases: Vec<Vec<&str>> = include_str!("006_share_object_id.cases.tsv")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| line.split('\t').collect())
+            .collect();
+        assert!(cases.len() > 30, "the cases are read");
+        let value = |field: &str| match field {
+            "\\N" => serde_json::Value::Null,
+            text => json!(text),
+        };
+
+        let ctx = TestContext::with_auth().await.fixture();
+        for sql in [
+            "CREATE TABLE impresspress__files__objects \
+             (id TEXT PRIMARY KEY, bucket TEXT, key TEXT, created_at TEXT, updated_at TEXT)",
+            "CREATE TABLE impresspress__files__cloud_shares \
+             (id TEXT PRIMARY KEY, bucket TEXT, key TEXT, created_at TEXT, updated_at TEXT)",
+        ] {
+            db::exec_raw(&ctx, sql, &[]).await.expect("a bare table");
+        }
+        for case in &cases {
+            let [name, object, share, _] = case[..] else {
+                panic!("four fields: {case:?}")
+            };
+            for (table, created_at) in [
+                ("impresspress__files__objects", object),
+                ("impresspress__files__cloud_shares", share),
+            ] {
+                db::exec_raw(
+                    &ctx,
+                    &format!(
+                        "INSERT INTO {table} (id, bucket, key, created_at) VALUES (?, 'b', ?, ?)"
+                    ),
+                    &[json!(name), json!(name), value(created_at)],
+                )
+                .await
+                .expect("seed");
+            }
+        }
+
+        for statement in migration_helper::executable_statements(super::SQL_006_SQLITE) {
+            db::exec_raw(&ctx, &statement, &[]).await.expect("006 runs");
+        }
+
+        let left = db::query_raw(
+            &ctx,
+            "SELECT id, object_id FROM impresspress__files__cloud_shares",
+            &[],
         )
-        .await;
-        assert_eq!(left, named(&["undated-file.png", "undated-share.png"]));
+        .await
+        .expect("the shares left");
+        let bound: std::collections::BTreeSet<&str> = left
+            .iter()
+            .map(|row| {
+                assert_eq!(row.data["object_id"], json!(row.id), "its own object");
+                row.id.as_str()
+            })
+            .collect();
+        let expected: std::collections::BTreeSet<&str> = cases
+            .iter()
+            .filter(|case| case[3] == "bound")
+            .map(|case| case[0])
+            .collect();
+        assert_eq!(bound, expected);
     }
 }
 

@@ -384,6 +384,10 @@ const LITERAL_ALLOWED: &[(&str, &[&str])] = &[
         "objects",
         &[
             "blocks/files/repo/objects.rs",
+            // the test of 006 builds both tables with a nullable
+            // `created_at`, which no door function can, and spells them as
+            // the `.sql` file does
+            "blocks/files/migrations/mod.rs",
             "platform_state/wrap_grants.rs",
             // the migration-history seed, which names the table as the states
             // it rebuilds created it, in builds without the files block too
@@ -394,6 +398,8 @@ const LITERAL_ALLOWED: &[(&str, &[&str])] = &[
         "shares",
         &[
             "blocks/files/repo/shares.rs",
+            // the test of 006; see the note on `objects` above
+            "blocks/files/migrations/mod.rs",
             // the admin SQL explorer's refusal list names these two as
             // literals because their owning module is behind a block
             // feature and the table outlives the build that created it;

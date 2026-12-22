@@ -791,12 +791,8 @@ mod test_support {
         share_ctx_on(ctx, bucket, owner, Arc::new(InMemoryStorageService::new())).await
     }
 
-    async fn share_ctx_on(
-        mut ctx: TestContext,
-        bucket: &str,
-        owner: &str,
-        storage: Arc<dyn wafer_core::interfaces::storage::service::StorageService>,
-    ) -> TestContext {
+    /// The real `wafer-run/crypto` block, which draws a share's token.
+    pub(super) fn register_crypto(ctx: &mut TestContext) {
         let crypto_svc = Arc::new(
             wafer_block_crypto::service::Argon2JwtCryptoService::new(
                 // ≥ 32 bytes for the HMAC-SHA256 minimum-length check.
@@ -810,6 +806,15 @@ mod test_support {
                 crypto_svc,
             )),
         );
+    }
+
+    async fn share_ctx_on(
+        mut ctx: TestContext,
+        bucket: &str,
+        owner: &str,
+        storage: Arc<dyn wafer_core::interfaces::storage::service::StorageService>,
+    ) -> TestContext {
+        register_crypto(&mut ctx);
         ctx.register_block("wafer-run/storage", crate::blocks::storage::create(storage));
 
         let data = crate::util::json_map(serde_json::json!({

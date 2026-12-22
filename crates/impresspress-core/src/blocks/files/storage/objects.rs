@@ -3236,8 +3236,12 @@ mod integration_tests {
 
     /// What a visitor gets from the link [`share`] makes.
     async fn open_the_link(ctx: &TestContext) -> Vec<u8> {
+        open_link(ctx, "/b/storage/direct/tok").await
+    }
+
+    async fn open_link(ctx: &TestContext, link: &str) -> Vec<u8> {
         use wafer_run::Block;
-        let msg = crate::test_support::anon_msg("retrieve", "/b/storage/direct/tok");
+        let msg = crate::test_support::anon_msg("retrieve", link);
         let out = crate::blocks::files::FilesBlock::new()
             .handle(ctx, msg, InputStream::empty())
             .await;
@@ -3288,6 +3292,77 @@ mod integration_tests {
         }
     }
 
+    /// A file is shared as long as it holds an object, which it does while it is
+    /// being replaced and after its replacement failed for good.
+    #[tokio::test]
+    async fn a_file_whose_replacement_failed_can_be_shared() {
+        let (mut ctx, storage) = ctx_with_storage_handle().await;
+        crate::blocks::files::test_support::register_crypto(&mut ctx);
+        an_abandoned_replacement_of_a_shared_file(&ctx, &storage, true).await;
+
+        let ask = auth_msg("create", "/b/cloudstorage/shares", "alice");
+        let out = crate::blocks::files::cloud::handle_create_share(
+            &ctx,
+            &ask,
+            InputStream::from_bytes(br#"{"bucket":"assets","key":"report.pdf"}"#.to_vec()),
+        )
+        .await;
+
+        let link = output_json(out).await["direct_url"]
+            .as_str()
+            .expect("a link")
+            .to_string();
+        assert_eq!(open_link(&ctx, &link).await, b"version one");
+    }
+
+    /// A first upload that has not completed is no object yet, whether it is
+    /// still in flight or was abandoned: a 404 its row decides, on both routes
+    /// that take a name, without asking storage (which would answer 403 here).
+    /// Nor can it be shared.
+    #[tokio::test]
+    async fn an_unfinished_first_upload_is_not_found() {
+        use wafer_run::Block;
+        let ctx = ctx_with_storage().await;
+        seed_bucket(&ctx, "assets", "alice").await;
+        let quota = crate::blocks::files::models::QuotaConfig::effective_default();
+        repo::objects::reserve_upload(&ctx, "assets", "new.txt", 5, "text/plain", "alice", &quota)
+            .await
+            .expect("reserve the key");
+        let unread = crate::test_support::FailingServiceOpContext::failing_with(
+            ctx.clone(),
+            "wafer-run/storage",
+            vec![wafer_block::ServiceOp::STORAGE_GET_STREAMING],
+            wafer_run::WaferError::new(ErrorCode::PermissionDenied, "storage was asked"),
+        );
+        for (path, accept) in [
+            ("/b/storage/files/assets/new.txt", "text/html"),
+            (
+                "/b/storage/api/buckets/assets/objects/new.txt",
+                "application/json",
+            ),
+        ] {
+            let mut msg = auth_msg("retrieve", path, "alice");
+            msg.set_meta("http.header.accept", accept);
+            let out = crate::blocks::files::FilesBlock::new()
+                .handle(&unread, msg, InputStream::empty())
+                .await;
+            assert_eq!(
+                crate::test_support::output_http_status(out).await,
+                404,
+                "{path}"
+            );
+        }
+
+        let ask = auth_msg("create", "/b/cloudstorage/shares", "alice");
+        let share = crate::blocks::files::cloud::handle_create_share(
+            &ctx,
+            &ask,
+            InputStream::from_bytes(br#"{"bucket":"assets","key":"new.txt"}"#.to_vec()),
+        )
+        .await;
+        assert_eq!(crate::test_support::output_http_status(share).await, 409);
+    }
+
     /// The owner can delete a file whose replacement never completed; its
     /// blobs, the failed upload's included, and its links go with it.
     #[tokio::test]
@@ -3302,9 +3377,9 @@ mod integration_tests {
         assert!(repo::shares::find_by_id(&ctx, &share_id).await.is_err());
     }
 
-    /// Replacements the sweep leaves do not use up what one sweep reclaims: an
-    /// abandoned first upload behind more of them than that is still swept,
-    /// and nothing else is.
+    /// Replacements the sweep leaves do not hide what it is for: an abandoned
+    /// first upload behind more of them than one read lists is still swept, and
+    /// nothing else is.
     #[tokio::test]
     async fn abandoned_replacements_do_not_shield_an_abandoned_first_upload() {
         let (ctx, storage) = ctx_with_storage_handle().await;
@@ -3313,7 +3388,9 @@ mod integration_tests {
             ctx.clone(),
             vec![("database.update_where_count", repo::objects::TABLE)],
         );
-        let kept: Vec<String> = (10..22).map(|n| format!("kept-{n}.txt")).collect();
+        let kept: Vec<String> = (0..=crate::blocks::files::quota::STALE_SWEEP_PAGE)
+            .map(|n| format!("kept-{n:03}.txt"))
+            .collect();
         for key in &kept {
             alice_uploads(&ctx, "assets", key).await;
             alice_uploads_as(&failing, "assets", key).await;

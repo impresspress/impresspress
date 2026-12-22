@@ -76,10 +76,8 @@ pub async fn get_user_usage(
 /// upload takes the next batch.
 const STALE_SWEEP_BATCH: usize = 10;
 
-/// How many of the user's stale reservations one sweep reads, oldest first, to
-/// find [`STALE_SWEEP_BATCH`] to reclaim. Larger, because the ones it leaves
-/// stay in the list, and would otherwise soon be all it reads.
-const STALE_SWEEP_READ: u32 = 100;
+/// How many of the user's stale reservations one read of the sweep lists.
+pub(super) const STALE_SWEEP_PAGE: u32 = 100;
 
 /// Delete the given user's first uploads that never completed: the
 /// `pending`-status object rows older than
@@ -102,6 +100,12 @@ const STALE_SWEEP_READ: u32 = 100;
 /// is deleted. The failed upload's own blob, if it was stored, is deleted
 /// then too.
 ///
+/// The rows it leaves stay among the stale ones, so the sweep reads on, oldest
+/// first, until it has [`STALE_SWEEP_BATCH`] to delete or has read them all:
+/// one more read for every [`STALE_SWEEP_PAGE`] rows left. That lasts as long
+/// as a replacement does not record what it replaced; one that did could be
+/// undone, and no such row would be left.
+///
 /// Either kind of row also holds the key until it is stale. `reserve_upload`
 /// cannot tell it from an upload still in flight, so an upload of that key is
 /// refused until the row passes the TTL — for the row's own uploader with
@@ -115,19 +119,36 @@ const STALE_SWEEP_READ: u32 = 100;
 /// over meanwhile keeps its own. A blob whose delete fails is logged and left.
 pub async fn sweep_stale_pending(ctx: &dyn Context, user_id: &str) {
     let cutoff = repo::objects::pending_reservation_cutoff();
-    let stale = match repo::objects::list_stale_pending(ctx, user_id, &cutoff, STALE_SWEEP_READ)
+    let mut abandoned = Vec::new();
+    let mut read = 0;
+    // Listed before anything is deleted, so the offset stays right.
+    while abandoned.len() < STALE_SWEEP_BATCH {
+        let page = match repo::objects::list_stale_pending(
+            ctx,
+            user_id,
+            &cutoff,
+            STALE_SWEEP_PAGE,
+            read,
+        )
         .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::warn!(error = %e, user_id = %user_id, "failed to list stale pending uploads");
-            return;
+        {
+            Ok(page) => page,
+            Err(e) => {
+                tracing::warn!(error = %e, user_id = %user_id, "failed to list stale pending uploads");
+                return;
+            }
+        };
+        let last = page.len() < STALE_SWEEP_PAGE as usize;
+        read += i64::from(STALE_SWEEP_PAGE);
+        abandoned.extend(
+            page.into_iter()
+                .filter(repo::objects::StoredRow::is_unfinished_first_upload),
+        );
+        if last {
+            break;
         }
-    };
-    let abandoned = stale
-        .into_iter()
-        .filter(repo::objects::StoredRow::is_unfinished_first_upload)
-        .take(STALE_SWEEP_BATCH);
+    }
+    abandoned.truncate(STALE_SWEEP_BATCH);
     for row in abandoned {
         match repo::objects::delete_if_unchanged(ctx, &row).await {
             Ok(true) => {

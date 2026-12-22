@@ -33,10 +33,26 @@ and serve the new version.
 Nor is an upload over a file that failed and could not be cleaned up. The
 sweep of abandoned uploads used to delete such a file, an hour later, with the
 version it still served. It now deletes only first uploads that never
-completed. A file whose replacement failed keeps serving its old version, and
-its links work, until it is uploaded again or deleted. Until then it counts
-towards the quota at the failed upload's size. If that next upload fails too,
-the old version can still be lost.
+completed.
+
+**Known limit: a replacement that failed and could not be undone.** Until the
+file is uploaded again or deleted:
+
+- it is served with its old bytes, and its links work and new ones can be made;
+- the file list and the object listing show the failed upload's size and date,
+  and the object listing its content type and the status `pending`;
+- `GET /b/storage/api/search` and the admin overview's file count and total size
+  (`GET /b/storage/admin/api/stats` too) leave it out;
+- it counts towards the quota of whoever started the failed upload, at that
+  upload's size;
+- while the next upload of it runs it answers 404, and if that upload fails as
+  well, the old version and the links can be lost.
+
+Undoing such a replacement is the next change to this block.
+
+A file can be shared as soon as it is stored, and while it is being replaced;
+sharing it during a replacement was refused with a 409. A first upload that has
+not completed is not a file yet: sharing it is still a 409, and opening it a 404.
 
 A link whose file exists, but whose bytes are missing or whose store is not
 answering, answers 503 and is kept, where it answered 404. A read that storage
@@ -45,10 +61,12 @@ refuses is a 403 or a 429.
 Migration `files/006_share_object_id` adds the column `object_id` to
 `impresspress__files__cloud_shares`, fills it in for the links whose file is
 still there, and deletes the rest: links whose file is gone, including those
-whose file was deleted and uploaded again under the same name. The migration
-cannot be undone, and an older release run against the migrated database makes
-links that open nothing once it is upgraded again. A link the migration deletes
-has to be created again.
+whose file was deleted and uploaded again under the same name, and links for
+which the stored dates cannot show that. That takes a readable `created_at` on
+both rows (RFC 3339, with an offset) and a file no newer than the link. The
+migration cannot be undone, and an older release run against the migrated
+database makes links that open nothing once it is upgraded again. A link the
+migration deletes has to be created again.
 
 ### Files: opening and downloading a file from the browser
 
@@ -76,6 +94,13 @@ An upload whose key ends in `/` or has an empty folder name (`a//b.txt`) is
 refused with a 400. An object already stored under a key that ends in `/` is
 still read and deleted through the API. One with an empty folder name can only
 be deleted: storage refuses to read such a path.
+
+### Sign-in: a return address that is a download
+
+Signing in from a download link saves the file, and the browser stays on the
+login page. After three seconds the page now says that the visitor is signed in
+and offers "Continue", to where a sign-in without a return address goes. The
+signup page does the same.
 
 ### Pages: which addresses answer JSON to a browser
 

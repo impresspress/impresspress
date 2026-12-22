@@ -243,7 +243,8 @@ impl Wanted<'_> {
 pub(in crate::blocks::files) enum Opened {
     /// The object's row and its bytes.
     File(Box<repo::objects::ObjectRow>, NativeStorageGetStream),
-    /// There is no such object.
+    /// There is no such object: no row, or one of a first upload that has not
+    /// completed, which holds none yet.
     Gone,
     /// The object exists and its bytes are not to be had for now: they are
     /// not where its row says, or the store is not answering. A fault on this
@@ -267,6 +268,9 @@ pub(in crate::blocks::files) async fn open(
         let Some(stored) = wanted.find(ctx).await? else {
             return Ok(Opened::Gone);
         };
+        if stored.is_unfinished_first_upload() {
+            return Ok(Opened::Gone);
+        }
         let blob_key = stored.blob_key();
         let row = stored.row;
         match store::get_stream(ctx, &row.bucket, &blob_key).await {

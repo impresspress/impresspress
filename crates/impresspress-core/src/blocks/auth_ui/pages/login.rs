@@ -5,7 +5,7 @@ use wafer_run::{context::Context, Message, OutputStream};
 
 use super::{
     api_post_script, login_script, oauth_button_script, oauth_provider_configured,
-    oauth_provider_icon, site_config,
+    oauth_provider_icon, signed_in_notice, signed_in_script, site_config,
 };
 use crate::{
     blocks::auth_ui::oauth,
@@ -100,21 +100,22 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
             html! {
                 div .auth-form {
                     h2 .auth-form__title { "Welcome back" }
-                    p .auth-form__subtitle { "Sign in to continue." }
+                    p .auth-form__subtitle data-until-signed-in { "Sign in to continue." }
 
                     (alert(AlertVariant::Error, "error", ""))
                     (alert(AlertVariant::Success, "info", ""))
+                    (signed_in_notice())
 
                     @if !oauth_providers.is_empty() {
-                        div .oauth-buttons {
+                        div .oauth-buttons data-until-signed-in {
                             @for provider in &oauth_providers {
                                 (oauth_button(provider.name, provider.label, oauth_provider_icon(provider.name)))
                             }
                         }
-                        div .auth-divider { "or" }
+                        div .auth-divider data-until-signed-in { "or" }
                     }
 
-                    form #form .login-form {
+                    form #form .login-form data-until-signed-in {
                         input type="hidden" #redirect value=(redirect);
 
                         div .form-group {
@@ -137,7 +138,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
                     }
 
                     @if allow_signup {
-                        div .signup-link {
+                        div .signup-link data-until-signed-in {
                             "Don't have an account? "
                             a href={"/b/auth/signup" (signup_redirect)} { "Sign up" }
                         }
@@ -145,6 +146,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
                 }
 
                 script { (PreEscaped(api_post_script())) }
+                script { (PreEscaped(signed_in_script())) }
                 script { (PreEscaped(login_script())) }
                 @if !oauth_providers.is_empty() {
                     script { (PreEscaped(oauth_button_script())) }

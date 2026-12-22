@@ -972,7 +972,7 @@ pub async fn delete_by_bucket_key(
     db::delete_by_filters_count(ctx, TABLE, bucket_key_filters(bucket, key)).await
 }
 
-/// Up to `limit` of `user_id`'s `pending`-status rows with `uploaded_at`
+/// Up to `limit` from `offset` of `user_id`'s `pending`-status rows with `uploaded_at`
 /// strictly before `cutoff` (an RFC 3339 timestamp, string-compared the same
 /// way the column is written), oldest first. Both kinds of `pending` row are
 /// among them ([`StoredRow::is_unfinished_first_upload`]);
@@ -982,6 +982,7 @@ pub async fn list_stale_pending(
     user_id: &str,
     cutoff: &str,
     limit: u32,
+    offset: i64,
 ) -> Result<Vec<StoredRow>, WaferError> {
     let filters = vec![
         Filter {
@@ -998,11 +999,15 @@ pub async fn list_stale_pending(
     ];
     let opts = ListOptions {
         filters,
-        sort: vec![SortField {
-            field: "uploaded_at".to_string(),
-            desc: false,
-        }],
+        // The id settles ties, so consecutive pages neither repeat nor skip.
+        sort: ["uploaded_at", "id"]
+            .map(|field| SortField {
+                field: field.to_string(),
+                desc: false,
+            })
+            .to_vec(),
         limit: Some(limit),
+        offset,
         skip_count: true,
         ..Default::default()
     };

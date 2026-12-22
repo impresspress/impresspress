@@ -13,7 +13,13 @@ pub mod signup;
 use maud::{html, Markup};
 use wafer_run::context::Context;
 
-use crate::{blocks::auth_ui::OAUTH_REDIRECT_URI_KEY, ui::SiteConfig};
+use crate::{
+    blocks::auth_ui::OAUTH_REDIRECT_URI_KEY,
+    ui::{
+        components::{alert, AlertVariant},
+        SiteConfig,
+    },
+};
 
 /// The auth pages' site config.
 ///
@@ -166,6 +172,32 @@ pub(crate) fn api_post_script() -> &'static str {
     include_str!("../assets/api_post.js")
 }
 
+/// JS with which a page leaves once it has signed the visitor in:
+/// `leaveSignedIn(d)`, with `d` the API's answer, navigates to the page's
+/// `#redirect`, or without one to `d.default_redirect`.
+///
+/// That address may be a download, and then the browser saves the file and the
+/// page stays. A script is not told so. If the page is still showing after
+/// `SIGNED_IN_NOTICE_DELAY_MS`, it puts [`signed_in_notice`] in the place of
+/// everything marked `data-until-signed-in`, with a link to go on by. It does
+/// not follow the link itself: an ordinary page that is slow to answer is
+/// still on its way, and the notice does not stop it.
+pub(super) fn signed_in_script() -> &'static str {
+    include_str!("../assets/signed_in.js")
+}
+
+/// The signed-in state [`signed_in_script`] reveals: a message in a live
+/// region, which the script fills so that it is announced, and the link on,
+/// which it focuses in place of the button that is gone.
+pub(super) fn signed_in_notice() -> Markup {
+    html! {
+        div #signed-in hidden {
+            (alert(AlertVariant::Success, "signed-in-message", ""))
+            a #signed-in-continue .login-button .auth-status__action href="/" { "Continue" }
+        }
+    }
+}
+
 /// JS that drives the login + forgot-password forms.
 ///
 /// On browser (wasm32) targets, the server runs inside a Service Worker and
@@ -178,7 +210,8 @@ pub(crate) fn api_post_script() -> &'static str {
 /// visibility must clear/set the `hidden` IDL property, not `style.display`
 /// — see the doc comment on `oauth_button_script`.
 ///
-/// Posts through [`api_post_script`]'s `apiPost`, which the page emits first.
+/// Posts through [`api_post_script`]'s `apiPost` and leaves through
+/// [`signed_in_script`]'s `leaveSignedIn`, which the page emits first.
 ///
 /// `handleForgot` answers every outcome the APP decided — sent, no such
 /// address, refused — with the same "if that email is registered" line, so
@@ -203,8 +236,7 @@ async function handleLogin(ev){
     // Service-worker synthetic responses don't persist Set-Cookie, so set the
     // auth cookie client-side from the response body.
     keepSession(d);
-    var redir=$('redirect').value||d.default_redirect||'/';
-    window.location.href=redir;
+    leaveSignedIn(d);
   }catch(ex){showErr(ex.message);btn.disabled=false;btn.textContent='Sign in'}
   return false;
 }
@@ -236,8 +268,7 @@ async function handleLogin(ev){
   $('error').hidden=true;$('info').hidden=true;
   try{
     var d=await apiPost('/b/auth/api/login',{email:$('email').value,password:$('password').value});
-    var redir=$('redirect').value||d.default_redirect||'/';
-    window.location.href=redir;
+    leaveSignedIn(d);
   }catch(ex){showErr(ex.message);btn.disabled=false;btn.textContent='Sign in'}
   return false;
 }
@@ -275,12 +306,12 @@ document.addEventListener('click',function(e){
 ///   "Back to Sign In" link is rewritten to carry `?email=` so the user
 ///   doesn't have to retype it once they've verified.
 /// - otherwise: the API already auto-logged the user in (tokens issued,
-///   cookie set) — navigate straight to the role-aware `default_redirect`
-///   the response computed, honoring an explicit `redirect` param first.
-///   This replaces the old unconditional bounce to `/b/auth/login`, which
-///   ignored the fact the user was already authenticated.
+///   cookie set) — [`signed_in_script`]'s `leaveSignedIn` goes to the
+///   explicit `redirect` param, or to the role-aware `default_redirect` the
+///   response computed.
 ///
-/// Posts through [`api_post_script`]'s `apiPost`, which the page emits first.
+/// Posts through [`api_post_script`]'s `apiPost`; the page emits both scripts
+/// first.
 pub(super) fn signup_script() -> &'static str {
     #[cfg(target_arch = "wasm32")]
     {
@@ -302,8 +333,7 @@ async function handleSignup(ev){
       $('success').hidden=false;
     }else{
       keepSession(d);
-      var redir=$('redirect').value||d.default_redirect||'/';
-      window.location.href=redir;
+      leaveSignedIn(d);
     }
   }catch(ex){showErr(ex.message);btn.disabled=false;btn.textContent='Create account'}
   return false;
@@ -330,8 +360,7 @@ async function handleSignup(ev){
       if(back){var qs='email='+encodeURIComponent(email);var r2=$('redirect').value;if(r2){qs+='&redirect='+encodeURIComponent(r2)}back.setAttribute('href','/b/auth/login?'+qs);}
       $('success').hidden=false;
     }else{
-      var redir=$('redirect').value||d.default_redirect||'/';
-      window.location.href=redir;
+      leaveSignedIn(d);
     }
   }catch(ex){showErr(ex.message);btn.disabled=false;btn.textContent='Create account'}
   return false;
@@ -390,6 +419,41 @@ mod tests {
                 "{script}"
             );
         }
+    }
+
+    /// Every form that signs the visitor in leaves by the one way that does not
+    /// strand them, and its page has what that way shows and what it replaces.
+    #[tokio::test]
+    async fn a_page_that_signs_in_can_say_so_when_it_does_not_leave() {
+        let ctx = TestContext::new()
+            .await
+            .running_as(crate::blocks::auth_ui::AUTH_UI_BLOCK_ID);
+        for script in [login_script(), signup_script()] {
+            assert!(script.contains("leaveSignedIn(d);"), "{script}");
+            assert!(!script.contains("location"), "{script}");
+        }
+        let msg = wafer_run::Message::new("http.request");
+        for out in [
+            login::handle(&ctx, &msg).await,
+            signup::handle(&ctx, &msg).await,
+        ] {
+            let html = crate::test_support::output_html(out).await;
+            assert!(html.contains(signed_in_script()), "{html}");
+            assert!(html.contains(&signed_in_notice().into_string()), "{html}");
+            assert!(
+                html.contains(r#"<form class="login-form" id="form" data-until-signed-in>"#),
+                "{html}"
+            );
+            assert!(
+                html.contains(r#"class="signup-link" data-until-signed-in"#)
+                    || html
+                        .contains(r#"class="signup-link" id="signin-link" data-until-signed-in"#),
+                "{html}"
+            );
+        }
+        let notice = signed_in_notice().into_string();
+        assert!(notice.contains(r#"role="status""#), "{notice}");
+        assert!(notice.contains(r#"id="signed-in" hidden"#), "{notice}");
     }
 
     /// The forgot-password link keeps its one answer for whatever the app

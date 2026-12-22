@@ -706,7 +706,8 @@ fn value_for(table: &Table, table_name: &str, column: &Column, backend: Backend)
     if t.contains("JSON") {
         return Value::from("{}");
     }
-    if t.contains("TIMESTAMP") || t.contains("DATE") {
+    // A TEXT `created_at` holds an instant too, and a migration may read it.
+    if t.contains("TIMESTAMP") || t.contains("DATE") || column.name == "created_at" {
         return Value::from("2026-01-01T00:00:00Z");
     }
     if t.contains("BYTEA") || t.contains("BLOB") {

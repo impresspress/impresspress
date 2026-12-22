@@ -3,7 +3,7 @@
 use maud::{html, PreEscaped};
 use wafer_run::{context::Context, Message, OutputStream};
 
-use super::{api_post_script, signup_script, site_config};
+use super::{api_post_script, signed_in_notice, signed_in_script, signup_script, site_config};
 use crate::{
     config_vars::ALLOW_SIGNUP_KEY,
     http::is_safe_local_redirect,
@@ -60,6 +60,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
             html! {
                 div .login-container {
                     (alert(AlertVariant::Error, "error", ""))
+                    (signed_in_notice())
 
                     div #success .auth-status hidden {
                         div .auth-status__icon .auth-status__icon--success aria-hidden="true" { (ui::icons::check()) }
@@ -70,7 +71,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
                         }
                     }
 
-                    form #form .login-form {
+                    form #form .login-form data-until-signed-in {
                         input type="hidden" #redirect value=(redirect);
 
                         div .form-group {
@@ -86,13 +87,14 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
                         button .login-button type="submit" #btn { "Create account" }
                     }
 
-                    div #signin-link .signup-link {
+                    div #signin-link .signup-link data-until-signed-in {
                         "Already have an account? "
                         a href={"/b/auth/login" (redirect_qs)} { "Sign in" }
                     }
                 }
 
                 script { (PreEscaped(api_post_script())) }
+                script { (PreEscaped(signed_in_script())) }
                 script { (PreEscaped(signup_script())) }
             },
         ),

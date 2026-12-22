@@ -2323,11 +2323,21 @@ jobs:
       # `blocks/files/migrations` asserts them on SQLite. 006 already ran above
       # against an empty table.
       - name: Migration files/006 binds each share to its file
+        env:
+          CASES: crates/impresspress-core/src/blocks/files/migrations/006_share_object_id.cases.tsv
         run: |
-          psql --set ON_ERROR_STOP=1 --command "INSERT INTO impresspress__files__objects (id, bucket, key, created_at, updated_at) VALUES ('o_kept', 'bound', 'kept', '2026-05-01T10:00:00.123456789+00:00', '2026-05-01T10:00:00.123456789+00:00'), ('o_reuploaded', 'bound', 'reuploaded', '2026-05-02T10:00:00.5+00:00', '2026-05-02T10:00:00.5+00:00'), ('o_undated_file', 'bound', 'undated-file', 'soon', 'soon'), ('o_undated_share', 'bound', 'undated-share', '2026-05-02T10:00:00+00:00', '2026-05-02T10:00:00+00:00')"
-          psql --set ON_ERROR_STOP=1 --command "INSERT INTO impresspress__files__cloud_shares (id, token, bucket, key, created_at, updated_at) SELECT 's_' || key, 'tok_' || key, 'bound', key, at, at FROM (VALUES ('kept', '2026-05-02T10:00:00+00:00'), ('reuploaded', '2026-05-02T10:00:00+00:00'), ('undated-file', '2026-05-02T10:00:00+00:00'), ('undated-share', 'soon'), ('undated-deleted', 'soon'), ('deleted', '2026-05-02T10:00:00+00:00')) AS seeded (key, at)"
+          psql --set ON_ERROR_STOP=1 --command "CREATE TABLE files_006_cases (name TEXT PRIMARY KEY, object TEXT, share TEXT, outcome TEXT NOT NULL CHECK (outcome IN ('bound', 'removed')))"
+          grep -v '^#' "${CASES}" | psql --set ON_ERROR_STOP=1 --command "\copy files_006_cases FROM pstdin"
+          test "$(psql --tuples-only --no-align --command "SELECT count(*) FROM files_006_cases")" -eq "$(grep -vc '^#' "${CASES}")"
+          for table in objects cloud_shares; do
+            psql --set ON_ERROR_STOP=1 --command "ALTER TABLE impresspress__files__${table} ALTER COLUMN created_at DROP NOT NULL"
+          done
+          psql --set ON_ERROR_STOP=1 --command "INSERT INTO impresspress__files__objects (id, bucket, key, created_at, updated_at) SELECT name, 'cases', name, object, '' FROM files_006_cases"
+          psql --set ON_ERROR_STOP=1 --command "INSERT INTO impresspress__files__cloud_shares (id, token, bucket, key, created_at, updated_at) SELECT name, 'tok_' || name, 'cases', name, share, '' FROM files_006_cases UNION ALL VALUES ('no-file', 'tok_no-file', 'cases', 'no-file', '2026-05-02T10:00:00Z', '')"
           psql --set ON_ERROR_STOP=1 --file crates/impresspress-core/src/blocks/files/migrations/006_share_object_id.postgres.sql
-          test "$(psql --tuples-only --no-align --command "SELECT string_agg(key || '=' || object_id, ',' ORDER BY key COLLATE \"C\") FROM impresspress__files__cloud_shares WHERE bucket = 'bound'")" = "kept=o_kept,undated-file=o_undated_file,undated-share=o_undated_share"
+          psql --set ON_ERROR_STOP=1 --command "SELECT c.*, s.object_id FROM files_006_cases c LEFT JOIN impresspress__files__cloud_shares s ON s.id = c.name WHERE s.object_id IS DISTINCT FROM CASE c.outcome WHEN 'bound' THEN c.name END"
+          test "$(psql --tuples-only --no-align --command "SELECT string_agg(id, ',' ORDER BY id COLLATE \"C\") FROM impresspress__files__cloud_shares WHERE bucket = 'cases' AND object_id = id")" = "$(psql --tuples-only --no-align --command "SELECT string_agg(name, ',' ORDER BY name COLLATE \"C\") FROM files_006_cases WHERE outcome = 'bound'")"
+          test "$(psql --tuples-only --no-align --command "SELECT count(*) FROM impresspress__files__cloud_shares WHERE bucket = 'cases'")" -eq "$(grep -c 'bound$' "${CASES}")"
 
       # Auth 015 respells readable UTC API-key expiries and revokes the keys
       # whose expiry `repo::parse_iso` cannot read. The line between the two

@@ -11,12 +11,17 @@ UPDATE impresspress__files__cloud_shares
         SELECT stored.id FROM impresspress__files__objects AS stored
         WHERE stored.bucket = impresspress__files__cloud_shares.bucket
           AND stored.key = impresspress__files__cloud_shares.key
-          AND NOT CASE
-                WHEN stored.created_at ~ '^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}'
-                 AND impresspress__files__cloud_shares.created_at
-                        ~ '^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}'
+          AND CASE
+                WHEN stored.created_at ~ '^[12][0-9]{3}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]+)?(Z|[-+](0[0-9]|1[0-4]):[0-5][0-9])$'
+                 AND substr(stored.created_at, 6, 5) !~ '^((0[469]|11)-31|02-3)'
+                 AND (substr(stored.created_at, 6, 5) <> '02-29'
+                      OR substr(stored.created_at, 1, 4) ~ '^([0-9]{2}(0[48]|[2468][048]|[13579][26])|([2468][048]|[13579][26])00)$')
+                 AND impresspress__files__cloud_shares.created_at ~ '^[12][0-9]{3}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]+)?(Z|[-+](0[0-9]|1[0-4]):[0-5][0-9])$'
+                 AND substr(impresspress__files__cloud_shares.created_at, 6, 5) !~ '^((0[469]|11)-31|02-3)'
+                 AND (substr(impresspress__files__cloud_shares.created_at, 6, 5) <> '02-29'
+                      OR substr(impresspress__files__cloud_shares.created_at, 1, 4) ~ '^([0-9]{2}(0[48]|[2468][048]|[13579][26])|([2468][048]|[13579][26])00)$')
                 THEN stored.created_at::timestamptz
-                        > impresspress__files__cloud_shares.created_at::timestamptz
+                        <= impresspress__files__cloud_shares.created_at::timestamptz
                 ELSE FALSE
               END
     );

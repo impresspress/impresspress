@@ -11,8 +11,8 @@ use wafer_run::{context::Context, ErrorCode, InputStream, Message, OutputStream,
 
 use super::{
     contracts::{
-        AccessLogView, DeletedResponse, ObjectStatus, QuotaResponse, QuotaView, RecordListView,
-        RecordView, ShareCreatedResponse, ShareView,
+        AccessLogView, DeletedResponse, QuotaResponse, QuotaView, RecordListView, RecordView,
+        ShareCreatedResponse, ShareView,
     },
     repo,
 };
@@ -157,19 +157,17 @@ pub(super) async fn handle_create_share(
         return refusal;
     }
 
-    // Only a stored object is shareable, and the object's row is what says
+    // A row can be shared when it holds an object, and the row is what says
     // so: `(bucket, key)` is UNIQUE, so this is one indexed read, where
     // asking the object store would fetch the whole file to learn that it
-    // exists. A `Pending` row is an upload in flight — a first upload or a
-    // replacement — so which bytes a link would serve is not settled yet: a
-    // 409 to retry once it finishes.
-    let object = match repo::objects::find_by_bucket_key(ctx, &body.bucket, &body.key).await {
-        Ok(Some(object)) => match object.status {
-            ObjectStatus::Complete => object,
-            ObjectStatus::Pending => {
-                return err_conflict("File upload still in progress; retry once it finishes")
-            }
-        },
+    // exists. That is every row but a first upload that has not completed: a
+    // 409 to retry once it finishes. A file being replaced is served all the
+    // while and keeps its row, so a link to it has nothing to wait for.
+    let object = match repo::objects::find_stored(ctx, &body.bucket, &body.key).await {
+        Ok(Some(stored)) if stored.is_unfinished_first_upload() => {
+            return err_conflict("File upload still in progress; retry once it finishes")
+        }
+        Ok(Some(stored)) => stored.row,
         Ok(None) => return err_not_found("File not found"),
         Err(e) => return crud::db_error_internal(e, "Object lookup failed"),
     };

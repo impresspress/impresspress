@@ -10,11 +10,19 @@ UPDATE impresspress__files__cloud_shares
         SELECT stored.id FROM impresspress__files__objects AS stored
         WHERE stored.bucket = impresspress__files__cloud_shares.bucket
           AND stored.key = impresspress__files__cloud_shares.key
-          AND COALESCE(
-                julianday(stored.created_at)
-                    > julianday(impresspress__files__cloud_shares.created_at),
-                0
-              ) = 0
+          AND substr(stored.created_at, 1, 19) GLOB
+              '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+          AND date(substr(stored.created_at, 1, 10)) = substr(stored.created_at, 1, 10)
+          AND (stored.created_at GLOB '*Z'
+               OR stored.created_at GLOB '*[-+][0-9][0-9]:[0-9][0-9]')
+          AND substr(impresspress__files__cloud_shares.created_at, 1, 19) GLOB
+              '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+          AND date(substr(impresspress__files__cloud_shares.created_at, 1, 10))
+              = substr(impresspress__files__cloud_shares.created_at, 1, 10)
+          AND (impresspress__files__cloud_shares.created_at GLOB '*Z'
+               OR impresspress__files__cloud_shares.created_at GLOB '*[-+][0-9][0-9]:[0-9][0-9]')
+          AND julianday(stored.created_at)
+              <= julianday(impresspress__files__cloud_shares.created_at)
     );
 
 DELETE FROM impresspress__files__cloud_shares WHERE object_id IS NULL;

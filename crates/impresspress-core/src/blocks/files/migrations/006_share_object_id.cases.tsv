@@ -1,0 +1,44 @@
+# What `006_share_object_id` does to a share, by the `created_at` of the object
+# that has its bucket and key and its own: `bound` to that object, or
+# `removed`. Tab-separated: case, object, share, outcome; `\N` is NULL.
+# Both dialects are held to every row: SQLite by `share_object_id_tests`,
+# PostgreSQL by the "Migration files/006" step of `ci-shared.yml`.
+before	2026-05-01T10:00:00.123456789+00:00	2026-05-02T10:00:00+00:00	bound
+same-instant	2026-05-02T10:00:00Z	2026-05-02T10:00:00+00:00	bound
+same-instant-fraction	2026-05-02T10:00:00+00:00	2026-05-02T10:00:00.000Z	bound
+share-half-second-later	2026-05-02T10:00:00Z	2026-05-02T10:00:00.5+00:00	bound
+before-in-another-offset	2026-05-02T19:00:00+09:00	2026-05-02T10:00:01Z	bound
+leap-day	2024-02-29T10:00:00Z	2026-05-02T10:00:00Z	bound
+object-half-second-later	2026-05-02T10:00:00.5+00:00	2026-05-02T10:00:00Z	removed
+object-later	2026-05-03T10:00:00Z	2026-05-02T10:00:00+00:00	removed
+object-later-in-another-offset	2026-05-02T08:00:00-05:00	2026-05-02T10:00:00Z	removed
+object-null	\N	2026-05-02T10:00:00Z	removed
+share-null	2026-05-01T10:00:00Z	\N	removed
+object-empty		2026-05-02T10:00:00Z	removed
+share-empty	2026-05-01T10:00:00Z		removed
+object-word	soon	2026-05-02T10:00:00Z	removed
+share-word	2026-05-01T10:00:00Z	soon	removed
+object-number	5	2026-05-02T10:00:00Z	removed
+share-number	2026-05-01T10:00:00Z	9999999	removed
+object-now	now	2026-05-02T10:00:00Z	removed
+share-now	2026-05-01T10:00:00Z	now	removed
+object-date-only	2026-05-01	2026-05-02T10:00:00Z	removed
+share-date-only	2026-05-01T10:00:00Z	2026-05-01	removed
+object-no-offset	2026-05-01T10:00:00	2026-05-02T10:00:00Z	removed
+share-no-offset	2026-05-01T10:00:00Z	2026-05-01T10:00:00	removed
+object-no-such-month	2026-13-01T10:00:00Z	2026-05-02T10:00:00Z	removed
+share-no-such-month	2026-05-01T10:00:00Z	2026-13-01T10:00:00Z	removed
+object-no-such-day	2026-02-31T10:00:00Z	2026-05-02T10:00:00Z	removed
+share-no-such-day	2026-05-01T10:00:00Z	2026-02-31T10:00:00Z	removed
+object-no-such-leap-day	2026-02-29T10:00:00Z	2026-05-02T10:00:00Z	removed
+share-no-such-leap-day	2026-05-01T10:00:00Z	2026-02-29T10:00:00Z	removed
+object-no-such-hour	2026-05-01T25:00:00Z	2026-05-02T10:00:00Z	removed
+share-no-such-hour	2026-05-01T10:00:00Z	2026-05-01T25:00:00Z	removed
+object-no-such-second	2026-05-01T10:00:99Z	2026-05-02T10:00:00Z	removed
+share-no-such-second	2026-05-01T10:00:00Z	2026-05-01T10:00:99Z	removed
+object-no-such-offset	2026-05-01T10:00:00+99:00	2026-05-02T10:00:00Z	removed
+share-no-such-offset	2026-05-01T10:00:00Z	2026-05-01T10:00:00+99:00	removed
+object-junk-after	2026-05-01T10:00:00Zjunk	2026-05-02T10:00:00Z	removed
+share-junk-after	2026-05-01T10:00:00Z	2026-05-01T10:00:00Zjunk	removed
+object-junk-before-offset	2026-05-01T10:00:00junkZ	2026-05-02T10:00:00Z	removed
+share-junk-before-offset	2026-05-01T10:00:00Z	2026-05-01T10:00:00junkZ	removed
