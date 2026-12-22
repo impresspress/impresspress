@@ -13,7 +13,7 @@ import { answerConfirm } from './fixtures/confirm';
  * prove that lands where a person sees it: under the field, announced, with
  * the field marked invalid, the modal still open, and no toast instead.
  *
- * The edit case stores one override and removes it again, and the refusals
+ * The edit cases store one override each and remove it again, and the refusals
  * are requests the admin dashboard counts — so this is part of `e2e:writes`,
  * which CI runs on its own server, not the one the visual baselines are
  * taken on.
@@ -198,5 +198,57 @@ test.describe('admin variables', () => {
     await expect(page.locator('#edit-value')).toHaveAttribute('aria-invalid', 'true');
     await expect(dialog).toBeVisible();
     await expect(page.locator('#toast-container .toast')).toHaveCount(0);
+  });
+
+  test('a shown value cleared with Sensitive ticked is still a clear after the refusal', async ({
+    page,
+  }) => {
+    const key = 'IMPRESSPRESS__EMAIL__MAILGUN_DOMAIN';
+    await loginAsAdmin(page);
+    await page.goto('/b/admin/settings/variables?search=MAILGUN_DOMAIN', {
+      waitUntil: 'networkidle',
+    });
+    const edit = page.getByRole('button', { name: `Edit ${key}`, exact: true });
+    const row = page.locator('tr').filter({ has: edit });
+    const dialog = page.locator('dialog#edit-var');
+    const value = page.locator('#edit-value');
+    const sensitive = dialog.getByRole('checkbox', { name: /^Sensitive/ });
+    const save = dialog.getByRole('button', { name: 'Save' });
+
+    await edit.click();
+    await value.fill('e2e.example.com');
+    await save.click();
+    await expect(dialog).toBeHidden();
+    await expect(row).toContainText('e2e.example.com');
+
+    await edit.click();
+    await expect(value).toHaveValue('e2e.example.com');
+    await value.fill('');
+    await sensitive.check();
+    // Refused as sent, and again when the redrawn form is sent unchanged.
+    for (let i = 0; i < 2; i++) {
+      const refused = page.waitForResponse((r) => r.request().method() === 'PUT');
+      await save.click();
+      await refused;
+      await expect(page.locator('#edit-value-error')).toContainText('cannot be empty');
+      await expect(value).toBeFocused();
+      await expect(value).toHaveValue('');
+      await expect(sensitive).toBeChecked();
+      await expect(dialog).not.toContainText('keep the stored value');
+    }
+
+    await sensitive.uncheck();
+    await save.click();
+    await expect(dialog).toBeHidden();
+    await expect(row).toContainText('(not set)');
+
+    await page.getByRole('button', { name: `Remove the stored value of ${key}` }).click();
+    await answerConfirm(
+      page,
+      'Remove value',
+      'confirm',
+      `Remove the stored value of ${key}? It goes back to its default.`,
+    );
+    await expect(row).toContainText('(not set)');
   });
 });

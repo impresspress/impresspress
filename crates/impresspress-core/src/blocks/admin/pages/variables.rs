@@ -212,8 +212,9 @@ fn create_variable_form(form: &CreateVarForm<'_>) -> Markup {
     let value_error = error_for(ops::VariableField::Value);
     // The form opens with a plain field: Sensitive is on before anything is
     // typed. Once a refused submission says the value is a secret, the field
-    // comes back masked and blank ([`value_is_masked`]).
-    let masked = form.error.is_some() && value_is_masked(form.key, None, form.sensitive);
+    // comes back masked and blank (SEC-060). Nothing is stored for a blank to
+    // keep, so sent back as drawn it is still an empty value.
+    let masked = form.error.is_some() && (form.sensitive || ops::is_sensitive_key(form.key, 0));
     let value_dropped = masked && !form.value.is_empty();
     let value_describedby = match (value_dropped, value_error.is_some()) {
         (true, true) => Some("var-value-hint var-value-error"),
@@ -572,20 +573,6 @@ impl KnownVar {
             effective_sensitive_flag(stored, self.declared.as_ref()),
         )
     }
-}
-
-/// SEC-060, for a value in a form: whether the variable is masked, or would be
-/// once saved as submitted. True when `sensitive` (the form's own control) is
-/// on, when the key itself requires it, and when `var`, the variable being
-/// edited, is masked already.
-///
-/// Such a value is never written into the page, stored or just typed: a
-/// `type="password"` input masks the glyphs, not the bytes, so it would be
-/// plain in page source and in the response body. Both forms draw their Value
-/// field from this answer. It says nothing about how a submission is read:
-/// see [`BLANK_VALUE_KEEPS`].
-fn value_is_masked(key: &str, var: Option<&KnownVar>, sensitive: bool) -> bool {
-    sensitive || var.map_or_else(|| ops::is_sensitive_key(key, 0), |var| var.is_masked(key))
 }
 
 /// Build and render one row for a declared [`ConfigVar`] (the shared + per-block
@@ -1161,18 +1148,38 @@ pub async fn handle_edit_variable_form(ctx: &dyn Context, msg: &Message) -> Outp
 struct EditVarForm<'a> {
     key: &'a str,
     var: &'a KnownVar,
-    /// The stored or submitted value. [`edit_variable_form`] writes it into
-    /// the page only when [`value_is_masked`] says it may.
+    /// The stored or submitted value, in the page unless
+    /// [`Self::withholds_value`].
     value: &'a str,
     description: &'a str,
+    /// The Sensitive box: as stored, or as submitted. How Value is drawn is
+    /// [`Self::withholds_value`]'s to say, not this.
     sensitive: bool,
     /// Why the value was refused.
     error: Option<&'a str>,
 }
 
+impl EditVarForm<'_> {
+    /// Whether Value is drawn masked and blank instead of holding `value`.
+    ///
+    /// A refused form comes back as it was sent, plus the sentence. All it may
+    /// leave out is a value SEC-060 keeps out of the page, because a
+    /// `type="password"` input masks the glyphs and not the bytes: any value of
+    /// a variable that is masked already, and one TYPED into a plain variable
+    /// that the same save makes sensitive. An empty value has nothing to hide,
+    /// so a plain variable's cleared field comes back cleared, whatever the
+    /// Sensitive box says; drawn as withheld, it would turn the clear into
+    /// "keep the stored value".
+    fn withholds_value(&self) -> bool {
+        self.var.is_masked(self.key) || (self.sensitive && !self.value.is_empty())
+    }
+}
+
 /// The hidden field by which the Edit variable form says that it drew Value
-/// blank without that being the variable's value, so that Value sent back empty
-/// means it was not touched. [`handle_update_variable`] reads it by presence.
+/// blank without that being the value it stands for: a value is withheld
+/// ([`EditVarForm::withholds_value`]), or none is stored. Value sent back empty
+/// then means it was not touched. [`handle_update_variable`] reads it by
+/// presence.
 const BLANK_VALUE_KEEPS: &str = "value_blank_keeps";
 
 /// The Edit variable form, inside the modal [`handle_edit_variable_form`]
@@ -1182,10 +1189,8 @@ fn edit_variable_form(form: &EditVarForm<'_>) -> Markup {
     let key = form.key;
     let var = form.var;
     let is_set = !var.stored_value().is_empty();
-    let masked = value_is_masked(key, Some(var), form.sensitive);
-    // A masked field is blank whatever is stored, and with no stored row there
-    // is no value to show.
-    let blank_keeps = masked || var.stored.is_none();
+    let withheld = form.withholds_value();
+    let blank_keeps = withheld || var.stored.is_none();
     let key_hint = var.declared.is_some() && !form.description.is_empty();
     let warning = var.warning();
     let default_note = var
@@ -1229,9 +1234,8 @@ fn edit_variable_form(form: &EditVarForm<'_>) -> Markup {
                 @if blank_keeps {
                     input type="hidden" name=(BLANK_VALUE_KEEPS) value="1";
                 }
-                @if masked {
-                    // Always blank, on open and after a refused save; the
-                    // placeholder says whether a value is stored.
+                @if withheld {
+                    // The placeholder says whether a value is stored.
                     (components::SecretInput {
                         id: "edit-value",
                         name: "value",
@@ -1365,8 +1369,10 @@ pub async fn handle_update_variable(
     //
     // The edit form says so itself, with [`BLANK_VALUE_KEEPS`]: only the form
     // knows how it drew the field, and the Sensitive box can be toggled after
-    // that. The field is the client's to send, and honouring it is safe: all
-    // it can do is stop this request from writing an empty value.
+    // that. A cleared plain field is redrawn without it, so a refused clear
+    // stays a clear when it is sent again. The field is the client's to send,
+    // and honouring it is safe: all it can do is stop this request from writing
+    // an empty value.
     //
     // Without it, the variable as it stands decides, never the submitted flag:
     //   * masked (the stored flag, or the key itself): left alone. Its reader
@@ -1396,9 +1402,8 @@ pub async fn handle_update_variable(
     };
     if let Err(refusal) = ops::update_variable(ctx, msg, var_key, update).await {
         // From the modal, a refused value is the form again with the sentence
-        // under Value and the control as it was submitted. The form keeps the
-        // typed value only for a variable that is not masked and was not
-        // submitted as sensitive ([`value_is_masked`]). Anything else gets the
+        // under Value, otherwise as it was sent but for a value it must
+        // withhold ([`EditVarForm::withholds_value`]). Anything else gets the
         // status the JSON API answers.
         return match refusal.field_error() {
             Some((ops::VariableField::Value, message)) if ui::is_htmx(msg) => {
@@ -3329,10 +3334,12 @@ mod unset_variable_tests {
         );
     }
 
-    /// SEC-060 goes by what is being submitted: a plain variable's value sent
+    /// SEC-060 goes by what is being submitted: a plain variable's value typed
     /// with Sensitive ticked is a secret already, so the refusal draws the
     /// masked field, blank, with the box still ticked. Sending that form back
-    /// as drawn keeps the stored value, as its hint says.
+    /// as drawn keeps the stored value, as its hint says: the blank stands for
+    /// the value withheld, where a field that was sent empty comes back as the
+    /// clear it is (`clearing_a_shown_value_stores_it_empty`).
     #[tokio::test]
     async fn a_refused_value_submitted_as_sensitive_is_not_in_the_response() {
         let ctx = full_ctx().await;
@@ -3403,33 +3410,79 @@ mod unset_variable_tests {
 
     /// Clearing a field that showed its value is a clear. With Sensitive
     /// ticked in the same save it is refused, since it would leave a secret
-    /// holding nothing, and the stored variable is untouched. The redraw is
-    /// masked, so sending that back blank keeps the value and flags it.
+    /// holding nothing, and it is still a clear in the form that comes back:
+    /// refused again as it is, stored once Sensitive is unticked, and replaced
+    /// by a typed value.
     #[tokio::test]
     async fn clearing_a_shown_value_stores_it_empty() {
         let ctx = full_ctx().await;
         const KEY: &str = fixture_keys::SITE_MOTTO;
         ctx.store_variable(KEY, "foo", false).await;
-        let mut fields = serialize_form(&edit_form(&ctx, KEY).await);
-        assert_eq!(fields["value"], "foo");
-        fields.insert("value".to_string(), String::new());
-        fields.insert("sensitive".to_string(), "1".to_string());
-        let html = output_html(send(&ctx, KEY, &fields).await).await;
-        assert!(
-            html.contains("A sensitive variable cannot be empty"),
-            "{html}"
-        );
-        assert_eq!(stored(&ctx, KEY).await, Some(("foo".to_string(), false)));
+        let mut sent = serialize_form(&edit_form(&ctx, KEY).await);
+        assert_eq!(sent["value"], "foo");
+        sent.insert("value".to_string(), String::new());
+        sent.insert("sensitive".to_string(), "1".to_string());
+        for _ in 0..2 {
+            let html = output_html(send(&ctx, KEY, &sent).await).await;
+            assert!(
+                html.contains("A sensitive variable cannot be empty"),
+                "{html}"
+            );
+            assert!(!html.contains("keep the stored value"), "{html}");
+            assert!(!html.contains("(set)"), "{html}");
+            assert_eq!(serialize_form(&html), sent, "the form as it was sent");
+            assert_eq!(stored(&ctx, KEY).await, Some(("foo".to_string(), false)));
+        }
 
-        let mut again = serialize_form(&html);
-        output_html(send(&ctx, KEY, &again).await).await;
-        assert_eq!(stored(&ctx, KEY).await, Some(("foo".to_string(), true)));
-        again.insert("sensitive".to_string(), "0".to_string());
-        output_html(send(&ctx, KEY, &again).await).await;
+        for (field, typed, now) in [
+            ("sensitive", "0", (String::new(), false)),
+            ("value", "bar", ("bar".to_string(), true)),
+        ] {
+            let ctx = full_ctx().await;
+            ctx.store_variable(KEY, "foo", false).await;
+            let mut fields = sent.clone();
+            fields.insert(field.to_string(), typed.to_string());
+            output_html(send(&ctx, KEY, &fields).await).await;
+            assert_eq!(stored(&ctx, KEY).await, Some(now));
+        }
+    }
 
-        fields.insert("sensitive".to_string(), "0".to_string());
-        output_html(send(&ctx, KEY, &fields).await).await;
-        assert_eq!(stored(&ctx, KEY).await, Some((String::new(), false)));
+    /// The marker, the placeholder and the hint are drawn together, and only
+    /// when the form withholds a value.
+    #[tokio::test]
+    async fn a_refused_form_says_blank_keeps_only_when_it_withholds_a_value() {
+        const KEY: &str = fixture_keys::WEBHOOK_URL;
+        const STORED: &str = "https://hooks.example/old";
+        for (stored_flag, value, withheld) in [
+            (false, "", false),
+            (false, "http://x", true),
+            (true, "http://x", true),
+        ] {
+            let ctx = full_ctx().await;
+            ctx.store_variable(KEY, STORED, stored_flag).await;
+            let mut fields = serialize_form(&edit_form(&ctx, KEY).await);
+            fields.insert("value".to_string(), value.to_string());
+            fields.insert("sensitive".to_string(), "1".to_string());
+            let html = output_html(send(&ctx, KEY, &fields).await).await;
+            let case = format!("stored {stored_flag}, sent {value:?}: {html}");
+            assert!(html.contains(r#"id="edit-value-error""#), "{case}");
+            assert_eq!(html.contains(BLANK_VALUE_KEEPS), withheld, "{case}");
+            assert_eq!(
+                html.contains(r#"placeholder="******** (set)""#),
+                withheld,
+                "{case}"
+            );
+            assert_eq!(html.contains("keep the stored value"), withheld, "{case}");
+            assert_eq!(
+                html.contains(r#"type="text" name="value" value="""#),
+                !withheld,
+                "{case}"
+            );
+            assert!(
+                html.contains(r#"type="checkbox" name="sensitive" value="1" checked"#),
+                "{case}"
+            );
+        }
     }
 
     /// A variable holding nothing cannot be marked sensitive without a value,
