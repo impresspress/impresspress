@@ -18,7 +18,7 @@
                     "type": "array"
                   },
                   "query": {
-                    "description": "One read-only statement: `SELECT`, `WITH`, `EXPLAIN` or a whitelisted\n`PRAGMA`. Anything else, more than one statement, or a statement that\nnames a table holding credentials is refused.",
+                    "description": "One read-only statement of at most 100 KB (100,000 bytes): `SELECT`,\n`WITH`, an `EXPLAIN` of either, or a whitelisted `PRAGMA`. Anything\nelse, more than one statement, or a statement that names a table\nholding credentials is refused.",
                     "type": "string"
                   }
                 },
