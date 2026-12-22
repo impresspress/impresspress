@@ -502,6 +502,26 @@ pub async fn set_state_for_test(
     DocumentRow::from_record(&db::update(ctx, TABLE, id, data).await?)
 }
 
+/// Remove the draft `row`, as it was read: `false`, having removed nothing,
+/// when the row is no longer that draft — published meanwhile, or saved with
+/// another text (every save stamps `updated_at`).
+pub async fn delete_draft(ctx: &dyn Context, row: &DocumentRow) -> Result<bool, WaferError> {
+    let as_read = vec![
+        filter("id", FilterOp::Equal, serde_json::json!(row.id)),
+        filter(
+            "status",
+            FilterOp::Equal,
+            serde_json::json!(DocumentStatus::Draft),
+        ),
+        filter(
+            "updated_at",
+            FilterOp::Equal,
+            serde_json::json!(row.updated_at),
+        ),
+    ];
+    Ok(db::delete_by_filters_count(ctx, TABLE, as_read).await? > 0)
+}
+
 /// Remove a document. A missing row surfaces as the client's `NotFound`.
 pub async fn delete(ctx: &dyn Context, id: &str) -> Result<(), WaferError> {
     db::delete(ctx, TABLE, id).await

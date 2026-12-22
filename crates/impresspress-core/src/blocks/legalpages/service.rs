@@ -12,11 +12,17 @@
 //! *only* way a document's `status` or `version` changes: the repo writes both
 //! from one function, [`documents::publish`], and this file is its sole
 //! caller.
+//!
+//! What a draft is, kept by every write here: **a draft holds a difference
+//! from the live text**. A text the live version already shows
+//! ([`already_shows`]) is neither saved as a draft nor published, and a draft
+//! found to show it is removed. A type with nothing live has nothing to
+//! differ from, so its drafts all stand.
 
 use wafer_run::{context::Context, WaferError};
 
 use super::{
-    contracts::{DocumentStatus, DocumentType},
+    contracts::{DocumentStatus, DocumentType, SaveOutcome},
     repo::documents::{self, DocumentRow, NewDraft, PublishOutcome, PublishSource},
 };
 
@@ -26,7 +32,8 @@ pub(super) struct PublishRequest<'a> {
     /// Which document this publishes: the type a new row is created as, and
     /// the type an existing `doc_id` must be.
     pub doc_type: DocumentType,
-    /// Existing document to publish; empty string = create a new one.
+    /// Existing document to publish; empty string = create a new one, as is
+    /// an id whose row is gone when the request brings the whole text.
     pub doc_id: &'a str,
     /// New title from the editor; `None` keeps the stored value
     /// (JSON API publish path).
@@ -96,7 +103,51 @@ fn already_shows(live: &DocumentRow, title: &str, content: &str) -> bool {
     live.title.trim() == title.trim() && lines(&live.content).eq(lines(content))
 }
 
-/// Why a draft was not saved.
+/// What a save did. Each variant holds the row the text is in afterwards.
+#[derive(Debug)]
+pub(super) enum Saved {
+    /// The draft now holding the text.
+    Draft(DocumentRow),
+    /// The live version, which already shows the text. Nothing was written.
+    Unchanged(DocumentRow),
+    /// The live version, which already shows the text; the draft that was
+    /// saved over held nothing else and is removed.
+    DraftRemoved(DocumentRow),
+}
+
+impl Saved {
+    /// The row that holds the text.
+    pub(super) const fn row(&self) -> &DocumentRow {
+        match self {
+            Self::Draft(row) | Self::Unchanged(row) | Self::DraftRemoved(row) => row,
+        }
+    }
+
+    pub(super) const fn outcome(&self) -> SaveOutcome {
+        match self {
+            Self::Draft(_) => SaveOutcome::DraftSaved,
+            Self::Unchanged(_) => SaveOutcome::Unchanged,
+            Self::DraftRemoved(_) => SaveOutcome::DraftRemoved,
+        }
+    }
+
+    /// The sentence the editor shows.
+    pub(super) fn message(&self) -> String {
+        match self {
+            Self::Draft(_) => "Draft saved".to_string(),
+            Self::Unchanged(live) => format!(
+                "No changes to save: this is the text live as v{}.",
+                live.version
+            ),
+            Self::DraftRemoved(live) => format!(
+                "This is the text already live as v{}, so the draft was removed.",
+                live.version
+            ),
+        }
+    }
+}
+
+/// Why a save was refused or failed.
 #[derive(Debug)]
 pub(super) enum SaveError {
     /// The text has a blank title or content.
@@ -129,11 +180,16 @@ pub(super) enum PublishError {
     /// The draft was published by someone else between the read and the
     /// write; reloading shows what is live now.
     AlreadyPublished,
-    /// The text to publish is the text already live as `version`, so the
-    /// publish would only renumber it. `draft` is the type's newest draft when
-    /// that is another document than the one named — what a request naming the
-    /// live version usually meant to publish.
-    AlreadyLive { version: i64, draft: Option<String> },
+    /// The text to publish is the text `live` already shows, so the publish
+    /// would only renumber it.
+    AlreadyLive {
+        live: Box<DocumentRow>,
+        /// The document named was a draft, which this removed.
+        draft_removed: bool,
+        /// The type's newest remaining draft: what a request naming the live
+        /// version usually meant to publish.
+        draft: Option<String>,
+    },
     /// The number kept being taken by concurrent publishes
     /// ([`PUBLISH_ATTEMPTS`] times in a row).
     Contended,
@@ -153,39 +209,86 @@ impl From<WaferError> for PublishError {
     }
 }
 
-/// Store a new draft: the one way either create surface (the editor's first
-/// Save, `POST /b/legalpages/api/documents`) starts a document.
-pub(super) async fn create_draft(
+/// The live version of `doc_type`, when it already shows this text.
+async fn live_showing(
     ctx: &dyn Context,
-    new: NewDraft<'_>,
-) -> Result<DocumentRow, SaveError> {
+    doc_type: DocumentType,
+    title: &str,
+    content: &str,
+) -> Result<Option<DocumentRow>, WaferError> {
+    Ok(documents::find_published(ctx, doc_type)
+        .await?
+        .filter(|live| already_shows(live, title, content)))
+}
+
+/// The newest draft of `live`'s type that differs from it. Newer drafts that
+/// show the live text are removed on the way: they hold nothing, and the
+/// editor would open one instead of the draft behind it.
+async fn newest_difference(
+    ctx: &dyn Context,
+    live: &DocumentRow,
+) -> Result<Option<DocumentRow>, WaferError> {
+    while let Some(draft) = documents::find_latest_draft(ctx, live.doc_type).await? {
+        if !already_shows(live, &draft.title, &draft.content) {
+            return Ok(Some(draft));
+        }
+        if !documents::delete_draft(ctx, &draft).await? {
+            // Published or edited since it was read: that write settled it.
+            break;
+        }
+    }
+    Ok(None)
+}
+
+/// Save a text that belongs to no row yet: the one way either create surface
+/// (the editor's first Save, `POST /b/legalpages/api/documents`) starts a
+/// document. A text the live version already shows starts none.
+pub(super) async fn create_draft(ctx: &dyn Context, new: NewDraft<'_>) -> Result<Saved, SaveError> {
     require_text(new.title, new.content)?;
-    Ok(documents::insert_draft(ctx, new).await?)
+    if let Some(live) = live_showing(ctx, new.doc_type, new.title, new.content).await? {
+        return Ok(Saved::Unchanged(live));
+    }
+    Ok(Saved::Draft(documents::insert_draft(ctx, new).await?))
 }
 
 /// Apply an edit to `row`, the one rule for both edit surfaces (the editor's
 /// Save and `PATCH /b/legalpages/api/documents/{id}`): a draft is edited in
 /// place; a published or archived version is never changed — the edit is
 /// saved as a new draft of the same type, starting from that version's text
-/// (a `None` field keeps it). Returns the draft that holds the edit. An edit
-/// that would leave the title or the content blank is refused.
+/// (a `None` field keeps it). An edit that would leave the title or the
+/// content blank is refused.
+///
+/// An edit that arrives at the live text leaves no draft: a draft edited back
+/// to it is removed, and a version whose text is the live one gets none.
 ///
 /// A draft that another publish took between the caller's read and this
 /// write is, by then, a published version, so the same rule applies to it:
-/// the edit lands in a new draft rather than being lost.
+/// it is not removed, and an edit that differs from what is live now lands in
+/// a new draft rather than being lost.
 pub(super) async fn edit_text(
     ctx: &dyn Context,
     row: &DocumentRow,
     title: Option<&str>,
     content: Option<&str>,
     created_by: &str,
-) -> Result<DocumentRow, SaveError> {
+) -> Result<Saved, SaveError> {
     let new_title = title.unwrap_or(&row.title);
     let new_content = content.unwrap_or(&row.content);
     require_text(new_title, new_content)?;
     if row.status == DocumentStatus::Draft {
-        if let Some(draft) = documents::update_draft_text(ctx, &row.id, title, content).await? {
-            return Ok(draft);
+        match live_showing(ctx, row.doc_type, new_title, new_content).await? {
+            Some(live) => {
+                if documents::delete_draft(ctx, row).await? {
+                    return Ok(Saved::DraftRemoved(live));
+                }
+            }
+            None => {
+                if let Some(draft) =
+                    documents::update_draft_text(ctx, &row.id, title, content).await?
+                {
+                    return Ok(Saved::Draft(draft));
+                }
+            }
         }
     }
     create_draft(
@@ -215,7 +318,9 @@ const PUBLISH_ATTEMPTS: usize = 5;
 ///
 /// Two texts are never published: one with a blank title or content
 /// ([`PublishError::Blank`]), and the one already live
-/// ([`PublishError::AlreadyLive`]), which would only be renumbered.
+/// ([`PublishError::AlreadyLive`]), which would only be renumbered. A draft
+/// refused for that is removed, so the refusal leaves nothing to publish; so
+/// is a draft a successful publish leaves showing the new live text.
 ///
 /// The number is `latest_version + 1`, taken by the write itself
 /// ([`documents::publish`]); when a concurrent publish took it first, this
@@ -239,13 +344,14 @@ async fn publish_numbered(
     let existing = if req.doc_id.is_empty() {
         None
     } else {
-        let row = documents::get(ctx, req.doc_id)
-            .await?
-            .ok_or(PublishError::NotFound)?;
-        if row.doc_type != req.doc_type {
-            return Err(PublishError::WrongType);
+        match documents::get(ctx, req.doc_id).await? {
+            Some(row) if row.doc_type != req.doc_type => return Err(PublishError::WrongType),
+            Some(row) => Some(row),
+            // The draft an editor still has open may have been removed. The
+            // whole text is in the request, so nothing of the row is needed.
+            None if req.title.is_some() && req.content.is_some() => None,
+            None => return Err(PublishError::NotFound),
         }
-        Some(row)
     };
     let stored = existing
         .as_ref()
@@ -253,16 +359,19 @@ async fn publish_numbered(
     let title = req.title.unwrap_or(stored.0);
     let content = req.content.unwrap_or(stored.1);
     require_text(title, content)?;
-    if let Some(live) = documents::find_published(ctx, req.doc_type).await? {
-        if already_shows(&live, title, content) {
-            return Err(PublishError::AlreadyLive {
-                version: live.version,
-                draft: documents::find_latest_draft(ctx, req.doc_type)
-                    .await?
-                    .map(|draft| draft.id)
-                    .filter(|id| id != req.doc_id),
-            });
-        }
+    if let Some(live) = live_showing(ctx, req.doc_type, title, content).await? {
+        let draft_removed = match &existing {
+            Some(row) if row.status == DocumentStatus::Draft => {
+                documents::delete_draft(ctx, row).await?
+            }
+            _ => false,
+        };
+        let draft = newest_difference(ctx, &live).await?.map(|draft| draft.id);
+        return Err(PublishError::AlreadyLive {
+            live: Box::new(live),
+            draft_removed,
+            draft,
+        });
     }
 
     let mut next = first_number;
@@ -284,7 +393,10 @@ async fn publish_numbered(
             },
         };
         match documents::publish(ctx, req.doc_type, version, source).await? {
-            PublishOutcome::Published(row) => return Ok(Published { row, version }),
+            PublishOutcome::Published(row) => {
+                newest_difference(ctx, &row).await?;
+                return Ok(Published { row, version });
+            }
             PublishOutcome::NotADraft => return Err(PublishError::AlreadyPublished),
             PublishOutcome::NumberTaken => continue,
         }
@@ -734,10 +846,12 @@ mod tests {
 
         match err {
             PublishError::AlreadyLive {
-                version,
+                live: shown,
+                draft_removed,
                 draft: named,
             } => {
-                assert_eq!(version, 3);
+                assert_eq!(*shown, live);
+                assert!(!draft_removed);
                 assert_eq!(named, Some(draft.id.clone()));
             }
             other => panic!("expected AlreadyLive, got {other:?}"),
@@ -760,6 +874,9 @@ mod tests {
         let saved = edit_text(&ctx, &draft, None, Some("my edit"), "admin_1")
             .await
             .expect("the edit is kept");
+        let Saved::Draft(saved) = saved else {
+            panic!("expected a draft, got {saved:?}");
+        };
 
         assert_ne!(saved.id, draft.id);
         assert_eq!(saved.status, DocumentStatus::Draft);
@@ -770,5 +887,83 @@ mod tests {
             taken,
             "the published row is untouched"
         );
+    }
+
+    /// A draft edited back to the live text is removed only while it is still
+    /// that draft: published meanwhile, it stays, and the edit is measured
+    /// against what is live by then.
+    #[tokio::test]
+    async fn a_draft_published_meanwhile_is_not_removed() {
+        let ctx = test_ctx().await;
+        let live = seed_doc(
+            &ctx,
+            DocumentType::Terms,
+            "Live",
+            DocumentStatus::Published,
+            1,
+        )
+        .await;
+        let draft = seed_doc(&ctx, DocumentType::Terms, "Draft", DocumentStatus::Draft, 0).await;
+        publish_document(
+            &ctx,
+            PublishRequest {
+                doc_type: DocumentType::Terms,
+                doc_id: &draft.id,
+                title: None,
+                content: None,
+                created_by: "someone_else",
+            },
+        )
+        .await
+        .expect("published elsewhere");
+        let taken = stored(&ctx, &draft.id).await;
+
+        // The caller read `draft` before that publish. `Live` is v1's text:
+        // what was live then, a difference from v2.
+        let saved = edit_text(&ctx, &draft, Some(&live.title), None, "admin_1")
+            .await
+            .expect("the edit is kept");
+        assert!(
+            matches!(&saved, Saved::Draft(row) if row.title == "Live"),
+            "{saved:?}"
+        );
+        assert_eq!(stored(&ctx, &draft.id).await, taken);
+
+        // The text the publish made live, from the same stale read.
+        let saved = edit_text(&ctx, &draft, None, None, "admin_1")
+            .await
+            .expect("nothing to save");
+        assert!(
+            matches!(&saved, Saved::Unchanged(row) if *row == taken),
+            "{saved:?}"
+        );
+        assert_eq!(stored(&ctx, &draft.id).await, taken);
+        assert!(
+            !documents::delete_draft(&ctx, &draft).await.expect("delete"),
+            "the write itself refuses a row that is no longer a draft"
+        );
+        assert_eq!(stored(&ctx, &draft.id).await, taken);
+    }
+
+    /// A publish leaves no draft showing what it made live.
+    #[tokio::test]
+    async fn a_publish_removes_a_draft_of_the_same_text() {
+        let ctx = test_ctx().await;
+        let kept = seed_doc(&ctx, DocumentType::Terms, "Other", DocumentStatus::Draft, 0).await;
+        let twin = seed_doc(&ctx, DocumentType::Terms, "New", DocumentStatus::Draft, 0).await;
+        publish_document(
+            &ctx,
+            PublishRequest {
+                doc_type: DocumentType::Terms,
+                doc_id: "",
+                title: Some("New"),
+                content: Some("body"),
+                created_by: "admin_1",
+            },
+        )
+        .await
+        .expect("publish");
+        assert_eq!(documents::get(&ctx, &twin.id).await.expect("read"), None);
+        assert_eq!(stored(&ctx, &kept.id).await, kept, "a difference stays");
     }
 }

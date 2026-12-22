@@ -5,7 +5,8 @@
 
 use maud::{html, Markup, PreEscaped};
 use wafer_run::{
-    context::Context, AuthLevel, BlockEndpoint, InputStream, Message, OutputStream, WaferError,
+    context::Context, AuthLevel, BlockEndpoint, ErrorCode, InputStream, Message, OutputStream,
+    WaferError,
 };
 
 use super::{
@@ -465,7 +466,8 @@ struct SaveRequest {
 
 /// Save the editor's text as a draft, by the one edit rule
 /// (`service::edit_text`): a draft is edited in place; a published or
-/// archived version stays as it is and the text becomes a new draft.
+/// archived version stays as it is and the text becomes a new draft; a text
+/// the live version already shows leaves no draft.
 pub async fn handle_save(ctx: &dyn Context, msg: &Message, input: InputStream) -> OutputStream {
     let raw = match input.collect_to_bytes().await {
         Ok(bytes) => bytes,
@@ -495,13 +497,13 @@ pub async fn handle_save(ctx: &dyn Context, msg: &Message, input: InputStream) -
 
     // An existing row goes through the one edit rule (a draft is edited in
     // place, a published or archived version is never changed and the edit
-    // becomes a new draft); no row starts the type's first draft.
+    // becomes a new draft); no row starts a draft of its own.
     let saved = match existing {
         Some(doc) if doc.doc_type != body.doc_type => {
             return err_bad_request("The document is not of the type being saved")
         }
         Some(doc) => {
-            match service::edit_text(
+            service::edit_text(
                 ctx,
                 &doc,
                 Some(&body.title),
@@ -509,37 +511,52 @@ pub async fn handle_save(ctx: &dyn Context, msg: &Message, input: InputStream) -
                 msg.user_id(),
             )
             .await
-            {
-                Ok(draft) => draft,
-                Err(e) => return super::save_failed(e),
-            }
         }
-        None => match service::create_draft(
-            ctx,
-            NewDraft {
-                doc_type: body.doc_type,
-                title: &body.title,
-                content: &body.content,
-                created_by: msg.user_id(),
-            },
-        )
-        .await
-        {
-            Ok(draft) => draft,
-            Err(e) => return super::save_failed(e),
-        },
+        None => {
+            service::create_draft(
+                ctx,
+                NewDraft {
+                    doc_type: body.doc_type,
+                    title: &body.title,
+                    content: &body.content,
+                    created_by: msg.user_id(),
+                },
+            )
+            .await
+        }
+    };
+    let saved = match saved {
+        Ok(saved) => saved,
+        Err(e) => return super::save_failed(e),
     };
 
-    ok_json(&serde_json::json!({
-        "doc_id": saved.id,
-        "status": DocumentStatus::Draft,
-        "message": "Draft saved"
-    }))
+    let mut answer = editor_answer(saved.row(), &saved.message());
+    answer["outcome"] = serde_json::json!(saved.outcome());
+    ok_json(&answer)
+}
+
+/// What the editor needs after a save or publish, whichever way it went: the
+/// row it now holds, and the sentence to show. `version` and `saved_html`
+/// (its time, as the status row shows it) are there when that row is the live one.
+fn editor_answer(row: &DocumentRow, message: &str) -> serde_json::Value {
+    let mut answer = serde_json::json!({
+        "doc_id": row.id,
+        "status": row.status,
+        "message": message,
+    });
+    if row.status == DocumentStatus::Published {
+        answer["version"] = serde_json::json!(row.version);
+        answer["saved_html"] =
+            serde_json::json!(components::timestamp(&row.updated_at).into_string());
+    }
+    answer
 }
 
 /// Save and publish a document as the next version of its type, archiving
 /// the one it replaces (`service::publish_document` numbers it and decides
-/// whether the row is published in place or as a new row).
+/// whether the row is published in place or as a new row). Refused because
+/// the text is already live, the 409 carries the live version too: the draft
+/// the editor held may be gone, and that is what the editor returns to.
 pub async fn handle_publish(ctx: &dyn Context, msg: &Message, input: InputStream) -> OutputStream {
     let raw = match input.collect_to_bytes().await {
         Ok(bytes) => bytes,
@@ -566,15 +583,25 @@ pub async fn handle_publish(ctx: &dyn Context, msg: &Message, input: InputStream
     .await
     {
         Ok(p) => p,
+        Err(service::PublishError::AlreadyLive {
+            live,
+            draft_removed,
+            draft,
+        }) => {
+            let message =
+                super::already_live_message(live.version, draft_removed, draft.as_deref());
+            let mut answer = editor_answer(&live, &message);
+            answer["error"] = serde_json::json!(ErrorCode::AlreadyExists);
+            answer["code"] = serde_json::json!(super::ALREADY_LIVE_CODE);
+            return ResponseBuilder::new().status(409).json(&answer);
+        }
         Err(e) => return super::publish_failed(e),
     };
 
-    ok_json(&serde_json::json!({
-        "doc_id": published.row.id,
-        "status": DocumentStatus::Published,
-        "version": published.version,
-        "message": format!("Published as v{}", published.version)
-    }))
+    ok_json(&editor_answer(
+        &published.row,
+        &format!("Published as v{}", published.version),
+    ))
 }
 
 // ---------------------------------------------------------------------------

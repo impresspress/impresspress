@@ -3,9 +3,105 @@
     "schemas": {}
   },
   "paths": {
+    "/b/legalpages/api/documents": {
+      "post": {
+        "description": "Saves the text as a new draft; `outcome` is `draft_saved` and the response is that draft. A draft holds a difference from the live text: when the published version already shows this text nothing is written, `outcome` is `unchanged` and the response is the published version, still with status 200.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "Body of `POST /b/legalpages/api/documents`: a new document text.",
+                "properties": {
+                  "content": {
+                    "description": "The Markdown body.",
+                    "type": "string"
+                  },
+                  "doc_type": {
+                    "description": "Which document the text is for.",
+                    "enum": [
+                      "terms",
+                      "privacy"
+                    ],
+                    "type": "string"
+                  },
+                  "title": {
+                    "description": "The heading of the public page.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "doc_type",
+                  "title",
+                  "content"
+                ],
+                "title": "CreateDocumentRequest",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "The record that holds the text after a save (the draft, or the published\nversion when it already shows the text) and what the save did.",
+                  "properties": {
+                    "data": {
+                      "additionalProperties": true,
+                      "description": "The document's fields: its type, title, content, status and version,\nwho created it, and its times.",
+                      "type": "object"
+                    },
+                    "id": {
+                      "description": "The document's identifier.",
+                      "type": "string"
+                    },
+                    "outcome": {
+                      "description": "What a save did.\n\nA draft holds a difference from the live text, so a save of the text\nalready live leaves no draft.",
+                      "oneOf": [
+                        {
+                          "const": "draft_saved",
+                          "description": "The text is stored in a draft.",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unchanged",
+                          "description": "The text is the live one: nothing was written.",
+                          "type": "string"
+                        },
+                        {
+                          "const": "draft_removed",
+                          "description": "The text is the live one, and the draft it was saved over is gone.",
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "data",
+                    "outcome"
+                  ],
+                  "title": "SavedDocumentView",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create document"
+      }
+    },
     "/b/legalpages/api/documents/{id}": {
       "patch": {
-        "description": "Edits a draft in place. Published and archived versions are never changed: an edit to one is saved as a new draft of the same type, and the response is that draft.",
+        "description": "Edits a draft in place. Published and archived versions are never changed: an edit to one is saved as a new draft of the same type. The response is that draft and `outcome` is `draft_saved`. A draft holds a difference from the live text, so an edit that arrives at the text already published leaves none: a draft edited back to it is removed (`outcome` is `draft_removed`), an edit to any other version writes nothing (`unchanged`), and the response is the published version, still with status 200.",
         "parameters": [
           {
             "in": "path",
@@ -48,6 +144,51 @@
         },
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "The record that holds the text after a save (the draft, or the published\nversion when it already shows the text) and what the save did.",
+                  "properties": {
+                    "data": {
+                      "additionalProperties": true,
+                      "description": "The document's fields: its type, title, content, status and version,\nwho created it, and its times.",
+                      "type": "object"
+                    },
+                    "id": {
+                      "description": "The document's identifier.",
+                      "type": "string"
+                    },
+                    "outcome": {
+                      "description": "What a save did.\n\nA draft holds a difference from the live text, so a save of the text\nalready live leaves no draft.",
+                      "oneOf": [
+                        {
+                          "const": "draft_saved",
+                          "description": "The text is stored in a draft.",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unchanged",
+                          "description": "The text is the live one: nothing was written.",
+                          "type": "string"
+                        },
+                        {
+                          "const": "draft_removed",
+                          "description": "The text is the live one, and the draft it was saved over is gone.",
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "data",
+                    "outcome"
+                  ],
+                  "title": "SavedDocumentView",
+                  "type": "object"
+                }
+              }
+            },
             "description": "Successful response"
           }
         },

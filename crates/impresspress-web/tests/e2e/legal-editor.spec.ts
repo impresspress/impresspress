@@ -132,6 +132,42 @@ test.describe('legal editor', () => {
     );
     await expect(live).toHaveText(`Live: v${chosen}`);
 
+    // Nor does saving it, by the shortcut or the button: the document stays
+    // published, now and after a reload.
+    for (const save of [
+      () => pressSave(page),
+      () => page.getByRole('button', { name: 'Save draft' }).click(),
+    ]) {
+      await page.reload({ waitUntil: 'networkidle' });
+      const nothing = page.waitForResponse((r) => r.url().endsWith('/b/legalpages/admin/save'));
+      await save();
+      expect((await nothing).status()).toBe(200);
+      await expect(page.locator('.toast-info')).toContainText(
+        `No changes to save: this is the text live as v${chosen}.`,
+      );
+      await expect(status).toHaveText('Published');
+    }
+    await page.reload({ waitUntil: 'networkidle' });
+    await expect(status).toHaveText('Published');
+
+    // A draft edited back to the live text is removed, and the editor returns
+    // to the published version.
+    const marker = page.locator('.legal-editor__status').getByText('Unsaved changes');
+    await content.fill('## Use\n\nOn second thoughts.');
+    await page.getByRole('button', { name: 'Save draft' }).click();
+    await expect(status).toHaveText('Draft');
+    await content.fill('## Use\n\nThe e2e terms, **in bold**.');
+    await expect(marker).toBeVisible();
+    await page.getByRole('button', { name: 'Save draft' }).click();
+    await expect(page.locator('.toast-info')).toContainText(
+      `This is the text already live as v${chosen}, so the draft was removed.`,
+    );
+    await expect(status).toHaveText('Published');
+    await expect(marker).toBeHidden();
+    await expect(live).toHaveText(`Live: v${chosen}`);
+    await page.reload({ waitUntil: 'networkidle' });
+    await expect(status).toHaveText('Published');
+
     // The public page serves it.
     await page.goto('/b/legalpages/terms', { waitUntil: 'networkidle' });
     await expect(page.locator('.public-page__content')).toContainText('The e2e terms, in bold.');

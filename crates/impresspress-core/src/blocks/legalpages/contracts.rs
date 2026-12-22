@@ -80,14 +80,53 @@ pub struct UpdateDocumentRequest {
     pub content: Option<String>,
 }
 
-/// One record in the [`DocumentListView`] envelope: the row's `id` beside the
-/// row's columns, exactly as `wafer_core::clients::database::Record`
-/// serializes. The backends put `id` in both places (`row_to_record` inserts
-/// every column into `data` and copies `id` out to the envelope), so both are
-/// published.
-#[derive(Debug, Clone, Serialize)]
+/// Body of `POST /b/legalpages/api/documents`: a new document text.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+pub struct CreateDocumentRequest {
+    /// Which document the text is for.
+    pub doc_type: DocumentType,
+    /// The heading of the public page.
+    pub title: String,
+    /// The Markdown body.
+    pub content: String,
+}
+
+/// What a save did.
+///
+/// A draft holds a difference from the live text, so a save of the text
+/// already live leaves no draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveOutcome {
+    /// The text is stored in a draft.
+    DraftSaved,
+    /// The text is the live one: nothing was written.
+    Unchanged,
+    /// The text is the live one, and the draft it was saved over is gone.
+    DraftRemoved,
+}
+
+/// The record that holds the text after a save (the draft, or the published
+/// version when it already shows the text) and what the save did.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct SavedDocumentView {
+    #[serde(flatten)]
+    pub document: DocumentView,
+    pub outcome: SaveOutcome,
+}
+
+// The row's `id` beside the row's columns, exactly as
+// `wafer_core::clients::database::Record` serializes. The backends put `id` in
+// both places (`row_to_record` inserts every column into `data` and copies
+// `id` out to the envelope), so both are published.
+
+/// One stored document.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct DocumentView {
+    /// The document's identifier.
     pub id: String,
+    /// The document's fields: its type, title, content, status and version,
+    /// who created it, and its times.
     pub data: serde_json::Map<String, serde_json::Value>,
 }
 

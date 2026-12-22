@@ -143,14 +143,13 @@
         })
         .then(function(res) {
             var data = res.data;
-            if (!res.ok) {
+            // Already live is an answer, not a failure: like a save that found
+            // nothing to store, it leaves the editor on the live version.
+            var alreadyLive = !res.ok && data.code === root.dataset.alreadyLiveCode;
+            if (!res.ok && !alreadyLive) {
                 var field = data.code ? refusedField(root, data.code) : null;
                 if (field) {
                     refuseField(root, field, data.message);
-                    return;
-                }
-                if (data.code === root.dataset.alreadyLiveCode) {
-                    toast(data.message, 'info');
                     return;
                 }
                 toast(data.message || ('Saving failed (HTTP ' + res.status + ')'), 'error');
@@ -167,8 +166,10 @@
                 if (note) note.remove();
             }
             var saved = document.getElementById('saved-at');
-            if (saved) saved.textContent = publish ? 'Published just now' : 'Saved just now';
-            toast(data.message || 'Saved', 'success');
+            var stored = res.ok && (publish || data.outcome === 'draft_saved');
+            if (saved && stored) saved.textContent = publish ? 'Published just now' : 'Saved just now';
+            else if (saved && data.saved_html) saved.innerHTML = 'Saved ' + data.saved_html;
+            toast(data.message || 'Saved', stored ? 'success' : 'info');
         })
         .catch(function(err) { toast('Saving failed: ' + err.message, 'error'); })
         .finally(function() {

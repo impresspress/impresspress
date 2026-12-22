@@ -3360,6 +3360,76 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/b/legalpages/api/documents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create document
+         * @description Saves the text as a new draft; `outcome` is `draft_saved` and the response is that draft. A draft holds a difference from the live text: when the published version already shows this text nothing is written, `outcome` is `unchanged` and the response is the published version, still with status 200.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        /** @description The Markdown body. */
+                        content: string;
+                        /**
+                         * @description Which document the text is for.
+                         * @enum {string}
+                         */
+                        doc_type: "terms" | "privacy";
+                        /** @description The heading of the public page. */
+                        title: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description Successful response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /**
+                             * @description The document's fields: its type, title, content, status and version,
+                             *     who created it, and its times.
+                             */
+                            data: {
+                                [key: string]: unknown;
+                            };
+                            /** @description The document's identifier. */
+                            id: string;
+                            /**
+                             * @description What a save did.
+                             *
+                             *     A draft holds a difference from the live text, so a save of the text
+                             *     already live leaves no draft.
+                             */
+                            outcome: "draft_saved" | "unchanged" | "draft_removed";
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/b/legalpages/api/documents/{id}": {
         parameters: {
             query?: never;
@@ -3375,7 +3445,7 @@ export interface paths {
         head?: never;
         /**
          * Update document
-         * @description Edits a draft in place. Published and archived versions are never changed: an edit to one is saved as a new draft of the same type, and the response is that draft.
+         * @description Edits a draft in place. Published and archived versions are never changed: an edit to one is saved as a new draft of the same type. The response is that draft and `outcome` is `draft_saved`. A draft holds a difference from the live text, so an edit that arrives at the text already published leaves none: a draft edited back to it is removed (`outcome` is `draft_removed`), an edit to any other version writes nothing (`unchanged`), and the response is the published version, still with status 200.
          */
         patch: {
             parameters: {
@@ -3402,7 +3472,26 @@ export interface paths {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": {
+                            /**
+                             * @description The document's fields: its type, title, content, status and version,
+                             *     who created it, and its times.
+                             */
+                            data: {
+                                [key: string]: unknown;
+                            };
+                            /** @description The document's identifier. */
+                            id: string;
+                            /**
+                             * @description What a save did.
+                             *
+                             *     A draft holds a difference from the live text, so a save of the text
+                             *     already live leaves no draft.
+                             */
+                            outcome: "draft_saved" | "unchanged" | "draft_removed";
+                        };
+                    };
                 };
             };
         };
