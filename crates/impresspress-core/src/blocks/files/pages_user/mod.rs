@@ -19,34 +19,6 @@ pub(crate) mod objects;
 
 use maud::{html, Markup, PreEscaped};
 
-use crate::ui::components::{modal_footer, Action, ActionTarget};
-
-/// The id of a page's share dialog, which `files-browser.js` opens: the file
-/// list's creates a link and then shows it, the shares page's only shows one.
-pub(super) const SHARE_DIALOG_ID: &str = "share-link";
-
-/// A share link as something to take away: `lead` and the file's name, the
-/// URL in a read-only field, and Copy. The field is what makes the link
-/// obtainable where the browser gives a page no clipboard (a plain-http
-/// origin, a refused permission); `#share-note` says how a copy went.
-///
-/// `files-browser.js` (`showShareLink`) fills in the name and the URL, as
-/// text and as a value.
-fn render_share_link(lead: &str) -> Markup {
-    html! {
-        p .mb-3 { (lead) code #share-link-file {} "." }
-        div .form-group {
-            label .form-label for="share-url" { "Link" }
-            div .input-group {
-                input .form-input #share-url type="text" readonly aria-describedby="share-note";
-                (Action::secondary("Copy", ActionTarget::Delegated("copy-share-url")).render())
-            }
-            p .form-hint #share-note role="status" {}
-        }
-        (modal_footer(Action::primary("Done", ActionTarget::Delegated("modal-close")).render()))
-    }
-}
-
 /// Render the bootstrap JSON in a script tag, escaping `<` through
 /// [`crate::ui::script_json`] so a `</script>` sequence cannot terminate the
 /// JSON-typed script element early. That helper is where the reasoning lives;

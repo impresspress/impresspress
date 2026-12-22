@@ -21374,9 +21374,7 @@ export interface paths {
          */
         get: {
             parameters: {
-                query?: {
-                    download?: "1";
-                };
+                query?: never;
                 header?: never;
                 path: {
                     key: string;

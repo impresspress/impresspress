@@ -3225,6 +3225,32 @@ pub(crate) struct CollectionPeek {
     pub collection: String,
 }
 
+/// The tables a `wafer-run/database` request names: every op's for a
+/// `database.batch`, which fails as a whole, and otherwise its one
+/// collection (`""` for an op that names none).
+fn named_collections(msg: &Message, bytes: &[u8]) -> Vec<String> {
+    use wafer_block::wire::database::{BatchRequest, BatchWrite};
+
+    if msg.action() != "database.batch" {
+        return vec![wafer_block::codec::decode::<CollectionPeek>(bytes)
+            .map(|p| p.collection)
+            .unwrap_or_default()];
+    }
+    wafer_block::codec::decode::<BatchRequest>(bytes)
+        .map(|batch| batch.ops)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|op| match op {
+            BatchWrite::Create { collection, .. }
+            | BatchWrite::Update { collection, .. }
+            | BatchWrite::Delete { collection, .. }
+            | BatchWrite::UpdateWhere { collection, .. }
+            | BatchWrite::DeleteWhere { collection, .. } => collection,
+            BatchWrite::Upsert(upsert) => upsert.collection,
+        })
+        .collect()
+}
+
 impl FailingDbOpContext {
     /// Wrap `inner`, failing every `"wafer-run/database"` call whose
     /// `(msg.action(), request.collection)` matches an entry in `failing`
@@ -3303,13 +3329,11 @@ impl Context for FailingDbOpContext {
                 Ok(bytes) => bytes,
                 Err(e) => return OutputStream::error(e),
             };
-            let collection = wafer_block::codec::decode::<CollectionPeek>(&bytes)
-                .map(|p| p.collection)
-                .unwrap_or_default();
+            let collections = named_collections(&msg, &bytes);
             if self
                 .failing
                 .iter()
-                .any(|(op, table)| *op == msg.action() && *table == collection)
+                .any(|(op, table)| *op == msg.action() && collections.iter().any(|c| c == table))
                 && !self.let_one_pass()
             {
                 return OutputStream::error(self.error.clone());
@@ -3573,6 +3597,81 @@ impl Context for RendezvousDbOpContext {
             self.barrier.wait().await;
         }
         out
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+
+    fn registered_blocks(&self) -> &[Arc<BlockInfo>] {
+        self.inner.registered_blocks()
+    }
+
+    fn config_get(&self, key: &str) -> Option<&str> {
+        self.inner.config_get(key)
+    }
+
+    fn clone_arc(&self) -> Arc<dyn Context> {
+        Arc::new(self.clone())
+    }
+}
+
+/// Wraps a [`TestContext`] and counts the `"wafer-run/database"` calls made
+/// through it, for a handler whose number of calls must not grow with the
+/// data: every call is a D1 query on Cloudflare, and a request has a budget
+/// of those.
+///
+/// `#[cfg(test)]` for the reason [`RendezvousDbOpContext`] gives.
+#[cfg(test)]
+#[derive(Clone)]
+pub struct CountingDbContext {
+    inner: TestContext,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl CountingDbContext {
+    pub fn new(inner: TestContext) -> Self {
+        Self {
+            inner,
+            calls: Arc::default(),
+        }
+    }
+
+    /// The database calls made so far.
+    pub fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl Context for CountingDbContext {
+    fn check_resource_access(
+        &self,
+        resource: &str,
+        resource_type: wafer_run::ResourceType,
+        access: wafer_block::ResourceAccess,
+    ) -> Result<(), WaferError> {
+        self.inner
+            .check_resource_access(resource, resource_type, access)
+    }
+
+    fn resource_access_admitted(
+        &self,
+        resource: &str,
+        resource_type: wafer_run::ResourceType,
+        access: wafer_block::ResourceAccess,
+    ) -> bool {
+        self.inner
+            .resource_access_admitted(resource, resource_type, access)
+    }
+
+    async fn call_block(&self, name: &str, msg: Message, input: InputStream) -> OutputStream {
+        if name == "wafer-run/database" {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.inner.call_block(name, msg, input).await
     }
 
     fn is_cancelled(&self) -> bool {

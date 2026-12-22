@@ -136,7 +136,13 @@ pub(in crate::blocks::files) async fn handle_delete_bucket(
         return refusal;
     }
 
-    // Storage first, tolerating "already gone": if an earlier attempt removed
+    // The links before what they serve, so a delete that stops partway leaves
+    // dead links and not live ones to files that are gone.
+    if let Err(e) = repo::shares::delete_for_bucket(ctx, bucket).await {
+        return crud::db_error_internal(e, "The bucket's share links could not be removed");
+    }
+
+    // Storage next, tolerating "already gone": if an earlier attempt removed
     // the folder but failed the metadata cleanup below, the retry must still
     // reach that cleanup.
     match store::delete_folder(ctx, bucket).await {
@@ -482,5 +488,44 @@ mod integration_tests {
             "the retry must complete the cleanup"
         );
         assert!(!bucket_row_exists(&ctx).await);
+    }
+
+    /// The bucket's links end before its files do: a delete that fails at the
+    /// links has removed nothing, and one that fails after them leaves dead
+    /// links, never live ones to files that are gone.
+    #[tokio::test]
+    async fn deleting_a_bucket_ends_its_share_links_before_its_files() {
+        let ctx = ctx_with_owned_bucket().await;
+        for bucket in ["assets", "other"] {
+            let share = crate::util::json_map(serde_json::json!({
+                "token": bucket, "bucket": bucket, "key": "pic.png", "created_by": "alice",
+            }));
+            repo::shares::seed(&ctx, share).await.expect("seed share");
+        }
+        let links = || async { repo::shares::count_all(&ctx).await.expect("count") };
+
+        let links_fail = FailingDbOpContext::new(
+            ctx.clone(),
+            vec![("database.delete_where", repo::shares::TABLE)],
+        );
+        let out = handle_delete_bucket(&links_fail, &delete_bucket_msg("assets")).await;
+        assert!(output_is_error(out, "Internal").await);
+        store::get(&ctx, "assets", "pic.png")
+            .await
+            .expect("the file is still there, as its links are");
+        assert_eq!(links().await, 2);
+
+        let rows_fail =
+            FailingDbOpContext::new(ctx.clone(), vec![("database.batch", repo::objects::TABLE)]);
+        let out = handle_delete_bucket(&rows_fail, &delete_bucket_msg("assets")).await;
+        assert!(output_is_error(out, "Internal").await);
+        assert_eq!(
+            links().await,
+            1,
+            "the bucket's link is gone, the other's stays"
+        );
+
+        let retry = handle_delete_bucket(&ctx, &delete_bucket_msg("assets")).await;
+        assert_eq!(output_json(retry).await["deleted"], serde_json::json!(true));
     }
 }

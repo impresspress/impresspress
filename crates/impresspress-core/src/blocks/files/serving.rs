@@ -212,16 +212,6 @@ fn content_disposition(inline: bool, key: &str) -> String {
     }
 }
 
-/// What the reader asked to do with an object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::blocks::files) enum Delivery {
-    /// Show it where that is safe: `inline` for the types
-    /// [`renders_inline_safely`] admits, an attachment for the rest.
-    Preview,
-    /// Save it: an attachment whatever its type.
-    Download,
-}
-
 /// The leading `Meta` frame for streaming a user-uploaded object: the
 /// streaming opt-in marker and content type from
 /// [`crate::streaming::download_leading_meta`], plus the disposition and
@@ -229,10 +219,9 @@ pub(in crate::blocks::files) enum Delivery {
 /// caller adds (the share path's `Cache-Control`).
 ///
 /// Every response this builds carries `X-Content-Type-Options: nosniff`. The
-/// disposition is `inline` only for a [`Delivery::Preview`] of the types
+/// disposition is `inline` only for the types
 /// [`renders_inline_safely`] admits; everything else is an `attachment` and
-/// additionally carries the sandbox CSP. `delivery` can only ever turn an
-/// inline response into an attachment, never the reverse.
+/// additionally carries the sandbox CSP.
 ///
 /// The content type is served as [`normalized_content_type`] leaves it, and
 /// the allowlist reads the same normalized value — so a malformed stored type
@@ -240,11 +229,10 @@ pub(in crate::blocks::files) enum Delivery {
 pub(in crate::blocks::files) fn user_object_leading_meta(
     content_type: &str,
     key: &str,
-    delivery: Delivery,
     extra_headers: &[(&str, &str)],
 ) -> Vec<MetaEntry> {
     let content_type = normalized_content_type(content_type);
-    let inline = delivery == Delivery::Preview && renders_inline_safely(&content_type);
+    let inline = renders_inline_safely(&content_type);
     let disposition = content_disposition(inline, key);
 
     let mut headers: Vec<(&str, &str)> = vec![
@@ -311,8 +299,7 @@ mod tests {
 
     #[test]
     fn an_active_type_is_an_attachment_with_nosniff_and_a_sandbox_csp() {
-        let meta =
-            user_object_leading_meta("text/html", "nested/payload.html", Delivery::Preview, &[]);
+        let meta = user_object_leading_meta("text/html", "nested/payload.html", &[]);
 
         assert_eq!(
             header(&meta, "Content-Disposition"),
@@ -327,7 +314,7 @@ mod tests {
 
     #[test]
     fn an_inert_type_is_inline_and_still_carries_nosniff() {
-        let meta = user_object_leading_meta("image/png", "pic.png", Delivery::Preview, &[]);
+        let meta = user_object_leading_meta("image/png", "pic.png", &[]);
 
         assert_eq!(
             header(&meta, "Content-Disposition"),
@@ -339,24 +326,6 @@ mod tests {
             None,
             "the sandbox CSP would cost the PDF/image preview the allowlist exists to keep"
         );
-    }
-
-    /// A download is an attachment even for a type that would preview, and
-    /// asking for one never loosens what a type is served with.
-    #[test]
-    fn a_download_is_always_an_attachment() {
-        for (content_type, key) in [("text/plain", "a.txt"), ("text/html", "a.html")] {
-            let meta = user_object_leading_meta(content_type, key, Delivery::Download, &[]);
-            assert_eq!(
-                header(&meta, "Content-Disposition"),
-                Some(format!("attachment; filename=\"{key}\"").as_str())
-            );
-            assert_eq!(header(&meta, "X-Content-Type-Options"), Some("nosniff"));
-            assert_eq!(
-                header(&meta, "Content-Security-Policy"),
-                Some(SANDBOX_CSP_HEADER.1)
-            );
-        }
     }
 
     /// The filename is a header value, so a key cannot close the quoted form
@@ -384,8 +353,7 @@ mod tests {
     /// browser.
     #[test]
     fn a_non_ascii_filename_survives_as_rfc_6266_and_the_header_stays_ascii() {
-        let meta =
-            user_object_leading_meta("application/pdf", "docs/日本語.pdf", Delivery::Preview, &[]);
+        let meta = user_object_leading_meta("application/pdf", "docs/日本語.pdf", &[]);
         let disposition = header(&meta, "Content-Disposition").expect("a disposition");
 
         assert_eq!(
@@ -434,8 +402,7 @@ mod tests {
             );
         }
 
-        let meta =
-            user_object_leading_meta("text/html\nX-Injected: 1", "a.html", Delivery::Preview, &[]);
+        let meta = user_object_leading_meta("text/html\nX-Injected: 1", "a.html", &[]);
         assert_eq!(
             wafer_run::MetaGet::get(&meta, wafer_block::meta::META_RESP_CONTENT_TYPE),
             Some(FALLBACK_CONTENT_TYPE),
@@ -482,12 +449,7 @@ mod tests {
             "text/plain"
         );
 
-        let meta = user_object_leading_meta(
-            "image/png; name=café.png",
-            "caf\u{e9}.png",
-            Delivery::Preview,
-            &[],
-        );
+        let meta = user_object_leading_meta("image/png; name=café.png", "caf\u{e9}.png", &[]);
         assert_eq!(
             wafer_run::MetaGet::get(&meta, wafer_block::meta::META_RESP_CONTENT_TYPE),
             Some("image/png"),
@@ -505,7 +467,6 @@ mod tests {
         let meta = user_object_leading_meta(
             "image/png",
             "pic.png",
-            Delivery::Preview,
             &[("Cache-Control", "private, max-age=3600")],
         );
         assert_eq!(

@@ -1176,18 +1176,6 @@
               "description": "Bucket name",
               "type": "string"
             }
-          },
-          {
-            "in": "query",
-            "name": "download",
-            "required": false,
-            "schema": {
-              "description": "`1` serves the file as an attachment, so a browser saves it. Without it, a type that is safe to show (an image, a PDF, plain text) is served inline.",
-              "enum": [
-                "1"
-              ],
-              "type": "string"
-            }
           }
         ],
         "responses": {

@@ -19,6 +19,19 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Files: deleting a file ends its share links
+
+A share link names its file by bucket and key, and used to stay when the file
+was deleted, so a file uploaded later under the same name was open to anyone
+who still had the old link. Deleting a file, or its bucket, deletes its share
+links in the same operation. Uploading a new version over a file is not a
+delete: its links keep working and serve the new version.
+
+Migration `files/006_shares_of_deleted_files` removes the links whose file is
+already gone, including those whose file was deleted and uploaded again under
+the same name. The migration cannot be undone; a link it removes has to be
+created again.
+
 ### Files: a share's `max_access_count` must be a cap
 
 `POST /b/cloudstorage/shares` stored `max_access_count: 0` (or a negative

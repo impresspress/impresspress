@@ -21,7 +21,6 @@ use crate::{
                 self,
                 objects::{Completion, ReserveError},
             },
-            serving::Delivery,
         },
     },
     http::{err_bad_request, err_conflict, err_not_found, ok_json},
@@ -140,13 +139,6 @@ pub(in crate::blocks::files) async fn handle_get_object(
         return refusal;
     }
 
-    // `?download=1` saves the file where opening it would show it.
-    let delivery = if msg.query("download") == "1" {
-        Delivery::Download
-    } else {
-        Delivery::Preview
-    };
-
     // Track view in DB
     if let Err(e) = repo::views::insert(ctx, bucket, key, msg.user_id()).await {
         tracing::warn!("Failed to track storage object view: {e}");
@@ -181,7 +173,6 @@ pub(in crate::blocks::files) async fn handle_get_object(
             let leading = crate::blocks::files::serving::user_object_leading_meta(
                 &stream.info().content_type.clone(),
                 key,
-                delivery,
                 &[],
             );
             crate::streaming::stream_download(stream, leading)
@@ -492,9 +483,10 @@ pub(in crate::blocks::files) async fn handle_delete_object(
     // The row says which blobs are the object's (`StoredRow::blobs`). No row,
     // no object.
     //
-    // The row goes first, conditional on it being as it was read — an upload
-    // of the key that settles in between points it at a blob this read did
-    // not see, and the next round reads it again — and only then its blobs.
+    // The row goes first, with the object's share links
+    // (`delete_if_unchanged`), conditional on it being as it was read — an
+    // upload of the key that settles in between points it at a blob this read
+    // did not see, and the next round reads it again — and only then its blobs.
     // In that order no path leaves a row naming a deleted blob: a row that
     // changed under every round is left whole, still served and charged. A
     // blob whose delete fails after its row is gone is named by nothing; it
@@ -726,13 +718,18 @@ mod integration_tests {
         ctx
     }
 
-    /// Both wire ops a filtered metadata delete can use, so the fault
-    /// matches whichever the repository issues.
+    /// The transaction that deletes an object's row and its shares.
     fn object_row_delete_ops() -> Vec<(&'static str, &'static str)> {
-        vec![
-            ("database.delete_where", repo::objects::TABLE),
-            ("database.delete_where_count", repo::objects::TABLE),
-        ]
+        vec![("database.batch", repo::objects::TABLE)]
+    }
+
+    /// Share `assets/pic.png` for a week.
+    async fn seed_share(ctx: &TestContext) -> String {
+        let data = crate::util::json_map(serde_json::json!({
+            "token": "tok", "bucket": "assets", "key": "pic.png", "created_by": "alice",
+            "expires_at": (chrono::Utc::now() + chrono::Duration::days(7)).to_rfc3339(),
+        }));
+        repo::shares::seed(ctx, data).await.expect("seed share").id
     }
 
     #[tokio::test]
@@ -770,12 +767,17 @@ mod integration_tests {
         );
     }
 
-    /// A delete whose row delete failed leaves the object whole — row and
-    /// blob — so it is still served, and a retry finishes the delete.
+    /// A delete whose row delete failed leaves the object whole — row, blob
+    /// and share links — so it is still served, and a retry finishes the
+    /// delete. The shares and the row go in one transaction, so a fault on
+    /// either is this one: no order of failures leaves a live link to a
+    /// missing file.
     #[tokio::test]
     async fn delete_object_retry_finishes_cleanup_after_partial_failure() {
         let ctx = ctx_with_stored_object().await;
-        let failing = FailingDbOpContext::new(ctx.clone(), object_row_delete_ops());
+        let share = seed_share(&ctx).await;
+        let failing =
+            FailingDbOpContext::new(ctx.clone(), vec![("database.batch", repo::shares::TABLE)]);
         let first = handle_delete_object(&failing, &delete_msg("assets", "pic.png")).await;
         assert!(output_is_error(first, "Internal").await);
         assert_eq!(
@@ -783,6 +785,9 @@ mod integration_tests {
             b"PNGDATA",
             "the failed delete left the object served"
         );
+        repo::shares::find_by_id(&ctx, &share)
+            .await
+            .expect("and its link in place");
 
         let retry = handle_delete_object(&ctx, &delete_msg("assets", "pic.png")).await;
 
@@ -797,6 +802,7 @@ mod integration_tests {
                 .expect("count"),
             0
         );
+        assert_eq!(repo::shares::count_all(&ctx).await.expect("count"), 0);
     }
 
     #[tokio::test]
@@ -1050,25 +1056,6 @@ mod integration_tests {
             Some("inline; filename=\"pic.png\"")
         );
         assert_eq!(header(&meta, "X-Content-Type-Options"), Some("nosniff"));
-    }
-
-    /// `?download=1` — what the row menu's Download opens — saves an image
-    /// that opening it would show, and anything else is no download request.
-    #[tokio::test]
-    async fn a_download_request_saves_what_a_plain_one_previews() {
-        let ctx = ctx_with_storage().await;
-        seed_bucket(&ctx, "assets", "alice").await;
-        seed_legacy_object(&ctx, "assets", "pic.png", b"PNGDATA", "image/png", "alice").await;
-
-        for (value, disposition) in [
-            ("1", "attachment; filename=\"pic.png\""),
-            ("0", "inline; filename=\"pic.png\""),
-        ] {
-            let mut msg = download_msg("assets", "pic.png");
-            msg.set_meta("req.query.download", value);
-            let meta = download_headers(handle_get_object(&ctx, &msg).await).await;
-            assert_eq!(header(&meta, "Content-Disposition"), Some(disposition));
-        }
     }
 
     /// Nothing restricts an object key to ASCII — `is_valid_storage_key` bans
@@ -3050,7 +3037,7 @@ mod integration_tests {
         }
 
         async fn call_block(&self, name: &str, msg: Message, input: InputStream) -> OutputStream {
-            if name == "wafer-run/database" && msg.action() == "database.delete_where_count" {
+            if name == "wafer-run/database" && msg.action() == "database.batch" {
                 repo::objects::reclaim(&self.inner, "assets", "pic.png")
                     .await
                     .expect("another upload claims the row");

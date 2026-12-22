@@ -108,6 +108,9 @@ pub fn page(title: &str, config: &SiteConfig, body: Markup) -> Markup {
                 // On every page, beside the toasts, because every page loads
                 // the script that asks through it.
                 (components::confirm_dialog())
+                // Where a text goes that the browser did not let a page copy,
+                // on every page for the same reason.
+                (components::copy_dialog())
                 div #toast-container .toast-container role="status" aria-live="polite" {}
                 // What a list search found (`components::SearchInput`),
                 // written by chrome.js. Outside `main#content`, which each
@@ -202,9 +205,10 @@ mod tests {
     }
 
     /// Every page carries the shared confirm dialog, once: chrome.js asks
-    /// every confirm on every page through it.
+    /// every confirm on every page through it. And the copy dialog, which it
+    /// shows a text in that it could not copy.
     #[test]
-    fn every_page_carries_the_one_confirm_dialog() {
+    fn every_page_carries_the_shared_dialogs() {
         let config = SiteConfig {
             app_name: "Test".into(),
             logo_url: String::new(),
@@ -223,5 +227,7 @@ mod tests {
             1,
             "{rendered}"
         );
+        let copy = components::copy_dialog().into_string();
+        assert_eq!(rendered.matches(&copy).count(), 1, "{rendered}");
     }
 }

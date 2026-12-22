@@ -40,8 +40,7 @@ pub(super) fn link_path(token: &str) -> String {
 /// in one sentence for a browser, `json` for anyone else.
 ///
 /// The page is the bare public one whoever opens it — a share link is not a
-/// page of the app, and no account changes what it answers. This route is
-/// never under `/api/`, so what the client accepts is the whole question.
+/// page of the app, and no account changes what it answers.
 async fn dead_link(
     ctx: &dyn Context,
     msg: &Message,
@@ -49,8 +48,7 @@ async fn dead_link(
     sentence: &str,
     json: OutputStream,
 ) -> OutputStream {
-    let accept = msg.get_meta("http.header.accept");
-    if !accept.contains("text/html") || accept.contains("application/json") {
+    if !crate::ui::wants_page(msg) {
         return json;
     }
     let config = match crate::ui::SiteConfig::load(ctx).await {
@@ -69,16 +67,31 @@ async fn dead_link(
         .body(page.into_string().into_bytes(), "text/html; charset=utf-8")
 }
 
-/// The answer for a link whose share is there but whose file is not.
-async fn file_gone(ctx: &dyn Context, msg: &Message) -> OutputStream {
-    dead_link(
-        ctx,
-        msg,
-        404,
-        "The file behind this share link is no longer available.",
-        err_not_found("File not found"),
-    )
-    .await
+/// Open the bytes of `(bucket, key)`, or `None` when there are none: no row,
+/// or a row whose blob is not in storage.
+///
+/// An upload replacing the object deletes the old blob once the row names the
+/// new one, so a blob that is missing under a row that names another by now is
+/// read again.
+async fn open_file(
+    ctx: &dyn Context,
+    bucket: &str,
+    key: &str,
+) -> Result<Option<store::NativeStorageGetStream>, wafer_run::WaferError> {
+    let mut missing = None;
+    loop {
+        let Some(blob_key) = repo::objects::find_blob_key(ctx, bucket, key).await? else {
+            return Ok(None);
+        };
+        if missing.as_ref() == Some(&blob_key) {
+            return Ok(None);
+        }
+        match store::get_stream(ctx, bucket, &blob_key).await {
+            Ok(stream) => return Ok(Some(stream)),
+            Err(e) if e.code == ErrorCode::NotFound => missing = Some(blob_key),
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Why a share link that has been opened as often as it allows is refused.
@@ -131,8 +144,7 @@ pub async fn handle_direct_access(
     // The row is the only place a share's lifetime and cap are recorded — the
     // token asserts nothing — and `own_state` is the one reading of it.
     match share.own_state(chrono::Utc::now()) {
-        // Whether the file is still there is decided below, where it is read.
-        ShareState::Active | ShareState::FileDeleted => {}
+        ShareState::Active => {}
         ShareState::Expired => {
             return crate::ui::forbidden_response(
                 ctx,
@@ -191,15 +203,26 @@ pub async fn handle_direct_access(
     // missing file. `get_stream` resolves the `ObjectInfo` header eagerly, so
     // a share whose object is missing fails here — without burning one of a
     // capped share's accesses on a request that serves nothing.
-    let blob_key = match repo::objects::find_blob_key(ctx, bucket, key).await {
-        Ok(Some(blob_key)) => blob_key,
-        Ok(None) => return file_gone(ctx, msg).await,
-        Err(e) => return crud::db_error_page(msg, e, "Object lookup failed"),
-    };
-    let stream = match store::get_stream(ctx, bucket, &blob_key).await {
-        Ok(stream) => stream,
-        Err(e) if e.code == ErrorCode::NotFound => return file_gone(ctx, msg).await,
-        Err(e) => return crud::db_error_page(msg, e, "Storage error"),
+    let stream = match open_file(ctx, bucket, key).await {
+        Ok(Some(stream)) => stream,
+        // Deleting a file deletes its shares, so this row is broken: it names
+        // nothing, and would open whatever is stored under the name next. It
+        // goes, and the share tables stop listing it as a link that works.
+        Ok(None) => {
+            tracing::warn!(share_id = %share.id, bucket, key, "removing a share whose file is not stored");
+            if let Err(e) = repo::shares::delete(ctx, &share.id).await {
+                tracing::error!(error = %e, share_id = %share.id, "could not remove a share whose file is not stored");
+            }
+            return dead_link(
+                ctx,
+                msg,
+                404,
+                "The file behind this share link is no longer available.",
+                err_not_found("File not found"),
+            )
+            .await;
+        }
+        Err(e) => return crud::db_error_page(msg, e, "Shared file lookup failed"),
     };
 
     // Spend the access. The cap lives inside the UPDATE's WHERE clause —
@@ -254,7 +277,6 @@ pub async fn handle_direct_access(
     let leading = super::serving::user_object_leading_meta(
         &stream.info().content_type.clone(),
         key,
-        super::serving::Delivery::Preview,
         &[("Cache-Control", "private, max-age=3600")],
     );
     crate::streaming::stream_download(stream, leading)
@@ -274,7 +296,10 @@ mod tests {
     };
     use crate::{
         blocks::rate_limit::UserRateLimiter,
-        test_support::{anon_msg, output_is_error, FailingDbOpContext, TestContext},
+        test_support::{
+            anon_msg, auth_msg, output_is_error, output_json, AfterDbOpContext, FailingDbOpContext,
+            TestContext,
+        },
     };
 
     /// A token as the block mints them: opaque hex, asserting nothing about
@@ -351,7 +376,10 @@ mod tests {
             "{body}"
         );
         assert!(body.contains(r#"href="/""#), "{body}");
-        repo::shares::delete(&ctx, &id).await.expect("reset");
+        assert!(
+            repo::shares::find_by_id(&ctx, &id).await.is_err(),
+            "a share that names nothing is removed when it is found"
+        );
 
         // A row whose end cannot be established.
         seed_share(&ctx, &[("expires_at", json!(null))]).await;
@@ -571,18 +599,20 @@ mod tests {
     /// A request that serves nothing must not spend one of a capped share's
     /// accesses.
     ///
-    /// The share below allows exactly one access and its object is missing.
-    /// Once the object is there, that one access must still be available.
+    /// The share below allows exactly one access and its file cannot be looked up.
+    /// Once it can, that one access must still be available, and the share is
+    /// still there: an outage is not a missing file.
     #[tokio::test]
     async fn a_request_that_serves_nothing_does_not_spend_an_access() {
         let ctx = share_ctx("photos", "alice").await;
+        let stored: &[u8] = b"the-bytes";
+        seed_legacy_object(&ctx, "photos", "a.png", stored, "image/png", "alice").await;
         let id = seed_share(&ctx, &[("max_access_count", json!(1))]).await;
 
-        let out = direct_access(&ctx, OPAQUE_TOKEN).await;
-        assert!(
-            output_is_error(out, "NotFound").await,
-            "a share whose object is gone must fail"
-        );
+        let outage =
+            FailingDbOpContext::new(ctx.clone(), vec![("database.list", repo::objects::TABLE)]);
+        let out = direct_access(&outage, OPAQUE_TOKEN).await;
+        assert!(output_is_error(out, "Internal").await);
         assert_eq!(
             repo::shares::find_by_id(&ctx, &id)
                 .await
@@ -592,8 +622,6 @@ mod tests {
             "nothing was served, so no access was spent"
         );
 
-        let stored: &[u8] = b"the-bytes";
-        seed_legacy_object(&ctx, "photos", "a.png", stored, "image/png", "alice").await;
         let body = served_bytes(direct_access(&ctx, OPAQUE_TOKEN).await).await;
         assert_eq!(
             body, stored,
@@ -686,5 +714,143 @@ mod tests {
                 .is_err(),
             "the superseded blob at the object key is deleted"
         );
+    }
+
+    /// `POST /b/cloudstorage/shares` for `photos/a.png`: the link's token.
+    async fn share_a_png(ctx: &dyn Context) -> String {
+        let out = crate::blocks::files::cloud::handle_create_share(
+            ctx,
+            &routed(auth_msg("create", "/b/cloudstorage/shares", "alice")),
+            wafer_run::InputStream::from_bytes(
+                json!({"bucket": "photos", "key": "a.png"})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        )
+        .await;
+        output_json(out).await["token"]
+            .as_str()
+            .expect("a token")
+            .to_string()
+    }
+
+    async fn upload_a_png(ctx: &dyn Context, bytes: &[u8]) {
+        let out = crate::blocks::files::storage::handle_upload_object(
+            ctx,
+            &upload_msg("photos", "a.png", "image/png", "alice"),
+            wafer_run::InputStream::from_bytes(bytes.to_vec()),
+        )
+        .await;
+        assert_eq!(crate::test_support::output_http_status(out).await, 200);
+    }
+
+    async fn delete_a_png(ctx: &dyn Context) {
+        let path = "/b/storage/api/buckets/photos/objects/a.png";
+        let out = crate::blocks::files::storage::handle_delete_object(
+            ctx,
+            &routed(auth_msg("delete", path, "alice")),
+        )
+        .await;
+        assert_eq!(output_json(out).await["deleted"], json!(true));
+    }
+
+    /// Deleting a file ends its links for good: they are gone from the table,
+    /// and a file uploaded under the same name later is not what they open.
+    #[tokio::test]
+    async fn a_deleted_files_link_never_opens_the_next_file_of_that_name() {
+        let ctx = share_ctx("photos", "alice").await;
+        upload_a_png(&ctx, b"shared on purpose").await;
+        let token = share_a_png(&ctx).await;
+        assert_eq!(
+            served_bytes(direct_access(&ctx, &token).await).await,
+            b"shared on purpose"
+        );
+
+        delete_a_png(&ctx).await;
+        assert_eq!(browser_page(&ctx, &token).await.0, 404);
+        assert_eq!(repo::shares::count_all(&ctx).await.expect("count"), 0);
+
+        upload_a_png(&ctx, b"never shared").await;
+        assert!(
+            output_is_error(direct_access(&ctx, &token).await, "NotFound").await,
+            "the old link must not open a file nobody shared"
+        );
+    }
+
+    /// Replacing a file is not deleting it: its link serves the new version.
+    #[tokio::test]
+    async fn a_replaced_files_link_serves_the_new_version() {
+        let ctx = share_ctx("photos", "alice").await;
+        upload_a_png(&ctx, b"version one").await;
+        let token = share_a_png(&ctx).await;
+        upload_a_png(&ctx, b"version two").await;
+        assert_eq!(
+            served_bytes(direct_access(&ctx, &token).await).await,
+            b"version two"
+        );
+    }
+
+    /// A file deleted — and its name taken again — while a link to it is being
+    /// made leaves no link: the delete ended the shares there were, and this
+    /// one was not there yet.
+    #[tokio::test]
+    async fn a_file_deleted_while_it_is_being_shared_gets_no_link() {
+        for name_taken_again in [false, true] {
+            let ctx = share_ctx("photos", "alice").await;
+            upload_a_png(&ctx, b"going").await;
+            let meanwhile = ctx.clone();
+            let racing = AfterDbOpContext::new(
+                ctx.clone(),
+                "database.create",
+                repo::shares::TABLE,
+                async move {
+                    // The delete's own share removal ran before the insert.
+                    repo::objects::delete_by_bucket_key(&meanwhile, "photos", "a.png")
+                        .await
+                        .expect("delete the row");
+                    if name_taken_again {
+                        upload_a_png(&meanwhile, b"another file").await;
+                    }
+                },
+            );
+
+            let out = crate::blocks::files::cloud::handle_create_share(
+                &racing,
+                &routed(auth_msg("create", "/b/cloudstorage/shares", "alice")),
+                wafer_run::InputStream::from_bytes(
+                    json!({"bucket": "photos", "key": "a.png"})
+                        .to_string()
+                        .into_bytes(),
+                ),
+            )
+            .await;
+
+            assert!(racing.fired(), "the point in the handler was reached");
+            assert!(output_is_error(out, "NotFound").await);
+            assert_eq!(repo::shares::count_all(&ctx).await.expect("count"), 0);
+        }
+    }
+
+    /// A replacement that settles while a link is being opened deletes the
+    /// blob the link had just resolved. The file is not gone, so the link
+    /// serves the new version and stays.
+    #[tokio::test]
+    async fn a_file_replaced_while_its_link_is_opened_is_served_not_ended() {
+        let ctx = share_ctx("photos", "alice").await;
+        upload_a_png(&ctx, b"version one").await;
+        let token = share_a_png(&ctx).await;
+        let meanwhile = ctx.clone();
+        let racing = AfterDbOpContext::new(
+            ctx.clone(),
+            "database.list",
+            repo::objects::TABLE,
+            async move { upload_a_png(&meanwhile, b"version two").await },
+        );
+
+        let body = served_bytes(direct_access(&racing, &token).await).await;
+
+        assert!(racing.fired(), "the point in the handler was reached");
+        assert_eq!(body, b"version two");
+        assert_eq!(repo::shares::count_all(&ctx).await.expect("count"), 1);
     }
 }

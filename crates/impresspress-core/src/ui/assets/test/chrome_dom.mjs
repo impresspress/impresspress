@@ -219,8 +219,10 @@ class StubElement extends StubNode {
     this.attributes = {};
     for (const [k, v] of Object.entries(attributes)) this.setAttribute(k, v);
     this.textContent = '';
-    this.value = attributes.value || '';
-    this.defaultValue = this.value;
+    // An untouched field's value is its default; assigning `value` parts them.
+    this.defaultValue = attributes.value || '';
+    this._value = null;
+    this.selected = 0;
     this.defaultChecked = this.hasAttribute('checked');
     this.type = attributes.type || '';
     // Rendered unless a test says otherwise: `getClientRects()` is what the
@@ -228,6 +230,20 @@ class StubElement extends StubNode {
     this.displayed = true;
     // `getBoundingClientRect()`; a test sets it where geometry matters.
     this.box = { left: 0, top: 0, right: 100, bottom: 100 };
+  }
+
+  get value() {
+    return this._value === null ? this.defaultValue : this._value;
+  }
+  set value(text) {
+    this._value = text;
+  }
+  /** What the browser shows of the element: here, the text it was given. */
+  get innerText() {
+    return this.textContent;
+  }
+  select() {
+    this.selected += 1;
   }
 
   get className() {
@@ -367,9 +383,10 @@ export function tick() {
 
 /**
  * Load `chrome.js` against a fresh document. Returns the document, element
- * builders, and the htmx/user events a test fires.
+ * builders, and the htmx/user events a test fires. `clipboard` is
+ * `navigator.clipboard`; without it there is none, as on a plain-http page.
  */
-export function loadChromeDom() {
+export function loadChromeDom({ clipboard } = {}) {
   const doc = new StubDocument();
   const toastContainer = new StubElement(doc, 'div', {
     id: 'toast-container',
@@ -384,7 +401,7 @@ export function loadChromeDom() {
   const sandbox = {
     window,
     document: doc,
-    navigator: { platform: 'Linux' },
+    navigator: { platform: 'Linux', ...(clipboard ? { clipboard } : {}) },
     Element: StubElement,
     CustomEvent: StubCustomEvent,
     setTimeout: (fn, ms) => {

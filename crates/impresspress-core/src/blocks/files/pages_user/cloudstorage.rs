@@ -47,8 +47,9 @@ pub struct ShareRow {
     pub state: ShareState,
 }
 
-impl From<&(repo::shares::ShareRow, ShareState)> for ShareRow {
-    fn from((row, state): &(repo::shares::ShareRow, ShareState)) -> Self {
+impl ShareRow {
+    /// `row` as it stands at `now`.
+    fn new(row: &repo::shares::ShareRow, now: chrono::DateTime<chrono::Utc>) -> Self {
         Self {
             id: row.id.clone(),
             link: share::link_path(&row.token),
@@ -58,20 +59,19 @@ impl From<&(repo::shares::ShareRow, ShareState)> for ShareRow {
             expires_at: row.expires_at.clone(),
             access_count: row.access_count,
             max_access_count: row.max_access_count,
-            state: *state,
+            state: row.own_state(now),
         }
     }
 }
 
 /// A share link's state as both share tables show it. Only a link that opens
-/// is green; the ones that ended as they were set to are neutral, and the two
-/// that ended some other way stand out.
+/// is green; the ones that ended as they were set to are neutral, and a broken
+/// one stands out.
 pub(crate) fn share_state_badge(state: ShareState) -> Markup {
     let (variant, label) = match state {
         ShareState::Active => (BadgeVariant::Success, "Active"),
         ShareState::UsedUp => (BadgeVariant::Secondary, "Used up"),
         ShareState::Expired => (BadgeVariant::Secondary, "Expired"),
-        ShareState::FileDeleted => (BadgeVariant::Warning, "File deleted"),
         ShareState::Unavailable => (BadgeVariant::Danger, "Unavailable"),
     };
     components::badge(variant, label)
@@ -179,9 +179,9 @@ const SHARE_COLUMNS: [TableCol<'static>; 6] = [
 /// ([`share_rest`]), so the row's controls stay in view. With no links it is a
 /// note with the way to make one.
 ///
-/// "Copy link" carries the link's path; `files-browser.js` copies the whole
-/// URL, and where the browser will not let it, shows the URL in the page's
-/// share dialog ([`super::render_share_link`]) to be selected.
+/// "Copy link" carries the link's path; `files-browser.js` puts the page's
+/// origin in front and copies the whole URL (`window.impresspressCopy`, which
+/// shows it to be copied by hand where the browser will not let it).
 pub fn render_shares_table(rows: &[ShareRow]) -> Markup {
     let table = DataTable::new(&SHARE_COLUMNS)
         .rows(
@@ -261,13 +261,10 @@ async fn list_shares_for_user(
     ctx: &dyn Context,
     user_id: &str,
 ) -> Result<CappedList<ShareRow>, wafer_run::WaferError> {
-    let CappedList { rows, truncated } = repo::shares::list_all_for_user(ctx, user_id).await?;
-    let rows = repo::shares::with_states(ctx, rows)
+    let now = chrono::Utc::now();
+    Ok(repo::shares::list_all_for_user(ctx, user_id)
         .await?
-        .iter()
-        .map(ShareRow::from)
-        .collect();
-    Ok(CappedList { rows, truncated })
+        .map(|row| ShareRow::new(&row, now)))
 }
 
 /// GET `/b/cloudstorage/` — share list with quota card.
@@ -309,11 +306,6 @@ pub async fn cloudstorage_page(ctx: &dyn Context, msg: &Message) -> OutputStream
     let body = html! {
         (render_quota_card(&quota))
         (render_share_links_card(&shares))
-        (components::modal(
-            super::SHARE_DIALOG_ID,
-            "Share link",
-            super::render_share_link("Anyone who has this link can open "),
-        ))
         (super::render_bootstrap_script("", ""))
     };
 
@@ -349,7 +341,7 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v))
             .collect(),
         });
-        let projected = ShareRow::from(&(row, ShareState::Active));
+        let projected = ShareRow::new(&row, "2026-05-07T00:00:00Z".parse().expect("instant"));
         assert_eq!(projected.link, "/b/storage/direct/tok12345abcdef-more");
         assert_eq!(projected.bucket, "photos");
         assert_eq!(projected.key, "a.png");
@@ -575,33 +567,26 @@ mod integration_tests {
         assert!(body.contains("photos"));
         assert!(body.contains("a.png"));
         assert!(body.contains(">2 (no limit)<"), "accesses cell: {body}");
-        assert!(
-            body.contains(r#"id="share-link""#) && body.contains(r#"id="share-url""#),
-            "the dialog that shows a link that could not be copied: {body}"
-        );
     }
 
-    /// A link that no longer opens says why, and administration's table and
-    /// "Active shares" figure agree with it.
+    /// A link that no longer opens says why, on the owner's page and on
+    /// administration's alike, and the overview's figure is how many links
+    /// that table lists.
     #[tokio::test]
-    async fn every_share_surface_agrees_on_which_links_work() {
+    async fn every_share_surface_agrees() {
         use crate::blocks::files::pages_admin;
 
         let ctx = TestContext::with_files().await;
-        let obj = json!({"bucket": "photos", "key": "a.png", "size": 1, "uploaded_by": "admin_1"});
-        repo::objects::seed(&ctx, crate::util::json_map(obj))
-            .await
-            .expect("seed obj");
         let ahead = (chrono::Utc::now() + chrono::Duration::days(7)).to_rfc3339();
         let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-        for (token, key, expires, count, max) in [
-            ("live", "a.png", &ahead, 3, json!(null)),
-            ("used", "a.png", &ahead, 1, json!(1)),
-            ("late", "a.png", &past, 0, json!(null)),
-            ("gone", "deleted.png", &ahead, 0, json!(5)),
+        for (token, expires, count, max) in [
+            ("live", json!(ahead), 3, json!(null)),
+            ("used", json!(ahead), 1, json!(1)),
+            ("late", json!(past), 0, json!(5)),
+            ("broken", json!(null), 0, json!(7)),
         ] {
             let share = json!({
-                "token": token, "bucket": "photos", "key": key, "created_by": "admin_1",
+                "token": token, "bucket": "photos", "key": "a.png", "created_by": "admin_1",
                 "expires_at": expires, "access_count": count, "max_access_count": max,
             });
             repo::shares::seed(&ctx, crate::util::json_map(share))
@@ -621,7 +606,7 @@ mod integration_tests {
                 r#"data-label="Status"><span class="badge badge-success">Active</span>"#,
                 r#"data-label="Status"><span class="badge badge-secondary">Used up</span>"#,
                 r#"data-label="Status"><span class="badge badge-secondary">Expired</span>"#,
-                r#"data-label="Status"><span class="badge badge-warning">File deleted</span>"#,
+                r#"data-label="Status"><span class="badge badge-danger">Unavailable</span>"#,
                 ">3 (no limit)<",
                 ">1 of 1<",
                 ">0 of 5<",
@@ -634,10 +619,12 @@ mod integration_tests {
             pages_admin::overview(&ctx, &admin_msg("retrieve", "/b/storage/admin/")).await,
         )
         .await;
+        let listed = admin.matches(r#"<td data-label="Status">"#).count();
+        assert_eq!(listed, 4, "{admin}");
         assert!(
-            overview.contains(
-                r#"<div class="stat__label">Active shares</div><div class="stat__value">1</div>"#
-            ),
+            overview.contains(&format!(
+                r#"<div class="stat__label">Share links</div><div class="stat__value">{listed}</div>"#
+            )),
             "{overview}"
         );
     }

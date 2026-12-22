@@ -163,16 +163,16 @@ pub(super) async fn handle_create_share(
     // exists. A `Pending` row is an upload in flight — a first upload or a
     // replacement — so which bytes a link would serve is not settled yet: a
     // 409 to retry once it finishes.
-    match repo::objects::find_by_bucket_key(ctx, &body.bucket, &body.key).await {
+    let object = match repo::objects::find_by_bucket_key(ctx, &body.bucket, &body.key).await {
         Ok(Some(object)) => match object.status {
-            ObjectStatus::Complete => {}
+            ObjectStatus::Complete => object,
             ObjectStatus::Pending => {
                 return err_conflict("File upload still in progress; retry once it finishes")
             }
         },
         Ok(None) => return err_not_found("File not found"),
         Err(e) => return crud::db_error_internal(e, "Object lookup failed"),
-    }
+    };
 
     // Mint the token that addresses the share row. It carries no expiry of
     // its own — the row below is the only clock on this link.
@@ -221,14 +221,30 @@ pub(super) async fn handle_create_share(
         expires_at: &expires_at,
         max_access_count,
     };
-    match repo::shares::insert(ctx, new_share).await {
-        Ok(row) => ok_json(&ShareCreatedResponse {
-            id: row.id,
-            direct_url: super::share::link_path(&token),
-            token,
-        }),
-        Err(e) => crud::db_error_internal(e, "Database error"),
+    let share = match repo::shares::insert(ctx, new_share).await {
+        Ok(share) => share,
+        Err(e) => return crud::db_error_internal(e, "Database error"),
+    };
+
+    // Deleting a file ends the shares it has at that moment, and this one was
+    // not there yet if the delete landed after the lookup above. The file is
+    // the same one only while its row is: a name deleted and uploaded again
+    // has a new row, and the link must not open that file.
+    let refusal = match repo::objects::find_by_bucket_key(ctx, &body.bucket, &body.key).await {
+        Ok(Some(now)) if now.id == object.id => {
+            return ok_json(&ShareCreatedResponse {
+                id: share.id,
+                direct_url: super::share::link_path(&token),
+                token,
+            })
+        }
+        Ok(_) => err_not_found("File not found"),
+        Err(e) => crud::db_error_internal(e, "Object lookup failed"),
+    };
+    if let Err(e) = repo::shares::delete(ctx, &share.id).await {
+        tracing::error!(error = %e, share_id = %share.id, "could not remove a share whose file could not be confirmed");
     }
+    refusal
 }
 
 pub(super) async fn handle_delete_share(ctx: &dyn Context, msg: &Message) -> OutputStream {

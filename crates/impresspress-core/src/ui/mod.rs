@@ -723,9 +723,10 @@ pub fn unauthenticated_response(msg: &wafer_run::Message) -> wafer_run::OutputSt
 /// An API path answers JSON whatever the client accepts — a browser tab
 /// opened on `/b/admin/api/nope` is still talking to the API.
 ///
-/// The one page-or-API decision every status answer here makes: the 401
-/// redirect, the 403, the 404, the 500 and a classified refusal.
-fn wants_page(msg: &wafer_run::Message) -> bool {
+/// The one page-or-API decision every status answer makes: here, the 401
+/// redirect, the 403, the 404, the 500 and a classified refusal; and the
+/// files block's page for a dead share link.
+pub(crate) fn wants_page(msg: &wafer_run::Message) -> bool {
     let accept = msg.get_meta("http.header.accept");
     accept.contains("text/html")
         && !accept.contains("application/json")

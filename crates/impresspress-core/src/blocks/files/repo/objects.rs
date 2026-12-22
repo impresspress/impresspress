@@ -19,7 +19,7 @@
 //! ([`find_blob_key`]). A NULL `blob_key` is a row written before migration
 //! 005, whose bytes are at the object's own key.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::HashMap;
 
 use wafer_block::{
     db::{Filter, FilterOp, ListOptions, SortField},
@@ -30,7 +30,7 @@ use wafer_run::{context::Context, ErrorCode, WaferError};
 
 use super::{
     super::{contracts::ObjectStatus, models::QuotaConfig},
-    Page,
+    shares, Page,
 };
 use crate::{
     db_read::{self, Bound},
@@ -200,57 +200,6 @@ pub async fn find_by_bucket_key(
     )
     .await?;
     records.first().map(ObjectRow::from_record).transpose()
-}
-
-/// Keys bound to one statement of [`stored_among`]: under D1's cap of 100
-/// bound parameters per statement, with room for the bucket.
-const KEYS_PER_STATEMENT: usize = 90;
-
-/// Which of `wanted` — `(bucket, key)` pairs — hold an object, whatever its
-/// status: a `Pending` row serves the object it is replacing until its upload
-/// settles.
-///
-/// One statement per [`KEYS_PER_STATEMENT`] distinct keys of a bucket.
-pub async fn stored_among<'a>(
-    ctx: &dyn Context,
-    wanted: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> Result<HashSet<(String, String)>, WaferError> {
-    let wanted: Vec<(&str, &str)> = wanted
-        .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let mut stored = HashSet::new();
-    for in_bucket in wanted.chunk_by(|a, b| a.0 == b.0) {
-        for chunk in in_bucket.chunks(KEYS_PER_STATEMENT) {
-            let bucket = chunk[0].0;
-            let keys: Vec<&str> = chunk.iter().map(|(_, key)| *key).collect();
-            let records = db_read::list_bounded(
-                ctx,
-                TABLE,
-                vec![
-                    Filter {
-                        field: "bucket".to_string(),
-                        operator: FilterOp::Equal,
-                        value: serde_json::json!(bucket),
-                    },
-                    Filter {
-                        field: "key".to_string(),
-                        operator: FilterOp::In,
-                        value: serde_json::json!(keys),
-                    },
-                ],
-                Bound::OnePer("key asked for, at most KEYS_PER_STATEMENT of them"),
-            )
-            .await?;
-            stored.extend(
-                records
-                    .iter()
-                    .map(|rec| (bucket.to_string(), rec.str_field("key").to_string())),
-            );
-        }
-    }
-    Ok(stored)
 }
 
 fn bucket_key_filters(bucket: &str, key: &str) -> Vec<Filter> {
@@ -809,7 +758,7 @@ pub async fn release_reservation(
 ) -> Result<(), WaferError> {
     let mine = still_claimed_by(&reservation.id, Some(&reservation.claim_id));
     let touched = match &reservation.replaced {
-        None => db::delete_by_filters_count(ctx, TABLE, mine).await?,
+        None => delete_row_and_shares(ctx, &reservation.bucket, &reservation.key, mine).await?,
         Some(previous) => {
             let data = crate::util::json_map(serde_json::json!({
                 "size": previous.size,
@@ -877,33 +826,81 @@ pub async fn mark_complete(
     )
 }
 
-/// Delete every object row in `bucket` (bucket-deletion metadata cleanup).
-pub async fn delete_for_bucket(ctx: &dyn Context, bucket: &str) -> Result<(), WaferError> {
-    db::delete_by_field(
-        ctx,
-        TABLE,
-        "bucket",
-        serde_json::Value::String(bucket.to_string()),
-    )
-    .await
+/// Delete the rows `filters` match and the share links of `shared` — the file
+/// or bucket they describe — in one transaction, and answer how many object
+/// rows went.
+///
+/// The one way an object row is deleted. A share names its file by
+/// `(bucket, key)`, so a share left behind would be a public link to the next
+/// file stored under that name. In one transaction a failure leaves both, so
+/// no order of failures leaves a live link to a missing file.
+///
+/// The links go even when `filters` match nothing (the row changed since it
+/// was read): a statement cannot be conditional on another's row count, and
+/// the error to make is the dead link, not the live one.
+async fn delete_with_shares(
+    ctx: &dyn Context,
+    shared: Vec<Filter>,
+    filters: Vec<Filter>,
+) -> Result<i64, WaferError> {
+    let objects = wire::BatchWrite::DeleteWhere {
+        collection: TABLE.to_string(),
+        filters: crate::util::to_wire_filters(&filters),
+    };
+    let results = db::batch(ctx, vec![shares::delete_write(&shared), objects]).await?;
+    match results.last() {
+        Some(wire::BatchWriteResult::DeletedWhere { rows_affected }) => Ok(*rows_affected),
+        other => Err(WaferError::new(
+            ErrorCode::Internal,
+            format!("a filtered delete answered {other:?}"),
+        )),
+    }
 }
 
-/// Delete `stored`'s row only while it is as it was read: the same
+/// [`delete_with_shares`] for the row of one object.
+async fn delete_row_and_shares(
+    ctx: &dyn Context,
+    bucket: &str,
+    key: &str,
+    row: Vec<Filter>,
+) -> Result<i64, WaferError> {
+    delete_with_shares(ctx, bucket_key_filters(bucket, key), row).await
+}
+
+/// Delete every object row in `bucket`, and every share link into it
+/// (bucket-deletion metadata cleanup).
+pub async fn delete_for_bucket(ctx: &dyn Context, bucket: &str) -> Result<(), WaferError> {
+    let in_bucket = || {
+        vec![Filter {
+            field: "bucket".to_string(),
+            operator: FilterOp::Equal,
+            value: serde_json::Value::String(bucket.to_string()),
+        }]
+    };
+    delete_with_shares(ctx, in_bucket(), in_bucket())
+        .await
+        .map(|_| ())
+}
+
+/// Delete `stored`'s row, and the object's share links with it
+/// ([`delete_with_shares`]), only while the row is as it was read: the same
 /// reservation's `claim_id` and the same status. `false` when it has changed
 /// since — taken over, completed or put back — so the blobs the caller
-/// deleted from what it read may not be all the row names now, and the
-/// caller reads it again.
+/// deletes from what it read may not be all the row names, and the caller
+/// reads it again.
 pub async fn delete_if_unchanged(
     ctx: &dyn Context,
     stored: &StoredRow,
 ) -> Result<bool, WaferError> {
     let mut unchanged = still_claimed_by(&stored.row.id, stored.claim_id.as_deref());
     unchanged.push(status_is(stored.row.status));
-    Ok(db::delete_by_filters_count(ctx, TABLE, unchanged).await? > 0)
+    let StoredRow { row, .. } = stored;
+    Ok(delete_row_and_shares(ctx, &row.bucket, &row.key, unchanged).await? > 0)
 }
 
-/// Test helper: delete the object row for `(bucket, key)` outright, as a
-/// concurrent request deleting the object does to an upload's row.
+/// Test helper: delete the object row for `(bucket, key)` outright and leave
+/// its shares, as a concurrent request deleting the object does to an
+/// upload's row, and as every delete did before migration 006.
 #[cfg(test)]
 pub async fn delete_by_bucket_key(
     ctx: &dyn Context,

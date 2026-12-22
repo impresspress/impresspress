@@ -126,7 +126,7 @@ test('a bulk delete confirms in the dialog, removes the rows and says so', async
 
   const dialog = page.getByRole('alertdialog', { name: 'Delete files' });
   await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText("Delete 2 files? This can't be undone.");
+  await expect(dialog).toContainText("Delete 2 files? Share links to them stop working. This can't be undone.");
   // Cancel, not the destructive button, has focus: a stray Enter cancels.
   await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
   await page.keyboard.press('Enter');
@@ -173,8 +173,6 @@ async function openShare(page: Page, key: string) {
   return dialog;
 }
 
-const COPY_FAILED = "The link couldn't be copied. Select it and copy it yourself.";
-
 test('a created link is shown, copied, and opens for a signed-out visitor', async ({ page, baseURL, context, browser }) => {
   const { bucket } = await seedBucket(baseURL, ['one.txt', 'two.txt']);
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: baseURL });
@@ -192,7 +190,7 @@ test('a created link is shown, copied, and opens for a signed-out visitor', asyn
   await expect(dialog.getByRole('button', { name: 'Create link' })).toBeHidden();
 
   await dialog.getByRole('button', { name: 'Copy', exact: true }).click();
-  await expect(dialog.getByRole('status').filter({ hasText: 'Link copied.' })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Copied', exact: true })).toBeVisible();
   const url = await field.inputValue();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(url);
 
@@ -231,8 +229,7 @@ test('with no clipboard, one link is created and shown, and the shares page show
   await expect(dialog.getByText('Share link created.')).toBeVisible();
   const url = await dialog.getByLabel('Link').inputValue();
   await dialog.getByRole('button', { name: 'Copy', exact: true }).click();
-  await expect(dialog).toContainText(COPY_FAILED);
-  await expect(dialog.getByLabel('Link')).toHaveValue(url);
+  await expect(dialog.getByText("Couldn't copy it. Select it and copy it yourself.")).toBeVisible();
   expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(url);
   await dialog.getByRole('button', { name: 'Done' }).click();
   await expect(dialog).toBeHidden();
@@ -241,9 +238,16 @@ test('with no clipboard, one link is created and shown, and the shares page show
   await page.goto('/b/cloudstorage/', { waitUntil: 'networkidle' });
   const rows = page.locator('#share-listing tbody tr', { hasText: `${bucket}/notes.txt` });
   await expect(rows).toHaveCount(1);
-  await rows.getByRole('button', { name: `Copy link for ${bucket}/notes.txt` }).click();
-  await expect(dialog).toContainText(COPY_FAILED);
-  await expect(dialog.getByLabel('Link')).toHaveValue(url);
+  const copy = rows.getByRole('button', { name: `Copy link for ${bucket}/notes.txt` });
+  await copy.click();
+  const byHand = page.getByRole('dialog', { name: 'Copy this yourself' });
+  const text = byHand.getByRole('textbox');
+  await expect(text).toHaveValue(url);
+  await expect(text).toBeFocused();
+  expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(url);
+  await page.keyboard.press('Escape');
+  await expect(byHand).toBeHidden();
+  await expect(copy).toBeFocused();
 });
 
 test('a refused cap is said at its field and creates nothing', async ({ page, baseURL }) => {
@@ -266,8 +270,8 @@ test('a refused cap is said at its field and creates nothing', async ({ page, ba
   await expect(dialog.getByText('Share link created.')).toBeVisible();
 });
 
-test('the shares page says which links work, and a dead one is a page', async ({ page, baseURL, browser }) => {
-  const { bucket, share, remove, revoke } = await seedBucket(baseURL, ['gone.txt', 'once.txt', 'revoked.txt']);
+test('the shares page says which links work, a dead one is a page, and a deleted file has none', async ({ page, baseURL, browser }) => {
+  const { bucket, share, upload, remove, revoke } = await seedBucket(baseURL, ['gone.txt', 'once.txt', 'revoked.txt']);
   await share('gone.txt');
   await share('once.txt', 1);
   const revoked = await share('revoked.txt');
@@ -283,11 +287,13 @@ test('the shares page says which links work, and a dead one is a page', async ({
   const visitor = await browser.newContext({ storageState: { cookies: [], origins: [] } });
   expect((await visitor.request.get(links.once)).status()).toBe(200);
   await remove('gone.txt');
+  await upload('gone.txt');
   await revoke(revoked);
 
   const visit = await visitor.newPage();
   for (const [url, status, sentence] of [
-    [links.gone, 404, 'The file behind this share link is no longer available.'],
+    // The name holds a file again; its old link does not open that one.
+    [links.gone, 404, "This share link doesn't exist or has been revoked."],
     [links.revoked, 404, "This share link doesn't exist or has been revoked."],
     [links.once, 403, 'Share link access limit reached'],
   ] as const) {
@@ -300,7 +306,7 @@ test('the shares page says which links work, and a dead one is a page', async ({
   await page.reload({ waitUntil: 'networkidle' });
   await expect(row('once.txt').locator('[data-label="Accesses"]')).toHaveText('1 of 1');
   await expect(row('once.txt').locator('[data-label="Status"]')).toHaveText('Used up');
-  await expect(row('gone.txt').locator('[data-label="Status"]')).toHaveText('File deleted');
+  await expect(row('gone.txt')).toHaveCount(0);
   await expect(row('revoked.txt')).toHaveCount(0);
 });
 
@@ -313,6 +319,18 @@ test('Download saves a file the browser would show', async ({ page, baseURL }) =
   await page.getByRole('menuitem', { name: 'Download' }).click();
   expect((await saving).suggestedFilename()).toBe('notes.txt');
   await expect(page).toHaveURL(new RegExp(`/b/storage/${bucket}/$`));
+});
+
+test('a Download the server refuses is toasted and leaves the page where it is', async ({ page, baseURL }) => {
+  const { bucket, remove } = await seedBucket(baseURL, ['notes.txt']);
+  await loginAsAdmin(page);
+  await page.goto(`/b/storage/${bucket}/`, { waitUntil: 'networkidle' });
+  await remove('notes.txt');
+  await page.getByRole('button', { name: 'Actions for notes.txt' }).click();
+  await page.getByRole('menuitem', { name: 'Download' }).click();
+  await expect(page.locator('#toast-container [role="alert"]')).toContainText("notes.txt couldn't be downloaded: ");
+  await expect(page).toHaveURL(new RegExp(`/b/storage/${bucket}/$`));
+  await expect(page.getByRole('button', { name: 'Actions for notes.txt' })).toBeVisible();
 });
 
 test('revoking a share link confirms in the dialog and updates the list in place', async ({ page, baseURL }) => {
@@ -351,12 +369,8 @@ test('revoking a share link confirms in the dialog and updates the list in place
  */
 test('the share and file tables fit their card at every width', async ({ page, baseURL }) => {
   const long = 'quarterly-report-2026-final-version-for-the-board.pdf';
-  // The widest status a row has, beside the one most rows have.
-  const gone = 'gone.txt';
-  const seeded = await seedBucket(baseURL, [long, gone]);
+  const seeded = await seedBucket(baseURL, [long]);
   const id = await seeded.share(long);
-  const goneId = await seeded.share(gone);
-  await seeded.remove(gone);
   try {
     await loginAsAdmin(page);
     const file = `${seeded.bucket}/${long}`;
@@ -379,7 +393,6 @@ test('the share and file tables fit their card at every width', async ({ page, b
     expect(found, 'a page or table scrolled sideways, or a row control left the screen').toEqual({});
   } finally {
     await seeded.revoke(id);
-    await seeded.revoke(goneId);
     await seeded.remove(long);
     await seeded.drop();
   }

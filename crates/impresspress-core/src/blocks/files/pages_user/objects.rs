@@ -249,8 +249,10 @@ pub fn render_objects_table(
 /// (`shareModal`) writes the object it is about into `#share-object` and opens
 /// it through chrome.js's `openModal` event, and its form handler POSTs
 /// `/b/cloudstorage/shares`. Once the link exists the form gives way to
-/// `[data-share-result]`, which shows it ([`super::render_share_link`]) and
-/// has nothing left to submit.
+/// `[data-share-result]`, which shows it in a read-only field and has nothing
+/// left to submit. The field is what makes the link obtainable where the
+/// browser gives a page no clipboard; Copy is chrome.js's `copy-text`, which
+/// selects the field when it cannot copy it.
 ///
 /// The expiry values are HOURS — the unit that endpoint takes in
 /// `expires_in_hours`; the labels are the days the user thinks in. There is
@@ -264,7 +266,7 @@ pub fn render_objects_table(
 /// field, above the buttons otherwise.
 pub(crate) fn render_share_modal() -> Markup {
     components::modal(
-        super::SHARE_DIALOG_ID,
+        "share-link",
         "Share link",
         html! {
             form method="dialog" {
@@ -293,7 +295,21 @@ pub(crate) fn render_share_modal() -> Markup {
                 }))
             }
             div data-share-result hidden {
-                (super::render_share_link("Share link created. Anyone who has it can open "))
+                p .mb-3 {
+                    "Share link created. Anyone who has it can open " code #share-link-file {} "."
+                }
+                div .form-group {
+                    label .form-label for="share-url" { "Link" }
+                    div .input-group {
+                        input .form-input #share-url type="text" readonly;
+                        (Action::secondary("Copy", ActionTarget::Delegated("copy-text"))
+                            .data("copy-source", "share-url")
+                            .render())
+                    }
+                }
+                (components::modal_footer(
+                    Action::primary("Done", ActionTarget::Delegated("modal-close")).render(),
+                ))
             }
         },
     )
@@ -839,7 +855,7 @@ mod tests {
             "{result}"
         );
         assert!(
-            result.contains(r#"data-action="copy-share-url""#),
+            result.contains(r#"data-copy-source="share-url""#),
             "{result}"
         );
         assert!(

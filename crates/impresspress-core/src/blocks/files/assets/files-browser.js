@@ -199,7 +199,8 @@
   }
 
   // A delete — a selection, or one file from its menu — asks first: "Delete
-  // 40 files? This can't be undone." While the deletes run, "Delete
+  // 40 files? Share links to them stop working. This can't be undone."
+  // (deleting a file deletes its links, whether or not it has any). While the deletes run, "Delete
   // selected" is disabled and busy, so a second click cannot start them
   // twice.
   let deleting = false;
@@ -208,10 +209,15 @@
     const boot = readBootstrap() || {};
     if (!boot.bucket || !keys.length || deleting) return;
     const bucket = boot.bucket;
-    const name = keys.length === 1 ? keys[0].split('/').pop() : plural(keys.length, 'file');
+    const one = keys.length === 1;
+    const name = one ? keys[0].split('/').pop() : plural(keys.length, 'file');
     askToConfirm(
-      'Delete ' + name + "? This can't be undone.",
-      keys.length === 1 ? 'Delete file' : 'Delete files',
+      'Delete ' +
+        name +
+        '? Share links to ' +
+        (one ? 'it' : 'them') +
+        " stop working. This can't be undone.",
+      one ? 'Delete file' : 'Delete files',
       opener,
       () => deleteKeys(bucket, keys, opener)
     );
@@ -329,15 +335,7 @@
       menuItem('Share', () => shareModal(bucket, key, trigger)),
       menuItem('Download', () => {
         trigger.focus();
-        // `download=1` is answered as an attachment, so this saves the file
-        // and the page stays.
-        window.location.assign(
-          '/b/storage/api/buckets/' +
-            encodeURIComponent(bucket) +
-            '/objects/' +
-            encodeURIComponent(key) +
-            '?download=1'
-        );
+        downloadFile(bucket, key);
       }),
       menuItem('Delete', () => askToDelete([key], trigger), true)
     );
@@ -371,6 +369,38 @@
     trigger.setAttribute('aria-expanded', 'true');
     openMenu = { menu: menu, trigger: trigger };
     items[focusIndex < 0 ? items.length - 1 : focusIndex].focus();
+  }
+
+  // Save a file without leaving the page. It is fetched rather than navigated
+  // to, because a refusal (the file is gone, the session ended) is an answer
+  // to read, not a page to land on: it is toasted in the server's words.
+  async function downloadFile(bucket, key) {
+    const name = key.split('/').pop();
+    const failed = name + " couldn't be downloaded";
+    let blob;
+    try {
+      const resp = await fetch(
+        '/b/storage/api/buckets/' + encodeURIComponent(bucket) + '/objects/' + encodeURIComponent(key)
+      );
+      if (!resp.ok) {
+        const refusal = await resp.json().catch(() => ({}));
+        showToast(failed + (refusal.message ? ': ' + refusal.message : '. Try again.'), 'error');
+        return;
+      }
+      blob = await resp.blob();
+    } catch (e) {
+      showToast(failed + '. Check your connection and try again.', 'error');
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    // Not at once: a browser may still be opening the URL to save it.
+    window.setTimeout(() => URL.revokeObjectURL(url), 10000);
   }
 
   // A share link's revoke button (`cloudstorage::render_shares_table`): it
@@ -416,70 +446,27 @@
     }
   }
 
-  // Put `text` on the clipboard. Resolves to whether it got there: the
-  // clipboard API is missing on a plain-http origin and can refuse anywhere
-  // else, and a caller has to have another way to hand the text over.
-  async function copyText(text) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  const COPY_FAILED = "The link couldn't be copied. Select it and copy it yourself.";
-
-  // The page's share dialog (`pages_user::SHARE_DIALOG_ID`), server-rendered
-  // as the shared `components::modal`. It opens through chrome.js — the same
-  // `openModal` event the htmx trigger header uses — which returns focus to
-  // `opener` when it closes.
-  function openShareDialog(opener) {
-    document.body.dispatchEvent(
-      new CustomEvent('openModal', { detail: { id: 'share-link', opener: opener } })
-    );
-  }
-
-  // Fill in the link panel (`pages_user::render_share_link`) of the open
-  // dialog `dlg` and leave the URL selected, ready for the keyboard's own
-  // copy. textContent and an attribute, never innerHTML: `file` is
+  // Fill in the link panel of the share dialog `dlg` and leave the URL
+  // selected, ready for the keyboard's own copy; its Copy is chrome.js's
+  // `copy-text`. textContent and an attribute, never innerHTML: `file` is
   // user-chosen. The URL is the field's default value, so chrome.js does not
   // take it for unsaved input and ask before Esc closes the dialog.
-  function showShareLink(dlg, url, file, note) {
+  function showShareLink(dlg, url, file) {
     dlg.querySelector('#share-link-file').textContent = file;
-    dlg.querySelector('#share-note').textContent = note;
     const field = dlg.querySelector('#share-url');
     field.setAttribute('value', url);
     field.focus();
     field.select();
   }
 
-  // The link panel's Copy, and a share row's "Copy link"
-  // (`cloudstorage::render_shares_table`), which shows the link in the dialog
-  // when it could not copy it.
-  function copyButtons() {
+  // A share row's "Copy link" (`cloudstorage::render_shares_table`). Where the
+  // browser refuses, `impresspressCopy` (ui/assets/chrome.js) shows the link.
+  function copyLinks() {
     document.addEventListener('click', async (e) => {
-      const copy = e.target.closest('[data-action="copy-share-url"]');
-      if (copy) {
-        const dlg = copy.closest('dialog');
-        const field = dlg.querySelector('#share-url');
-        const copied = await copyText(field.value);
-        dlg.querySelector('#share-note').textContent = copied ? 'Link copied.' : COPY_FAILED;
-        if (!copied) {
-          field.focus();
-          field.select();
-        }
-        return;
-      }
       const row = e.target.closest('[data-action="copy-share-link"]');
       if (!row) return;
       const url = window.location.origin + row.dataset.shareLink;
-      if (await copyText(url)) {
-        showToast('Link copied', 'success');
-        return;
-      }
-      openShareDialog(row);
-      showShareLink(document.getElementById('share-link'), url, row.dataset.file, COPY_FAILED);
+      if (await window.impresspressCopy(url, { opener: row })) showToast('Link copied', 'success');
     });
   }
 
@@ -500,7 +487,10 @@
     shareErrors(dlg, '', '');
     // textContent, never innerHTML: bucket and key are user-chosen names.
     dlg.querySelector('#share-object').textContent = bucket + '/' + key;
-    openShareDialog(opener);
+    // chrome.js opens it, and returns focus to `opener` when it closes.
+    document.body.dispatchEvent(
+      new CustomEvent('openModal', { detail: { id: 'share-link', opener: opener } })
+    );
   }
 
   // Say why no link was created: `field` at "Max accesses", `general` above
@@ -515,6 +505,8 @@
       line.hidden = !message;
     }
   }
+
+  const CHECK_SHARES = 'Check Shares for the link before you try again.';
 
   function shareForm() {
     const dlg = document.getElementById('share-link');
@@ -540,6 +532,7 @@
       shareErrors(dlg, '', '');
       let created = null;
       let refusal = null;
+      let unknown = false;
       try {
         const resp = await fetch('/b/cloudstorage/shares', {
           method: 'POST',
@@ -550,21 +543,35 @@
         else refusal = await resp.json();
       } catch (err) {
         // No answer that can be read, so whether a link exists is unknown.
-        refusal = {
-          message: 'No answer from the server. Check Shares for the link before you try again.',
-        };
+        unknown = true;
       }
       const file = target.bucket + '/' + target.key;
       if (shareTarget !== target) {
         // Closed, or open for another file.
-        if (created) showToast('Share link for ' + file + ' created. It is listed in Shares.', 'success');
-        else showToast("The share link for " + file + " couldn't be created.", 'error');
+        if (created) {
+          showToast('Share link for ' + file + ' created. It is listed in Shares.', 'success');
+        } else if (unknown) {
+          showToast(
+            'No answer from the server about the share link for ' + file + '. ' + CHECK_SHARES,
+            'error'
+          );
+        } else {
+          showToast(
+            'The share link for ' +
+              file +
+              " couldn't be created" +
+              (refusal.message ? ': ' + refusal.message : '.'),
+            'error'
+          );
+        }
         return;
       }
       if (!created) {
         submit.disabled = false;
-        const message = refusal.message || "The share link couldn't be created.";
-        const aboutMax = refusal.code === 'invalid_max_access_count';
+        const message = unknown
+          ? 'No answer from the server. ' + CHECK_SHARES
+          : refusal.message || "The share link couldn't be created.";
+        const aboutMax = !unknown && refusal.code === 'invalid_max_access_count';
         shareErrors(dlg, aboutMax ? message : '', aboutMax ? '' : message);
         if (aboutMax) dlg.querySelector('input[name="max"]').focus();
         return;
@@ -574,7 +581,7 @@
       form.reset();
       form.hidden = true;
       dlg.querySelector('[data-share-result]').hidden = false;
-      showShareLink(dlg, window.location.origin + created.direct_url, file, '');
+      showShareLink(dlg, window.location.origin + created.direct_url, file);
     });
   }
 
@@ -665,11 +672,11 @@
   window.impresspressFilesBrowser = {
     init: function () {
       const boot = readBootstrap();
-      // The row menus, the revoke and the copy buttons need no bootstrap (the
+      // The row menus, the revoke and the copy links need no bootstrap (the
       // shares page names no bucket).
       rowMenus();
       revokeButtons();
-      copyButtons();
+      copyLinks();
       // The share form lives on the object list; the bucket-create modal on
       // the bucket lists (no boot bucket). Each binds only where it is.
       shareForm();

@@ -654,6 +654,24 @@ pub struct Seeded {
     pub values: Vec<(String, Value)>,
 }
 
+/// `(table, column)`.
+type ColumnOf = (&'static str, &'static str);
+
+/// A text column that names a row of another table with no foreign key to say
+/// so, and the column it names. The seeded row names the seeded row there, as
+/// a real one would, so a migration that removes rows naming nothing must
+/// leave it.
+const NAMES: &[(ColumnOf, ColumnOf)] = &[
+    (
+        ("impresspress__files__cloud_shares", "bucket"),
+        ("impresspress__files__objects", "bucket"),
+    ),
+    (
+        ("impresspress__files__cloud_shares", "key"),
+        ("impresspress__files__objects", "key"),
+    ),
+];
+
 fn literal(value: &Value) -> String {
     match value {
         Value::String(s) => format!("'{}'", s.replace('\'', "''")),
@@ -694,7 +712,11 @@ fn value_for(table: &Table, table_name: &str, column: &Column, backend: Backend)
     if t.contains("BYTEA") || t.contains("BLOB") {
         return Value::from("");
     }
-    Value::from(format!("seed-{table_name}-{}", column.name))
+    let (table_name, name) = NAMES
+        .iter()
+        .find(|(from, _)| *from == (table_name, column.name.as_str()))
+        .map_or((table_name, column.name.as_str()), |(_, to)| *to);
+    Value::from(format!("seed-{table_name}-{name}"))
 }
 
 /// Insert one row into every table of `schema` except the ledger and

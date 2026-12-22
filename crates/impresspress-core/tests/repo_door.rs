@@ -374,17 +374,20 @@ const LITERAL_ALLOWED: &[(&str, &[&str])] = &[
     ("request_logs", &["platform_state/request_logs.rs"]),
     ("user_roles", &["platform_state/user_roles.rs"]),
     // The files doors. Each is its own `repo/<module>.rs` and nothing else,
-    // with one exception on the objects table: the WRAP-grant loader's
-    // fixture seeds a grant whose target IS a table name on the wire, and
-    // resolving it back through `files::repo::objects::TABLE` would make the
-    // platform-state test depend on the files block to say what it is
-    // testing.
+    // with exceptions noted where they are. On the objects table, the
+    // WRAP-grant loader's fixture seeds a grant whose target IS a table name
+    // on the wire, and resolving it back through
+    // `files::repo::objects::TABLE` would make the platform-state test
+    // depend on the files block to say what it is testing.
     ("buckets", &["blocks/files/repo/buckets.rs"]),
     (
         "objects",
         &[
             "blocks/files/repo/objects.rs",
             "platform_state/wrap_grants.rs",
+            // the migration-history seed, which names the table as the states
+            // it rebuilds created it, in builds without the files block too
+            "test_support/migration_history.rs",
         ],
     ),
     (
@@ -398,6 +401,8 @@ const LITERAL_ALLOWED: &[(&str, &[&str])] = &[
             // constant in a `#[cfg(feature = ..)]` test, and issues no
             // query against either
             "secret_tables.rs",
+            // the migration-history seed; see the note on `objects` above
+            "test_support/migration_history.rs",
         ],
     ),
     ("share_access_logs", &["blocks/files/repo/shares.rs"]),
@@ -1059,11 +1064,17 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
         "objects",
         &[
             "blocks/files/mod.rs",
-            // `("database.delete_where"/"delete_where_count", objects::TABLE)`
+            // `("database.batch", objects::TABLE)`
             // — the object-delete metadata-cleanup failure test; and
             // `("database.insert_guarded", objects::TABLE)` — the upload's
             // fail-closed test for the reservation that enforces the quota
             "blocks/files/storage/objects.rs",
+            // `("database.batch", objects::TABLE)` — the bucket delete that
+            // fails after the bucket's links and files went
+            "blocks/files/storage/buckets.rs",
+            // `("database.list", objects::TABLE)` — the public link's lookup
+            // of its file: failing, and with the file replaced just after it
+            "blocks/files/share.rs",
             // `("database.sum", objects::TABLE)` — the same, through the
             // `/b/cloudstorage/quota` handler
             "blocks/files/cloud.rs",
@@ -1088,6 +1099,10 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             // the `variables` door above
             "secret_tables.rs",
             "blocks/files/mod.rs",
+            // `("database.batch"/"database.delete_where", shares::TABLE)` —
+            // the object and bucket deletes that fail at the share links
+            "blocks/files/storage/objects.rs",
+            "blocks/files/storage/buckets.rs",
             // `("database.get", shares::TABLE)` — the share-delete
             // authorization test: a failed ownership read must stop the
             // request rather than skip the check

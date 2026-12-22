@@ -123,13 +123,13 @@ pub struct AdminStats {
     pub buckets: i64,
     pub files: i64,
     pub total_size_bytes: i64,
-    /// Share links that still open ([`repo::shares::count_active`]).
+    /// Every share link, working or not: what the Shares table lists.
     pub shares: i64,
     pub quotas_count: i64,
 }
 
 /// The admin storage overview's stat row: Buckets, Files, Total size and
-/// Active shares. Pure helper — no `Context` access.
+/// Share links. Pure helper — no `Context` access.
 pub fn render_admin_overview_stats(stats: &AdminStats) -> Markup {
     let buckets = stats.buckets.to_string();
     let files = stats.files.to_string();
@@ -139,7 +139,7 @@ pub fn render_admin_overview_stats(stats: &AdminStats) -> Markup {
         components::Stat::new("Buckets", &buckets),
         components::Stat::new("Files", &files),
         components::Stat::new("Total size", &total_size),
-        components::Stat::new("Active shares", &shares),
+        components::Stat::new("Share links", &shares),
     ])
 }
 
@@ -211,7 +211,7 @@ pub async fn overview(ctx: &dyn Context, msg: &Message) -> OutputStream {
 async fn load_admin_stats(ctx: &dyn Context) -> Result<AdminStats, wafer_run::WaferError> {
     let buckets = repo::buckets::count_all(ctx).await?;
     let files = repo::objects::count_completed(ctx).await?;
-    let shares = repo::shares::count_active(ctx).await?;
+    let shares = repo::shares::count_all(ctx).await?;
     let quotas_count = repo::quota::count_all(ctx).await?;
     let total_size_bytes = repo::objects::sum_size_completed(ctx).await? as i64;
 
@@ -343,8 +343,9 @@ pub struct AdminShareRow {
     pub state: ShareState,
 }
 
-impl From<&(repo::shares::ShareRow, ShareState)> for AdminShareRow {
-    fn from((row, state): &(repo::shares::ShareRow, ShareState)) -> Self {
+impl AdminShareRow {
+    /// `row` as it stands at `now`.
+    fn new(row: &repo::shares::ShareRow, now: chrono::DateTime<chrono::Utc>) -> Self {
         Self {
             token_short: row.token.get(..12).unwrap_or("—").to_string(),
             bucket: row.bucket.clone(),
@@ -353,7 +354,7 @@ impl From<&(repo::shares::ShareRow, ShareState)> for AdminShareRow {
             max_access_count: row.max_access_count,
             expires_at: row.expires_at.clone(),
             owner_short: short_id(&row.created_by),
-            state: *state,
+            state: row.own_state(now),
         }
     }
 }
@@ -410,12 +411,13 @@ pub fn render_admin_shares_table(rows: &[AdminShareRow]) -> Markup {
 }
 
 pub async fn shares(ctx: &dyn Context, msg: &Message) -> OutputStream {
-    let listed = match repo::shares::list_recent(ctx, 100, 0).await {
-        Ok(page) => repo::shares::with_states(ctx, page.rows).await,
-        Err(e) => Err(e),
-    };
-    let rows: Vec<AdminShareRow> = match listed {
-        Ok(shares) => shares.iter().map(AdminShareRow::from).collect(),
+    let now = chrono::Utc::now();
+    let rows: Vec<AdminShareRow> = match repo::shares::list_recent(ctx, 100, 0).await {
+        Ok(page) => page
+            .rows
+            .iter()
+            .map(|row| AdminShareRow::new(row, now))
+            .collect(),
         Err(e) => return error_page(ctx, msg, e, "storage admin shares").await,
     };
 
@@ -560,7 +562,7 @@ mod tests {
             ("Buckets", "3"),
             ("Files", "42"),
             ("Total size", &format_bytes(2_500_000_000)),
-            ("Active shares", "5"),
+            ("Share links", "5"),
         ] {
             assert!(
                 html.contains(&format!(
@@ -826,7 +828,10 @@ mod tests {
     /// so a capped share rendered as uncapped.
     #[test]
     fn admin_share_projection_shapes_only_what_the_table_renders() {
-        let projected = AdminShareRow::from(&(sample_share_row(), ShareState::Active));
+        let projected = AdminShareRow::new(
+            &sample_share_row(),
+            "2026-05-07T00:00:00Z".parse().expect("instant"),
+        );
         assert_eq!(projected.token_short, "tok12345abcd");
         assert_eq!(projected.bucket, "photos");
         assert_eq!(projected.key, "a.png");
@@ -1020,6 +1025,39 @@ mod b13_visibility_tests {
 
     use super::*;
     use crate::test_support::{admin_msg, output_html, TestContext};
+
+    /// The overview's database calls do not grow with what is stored: 120
+    /// shares over 60 buckets cost what none do.
+    #[tokio::test]
+    async fn the_overview_makes_the_same_database_calls_however_many_shares() {
+        use crate::test_support::CountingDbContext;
+
+        async fn overview_calls(ctx: &TestContext) -> (usize, String) {
+            let counting = CountingDbContext::new(ctx.clone());
+            let msg = admin_msg("retrieve", "/b/storage/admin/");
+            let html = output_html(overview(&counting, &msg).await).await;
+            (counting.calls(), html)
+        }
+        let ctx = TestContext::with_files().await;
+        let (empty, _) = overview_calls(&ctx).await;
+        for n in 0..120 {
+            let share = crate::util::json_map(serde_json::json!({
+                "token": format!("tok{n}"), "bucket": format!("bucket-{}", n % 60),
+                "key": format!("{n}.png"), "created_by": "admin_1",
+                "expires_at": (chrono::Utc::now() + chrono::Duration::days(7)).to_rfc3339(),
+            }));
+            repo::shares::seed(&ctx, share).await.expect("seed share");
+        }
+
+        let (full, html) = overview_calls(&ctx).await;
+
+        assert!(
+            html.contains(r#"Share links</div><div class="stat__value">120</div>"#),
+            "{html}"
+        );
+        assert!(empty > 0, "the calls are counted");
+        assert_eq!(full, empty);
+    }
 
     /// One bucket row whose `public` column arrived in `shape`.
     fn row_with_public(shape: serde_json::Value) -> repo::buckets::BucketRow {

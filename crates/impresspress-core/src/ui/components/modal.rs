@@ -212,6 +212,33 @@ pub fn confirm_dialog() -> Markup {
         })
 }
 
+/// The id of the page's one copy dialog, [`copy_dialog`].
+pub const COPY_DIALOG_ID: &str = "copy-dialog";
+
+/// The dialog a page shows a text in when the browser did not let it copy the
+/// text: a browser gives a page no clipboard on a plain-http origin, and can
+/// refuse one anywhere. `ui::layout::page` renders it once per document, and
+/// chrome.js's copy routine (`copy-text`, `window.impresspressCopy`) puts the
+/// text in `#copy-dialog-text`, selected, for the reader to copy.
+pub fn copy_dialog() -> Markup {
+    let text = format!("{COPY_DIALOG_ID}-text");
+    modal(
+        COPY_DIALOG_ID,
+        "Copy this yourself",
+        html! {
+            div .form-group {
+                label .form-label for=(text) {
+                    "The browser didn't let this page copy it. Select the text and copy it."
+                }
+                textarea .form-input id=(text) rows="3" readonly {}
+            }
+            (modal_footer(
+                Action::primary("Done", ActionTarget::Delegated("modal-close")).render(),
+            ))
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

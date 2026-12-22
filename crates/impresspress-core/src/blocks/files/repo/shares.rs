@@ -6,11 +6,14 @@
 //! access appends an access-log row ([`log_access`]). Both tables are
 //! owned here because the log rows are meaningless without their share.
 
-use wafer_block::db::{Filter, FilterOp, ListOptions, SortField};
+use wafer_block::{
+    db::{Filter, FilterOp, ListOptions, SortField},
+    wire::database::BatchWrite,
+};
 use wafer_core::clients::database::{self as db, Record};
 use wafer_run::{context::Context, WaferError};
 
-use super::{objects, Page};
+use super::Page;
 use crate::{
     db_read::{self, CappedList},
     util::RecordExt,
@@ -81,10 +84,12 @@ impl ShareRow {
 
 /// Whether a share link still opens, and what stops it when it does not.
 ///
-/// The one classification of a share, read by everything that has to agree on
-/// it: the public link's handler refuses on it, the owner's and
-/// administration's share tables badge it, and the storage overview counts
-/// the [`ShareState::Active`] ones.
+/// The one classification of a share ([`ShareRow::own_state`]), read by
+/// everything that has to agree on it: the public link's handler refuses on
+/// it, and the owner's and administration's share tables badge it.
+///
+/// There is no state for a file that is gone: deleting a file deletes its
+/// shares (`repo::objects::delete_with_shares`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareState {
     /// The link opens.
@@ -93,17 +98,13 @@ pub enum ShareState {
     UsedUp,
     /// Past its `expires_at`.
     Expired,
-    /// The file it names is no longer stored.
-    FileDeleted,
     /// The row cannot be shown to be live — it records no end, an end that
     /// does not parse, or no file — so the link is refused as a fault.
     Unavailable,
 }
 
 impl ShareRow {
-    /// The state this row alone decides at `now`, in the order the public
-    /// link checks it. Never [`ShareState::FileDeleted`]: whether the file is
-    /// still stored is the objects table's to say ([`with_states`]).
+    /// The share's state at `now`, in the order the public link checks it.
     pub fn own_state(&self, now: chrono::DateTime<chrono::Utc>) -> ShareState {
         let Some(Ok(expires)) = self
             .expires_at
@@ -126,41 +127,6 @@ impl ShareRow {
         }
         ShareState::Active
     }
-}
-
-/// Pair each share with its [`ShareState`] at this moment, in the order given.
-///
-/// Only a share its own row leaves active costs a lookup of its file: a link
-/// that is finished anyway says so whatever became of the file.
-pub async fn with_states(
-    ctx: &dyn Context,
-    shares: Vec<ShareRow>,
-) -> Result<Vec<(ShareRow, ShareState)>, WaferError> {
-    let now = chrono::Utc::now();
-    let shares: Vec<(ShareRow, ShareState)> = shares
-        .into_iter()
-        .map(|share| {
-            let state = share.own_state(now);
-            (share, state)
-        })
-        .collect();
-    let stored = objects::stored_among(
-        ctx,
-        shares
-            .iter()
-            .filter(|(_, state)| *state == ShareState::Active)
-            .map(|(share, _)| (share.bucket.as_str(), share.key.as_str())),
-    )
-    .await?;
-    Ok(shares
-        .into_iter()
-        .map(|(share, state)| {
-            let gone = state == ShareState::Active
-                && !stored.contains(&(share.bucket.clone(), share.key.clone()));
-            let state = if gone { ShareState::FileDeleted } else { state };
-            (share, state)
-        })
-        .collect())
 }
 
 // The child audit table of a share: a log row is meaningless without the
@@ -338,35 +304,30 @@ pub async fn list_recent(
     ))
 }
 
-/// How many share links open right now (admin stats): the rows
-/// [`with_states`] calls [`ShareState::Active`].
-///
-/// The state is decided in Rust, so the rows are read rather than counted.
-/// Links that expired long ago stay in the table until they are revoked, so
-/// the read leaves them out: any end before yesterday's date. A day of slack,
-/// because the column is text and compares by its date whatever way the
-/// instant after it is written.
-pub async fn count_active(ctx: &dyn Context) -> Result<i64, WaferError> {
-    let yesterday = (chrono::Utc::now() - chrono::Duration::days(1))
-        .format("%Y-%m-%d")
-        .to_string();
-    let candidates = db_read::list_every(
+/// How many share links there are, working or not (admin stats): what the
+/// admin listing ([`list_recent`]) pages through.
+pub async fn count_all(ctx: &dyn Context) -> Result<i64, WaferError> {
+    db::count(ctx, TABLE, &[]).await
+}
+
+/// The write that deletes the shares `filters` match, for the transaction
+/// that deletes their file (`repo::objects::delete_with_shares`).
+pub(super) fn delete_write(filters: &[Filter]) -> BatchWrite {
+    BatchWrite::DeleteWhere {
+        collection: TABLE.to_string(),
+        filters: crate::util::to_wire_filters(filters),
+    }
+}
+
+/// End every share link into `bucket`, ahead of deleting what they serve.
+pub async fn delete_for_bucket(ctx: &dyn Context, bucket: &str) -> Result<(), WaferError> {
+    db::delete_by_field(
         ctx,
         TABLE,
-        vec![Filter {
-            field: "expires_at".to_string(),
-            operator: FilterOp::GreaterEqual,
-            value: serde_json::Value::String(yesterday),
-        }],
+        "bucket",
+        serde_json::Value::String(bucket.to_string()),
     )
-    .await?;
-    let shares = candidates.iter().map(ShareRow::from_record).collect();
-    let active = with_states(ctx, shares)
-        .await?
-        .iter()
-        .filter(|(_, state)| *state == ShareState::Active)
-        .count();
-    Ok(active as i64)
+    .await
 }
 
 /// CAS-style increment of `access_count` for a share row. Returns `Ok(true)`

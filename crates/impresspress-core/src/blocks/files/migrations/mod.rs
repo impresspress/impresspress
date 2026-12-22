@@ -95,6 +95,26 @@ const SQL_004_POSTGRES: &str = include_str!("004_object_claim_id.postgres.sql");
 const SQL_005_SQLITE: &str = include_str!("005_object_blob_key.sqlite.sql");
 #[cfg(any(feature = "postgres", test))]
 const SQL_005_POSTGRES: &str = include_str!("005_object_blob_key.postgres.sql");
+// 006 removes the share links whose file is gone, and indexes shares by the
+// file they name.
+//
+// A share names its file by `(bucket, key)`, so one that outlives the file is
+// a public link to whatever is stored under that name next. Deleting an
+// object ends its links in the same transaction
+// (`repo::objects::delete_row_and_shares`); this file settles the rows from
+// before that held. A share is kept only while its file has a row no newer
+// than the share: an object's row keeps its `created_at` through every
+// replacement, and only a stored object can be shared, so a row created after
+// the share belongs to a later file that took the name. A timestamp that does
+// not parse decides nothing, and the share is kept.
+//
+// What a deletion cannot see from here is a row whose bytes never landed; the
+// public link's handler removes such a share when it finds one.
+//
+// The index is what the delete of an object's shares is found by.
+const SQL_006_SQLITE: &str = include_str!("006_shares_of_deleted_files.sqlite.sql");
+#[cfg(any(feature = "postgres", test))]
+const SQL_006_POSTGRES: &str = include_str!("006_shares_of_deleted_files.postgres.sql");
 
 // The unused `cloud_quotas.reset_period_days` column.
 //
@@ -119,11 +139,16 @@ pub(crate) const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
     (LEGACY_SHARE_TOKEN_EXPIRY, SQL_003_SQLITE),
     ("004_object_claim_id", SQL_004_SQLITE),
     ("005_object_blob_key", SQL_005_SQLITE),
+    (SHARES_OF_DELETED_FILES, SQL_006_SQLITE),
 ];
 
 /// Basename of the share-expiry repair, named once so the migration list and
 /// the tests that slice it cannot drift apart.
 pub(crate) const LEGACY_SHARE_TOKEN_EXPIRY: &str = "003_legacy_share_token_expiry";
+
+/// Basename of the removal of shares whose file is gone, named for the same
+/// reason.
+pub(crate) const SHARES_OF_DELETED_FILES: &str = "006_shares_of_deleted_files";
 
 /// The PostgreSQL scripts, one per entry in [`SQLITE_MIGRATIONS`] and in the
 /// same order.
@@ -139,6 +164,7 @@ const POSTGRES_MIGRATION_FILES: &[(&str, &str)] = &[
     (LEGACY_SHARE_TOKEN_EXPIRY, SQL_003_POSTGRES),
     ("004_object_claim_id", SQL_004_POSTGRES),
     ("005_object_blob_key", SQL_005_POSTGRES),
+    (SHARES_OF_DELETED_FILES, SQL_006_POSTGRES),
 ];
 
 /// Ordered PostgreSQL migration scripts, matching [`SQLITE_MIGRATIONS`]. Empty
@@ -244,6 +270,80 @@ mod tests {
 }
 
 #[cfg(test)]
+mod shares_of_deleted_files_tests {
+    //! What `006_shares_of_deleted_files` does to the shares of a deployment
+    //! that deleted files while their links stayed.
+
+    use serde_json::json;
+
+    use super::{SHARES_OF_DELETED_FILES, SQLITE_MIGRATIONS};
+    use crate::{blocks::files::repo, migration_helper, test_support::TestContext};
+
+    #[tokio::test]
+    async fn only_the_shares_of_files_still_stored_survive() {
+        let block = crate::blocks::files::FilesBlock::BLOCK_NAME;
+        let mut ctx = TestContext::with_auth().await.running_as(block);
+        let at = SQLITE_MIGRATIONS
+            .iter()
+            .position(|(name, _)| *name == SHARES_OF_DELETED_FILES)
+            .expect("006 is wired");
+        migration_helper::apply_pending(&ctx, block, &SQLITE_MIGRATIONS[..at], &[])
+            .await
+            .expect("the list before 006");
+
+        // Each object's row carries the instant its key was first uploaded.
+        for (key, created_at) in [
+            ("kept", "2026-05-01T10:00:00.123456789+00:00"),
+            ("reuploaded", "2026-05-03T10:00:00.5+00:00"),
+            ("undated", "not a timestamp"),
+        ] {
+            repo::objects::seed(
+                &ctx,
+                crate::util::json_map(json!({
+                    "bucket": "photos", "key": key, "size": 1,
+                    "uploaded_by": "alice", "created_at": created_at,
+                })),
+            )
+            .await
+            .expect("seed object");
+        }
+        for (bucket, key) in [
+            ("photos", "kept"),
+            ("photos", "reuploaded"),
+            ("photos", "undated"),
+            ("photos", "deleted"),
+            ("other", "kept"),
+        ] {
+            repo::shares::seed(
+                &ctx,
+                crate::util::json_map(json!({
+                    "token": format!("{bucket}-{key}"), "bucket": bucket, "key": key,
+                    "created_by": "alice", "created_at": "2026-05-02T10:00:00+00:00",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                })),
+            )
+            .await
+            .expect("seed share");
+        }
+
+        ctx.set_config(migration_helper::RUN_MIGRATIONS_KEY, "1");
+        migration_helper::apply_pending(&ctx, block, SQLITE_MIGRATIONS, &[])
+            .await
+            .expect("006 applies");
+
+        let mut left: Vec<String> = repo::shares::list_for_user(&ctx, "alice", 10)
+            .await
+            .expect("shares")
+            .rows
+            .into_iter()
+            .map(|share| share.key)
+            .collect();
+        left.sort();
+        assert_eq!(left, ["kept", "undated"]);
+    }
+}
+
+#[cfg(test)]
 mod legacy_share_expiry_tests {
     //! What `003_legacy_share_token_expiry` does to the rows of a deployment
     //! upgraded into the opaque-token scheme.
@@ -309,13 +409,13 @@ mod legacy_share_expiry_tests {
         ctx
     }
 
-    /// The upgrade: the shipped list, whose pending files are the repair and
-    /// what follows it.
+    /// The upgrade as far as the repair: the shipped list up to and including
+    /// it, so the shares seeded here need no stored file to outlive 006.
     async fn apply_the_repair(ctx: &TestContext) {
         migration_helper::apply_pending(
             ctx,
             crate::blocks::files::FilesBlock::BLOCK_NAME,
-            SQLITE_MIGRATIONS,
+            &SQLITE_MIGRATIONS[..=before_the_repair().len()],
             &[],
         )
         .await
