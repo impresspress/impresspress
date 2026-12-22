@@ -277,22 +277,36 @@ pub struct ValidCreateTicket {
 }
 
 impl CreateTicketInput {
-    pub fn validate(self) -> Result<ValidCreateTicket, String> {
-        validate_identifier(&self.type_id, 1, 100, "type id")?;
-        validate_chars(&self.subject, 5, 160, "subject")?;
-        validate_chars(&self.description, 20, 4_000, "description")?;
-        validate_source_path(&self.source_path)?;
+    pub fn validate(self) -> Result<ValidCreateTicket, FieldRefusal> {
+        let at = |field| move |message: String| FieldRefusal::new(field, message);
+        validate_identifier(&self.type_id, 1, 100, "type id")
+            .map_err(|_| FieldRefusal::new(TicketField::Type, "Choose a ticket type."))?;
+        validate_text(&self.subject, 5, 160, TicketField::Subject, "subject")?;
+        validate_text(
+            &self.description,
+            20,
+            4_000,
+            TicketField::Description,
+            "description",
+        )?;
+        validate_source_path(&self.source_path).map_err(at(TicketField::SourcePath))?;
         if !self.subject_type.is_empty() {
-            validate_slug(&self.subject_type, 1, 64, "subject type")?;
+            validate_slug(&self.subject_type, 1, 64, "subject type")
+                .map_err(at(TicketField::SubjectType))?;
         }
         if !self.subject_id.is_empty() {
-            validate_identifier(&self.subject_id, 1, 160, "subject id")?;
+            validate_identifier(&self.subject_id, 1, 160, "subject id")
+                .map_err(at(TicketField::SubjectId))?;
         }
-        validate_evidence_url(&self.evidence_url)?;
-        validate_email(&self.reporter_email)?;
+        validate_evidence_url(&self.evidence_url).map_err(at(TicketField::EvidenceUrl))?;
+        validate_email(&self.reporter_email).map_err(at(TicketField::ReporterEmail))?;
         if self.reporter_wants_reply && self.reporter_email.trim().is_empty() {
-            return Err("reply consent requires an email address".into());
+            return Err(FieldRefusal::new(
+                TicketField::ReporterEmail,
+                "Enter an email address to get a reply.",
+            ));
         }
+        let priority = self.priority.as_deref().map(parse_priority).transpose()?;
         Ok(ValidCreateTicket {
             type_id: self.type_id,
             subject: self.subject.trim().to_string(),
@@ -303,14 +317,24 @@ impl CreateTicketInput {
             evidence_url: self.evidence_url.trim().to_string(),
             reporter_email: self.reporter_email.trim().to_string(),
             reporter_wants_reply: self.reporter_wants_reply,
-            priority: self.priority.as_deref().map(str::parse).transpose()?,
+            priority,
         })
     }
 }
 
-/// The field of a workflow change a refusal is about.
+/// A field of a new ticket, a workflow change or a note that a refusal is
+/// about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkflowField {
+pub enum TicketField {
+    Type,
+    Subject,
+    Description,
+    SourcePath,
+    SubjectType,
+    SubjectId,
+    EvidenceUrl,
+    ReporterEmail,
+    Note,
     Status,
     Priority,
     Assignee,
@@ -318,17 +342,17 @@ pub enum WorkflowField {
     Reason,
 }
 
-/// A refused workflow change: the one field it is about and the sentence
-/// shown beside it (and answered as the message by the JSON API).
+/// A refused write: the one field it is about and the sentence shown beside
+/// it (and answered as the message by the JSON API).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
-pub struct WorkflowRefusal {
-    pub field: WorkflowField,
+pub struct FieldRefusal {
+    pub field: TicketField,
     pub message: String,
 }
 
-impl WorkflowRefusal {
-    pub fn new(field: WorkflowField, message: impl Into<String>) -> Self {
+impl FieldRefusal {
+    pub fn new(field: TicketField, message: impl Into<String>) -> Self {
         Self {
             field,
             message: message.into(),
@@ -375,28 +399,23 @@ impl WorkflowUpdate {
     /// The checks that need nothing but the request and the ticket's status;
     /// answers the requested status. Who may be assigned and which ticket
     /// `duplicate_of` names are looked up by `service::update_workflow`.
-    pub fn validate(&self, current: TicketStatus) -> Result<Option<TicketStatus>, WorkflowRefusal> {
+    pub fn validate(&self, current: TicketStatus) -> Result<Option<TicketStatus>, FieldRefusal> {
         let next = self
             .status
             .as_deref()
             .map(|status| {
                 status.parse::<TicketStatus>().map_err(|_| {
-                    WorkflowRefusal::new(
-                        WorkflowField::Status,
-                        "Choose one of the ticket statuses.",
-                    )
+                    FieldRefusal::new(TicketField::Status, "Choose one of the ticket statuses.")
                 })
             })
             .transpose()?;
         if let Some(priority) = &self.priority {
-            priority.parse::<Priority>().map_err(|_| {
-                WorkflowRefusal::new(WorkflowField::Priority, "Choose one of the priorities.")
-            })?;
+            parse_priority(priority)?;
         }
         if let Some(next) = next {
             if !current.can_transition_to(next) {
-                return Err(WorkflowRefusal::new(
-                    WorkflowField::Status,
+                return Err(FieldRefusal::new(
+                    TicketField::Status,
                     format!(
                         "This ticket is closed as {}. A closed ticket can only be reopened as \
                          Triaged.",
@@ -405,8 +424,8 @@ impl WorkflowUpdate {
                 ));
             }
             if next != current && next.requires_reason() && self.reason.trim().is_empty() {
-                return Err(WorkflowRefusal::new(
-                    WorkflowField::Reason,
+                return Err(FieldRefusal::new(
+                    TicketField::Reason,
                     format!(
                         "Enter a reason for closing this ticket as {}.",
                         humanize(next.as_str())
@@ -415,8 +434,8 @@ impl WorkflowUpdate {
             }
         }
         validate_chars(&self.reason, 0, REASON_MAX_CHARS, "reason").map_err(|_| {
-            WorkflowRefusal::new(
-                WorkflowField::Reason,
+            FieldRefusal::new(
+                TicketField::Reason,
                 format!("The reason must be plain text of at most {REASON_MAX_CHARS} characters."),
             )
         })?;
@@ -474,8 +493,42 @@ impl AnalysisInput {
     }
 }
 
-pub fn validate_note(note: &str) -> Result<(), String> {
-    validate_chars(note, 1, 4_000, "note")
+/// The longest internal note, in characters.
+pub const NOTE_MAX_CHARS: usize = 4_000;
+
+pub fn validate_note(note: &str) -> Result<(), FieldRefusal> {
+    validate_text(note, 1, NOTE_MAX_CHARS, TicketField::Note, "note")
+}
+
+fn parse_priority(priority: &str) -> Result<Priority, FieldRefusal> {
+    priority
+        .parse()
+        .map_err(|_| FieldRefusal::new(TicketField::Priority, "Choose one of the priorities."))
+}
+
+/// [`validate_chars`] for a required text a person types: the refusal is
+/// about `field`, called `name` in its sentence.
+fn validate_text(
+    value: &str,
+    min: usize,
+    max: usize,
+    field: TicketField,
+    name: &str,
+) -> Result<(), FieldRefusal> {
+    if value.trim().is_empty() {
+        return Err(FieldRefusal::new(field, format!("Enter a {name}.")));
+    }
+    validate_chars(value, min, max, name).map_err(|_| {
+        let length = if min > 1 {
+            format!("{min} to {max}")
+        } else {
+            format!("at most {max}")
+        };
+        FieldRefusal::new(
+            field,
+            format!("The {name} must be plain text of {length} characters."),
+        )
+    })
 }
 
 pub fn validate_metadata(value: &serde_json::Value) -> Result<(), String> {
@@ -659,14 +712,14 @@ mod tests {
         invalid.reason.clear();
         assert_eq!(
             invalid.validate(TicketStatus::New).unwrap_err(),
-            WorkflowRefusal::new(
-                WorkflowField::Reason,
+            FieldRefusal::new(
+                TicketField::Reason,
                 "Enter a reason for closing this ticket as Duplicate."
             )
         );
         assert_eq!(
             invalid.validate(TicketStatus::Resolved).unwrap_err().field,
-            WorkflowField::Status
+            TicketField::Status
         );
     }
 

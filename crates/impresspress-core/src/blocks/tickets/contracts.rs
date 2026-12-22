@@ -218,8 +218,10 @@ pub struct TicketListQuery {
     /// Exact-match filter on origin. Rejected with 400 when it is not one of
     /// `"public_form"`, `"admin"`, `"api"`, `"ai"`.
     pub source: Option<String>,
-    /// Exact-match filter on the assignee's account id, or `"unassigned"` for
-    /// tickets with no assignee.
+    /// Exact-match filter on the assignee's account id. `"unassigned"` selects
+    /// tickets with no assignee, and `"not-administrator"` those whose
+    /// assignee is not an active administrator: someone who has left, or an
+    /// id no account has.
     pub assignee_id: Option<String>,
 }
 

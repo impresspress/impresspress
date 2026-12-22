@@ -709,6 +709,8 @@
    to the next row, the two buttons together. */
 .ticket-filters { display: flex; flex-wrap: wrap; gap: var(--space-3); align-items: flex-end; width: 100%; }
 .ticket-filters .form-group { flex: 1 1 9rem; min-width: 0; margin: 0; }
+/* Its longest fixed option, "Not an active administrator", in full. */
+.ticket-filters .form-group:has(> [name="assignee_id"]) { flex-basis: 15.5rem; }
 .ticket-filters__actions { flex: none; display: flex; gap: var(--space-2); }
 .ticket-ref, .ticket-setting-key { display: block; margin-top: 2px; font-family: ui-monospace, Menlo, monospace; font-size: var(--text-sm); font-weight: 400; color: var(--text-muted); }
 .ticket-section__intro { margin: 0 0 var(--space-4); font-size: var(--text-sm); color: var(--text-secondary); max-width: 68ch; }
@@ -732,6 +734,7 @@
 .ticket-event__head .datetime { color: var(--text-muted); }
 .ticket-event__changes { list-style: disc; margin: var(--space-1) 0 0; padding-left: 1.25rem; font-size: var(--text-sm); overflow-wrap: anywhere; }
 .ticket-event__body { margin: var(--space-1) 0 0; overflow-wrap: anywhere; }
+.ticket-event__label { font-size: var(--text-sm); color: var(--text-secondary); }
 /* Everything in an analysis is what the analysing system sent (a model
    path, a summary quoting ids): it breaks anywhere rather than run past the
    card on a phone. */

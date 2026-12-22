@@ -8,9 +8,9 @@ use wafer_run::{context::Context, WaferError};
 
 use super::{
     models::{
-        validate_metadata, validate_note, ActorType, AnalysisInput, CreateTicketInput, Priority,
-        TicketSource, TicketStatus, TicketTypeInput, TicketTypeUpdate, ValidCreateTicket,
-        WorkflowField, WorkflowRefusal, WorkflowUpdate,
+        validate_metadata, validate_note, ActorType, AnalysisInput, CreateTicketInput,
+        FieldRefusal, Priority, TicketField, TicketSource, TicketStatus, TicketTypeInput,
+        TicketTypeUpdate, ValidCreateTicket, WorkflowUpdate,
     },
     people, repo,
 };
@@ -204,22 +204,39 @@ pub async fn create_ticket(
         ));
     }
 
-    let input = input.validate().map_err(ServiceError::Validation)?;
-    let ticket_type = load_type(ctx, &input.type_id).await?;
-    if !ticket_type.active {
-        return Err(ServiceError::Validation("ticket type is inactive".into()));
-    }
-    if source == TicketSource::PublicForm && !ticket_type.public_visible {
-        return Err(ServiceError::Validation(
-            "ticket type is not available for public submissions".into(),
+    let input = input.validate().map_err(ServiceError::Refused)?;
+    let ticket_type = match load_type(ctx, &input.type_id).await {
+        Err(ServiceError::Db(error)) if error.code == wafer_run::ErrorCode::NotFound => {
+            return Err(refused(
+                TicketField::Type,
+                "This ticket type no longer exists. Choose another.",
+            ))
+        }
+        loaded => loaded?,
+    };
+    let from_public_form = source == TicketSource::PublicForm;
+    if !ticket_type.active || (from_public_form && !ticket_type.public_visible) {
+        return Err(refused(
+            TicketField::Type,
+            "This ticket type is not in use any more. Choose another.",
         ));
     }
     if ticket_type.requires_contact
         && (input.reporter_email.is_empty() || !input.reporter_wants_reply)
     {
-        return Err(ServiceError::Validation(
-            "this ticket type requires a contact email and permission to reply".into(),
-        ));
+        // Only the public form takes a reporter's address.
+        return Err(if from_public_form {
+            refused(
+                TicketField::ReporterEmail,
+                "This type of report needs your email address and your permission to reply.",
+            )
+        } else {
+            refused(
+                TicketField::Type,
+                "Tickets of this type need the reporter's email address, so they can only come \
+                 from the public form. Choose another type.",
+            )
+        });
     }
 
     if let Some(hash) = dedupe_hash {
@@ -336,8 +353,8 @@ pub const REASON_WITHOUT_CHANGE: &str =
 /// replaced. Entries recorded without it say only what was set.
 pub const PREVIOUS: &str = "previous";
 
-fn refused(field: WorkflowField, message: impl Into<String>) -> ServiceError {
-    ServiceError::Workflow(WorkflowRefusal::new(field, message))
+fn refused(field: TicketField, message: impl Into<String>) -> ServiceError {
+    ServiceError::Refused(FieldRefusal::new(field, message))
 }
 
 /// The ticket `id`'s duplicate target once its status is `status`: `stored`
@@ -362,7 +379,7 @@ async fn duplicate_target(
         None if is_duplicate && stored.is_some() => return Ok(stored.map(str::to_string)),
         _ if is_duplicate => {
             return Err(refused(
-                WorkflowField::DuplicateOf,
+                TicketField::DuplicateOf,
                 "Enter the number of the original ticket. It starts with TKT- and is in the \
                  title of that ticket's page.",
             ))
@@ -381,21 +398,21 @@ async fn duplicate_target(
             return Ok(None);
         }
         return Err(refused(
-            WorkflowField::DuplicateOf,
+            TicketField::DuplicateOf,
             "Only a ticket with the status Duplicate has an original. Set the status to \
              Duplicate, or clear this field.",
         ));
     }
     match target {
         None => Err(refused(
-            WorkflowField::DuplicateOf,
+            TicketField::DuplicateOf,
             format!(
                 "There is no ticket \u{201c}{requested}\u{201d}. Check the number in the title of the \
                  original's page."
             ),
         )),
         Some(target) if target == id => Err(refused(
-            WorkflowField::DuplicateOf,
+            TicketField::DuplicateOf,
             "A ticket cannot be a duplicate of itself. Enter the number of the original ticket.",
         )),
         Some(target) => Ok(Some(target)),
@@ -417,7 +434,7 @@ pub async fn update_workflow(
         TicketStatus::from_str(str_field(&current, "status")).map_err(ServiceError::Validation)?;
     let requested_status = input
         .validate(current_status)
-        .map_err(ServiceError::Workflow)?;
+        .map_err(ServiceError::Refused)?;
     let status_changed = requested_status.filter(|status| *status != current_status);
 
     let current_duplicate = nullable_str_field(&current, "duplicate_of")
@@ -451,7 +468,7 @@ pub async fn update_workflow(
         let assignable = people::assignable(ctx).await.map_err(ServiceError::Db)?;
         if !assignable.iter().any(|person| person.id == assignee) {
             return Err(refused(
-                WorkflowField::Assignee,
+                TicketField::Assignee,
                 "A ticket can only be assigned to an administrator with an active account.",
             ));
         }
@@ -504,7 +521,7 @@ pub async fn update_workflow(
     }
     if data.is_empty() {
         if !input.reason.trim().is_empty() {
-            return Err(refused(WorkflowField::Reason, REASON_WITHOUT_CHANGE));
+            return Err(refused(TicketField::Reason, REASON_WITHOUT_CHANGE));
         }
         return Ok(WorkflowOutcome::Unchanged(current));
     }
@@ -575,7 +592,7 @@ pub async fn add_note(
     actor_type: ActorType,
     actor_id: &str,
 ) -> Result<db::Record, ServiceError> {
-    validate_note(note).map_err(ServiceError::Validation)?;
+    validate_note(note).map_err(ServiceError::Refused)?;
     let ticket = repo::get_ticket(ctx, id).await.map_err(ServiceError::Db)?;
     let expiry = nullable_str_field(&ticket, "expires_at");
     repo::append_event(
@@ -816,9 +833,9 @@ fn insert_opt_trimmed(
 pub enum ServiceError {
     #[error("{0}")]
     Validation(String),
-    /// A workflow change refused for one of its fields.
+    /// A write refused for one of its fields.
     #[error("{0}")]
-    Workflow(WorkflowRefusal),
+    Refused(FieldRefusal),
     #[error("{0}")]
     Conflict(String),
     #[error("{0}")]

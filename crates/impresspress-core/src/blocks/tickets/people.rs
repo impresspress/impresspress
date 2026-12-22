@@ -12,10 +12,33 @@ use std::collections::HashMap;
 
 use wafer_run::{context::Context, WaferError};
 
+use super::repo::AssigneeFilter;
 use crate::{
     blocks::auth::repo::users::{self, InitialRole, UserIdentity},
     platform_state::user_roles,
 };
+
+/// The `assignee_id` filter value for tickets with no assignee; an empty
+/// filter means "any". Account ids are UUIDs, so none is this word.
+pub const UNASSIGNED: &str = "unassigned";
+
+/// The `assignee_id` filter value for tickets whose assignee is not one of
+/// [`assignable`]: someone who has left, or an id no account has. These are
+/// the tickets that need reassigning.
+pub const NOT_ADMINISTRATOR: &str = "not-administrator";
+
+/// The tickets the `assignee_id` filter value `value` selects. `assignable`
+/// is [`assignable`]'s answer, which only [`NOT_ADMINISTRATOR`] reads.
+pub fn assignee_filter<'a>(value: &'a str, assignable: &'a [UserIdentity]) -> AssigneeFilter<'a> {
+    match value {
+        "" => AssigneeFilter::Any,
+        UNASSIGNED => AssigneeFilter::Unassigned,
+        NOT_ADMINISTRATOR => {
+            AssigneeFilter::NoneOf(assignable.iter().map(|person| person.id.as_str()).collect())
+        }
+        id => AssigneeFilter::Is(id),
+    }
+}
 
 /// Accounts by id, for naming the ids a page shows.
 pub type People = HashMap<String, UserIdentity>;

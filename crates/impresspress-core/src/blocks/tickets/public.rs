@@ -237,7 +237,7 @@ pub async fn submit(
         return public_error(400, error);
     }
     if let Err(error) = submission.ticket.clone().validate() {
-        return public_error(400, &error);
+        return public_error(400, &error.message);
     }
 
     let now = abuse::now_secs();
@@ -308,8 +308,7 @@ pub async fn submit(
             success_response(msg, reference)
         }
         Err(service::ServiceError::Validation(message)) => public_error(400, &message),
-        // Only a workflow change is refused this way, and none is made here.
-        Err(service::ServiceError::Workflow(refusal)) => public_error(400, &refusal.message),
+        Err(service::ServiceError::Refused(refusal)) => public_error(400, &refusal.message),
         Err(service::ServiceError::Conflict(_)) => {
             public_error(409, "The report could not be accepted")
         }

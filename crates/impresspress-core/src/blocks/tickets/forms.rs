@@ -2,21 +2,23 @@
 //!
 //! Each one reads the form body a browser posts, makes the same service call
 //! as its JSON twin in `rest`, and answers with what the page swaps in: the
-//! re-rendered region and a toast, or a redirect. A refused workflow change is
-//! the form again, as it was sent, with the refusal at its field. Any other
-//! refusal is the JSON error envelope `rest` answers, which htmx does not swap
-//! and the shared chrome turns into an error toast.
+//! re-rendered region and a toast, or a redirect. A New ticket,
+//! workflow or note form refused for one of its fields is the form again, as
+//! it was sent, with the refusal at that field. Any other refusal is the JSON
+//! error envelope `rest` answers, which htmx does not swap and the shared
+//! chrome turns into an error toast.
 
 use std::collections::HashMap;
 
+use maud::Markup;
 use wafer_run::{context::Context, InputStream, Message, OutputStream};
 
 use super::{
     models::{
-        ActorType, CreateTicketInput, TicketSource, TicketTypeInput, TicketTypeUpdate,
-        WorkflowRefusal, WorkflowUpdate,
+        ActorType, CreateTicketInput, FieldRefusal, TicketSource, TicketTypeInput,
+        TicketTypeUpdate, WorkflowUpdate,
     },
-    pages::{self, TicketPage, WorkflowValues},
+    pages::{self, Keep, NewTicketValues, TicketPage, WorkflowValues},
     repo, rest, service,
 };
 use crate::{
@@ -58,8 +60,34 @@ pub async fn create_ticket(ctx: &dyn Context, msg: &Message, input: InputStream)
         Ok(record) => ResponseBuilder::new()
             .set_header("HX-Redirect", &format!("{}/{}", pages::INBOX, record.id))
             .body(Vec::new(), "text/html; charset=utf-8"),
+        Err(service::ServiceError::Refused(refusal)) if ui::is_htmx(msg) => {
+            let types = match repo::list_types(ctx, false, 100, 0).await {
+                Ok(rows) => rows.records,
+                Err(error) => return rest::service_error(service::ServiceError::Db(error)),
+            };
+            let sent = NewTicketValues {
+                type_id: text(&form, "type_id"),
+                subject: text(&form, "subject"),
+                description: text(&form, "description"),
+                priority: text(&form, "priority"),
+            };
+            refused_form(
+                pages::NEW_TICKET_FORM,
+                pages::new_ticket_form(&types, &sent, Some(&refusal)),
+            )
+        }
         Err(error) => rest::service_error(error),
     }
+}
+
+/// A refused submission's answer: `form`, drawn as it was sent with the
+/// refusal at its field, in place of the form `id` alone. htmx swaps only a
+/// 2xx, so it is a 200.
+fn refused_form(id: &str, form: Markup) -> OutputStream {
+    ResponseBuilder::new()
+        .set_header("HX-Retarget", &format!("#{id}"))
+        .set_header("HX-Reswap", "outerHTML")
+        .body(form.into_string().into_bytes(), "text/html; charset=utf-8")
 }
 
 /// `PATCH /b/tickets/admin/tickets/{id}`: the ticket page's Workflow form.
@@ -85,26 +113,24 @@ pub async fn update_ticket(ctx: &dyn Context, msg: &Message, input: InputStream)
     };
     match service::update_workflow(ctx, id, update, ActorType::Admin, msg.user_id()).await {
         Ok(service::WorkflowOutcome::Updated(_)) => {
-            ticket_swap(ctx, id, "Ticket updated", "success").await
+            ticket_swap(ctx, id, Keep::Note, "Ticket updated", "success").await
         }
         Ok(service::WorkflowOutcome::Unchanged(_)) => {
-            ticket_swap(ctx, id, "No changes to save", "info").await
+            ticket_swap(ctx, id, Keep::Note, "No changes to save", "info").await
         }
-        Err(service::ServiceError::Workflow(refusal)) if ui::is_htmx(msg) => {
+        Err(service::ServiceError::Refused(refusal)) if ui::is_htmx(msg) => {
             workflow_refused(ctx, id, &form, &refusal).await
         }
         Err(error) => rest::service_error(error),
     }
 }
 
-/// A refused workflow change, as the form that was sent with `refusal` at its
-/// field. htmx swaps only a 2xx, so it is a 200, and it replaces the form
-/// alone: a note being written beside it stays.
+/// The Workflow form as it was sent, with `refusal` at its field.
 async fn workflow_refused(
     ctx: &dyn Context,
     id: &str,
     form: &HashMap<String, String>,
-    refusal: &WorkflowRefusal,
+    refusal: &FieldRefusal,
 ) -> OutputStream {
     let view = match TicketPage::load(ctx, id).await {
         Ok(view) => view,
@@ -118,15 +144,10 @@ async fn workflow_refused(
         reason: text(form, "reason"),
         legal_hold: checked(form, "legal_hold"),
     };
-    ResponseBuilder::new()
-        .set_header("HX-Retarget", &format!("#{}", pages::WORKFLOW_FORM))
-        .set_header("HX-Reswap", "outerHTML")
-        .body(
-            pages::workflow_form(&view, &sent, Some(refusal))
-                .into_string()
-                .into_bytes(),
-            "text/html; charset=utf-8",
-        )
+    refused_form(
+        pages::WORKFLOW_FORM,
+        pages::workflow_form(&view, &sent, Some(refusal), false),
+    )
 }
 
 /// `POST /b/tickets/admin/tickets/{id}/notes`: the ticket page's note form.
@@ -145,7 +166,11 @@ pub async fn add_note(ctx: &dyn Context, msg: &Message, input: InputStream) -> O
     )
     .await
     {
-        Ok(_) => ticket_swap(ctx, id, "Note added", "success").await,
+        Ok(_) => ticket_swap(ctx, id, Keep::Workflow, "Note added", "success").await,
+        Err(service::ServiceError::Refused(refusal)) if ui::is_htmx(msg) => refused_form(
+            pages::NOTE_FORM,
+            pages::note_form(id, &text(&form, "note"), Some(&refusal), false),
+        ),
         Err(error) => rest::service_error(error),
     }
 }
@@ -212,14 +237,21 @@ pub async fn update_type(ctx: &dyn Context, msg: &Message, input: InputStream) -
 }
 
 /// The ticket page re-rendered after a write, with `applied` as a toast of
-/// `kind`.
+/// `kind`; `keep` is the form that was not the one saved, which stays as it
+/// is in the page.
 ///
 /// Called only once the write has landed, so a failed re-read must not look
 /// like a failed write: the region becomes a notice saying the change was
 /// made and the page needs a reload.
-async fn ticket_swap(ctx: &dyn Context, id: &str, applied: &str, kind: &str) -> OutputStream {
+async fn ticket_swap(
+    ctx: &dyn Context,
+    id: &str,
+    keep: Keep,
+    applied: &str,
+    kind: &str,
+) -> OutputStream {
     match TicketPage::load(ctx, id).await {
-        Ok(view) => ui::html_response_with_toast(pages::detail_region(&view), applied, kind),
+        Ok(view) => ui::html_response_with_toast(pages::detail_region(&view, keep), applied, kind),
         Err(error) => {
             let reason = crud::db_error_notice(error, "tickets admin: ticket re-read failed");
             ui::swap_error_response(
@@ -643,7 +675,7 @@ mod tests {
         assert!(
             entry.starts_with("Moved from New to Duplicate by Unknown (admin_1)")
                 && entry.contains(&format!("Duplicate of {number}"))
-                && entry.contains("Same report"),
+                && entry.ends_with("Reason: Same report"),
             "{entry}"
         );
 
@@ -819,7 +851,7 @@ mod tests {
         .await;
         assert!(
             resolved.starts_with(&format!("Moved from New to Resolved {by}"))
-                && resolved.contains("Legal hold placed Fixed"),
+                && resolved.contains("Legal hold placed Reason: Fixed"),
             "{resolved}"
         );
 
@@ -974,25 +1006,248 @@ mod tests {
         );
     }
 
-    /// A refused creation is the error envelope htmx does not swap, with the
-    /// service's own sentence for the toast.
+    /// Asserts that `html` marks `control` alone, with `sentence` under it.
+    fn refused_at(html: &str, control: &str, sentence: &str) {
+        assert_eq!(html.matches(r#"role="alert""#).count(), 1, "{html}");
+        assert_eq!(html.matches("aria-invalid").count(), 1, "{html}");
+        assert!(
+            html.contains(&format!(
+                r#"<p class="form-error" id="{control}-error" role="alert">{sentence}"#
+            )),
+            "{sentence:?} is not at {control}: {html}"
+        );
+        let tag = &html[html.find(&format!(r#"id="{control}""#)).expect("control")..];
+        let tag = &tag[..tag.find('>').expect("closed")];
+        assert!(
+            tag.contains(r#"aria-invalid="true""#)
+                && tag.contains(&format!("{control}-error"))
+                && tag.contains("autofocus"),
+            "{control} is not the marked control: {tag}"
+        );
+    }
+
+    /// A refused New ticket form is the form as it was sent, in place of the
+    /// form in the open modal, with one sentence at the field it is about;
+    /// the JSON API answers the same sentence as a 400. No ticket is made.
     #[tokio::test]
-    async fn a_refused_ticket_is_a_400_with_the_reason() {
+    async fn a_refused_new_ticket_is_said_at_its_field() {
         let (ctx, kind, _) = seeded().await;
+        let own = repo::get_type(&ctx, &kind).await.expect("type");
+        let kind_with = |key: &'static str, active: bool, requires_contact: bool| {
+            let ctx = &ctx;
+            async move {
+                service::create_type(
+                    ctx,
+                    TicketTypeInput {
+                        key: key.into(),
+                        title: format!("The {key} type"),
+                        description: String::new(),
+                        guidance: String::new(),
+                        default_priority: "normal".into(),
+                        escalation_kind: "none".into(),
+                        public_visible: false,
+                        requires_contact,
+                        requests_evidence: false,
+                        active,
+                        sort_order: 0,
+                    },
+                )
+                .await
+                .expect("create type")
+                .id
+            }
+        };
+        let retired = kind_with("retired", false, false).await;
+        let contact = kind_with("contact", true, true).await;
+        let good = "The privacy link in the footer answers 404.";
+        let long = "x".repeat(161);
+        let own_title = service::str_field(&own, "title").to_string();
+        // (type, subject, description, priority) → (field, sentence, the
+        // type shown).
+        let cases: [([&str; 4], &str, &str, &str); 9] = [
+            (
+                [&kind, "   ", good, "high"],
+                "new-ticket-subject",
+                "Enter a subject.",
+                &own_title,
+            ),
+            (
+                [&kind, "Hi", good, "high"],
+                "new-ticket-subject",
+                "The subject must be plain text of 5 to 160 characters.",
+                &own_title,
+            ),
+            (
+                [&kind, &long, good, ""],
+                "new-ticket-subject",
+                "The subject must be plain text of 5 to 160 characters.",
+                &own_title,
+            ),
+            (
+                [&kind, "Footer link", "", "high"],
+                "new-ticket-description",
+                "Enter a description.",
+                &own_title,
+            ),
+            (
+                [&kind, "Footer link", "Too short", "high"],
+                "new-ticket-description",
+                "The description must be plain text of 20 to 4000 characters.",
+                &own_title,
+            ),
+            (
+                [&kind, "Footer link", good, "soon"],
+                "new-ticket-priority",
+                "Choose one of the priorities.",
+                &own_title,
+            ),
+            (
+                ["gone", "Footer link", good, "high"],
+                "new-ticket-type",
+                "This ticket type no longer exists. Choose another.",
+                "Unknown (gone)",
+            ),
+            (
+                [&retired, "Footer link", good, "high"],
+                "new-ticket-type",
+                "This ticket type is not in use any more. Choose another.",
+                "The retired type",
+            ),
+            (
+                [&contact, "Footer link", good, "high"],
+                "new-ticket-type",
+                "Tickets of this type need the reporter's email address",
+                "The contact type",
+            ),
+        ];
+        for ([type_id, subject, description, priority], control, sentence, title) in cases {
+            let parts = submit(
+                &ctx,
+                "create",
+                pages::INBOX,
+                &[
+                    ("type_id", type_id),
+                    ("subject", subject),
+                    ("description", description),
+                    ("priority", priority),
+                ],
+            )
+            .await;
+            let html = String::from_utf8_lossy(&parts.body);
+            assert_eq!(parts.status, 200, "{html}");
+            assert_eq!(header(&parts, "HX-Retarget"), "#new-ticket-form");
+            assert_eq!(header(&parts, "HX-Reswap"), "outerHTML");
+            assert!(header(&parts, "HX-Redirect").is_empty());
+            assert!(html.starts_with(r#"<form id="new-ticket-form""#), "{html}");
+            refused_at(&html, control, sentence);
+            for kept in [
+                format!(r#"<option value="{type_id}" selected>{title}</option>"#),
+                format!(r#"value="{subject}""#),
+                format!(">{description}</textarea>"),
+                format!(r#"<option value="{priority}" selected>"#),
+            ] {
+                assert!(html.contains(&kept), "{sentence}: lost {kept}: {html}");
+            }
+
+            let mut msg = admin_msg("create", "/b/tickets/api/admin/tickets");
+            assert!(endpoint_match::dispatch(&mut msg, crate::blocks::tickets::ROUTES).is_some());
+            let mut body = serde_json::json!({
+                "source": "api",
+                "type_id": type_id,
+                "subject": subject,
+                "description": description,
+            });
+            if !priority.is_empty() {
+                body["priority"] = priority.into();
+            }
+            let parts = wafer_block::http_codec::collect_http_response(
+                TicketsBlock::new()
+                    .handle(
+                        &ctx,
+                        msg,
+                        InputStream::from_bytes(body.to_string().into_bytes()),
+                    )
+                    .await,
+            )
+            .await;
+            let answer = String::from_utf8_lossy(&parts.body);
+            assert_eq!(parts.status, 400, "{answer}");
+            assert!(answer.contains(sentence), "{answer}");
+        }
+        assert_eq!(
+            repo::count_tickets(&ctx, Vec::new()).await.expect("count"),
+            1,
+            "a refused form made a ticket"
+        );
+    }
+
+    /// A refused note is the note form as it was sent, with the sentence at
+    /// the note, in place of that form alone.
+    #[tokio::test]
+    async fn a_refused_note_is_said_at_the_note() {
+        let (ctx, _, ticket) = seeded().await;
+        let long = "x".repeat(4_001);
+        for (note, sentence) in [
+            ("  ", "Enter a note."),
+            (
+                long.as_str(),
+                "The note must be plain text of at most 4000 characters.",
+            ),
+        ] {
+            let parts = submit(
+                &ctx,
+                "create",
+                &format!("{}/{ticket}/notes", pages::INBOX),
+                &[("note", note)],
+            )
+            .await;
+            let html = String::from_utf8_lossy(&parts.body);
+            assert_eq!(parts.status, 200, "{html}");
+            assert_eq!(header(&parts, "HX-Retarget"), "#ticket-note-form");
+            assert!(header(&parts, "HX-Trigger").is_empty());
+            assert!(html.starts_with(r#"<form id="ticket-note-form""#), "{html}");
+            refused_at(&html, "ticket-note", sentence);
+            assert!(html.contains(&format!(">{note}</textarea>")), "{html}");
+        }
+        let html = page(&ctx, &format!("{}/{ticket}", pages::INBOX)).await;
+        assert!(!html.contains("Internal note</strong>"), "{html}");
+    }
+
+    /// Saving one of the ticket page's two forms leaves the other as it is in
+    /// the page, unsent text and all; a page load keeps neither, because the
+    /// form it would keep may be another ticket's.
+    #[tokio::test]
+    async fn saving_one_form_keeps_the_other() {
+        let (ctx, _, ticket) = seeded().await;
+        let path = format!("{}/{ticket}", pages::INBOX);
+        let kept = |html: &str| {
+            ["ticket-workflow", "ticket-note-form"]
+                .into_iter()
+                .filter(|id| html.contains(&format!(r#"<form id="{id}" hx-preserve"#)))
+                .collect::<Vec<_>>()
+        };
+        for priority in ["low", "low"] {
+            let parts = submit(
+                &ctx,
+                "update",
+                &path,
+                &[("status", "new"), ("priority", priority)],
+            )
+            .await;
+            let html = String::from_utf8_lossy(&parts.body);
+            assert_eq!(kept(&html), ["ticket-note-form"], "{html}");
+        }
         let parts = submit(
             &ctx,
             "create",
-            pages::INBOX,
-            &[
-                ("type_id", &kind),
-                ("subject", "Hi"),
-                ("description", "Too short"),
-            ],
+            &format!("{path}/notes"),
+            &[("note", "Called the venue.")],
         )
         .await;
-        assert_eq!(parts.status, 400);
-        assert!(header(&parts, "HX-Redirect").is_empty());
-        assert!(String::from_utf8_lossy(&parts.body).contains("subject"));
+        let html = String::from_utf8_lossy(&parts.body);
+        assert_eq!(kept(&html), ["ticket-workflow"], "{html}");
+        let html = page(&ctx, &path).await;
+        assert!(!html.contains("hx-preserve"), "{html}");
     }
 
     /// The Workflow form changes the status and answers with the ticket
@@ -1152,7 +1407,10 @@ mod tests {
         let html = String::from_utf8_lossy(&parts.body);
         assert_eq!(parts.status, 200, "{html}");
         assert!(html.contains("Internal note</strong>"), "{html}");
-        assert!(html.contains("Called the venue."), "{html}");
+        assert!(
+            newest_entry(&html).ends_with("UTC Called the venue."),
+            "a note is not a reason: {html}"
+        );
         assert!(header(&parts, "HX-Trigger").contains("Note added"));
     }
 

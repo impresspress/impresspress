@@ -13,8 +13,8 @@ use wafer_run::{context::Context, ConfigVar, Message, OutputStream, WaferError};
 use super::{
     config::SecurityReadiness,
     models::{
-        ActorType, EscalationKind, Priority, TicketSource, TicketStatus, WorkflowField,
-        WorkflowRefusal, REASON_MAX_CHARS,
+        ActorType, EscalationKind, FieldRefusal, Priority, TicketField, TicketSource, TicketStatus,
+        NOTE_MAX_CHARS, REASON_MAX_CHARS,
     },
     people::{self, People},
     repo, service,
@@ -63,6 +63,10 @@ pub(super) const DETAIL_REGION: &str = "ticket-detail";
 /// The Workflow form, which a refused save swaps with itself: as it was sent,
 /// with the refusal at the field it is about.
 pub(super) const WORKFLOW_FORM: &str = "ticket-workflow";
+/// The note form and the New ticket form, each swapped with itself in the
+/// same way when it is refused.
+pub(super) const NOTE_FORM: &str = "ticket-note-form";
+pub(super) const NEW_TICKET_FORM: &str = "new-ticket-form";
 /// The element the type forms swap with the re-rendered type list.
 pub(super) const TYPES_REGION: &str = "ticket-types";
 /// The inbox's filter parameters, in the order the pagination links carry
@@ -74,12 +78,25 @@ const DISABLE_WHILE_SENDING: &str = "find button[type='submit']";
 
 pub async fn inbox(ctx: &dyn Context, msg: &Message) -> OutputStream {
     let (_, page_size, offset) = msg.pagination_params(25);
+    let assignees = match InboxAssignees::load(ctx, msg.query("assignee_id")).await {
+        Ok(assignees) => assignees,
+        Err(error) => {
+            return error_page(
+                ctx,
+                msg,
+                Section::Inbox,
+                error,
+                "Could not load the ticket assignees",
+            )
+            .await
+        }
+    };
     let filters = repo::TicketFilters {
         status: option(msg.query("status")),
         priority: option(msg.query("priority")),
         type_id: option(msg.query("type_id")),
         source: option(msg.query("source")),
-        assignee_id: option(msg.query("assignee_id")),
+        assignee: people::assignee_filter(msg.query("assignee_id"), &assignees.assignable),
     };
     let tickets =
         match repo::list_tickets(ctx, &filters, page_size.min(100) as u32, offset as i64).await {
@@ -104,32 +121,6 @@ pub async fn inbox(ctx: &dyn Context, msg: &Message) -> OutputStream {
             .await
         }
     };
-    let filtered_assignee = msg.query("assignee_id");
-    let people = async {
-        Ok::<_, WaferError>((
-            people::assignable(ctx).await?,
-            people::named(ctx, &[filtered_assignee]).await?,
-        ))
-    };
-    let (assignable, named) = match people.await {
-        Ok(people) => people,
-        Err(error) => {
-            return error_page(
-                ctx,
-                msg,
-                Section::Inbox,
-                error,
-                "Could not load the ticket assignees",
-            )
-            .await
-        }
-    };
-    let mut assignees = vec![(repo::UNASSIGNED.to_string(), "Unassigned".to_string())];
-    assignees.extend(assignee_options(
-        &assignable,
-        &named,
-        Some(filtered_assignee).filter(|id| *id != repo::UNASSIGNED),
-    ));
     let filtered = FILTER_KEYS.iter().any(|key| !msg.query(key).is_empty());
     let pagination = std::num::NonZeroU32::new(page_size.min(100) as u32).map(|per_page| {
         components::pagination(
@@ -141,8 +132,8 @@ pub async fn inbox(ctx: &dyn Context, msg: &Message) -> OutputStream {
     });
     let content = html! {
         (templates::list_page(
-            Some(filter_form(msg, &types, &assignees, filtered)),
-            ticket_table(&tickets.records, filtered),
+            Some(filter_form(msg, &types, &assignees.options(), filtered)),
+            ticket_table(&tickets.records, inbox_empty_state(msg)),
             pagination,
         ))
         (create_ticket_modal(&types))
@@ -178,7 +169,7 @@ pub async fn detail(ctx: &dyn Context, msg: &Message) -> OutputStream {
         msg,
         ui::Shell::admin(&title, &title).trail(tickets_trail(&title)),
         Section::Inbox,
-        detail_region(&view),
+        detail_region(&view, Keep::Neither),
     )
     .await
 }
@@ -374,6 +365,60 @@ fn new_ticket_button() -> Markup {
     Action::secondary(label, target).icon(icon()).render()
 }
 
+/// Whom the inbox's Assignee filter can narrow the list to.
+struct InboxAssignees {
+    assignable: Vec<UserIdentity>,
+    /// The other assignees tickets hold, and the filter's own value when it
+    /// is an id that is none of the above.
+    others: Vec<String>,
+    /// The accounts behind `others`.
+    people: People,
+}
+
+impl InboxAssignees {
+    async fn load(ctx: &dyn Context, filter: &str) -> Result<Self, WaferError> {
+        let assignable = people::assignable(ctx).await?;
+        let mut others = repo::held_assignees(ctx).await?;
+        if !["", people::UNASSIGNED, people::NOT_ADMINISTRATOR].contains(&filter)
+            && !others.iter().any(|id| id == filter)
+        {
+            others.push(filter.to_string());
+        }
+        others.retain(|id| !assignable.iter().any(|person| person.id == *id));
+        let ids: Vec<&str> = others.iter().map(String::as_str).collect();
+        let people = people::named(ctx, &ids).await?;
+        Ok(Self {
+            assignable,
+            others,
+            people,
+        })
+    }
+
+    /// Unassigned, the active administrators, then everyone else tickets are
+    /// assigned to: together, and one by one as the ticket page names them.
+    fn options(&self) -> Vec<(String, String)> {
+        let mut options = vec![(people::UNASSIGNED.to_string(), "Unassigned".to_string())];
+        options.extend(assignee_options(&self.assignable, &self.people, None));
+        options.push((
+            people::NOT_ADMINISTRATOR.to_string(),
+            "Not an active administrator".to_string(),
+        ));
+        let mut others: Vec<(String, String)> = self
+            .others
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    assignee_name(&self.assignable, &self.people, id),
+                )
+            })
+            .collect();
+        others.sort_by_cached_key(|(id, name)| (name.to_lowercase(), id.clone()));
+        options.extend(others);
+        options
+    }
+}
+
 /// The inbox filters: one labelled control per filter, every option drawn
 /// from the value set the list endpoint accepts.
 fn filter_form(
@@ -434,6 +479,9 @@ fn filter_form(
     }
 }
 
+/// One filter. A value the list is filtered by that is none of `options` (a
+/// bookmarked address, say) is shown as the selected option all the same:
+/// the control never says one thing while the list is filtered by another.
 fn filter_select(
     name: &str,
     label: &str,
@@ -450,6 +498,9 @@ fn filter_select(
                 option value="" { (all) }
                 @for (value, text) in options {
                     option value=(value) selected[*value == selected] { (text) }
+                }
+                @if !selected.is_empty() && !options.iter().any(|(value, _)| *value == selected) {
+                    option value=(selected) selected { (people::unknown(selected)) }
                 }
             }
         }
@@ -493,7 +544,38 @@ fn assignee_name(assignable: &[UserIdentity], people: &People, id: &str) -> Stri
     }
 }
 
-fn ticket_table(tickets: &[db::Record], filtered: bool) -> Markup {
+/// The inbox's empty state: its title, its text, and whether it offers to
+/// clear the filters (or else to create a ticket).
+fn inbox_empty_state(msg: &Message) -> (&'static str, &'static str, bool) {
+    let active: Vec<&str> = FILTER_KEYS
+        .into_iter()
+        .filter(|key| !msg.query(key).is_empty())
+        .collect();
+    if active.is_empty() {
+        (
+            "No tickets yet",
+            "Reports sent through the public form and tickets you create appear here.",
+            false,
+        )
+    } else if active == ["assignee_id"] && msg.query("assignee_id") == people::NOT_ADMINISTRATOR {
+        (
+            "No tickets are assigned to someone who is no longer an administrator",
+            "Every assigned ticket is with an active administrator.",
+            true,
+        )
+    } else {
+        (
+            "No tickets match these filters",
+            "Try another status or priority, or clear the filters to see every ticket.",
+            true,
+        )
+    }
+}
+
+fn ticket_table(
+    tickets: &[db::Record],
+    (empty_title, empty_text, clear): (&str, &str, bool),
+) -> Markup {
     let rows = tickets
         .iter()
         .map(|ticket| {
@@ -522,19 +604,12 @@ fn ticket_table(tickets: &[db::Record], filtered: bool) -> Markup {
             .get(i)
             .map(|ticket| format!("{INBOX}/{}", ticket.id))
     });
-    let table = if filtered {
-        table.empty_state(
-            "No tickets match these filters",
-            "Try another status or priority, or clear the filters to see every ticket.",
-            Some(html! { a .btn .btn--secondary href=(INBOX) { "Clear filters" } }),
-        )
+    let way_on = if clear {
+        html! { a .btn .btn--secondary href=(INBOX) { "Clear filters" } }
     } else {
-        table.empty_state(
-            "No tickets yet",
-            "Reports sent through the public form and tickets you create appear here.",
-            Some(new_ticket_button()),
-        )
+        new_ticket_button()
     };
+    let table = table.empty_state(empty_title, empty_text, Some(way_on));
     html! { div .ticket-table .ticket-table--inbox { (table.render()) } }
 }
 
@@ -555,50 +630,107 @@ fn create_ticket_modal(types: &[db::Record]) -> Markup {
                     Some(html! { a .btn .btn--secondary href=(TYPES) { "Manage types" } }),
                 ))
             } @else {
-                // A created ticket answers with a redirect to its own page,
-                // so nothing on this page is swapped.
-                form hx-post=(INBOX) hx-swap="none" hx-disabled-elt=(DISABLE_WHILE_SENDING) {
-                    div .form-group {
-                        label .form-label .required for="new-ticket-type" { "Type" }
-                        select #new-ticket-type .form-select name="type_id" required {
-                            @for kind in &active {
-                                option value=(kind.id) { (service::str_field(kind, "title")) }
-                            }
-                        }
-                    }
-                    div .form-group {
-                        label .form-label .required for="new-ticket-subject" { "Subject" }
-                        input #new-ticket-subject .form-input name="subject" minlength="5"
-                            maxlength="160" required aria-describedby="new-ticket-subject-hint";
-                        p #new-ticket-subject-hint .form-hint { "One line, 5–160 characters." }
-                    }
-                    div .form-group {
-                        label .form-label .required for="new-ticket-description" { "Description" }
-                        textarea #new-ticket-description .form-textarea name="description" rows="5"
-                            minlength="20" maxlength="4000" required
-                            aria-describedby="new-ticket-description-hint" {}
-                        p #new-ticket-description-hint .form-hint {
-                            "At least 20 characters. Kept as the original report and cannot be "
-                            "edited later."
-                        }
-                    }
-                    div .form-group {
-                        label .form-label for="new-ticket-priority" { "Priority" }
-                        select #new-ticket-priority .form-select name="priority" {
-                            option value="" { "The type's default" }
-                            @for priority in Priority::ALL {
-                                option value=(priority.as_str()) { (humanize(priority.as_str())) }
-                            }
-                        }
-                    }
-                    (components::modal_footer(html! {
-                        (components::modal_cancel())
-                        (Action::primary("Create ticket", ActionTarget::Submit { form: None }).render())
-                    }))
-                }
+                (new_ticket_form(types, &NewTicketValues::default(), None))
             }
         },
     )
+}
+
+/// What the New ticket form holds: nothing, or a refused submission as it was
+/// sent.
+#[derive(Default)]
+pub(super) struct NewTicketValues {
+    pub(super) type_id: String,
+    pub(super) subject: String,
+    pub(super) description: String,
+    pub(super) priority: String,
+}
+
+/// The New ticket form holding `values`, with `refusal` at the field it is
+/// about. It offers the active types, and the one sent whatever has become of
+/// it.
+pub(super) fn new_ticket_form(
+    types: &[db::Record],
+    values: &NewTicketValues,
+    refusal: Option<&FieldRefusal>,
+) -> Markup {
+    let mut kinds: Vec<(String, String)> = types
+        .iter()
+        .filter(|kind| service::bool_field(kind, "active") || kind.id == values.type_id)
+        .map(|kind| {
+            (
+                kind.id.clone(),
+                service::str_field(kind, "title").to_string(),
+            )
+        })
+        .collect();
+    let mut priorities = vec![(String::new(), "The type's default".to_string())];
+    priorities.extend(
+        Priority::ALL
+            .iter()
+            .map(|priority| (priority.to_string(), humanize(priority.as_str()))),
+    );
+    for (options, value) in [
+        (&mut kinds, &values.type_id),
+        (&mut priorities, &values.priority),
+    ] {
+        if !value.is_empty() && !options.iter().any(|(option, _)| option == value) {
+            options.push((value.clone(), people::unknown(value)));
+        }
+    }
+    let kind = FieldNote::of(refusal, TicketField::Type, "new-ticket-type", false);
+    let subject = FieldNote::of(refusal, TicketField::Subject, "new-ticket-subject", true);
+    let description = FieldNote::of(
+        refusal,
+        TicketField::Description,
+        "new-ticket-description",
+        true,
+    );
+    let priority = FieldNote::of(refusal, TicketField::Priority, "new-ticket-priority", false);
+    html! {
+        // A created ticket answers with a redirect to its own page, so
+        // nothing on this page is swapped; a refusal swaps this form.
+        form id=(NEW_TICKET_FORM) hx-post=(INBOX) hx-swap="none"
+            hx-disabled-elt=(DISABLE_WHILE_SENDING) {
+            div .form-group {
+                label .form-label .required for=(kind.id) { "Type" }
+                (field_select(&kind, "type_id", &kinds, &values.type_id, true))
+                (kind.error())
+            }
+            div .form-group {
+                label .form-label .required for=(subject.id) { "Subject" }
+                input .form-input id=(subject.id) name="subject" minlength="5" maxlength="160"
+                    required value=(values.subject)
+                    aria-invalid=[subject.invalid()]
+                    aria-describedby=[subject.described_by()]
+                    autofocus[subject.error.is_some()];
+                p .form-hint id=(subject.hint_id()) { "One line, 5–160 characters." }
+                (subject.error())
+            }
+            div .form-group {
+                label .form-label .required for=(description.id) { "Description" }
+                textarea .form-textarea id=(description.id) name="description" rows="5"
+                    minlength="20" maxlength="4000" required
+                    aria-invalid=[description.invalid()]
+                    aria-describedby=[description.described_by()]
+                    autofocus[description.error.is_some()] { (values.description) }
+                p .form-hint id=(description.hint_id()) {
+                    "At least 20 characters. Kept as the original report and cannot be "
+                    "edited later."
+                }
+                (description.error())
+            }
+            div .form-group {
+                label .form-label for=(priority.id) { "Priority" }
+                (field_select(&priority, "priority", &priorities, &values.priority, false))
+                (priority.error())
+            }
+            (components::modal_footer(html! {
+                (components::modal_cancel())
+                (Action::primary("Create ticket", ActionTarget::Submit { form: None }).render())
+            }))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -702,8 +834,21 @@ impl WorkflowValues {
     }
 }
 
+/// The form a swap of the ticket page body leaves in the page as it is, with
+/// whatever is typed in it (`hx-preserve`).
+///
+/// The body holds two forms, and saving one redraws the timeline and the rail
+/// around both, so each save keeps the other's form. A page load keeps
+/// neither: the form in the page then may be another ticket's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Keep {
+    Neither,
+    Workflow,
+    Note,
+}
+
 /// The whole ticket page body: what the workflow and note forms swap.
-pub(super) fn detail_region(view: &TicketPage) -> Markup {
+pub(super) fn detail_region(view: &TicketPage, keep: Keep) -> Markup {
     let ticket = &view.detail.ticket;
     let report = &view.detail.untrusted_report;
     let id = ticket.id.as_str();
@@ -740,11 +885,16 @@ pub(super) fn detail_region(view: &TicketPage) -> Markup {
     sections.push(
         Card::titled(
             "Workflow",
-            workflow_form(view, &WorkflowValues::stored(view), None),
+            workflow_form(
+                view,
+                &WorkflowValues::stored(view),
+                None,
+                keep == Keep::Workflow,
+            ),
         )
         .render(),
     );
-    sections.push(activity_section(id, view));
+    sections.push(activity_section(id, view, keep == Keep::Note));
     sections.push(analyses_section(&view.detail));
 
     let assignee = service::str_field(ticket, "assignee_id");
@@ -861,10 +1011,12 @@ pub(super) fn detail_region(view: &TicketPage) -> Markup {
 /// `aria-invalid`, described by the sentence and focused (`autofocus`, which
 /// htmx honours on a swap). Every control shows `values` whether or not the
 /// ticket would accept them, so a redrawn form is the one that was sent.
+/// `keep` leaves the form already in the page in its place ([`Keep`]).
 pub(super) fn workflow_form(
     view: &TicketPage,
     values: &WorkflowValues,
-    refusal: Option<&WorkflowRefusal>,
+    refusal: Option<&FieldRefusal>,
+    keep: bool,
 ) -> Markup {
     let ticket = &view.detail.ticket;
     let current_status = service::str_field(ticket, "status")
@@ -894,26 +1046,24 @@ pub(super) fn workflow_form(
         &view.people,
         Some(&values.assignee_id),
     ));
-    let at = |field: WorkflowField, id: &'static str, hint: bool| FieldNote {
-        id,
-        hint,
-        error: refusal
-            .filter(|refusal| refusal.field == field)
-            .map(|refusal| refusal.message.as_str()),
-    };
-    let status = at(WorkflowField::Status, "workflow-status", closed);
-    let priority = at(WorkflowField::Priority, "workflow-priority", false);
-    let assignee = at(WorkflowField::Assignee, "workflow-assignee", false);
-    let duplicate = at(WorkflowField::DuplicateOf, "workflow-duplicate", true);
-    let reason = at(WorkflowField::Reason, "workflow-reason", true);
+    let status = FieldNote::of(refusal, TicketField::Status, "workflow-status", closed);
+    let priority = FieldNote::of(refusal, TicketField::Priority, "workflow-priority", false);
+    let assignee = FieldNote::of(refusal, TicketField::Assignee, "workflow-assignee", false);
+    let duplicate = FieldNote::of(
+        refusal,
+        TicketField::DuplicateOf,
+        "workflow-duplicate",
+        true,
+    );
+    let reason = FieldNote::of(refusal, TicketField::Reason, "workflow-reason", true);
     html! {
-        form id=(WORKFLOW_FORM) hx-patch={ (INBOX) "/" (ticket.id) }
+        form id=(WORKFLOW_FORM) hx-preserve[keep] hx-patch={ (INBOX) "/" (ticket.id) }
             hx-target={ "#" (DETAIL_REGION) } hx-swap="outerHTML"
             hx-disabled-elt=(DISABLE_WHILE_SENDING) {
             div .ticket-workflow__grid {
                 div .form-group {
                     label .form-label for=(status.id) { "Status" }
-                    (workflow_select(&status, "status", &statuses, &values.status))
+                    (field_select(&status, "status", &statuses, &values.status, false))
                     @if closed {
                         p .form-hint id=(status.hint_id()) {
                             "A closed ticket can only be reopened as Triaged."
@@ -923,12 +1073,12 @@ pub(super) fn workflow_form(
                 }
                 div .form-group {
                     label .form-label for=(priority.id) { "Priority" }
-                    (workflow_select(&priority, "priority", &priorities, &values.priority))
+                    (field_select(&priority, "priority", &priorities, &values.priority, false))
                     (priority.error())
                 }
                 div .form-group {
                     label .form-label for=(assignee.id) { "Assignee" }
-                    (workflow_select(&assignee, "assignee_id", &assignees, &values.assignee_id))
+                    (field_select(&assignee, "assignee_id", &assignees, &values.assignee_id, false))
                     (assignee.error())
                 }
                 div .form-group {
@@ -969,8 +1119,8 @@ pub(super) fn workflow_form(
     }
 }
 
-/// What a workflow field's control is described by: its hint, if it has one,
-/// and its refusal, if the save was refused for it.
+/// What a form field's control is described by: its hint, if it has one, and
+/// its refusal, if the form was refused for it.
 struct FieldNote<'a> {
     /// The control's id, which the hint's and the error's are made from.
     id: &'static str,
@@ -978,7 +1128,23 @@ struct FieldNote<'a> {
     error: Option<&'a str>,
 }
 
-impl FieldNote<'_> {
+impl<'a> FieldNote<'a> {
+    /// The control `id` for `field`, with `refusal` if that is what it is about.
+    fn of(
+        refusal: Option<&'a FieldRefusal>,
+        field: TicketField,
+        id: &'static str,
+        hint: bool,
+    ) -> Self {
+        Self {
+            id,
+            hint,
+            error: refusal
+                .filter(|refusal| refusal.field == field)
+                .map(|refusal| refusal.message.as_str()),
+        }
+    }
+
     fn hint_id(&self) -> String {
         format!("{}-hint", self.id)
     }
@@ -1011,14 +1177,15 @@ impl FieldNote<'_> {
     }
 }
 
-fn workflow_select(
+fn field_select(
     field: &FieldNote<'_>,
     name: &str,
     options: &[(String, String)],
     selected: &str,
+    required: bool,
 ) -> Markup {
     html! {
-        select .form-select id=(field.id) name=(name)
+        select .form-select id=(field.id) name=(name) required[required]
             aria-invalid=[field.invalid()]
             aria-describedby=[field.described_by()]
             autofocus[field.error.is_some()] {
@@ -1029,21 +1196,40 @@ fn workflow_select(
     }
 }
 
-fn activity_section(id: &str, view: &TicketPage) -> Markup {
+/// The note form of the ticket `id`, holding `note`, with `refusal` at its
+/// field. `keep` leaves the form already in the page in its place ([`Keep`]).
+pub(super) fn note_form(
+    id: &str,
+    note: &str,
+    refusal: Option<&FieldRefusal>,
+    keep: bool,
+) -> Markup {
+    let field = FieldNote::of(refusal, TicketField::Note, "ticket-note", true);
+    html! {
+        form id=(NOTE_FORM) hx-preserve[keep] hx-post={ (INBOX) "/" (id) "/notes" }
+            hx-target={ "#" (DETAIL_REGION) } hx-swap="outerHTML"
+            hx-disabled-elt=(DISABLE_WHILE_SENDING) {
+            div .form-group {
+                label .form-label for=(field.id) { "Internal note" }
+                textarea .form-textarea id=(field.id) name="note" rows="3"
+                    maxlength=(NOTE_MAX_CHARS) required
+                    aria-invalid=[field.invalid()]
+                    aria-describedby=[field.described_by()]
+                    autofocus[field.error.is_some()] { (note) }
+                p .form-hint id=(field.hint_id()) { "Seen by administrators only." }
+                (field.error())
+            }
+            div .ticket-form-actions {
+                (Action::secondary("Add note", ActionTarget::Submit { form: None }).render())
+            }
+        }
+    }
+}
+
+fn activity_section(id: &str, view: &TicketPage, keep_note: bool) -> Markup {
     let detail = &view.detail;
     let body = html! {
-            form hx-post={ (INBOX) "/" (id) "/notes" } hx-target={ "#" (DETAIL_REGION) }
-                hx-swap="outerHTML" hx-disabled-elt=(DISABLE_WHILE_SENDING) {
-                div .form-group {
-                    label .form-label for="ticket-note" { "Internal note" }
-                    textarea #ticket-note .form-textarea name="note" rows="3" maxlength="4000"
-                        required aria-describedby="ticket-note-hint" {}
-                    p #ticket-note-hint .form-hint { "Seen by administrators only." }
-                }
-                div .ticket-form-actions {
-                    (Action::secondary("Add note", ActionTarget::Submit { form: None }).render())
-                }
-            }
+            (note_form(id, "", None, keep_note))
             @if detail.events_truncated {
                 p .ticket-section__intro { "Only the 200 most recent events are shown." }
             }
@@ -1062,7 +1248,16 @@ fn activity_section(id: &str, view: &TicketPage) -> Markup {
                                 @for change in &said.also { li { (change) } }
                             }
                         }
-                        @if !body.is_empty() { p .ticket-event__body .pre-wrap { (body) } }
+                        @if !body.is_empty() {
+                            p .ticket-event__body .pre-wrap {
+                                // A change's reason, which can be one word;
+                                // a note is under its own heading.
+                                @if service::str_field(event, "event_type") != "note" {
+                                    span .ticket-event__label { "Reason:" } " "
+                                }
+                                (body)
+                            }
+                        }
                     }
                 }
             }
@@ -1962,7 +2157,7 @@ pub(super) mod render_tests {
         assert_eq!(
             offered(&html, "ticket-filter-assignee_id"),
             format!(
-                r#"<option value="">Anyone or no one</option><option value="unassigned">Unassigned</option>{person}"#
+                r#"<option value="">Anyone or no one</option><option value="unassigned">Unassigned</option>{person}<option value="not-administrator">Not an active administrator</option>"#
             )
         );
 
@@ -1980,6 +2175,148 @@ pub(super) mod render_tests {
             html.contains(r#"<option value="nobody" selected>Unknown (nobody)</option>"#),
             "{html}"
         );
+    }
+
+    /// Tickets left with someone who cannot work them — an administrator who
+    /// was disabled, an id from before assignees were accounts — are listed
+    /// together by one option, and one by one under the names the ticket
+    /// page gives them. The JSON list takes the same value.
+    #[tokio::test]
+    async fn the_inbox_lists_tickets_that_need_reassigning() {
+        use crate::{
+            blocks::auth::repo::users::{self, InitialRole},
+            test_support::seed_user,
+        };
+
+        let (ctx, _, unassigned) = seeded().await;
+        let admin = |email: &'static str, name: &'static str| {
+            let fixture = ctx.fixture();
+            async move {
+                seed_user(email)
+                    .display_name(name)
+                    .role(InitialRole::Admin)
+                    .insert(&fixture)
+                    .await
+                    .id
+            }
+        };
+        let ana = admin("ana@example.com", "Ana Lopez").await;
+        let lee = admin("lee@example.com", "Lee Left").await;
+        let base = repo::get_ticket(&ctx, &unassigned)
+            .await
+            .expect("ticket")
+            .data
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        let held_by = |assignee: &str| {
+            let (ctx, mut data) = (&ctx, base.clone());
+            let id = uuid::Uuid::now_v7().to_string();
+            data.insert("reference".into(), serde_json::json!(format!("TKT-{id}")));
+            data.insert("id".into(), serde_json::json!(id));
+            data.insert("assignee_id".into(), serde_json::json!(assignee));
+            async move { repo::create_ticket(ctx, data).await.expect("create").id }
+        };
+        let anas = held_by(&ana).await;
+
+        let listed = |html: &str| {
+            [&unassigned, &anas]
+                .iter()
+                .filter(|id| html.contains(&format!(r#"href="{INBOX}/{id}""#)))
+                .count()
+        };
+        let path = format!("{INBOX}?assignee_id=not-administrator");
+        let html = page(&ctx, &path).await;
+        assert!(
+            html.contains("No tickets are assigned to someone who is no longer an administrator"),
+            "{html}"
+        );
+        assert_eq!(listed(&html), 0, "{html}");
+        let html = page(&ctx, &format!("{path}&status=spam")).await;
+        assert!(html.contains("No tickets match these filters"), "{html}");
+
+        let lees = held_by(&lee).await;
+        let legacy = held_by("admin-1").await;
+        users::set_disabled(&ctx.fixture(), &lee, true)
+            .await
+            .expect("disable");
+        let html = page(&ctx, &path).await;
+        assert_eq!(listed(&html), 0, "{html}");
+        for id in [&lees, &legacy] {
+            assert!(html.contains(&format!(r#"href="{INBOX}/{id}""#)), "{html}");
+        }
+        let one_by_one = [
+            (
+                lee.as_str(),
+                "Lee Left (lee@example.com) \u{2013} not an active administrator",
+                &lees,
+            ),
+            ("admin-1", "Unknown (admin-1)", &legacy),
+        ];
+        let options = one_by_one
+            .map(|(id, name, _)| format!(r#"<option value="{id}">{name}</option>"#))
+            .concat();
+        assert!(
+            html.contains(&format!(
+                r#"<option value="not-administrator" selected>Not an active administrator</option>{options}</select>"#
+            )),
+            "{html}"
+        );
+        for (id, name, ticket) in one_by_one {
+            let html = page(&ctx, &format!("{INBOX}?assignee_id={id}")).await;
+            assert!(
+                html.contains(&format!(r#"<option value="{id}" selected>{name}</option>"#)),
+                "{html}"
+            );
+            assert_eq!(html.matches("data-table__row--linked").count(), 1, "{html}");
+            assert!(html.contains(&format!(r#"href="{INBOX}/{ticket}""#)));
+            let html = page(&ctx, &format!("{INBOX}/{ticket}")).await;
+            assert!(
+                html.contains(&format!(r#"<option value="{id}" selected>{name}</option>"#)),
+                "the ticket page names them otherwise: {html}"
+            );
+        }
+
+        let html = page(&ctx, &format!("{path}&page_size=1")).await;
+        assert!(
+            html.contains("assignee_id=not-administrator&amp;page_size=1&amp;page=2"),
+            "{html}"
+        );
+
+        let mut msg = admin_msg("retrieve", "/b/tickets/api/admin/tickets");
+        msg.set_meta("req.query.assignee_id", "not-administrator");
+        assert!(endpoint_match::dispatch(&mut msg, crate::blocks::tickets::ROUTES).is_some());
+        let body = crate::test_support::output_json(
+            crate::blocks::tickets::TicketsBlock::new()
+                .handle(&ctx, msg, wafer_run::InputStream::empty())
+                .await,
+        )
+        .await;
+        assert_eq!(body["total_count"], 2, "{body}");
+    }
+
+    /// Each filter still shows the value the list is filtered by when it is
+    /// none it offers, and keeps it when the form is applied again.
+    #[tokio::test]
+    async fn a_filter_shows_a_value_it_does_not_offer() {
+        let (ctx, _, _) = seeded().await;
+        for key in FILTER_KEYS {
+            for value in ["elsewhere", " new"] {
+                let query = crate::util::urlencode(value);
+                let html = page(&ctx, &format!("{INBOX}?{key}={query}")).await;
+                let start = html
+                    .find(&format!(r#"id="ticket-filter-{key}""#))
+                    .expect("the filter");
+                let select = &html[start..start + html[start..].find("</select>").expect("closed")];
+                assert_eq!(select.matches(" selected>").count(), 1, "{key}: {select}");
+                assert!(
+                    select.contains(&format!(
+                        r#"<option value="{value}" selected>Unknown ({value})</option>"#
+                    )),
+                    "{key}: {select}"
+                );
+                assert!(html.contains("No tickets match these filters"), "{key}");
+            }
+        }
     }
 
     /// The ticket page: its number and subject as the title under Tickets,

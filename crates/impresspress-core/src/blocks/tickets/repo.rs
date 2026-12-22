@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use wafer_block::db::{Filter, FilterOp, ListOptions, SortField};
+use wafer_block::{
+    db::{Filter, FilterOp, ListOptions, SortField},
+    wire::database as wire,
+};
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, WaferError};
 
@@ -112,9 +115,19 @@ pub async fn update_type(
     db::update(ctx, TYPES, id, data).await
 }
 
-/// The `assignee_id` filter value that selects tickets with no assignee; an
-/// empty filter means "any". Account ids are UUIDs, so none is this word.
-pub const UNASSIGNED: &str = "unassigned";
+/// Which assignees a ticket list is narrowed to.
+#[derive(Debug, Default)]
+pub enum AssigneeFilter<'a> {
+    #[default]
+    Any,
+    /// Tickets with no assignee.
+    Unassigned,
+    /// Tickets with an assignee who is none of these accounts. Each id is one
+    /// bound parameter, and D1 binds at most 100 in a statement.
+    NoneOf(Vec<&'a str>),
+    /// Tickets assigned to this id.
+    Is(&'a str),
+}
 
 #[derive(Debug, Default)]
 pub struct TicketFilters<'a> {
@@ -122,8 +135,7 @@ pub struct TicketFilters<'a> {
     pub priority: Option<&'a str>,
     pub type_id: Option<&'a str>,
     pub source: Option<&'a str>,
-    /// An account id, or [`UNASSIGNED`].
-    pub assignee_id: Option<&'a str>,
+    pub assignee: AssigneeFilter<'a>,
 }
 
 impl TicketFilters<'_> {
@@ -133,10 +145,14 @@ impl TicketFilters<'_> {
         push_filter(&mut filters, "priority", self.priority);
         push_filter(&mut filters, "type_id", self.type_id);
         push_filter(&mut filters, "source", self.source);
-        if self.assignee_id == Some(UNASSIGNED) {
-            filters.push(eq("assignee_id", ""));
-        } else {
-            push_filter(&mut filters, "assignee_id", self.assignee_id);
+        match &self.assignee {
+            AssigneeFilter::Any => {}
+            AssigneeFilter::Unassigned => filters.push(eq("assignee_id", "")),
+            AssigneeFilter::NoneOf(ids) => {
+                filters.push(not_eq("assignee_id", ""));
+                filters.extend(ids.iter().map(|id| not_eq("assignee_id", id)));
+            }
+            AssigneeFilter::Is(id) => filters.push(eq("assignee_id", *id)),
         }
         filters
     }
@@ -165,6 +181,35 @@ pub async fn list_tickets(
         },
     )
     .await
+}
+
+/// How many assignees [`held_assignees`] names.
+const HELD_ASSIGNEES_LISTED: i64 = 200;
+
+/// The distinct assignee ids tickets hold, the first
+/// [`HELD_ASSIGNEES_LISTED`] by id.
+pub async fn held_assignees(ctx: &dyn Context) -> Result<Vec<String>, WaferError> {
+    let request = wire::AggregateRequest {
+        collection: TICKETS.into(),
+        select_columns: vec!["assignee_id".into()],
+        aggregates: vec![wire::AggregateColumnDef::Count {
+            alias: "held".into(),
+        }],
+        filters: crate::util::to_wire_filters(&[not_eq("assignee_id", "")]),
+        group_by: vec![wire::GroupByDef::Column("assignee_id".into())],
+        sort: vec![wire::SortFieldDef {
+            field: "assignee_id".into(),
+            desc: false,
+        }],
+        limit: HELD_ASSIGNEES_LISTED,
+        having: vec![],
+        offset: 0,
+    };
+    let rows = db::aggregate(ctx, request).await?;
+    Ok(rows
+        .iter()
+        .map(|row| row.str_field("assignee_id").to_string())
+        .collect())
 }
 
 pub async fn get_ticket(ctx: &dyn Context, id: &str) -> Result<db::Record, WaferError> {
@@ -379,6 +424,14 @@ pub async fn list_analyses(
 
 pub async fn count_tickets(ctx: &dyn Context, filters: Vec<Filter>) -> Result<i64, WaferError> {
     db::count(ctx, TICKETS, &filters).await
+}
+
+fn not_eq(field: &str, value: &str) -> Filter {
+    Filter {
+        field: field.into(),
+        operator: FilterOp::NotEqual,
+        value: value.into(),
+    }
 }
 
 pub fn eq(field: &str, value: impl Into<serde_json::Value>) -> Filter {
