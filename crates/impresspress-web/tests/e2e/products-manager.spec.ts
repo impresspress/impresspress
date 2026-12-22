@@ -207,7 +207,7 @@ function visualDraftManagerHtml(savedName?: string) {
       <label for="manager-visual-offer-name">Offer name</label><input id="manager-visual-offer-name">
       <label for="manager-visual-mode">Charge type</label><select id="manager-visual-mode" data-action="pm-visual-mode-changed"><option value="payment">Payment</option><option value="subscription">Subscription</option></select>
       <label for="manager-visual-currency">Currency</label><input id="manager-visual-currency">
-      <div data-manager-recurring><label for="manager-visual-interval">Billing interval</label><select id="manager-visual-interval" data-action="pw-interval-changed" data-count-field="manager-visual-interval-count"><option value="month" data-max-count="36">Month</option><option value="year" data-max-count="3">Year</option></select></div>
+      <div data-manager-recurring><label for="manager-visual-interval">Billing interval</label><select id="manager-visual-interval" data-action="pw-interval-changed" data-count-field="manager-visual-interval-count"><option value="month" data-max-count="36">Month</option><option value="day" data-max-count="1095">Day</option><option value="year" data-max-count="3">Year</option></select></div>
       <div data-manager-recurring><label for="manager-visual-interval-count">Every</label><input id="manager-visual-interval-count" type="number" min="1" max="36"></div>
       <button type="button" data-action="pw-add-variable">Add input</button>
       <div id="wizard-variables"></div>
@@ -262,7 +262,7 @@ function addPriceManagerHtml(offerName?: string) {
       <label for="manager-visual-offer-name">Offer name</label><input id="manager-visual-offer-name">
       <label for="manager-visual-mode">Charge type</label><select id="manager-visual-mode" data-action="pm-visual-mode-changed"><option value="payment">Payment</option><option value="subscription">Subscription</option></select>
       <label for="manager-visual-currency">Currency</label><input id="manager-visual-currency">
-      <div data-manager-recurring><label for="manager-visual-interval">Billing interval</label><select id="manager-visual-interval" data-action="pw-interval-changed" data-count-field="manager-visual-interval-count"><option value="month" data-max-count="36">Month</option><option value="year" data-max-count="3">Year</option></select></div>
+      <div data-manager-recurring><label for="manager-visual-interval">Billing interval</label><select id="manager-visual-interval" data-action="pw-interval-changed" data-count-field="manager-visual-interval-count"><option value="month" data-max-count="36">Month</option><option value="day" data-max-count="1095">Day</option><option value="year" data-max-count="3">Year</option></select></div>
       <div data-manager-recurring><label for="manager-visual-interval-count">Every</label><input id="manager-visual-interval-count" type="number" min="1" max="36"></div>
       <div id="wizard-variables"></div>
       <div id="wizard-components"></div>
@@ -672,6 +672,32 @@ test.describe("products manager Stripe catalog actions", () => {
       maximum_total_minor: 100000,
     });
   });
+  test("a restored billing interval is held to the limit of the unit it shows", async ({ page }) => {
+    const bodies: any[] = [];
+    await page.route(`${adminOrigin}/**`, async (route) => {
+      const request = route.request();
+      if (request.method() === "PATCH") {
+        bodies.push(request.postDataJSON());
+        return json(route, { status: "draft" });
+      }
+      return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: visualDraftManagerHtml() });
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/products/product_1`);
+    await page.getByRole("button", { name: "Edit visually" }).click();
+    const count = page.locator("#manager-visual-interval-count");
+    await expect(count).toHaveAttribute("max", "36");
+    // As a browser restores them: values, and no change event.
+    await page.evaluate(() => {
+      (document.getElementById("manager-visual-interval") as HTMLSelectElement).value = "day";
+      (document.getElementById("manager-visual-interval-count") as HTMLInputElement).value = "90";
+    });
+    await page.getByRole("button", { name: "Save visual changes" }).click();
+    await expect.poll(() => bodies.length).toBe(1);
+    expect(bodies[0]).toMatchObject({ recurring_interval: "day", interval_count: 90 });
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow")));
+    await expect(count).toHaveAttribute("max", "1095");
+  });
+
   test("adds a price in create mode: inline refusal, then the refreshed section and a toast", async ({
     page,
   }) => {

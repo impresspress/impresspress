@@ -8,12 +8,14 @@ var productWizardBusy=false;
 var productWizardDirty=false;
 // The offer in words, from the server's last check: what the review shows.
 var productWizardReview=null;
-// The draft an unfinished save already created, and the offer definition last
-// saved to it. A retry carries on with that draft instead of making another.
-// `unansweredSlug` is the web address of a create that got no usable answer, so
-// the server may hold a draft there whose id never arrived.
+// The draft an unfinished save already created, and the ids of the offers it
+// wrote there. A retry carries on with them instead of making others; how they
+// stand and what they charge is the server's to say. `offerIds` is null for a
+// draft whose offers have not been looked at yet. `unansweredSlug` and
+// `unansweredOffer` are the web address and the pricing of a create that got no
+// usable answer, so the server may hold one whose id never arrived.
 var productWizardDraft=productWizardNoDraft();
-function productWizardNoDraft(){return {productId:'',definition:'',unansweredSlug:''}}
+function productWizardNoDraft(){return {productId:'',offerIds:[],unansweredSlug:'',unansweredOffer:null}}
 
 function wizardById(id){return document.getElementById(id)}
 function productWizardTemplate(){
@@ -59,9 +61,11 @@ function productWizardEdited(field){
 function productWizardSlug(value){
   return value.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,wizardById('wizard-slug').maxLength).replace(/-+$/,'');
 }
-// The most a billing interval may count depends on its unit: the unit's
-// options carry it, and the count field's own limit follows the chosen one.
+// The most a billing interval may count depends on its unit, so each unit's
+// option carries it and `wizardIntervalCount` reads the chosen one's. The count
+// field's `max` is only the browser's hint.
 function wizardIntervalChanged(select){wizardById(select.dataset.countField).max=select.selectedOptions[0].dataset.maxCount}
+function wizardIntervalCount(select){return wizardWholeNumber(wizardById(select.dataset.countField),'Every',1,select.selectedOptions[0].dataset.maxCount)}
 function productWizardTemplateChanged(){
   var subscription=productWizardIsSubscription();
   var configurable=productWizardIsConfigurable();
@@ -151,7 +155,7 @@ function productWizardOfferDraft(id,slug){
 }
 function productWizardContinueDraft(id){
   if(productWizardBusy)return;
-  productWizardDraft={productId:id,definition:'',unansweredSlug:''};
+  productWizardDraft=Object.assign(productWizardNoDraft(),{productId:id,offerIds:null});
   productWizardShowDraft();return productWizardNext();
 }
 // The field a member of the check request came from, or undefined.
@@ -266,9 +270,10 @@ function wizardFieldMoney(field,currency){
   return wizardAt(field,function(){return wizardMoneyToMinor(field.value,currency)});
 }
 // A whole number within the field's own `min` and `max`, which the page
-// renders from the server's limits; `blank` is what an empty field means.
-function wizardWholeNumber(field,label,blank){
-  var raw=field.value.trim(),minimum=field.getAttribute('min'),maximum=field.getAttribute('max');
+// renders from the server's limits; `blank` is what an empty field means, and
+// `most` the maximum when the field's own does not decide it.
+function wizardWholeNumber(field,label,blank,most){
+  var raw=field.value.trim(),minimum=field.getAttribute('min'),maximum=most===undefined?field.getAttribute('max'):most;
   if(raw===''&&!field.validity.badInput)return blank;
   var value=Number(raw);
   if(!/^-?\d+$/.test(raw)||!Number.isSafeInteger(value)||(minimum!==null&&value<Number(minimum))||(maximum!==null&&value>Number(maximum)))
@@ -427,7 +432,7 @@ function productWizardPricing(){
   var subscription=productWizardIsSubscription(),configurable=productWizardIsConfigurable();
   var currency=wizardById('wizard-currency').value.trim().toUpperCase();
   if(!/^[A-Z]{3}$/.test(currency))wizardRefuse('Currency must be a three-letter ISO code.',wizardById('wizard-currency'));
-  var interval=wizardById('wizard-interval').value,intervalCount=subscription?wizardWholeNumber(wizardById('wizard-interval-count'),'Every',1):1;
+  var unit=wizardById('wizard-interval'),interval=unit.value,intervalCount=subscription?wizardIntervalCount(unit):1;
   var variables=[],components=[];
   if(configurable){variables=collectWizardVariables();components=collectWizardComponents(variables,currency,subscription,interval,intervalCount)}
   else{
@@ -483,18 +488,68 @@ async function productWizardRequest(path,method,body){
   var data={};try{data=await response.json()}catch(_){}
   if(!response.ok)throw Object.assign(new Error(data.message||data.error||'The server rejected the product configuration.'),{status:response.status});return data;
 }
-// Save the offer to the draft product, whatever an earlier attempt left
-// there: nothing, a draft to update, or an offer it had already published.
-// A published offer cannot be edited, so when the pricing has changed since,
-// it is archived and replaced. Returns the offer and its status.
-async function productWizardSaveOffer(offers,offer,resumed){
-  var definition=JSON.stringify(offer),existing;
-  if(resumed)existing=(await productWizardRequest(offers,'GET')).offers.find(function(managed){return managed.status!=='archived'});
-  if(existing&&existing.status==='active'&&definition===productWizardDraft.definition)return existing;
-  if(existing&&existing.status==='active'){await productWizardRequest(offers+'/'+encodeURIComponent(existing.offer.id),'DELETE');existing=null}
-  var managed=existing?await productWizardRequest(offers+'/'+encodeURIComponent(existing.offer.id),'PATCH',offer):await productWizardRequest(offers,'POST',offer);
+// Whether `stored`, an offer the server answered with, is what `wanted` asks
+// for. The server adds its own ids and spells out as an empty value what a
+// request leaves out.
+function wizardOfferIs(wanted,stored){
+  var own=['id','product_id','version','stripe_product_id','stripe_price_id'];
+  var plain=function(value,drop){
+    if(Array.isArray(value))return value.map(function(item){return plain(item,[])});
+    if(value===null||typeof value!=='object')return value;
+    var kept={};
+    Object.keys(value).sort().forEach(function(key){
+      var member=plain(value[key],[]);
+      if(drop.indexOf(key)===-1&&member!==undefined&&member!==null&&member!==''&&(typeof member!=='object'||Object.keys(member).length>0))kept[key]=member;
+    });
+    return kept;
+  };
+  var text=function(offer){return JSON.stringify([plain(Object.assign({},offer,{components:undefined}),own),offer.components.map(function(component){return plain(component,own)})])};
+  return text(wanted)===text(stored);
+}
+// The offers of the product that this wizard wrote and nobody has archived,
+// as the server has them now. A price added on the product's page is not one.
+// An offer whose create went unanswered is known by its pricing.
+async function productWizardOffers(offers){
+  var draft=productWizardDraft,listed=(await productWizardRequest(offers,'GET')).offers.filter(function(managed){return managed.status!=='archived'});
+  if(!draft.offerIds)draft.offerIds=listed.slice(0,1).map(function(managed){return managed.offer.id});
+  if(draft.unansweredOffer){
+    var arrived=listed.find(function(managed){return draft.offerIds.indexOf(managed.offer.id)===-1&&wizardOfferIs(draft.unansweredOffer,managed.offer)});
+    if(arrived){draft.offerIds.push(arrived.offer.id);draft.unansweredOffer=null}
+  }
+  return listed.filter(function(managed){return draft.offerIds.indexOf(managed.offer.id)!==-1});
+}
+async function productWizardCreateOffer(offers,offer){
+  productWizardDraft.unansweredOffer=offer;
+  var managed;
+  try{managed=await productWizardRequest(offers,'POST',offer)}
+  catch(error){if(error.status&&error.status<500)productWizardDraft.unansweredOffer=null;throw error}
   if(!managed.offer||!managed.offer.id)throw new Error('Pricing creation returned no offer ID.');
-  productWizardDraft.definition=definition;return managed;
+  productWizardDraft.offerIds.push(managed.offer.id);productWizardDraft.unansweredOffer=null;return managed;
+}
+// Leave the product with `offer` as the wizard's one offer, published for
+// "publish", whatever an earlier attempt left there. A published offer cannot
+// be edited and the server has no request that replaces one, but it lets
+// several be active. So the replacement is finished first and the offer it
+// replaces is archived last: a product on sale always has one to buy, and a
+// retry finds whichever of these steps are left.
+async function productWizardSaveOffer(offers,offer,resumed,intent){
+  var url=function(managed){return offers+'/'+encodeURIComponent(managed.offer.id)};
+  var statusOf=function(managed){return async function(){
+    var now=(await productWizardRequest(offers,'GET')).offers.find(function(listed){return listed.offer.id===managed.offer.id});
+    return now&&now.status;
+  }};
+  var written=resumed?await productWizardOffers(offers):[];
+  var current=written.find(function(managed){return managed.status==='active'&&wizardOfferIs(offer,managed.offer)});
+  if(!current){
+    var draft=written.find(function(managed){return managed.status==='draft'});
+    current=draft?await productWizardRequest(url(draft),'PATCH',offer):await productWizardCreateOffer(offers,offer);
+    if(!current.offer||!current.offer.id)throw new Error('Pricing update returned no offer ID.');
+    if(intent==='publish')await productWizardConfirm(function(){return productWizardRequest(url(current)+'/publish','POST',{})},statusOf(current),['active']);
+  }
+  for(var managed of written){
+    if(managed.offer.id===current.offer.id)continue;
+    await productWizardConfirm(function(){return productWizardRequest(url(managed),'DELETE')},statusOf(managed),['archived']);
+  }
 }
 // What the server says the product's status is.
 async function productWizardStatus(productUrl){
@@ -528,20 +583,19 @@ async function productWizardSave(intent){
     }catch(error){if(!error.status||error.status>=500)productWizardDraft.unansweredSlug=product.slug;throw error}
     productWizardDraft.productId=created.id;productWizardDraft.unansweredSlug='';status=created.status;
   }
-  var id=encodeURIComponent(productWizardDraft.productId),productUrl=config.product_collection+'/'+id,page=config.detail_base_url+id;
+  var id=encodeURIComponent(productWizardDraft.productId),productUrl=config.product_collection+'/'+id,offers=productUrl+'/offers',page=config.detail_base_url+id;
   if(!status)status=await productWizardStatus(productUrl);
   if(intent==='draft'&&status!=='draft'){
     // The product page has no way back to a draft, so neither has this: its
     // status and its offer stay as they are.
-    if(JSON.stringify(offer)!==productWizardDraft.definition)throw new Error(productWizardStanding(status)+' The changed pricing was not saved; prices are changed on the product\u2019s page.');
+    var active=(await productWizardOffers(offers)).filter(function(managed){return managed.status==='active'});
+    var entered=active.some(function(managed){return wizardOfferIs(offer,managed.offer)});
+    if(!entered)throw new Error(productWizardStanding(status)+' Its pricing is not the pricing entered here. Use \u201cCreate and publish\u201d to replace it, or change prices on the product\u2019s page.');
+    if(active.length>1)throw new Error(productWizardStanding(status)+' Its earlier pricing is still active beside the pricing entered here. Use \u201cCreate and publish\u201d to finish replacing it.');
     return page+'?already='+encodeURIComponent(status);
   }
-  var offers=productUrl+'/offers',managed=await productWizardSaveOffer(offers,offer,resumed);
+  await productWizardSaveOffer(offers,offer,resumed,intent);
   if(intent==='publish'){
-    if(managed.status!=='active')await productWizardConfirm(function(){return productWizardRequest(offers+'/'+encodeURIComponent(managed.offer.id)+'/publish','POST',{})},async function(){
-      var now=(await productWizardRequest(offers,'GET')).offers.find(function(listed){return listed.offer.id===managed.offer.id});
-      return now&&now.status;
-    },['active']);
     var published=['active','pending_review'];
     if(published.indexOf(status)===-1)status=await productWizardConfirm(function(){return productWizardRequest(productUrl,'PATCH',{status:'active'})},function(){return productWizardStatus(productUrl)},published);
   }
@@ -594,7 +648,13 @@ function productWizardAnnounceCreated(){
   url.searchParams.delete('created');url.searchParams.delete('already');window.history.replaceState(window.history.state,'',url);
   document.body.dispatchEvent(new CustomEvent('showToast',{detail:{message:message,type:already?'info':'success'}}));
 }
-function initProductWizard(){productWizardTemplateChanged();productWizardShippingChanged();productWizardShowStep(1,false)}
+// What the page shows for the values its fields hold. A browser may put back
+// earlier values without a change event, and only after this script has run.
+function productWizardFollowFields(){
+  document.querySelectorAll('select[data-count-field]').forEach(wizardIntervalChanged);
+  if(window.__productWizardConfig){productWizardTemplateChanged();productWizardShippingChanged()}
+}
+function initProductWizard(){productWizardShowStep(1,false)}
 // The wizard's controls, delegated. They used to be `onclick`/`onchange`
 // attributes; see the rule in ui/assets/chrome.js. The verbs are `pw-`
 // prefixed because `data-action` is one namespace shared by every script on
@@ -633,6 +693,7 @@ function initProductWizard(){productWizardTemplateChanged();productWizardShippin
   // Back to a wizard that finished, restored as it was left: start afresh.
   window.addEventListener('pageshow',function(e){
     if(e.persisted&&window.__productWizardConfig&&productWizardBusy)window.location.reload();
+    else productWizardFollowFields();
   });
   document.addEventListener('input',function(e){
     if(e.target instanceof Element&&e.target.closest('#product-wizard-form'))productWizardEdited(e.target);
@@ -666,6 +727,7 @@ function initProductWizard(){productWizardTemplateChanged();productWizardShippin
 // htmx-boosted, loading the wizard and then swapping to the manager would
 // leave a stale truthy global and init the wizard against the manager's DOM.
 // Today both pages are reached by plain links, so each gets a fresh document.
+productWizardFollowFields();
 if(window.__productWizardConfig)initProductWizard();
 else if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',productWizardAnnounceCreated);
 else productWizardAnnounceCreated();

@@ -500,6 +500,7 @@ test.describe.serial('products admin pages', () => {
     await expect(count).toBeFocused();
 
     // A page that does not know the limit shows the server's refusal there.
+    await page.locator('#manager-visual-interval option:checked').evaluate((unit) => delete (unit as HTMLElement).dataset.maxCount);
     await count.evaluate((field) => field.removeAttribute('max'));
     await save.click();
     await expect(alert).toHaveText('Every must be at most 1095 for this billing interval');

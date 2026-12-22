@@ -2006,9 +2006,9 @@ pub(super) fn offer_row_templates() -> Markup {
 }
 
 /// The unit of a billing interval, its first option selected. Every option
-/// carries the most of its unit an offer may take, which `products-wizard.js`
-/// puts on the `count_id` field ([`billing_interval_count`]) as the unit
-/// changes.
+/// carries the most of its unit an offer may take. That is the limit
+/// `products-wizard.js` holds the `count_id` field to; the field's own `max`
+/// ([`billing_interval_count`]) is the browser's hint.
 fn billing_interval_select(
     id: &str,
     count_id: &str,

@@ -609,6 +609,13 @@ async fn the_wizard_and_the_product_page_render_the_same_interval_limits() {
     ] {
         let (msg, input) = admin_get_msg(&path);
         let html = output_to_html(dispatch(&ctx, msg, input).await).await;
+        // This editor's own options, not another select's on the page.
+        let options = html
+            .split_once(&format!(r#"id="{select}""#))
+            .and_then(|(_, rest)| rest.split_once("</select>"))
+            .map(|(options, _)| options)
+            .unwrap_or_else(|| panic!("{path}: no {select}"));
+        assert_eq!(options.matches("<option").count(), 4, "{options}");
         for unit in [
             RecurringInterval::Day,
             RecurringInterval::Week,
@@ -620,7 +627,7 @@ async fn the_wizard_and_the_product_page_render_the_same_interval_limits() {
                 wire_str(&unit),
                 offer_pricing::max_interval_count(unit)
             );
-            assert!(html.contains(&option), "{path}: {option}");
+            assert!(options.contains(&option), "{path}: {option}");
         }
         assert!(html.contains(&format!(r#"data-count-field="{select}-count""#)));
         assert!(

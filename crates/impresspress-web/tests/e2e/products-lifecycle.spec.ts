@@ -79,7 +79,7 @@ function wizardHtml(template: "simple_product" | "simple_subscription", seller =
         <div class="form-group"><label for="wizard-tax-behavior">Tax behavior</label><select id="wizard-tax-behavior"><option value="exclusive">Tax exclusive</option></select></div>
         <div class="form-group"><label for="wizard-minimum-total">Minimum</label><input id="wizard-minimum-total"></div>
         <div class="form-group"><label for="wizard-maximum-total">Maximum</label><input id="wizard-maximum-total"></div>
-        <div class="form-group" data-subscription-field><label for="wizard-interval">Interval</label><select id="wizard-interval" data-action="pw-interval-changed" data-count-field="wizard-interval-count"><option value="month" data-max-count="36">Monthly</option><option value="year" data-max-count="3">Yearly</option></select></div>
+        <div class="form-group" data-subscription-field><label for="wizard-interval">Interval</label><select id="wizard-interval" data-action="pw-interval-changed" data-count-field="wizard-interval-count"><option value="month" data-max-count="36">Monthly</option><option value="year" data-max-count="3">Yearly</option><option value="week" data-max-count="156">Weekly</option><option value="day" data-max-count="1095">Daily</option></select></div>
         <div class="form-group" data-subscription-field><label for="wizard-interval-count">Every</label><input id="wizard-interval-count" value="1" type="number" min="1" max="36"></div>
       </div><div id="wizard-advanced-pricing" hidden><div id="wizard-variables"></div><div id="wizard-components"></div></div></section>
       <section class="card" data-wizard-step="4" hidden><div class="grid">
@@ -402,40 +402,13 @@ test.describe("products complete browser lifecycles", () => {
   });
 
   test("a retry with another price replaces the offer it had published", async ({ page }) => {
-    const calls: string[] = [];
-    let status = "none";
-    let refuse = true;
-    await page.route(`${adminOrigin}/**`, async (route) => {
-      const request = route.request();
-      const path = new URL(request.url()).pathname;
-      if (request.resourceType() === "document") {
-        const body = path.endsWith("/new") ? wizardHtml("simple_product") : managedListHtml("Field guide PDF", "active");
-        return route.fulfill({ status: 200, contentType: "text/html", body });
-      }
-      if (path.endsWith("/check")) return json(route, accepted);
-      const body = request.postData() ? request.postDataJSON() : undefined;
-      calls.push(`${request.method()} ${path.split("/admin/products")[1]}`);
-      if (path.endsWith("/admin/products")) return json(route, { id: "product_1", status: "draft" });
-      if (request.method() === "GET" && path.endsWith("/product_1")) return json(route, { id: "product_1", status: "draft" });
-      if (request.method() === "GET") return json(route, { offers: [{ status, offer: { id: "offer_1" } }] });
-      if (request.method() === "DELETE") return json(route, { status: "archived", offer: { id: "offer_1" } });
-      if (path.endsWith("/publish")) {
-        status = "active";
-        return json(route, { status, offer: { id: "offer_1" } });
-      }
-      if (path.endsWith("/offers")) return json(route, { status: "draft", offer: { id: calls.includes("DELETE /product_1/offers/offer_1") ? "offer_2" : "offer_1" } });
-      if (body.status === "active" && refuse) {
-        refuse = false;
-        return json(route, { error: "unavailable", message: "The database is busy." }, 503);
-      }
-      return json(route, { id: "product_1", status: body.status ?? "draft" });
-    });
+    const api = await mockProductApi(page, failOnce("PATCH /product_1"));
     await page.goto(`${adminOrigin}/b/products/admin/new`);
     await completeWizard(page, "Field guide PDF", "49.00");
     const publish = page.getByRole("button", { name: "Create and publish" });
     await publish.click();
     await expect(page.getByRole("alert")).toHaveText("The database is busy.");
-    calls.length = 0;
+    api.calls.length = 0;
     await page.getByRole("button", { name: "Back" }).click();
     await page.getByRole("button", { name: "Back" }).click();
     await page.getByLabel("Price").fill("59.00");
@@ -444,21 +417,36 @@ test.describe("products complete browser lifecycles", () => {
     await page.getByRole("button", { name: "Continue" }).click();
     await publish.click();
     await expect(page).toHaveURL(/created=active$/);
-    expect(calls).toEqual([
+    expect(api.calls.slice(0, 6)).toEqual([
       "PATCH /product_1",
       "GET /product_1/offers",
-      "DELETE /product_1/offers/offer_1",
       "POST /product_1/offers",
       "POST /product_1/offers/offer_2/publish",
+      "DELETE /product_1/offers/offer_1",
       "PATCH /product_1",
     ]);
+    expect(api.standing()).toEqual(["offer_2 active 5900"]);
   });
 
   type Answer = boolean | "lost";
 
+  type ManagedOffer = { status: string; offer: any };
+
+  /** `definition` as the server stores it: everything it leaves out spelled out. */
+  const storedOffer = (id: string, definition: any) => ({
+    id, product_id: "product_1", version: 1, stripe_product_id: "", stripe_price_id: "",
+    ...definition,
+    components: definition.components.map((component: any) => ({
+      metadata: {}, stripe_price_id: "", recurrence: null, description: "",
+      ...component,
+      id: `${id}:${component.key}`,
+    })),
+    checkout: { maximum_total_minor: null, minimum_total_minor: null, ...definition.checkout },
+  });
+
   /**
    * The admin product API with one product at a time, as the wizard sees it:
-   * the user's own draft `live`, holding the address `slug`, and its offer.
+   * the user's own draft `live`, holding the address `slug`, and its offers.
    * `answer` may take over a request by handling it and returning true, or
    * have it carried out and its answer lost by returning "lost".
    */
@@ -468,8 +456,14 @@ test.describe("products complete browser lifecycles", () => {
   ) {
     const api = {
       status: "draft",
-      offer: null as { status: string; offer: { id: string } } | null,
-      offers: 0,
+      offers: [] as ManagedOffer[],
+      /** Whether the product was ever on sale with no offer to buy. */
+      unbuyable: false,
+      /** Every offer not archived, as "id status price". */
+      standing: () =>
+        api.offers
+          .filter((managed) => managed.status !== "archived")
+          .map(({ status, offer }) => `${offer.id} ${status} ${offer.components[0].amount.unit_amount_minor}`),
       live: "", slug: "", created: "less than a minute ago", made: 0, calls: [] as string[],
     };
     await page.route(`${adminOrigin}/**`, async (route) => {
@@ -486,7 +480,7 @@ test.describe("products complete browser lifecycles", () => {
       if (request.resourceType() !== "document" && about && about !== api.live) {
         return json(route, { error: "not_found", message: "Product not found" }, 404);
       }
-      if (call === "POST ") Object.assign(api, { live: `product_${++api.made}`, slug: body.slug, status: "draft", offer: null });
+      if (call === "POST ") Object.assign(api, { live: `product_${++api.made}`, slug: body.slug, status: "draft", offers: [] });
       const answered = await answer(route, call);
       if (answered === true) return;
       if (request.resourceType() === "document") {
@@ -502,14 +496,21 @@ test.describe("products complete browser lifecycles", () => {
         };
         return json(route, taken ? { problems: [problem], review: null } : accepted);
       }
-      const offers = path.endsWith("/offers");
-      if (request.method() === "PATCH" && body.status) api.status = body.status;
-      else if (request.method() === "POST" && offers) api.offer = { status: "draft", offer: { id: `offer_${++api.offers}` } };
-      else if (path.endsWith("/publish")) api.offer!.status = "active";
-      else if (request.method() === "DELETE") api.offer!.status = "archived";
+      const [, inOffers, offerId] = /\/(offers)(?:\/([^/]+))?/.exec(path) ?? [];
+      let managed = api.offers.find(({ offer }) => offer.id === offerId);
+      const method = request.method();
+      if (method === "PATCH" && managed) managed.offer = storedOffer(offerId, body);
+      else if (method === "PATCH" && body.status) api.status = body.status;
+      else if (path.endsWith("/publish")) managed!.status = "active";
+      else if (method === "DELETE") managed!.status = "archived";
+      else if (method === "POST" && inOffers) {
+        managed = { status: "draft", offer: storedOffer(`offer_${api.offers.length + 1}`, body) };
+        api.offers.push(managed);
+      }
+      api.unbuyable ||= api.status === "active" && !api.offers.some(({ status }) => status === "active");
       if (answered === "lost") return route.abort("connectionreset");
-      if (request.method() === "GET" && offers) return json(route, { offers: api.offer ? [api.offer] : [] });
-      return json(route, path.includes("/offers") ? api.offer : { id: api.live, status: api.status });
+      if (method === "GET" && inOffers) return json(route, { offers: api.offers });
+      return json(route, inOffers ? managed : { id: api.live, status: api.status });
     });
     return api;
   }
@@ -758,7 +759,7 @@ test.describe("products complete browser lifecycles", () => {
       // Nothing is published twice, archived or replaced.
       const writes = api.calls.filter((call) => !call.startsWith("GET "));
       expect(writes).toEqual(["PATCH /product_1"]);
-      expect(api.offer).toEqual({ status: "active", offer: { id: "offer_1" } });
+      expect(api.standing()).toEqual(["offer_1 active 4900"]);
       expect(api.status).toBe("active");
       expect(await announced(page)).toBe(sentence);
     });
@@ -782,10 +783,135 @@ test.describe("products complete browser lifecycles", () => {
     await page.getByRole("button", { name: "Continue" }).click();
     await page.getByRole("button", { name: "Save draft" }).click();
     await expect(page.getByRole("alert")).toContainText(
-      "This product is already published. The changed pricing was not saved",
+      "This product is already published. Its pricing is not the pricing entered here.",
     );
     await expect(page.getByRole("link", { name: "open the product" })).toBeVisible();
-    expect(api.offer).toEqual({ status: "active", offer: { id: "offer_1" } });
+    expect(api.standing()).toEqual(["offer_1 active 4900"]);
+  });
+
+  /** On the review step: go back, enter another price and return. */
+  async function reprice(page: Page, price: string) {
+    await page.getByRole("button", { name: "Back" }).click();
+    await page.getByRole("button", { name: "Back" }).click();
+    await page.getByLabel("Price").fill(price);
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.getByRole("button", { name: "Continue" }).click();
+    await expect(page.getByRole("button", { name: "Save draft" })).toBeVisible();
+  }
+
+  /**
+   * The wizard after a "Create and publish" at 49.00 that landed without the
+   * user hearing of it, repriced to 59.00. From then on the first request that
+   * is `call` fails: it never arrives, or for "lost" only its answer does not.
+   */
+  async function repriceAPublishedProduct(page: Page, call: string, how: "refused" | "lost") {
+    let phase: "publish" | "ask" | "repriced" | "failed" = "publish";
+    const api = await mockProductApi(page, async (route, made) => {
+      if (phase === "publish" && made === "PATCH /product_1") {
+        phase = "ask";
+        return "lost";
+      }
+      if (phase === "ask" || (phase === "repriced" && made === call)) {
+        phase = phase === "ask" ? "repriced" : "failed";
+        if (phase === "failed" && how === "lost") return "lost";
+        await route.abort("internetdisconnected");
+        return true;
+      }
+      return false;
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    await completeWizard(page, "Field guide PDF", "49.00");
+    await page.getByRole("button", { name: "Create and publish" }).click();
+    await expect(page.getByRole("alert")).toContainText("The server did not answer.");
+    expect(api.status).toBe("active");
+    expect(api.standing()).toEqual(["offer_1 active 4900"]);
+    await reprice(page, "59.00");
+    return api;
+  }
+
+  for (const [call, how, left] of [
+    ["POST /product_1/offers", "refused", ["offer_1 active 4900"]],
+    ["POST /product_1/offers", "lost", ["offer_1 active 4900", "offer_2 draft 5900"]],
+    ["POST /product_1/offers/offer_2/publish", "refused", ["offer_1 active 4900", "offer_2 draft 5900"]],
+    ["DELETE /product_1/offers/offer_1", "refused", ["offer_1 active 4900", "offer_2 active 5900"]],
+  ] as const) {
+    test(`a published product stays buyable when "${call}" is ${how} during a price change`, async ({ page }) => {
+      const api = await repriceAPublishedProduct(page, call, how);
+      const publish = page.getByRole("button", { name: "Create and publish" });
+      await publish.click();
+      await expect(page.getByRole("alert")).toContainText("The server did not answer.");
+      expect(api.standing()).toEqual(left);
+
+      // Nothing is claimed that is not so about what is on sale.
+      await page.getByRole("button", { name: "Save draft" }).click();
+      await expect(page.getByRole("alert")).toContainText(
+        call.startsWith("DELETE")
+          ? "Its earlier pricing is still active beside the pricing entered here."
+          : "Its pricing is not the pricing entered here.",
+      );
+      expect(api.standing()).toEqual(left);
+
+      await publish.click();
+      await expect(page).toHaveURL(/created=active$/);
+      expect(api.standing()).toEqual(["offer_2 active 5900"]);
+      expect(api.unbuyable).toBe(false);
+    });
+  }
+
+  test("the old price, entered again after a failed price change, is still the one on sale", async ({ page }) => {
+    const api = await repriceAPublishedProduct(page, "POST /product_1/offers/offer_2/publish", "refused");
+    await page.getByRole("button", { name: "Create and publish" }).click();
+    await expect(page.getByRole("alert")).toContainText("The server did not answer.");
+    await reprice(page, "49.00");
+    await page.getByRole("button", { name: "Save draft" }).click();
+    await expect(page).toHaveURL(/already=active$/);
+    expect(api.standing()).toContain("offer_1 active 4900");
+    expect(api.unbuyable).toBe(false);
+  });
+
+  test("a price added on the product's page is not the wizard's to replace", async ({ page }) => {
+    const api = await repriceAPublishedProduct(page, "", "refused");
+    const { offer } = api.offers[0];
+    api.offers.unshift({
+      status: "active",
+      offer: { ...offer, id: "by_hand", components: [{ ...offer.components[0], amount: { type: "fixed", unit_amount_minor: 100 } }] },
+    });
+    await page.getByRole("button", { name: "Create and publish" }).click();
+    await expect(page).toHaveURL(/created=active$/);
+    expect(api.standing()).toEqual(["by_hand active 100", "offer_3 active 5900"]);
+  });
+
+  test("a restored form is held to the limit of the unit it shows", async ({ page }) => {
+    let offer: any;
+    await page.route(`${adminOrigin}/**`, (route) => {
+      if (route.request().resourceType() === "document") {
+        return route.fulfill({ status: 200, contentType: "text/html", body: wizardHtml("simple_subscription") });
+      }
+      offer = route.request().postDataJSON().offer;
+      return json(route, accepted);
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/new`);
+    const next = page.getByRole("button", { name: "Continue" });
+    await next.click();
+    await page.getByLabel("Name").fill("Studio membership");
+    await next.click();
+    await page.getByLabel("Price").fill("49.00");
+    // As a browser restores them: values, and no change event.
+    const restore = (unit: string, count: string) =>
+      page.evaluate(([unit, count]) => {
+        (document.getElementById("wizard-interval") as HTMLSelectElement).value = unit;
+        (document.getElementById("wizard-interval-count") as HTMLInputElement).value = count;
+      }, [unit, count]);
+    await restore("day", "1096");
+    await next.click();
+    await expect(page.getByRole("alert")).toHaveText("Every must be a whole number from 1 to 1095.");
+    await restore("day", "90");
+    await next.click();
+    await expect(page.locator('[data-wizard-step="4"]')).toBeVisible();
+    expect(offer).toMatchObject({ recurring_interval: "day", interval_count: 90 });
+    // The browser's own hint follows once the page is shown.
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow")));
+    await expect(page.locator("#wizard-interval-count")).toHaveAttribute("max", "1095");
   });
 
   test("an ordinary save lands on the draft it made", async ({ page }) => {
