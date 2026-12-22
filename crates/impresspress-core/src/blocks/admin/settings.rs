@@ -7,7 +7,7 @@ use wafer_run::{
 
 use super::{
     contracts::{AdminSettingView, AdminSettingsResponse},
-    ops::{self, MASKED_VALUE},
+    ops,
 };
 use crate::{
     blocks::crud,
@@ -16,6 +16,7 @@ use crate::{
         block_settings::{self, BlockSettingsPatch},
         variables::{self, NewVariable, VariablePatch},
     },
+    util::masked_for_reading,
 };
 
 /// `GET /b/admin/api/settings/all`.
@@ -40,11 +41,7 @@ pub(super) async fn handle_list_full(ctx: &dyn Context) -> OutputStream {
                     let is_sensitive = ops::is_sensitive_key(&row.key, i64::from(row.sensitive));
                     let is_system = row.key.starts_with("WAFER_RUN_SHARED__");
                     // Mask sensitive values even in the "full" listing
-                    let value = if is_sensitive {
-                        MASKED_VALUE.to_string()
-                    } else {
-                        row.value.clone()
-                    };
+                    let value = masked_for_reading(&row.key, i64::from(row.sensitive), &row.value);
                     serde_json::json!({
                         "key": row.key,
                         "name": name,
@@ -72,18 +69,13 @@ pub(super) async fn handle_list(ctx: &dyn Context) -> OutputStream {
             // two identical reads differ byte for byte.
             let mut by_key = BTreeMap::new();
             for row in &rows {
-                let sensitive = ops::is_sensitive_key(&row.key, i64::from(row.sensitive));
-                let value = if sensitive {
-                    MASKED_VALUE.to_string()
-                } else {
-                    row.value.clone()
-                };
+                let flag = i64::from(row.sensitive);
                 by_key.insert(
                     row.key.clone(),
                     AdminSettingView {
                         key: row.key.clone(),
-                        value: serde_json::Value::String(value),
-                        sensitive,
+                        value: masked_for_reading(&row.key, flag, &row.value).into(),
+                        sensitive: ops::is_sensitive_key(&row.key, flag),
                     },
                 );
             }
@@ -117,9 +109,7 @@ pub(super) async fn handle_get(ctx: &dyn Context, msg: &Message) -> OutputStream
     // the flag unset leaked its value here; it then masked on flag-or-suffix,
     // so an unrepaired `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD` row
     // leaked instead.
-    if ops::is_sensitive_key(key, i64::from(row.sensitive)) {
-        row.value = MASKED_VALUE.to_string();
-    }
+    row.value = masked_for_reading(key, i64::from(row.sensitive), &row.value).to_string();
     // The row is echoed in the `{id, data}` record envelope this endpoint has
     // always published; it is declared without a schema until it is typed.
     ok_json(&db::Record {
@@ -234,8 +224,9 @@ pub(super) async fn handle_set(
             let mut data = row.to_data();
             if value.is_none() {
                 data.remove("value");
-            } else if ops::is_sensitive_key(&row.key, i64::from(row.sensitive)) {
-                data.insert("value".to_string(), serde_json::json!(MASKED_VALUE));
+            } else {
+                let shown = masked_for_reading(&row.key, i64::from(row.sensitive), &row.value);
+                data.insert("value".to_string(), serde_json::json!(shown));
             }
             ok_json(&db::Record {
                 id: row.id,
@@ -627,7 +618,7 @@ fn failed_writes(failed: &[(&str, WaferError)], declared: usize) -> WaferError {
 mod tests {
     use wafer_run::InputType;
 
-    use super::*;
+    use super::{ops::MASKED_VALUE, *};
     use crate::{
         config_vars::{FAVICON_URL_KEY, LOGO_ICON_URL_KEY},
         test_support::TestContext,
@@ -1874,52 +1865,80 @@ mod tests {
         );
     }
 
-    /// ...and it may be created empty while ASKING to be masked.
-    ///
-    /// This is the fixture that pins the guard to the KEY rather than to the
-    /// `sensitive` argument. The Add variable modal renders its Sensitive box
-    /// `checked` by default (`pages/variables.rs`, and
-    /// `create_modal_posts_the_flag_explicitly_and_is_checked_by_default`
-    /// asserts it), so every empty variable an operator creates through the UI
-    /// arrives here asking to be masked. Gating the refusal on the argument
-    /// would 400 all of them — and the whole suite would still pass without
-    /// this case, since the allowed case above says `"sensitive": false`.
-    ///
-    /// Safe to allow because what makes a blank row a TRAP is the boot seeder
-    /// owning the key and `delete_variable` protecting it, and both follow from
-    /// the key's declaration or spelling. This row is neither: it is deletable,
-    /// and nothing will ever try to seed it.
+    /// A create that asks to be masked needs a value as much as one whose key
+    /// is a secret's, and absent `sensitive` asks for it.
     #[tokio::test]
-    async fn creating_an_empty_ad_hoc_variable_marked_sensitive_is_allowed() {
-        use crate::test_support::{admin_msg, output_http_status};
+    async fn creating_an_empty_variable_marked_sensitive_is_refused() {
+        use crate::{
+            blocks::admin::fixture_keys::SITE_NOTES,
+            test_support::{admin_msg, output_http_status},
+        };
 
-        let ctx = TestContext::new()
+        let ctx = TestContext::with_admin()
             .await
             .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
-        crate::blocks::admin::migrations::apply(&ctx)
-            .await
-            .expect("apply admin migrations");
+        let create = |body: serde_json::Value| {
+            let msg = admin_msg("create", "/b/admin/api/settings");
+            let ctx = &ctx;
+            async move {
+                let input = InputStream::from_bytes(body.to_string().into_bytes());
+                output_http_status(handle_create(ctx, &msg, input).await).await
+            }
+        };
+        for body in [
+            serde_json::json!({ "key": SITE_NOTES, "value": "", "sensitive": true }),
+            serde_json::json!({ "key": SITE_NOTES, "value": "" }),
+            serde_json::json!({ "key": SITE_NOTES }),
+        ] {
+            assert_eq!(create(body.clone()).await, 400, "{body}");
+            let row = variables::get_by_key(&ctx, SITE_NOTES).await.expect("read");
+            assert!(row.is_none(), "{body}");
+        }
 
-        let post = crate::blocks::admin::test_support::routed(admin_msg(
-            "create",
-            "/b/admin/api/settings",
-        ));
-        let body = serde_json::to_vec(&serde_json::json!({
-            "key": crate::blocks::admin::fixture_keys::SITE_NOTES, "value": "", "sensitive": true
-        }))
-        .expect("serialize request body");
-        assert_eq!(
-            output_http_status(handle_create(&ctx, &post, InputStream::from_bytes(body)).await)
-                .await,
-            200,
-            "the Add variable modal's default flow must not be refused",
-        );
-        assert!(
-            variables::get_by_key(&ctx, crate::blocks::admin::fixture_keys::SITE_NOTES)
-                .await
-                .expect("read back")
-                .is_some()
-        );
+        let body = serde_json::json!({ "key": SITE_NOTES, "value": "v", "sensitive": true });
+        assert_eq!(create(body).await, 200);
+        let row = variables::get_by_key(&ctx, SITE_NOTES)
+            .await
+            .expect("read")
+            .expect("stored");
+        assert_eq!((row.value.as_str(), row.sensitive), ("v", true));
+    }
+
+    /// A sensitive variable holding nothing reads as empty on every read
+    /// route, still flagged; one holding a value reads as the mask.
+    #[tokio::test]
+    async fn an_empty_sensitive_value_is_not_masked() {
+        use crate::{
+            blocks::admin::fixture_keys::{MY_SERVICE_TOKEN, STRIPE_SECRET},
+            test_support::{admin_msg, output_json},
+        };
+
+        let ctx = TestContext::with_admin()
+            .await
+            .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
+        ctx.store_variable(MY_SERVICE_TOKEN, "", true).await;
+        ctx.store_variable(STRIPE_SECRET, "sk-stored", true).await;
+
+        let list = output_json(handle_list(&ctx).await).await;
+        let full = output_json(handle_list_full(&ctx).await).await;
+        for (key, shown) in [(MY_SERVICE_TOKEN, ""), (STRIPE_SECRET, MASKED_VALUE)] {
+            for rows in [&list["settings"], &full] {
+                let row = rows
+                    .as_array()
+                    .expect("a list")
+                    .iter()
+                    .find(|row| row["key"] == key)
+                    .expect("listed");
+                assert_eq!(row["value"], shown, "{row}");
+                assert_eq!(row["sensitive"], true, "{row}");
+            }
+            let msg = crate::blocks::admin::test_support::routed(admin_msg(
+                "retrieve",
+                &format!("/b/admin/api/settings/{key}"),
+            ));
+            let one = output_json(handle_get(&ctx, &msg).await).await;
+            assert_eq!(one["data"]["value"], shown, "{one}");
+        }
     }
 
     /// Making both fields optional must not make an empty body a way to

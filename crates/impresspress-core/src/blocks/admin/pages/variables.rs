@@ -255,11 +255,12 @@ fn create_variable_form(form: &CreateVarForm<'_>) -> Markup {
                 }
             }
             div .form-group {
-                label .form-label for="var-value" { "Value" }
+                label .form-label .required[value_dropped] for="var-value" { "Value" }
                 @if masked {
                     div .value-reveal-wrapper {
                         input .form-input #var-value type="password" name="value" value=""
                             placeholder="Value"
+                            required[value_dropped]
                             aria-invalid=[value_error.map(|_| "true")]
                             aria-describedby=[value_describedby]
                             autofocus[value_error.is_some()];
@@ -272,7 +273,8 @@ fn create_variable_form(form: &CreateVarForm<'_>) -> Markup {
                         aria-describedby=[value_describedby]
                         autofocus[value_error.is_some()];
                 }
-                // A blank value would be stored as it is, so say it is gone.
+                // The error may be about Key, with the focus there, so the
+                // field itself says that its value is gone.
                 @if value_dropped {
                     p .form-hint #var-value-hint {
                         "A sensitive value is not kept after a refused save. Type it again."
@@ -315,21 +317,20 @@ enum ValueState {
     Masked,
     /// Non-sensitive value present — show it verbatim.
     Plain(String),
-    /// No value stored (block-config tables distinguish this from empty).
+    /// No value: nothing is stored, or what is stored is empty.
     NotSet,
 }
 
 impl ValueState {
     /// Resolve the value cell from a key + raw value + sensitive flag, applying
     /// the SEC-060 key rule (suffix OR declaration) via
-    /// `ops::is_sensitive_key`. `track_unset`
-    /// controls whether an empty value renders as `(not set)` (block-config
-    /// tables) or as an empty `code` cell (flat DB-record tables).
-    fn resolve(key: &str, value: &str, sensitive_flag: i64, track_unset: bool) -> Self {
-        let sensitive = ops::is_sensitive_key(key, sensitive_flag);
-        if track_unset && value.is_empty() {
+    /// `ops::is_sensitive_key`. An empty value is `(not set)` in every table,
+    /// sensitive or not: a mask over nothing would say a secret is stored
+    /// ([`crate::util::masked_for_reading`]).
+    fn resolve(key: &str, value: &str, sensitive_flag: i64) -> Self {
+        if value.is_empty() {
             ValueState::NotSet
-        } else if sensitive {
+        } else if ops::is_sensitive_key(key, sensitive_flag) {
             ValueState::Masked
         } else {
             ValueState::Plain(value.to_string())
@@ -605,7 +606,7 @@ fn config_var_row(
         offer_reset,
         key: &var.key,
         name: Some(&var.name),
-        value: ValueState::resolve(&var.key, db_value, sensitive_flag, true),
+        value: ValueState::resolve(&var.key, db_value, sensitive_flag),
         default: Some(&var.default),
         auto_generate: var.auto_generate,
         description: &var.description,
@@ -1005,18 +1006,10 @@ fn variable_groups(
                 .iter()
                 .map(|row| {
                     let key = row.key.as_str();
-                    // SEC-060: mask via the shared rule. `track_unset` is
-                    // false here so an empty value renders as an empty `code`
-                    // cell.
                     var_row(&VarRow {
                         key,
                         name: None,
-                        value: ValueState::resolve(
-                            key,
-                            &row.value,
-                            i64::from(row.sensitive),
-                            false,
-                        ),
+                        value: ValueState::resolve(key, &row.value, i64::from(row.sensitive)),
                         default: None,
                         auto_generate: false,
                         description: &row.description,
@@ -1385,6 +1378,8 @@ pub async fn handle_update_variable(
     //   * stored and not masked: an explicit clear, stored as empty.
     //   * nothing stored: left alone, so refused, when the key itself is
     //     masked; otherwise a row holding the empty value is created.
+    // `ops::update_variable` refuses the last two when the same request makes
+    // the variable sensitive.
     let stored_flag = var
         .stored
         .as_ref()
@@ -3405,20 +3400,109 @@ mod unset_variable_tests {
         assert_eq!(stored(&ctx, KEY).await, Some((STORED.to_string(), false)));
     }
 
-    /// Clearing a field that showed its value is a clear, with Sensitive
-    /// ticked in the same save or not.
+    /// Clearing a field that showed its value is a clear. With Sensitive
+    /// ticked in the same save it is refused, since it would leave a secret
+    /// holding nothing, and the stored variable is untouched. The redraw is
+    /// masked, so sending that back blank keeps the value and flags it.
     #[tokio::test]
     async fn clearing_a_shown_value_stores_it_empty() {
-        for sensitive in [false, true] {
-            let ctx = full_ctx().await;
-            const KEY: &str = fixture_keys::SITE_MOTTO;
-            ctx.store_variable(KEY, "foo", false).await;
-            let mut fields = serialize_form(&edit_form(&ctx, KEY).await);
-            assert_eq!(fields["value"], "foo");
-            fields.insert("value".to_string(), String::new());
-            fields.insert("sensitive".to_string(), u8::from(sensitive).to_string());
-            output_html(send(&ctx, KEY, &fields).await).await;
-            assert_eq!(stored(&ctx, KEY).await, Some((String::new(), sensitive)));
+        let ctx = full_ctx().await;
+        const KEY: &str = fixture_keys::SITE_MOTTO;
+        ctx.store_variable(KEY, "foo", false).await;
+        let mut fields = serialize_form(&edit_form(&ctx, KEY).await);
+        assert_eq!(fields["value"], "foo");
+        fields.insert("value".to_string(), String::new());
+        fields.insert("sensitive".to_string(), "1".to_string());
+        let html = output_html(send(&ctx, KEY, &fields).await).await;
+        assert!(
+            html.contains("A sensitive variable cannot be empty"),
+            "{html}"
+        );
+        assert_eq!(stored(&ctx, KEY).await, Some(("foo".to_string(), false)));
+
+        let mut again = serialize_form(&html);
+        output_html(send(&ctx, KEY, &again).await).await;
+        assert_eq!(stored(&ctx, KEY).await, Some(("foo".to_string(), true)));
+        again.insert("sensitive".to_string(), "0".to_string());
+        output_html(send(&ctx, KEY, &again).await).await;
+
+        fields.insert("sensitive".to_string(), "0".to_string());
+        output_html(send(&ctx, KEY, &fields).await).await;
+        assert_eq!(stored(&ctx, KEY).await, Some((String::new(), false)));
+    }
+
+    /// A variable holding nothing cannot be marked sensitive without a value,
+    /// from the form or the API, however often the refused form is sent back.
+    /// One that is sensitive and empty already can still be edited.
+    #[tokio::test]
+    async fn an_empty_variable_cannot_be_marked_sensitive() {
+        let ctx = full_ctx().await;
+        const KEY: &str = fixture_keys::SITE_MOTTO;
+        ctx.store_variable(KEY, "", false).await;
+        let mut fields = serialize_form(&edit_form(&ctx, KEY).await);
+        fields.insert("sensitive".to_string(), "1".to_string());
+        for _ in 0..2 {
+            let html = output_html(send(&ctx, KEY, &fields).await).await;
+            assert!(
+                html.contains("A sensitive variable cannot be empty"),
+                "{html}"
+            );
+            fields = serialize_form(&html);
+        }
+        let api = |key: &str, body: serde_json::Value| {
+            let msg = routed(admin_msg("update", &format!("/b/admin/api/settings/{key}")));
+            let ctx = &ctx;
+            async move {
+                let input = InputStream::from_bytes(body.to_string().into_bytes());
+                let out = crate::blocks::admin::settings::handle_set(ctx, &msg, input).await;
+                crate::test_support::output_http_status(out).await
+            }
+        };
+        assert_eq!(
+            api(KEY, serde_json::json!({ "sensitive": true })).await,
+            400
+        );
+        assert_eq!(stored(&ctx, KEY).await, Some((String::new(), false)));
+
+        // An undeclared key is created sensitive unless told otherwise.
+        const NEW: &str = fixture_keys::NOT_STORED_YET;
+        assert_eq!(api(NEW, serde_json::json!({ "value": "" })).await, 400);
+        assert_eq!(stored(&ctx, NEW).await, None);
+
+        const EMPTY: &str = fixture_keys::MY_SERVICE_TOKEN;
+        ctx.store_variable(EMPTY, "", true).await;
+        let mut fields = serialize_form(&edit_form(&ctx, EMPTY).await);
+        fields.insert("description".to_string(), "after".to_string());
+        output_html(send(&ctx, EMPTY, &fields).await).await;
+        let row = variables::get_by_key(&ctx, EMPTY)
+            .await
+            .expect("read")
+            .expect("stored");
+        assert_eq!(
+            (row.value.as_str(), row.sensitive, row.description.as_str()),
+            ("", true, "after")
+        );
+    }
+
+    /// A sensitive variable holding nothing reads "(not set)" in the owned and
+    /// the unowned table; one holding a value is masked in both.
+    #[tokio::test]
+    async fn an_empty_sensitive_value_is_listed_as_not_set() {
+        let ctx = full_ctx().await;
+        const UNOWNED: &str = fixture_keys::MY_SERVICE_TOKEN;
+        for key in [SECRET, UNOWNED] {
+            ctx.store_variable(key, "", true).await;
+            let empty = row(&ctx, key).await;
+            assert!(empty.contains("(not set)"), "{key}: {empty}");
+            assert!(!empty.contains("********"), "{key}: {empty}");
+        }
+        let ctx = full_ctx().await;
+        for key in [SECRET, UNOWNED] {
+            ctx.store_variable(key, "key-stored", true).await;
+            let set = row(&ctx, key).await;
+            assert!(set.contains("********"), "{key}: {set}");
+            assert!(!set.contains("(not set)"), "{key}: {set}");
+            assert!(!set.contains("key-stored"), "{key}: {set}");
         }
     }
 
@@ -3444,23 +3528,25 @@ mod unset_variable_tests {
                 "{body}"
             );
 
-            // Not masked: the empty value is stored.
+            // Not masked: the empty value is stored, unless the request makes
+            // the variable sensitive.
             const OTHER: &str = fixture_keys::WEBHOOK_URL;
             ctx.store_variable(OTHER, "https://hooks.example/old", false)
                 .await;
             output_html(save(&ctx, OTHER, &body).await).await;
-            assert_eq!(
-                stored(&ctx, OTHER).await,
-                Some((String::new(), sent.unwrap_or(false))),
-                "{body}"
-            );
+            let expected = if sent == Some(true) {
+                ("https://hooks.example/old".to_string(), false)
+            } else {
+                (String::new(), false)
+            };
+            assert_eq!(stored(&ctx, OTHER).await, Some(expected), "{body}");
 
-            // Nothing stored: a plain key gets an empty row, a secret's is
-            // refused for want of a value.
+            // Nothing stored: a plain key gets an empty row, by the same
+            // rule; a secret's is refused for want of a value.
             output_html(save(&ctx, PLAIN, &body).await).await;
             assert_eq!(
-                stored(&ctx, PLAIN).await.map(|(value, _)| value),
-                Some(String::new()),
+                stored(&ctx, PLAIN).await,
+                (sent != Some(true)).then(|| (String::new(), false)),
                 "{body}"
             );
             let refused = output_html(save(&ctx, SECRET, &body).await).await;
@@ -3935,6 +4021,38 @@ mod create_form_tests {
                 "{body}: {html}"
             );
         }
+    }
+
+    /// A taken key with a sensitive value comes back with the value gone, and
+    /// sending that form with a new key does not create an empty secret: it is
+    /// refused at Value.
+    #[tokio::test]
+    async fn a_refused_create_sent_again_without_its_value_is_refused_at_value() {
+        use super::tests::{serialize_form, urlencode_form};
+        use crate::blocks::admin::fixture_keys::{SITE_MOTTO, WEBHOOK_URL};
+        let ctx = admin_ctx().await;
+        ctx.store_variable(SITE_MOTTO, "taken", false).await;
+        let body = format!("key={SITE_MOTTO}&value=T0KEN&sensitive=0&sensitive=1");
+        let html = output_html(post_from_modal(&ctx, &body).await).await;
+        assert!(html.contains(r#"id="var-key-error""#), "{html}");
+        let value = html
+            .split("<input")
+            .find(|tag| tag.contains(r#"id="var-value""#))
+            .expect("the value field");
+        let tag = &value[..value.find('>').expect("a closed tag")];
+        assert!(tag.contains(" required"), "{tag}");
+
+        let mut fields = serialize_form(&html);
+        assert_eq!(fields["value"], "");
+        fields.insert("key".to_string(), WEBHOOK_URL.to_string());
+        let body = String::from_utf8(urlencode_form(&fields)).expect("utf-8");
+        let html = output_html(post_from_modal(&ctx, &body).await).await;
+        assert!(html.contains(r#"id="var-value-error""#), "{html}");
+        assert!(html.contains("cannot be empty: enter a value"), "{html}");
+        let row = variables::get_by_key(&ctx, WEBHOOK_URL)
+            .await
+            .expect("read");
+        assert!(row.is_none());
     }
 
     /// The same refusals reach a non-htmx post as the JSON API's statuses: a

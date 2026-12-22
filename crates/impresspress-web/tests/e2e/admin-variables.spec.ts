@@ -103,6 +103,19 @@ test.describe('admin variables', () => {
     await expect(page.locator('#var-value-hint')).toContainText('Type it again');
     await expect(modal).toBeVisible();
     await expect(page.locator('#toast-container .toast')).toHaveCount(0);
+
+    // With the key fixed, the browser holds the form back for the value: no
+    // request goes out, and the field takes the focus.
+    let posts = 0;
+    page.on('request', (request) => {
+      if (request.method() === 'POST') posts += 1;
+    });
+    await key.fill('WAFER_RUN_SHARED__E2E_NOT_CREATED');
+    await modal.getByRole('button', { name: 'Create' }).click();
+    await expect(value).toBeFocused();
+    expect(await value.evaluate((el: HTMLInputElement) => el.validity.valueMissing)).toBe(true);
+    await expect(modal).toBeVisible();
+    expect(posts).toBe(0);
   });
 
   test("a malformed key that skips the browser's check is refused under the Key field", async ({

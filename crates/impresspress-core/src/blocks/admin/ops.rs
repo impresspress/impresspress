@@ -711,6 +711,14 @@ impl VariableRefusal {
         }
     }
 
+    /// A sensitive variable would be left holding nothing.
+    fn empty_sensitive(key: &str) -> Self {
+        Self::Value {
+            message: format!("{key} is sensitive, so it cannot be empty: enter a value."),
+            field_message: "A sensitive variable cannot be empty: enter a value.".to_string(),
+        }
+    }
+
     /// The field this refusal is about and the sentence to show under it: the
     /// API's own for a key, the `field_message` for a value. `None` for a failure
     /// no field caused, and for [`Self::Flag`]: the edit form locks the control
@@ -1092,10 +1100,8 @@ pub(super) async fn delete_variable(
 /// a key the runtime owns. Every refusal is a [`VariableRefusal`] naming the
 /// field it is about.
 ///
-/// `value` must also be non-empty for a key something MASKS — judged on the
-/// key alone, not on the `sensitive` argument, for the reason spelled out at
-/// the guard. A blank row for such a key is permanent and blocks the boot
-/// seeder, which is the one shape of empty that cannot be undone.
+/// `value` must also be non-empty for a sensitive variable, by its key or by
+/// `sensitive`: see the guard.
 pub(super) async fn create_variable(
     ctx: &dyn Context,
     msg: &Message,
@@ -1108,30 +1114,20 @@ pub(super) async fn create_variable(
     check_writable_key(key).map_err(VariableRefusal::Key)?;
     let admin_id = msg.user_id().to_string();
 
-    // A key something MASKS may not be created holding nothing. This path had
-    // no empty guard at all — only [`update_variable`] did — so
-    // `POST /b/admin/api/settings {"key": "…BOOTSTRAP_ADMIN_TOKEN", "value": ""}`
-    // stored a blank row, and that row is both permanent and load-bearing:
-    // `seed_and_load` seeds through `insert_if_absent`, which skips any key
+    // A sensitive variable may not be created holding nothing: a secret with
+    // no value is a secret nobody entered. For a key something MASKS, such a
+    // row is also a trap: `seed_and_load` seeds through `insert_if_absent`, which skips any key
     // that already has a row, and `delete_variable` refuses a declared
     // `WAFER_RUN_SHARED__*` row. The deployment is then wedged with no
     // bootstrap path and no way to remove the row that took it away.
     //
-    // Judged on the KEY alone (`is_sensitive_key(key, 0)` — there is no stored
-    // row to carry a flag), deliberately NOT on the `sensitive` argument. What
-    // makes a blank row a trap rather than a nuisance is that the boot seeder
-    // owns the key and `delete_variable` protects it, and both of those follow
-    // from the key's declaration or its `_SECRET`/`_KEY` spelling. An ad hoc
-    // key the caller merely asks to mask is deletable, and the Add variable
-    // modal checks that box by DEFAULT — gating on the argument would refuse
-    // every empty variable an operator creates through the UI.
+    // `sensitive` is the caller saying the same of a key that does not say it
+    // by itself (`is_sensitive_key(key, 0)`: there is no stored flag yet).
     if value.is_empty()
         && !is_clearable_provisioning_credential(ctx, key).await
-        && is_sensitive_key(key, 0)
+        && (sensitive || is_sensitive_key(key, 0))
     {
-        return Err(VariableRefusal::value(format!(
-            "Cannot create {key} with an empty value"
-        )));
+        return Err(VariableRefusal::empty_sensitive(key));
     }
 
     // The per-key value rule (URL/SSRF, bounded lifetimes) on both surfaces.
@@ -1198,11 +1194,11 @@ pub(super) struct VariableUpdate<'a> {
 /// The `sensitive` column of the stored row for `key`, as the `i64` flag
 /// [`is_sensitive_key`] takes, or `0` when no row is stored yet.
 ///
-/// Its own function because two of [`update_variable`]'s guards need it and
-/// neither fires on an ordinary write: reading it lazily is what keeps the
-/// common write path at one statement. A read failure is an error rather than
-/// a guessed `0` — guessing would decide a security question by assuming the
-/// answer that lets the write through.
+/// Its own function so that [`update_variable`] reads the row for this only
+/// when the submitted value could be the mask, which an ordinary write's is
+/// not. A read failure is an error rather than a guessed `0`: guessing would
+/// decide a security question by assuming the answer that lets the write
+/// through.
 async fn stored_sensitive_flag(ctx: &dyn Context, key: &str) -> Result<i64, OutputStream> {
     match variables::get_by_key(ctx, key).await {
         Ok(Some(row)) => Ok(i64::from(row.sensitive)),
@@ -1301,18 +1297,31 @@ pub(super) async fn update_variable(
         // speaking: a blank masked field is the only thing a browser can post
         // for "I did not touch this", whereas an empty value arriving on the
         // JSON API was typed by a caller that had something else to say.
-        if value.is_empty()
-            && !is_clearable_provisioning_credential(ctx, key).await
-            && is_sensitive_key(
-                key,
-                stored_sensitive_flag(ctx, key)
-                    .await
-                    .map_err(VariableRefusal::Failed)?,
-            )
-        {
-            return Err(VariableRefusal::value(format!(
-                "Cannot set {key} to an empty value"
-            )));
+        //
+        // A variable this same request makes sensitive is held to the same rule,
+        // whether it flags a stored one or creates it (the flag a new row gets
+        // is [`VariablePatch::into_new`]'s): storing the empty value would
+        // leave a secret holding nothing, which this guard would refuse were
+        // the flag stored one request earlier.
+        if value.is_empty() && !is_clearable_provisioning_credential(ctx, key).await {
+            let stored = variables::get_by_key(ctx, key)
+                .await
+                .map_err(|e| VariableRefusal::Failed(db_error_internal(e, "Database error")))?;
+            let sensitive = match &stored {
+                Some(row) => {
+                    is_sensitive_key(key, i64::from(row.sensitive))
+                        || update.sensitive == Some(true)
+                }
+                None => {
+                    is_sensitive_key(key, 0)
+                        || update.sensitive.unwrap_or_else(|| {
+                            crate::config_vars::is_sensitive_by_default_when_created(key)
+                        })
+                }
+            };
+            if sensitive {
+                return Err(VariableRefusal::empty_sensitive(key));
+            }
         }
         // The per-key value rule (URL/SSRF, bounded lifetimes) on both surfaces.
         if let Err(e) = check_value(ctx, key, value) {
@@ -1321,29 +1330,41 @@ pub(super) async fn update_variable(
                 field_message: format!("Not saved: {e}"),
             });
         }
-    } else if variables::get_by_key(ctx, key)
-        .await
-        .map_err(|e| VariableRefusal::Failed(db_error_internal(e, "Database error")))?
-        .is_none()
-    {
-        // No value supplied AND no row stored. This function upserts, so the
-        // write below would take the create branch and store `value: ""` —
-        // sailing past the empty guard above, which only runs when a value was
-        // supplied at all. While `value` was a required request field that was
-        // unreachable; making it optional (so a caller can change the
-        // `sensitive` flag of a key whose value it cannot read) opened it, and
-        // the row it produces is the permanent, undeletable, seeder-blocking
-        // blank `create_variable`'s guard above describes.
-        //
-        // Refused for every key, not just the masked ones: a create that
-        // carries no value has nothing to create the row FROM. "Update the
-        // other fields of a variable that exists" and "bring a variable into
-        // existence" are different requests, and only the second needs a value
-        // — so the second is the one that has to supply it.
-        return Err(VariableRefusal::Value {
-            message: format!("{key} has no stored value yet, so a value is required to save it."),
-            field_message: "Enter a value: this variable has none stored yet.".to_string(),
-        });
+    } else {
+        let stored = variables::get_by_key(ctx, key)
+            .await
+            .map_err(|e| VariableRefusal::Failed(db_error_internal(e, "Database error")))?;
+        let Some(stored) = stored else {
+            // No value supplied AND no row stored. This function upserts, so the
+            // write below would take the create branch and store `value: ""` —
+            // sailing past the empty guard above, which only runs when a value was
+            // supplied at all. While `value` was a required request field that was
+            // unreachable; making it optional (so a caller can change the
+            // `sensitive` flag of a key whose value it cannot read) opened it, and
+            // the row it produces is the permanent, undeletable, seeder-blocking
+            // blank `create_variable`'s guard above describes.
+            //
+            // Refused for every key, not just the masked ones: a create that
+            // carries no value has nothing to create the row FROM. "Update the
+            // other fields of a variable that exists" and "bring a variable into
+            // existence" are different requests, and only the second needs a value
+            // — so the second is the one that has to supply it.
+            return Err(VariableRefusal::Value {
+                message: format!(
+                    "{key} has no stored value yet, so a value is required to save it."
+                ),
+                field_message: "Enter a value: this variable has none stored yet.".to_string(),
+            });
+        };
+        // Marking a variable that holds nothing as sensitive ends in the same
+        // state the empty guard above refuses. One that is sensitive already
+        // may keep the empty value it has: this request did not put it there.
+        if stored.value.is_empty()
+            && update.sensitive == Some(true)
+            && !is_sensitive_key(key, i64::from(stored.sensitive))
+        {
+            return Err(VariableRefusal::empty_sensitive(key));
+        }
     }
 
     // A PUT to a not-yet-present key takes `upsert_by_key`'s create branch,
