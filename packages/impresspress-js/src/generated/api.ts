@@ -499,14 +499,15 @@ export interface paths {
                                 /** @description Variable name, e.g. `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL`. */
                                 key: string;
                                 /**
-                                 * @description Whether `value` is masked. True when the variable is flagged
-                                 *     sensitive, or the key is one this build knows to hold a secret: it ends in
-                                 *     `_SECRET` or `_KEY`, or its declaration is a password-typed or
-                                 *     auto-generated variable.
+                                 * @description Whether the variable is sensitive, so that a value it holds is masked.
+                                 *     True when the variable is flagged sensitive, or the key is one this
+                                 *     build knows to hold a secret: it ends in `_SECRET` or `_KEY`, or its
+                                 *     declaration is a password-typed or auto-generated variable.
                                  */
                                 sensitive: boolean;
                                 /**
-                                 * @description The stored value, or `"********"` when `sensitive` is true.
+                                 * @description The stored value. When `sensitive` is true, `"********"` instead, or
+                                 *     an empty string if nothing is stored in it.
                                  *
                                  *     Usually a string, but not always: on SQLite and D1 deployments a value
                                  *     that is a JSON object or array is answered as that JSON — a variable

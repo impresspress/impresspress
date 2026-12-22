@@ -10,8 +10,8 @@ use wafer_core::clients::{config, llm::ModelInfo};
 use wafer_run::{context::Context, Message, OutputStream};
 
 use super::{
-    messages_list, messages_list_contexts, record_field, repo, ContextView, DEFAULT_MODEL_VAR,
-    DEFAULT_PROVIDER, DEFAULT_PROVIDER_VAR,
+    messages_list, messages_list_contexts, record_field, repo, ContextView, DEFAULTS_SEARCH,
+    DEFAULT_MODEL_VAR, DEFAULT_PROVIDER, DEFAULT_PROVIDER_VAR,
 };
 use crate::ui::{
     self,
@@ -546,7 +546,7 @@ pub async fn settings_page(ctx: &dyn Context, msg: &Message) -> OutputStream {
     )
     .action(Action::secondary(
         "Edit in variables",
-        ActionTarget::Link(VARIABLES_PAGE),
+        ActionTarget::Link(&crate::blocks::admin::variables_search_href(DEFAULTS_SEARCH)),
     ))
     .render();
     let shown = format!("Showing the first {} overrides.", overrides.rows.len());
@@ -572,9 +572,6 @@ pub async fn settings_page(ctx: &dyn Context, msg: &Message) -> OutputStream {
     )
     .await
 }
-
-/// Where the block's variables — the two defaults among them — are edited.
-const VARIABLES_PAGE: &str = "/b/admin/settings/variables";
 
 /// The overrides table's columns. Narrow, the provider, model and date move to
 /// a line under the thread (table.css `.llm-table--overrides`, which hides
@@ -1821,7 +1818,7 @@ mod page_chrome_tests {
             );
         }
         assert!(
-            settings.contains(r#"<a class="btn btn--secondary" href="/b/admin/settings/variables">Edit in variables</a>"#),
+            settings.contains(r#"<a class="btn btn--secondary" href="/b/admin/settings/variables?search=IMPRESSPRESS__LLM__DEFAULT_">Edit in variables</a>"#),
             "the Defaults card's head action: {settings}"
         );
     }

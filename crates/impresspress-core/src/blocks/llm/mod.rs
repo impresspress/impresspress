@@ -237,6 +237,9 @@ impl LlmBlock {
 
 pub(super) const DEFAULT_PROVIDER_VAR: &str = "IMPRESSPRESS__LLM__DEFAULT_PROVIDER";
 pub(super) const DEFAULT_MODEL_VAR: &str = "IMPRESSPRESS__LLM__DEFAULT_MODEL";
+/// What the two defaults' keys share ([`DEFAULT_PROVIDER_VAR`],
+/// [`DEFAULT_MODEL_VAR`]): the Variables page search that lists them.
+pub(super) const DEFAULTS_SEARCH: &str = "IMPRESSPRESS__LLM__DEFAULT_";
 pub(super) const DEFAULT_PROVIDER: &str = "impresspress/provider-llm";
 
 /// The variable name the provider form suggests for a provider's API key.
