@@ -95,26 +95,33 @@ const SQL_004_POSTGRES: &str = include_str!("004_object_claim_id.postgres.sql");
 const SQL_005_SQLITE: &str = include_str!("005_object_blob_key.sqlite.sql");
 #[cfg(any(feature = "postgres", test))]
 const SQL_005_POSTGRES: &str = include_str!("005_object_blob_key.postgres.sql");
-// 006 removes the share links whose file is gone, and indexes shares by the
-// file they name.
+// 006 binds a share to the object row it was made for.
 //
-// A share names its file by `(bucket, key)`, so one that outlives the file is
-// a public link to whatever is stored under that name next. Deleting an
-// object ends its links in the same transaction
-// (`repo::objects::delete_row_and_shares`); this file settles the rows from
-// before that held. A share is kept only while its file has a row no newer
-// than the share: an object's row keeps its `created_at` through every
-// replacement, and only a stored object can be shared, so a row created after
-// the share belongs to a later file that took the name. A timestamp that does
-// not parse decides nothing, and the share is kept.
+// A share named its file by `(bucket, key)`, so one that outlived the file was
+// a public link to whatever was stored under that name next. An object's row
+// is the file's identity: replacing the file keeps the row, deleting it
+// removes the row, and an upload under the freed name gets a row with another
+// id. `object_id` is that id, and the public link opens the object that has it
+// and no other.
 //
-// What a deletion cannot see from here is a row whose bytes never landed; the
-// public link's handler removes such a share when it finds one.
+// A share from before the column takes the id of the row that holds its
+// `(bucket, key)`, but only of a row no newer than the share: a row keeps its
+// `created_at` through every replacement, and only a stored object can be
+// shared, so a row created after the share belongs to a later file that took
+// the name. A timestamp that does not parse decides nothing, and the share
+// takes the id. A share left without one names a file that is gone, and is
+// deleted; that cannot be undone.
 //
-// The index is what the delete of an object's shares is found by.
-const SQL_006_SQLITE: &str = include_str!("006_shares_of_deleted_files.sqlite.sql");
+// The column is nullable because neither SQLite nor D1 adds a NOT NULL column
+// without a default, and a default would name an object. Every insert names an
+// id (`repo::shares::NewShare`), and a share that recorded none would open
+// nothing.
+//
+// The index is what a deleted object's shares are found by
+// (`repo::shares::delete_for_objects`).
+const SQL_006_SQLITE: &str = include_str!("006_share_object_id.sqlite.sql");
 #[cfg(any(feature = "postgres", test))]
-const SQL_006_POSTGRES: &str = include_str!("006_shares_of_deleted_files.postgres.sql");
+const SQL_006_POSTGRES: &str = include_str!("006_share_object_id.postgres.sql");
 
 // The unused `cloud_quotas.reset_period_days` column.
 //
@@ -139,16 +146,16 @@ pub(crate) const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
     (LEGACY_SHARE_TOKEN_EXPIRY, SQL_003_SQLITE),
     ("004_object_claim_id", SQL_004_SQLITE),
     ("005_object_blob_key", SQL_005_SQLITE),
-    (SHARES_OF_DELETED_FILES, SQL_006_SQLITE),
+    (SHARE_OBJECT_ID, SQL_006_SQLITE),
 ];
 
 /// Basename of the share-expiry repair, named once so the migration list and
 /// the tests that slice it cannot drift apart.
 pub(crate) const LEGACY_SHARE_TOKEN_EXPIRY: &str = "003_legacy_share_token_expiry";
 
-/// Basename of the removal of shares whose file is gone, named for the same
+/// Basename of the share's binding to its object row, named for the same
 /// reason.
-pub(crate) const SHARES_OF_DELETED_FILES: &str = "006_shares_of_deleted_files";
+pub(crate) const SHARE_OBJECT_ID: &str = "006_share_object_id";
 
 /// The PostgreSQL scripts, one per entry in [`SQLITE_MIGRATIONS`] and in the
 /// same order.
@@ -164,7 +171,7 @@ const POSTGRES_MIGRATION_FILES: &[(&str, &str)] = &[
     (LEGACY_SHARE_TOKEN_EXPIRY, SQL_003_POSTGRES),
     ("004_object_claim_id", SQL_004_POSTGRES),
     ("005_object_blob_key", SQL_005_POSTGRES),
-    (SHARES_OF_DELETED_FILES, SQL_006_POSTGRES),
+    (SHARE_OBJECT_ID, SQL_006_POSTGRES),
 ];
 
 /// Ordered PostgreSQL migration scripts, matching [`SQLITE_MIGRATIONS`]. Empty
@@ -270,34 +277,38 @@ mod tests {
 }
 
 #[cfg(test)]
-mod shares_of_deleted_files_tests {
-    //! What `006_shares_of_deleted_files` does to the shares of a deployment
-    //! that deleted files while their links stayed.
+mod share_object_id_tests {
+    //! What `006_share_object_id` does to the shares of a deployment whose
+    //! shares named their file by bucket and key.
+    //!
+    //! The PostgreSQL dialect is held to the same cases by the "Migration
+    //! files/006" step of `.github/workflows/ci-shared.yml`.
 
     use serde_json::json;
 
-    use super::{SHARES_OF_DELETED_FILES, SQLITE_MIGRATIONS};
+    use super::{SHARE_OBJECT_ID, SQLITE_MIGRATIONS};
     use crate::{blocks::files::repo, migration_helper, test_support::TestContext};
 
-    #[tokio::test]
-    async fn only_the_shares_of_files_still_stored_survive() {
+    /// Seed one `photos` object per `(key, created_at)` and one share per
+    /// `(bucket, key, created_at)` on the schema before 006, apply 006, and
+    /// answer the shares that are left as `(bucket/key, the key of the object
+    /// they name)`.
+    async fn migrate(
+        objects: &[(&str, &str)],
+        shares: &[(&str, &str, &str)],
+    ) -> Vec<(String, String)> {
         let block = crate::blocks::files::FilesBlock::BLOCK_NAME;
         let mut ctx = TestContext::with_auth().await.running_as(block);
         let at = SQLITE_MIGRATIONS
             .iter()
-            .position(|(name, _)| *name == SHARES_OF_DELETED_FILES)
+            .position(|(name, _)| *name == SHARE_OBJECT_ID)
             .expect("006 is wired");
         migration_helper::apply_pending(&ctx, block, &SQLITE_MIGRATIONS[..at], &[])
             .await
             .expect("the list before 006");
-
-        // Each object's row carries the instant its key was first uploaded.
-        for (key, created_at) in [
-            ("kept", "2026-05-01T10:00:00.123456789+00:00"),
-            ("reuploaded", "2026-05-03T10:00:00.5+00:00"),
-            ("undated", "not a timestamp"),
-        ] {
-            repo::objects::seed(
+        let mut keys = std::collections::HashMap::new();
+        for (key, created_at) in objects {
+            let row = repo::objects::seed(
                 &ctx,
                 crate::util::json_map(json!({
                     "bucket": "photos", "key": key, "size": 1,
@@ -306,19 +317,14 @@ mod shares_of_deleted_files_tests {
             )
             .await
             .expect("seed object");
+            keys.insert(row.id, key.to_string());
         }
-        for (bucket, key) in [
-            ("photos", "kept"),
-            ("photos", "reuploaded"),
-            ("photos", "undated"),
-            ("photos", "deleted"),
-            ("other", "kept"),
-        ] {
+        for (bucket, key, created_at) in shares {
             repo::shares::seed(
                 &ctx,
                 crate::util::json_map(json!({
                     "token": format!("{bucket}-{key}"), "bucket": bucket, "key": key,
-                    "created_by": "alice", "created_at": "2026-05-02T10:00:00+00:00",
+                    "created_by": "alice", "created_at": created_at,
                     "expires_at": "2099-01-01T00:00:00Z",
                 })),
             )
@@ -331,15 +337,71 @@ mod shares_of_deleted_files_tests {
             .await
             .expect("006 applies");
 
-        let mut left: Vec<String> = repo::shares::list_for_user(&ctx, "alice", 10)
+        let mut left: Vec<(String, String)> = repo::shares::list_for_user(&ctx, "alice", 100, 0)
             .await
             .expect("shares")
             .rows
             .into_iter()
-            .map(|share| share.key)
+            .map(|share| {
+                (
+                    format!("{}/{}", share.bucket, share.key),
+                    keys.get(&share.object_id).cloned().unwrap_or_default(),
+                )
+            })
             .collect();
         left.sort();
-        assert_eq!(left, ["kept", "undated"]);
+        left
+    }
+
+    const SHARED: &str = "2026-05-02T10:00:00+00:00";
+
+    fn named(keys: &[&str]) -> Vec<(String, String)> {
+        keys.iter()
+            .map(|key| (format!("photos/{key}"), key.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_share_of_a_live_file_takes_its_rows_id_and_one_whose_file_is_gone_is_removed() {
+        let left = migrate(
+            &[
+                ("a.png", "2026-05-01T10:00:00.123456789+00:00"),
+                ("b.png", "2026-05-01T10:00:00Z"),
+            ],
+            &[
+                ("photos", "a.png", SHARED),
+                ("photos", "b.png", SHARED),
+                ("photos", "deleted.png", SHARED),
+                // The key is live in another bucket.
+                ("other", "a.png", SHARED),
+            ],
+        )
+        .await;
+        assert_eq!(left, named(&["a.png", "b.png"]));
+    }
+
+    #[tokio::test]
+    async fn a_share_older_than_the_row_that_holds_its_name_is_removed() {
+        let left = migrate(
+            &[("a.png", "2026-05-02T10:00:00.5+00:00")],
+            &[("photos", "a.png", SHARED)],
+        )
+        .await;
+        assert_eq!(left, []);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_created_at_keeps_the_share_while_a_file_has_its_name() {
+        let left = migrate(
+            &[("undated-file.png", "soon"), ("undated-share.png", SHARED)],
+            &[
+                ("photos", "undated-file.png", SHARED),
+                ("photos", "undated-share.png", "soon"),
+                ("photos", "undated-deleted.png", "soon"),
+            ],
+        )
+        .await;
+        assert_eq!(left, named(&["undated-file.png", "undated-share.png"]));
     }
 }
 

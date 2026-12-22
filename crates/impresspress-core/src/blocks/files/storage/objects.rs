@@ -21,9 +21,10 @@ use crate::{
                 self,
                 objects::{Completion, ReserveError},
             },
+            serving::{self, Delivery, Opened, Wanted},
         },
     },
-    http::{err_bad_request, err_conflict, err_not_found, ok_json},
+    http::{err_bad_request, err_conflict, err_not_found, err_unavailable, ok_json},
 };
 
 /// Why [`collect_with_cap`] produced no body.
@@ -120,6 +121,10 @@ pub(in crate::blocks::files) async fn handle_list_objects(
     })
 }
 
+/// `GET /b/storage/api/buckets/{name}/objects/{key...}` and
+/// `GET /b/storage/files/{name}/{key...}`: the object's bytes, or why there
+/// are none, as a page where a browser navigated to the second
+/// ([`serving::refuse`]).
 pub(in crate::blocks::files) async fn handle_get_object(
     ctx: &dyn Context,
     msg: &Message,
@@ -132,12 +137,24 @@ pub(in crate::blocks::files) async fn handle_get_object(
         Ok(value) => value,
         Err(response) => return response,
     };
+    let no_file = |status, sentence, json| {
+        let files = ("Go to your files", "/b/storage/");
+        serving::refuse(ctx, msg, status, "File unavailable", sentence, files, json)
+    };
     if !is_valid_storage_key(key) {
-        return err_bad_request("Invalid object key");
+        let json = err_bad_request("Invalid object key");
+        return no_file(400, "This address doesn't name a file.", json).await;
     }
     if let Err(refusal) = require_bucket_access(ctx, msg, bucket).await {
         return refusal;
     }
+
+    // `?download=1` saves the file where opening it would show it.
+    let delivery = if msg.query("download") == "1" {
+        Delivery::Download
+    } else {
+        Delivery::Preview
+    };
 
     // Track view in DB
     if let Err(e) = repo::views::insert(ctx, bucket, key, msg.user_id()).await {
@@ -146,39 +163,37 @@ pub(in crate::blocks::files) async fn handle_get_object(
 
     // The bytes are wherever the object's row says they are: each upload
     // stores them under a key of its own. No row, no object.
-    let blob_key = match repo::objects::find_blob_key(ctx, bucket, key).await {
-        Ok(Some(blob_key)) => blob_key,
-        Ok(None) => return err_not_found("Object not found"),
-        Err(e) => return crud::db_error_internal(e, "Object lookup failed"),
+    //
+    // Stream them straight from storage (R2 `get_streaming` on CF) rather than
+    // buffering the whole object into the isolate: `get_stream` returns the
+    // `ObjectInfo` header eagerly, then the body flows chunk by chunk. The
+    // leading meta carries the streaming opt-in marker + the real content-type
+    // so the pipeline and platform adapter take the streaming response path
+    // (see `crate::streaming`).
+    let stream = match serving::open(ctx, Wanted::Named { bucket, key }).await {
+        Ok(Opened::File(_, stream)) => stream,
+        Ok(Opened::Gone) => {
+            let json = err_not_found("Object not found");
+            return no_file(404, "This file isn't here. It may have been deleted.", json).await;
+        }
+        Ok(Opened::Unreadable) => {
+            let sentence = "This file can't be served right now. Please try again later.";
+            return no_file(503, sentence, err_unavailable(sentence)).await;
+        }
+        Err(e) => return crud::db_error_page(msg, e, "Object lookup failed"),
     };
 
-    // Stream the object body straight from storage (R2 `get_streaming` on CF)
-    // rather than buffering the whole object into the isolate: `get_stream`
-    // returns the `ObjectInfo` header eagerly, then the body flows chunk by
-    // chunk. The leading meta carries the streaming opt-in marker + the real
-    // content-type so the pipeline and platform adapter take the streaming
-    // response path (see `crate::streaming`).
-    //
     // The bytes and the content type are both an uploader's, and this route is
     // on the app's own origin, so the disposition and the security headers
-    // come from [`crate::blocks::files::serving`] — the same builder the public
-    // share link uses. The file name they carry is the object key, never the
-    // blob key.
-    match store::get_stream(ctx, bucket, &blob_key).await {
-        Ok(stream) => {
-            // The `application/octet-stream` a backend reporting no type used
-            // to get here is not applied twice: the empty string is not a
-            // media type, so `serving` substitutes it along with every other
-            // type it cannot read.
-            let leading = crate::blocks::files::serving::user_object_leading_meta(
-                &stream.info().content_type.clone(),
-                key,
-                &[],
-            );
-            crate::streaming::stream_download(stream, leading)
-        }
-        Err(e) => crud::db_error(e, "Object not found", "Storage error"),
-    }
+    // come from [`serving`] — the same builder the public share link uses. The
+    // file name they carry is the object key, never the blob key.
+    //
+    // The `application/octet-stream` a backend reporting no type used to get
+    // here is not applied twice: the empty string is not a media type, so
+    // `serving` substitutes it along with every other type it cannot read.
+    let leading =
+        serving::user_object_leading_meta(&stream.info().content_type.clone(), key, delivery, &[]);
+    crate::streaming::stream_download(stream, leading)
 }
 
 pub(in crate::blocks::files) async fn handle_upload_object(
@@ -483,14 +498,14 @@ pub(in crate::blocks::files) async fn handle_delete_object(
     // The row says which blobs are the object's (`StoredRow::blobs`). No row,
     // no object.
     //
-    // The row goes first, with the object's share links
-    // (`delete_if_unchanged`), conditional on it being as it was read — an
-    // upload of the key that settles in between points it at a blob this read
-    // did not see, and the next round reads it again — and only then its blobs.
-    // In that order no path leaves a row naming a deleted blob: a row that
-    // changed under every round is left whole, still served and charged. A
-    // blob whose delete fails after its row is gone is named by nothing; it
-    // is logged at error level by `delete_blobs` so it can be found.
+    // The row goes first, conditional on it being as it was read — an upload
+    // of the key that settles in between points it at a blob this read did
+    // not see, and the next round reads it again — and only then its share
+    // links (`delete_if_unchanged`) and its blobs. In that order no path
+    // leaves a row naming a deleted blob: a row that changed under every round
+    // is left whole, still served, charged and shared. A blob whose delete
+    // fails after its row is gone is named by nothing; it is logged at error
+    // level by `delete_blobs` so it can be found.
     for _ in 0..DELETE_ATTEMPTS {
         let stored = match repo::objects::find_stored(ctx, bucket, key).await {
             Ok(Some(stored)) => stored,
@@ -718,18 +733,55 @@ mod integration_tests {
         ctx
     }
 
-    /// The transaction that deletes an object's row and its shares.
+    /// Both wire ops a filtered metadata delete can use, so the fault
+    /// matches whichever the repository issues.
     fn object_row_delete_ops() -> Vec<(&'static str, &'static str)> {
-        vec![("database.batch", repo::objects::TABLE)]
+        vec![
+            ("database.delete_where", repo::objects::TABLE),
+            ("database.delete_where_count", repo::objects::TABLE),
+        ]
     }
 
-    /// Share `assets/pic.png` for a week.
-    async fn seed_share(ctx: &TestContext) -> String {
-        let data = crate::util::json_map(serde_json::json!({
-            "token": "tok", "bucket": "assets", "key": "pic.png", "created_by": "alice",
-            "expires_at": (chrono::Utc::now() + chrono::Duration::days(7)).to_rfc3339(),
-        }));
-        repo::shares::seed(ctx, data).await.expect("seed share").id
+    /// A share link `owner` made for the file at `bucket/key`: its id.
+    async fn share(ctx: &dyn Context, bucket: &str, key: &str, owner: &str) -> String {
+        let object = repo::objects::find_by_bucket_key(ctx, bucket, key)
+            .await
+            .expect("lookup")
+            .expect("the file to share");
+        let share = repo::shares::NewShare {
+            token: "tok",
+            object_id: &object.id,
+            bucket,
+            key,
+            created_by: owner,
+            created_at: "2026-05-02T10:00:00Z",
+            expires_at: "2099-01-01T00:00:00Z",
+            max_access_count: None,
+        };
+        repo::shares::insert(ctx, share).await.expect("share").id
+    }
+
+    /// A share clean-up that fails after the row is gone does not fail the
+    /// delete, which has happened: the blob goes too, and what is left of the
+    /// share names no file.
+    #[tokio::test]
+    async fn a_failed_share_clean_up_does_not_fail_the_delete() {
+        let ctx = ctx_with_stored_object().await;
+        let id = share(&ctx, "assets", "pic.png", "alice").await;
+        let failing =
+            FailingDbOpContext::new(ctx.clone(), vec![("database.batch", repo::shares::TABLE)]);
+
+        let out = handle_delete_object(&failing, &delete_msg("assets", "pic.png")).await;
+
+        assert_eq!(output_json(out).await["deleted"], serde_json::json!(true));
+        assert!(store::get(&ctx, "assets", "pic.png").await.is_err());
+        repo::shares::find_by_id(&ctx, &id)
+            .await
+            .expect("the clean-up did fail");
+        let listed = repo::shares::listing(&ctx, Some("alice"), 1)
+            .await
+            .expect("listing");
+        assert_eq!(listed.shares[0].1, repo::shares::ShareState::FileDeleted);
     }
 
     #[tokio::test]
@@ -767,17 +819,12 @@ mod integration_tests {
         );
     }
 
-    /// A delete whose row delete failed leaves the object whole — row, blob
-    /// and share links — so it is still served, and a retry finishes the
-    /// delete. The shares and the row go in one transaction, so a fault on
-    /// either is this one: no order of failures leaves a live link to a
-    /// missing file.
+    /// A delete whose row delete failed leaves the object whole — row and
+    /// blob — so it is still served, and a retry finishes the delete.
     #[tokio::test]
     async fn delete_object_retry_finishes_cleanup_after_partial_failure() {
         let ctx = ctx_with_stored_object().await;
-        let share = seed_share(&ctx).await;
-        let failing =
-            FailingDbOpContext::new(ctx.clone(), vec![("database.batch", repo::shares::TABLE)]);
+        let failing = FailingDbOpContext::new(ctx.clone(), object_row_delete_ops());
         let first = handle_delete_object(&failing, &delete_msg("assets", "pic.png")).await;
         assert!(output_is_error(first, "Internal").await);
         assert_eq!(
@@ -785,9 +832,6 @@ mod integration_tests {
             b"PNGDATA",
             "the failed delete left the object served"
         );
-        repo::shares::find_by_id(&ctx, &share)
-            .await
-            .expect("and its link in place");
 
         let retry = handle_delete_object(&ctx, &delete_msg("assets", "pic.png")).await;
 
@@ -802,7 +846,6 @@ mod integration_tests {
                 .expect("count"),
             0
         );
-        assert_eq!(repo::shares::count_all(&ctx).await.expect("count"), 0);
     }
 
     #[tokio::test]
@@ -1056,6 +1099,28 @@ mod integration_tests {
             Some("inline; filename=\"pic.png\"")
         );
         assert_eq!(header(&meta, "X-Content-Type-Options"), Some("nosniff"));
+    }
+
+    /// `?download=1` — what the row menu's Download follows — saves an image
+    /// that opening it would show, bytes and name the same, and anything else
+    /// is no download request.
+    #[tokio::test]
+    async fn a_download_request_saves_what_a_plain_one_previews() {
+        let ctx = ctx_with_storage().await;
+        seed_bucket(&ctx, "assets", "alice").await;
+        seed_legacy_object(&ctx, "assets", "pic.png", b"PNGDATA", "image/png", "alice").await;
+
+        for (value, disposition) in [
+            ("1", "attachment; filename=\"pic.png\""),
+            ("0", "inline; filename=\"pic.png\""),
+        ] {
+            let mut msg = download_msg("assets", "pic.png");
+            msg.set_meta("req.query.download", value);
+            let meta = download_headers(handle_get_object(&ctx, &msg).await).await;
+            assert_eq!(header(&meta, "Content-Disposition"), Some(disposition));
+            let body = download_body(handle_get_object(&ctx, &msg).await).await;
+            assert_eq!(body, b"PNGDATA");
+        }
     }
 
     /// Nothing restricts an object key to ASCII — `is_valid_storage_key` bans
@@ -2603,25 +2668,16 @@ mod integration_tests {
         }
     }
 
-    /// **Fails on the pre-fix tree.** A slow upload that lost the key must
-    /// not overwrite the bytes of the upload that took it over.
-    ///
-    /// An admin's upload into bob's bucket claims `report.txt` and stalls
-    /// with its bytes in flight until its reservation is past the TTL. Bob
-    /// then uploads the same key: he takes the orphaned reservation over,
-    /// stores his bytes and completes. Only then do the admin's bytes land.
-    /// Every upload used to write the blob at the object key, so the late
-    /// write replaced bob's bytes and bob's row — complete, his, describing
-    /// his upload — served the admin's content to everyone who can read
-    /// bob's file. Each upload now writes a blob of its own, the row names
-    /// bob's, and the late bytes land where no row points and are deleted.
-    ///
-    /// Everything runs through the real upload and download handlers; the
-    /// hold on the admin's storage write is what forces the interleaving.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_late_upload_that_lost_the_key_does_not_overwrite_the_upload_that_took_it_over() {
-        let (ctx, storage) = ctx_with_storage_handle().await;
-        seed_bucket(&ctx, "assets", "bob").await;
+    /// `admin_1`'s upload of `assets/report.txt` stalls with its bytes in
+    /// flight until its reservation is past the TTL, and bob's upload of the
+    /// key takes the reservation over and completes. The stalled upload
+    /// goes on when the returned context is released.
+    async fn stall_an_upload_until_bob_takes_the_key(
+        ctx: &TestContext,
+    ) -> (
+        PutHeldUntilReleased,
+        tokio::task::JoinHandle<wafer_block::http_codec::HttpResponseParts>,
+    ) {
         let held = PutHeldUntilReleased {
             inner: ctx.clone(),
             arrived: std::sync::Arc::default(),
@@ -2652,11 +2708,11 @@ mod integration_tests {
         let stale = (chrono::Utc::now()
             - chrono::Duration::seconds(2 * repo::objects::PENDING_RESERVATION_TTL_SECONDS))
         .to_rfc3339();
-        repo::objects::backdate_upload(&ctx, "assets", "report.txt", &stale)
+        repo::objects::backdate_upload(ctx, "assets", "report.txt", &stale)
             .await
             .expect("age the slow upload's reservation");
         let bobs = handle_upload_object(
-            &ctx,
+            ctx,
             &upload_msg_from("assets", "report.txt", "text/plain", "bob"),
             InputStream::from_bytes(b"bob's own bytes".to_vec()),
         )
@@ -2666,6 +2722,29 @@ mod integration_tests {
             serde_json::json!(true),
             "bob's upload takes the orphaned reservation over and completes"
         );
+        (held, slow)
+    }
+
+    /// **Fails on the pre-fix tree.** A slow upload that lost the key must
+    /// not overwrite the bytes of the upload that took it over.
+    ///
+    /// An admin's upload into bob's bucket claims `report.txt` and stalls
+    /// with its bytes in flight until its reservation is past the TTL. Bob
+    /// then uploads the same key: he takes the orphaned reservation over,
+    /// stores his bytes and completes. Only then do the admin's bytes land.
+    /// Every upload used to write the blob at the object key, so the late
+    /// write replaced bob's bytes and bob's row — complete, his, describing
+    /// his upload — served the admin's content to everyone who can read
+    /// bob's file. Each upload now writes a blob of its own, the row names
+    /// bob's, and the late bytes land where no row points and are deleted.
+    ///
+    /// Everything runs through the real upload and download handlers; the
+    /// hold on the admin's storage write is what forces the interleaving.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_late_upload_that_lost_the_key_does_not_overwrite_the_upload_that_took_it_over() {
+        let (ctx, storage) = ctx_with_storage_handle().await;
+        seed_bucket(&ctx, "assets", "bob").await;
+        let (held, slow) = stall_an_upload_until_bob_takes_the_key(&ctx).await;
 
         // Now the slow upload's bytes land.
         held.release.notify_one();
@@ -2689,6 +2768,34 @@ mod integration_tests {
             "the late bytes are named by no row and are not kept: {:?}",
             storage.blob_keys("assets")
         );
+    }
+
+    /// A stalled upload whose storage write fails after another upload took
+    /// the key gives up a claim it no longer holds. The file is the other
+    /// upload's, and so are its share links.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_upload_that_lost_the_key_leaves_the_files_share_links() {
+        let (ctx, storage) = ctx_with_storage_handle().await;
+        seed_bucket(&ctx, "assets", "bob").await;
+        let (held, slow) = stall_an_upload_until_bob_takes_the_key(&ctx).await;
+        let id = share(&ctx, "assets", "report.txt", "bob").await;
+
+        storage.refuse("put");
+        held.release.notify_one();
+        let late = tokio::time::timeout(std::time::Duration::from_secs(30), slow)
+            .await
+            .expect("the slow upload finishes")
+            .expect("the slow upload task");
+
+        assert_eq!(late.status, 500, "the slow upload's storage write failed");
+        repo::shares::find_by_id(&ctx, &id)
+            .await
+            .expect("bob's link is still there");
+        let served = download_body(
+            handle_get_object(&ctx, &download_msg_as("assets", "report.txt", "bob")).await,
+        )
+        .await;
+        assert_eq!(served, b"bob's own bytes");
     }
 
     /// **Fails on the pre-fix tree.** An upload whose object was deleted and
@@ -3037,7 +3144,7 @@ mod integration_tests {
         }
 
         async fn call_block(&self, name: &str, msg: Message, input: InputStream) -> OutputStream {
-            if name == "wafer-run/database" && msg.action() == "database.batch" {
+            if name == "wafer-run/database" && msg.action() == "database.delete_where_count" {
                 repo::objects::reclaim(&self.inner, "assets", "pic.png")
                     .await
                     .expect("another upload claims the row");
@@ -3064,11 +3171,12 @@ mod integration_tests {
 
     /// **Fails on the pre-fix-round tree.** A delete that loses its row to
     /// concurrent uploads on every attempt answers 409 and leaves the object
-    /// whole. Deleting the blobs before the conditional row delete left a row
+    /// whole, its share link included. Deleting the blobs before the conditional row delete left a row
     /// that still listed and still charged quota while its download 404ed.
     #[tokio::test]
     async fn a_delete_that_loses_every_round_leaves_the_object_whole() {
         let ctx = ctx_with_stored_object().await;
+        let id = share(&ctx, "assets", "pic.png", "alice").await;
         let racing = ReclaimedBeforeEveryDelete { inner: ctx.clone() };
 
         let out = handle_delete_object(&racing, &delete_msg("assets", "pic.png")).await;
@@ -3079,6 +3187,9 @@ mod integration_tests {
             b"PNGDATA",
             "the row the delete could not remove must still have its blob"
         );
+        repo::shares::find_by_id(&ctx, &id)
+            .await
+            .expect("and its share link");
     }
 
     /// During a rollout an isolate on the previous release writes a

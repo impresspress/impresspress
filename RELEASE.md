@@ -19,18 +19,39 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
-### Files: deleting a file ends its share links
+### Files: a share link opens the file it was made for, and no other
 
-A share link names its file by bucket and key, and used to stay when the file
-was deleted, so a file uploaded later under the same name was open to anyone
-who still had the old link. Deleting a file, or its bucket, deletes its share
-links in the same operation. Uploading a new version over a file is not a
-delete: its links keep working and serve the new version.
+A share link named its file by bucket and key and stayed when the file was
+deleted, so a file uploaded later under the same name was open to anyone who
+still had the old link. A share now names its file by the id of the object's
+row, which a deleted file's name does not pass on. Deleting a file, or its
+bucket, also deletes its share links; should that clean-up fail, the link opens
+nothing and the Shares pages list it as "File deleted" until someone removes
+it. Uploading a new version over a file is not a delete: its links keep working
+and serve the new version.
 
-Migration `files/006_shares_of_deleted_files` removes the links whose file is
-already gone, including those whose file was deleted and uploaded again under
-the same name. The migration cannot be undone; a link it removes has to be
-created again.
+A link whose file exists but cannot be read from storage answers 503 and is
+kept, where it answered 404.
+
+Migration `files/006_share_object_id` adds the column `object_id` to
+`impresspress__files__cloud_shares`, fills it in for the links whose file is
+still there, and deletes the rest: links whose file is gone, including those
+whose file was deleted and uploaded again under the same name. The migration
+cannot be undone, and an older release run against the migrated database makes
+links that open nothing once it is upgraded again. A link the migration deletes
+has to be created again.
+
+### Files: opening and downloading a file from the browser
+
+`GET /b/storage/files/{bucket}/{key}` is the address of a file for a browser:
+what the file list links to. It serves the same bytes as
+`GET /b/storage/api/buckets/{bucket}/objects/{key}`, and where there are none
+to serve it answers with a page, or sends a signed-out visitor to sign in,
+where the API route answers JSON. Both take `?download=1`, which serves the
+file as an attachment whatever its type.
+
+`GET /b/storage/api/buckets/{bucket}/objects/{key}` answers 503, not 404, for
+an object that exists and whose bytes storage cannot hand over.
 
 ### Files: a share's `max_access_count` must be a cap
 

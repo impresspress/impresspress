@@ -702,15 +702,23 @@ pub async fn forbidden_response(
 /// ([`crate::http::err_unauthenticated`]): the status every client reads as
 /// "sign in", which the `403` of [`forbidden_response`] is not.
 ///
-/// The return path is form-encoded via [`crate::util::urlencode`] into a
+/// The return path is the address asked for, its query included, so a link that
+/// says more than its path (`?download=1`) still says it after the sign-in. It
+/// is form-encoded via [`crate::util::urlencode`] into a
 /// `?redirect=` query param — the exact param name and encoding the login page
 /// consumes (`is_safe_local_redirect` on the consumer side); the producer only
 /// needs to encode.
 pub fn unauthenticated_response(msg: &wafer_run::Message) -> wafer_run::OutputStream {
     if wants_page(msg) {
+        let query = msg.get_meta("http.raw_query");
+        let asked_for = if query.is_empty() {
+            msg.path().to_string()
+        } else {
+            format!("{}?{query}", msg.path())
+        };
         let target = format!(
             "/b/auth/login?redirect={}",
-            crate::util::urlencode(msg.path())
+            crate::util::urlencode(&asked_for)
         );
         crate::http::redirect(302, &target)
     } else {
@@ -1634,6 +1642,16 @@ mod tests {
             .map(|e| e.value.as_str());
         assert_eq!(status, Some("302"));
         assert_eq!(location, Some("/b/auth/login?redirect=%2Fb%2Fchat%2Fhello"));
+
+        // The query is part of what was asked for.
+        msg.set_meta("http.raw_query", "page=2&q=a%20b");
+        let location =
+            crate::test_support::output_http_header(unauthenticated_response(&msg), "Location")
+                .await;
+        assert_eq!(
+            location.as_deref(),
+            Some("/b/auth/login?redirect=%2Fb%2Fchat%2Fhello%3Fpage%3D2%26q%3Da%2520b")
+        );
     }
 
     #[tokio::test]

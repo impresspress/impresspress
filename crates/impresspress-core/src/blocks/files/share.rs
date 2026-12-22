@@ -1,13 +1,16 @@
-use wafer_core::clients::{crypto, storage as store};
+use wafer_core::clients::crypto;
 use wafer_run::{context::Context, ErrorCode, Message, OutputStream};
 
-use super::repo::{self, shares::ShareState};
+use super::{
+    repo::{self, shares::ShareState},
+    serving::{self, Opened, Wanted},
+};
 use crate::{
     blocks::{
         crud,
         rate_limit::{check_rate_limit, ip_identity, RateLimit, RateLimitOutcome, UserRateLimiter},
     },
-    http::{err_internal, err_internal_no_cause, err_not_found},
+    http::{err_internal, err_internal_no_cause, err_not_found, err_unavailable},
     util::hex_encode,
 };
 
@@ -36,11 +39,10 @@ pub(super) fn link_path(token: &str) -> String {
     format!("/b/storage/direct/{token}")
 }
 
-/// Answer a share link that serves nothing and never will: a page saying so
-/// in one sentence for a browser, `json` for anyone else.
-///
-/// The page is the bare public one whoever opens it — a share link is not a
-/// page of the app, and no account changes what it answers.
+/// Answer a share link that serves nothing: [`serving::refuse`], whose page
+/// sends the visitor home. It is the bare page whoever opens the link — a
+/// share link is not a page of the app, and no account changes what it
+/// answers.
 async fn dead_link(
     ctx: &dyn Context,
     msg: &Message,
@@ -48,50 +50,8 @@ async fn dead_link(
     sentence: &str,
     json: OutputStream,
 ) -> OutputStream {
-    if !crate::ui::wants_page(msg) {
-        return json;
-    }
-    let config = match crate::ui::SiteConfig::load(ctx).await {
-        Ok(config) => config,
-        Err(e) => return crud::db_error_page(msg, e, "share link page: site config"),
-    };
-    let body = crate::ui::templates::status_page(
-        &status.to_string(),
-        "Link unavailable",
-        sentence,
-        Some(("Go home".to_string(), "/".to_string())),
-    );
-    let page = crate::ui::layout::page("Link unavailable", &config, body);
-    crate::http::ResponseBuilder::new()
-        .status(status)
-        .body(page.into_string().into_bytes(), "text/html; charset=utf-8")
-}
-
-/// Open the bytes of `(bucket, key)`, or `None` when there are none: no row,
-/// or a row whose blob is not in storage.
-///
-/// An upload replacing the object deletes the old blob once the row names the
-/// new one, so a blob that is missing under a row that names another by now is
-/// read again.
-async fn open_file(
-    ctx: &dyn Context,
-    bucket: &str,
-    key: &str,
-) -> Result<Option<store::NativeStorageGetStream>, wafer_run::WaferError> {
-    let mut missing = None;
-    loop {
-        let Some(blob_key) = repo::objects::find_blob_key(ctx, bucket, key).await? else {
-            return Ok(None);
-        };
-        if missing.as_ref() == Some(&blob_key) {
-            return Ok(None);
-        }
-        match store::get_stream(ctx, bucket, &blob_key).await {
-            Ok(stream) => return Ok(Some(stream)),
-            Err(e) if e.code == ErrorCode::NotFound => missing = Some(blob_key),
-            Err(e) => return Err(e),
-        }
-    }
+    let home = ("Go home", "/");
+    serving::refuse(ctx, msg, status, "Link unavailable", sentence, home, json).await
 }
 
 /// Why a share link that has been opened as often as it allows is refused.
@@ -143,8 +103,9 @@ pub async fn handle_direct_access(
 
     // The row is the only place a share's lifetime and cap are recorded — the
     // token asserts nothing — and `own_state` is the one reading of it.
+    // Whether its file still exists is the next question, asked below.
     match share.own_state(chrono::Utc::now()) {
-        ShareState::Active => {}
+        ShareState::Active | ShareState::FileDeleted => {}
         ShareState::Expired => {
             return crate::ui::forbidden_response(
                 ctx,
@@ -181,7 +142,7 @@ pub async fn handle_direct_access(
                 expires_at = ?share.expires_at,
                 bucket = %share.bucket,
                 key = %share.key,
-                "share row records no readable end or no file; refusing its link",
+                "share row records no readable end; refusing its link",
             );
             return dead_link(
                 ctx,
@@ -194,25 +155,17 @@ pub async fn handle_direct_access(
         }
     }
 
-    let bucket = share.bucket.as_str();
-    let key = share.key.as_str();
-
-    // Resolve the object BEFORE spending an access. The share names the
-    // object key; the bytes are wherever the object's row says they are (each
-    // upload stores them under a key of its own), so a key with no row is a
-    // missing file. `get_stream` resolves the `ObjectInfo` header eagerly, so
-    // a share whose object is missing fails here — without burning one of a
-    // capped share's accesses on a request that serves nothing.
-    let stream = match open_file(ctx, bucket, key).await {
-        Ok(Some(stream)) => stream,
-        // Deleting a file deletes its shares, so this row is broken: it names
-        // nothing, and would open whatever is stored under the name next. It
-        // goes, and the share tables stop listing it as a link that works.
-        Ok(None) => {
-            tracing::warn!(share_id = %share.id, bucket, key, "removing a share whose file is not stored");
-            if let Err(e) = repo::shares::delete(ctx, &share.id).await {
-                tracing::error!(error = %e, share_id = %share.id, "could not remove a share whose file is not stored");
-            }
+    // Resolve the object BEFORE spending an access, so a link that serves
+    // nothing does not burn one of a capped share's: `serving::open` has the
+    // object's `ObjectInfo` in hand before any byte is sent.
+    //
+    // By id: the share is a link to the object it was made for, and not to
+    // whatever is stored under that object's name. Nothing here writes to the
+    // share. A file that is gone cannot come back under its id, and one whose
+    // bytes storage does not hand over may be served by the next request.
+    let (object, stream) = match serving::open(ctx, Wanted::WithId(&share.object_id)).await {
+        Ok(Opened::File(object, stream)) => (object, stream),
+        Ok(Opened::Gone) => {
             return dead_link(
                 ctx,
                 msg,
@@ -220,7 +173,12 @@ pub async fn handle_direct_access(
                 "The file behind this share link is no longer available.",
                 err_not_found("File not found"),
             )
-            .await;
+            .await
+        }
+        Ok(Opened::Unreadable) => {
+            let sentence = "The file behind this share link can't be served right now. \
+                            Please try again later.";
+            return dead_link(ctx, msg, 503, sentence, err_unavailable(sentence)).await;
         }
         Err(e) => return crud::db_error_page(msg, e, "Shared file lookup failed"),
     };
@@ -267,16 +225,17 @@ pub async fn handle_direct_access(
     // take the streaming response path (see `crate::streaming`).
     //
     // This route is unauthenticated and its bytes are whatever an uploader
-    // chose, so the headers come from [`super::serving`] — the same builder
+    // chose, so the headers come from [`serving`] — the same builder
     // the authenticated download uses. That is what keeps an uploaded page
     // from executing on this origin when its owner sends someone the link.
     //
     // No local fallback for a backend that reports no type: the empty string
     // is not a media type, so `serving` substitutes `application/octet-stream`
     // for it exactly as it does for a type it cannot read.
-    let leading = super::serving::user_object_leading_meta(
+    let leading = serving::user_object_leading_meta(
         &stream.info().content_type.clone(),
-        key,
+        &object.key,
+        serving::Delivery::Preview,
         &[("Cache-Control", "private, max-age=3600")],
     );
     crate::streaming::stream_download(stream, leading)
@@ -287,6 +246,7 @@ mod tests {
     use std::{collections::HashMap, sync::Arc};
 
     use serde_json::json;
+    use wafer_core::clients::storage as store;
 
     use super::{
         super::test_support::{
@@ -306,9 +266,22 @@ mod tests {
     /// the share it addresses.
     const OPAQUE_TOKEN: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
-    /// Seed one share row verbatim, so a test controls the token, the expiry
-    /// and the cap the handler will read.
+    /// Seed one share row for `photos/a.png` — for the object that has the
+    /// name, or for one that is gone — so a test controls the token, the
+    /// expiry and the cap the handler will read.
     async fn seed_share(ctx: &TestContext, fields: &[(&str, serde_json::Value)]) -> String {
+        let object = repo::objects::find_by_bucket_key(ctx, "photos", "a.png")
+            .await
+            .expect("object lookup");
+        let id = object.map_or("a-deleted-object".to_string(), |object| object.id);
+        let mut data = share_row(fields);
+        data.insert("object_id".into(), json!(id));
+        repo::shares::seed(ctx, data).await.expect("seed share").id
+    }
+
+    /// A share row for `photos/a.png` with `fields` over the defaults, and no
+    /// `object_id`: one from before migration 006.
+    fn share_row(fields: &[(&str, serde_json::Value)]) -> HashMap<String, serde_json::Value> {
         let mut data: HashMap<String, serde_json::Value> = HashMap::new();
         data.insert("token".into(), json!(OPAQUE_TOKEN));
         data.insert("bucket".into(), json!("photos"));
@@ -325,7 +298,7 @@ mod tests {
         for (k, v) in fields {
             data.insert((*k).to_string(), v.clone());
         }
-        repo::shares::seed(ctx, data).await.expect("seed share").id
+        data
     }
 
     /// `GET /b/storage/direct/{token}` as the public link is fetched: the
@@ -376,12 +349,14 @@ mod tests {
             "{body}"
         );
         assert!(body.contains(r#"href="/""#), "{body}");
-        assert!(
-            repo::shares::find_by_id(&ctx, &id).await.is_err(),
-            "a share that names nothing is removed when it is found"
-        );
+        repo::shares::find_by_id(&ctx, &id)
+            .await
+            .expect("opening a link removes nothing");
 
         // A row whose end cannot be established.
+        repo::shares::delete(&ctx, &id)
+            .await
+            .expect("free the token");
         seed_share(&ctx, &[("expires_at", json!(null))]).await;
         let (status, body) = browser_page(&ctx, OPAQUE_TOKEN).await;
         assert_eq!(status, 500);
@@ -500,15 +475,17 @@ mod tests {
         // days ago, with no expiry on the row at all.
         const LEGACY_TOKEN: &str = "eyJhbGciOiJIUzI1NiJ9.eyJ0eXBlIjoic2hhcmUifQ.sig";
         let minted = (chrono::Utc::now() - chrono::Duration::days(90)).to_rfc3339();
-        let id = seed_share(
+        let id = repo::shares::seed(
             &ctx,
-            &[
+            share_row(&[
                 ("token", json!(LEGACY_TOKEN)),
                 ("created_at", json!(minted)),
                 ("expires_at", json!(null)),
-            ],
+            ]),
         )
-        .await;
+        .await
+        .expect("seed share")
+        .id;
         assert_eq!(
             repo::shares::find_by_id(&ctx, &id)
                 .await
@@ -610,7 +587,7 @@ mod tests {
         let id = seed_share(&ctx, &[("max_access_count", json!(1))]).await;
 
         let outage =
-            FailingDbOpContext::new(ctx.clone(), vec![("database.list", repo::objects::TABLE)]);
+            FailingDbOpContext::new(ctx.clone(), vec![("database.get", repo::objects::TABLE)]);
         let out = direct_access(&outage, OPAQUE_TOKEN).await;
         assert!(output_is_error(out, "Internal").await);
         assert_eq!(
@@ -777,6 +754,69 @@ mod tests {
         );
     }
 
+    /// The binding alone keeps an old link off the next file of that name:
+    /// here the share outlives its file, as it does when its clean-up fails.
+    #[tokio::test]
+    async fn a_share_that_outlived_its_file_never_opens_the_next_file_of_that_name() {
+        let ctx = share_ctx("photos", "alice").await;
+        upload_a_png(&ctx, b"shared on purpose").await;
+        let token = share_a_png(&ctx).await;
+        let clean_up_fails =
+            FailingDbOpContext::new(ctx.clone(), vec![("database.batch", repo::shares::TABLE)]);
+        delete_a_png(&clean_up_fails).await;
+        assert_eq!(repo::shares::count_all(&ctx).await.expect("count"), 1);
+
+        upload_a_png(&ctx, b"never shared").await;
+
+        assert!(output_is_error(direct_access(&ctx, &token).await, "NotFound").await);
+        let (status, body) = browser_page(&ctx, &token).await;
+        assert_eq!(status, 404);
+        assert!(body.contains("no longer available"), "{body}");
+        // Refusing changed nothing: the share is left for its owner to remove.
+        let share = repo::shares::find_by_token(&ctx, &token)
+            .await
+            .expect("the share");
+        assert_eq!(share.access_count, 0);
+    }
+
+    /// Bytes that cannot be read are not a file that is gone — storage may be
+    /// unmounted, or an upload's bytes still on their way. The link says it
+    /// cannot serve the file right now, nothing is written, and it works again
+    /// once the bytes are back.
+    #[tokio::test]
+    async fn a_file_whose_bytes_are_missing_keeps_its_link() {
+        let storage = Arc::new(crate::test_support::InMemoryStorageService::new());
+        let ctx = share_ctx_over("photos", "alice", storage).await;
+        upload_a_png(&ctx, b"the bytes").await;
+        let token = share_a_png(&ctx).await;
+        let blob_key = repo::objects::find_stored(&ctx, "photos", "a.png")
+            .await
+            .expect("lookup")
+            .expect("the object")
+            .blob_key();
+        store::delete(&ctx, "photos", &blob_key)
+            .await
+            .expect("take the bytes away");
+
+        assert!(output_is_error(direct_access(&ctx, &token).await, "Unavailable").await);
+        let (status, body) = browser_page(&ctx, &token).await;
+        assert_eq!(status, 503);
+        assert!(body.contains("can't be served right now"), "{body}");
+        assert!(!body.contains("no longer available"), "{body}");
+        let share = repo::shares::find_by_token(&ctx, &token)
+            .await
+            .expect("the share is kept");
+        assert_eq!(share.access_count, 0, "nothing was served");
+
+        store::put(&ctx, "photos", &blob_key, b"the bytes", "image/png")
+            .await
+            .expect("the bytes are back");
+        assert_eq!(
+            served_bytes(direct_access(&ctx, &token).await).await,
+            b"the bytes"
+        );
+    }
+
     /// Replacing a file is not deleting it: its link serves the new version.
     #[tokio::test]
     async fn a_replaced_files_link_serves_the_new_version() {
@@ -791,43 +831,30 @@ mod tests {
     }
 
     /// A file deleted — and its name taken again — while a link to it is being
-    /// made leaves no link: the delete ended the shares there were, and this
-    /// one was not there yet.
+    /// made leaves a link that opens nothing: it names the file that was there
+    /// when it was asked for.
     #[tokio::test]
-    async fn a_file_deleted_while_it_is_being_shared_gets_no_link() {
+    async fn a_link_to_a_file_deleted_while_it_was_made_opens_nothing() {
         for name_taken_again in [false, true] {
             let ctx = share_ctx("photos", "alice").await;
             upload_a_png(&ctx, b"going").await;
             let meanwhile = ctx.clone();
             let racing = AfterDbOpContext::new(
                 ctx.clone(),
-                "database.create",
-                repo::shares::TABLE,
+                "database.list",
+                repo::objects::TABLE,
                 async move {
-                    // The delete's own share removal ran before the insert.
-                    repo::objects::delete_by_bucket_key(&meanwhile, "photos", "a.png")
-                        .await
-                        .expect("delete the row");
+                    delete_a_png(&meanwhile).await;
                     if name_taken_again {
                         upload_a_png(&meanwhile, b"another file").await;
                     }
                 },
             );
 
-            let out = crate::blocks::files::cloud::handle_create_share(
-                &racing,
-                &routed(auth_msg("create", "/b/cloudstorage/shares", "alice")),
-                wafer_run::InputStream::from_bytes(
-                    json!({"bucket": "photos", "key": "a.png"})
-                        .to_string()
-                        .into_bytes(),
-                ),
-            )
-            .await;
+            let token = share_a_png(&racing).await;
 
             assert!(racing.fired(), "the point in the handler was reached");
-            assert!(output_is_error(out, "NotFound").await);
-            assert_eq!(repo::shares::count_all(&ctx).await.expect("count"), 0);
+            assert!(output_is_error(direct_access(&ctx, &token).await, "NotFound").await);
         }
     }
 
@@ -842,7 +869,7 @@ mod tests {
         let meanwhile = ctx.clone();
         let racing = AfterDbOpContext::new(
             ctx.clone(),
-            "database.list",
+            "database.get",
             repo::objects::TABLE,
             async move { upload_a_png(&meanwhile, b"version two").await },
         );

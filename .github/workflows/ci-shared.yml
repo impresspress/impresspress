@@ -2315,17 +2315,19 @@ jobs:
           test "$(psql --tuples-only --no-align --command "SELECT expires_at FROM impresspress__files__cloud_shares WHERE id = 'boundary_in'")" = "2026-06-13T05:43:03Z"
           test "$(psql --tuples-only --no-align --command "SELECT expires_at FROM impresspress__files__cloud_shares WHERE id = 'boundary_before'")" = "2027-05-14T05:43:02Z"
 
-      # Files 006 removes the share links whose file is gone: no object row,
-      # or one created after the link was, which is a later file under the same
-      # name. `created_at` is compared as an instant and each dialect parses it
-      # its own way, so the rows are asserted here as `blocks/files/migrations`
-      # asserts them on SQLite. 006 already ran above against an empty table.
-      - name: Migration files/006 removes only the shares of deleted files
+      # Files 006 gives every share the id of the object row it was made for,
+      # and removes those with none: no row has the name, or the one that has
+      # it was created after the share was, which is a later file under the
+      # same name. `created_at` is compared as an instant and each dialect
+      # parses it its own way, so the rows are asserted here as
+      # `blocks/files/migrations` asserts them on SQLite. 006 already ran above
+      # against an empty table.
+      - name: Migration files/006 binds each share to its file
         run: |
-          psql --set ON_ERROR_STOP=1 --command "INSERT INTO impresspress__files__objects (id, bucket, key, created_at, updated_at) VALUES ('o_kept', 'ended', 'kept', '2026-05-01T10:00:00.123456789+00:00', '2026-05-01T10:00:00.123456789+00:00'), ('o_reuploaded', 'ended', 'reuploaded', '2026-05-03T10:00:00.5+00:00', '2026-05-03T10:00:00.5+00:00'), ('o_undated', 'ended', 'undated', 'not a timestamp', 'not a timestamp')"
-          psql --set ON_ERROR_STOP=1 --command "INSERT INTO impresspress__files__cloud_shares (id, token, bucket, key, created_at, updated_at) VALUES ('s_kept', 'tok_kept', 'ended', 'kept', '2026-05-02T10:00:00+00:00', '2026-05-02T10:00:00+00:00'), ('s_reuploaded', 'tok_reuploaded', 'ended', 'reuploaded', '2026-05-02T10:00:00+00:00', '2026-05-02T10:00:00+00:00'), ('s_undated', 'tok_undated', 'ended', 'undated', '2026-05-02T10:00:00+00:00', '2026-05-02T10:00:00+00:00'), ('s_deleted', 'tok_deleted', 'ended', 'deleted', '2026-05-02T10:00:00+00:00', '2026-05-02T10:00:00+00:00')"
-          psql --set ON_ERROR_STOP=1 --file crates/impresspress-core/src/blocks/files/migrations/006_shares_of_deleted_files.postgres.sql
-          test "$(psql --tuples-only --no-align --command "SELECT string_agg(key, ',' ORDER BY key) FROM impresspress__files__cloud_shares WHERE bucket = 'ended'")" = "kept,undated"
+          psql --set ON_ERROR_STOP=1 --command "INSERT INTO impresspress__files__objects (id, bucket, key, created_at, updated_at) VALUES ('o_kept', 'bound', 'kept', '2026-05-01T10:00:00.123456789+00:00', '2026-05-01T10:00:00.123456789+00:00'), ('o_reuploaded', 'bound', 'reuploaded', '2026-05-02T10:00:00.5+00:00', '2026-05-02T10:00:00.5+00:00'), ('o_undated_file', 'bound', 'undated-file', 'soon', 'soon'), ('o_undated_share', 'bound', 'undated-share', '2026-05-02T10:00:00+00:00', '2026-05-02T10:00:00+00:00')"
+          psql --set ON_ERROR_STOP=1 --command "INSERT INTO impresspress__files__cloud_shares (id, token, bucket, key, created_at, updated_at) SELECT 's_' || key, 'tok_' || key, 'bound', key, at, at FROM (VALUES ('kept', '2026-05-02T10:00:00+00:00'), ('reuploaded', '2026-05-02T10:00:00+00:00'), ('undated-file', '2026-05-02T10:00:00+00:00'), ('undated-share', 'soon'), ('undated-deleted', 'soon'), ('deleted', '2026-05-02T10:00:00+00:00')) AS seeded (key, at)"
+          psql --set ON_ERROR_STOP=1 --file crates/impresspress-core/src/blocks/files/migrations/006_share_object_id.postgres.sql
+          test "$(psql --tuples-only --no-align --command "SELECT string_agg(key || '=' || object_id, ',' ORDER BY key COLLATE \"C\") FROM impresspress__files__cloud_shares WHERE bucket = 'bound'")" = "kept=o_kept,undated-file=o_undated_file,undated-share=o_undated_share"
 
       # Auth 015 respells readable UTC API-key expiries and revokes the keys
       # whose expiry `repo::parse_iso` cannot read. The line between the two

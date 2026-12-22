@@ -292,7 +292,7 @@ test('the shares page says which links work, a dead one is a page, and a deleted
 
   const visit = await visitor.newPage();
   for (const [url, status, sentence] of [
-    // The name holds a file again; its old link does not open that one.
+    // The name holds a file again, and the old link is not to that one.
     [links.gone, 404, "This share link doesn't exist or has been revoked."],
     [links.revoked, 404, "This share link doesn't exist or has been revoked."],
     [links.once, 403, 'Share link access limit reached'],
@@ -321,16 +321,16 @@ test('Download saves a file the browser would show', async ({ page, baseURL }) =
   await expect(page).toHaveURL(new RegExp(`/b/storage/${bucket}/$`));
 });
 
-test('a Download the server refuses is toasted and leaves the page where it is', async ({ page, baseURL }) => {
+test('Download of a file deleted meanwhile is a page, and Back returns to the folder', async ({ page, baseURL }) => {
   const { bucket, remove } = await seedBucket(baseURL, ['notes.txt']);
   await loginAsAdmin(page);
   await page.goto(`/b/storage/${bucket}/`, { waitUntil: 'networkidle' });
   await remove('notes.txt');
   await page.getByRole('button', { name: 'Actions for notes.txt' }).click();
   await page.getByRole('menuitem', { name: 'Download' }).click();
-  await expect(page.locator('#toast-container [role="alert"]')).toContainText("notes.txt couldn't be downloaded: ");
+  await expect(page.locator('.status-page')).toContainText("This file isn't here. It may have been deleted.");
+  await page.goBack();
   await expect(page).toHaveURL(new RegExp(`/b/storage/${bucket}/$`));
-  await expect(page.getByRole('button', { name: 'Actions for notes.txt' })).toBeVisible();
 });
 
 test('revoking a share link confirms in the dialog and updates the list in place', async ({ page, baseURL }) => {

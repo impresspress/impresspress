@@ -17,6 +17,7 @@ const source = fs.readFileSync(path.join(here, '..', 'files-browser.js'), 'utf8'
 
 const ORIGIN = 'https://files.example.com';
 const TOKEN_PATH = '/b/storage/direct/0123abcd';
+const DOWNLOAD = '/b/storage/files/photos/nested/a%20b.txt?download=1';
 
 /** An element: properties, attributes, listeners, and a fixed answer per selector. */
 class El {
@@ -115,14 +116,12 @@ function load({ copies = true, respond } = {}) {
       })[id] || null,
     querySelector: () => null,
     querySelectorAll: () => [],
-    createElement: (tag) => new El({ tag, click: () => saved.push(body.children.at(-1)) }),
+    createElement: (tag) => new El({ tag }),
   });
   const toasts = [];
   const requests = [];
-  const saved = [];
   const copied = [];
   const asked = [];
-  const urls = { made: [], revoked: [] };
   body.addEventListener('showToast', (e) => toasts.push(e.detail.message));
   body.addEventListener('openModal', (e) => {
     assert.equal(e.detail.id, 'share-link');
@@ -131,7 +130,6 @@ function load({ copies = true, respond } = {}) {
   const window = {
     document: doc,
     location: { origin: ORIGIN },
-    setTimeout: (fn) => fn(),
     impresspressCopy: async (text, { opener }) => {
       copied.push({ text, opener });
       return copies;
@@ -146,13 +144,6 @@ function load({ copies = true, respond } = {}) {
   const context = {
     window,
     document: doc,
-    URL: {
-      createObjectURL: (blob) => {
-        urls.made.push(blob);
-        return `blob:${urls.made.length}`;
-      },
-      revokeObjectURL: (url) => urls.revoked.push(url),
-    },
     CustomEvent: class {
       constructor(type, init) {
         this.type = type;
@@ -170,7 +161,7 @@ function load({ copies = true, respond } = {}) {
   const click = (target) => doc.dispatchEvent({ type: 'click', target, preventDefault() {}, stopPropagation() {} });
   /** Open a file's row menu and choose `label`. */
   async function choose(key, label) {
-    const trigger = new El({ closestTo: '[data-action-menu]', dataset: { bucket: 'photos', key } });
+    const trigger = new El({ closestTo: '[data-action-menu]', dataset: { bucket: 'photos', key, download: DOWNLOAD } });
     trigger.isConnected = true;
     body.children = [];
     await click(trigger);
@@ -178,7 +169,7 @@ function load({ copies = true, respond } = {}) {
     const item = items.find((i) => i.textContent === label);
     assert.ok(item, `no ${label} in ${items.map((i) => i.textContent)}`);
     await item.dispatchEvent({ type: 'click' });
-    return items.map((i) => i.textContent);
+    return { items, item, trigger };
   }
   return {
     parts,
@@ -189,10 +180,8 @@ function load({ copies = true, respond } = {}) {
     form,
     toasts,
     requests,
-    saved,
     copied,
     asked,
-    urls,
     click,
     choose,
     create: () => form.dispatchEvent({ type: 'submit', preventDefault() {} }),
@@ -331,43 +320,17 @@ test("a share row's Copy link copies the whole URL and says so only when it did"
   }
 });
 
-test('Download fetches the file and saves it under its own name', async () => {
-  const blob = { bytes: 'x' };
-  const page = load({ respond: () => ({ ok: true, blob: async () => blob }) });
-  const labels = await page.choose('nested/a b.txt', 'Download');
-  await settled();
-  assert.deepEqual(labels, ['Share', 'Download', 'Delete']);
-  assert.deepEqual(page.requests, [{ to: '/b/storage/api/buckets/photos/objects/nested%2Fa%20b.txt' }]);
-  assert.equal(page.saved.length, 1);
-  assert.equal(page.saved[0].tag, 'a');
-  assert.equal(page.saved[0].download, 'a b.txt');
-  assert.equal(page.saved[0].href, 'blob:1');
-  assert.deepEqual(page.urls, { made: [blob], revoked: ['blob:1'] });
-  assert.deepEqual(page.toasts, []);
+test('Download is a link the browser follows on its own', async () => {
+  const page = load({});
+  const { items, item, trigger } = await page.choose('nested/a b.txt', 'Download');
+  assert.deepEqual(items.map((i) => i.textContent), ['Share', 'Download', 'Delete']);
+  assert.equal(item.tag, 'a');
+  assert.equal(item.getAttribute('href'), DOWNLOAD);
+  assert.equal(item.getAttribute('role'), 'menuitem');
+  assert.equal(item.getAttribute('download'), null);
+  assert.ok(trigger.focused, 'the page stays, so focus goes back to the menu button');
+  assert.deepEqual(page.requests, []);
 });
-
-for (const [what, respond, said] of [
-  ['refused', () => refused('not_found', 'Object not found'), "a.txt couldn't be downloaded: Object not found"],
-  [
-    'refused with no reason',
-    () => ({ ok: false, json: async () => JSON.parse('<html>') }),
-    "a.txt couldn't be downloaded. Try again.",
-  ],
-  [
-    'never answered',
-    () => Promise.reject(new Error('offline')),
-    "a.txt couldn't be downloaded. Check your connection and try again.",
-  ],
-]) {
-  test(`a Download that is ${what} is toasted and saves nothing`, async () => {
-    const page = load({ respond });
-    await page.choose('nested/a.txt', 'Download');
-    await settled();
-    assert.deepEqual(page.toasts, [said]);
-    assert.deepEqual(page.saved, []);
-    assert.deepEqual(page.urls.made, []);
-  });
-}
 
 test('deleting a file says its share links stop working', async () => {
   const page = load();

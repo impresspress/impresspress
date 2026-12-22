@@ -30,6 +30,7 @@ pub(super) fn entry() -> Entry {
         fixture: Some(|| Box::pin(fixture())),
         exempt: &[
             ("/b/storage/api/buckets/{name}/objects/{key...}", DOWNLOAD),
+            ("/b/storage/files/{name}/{key...}", DOWNLOAD),
             (
                 "/b/storage/direct/{token}",
                 Exempt::NotAPage("a share link's download (the object's bytes)"),
@@ -81,8 +82,13 @@ async fn fixture() -> Fixture {
             .await
             .expect("store the object's bytes");
     }
+    let object = repo::objects::find_by_bucket_key(&ctx, "photos", "a.png")
+        .await
+        .expect("object lookup")
+        .expect("the seeded object");
     let share: HashMap<String, serde_json::Value> = HashMap::from([
         ("token".into(), json!("tok123abc")),
+        ("object_id".into(), json!(object.id)),
         ("bucket".into(), json!("photos")),
         ("key".into(), json!("a.png")),
         ("created_by".into(), json!("admin_1")),
@@ -122,6 +128,10 @@ async fn fixture() -> Fixture {
             (
                 "/b/storage/api/buckets/{name}/objects/{key...}",
                 "/b/storage/api/buckets/photos/objects/nested/b.png".to_string(),
+            ),
+            (
+                "/b/storage/files/{name}/{key...}",
+                "/b/storage/files/photos/nested/b.png".to_string(),
             ),
             (
                 "/b/storage/api/search",

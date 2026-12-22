@@ -5,7 +5,10 @@ use wafer_run::{context::Context, Message, OutputStream};
 
 use super::{
     models::QuotaConfig,
-    pages_user::cloudstorage::{share_accesses, share_expiry, share_rest, share_state_badge},
+    pages_user::cloudstorage::{
+        share_accesses, share_expiry, share_page_of, share_pagination, share_rest,
+        share_state_badge,
+    },
     repo::{self, shares::ShareState},
 };
 use crate::{
@@ -21,6 +24,9 @@ use crate::{
 /// trail's root on the others.
 const OVERVIEW: &str = "/b/storage/admin/";
 
+/// The Shares sub-page.
+const SHARES: &str = "/b/storage/admin/shares";
+
 /// The Buckets sub-page, which owns the "New bucket" modal.
 const BUCKETS: &str = "/b/storage/admin/buckets";
 
@@ -31,7 +37,7 @@ pub(crate) fn admin_sections(active: &str) -> Markup {
     let items: [(&str, &str); 4] = [
         ("Overview", OVERVIEW),
         ("Buckets", BUCKETS),
-        ("Shares", "/b/storage/admin/shares"),
+        ("Shares", SHARES),
         ("Quotas", "/b/storage/admin/quotas"),
     ];
     components::subnav(
@@ -343,9 +349,8 @@ pub struct AdminShareRow {
     pub state: ShareState,
 }
 
-impl AdminShareRow {
-    /// `row` as it stands at `now`.
-    fn new(row: &repo::shares::ShareRow, now: chrono::DateTime<chrono::Utc>) -> Self {
+impl From<&(repo::shares::ShareRow, ShareState)> for AdminShareRow {
+    fn from((row, state): &(repo::shares::ShareRow, ShareState)) -> Self {
         Self {
             token_short: row.token.get(..12).unwrap_or("—").to_string(),
             bucket: row.bucket.clone(),
@@ -354,7 +359,7 @@ impl AdminShareRow {
             max_access_count: row.max_access_count,
             expires_at: row.expires_at.clone(),
             owner_short: short_id(&row.created_by),
-            state: row.own_state(now),
+            state: *state,
         }
     }
 }
@@ -411,15 +416,11 @@ pub fn render_admin_shares_table(rows: &[AdminShareRow]) -> Markup {
 }
 
 pub async fn shares(ctx: &dyn Context, msg: &Message) -> OutputStream {
-    let now = chrono::Utc::now();
-    let rows: Vec<AdminShareRow> = match repo::shares::list_recent(ctx, 100, 0).await {
-        Ok(page) => page
-            .rows
-            .iter()
-            .map(|row| AdminShareRow::new(row, now))
-            .collect(),
+    let shares = match repo::shares::listing(ctx, None, share_page_of(msg)).await {
+        Ok(shares) => shares,
         Err(e) => return error_page(ctx, msg, e, "storage admin shares").await,
     };
+    let rows: Vec<AdminShareRow> = shares.shares.iter().map(AdminShareRow::from).collect();
 
     files_page(
         ctx,
@@ -427,7 +428,10 @@ pub async fn shares(ctx: &dyn Context, msg: &Message) -> OutputStream {
         "Shares",
         "Public file share links",
         None,
-        render_admin_shares_table(&rows),
+        html! {
+            (render_admin_shares_table(&rows))
+            (share_pagination(&shares, SHARES))
+        },
     )
     .await
 }
@@ -828,10 +832,7 @@ mod tests {
     /// so a capped share rendered as uncapped.
     #[test]
     fn admin_share_projection_shapes_only_what_the_table_renders() {
-        let projected = AdminShareRow::new(
-            &sample_share_row(),
-            "2026-05-07T00:00:00Z".parse().expect("instant"),
-        );
+        let projected = AdminShareRow::from(&(sample_share_row(), ShareState::Active));
         assert_eq!(projected.token_short, "tok12345abcd");
         assert_eq!(projected.bucket, "photos");
         assert_eq!(projected.key, "a.png");

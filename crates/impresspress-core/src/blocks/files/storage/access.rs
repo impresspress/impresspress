@@ -6,7 +6,7 @@ use wafer_run::{context::Context, Message, OutputStream, WaferError};
 
 use crate::{
     blocks::{crud, files::repo},
-    http::err_forbidden,
+    ui::{forbidden_response, SignedOutAction},
 };
 
 /// Whether `user_id` owns a bucket named `bucket` (i.e.
@@ -35,8 +35,9 @@ pub(in crate::blocks::files) async fn bucket_owned_by(
 
 /// `Ok` when the current user owns the given bucket (or is admin); otherwise
 /// the response to send: the 403 for a bucket the caller does not own, or the
-/// ownership read's own failure through `crud::db_error_internal` (a WRAP
-/// denial is its 403, a quota its 429, anything else the 500). See
+/// ownership read's own failure through `crud::db_error_page` (a WRAP denial
+/// is its 403, a quota its 429, anything else the 500). Each is a page where
+/// the request asks for one (`ui::wants_page`) and JSON elsewhere. See
 /// [`bucket_owned_by`] for the admin-bypass policy split between the JSON API
 /// and the SSR portal.
 pub(in crate::blocks::files) async fn require_bucket_access(
@@ -49,7 +50,13 @@ pub(in crate::blocks::files) async fn require_bucket_access(
     }
     match bucket_owned_by(ctx, msg.user_id(), bucket).await {
         Ok(true) => Ok(()),
-        Ok(false) => Err(err_forbidden("Access denied to this bucket")),
-        Err(e) => Err(crud::db_error_internal(e, "Bucket ownership check failed")),
+        Ok(false) => Err(forbidden_response(
+            ctx,
+            msg,
+            "Access denied to this bucket",
+            SignedOutAction::SignIn,
+        )
+        .await),
+        Err(e) => Err(crud::db_error_page(msg, e, "Bucket ownership check failed")),
     }
 }

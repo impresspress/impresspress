@@ -1064,16 +1064,15 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
         "objects",
         &[
             "blocks/files/mod.rs",
-            // `("database.batch", objects::TABLE)`
+            // `("database.delete_where"/"delete_where_count", objects::TABLE)`
             // — the object-delete metadata-cleanup failure test; and
             // `("database.insert_guarded", objects::TABLE)` — the upload's
             // fail-closed test for the reservation that enforces the quota
             "blocks/files/storage/objects.rs",
-            // `("database.batch", objects::TABLE)` — the bucket delete that
-            // fails after the bucket's links and files went
-            "blocks/files/storage/buckets.rs",
-            // `("database.list", objects::TABLE)` — the public link's lookup
-            // of its file: failing, and with the file replaced just after it
+            // `("database.get", objects::TABLE)` — the public link's lookup of
+            // its file: failing, and with the file replaced just after it;
+            // and `("database.list", objects::TABLE)` — the lookup of the file
+            // a link is made for, with the file deleted just after it
             "blocks/files/share.rs",
             // `("database.sum", objects::TABLE)` — the same, through the
             // `/b/cloudstorage/quota` handler
@@ -1099,8 +1098,8 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             // the `variables` door above
             "secret_tables.rs",
             "blocks/files/mod.rs",
-            // `("database.batch"/"database.delete_where", shares::TABLE)` —
-            // the object and bucket deletes that fail at the share links
+            // `("database.batch", shares::TABLE)` — the object and bucket
+            // deletes whose clean-up of the share links fails
             "blocks/files/storage/objects.rs",
             "blocks/files/storage/buckets.rs",
             // `("database.get", shares::TABLE)` — the share-delete
@@ -1113,7 +1112,9 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             // `("database.list"/"database.increment_field_where",
             // shares::TABLE)` — the public link's outage tests: a lookup
             // that failed must not read as a revoked link, and an access
-            // the counter could not record must not be served
+            // the counter could not record must not be served; and
+            // `("database.batch", shares::TABLE)` — a share that outlives its
+            // file because the clean-up failed
             "blocks/files/share.rs",
             // category 2: `files/error_mapping_tests.rs` aims each WRAP
             // denial at the one read or write its route site makes

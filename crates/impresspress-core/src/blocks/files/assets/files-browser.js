@@ -265,7 +265,7 @@
 
   // A file row's "more actions" menu. The trigger is a button with
   // `aria-haspopup="menu"`; the menu is a `role="menu"` list of
-  // `role="menuitem"` buttons, opened under it and driven from the keyboard
+  // `role="menuitem"` buttons and links, opened under it and driven from the keyboard
   // the way the ARIA menu-button pattern describes: Enter, Space or
   // ArrowDown open it on the first item (ArrowUp on the last), the arrows,
   // Home and End move between items, Escape closes it and returns focus to
@@ -308,17 +308,31 @@
     if (restoreFocus) trigger.focus();
   }
 
-  function menuItem(label, onSelect, danger) {
-    const item = document.createElement('button');
-    item.type = 'button';
+  function menuEntry(tag, label, onSelect) {
+    const item = document.createElement(tag);
     item.setAttribute('role', 'menuitem');
     item.tabIndex = -1;
-    item.className = 'row-menu__item' + (danger ? ' row-menu__item--danger' : '');
+    item.className = 'row-menu__item';
     item.textContent = label;
     item.addEventListener('click', () => {
       closeMenu(false);
       onSelect();
     });
+    return item;
+  }
+
+  function menuItem(label, onSelect, danger) {
+    const item = menuEntry('button', label, onSelect);
+    item.type = 'button';
+    if (danger) item.className += ' row-menu__item--danger';
+    return item;
+  }
+
+  // An item that is a link: the browser follows it, and focus goes back to
+  // the trigger for when it stays on the page (a file it saves).
+  function menuLink(label, href, trigger) {
+    const item = menuEntry('a', label, () => trigger.focus());
+    item.setAttribute('href', href);
     return item;
   }
 
@@ -333,10 +347,7 @@
     menu.setAttribute('aria-label', trigger.getAttribute('aria-label') || 'Actions');
     menu.append(
       menuItem('Share', () => shareModal(bucket, key, trigger)),
-      menuItem('Download', () => {
-        trigger.focus();
-        downloadFile(bucket, key);
-      }),
+      menuLink('Download', trigger.dataset.download, trigger),
       menuItem('Delete', () => askToDelete([key], trigger), true)
     );
     const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
@@ -347,7 +358,12 @@
       else if (e.key === 'ArrowUp') next = (at - 1 + items.length) % items.length;
       else if (e.key === 'Home') next = 0;
       else if (e.key === 'End') next = items.length - 1;
-      else if (e.key === 'Escape') {
+      else if (e.key === ' ' && at >= 0 && items[at].hasAttribute('href')) {
+        // Space activates a menu item; a browser gives a link only Enter.
+        e.preventDefault();
+        items[at].click();
+        return;
+      } else if (e.key === 'Escape') {
         e.preventDefault();
         closeMenu(true);
         return;
@@ -369,38 +385,6 @@
     trigger.setAttribute('aria-expanded', 'true');
     openMenu = { menu: menu, trigger: trigger };
     items[focusIndex < 0 ? items.length - 1 : focusIndex].focus();
-  }
-
-  // Save a file without leaving the page. It is fetched rather than navigated
-  // to, because a refusal (the file is gone, the session ended) is an answer
-  // to read, not a page to land on: it is toasted in the server's words.
-  async function downloadFile(bucket, key) {
-    const name = key.split('/').pop();
-    const failed = name + " couldn't be downloaded";
-    let blob;
-    try {
-      const resp = await fetch(
-        '/b/storage/api/buckets/' + encodeURIComponent(bucket) + '/objects/' + encodeURIComponent(key)
-      );
-      if (!resp.ok) {
-        const refusal = await resp.json().catch(() => ({}));
-        showToast(failed + (refusal.message ? ': ' + refusal.message : '. Try again.'), 'error');
-        return;
-      }
-      blob = await resp.blob();
-    } catch (e) {
-      showToast(failed + '. Check your connection and try again.', 'error');
-      return;
-    }
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = name;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    // Not at once: a browser may still be opening the URL to save it.
-    window.setTimeout(() => URL.revokeObjectURL(url), 10000);
   }
 
   // A share link's revoke button (`cloudstorage::render_shares_table`): it

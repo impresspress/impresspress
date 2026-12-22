@@ -83,6 +83,8 @@
    no head, it is padded on every side like a framed card's content. */
 .card--flush .empty-note { padding: 0 var(--card-pad) var(--card-pad); }
 .card--flush > .card__body:first-child .empty-note { padding-top: var(--card-pad); }
+/* The page links under a flush card's table take the card's inset too. */
+.card--flush .pagination { margin-top: 0; padding: var(--space-3) var(--card-pad); }
 /* Cards side by side (`.card-grid`, with the `.grid` utilities): the grid's
    gap spaces them, so their own bottom margin goes and the grid takes it
    instead. */

@@ -9,7 +9,6 @@ use crate::{
         repo::{self, shares::ShareState},
         share,
     },
-    db_read::CappedList,
     ui::{
         self,
         components::{self, BadgeVariant, Card, DataTable, TableCol, TableRow},
@@ -47,9 +46,8 @@ pub struct ShareRow {
     pub state: ShareState,
 }
 
-impl ShareRow {
-    /// `row` as it stands at `now`.
-    fn new(row: &repo::shares::ShareRow, now: chrono::DateTime<chrono::Utc>) -> Self {
+impl From<&(repo::shares::ShareRow, ShareState)> for ShareRow {
+    fn from((row, state): &(repo::shares::ShareRow, ShareState)) -> Self {
         Self {
             id: row.id.clone(),
             link: share::link_path(&row.token),
@@ -59,19 +57,21 @@ impl ShareRow {
             expires_at: row.expires_at.clone(),
             access_count: row.access_count,
             max_access_count: row.max_access_count,
-            state: row.own_state(now),
+            state: *state,
         }
     }
 }
 
 /// A share link's state as both share tables show it. Only a link that opens
-/// is green; the ones that ended as they were set to are neutral, and a broken
-/// one stands out.
+/// is green; the ones that ended as they were set to are neutral, one that
+/// ended because its file was deleted is a warning, and a broken one stands
+/// out.
 pub(crate) fn share_state_badge(state: ShareState) -> Markup {
     let (variant, label) = match state {
         ShareState::Active => (BadgeVariant::Success, "Active"),
         ShareState::UsedUp => (BadgeVariant::Secondary, "Used up"),
         ShareState::Expired => (BadgeVariant::Secondary, "Expired"),
+        ShareState::FileDeleted => (BadgeVariant::Warning, "File deleted"),
         ShareState::Unavailable => (BadgeVariant::Danger, "Unavailable"),
     };
     components::badge(variant, label)
@@ -237,34 +237,33 @@ pub fn render_shares_table(rows: &[ShareRow]) -> Markup {
 /// framed empty state there would be a card inside a card). The card is
 /// `#share-listing`, the region `files-browser.js` re-fetches and swaps after
 /// a revoke, and its `h2` is where that script puts focus once the revoked
-/// row is gone. A capped list says so under the title.
-pub fn render_share_links_card(shares: &CappedList<ShareRow>) -> Markup {
-    let capped = shares
-        .truncated
-        .then(|| format!("Showing the first {} share links.", shares.rows.len()));
-    let card = Card::titled("Share links", render_shares_table(&shares.rows))
-        .flush()
-        .id("share-listing");
-    match &capped {
-        Some(note) => card.subtitle(note),
-        None => card,
-    }
+/// row is gone. The links to the other pages of the list are in it too.
+pub fn render_share_links_card(shares: &repo::shares::Listing) -> Markup {
+    let rows: Vec<ShareRow> = shares.shares.iter().map(ShareRow::from).collect();
+    Card::titled(
+        "Share links",
+        html! {
+            (render_shares_table(&rows))
+            (share_pagination(shares, "/b/cloudstorage/"))
+        },
+    )
+    .flush()
+    .id("share-listing")
     .render()
 }
 
-/// The user's share links, or the failure that stopped us reading them.
-///
-/// The quota card on the same page already refuses to render a figure it
-/// could not read; an empty share table is the same lie in table form ("you
-/// have shared nothing"), so it fails the page the same way.
-async fn list_shares_for_user(
-    ctx: &dyn Context,
-    user_id: &str,
-) -> Result<CappedList<ShareRow>, wafer_run::WaferError> {
-    let now = chrono::Utc::now();
-    Ok(repo::shares::list_all_for_user(ctx, user_id)
-        .await?
-        .map(|row| ShareRow::new(&row, now)))
+/// The links between the pages of the share table at `href`. Both share tables
+/// page alike.
+pub(crate) fn share_pagination(shares: &repo::shares::Listing, href: &str) -> Markup {
+    const PER_PAGE: std::num::NonZeroU32 =
+        std::num::NonZeroU32::new(repo::shares::SHARES_PER_PAGE).expect("a page has rows");
+    let total = u32::try_from(shares.total).unwrap_or(u32::MAX);
+    components::pagination(shares.page, PER_PAGE, total, href)
+}
+
+/// The page of a share table that `msg` asks for (`?page=`).
+pub(crate) fn share_page_of(msg: &Message) -> u32 {
+    msg.query("page").parse().unwrap_or(1)
 }
 
 /// GET `/b/cloudstorage/` — share list with quota card.
@@ -274,8 +273,12 @@ pub async fn cloudstorage_page(ctx: &dyn Context, msg: &Message) -> OutputStream
         return crate::ui::not_found_response(msg);
     }
 
-    let shares = match list_shares_for_user(ctx, &user_id).await {
-        Ok(rows) => rows,
+    // The quota card below refuses to render a figure it could not read; an
+    // empty share table is the same lie in table form ("you have shared
+    // nothing"), so a failed read fails the page the same way.
+    let page = share_page_of(msg);
+    let shares = match repo::shares::listing(ctx, Some(&user_id), page).await {
+        Ok(shares) => shares,
         Err(e) => {
             return crate::blocks::crud::db_error_page(msg, e, "cloud storage page: share list")
         }
@@ -341,7 +344,7 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v))
             .collect(),
         });
-        let projected = ShareRow::new(&row, "2026-05-07T00:00:00Z".parse().expect("instant"));
+        let projected = ShareRow::from(&(row, ShareState::Active));
         assert_eq!(projected.link, "/b/storage/direct/tok12345abcdef-more");
         assert_eq!(projected.bucket, "photos");
         assert_eq!(projected.key, "a.png");
@@ -439,16 +442,17 @@ mod tests {
         );
     }
 
-    fn capped(rows: Vec<ShareRow>, truncated: bool) -> CappedList<ShareRow> {
-        CappedList { rows, truncated }
-    }
-
     /// The share links are a flush card that is the region the revoke script
     /// swaps (`#share-listing`) and focuses (its `h2`); the table is the
     /// card's one card-level surface.
     #[test]
     fn the_share_links_are_the_swapped_flush_card() {
-        let html = render_share_links_card(&capped(Vec::new(), false)).into_string();
+        let listing = |shares, total| repo::shares::Listing {
+            shares,
+            page: 1,
+            total,
+        };
+        let html = render_share_links_card(&listing(Vec::new(), 0)).into_string();
         assert!(
             html.starts_with(concat!(
                 r#"<section class="card card--flush" id="share-listing"><header class="card__head">"#,
@@ -456,22 +460,16 @@ mod tests {
             )),
             "{html}"
         );
-        assert!(!html.contains("card__subtitle"), "{html}");
-        let row = ShareRow {
+        assert!(!html.contains("pagination"), "{html}");
+        let row = repo::shares::ShareRow::from_record(&wafer_core::clients::database::Record {
             id: "s1".into(),
-            link: "/b/storage/direct/t".into(),
-            bucket: "photos".into(),
-            key: "a.png".into(),
-            created_at: "2026-05-06T10:00:00Z".into(),
-            expires_at: None,
-            access_count: 0,
-            max_access_count: None,
-            state: ShareState::Active,
-        };
-        let html = render_share_links_card(&capped(vec![row], true)).into_string();
+            data: Default::default(),
+        });
+        let html =
+            render_share_links_card(&listing(vec![(row, ShareState::Active)], 101)).into_string();
         assert!(
-            html.contains(r#"<p class="card__subtitle">Showing the first 1 share links.</p>"#),
-            "a capped list says so under the title: {html}"
+            html.contains(r#"href="/b/cloudstorage/?page=2""#),
+            "a longer list pages: {html}"
         );
         assert!(
             crate::test_support::dom::card_level_inside_card(&html).is_empty(),
@@ -579,14 +577,24 @@ mod integration_tests {
         let ctx = TestContext::with_files().await;
         let ahead = (chrono::Utc::now() + chrono::Duration::days(7)).to_rfc3339();
         let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-        for (token, expires, count, max) in [
-            ("live", json!(ahead), 3, json!(null)),
-            ("used", json!(ahead), 1, json!(1)),
-            ("late", json!(past), 0, json!(5)),
-            ("broken", json!(null), 0, json!(7)),
+        let object = json!({"bucket": "photos", "key": "a.png", "uploaded_by": "admin_1"});
+        let stored = repo::objects::seed(&ctx, crate::util::json_map(object))
+            .await
+            .expect("seed object")
+            .id;
+        let gone = "a-deleted-object".to_string();
+        for (token, object_id, expires, count, max) in [
+            ("live", &stored, json!(ahead), 3, json!(null)),
+            ("used", &stored, json!(ahead), 1, json!(1)),
+            ("late", &stored, json!(past), 0, json!(5)),
+            ("broken", &stored, json!(null), 0, json!(7)),
+            // What a failed clean-up leaves of a file deleted since; another
+            // file has its name.
+            ("orphan", &gone, json!(ahead), 0, json!(9)),
         ] {
             let share = json!({
-                "token": token, "bucket": "photos", "key": "a.png", "created_by": "admin_1",
+                "token": token, "object_id": object_id, "bucket": "photos", "key": "a.png",
+                "created_by": "admin_1",
                 "expires_at": expires, "access_count": count, "max_access_count": max,
             });
             repo::shares::seed(&ctx, crate::util::json_map(share))
@@ -606,10 +614,12 @@ mod integration_tests {
                 r#"data-label="Status"><span class="badge badge-success">Active</span>"#,
                 r#"data-label="Status"><span class="badge badge-secondary">Used up</span>"#,
                 r#"data-label="Status"><span class="badge badge-secondary">Expired</span>"#,
+                r#"data-label="Status"><span class="badge badge-warning">File deleted</span>"#,
                 r#"data-label="Status"><span class="badge badge-danger">Unavailable</span>"#,
                 ">3 (no limit)<",
                 ">1 of 1<",
                 ">0 of 5<",
+                ">0 of 9<",
             ] {
                 assert_eq!(html.matches(cell).count(), 1, "{cell}: {html}");
             }
@@ -620,13 +630,85 @@ mod integration_tests {
         )
         .await;
         let listed = admin.matches(r#"<td data-label="Status">"#).count();
-        assert_eq!(listed, 4, "{admin}");
+        assert_eq!(listed, 5, "{admin}");
         assert!(
             overview.contains(&format!(
                 r#"<div class="stat__label">Share links</div><div class="stat__value">{listed}</div>"#
             )),
             "{overview}"
         );
+
+        // The leftover is removed like any other, and no longer listed.
+        let orphan = repo::shares::find_by_token(&ctx, "orphan")
+            .await
+            .expect("the leftover");
+        let path = format!("/b/cloudstorage/shares/{}", orphan.id);
+        let msg = crate::blocks::files::test_support::routed(admin_msg("delete", &path));
+        let out = crate::blocks::files::cloud::handle_delete_share(&ctx, &msg).await;
+        assert_eq!(
+            crate::test_support::output_json(out).await["deleted"],
+            json!(true)
+        );
+        let user =
+            output_html(cloudstorage_page(&ctx, &admin_msg("retrieve", "/b/cloudstorage/")).await)
+                .await;
+        assert!(!user.contains("File deleted"), "{user}");
+    }
+
+    /// Both share tables cost the same database calls for a full page as for
+    /// one share, however many files the shares name, and page through the
+    /// rest. A page past the end is the last one, so revoking the only share
+    /// on it does not show an empty list.
+    #[tokio::test]
+    async fn a_page_of_shares_makes_the_same_database_calls_however_many_it_lists() {
+        use crate::{blocks::files::pages_admin, test_support::CountingDbContext};
+
+        async fn read(ctx: &TestContext, admin: bool, page: &str) -> (usize, String) {
+            let counting = CountingDbContext::new(ctx.clone());
+            let path = if admin {
+                "/b/storage/admin/shares"
+            } else {
+                "/b/cloudstorage/"
+            };
+            let mut msg = admin_msg("retrieve", path);
+            msg.set_meta("req.query.page", page);
+            let out = if admin {
+                pages_admin::shares(&counting, &msg).await
+            } else {
+                cloudstorage_page(&counting, &msg).await
+            };
+            (counting.calls(), output_html(out).await)
+        }
+        let ctx = TestContext::with_files().await;
+        let share = |n: usize| {
+            crate::util::json_map(json!({
+                "token": format!("tok{n}"), "object_id": format!("o{n}"),
+                "bucket": format!("bucket-{n}"), "key": "a.png", "created_by": "admin_1",
+                "created_at": format!("2026-05-06T10:{:02}:{:02}Z", n / 60, n % 60),
+                "expires_at": "2099-01-01T00:00:00Z",
+            }))
+        };
+        repo::shares::seed(&ctx, share(0)).await.expect("seed");
+        let one = [
+            read(&ctx, false, "1").await.0,
+            read(&ctx, true, "1").await.0,
+        ];
+        for n in 1..130 {
+            repo::shares::seed(&ctx, share(n)).await.expect("seed");
+        }
+
+        for (admin, one) in [false, true].into_iter().zip(one) {
+            let rows = |html: &str| html.matches(r#"<td data-label="Status">"#).count();
+            let (calls, first) = read(&ctx, admin, "1").await;
+            assert_eq!(rows(&first), 100);
+            assert!(one > 0, "the calls are counted");
+            assert_eq!(calls, one);
+            assert!(first.contains("130 total"), "{first}");
+            assert_eq!(rows(&read(&ctx, admin, "2").await.1), 30);
+            let (_, past) = read(&ctx, admin, "9").await;
+            assert_eq!(rows(&past), 30);
+            assert!(past.contains("2 / 2"), "{past}");
+        }
     }
 
     /// Regression: the quota card used to be fed by a page-local

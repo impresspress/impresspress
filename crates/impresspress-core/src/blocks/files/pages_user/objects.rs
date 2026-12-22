@@ -124,9 +124,21 @@ fn upload_secondary() -> Markup {
         .render()
 }
 
+/// The address a browser opens the object at (`Route::OpenFile`): the file, or
+/// a page that says why there is none.
+fn file_path(bucket: &str, key: &str) -> String {
+    let key: Vec<String> = key.split('/').map(url_path_encode).collect();
+    format!(
+        "/b/storage/files/{}/{}",
+        url_path_encode(bucket),
+        key.join("/")
+    )
+}
+
 /// A file row's "more actions" trigger: the shared `.btn--icon` button, named
 /// after the file. `files-browser.js` opens the row's menu (Share / Download /
-/// Delete) from it and drives the menu from the keyboard.
+/// Delete) from it and drives the menu from the keyboard; Download is a link
+/// to `data-download`.
 fn row_menu_trigger(bucket: &str, key: &str, filename: &str) -> Markup {
     html! {
         button .btn .btn--quiet .btn--icon
@@ -134,6 +146,7 @@ fn row_menu_trigger(bucket: &str, key: &str, filename: &str) -> Markup {
             data-action-menu
             data-bucket=(bucket)
             data-key=(key)
+            data-download={(file_path(bucket, key)) "?download=1"}
             aria-haspopup="menu"
             aria-expanded="false"
             aria-label={"Actions for " (filename)}
@@ -172,8 +185,8 @@ fn render_bulk_bar() -> Markup {
 /// file's name (`.object-table__meta`), so the name keeps its room.
 ///
 /// Folder rows link into `/b/storage/{bucket}/{prefix}{folder}/`. File rows
-/// show the filename portion (after the `current_prefix`), link to the
-/// download route, carry a checkbox named after the file for bulk actions and
+/// show the filename portion (after the `current_prefix`), link to the file
+/// ([`file_path`]), carry a checkbox named after the file for bulk actions and
 /// a "more actions" menu trigger. A folder has neither, nor a size or date:
 /// those cells are empty, so a card drops them.
 pub fn render_objects_table(
@@ -197,15 +210,6 @@ pub fn render_objects_table(
     });
     let file_rows = listing.files.iter().map(|f| {
         let filename = f.key.strip_prefix(current_prefix).unwrap_or(&f.key);
-        let download_href = format!(
-            "/b/storage/api/buckets/{}/objects/{}",
-            url_path_encode(bucket),
-            f.key
-                .split('/')
-                .map(url_path_encode)
-                .collect::<Vec<_>>()
-                .join("/"),
-        );
         TableRow::new(vec![
             // The label is the checkbox's hit area and its name.
             html! {
@@ -215,7 +219,7 @@ pub fn render_objects_table(
                 }
             },
             html! {
-                a href=(download_href) { (filename) }
+                a href=(file_path(bucket, &f.key)) { (filename) }
                 span .object-table__meta { "Modified " (components::timestamp(&f.modified)) }
             },
             html! { (format_bytes(f.size)) },
@@ -662,7 +666,7 @@ mod tests {
         assert!(html.contains(">c.png<"), "filename portion missing: {html}");
         // The download link still uses the full key.
         assert!(
-            html.contains(r#"href="/b/storage/api/buckets/photos/objects/nested/sub/c.png""#),
+            html.contains(r#"href="/b/storage/files/photos/nested/sub/c.png""#),
             "download href wrong: {html}"
         );
     }
@@ -680,7 +684,7 @@ mod tests {
         };
         let html = render_objects_table("photos", "", &listing).into_string();
         assert!(
-            html.contains(r#"href="/b/storage/api/buckets/photos/objects/report%20Q2.pdf""#),
+            html.contains(r#"href="/b/storage/files/photos/report%20Q2.pdf""#),
             "download href not URL-encoded: {html}"
         );
         // Display text remains the raw filename (HTML-escaped by maud).
@@ -730,7 +734,7 @@ mod tests {
             "the row checkbox is labelled: {html}"
         );
         assert!(
-            html.contains(r#"<button class="btn btn--quiet btn--icon" type="button" data-action-menu data-bucket="photos" data-key="nested/report.pdf" aria-haspopup="menu" aria-expanded="false" aria-label="Actions for report.pdf"><svg"#),
+            html.contains(r#"<button class="btn btn--quiet btn--icon" type="button" data-action-menu data-bucket="photos" data-key="nested/report.pdf" data-download="/b/storage/files/photos/nested/report.pdf?download=1" aria-haspopup="menu" aria-expanded="false" aria-label="Actions for report.pdf"><svg"#),
             "the menu trigger is the shared icon button with an SVG and a name: {html}"
         );
         assert!(!html.contains('⋯'), "no text glyph for an icon: {html}");
@@ -776,7 +780,7 @@ mod tests {
         );
         assert!(
             html.contains(concat!(
-                r#"<a href="/b/storage/api/buckets/photos/objects/a.png">a.png</a>"#,
+                r#"<a href="/b/storage/files/photos/a.png">a.png</a>"#,
                 r#"<span class="object-table__meta">Modified <time class="datetime" datetime="2026-05-06T10:00:00.000Z""#
             )),
             "{html}"

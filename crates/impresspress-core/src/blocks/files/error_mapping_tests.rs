@@ -268,10 +268,15 @@ async fn refused_storage_api_calls_are_403() {
 #[tokio::test]
 async fn a_refused_share_access_spend_is_403() {
     let ctx = with_a_file().await;
+    let object = repo::objects::find_by_bucket_key(&ctx, "photos", "a.png")
+        .await
+        .expect("lookup")
+        .expect("the file");
     repo::shares::insert(
         &ctx,
         repo::shares::NewShare {
             token: "share-token-1",
+            object_id: &object.id,
             bucket: "photos",
             key: "a.png",
             created_by: "alice",

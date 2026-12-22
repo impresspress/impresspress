@@ -16,10 +16,17 @@
 //! key within the bucket. Each reservation stores its bytes under a key of
 //! its own ([`claim_blob_key`]), so two uploads of one object key never write
 //! the same blob, and every reader resolves the bytes through the row
-//! ([`find_blob_key`]). A NULL `blob_key` is a row written before migration
+//! ([`StoredRow::blob_key`]). A NULL `blob_key` is a row written before migration
 //! 005, whose bytes are at the object's own key.
+//!
+//! A row's `id` is the object's identity, which is what a share link names
+//! (`repo::shares`): a replacement keeps the row, a delete removes it, and an
+//! upload under a deleted object's key inserts a row with another id. No
+//! statement changes a row's `bucket` or `key`. Deleting a row deletes its
+//! shares after it, once the delete is known to have removed it
+//! ([`delete_shares_of`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use wafer_block::{
     db::{Filter, FilterOp, ListOptions, SortField},
@@ -163,24 +170,6 @@ pub fn object_key_of_blob(blob_key: &str) -> String {
 /// written before migration 005, whose `blob_key` is NULL — its object key.
 fn stored_blob_key(key: &str, blob_key: Option<String>) -> String {
     blob_key.unwrap_or_else(|| key.to_string())
-}
-
-/// The storage key that holds the bytes of `(bucket, key)`, or `None` when
-/// the key has no row.
-///
-/// The one way a reader finds an object's bytes. The bytes are not at the
-/// object key: they are wherever the reservation that stored them put them,
-/// and the row names that place. A `Pending` row names the blob it serves
-/// until its upload completes — the object it is replacing, or, for a first
-/// upload, the blob that upload is writing, which is absent until it lands.
-pub async fn find_blob_key(
-    ctx: &dyn Context,
-    bucket: &str,
-    key: &str,
-) -> Result<Option<String>, WaferError> {
-    Ok(find_stored(ctx, bucket, key)
-        .await?
-        .map(|found| stored_blob_key(key, found.blob_key)))
 }
 
 /// The row for `(bucket, key)`, or `None` when the key holds no object.
@@ -520,6 +509,18 @@ pub struct StoredRow {
 }
 
 impl StoredRow {
+    /// The storage key that holds the object's bytes.
+    ///
+    /// The one way a reader finds them. The bytes are not at the object key:
+    /// they are wherever the reservation that stored them put them, and the
+    /// row names that place. A `Pending` row names the blob it serves until
+    /// its upload completes — the object it is replacing, or, for a first
+    /// upload, the blob that upload is writing, which is absent until it
+    /// lands.
+    pub fn blob_key(&self) -> String {
+        stored_blob_key(&self.row.key, self.blob_key.clone())
+    }
+
     /// Every blob this row may have caused to be stored — what must be
     /// deleted from storage once the row is gone: the one it serves; its
     /// object key, where a row from before migration 005 kept its bytes and
@@ -536,7 +537,7 @@ impl StoredRow {
     /// was never written at all — the release that minted it stored at the
     /// object key — so deleting it removes nothing.
     pub fn blobs(&self) -> Vec<String> {
-        let mut blobs = vec![stored_blob_key(&self.row.key, self.blob_key.clone())];
+        let mut blobs = vec![self.blob_key()];
         let mut add = |blob: String| {
             if !blobs.contains(&blob) {
                 blobs.push(blob);
@@ -564,6 +565,44 @@ pub async fn find_stored(
     )
     .await?;
     records.first().map(stored_row).transpose()
+}
+
+/// The row whose id is `id`, or `None` when that object was deleted.
+pub async fn find_stored_by_id(
+    ctx: &dyn Context,
+    id: &str,
+) -> Result<Option<StoredRow>, WaferError> {
+    match db::get(ctx, TABLE, id).await {
+        Ok(record) => stored_row(&record).map(Some),
+        Err(e) if e.code == ErrorCode::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Which of `ids` have a row. One statement; at most
+/// [`shares::IDS_PER_STATEMENT`] ids, which is what a page of shares names.
+pub(super) async fn existing_ids(
+    ctx: &dyn Context,
+    ids: &HashSet<&str>,
+) -> Result<HashSet<String>, WaferError> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let opts = ListOptions {
+        columns: Some(vec!["id".to_string()]),
+        filters: vec![Filter {
+            field: "id".to_string(),
+            operator: FilterOp::In,
+            value: serde_json::json!(ids),
+        }],
+        // No `limit`: it would be one bound parameter more than D1 takes for
+        // a full page, and `id` is the primary key.
+        limit: None,
+        skip_count: true,
+        ..Default::default()
+    };
+    let found = db::list(ctx, TABLE, &opts).await?;
+    Ok(found.records.into_iter().map(|record| record.id).collect())
 }
 
 /// Decode a record into a [`StoredRow`].
@@ -744,7 +783,9 @@ fn claim_lost() -> WaferError {
 ///
 /// Only while the row still carries this reservation's `claim_id`; otherwise
 /// [`ErrorCode::Aborted`] and nothing is written, because the row now belongs
-/// to whichever upload took it over.
+/// to whichever upload took it over. The row's shares go only with the row
+/// ([`delete_shares_of`]): a claim that was lost, or an object put back, keeps
+/// them.
 ///
 /// Putting a replaced object back is not held to the quota caps: its bytes
 /// are still stored, and the row describes them whatever the caps say. It can
@@ -758,7 +799,13 @@ pub async fn release_reservation(
 ) -> Result<(), WaferError> {
     let mine = still_claimed_by(&reservation.id, Some(&reservation.claim_id));
     let touched = match &reservation.replaced {
-        None => delete_row_and_shares(ctx, &reservation.bucket, &reservation.key, mine).await?,
+        None => {
+            let deleted = db::delete_by_filters_count(ctx, TABLE, mine).await?;
+            if deleted > 0 {
+                delete_shares_of(ctx, &[&reservation.id]).await;
+            }
+            deleted
+        }
         Some(previous) => {
             let data = crate::util::json_map(serde_json::json!({
                 "size": previous.size,
@@ -826,81 +873,71 @@ pub async fn mark_complete(
     )
 }
 
-/// Delete the rows `filters` match and the share links of `shared` — the file
-/// or bucket they describe — in one transaction, and answer how many object
-/// rows went.
+/// Delete the shares of objects whose rows were just deleted.
 ///
-/// The one way an object row is deleted. A share names its file by
-/// `(bucket, key)`, so a share left behind would be a public link to the next
-/// file stored under that name. In one transaction a failure leaves both, so
-/// no order of failures leaves a live link to a missing file.
-///
-/// The links go even when `filters` match nothing (the row changed since it
-/// was read): a statement cannot be conditional on another's row count, and
-/// the error to make is the dead link, not the live one.
-async fn delete_with_shares(
-    ctx: &dyn Context,
-    shared: Vec<Filter>,
-    filters: Vec<Filter>,
-) -> Result<i64, WaferError> {
-    let objects = wire::BatchWrite::DeleteWhere {
-        collection: TABLE.to_string(),
-        filters: crate::util::to_wire_filters(&filters),
-    };
-    let results = db::batch(ctx, vec![shares::delete_write(&shared), objects]).await?;
-    match results.last() {
-        Some(wire::BatchWriteResult::DeletedWhere { rows_affected }) => Ok(*rows_affected),
-        other => Err(WaferError::new(
-            ErrorCode::Internal,
-            format!("a filtered delete answered {other:?}"),
-        )),
+/// Tidying, not what ends the links: a share opens the object its `object_id`
+/// names, and that object is gone. So a failure is logged and not returned —
+/// the delete has happened — and the share stays listed as "File deleted"
+/// until its owner removes it.
+async fn delete_shares_of(ctx: &dyn Context, object_ids: &[&str]) {
+    if let Err(e) = shares::delete_for_objects(ctx, object_ids).await {
+        tracing::error!(
+            error = %e,
+            objects = object_ids.len(),
+            "could not remove the share links of deleted objects",
+        );
     }
 }
 
-/// [`delete_with_shares`] for the row of one object.
-async fn delete_row_and_shares(
-    ctx: &dyn Context,
-    bucket: &str,
-    key: &str,
-    row: Vec<Filter>,
-) -> Result<i64, WaferError> {
-    delete_with_shares(ctx, bucket_key_filters(bucket, key), row).await
-}
-
-/// Delete every object row in `bucket`, and every share link into it
-/// (bucket-deletion metadata cleanup).
+/// Delete every object row in `bucket` (bucket-deletion metadata cleanup),
+/// and then the shares of the objects those rows were.
 pub async fn delete_for_bucket(ctx: &dyn Context, bucket: &str) -> Result<(), WaferError> {
-    let in_bucket = || {
-        vec![Filter {
-            field: "bucket".to_string(),
-            operator: FilterOp::Equal,
-            value: serde_json::Value::String(bucket.to_string()),
-        }]
-    };
-    delete_with_shares(ctx, in_bucket(), in_bucket())
-        .await
-        .map(|_| ())
+    // Read before the delete, so a file uploaded and shared in a bucket made
+    // under the same name since is not among them.
+    let shared = shares::object_ids_in_bucket(ctx, bucket).await;
+    db::delete_by_field(
+        ctx,
+        TABLE,
+        "bucket",
+        serde_json::Value::String(bucket.to_string()),
+    )
+    .await?;
+    match shared {
+        Ok(ids) => {
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            delete_shares_of(ctx, &ids).await;
+        }
+        Err(e) => tracing::error!(
+            error = %e,
+            bucket,
+            "could not list the share links of a deleted bucket; they stay, naming no file",
+        ),
+    }
+    Ok(())
 }
 
-/// Delete `stored`'s row, and the object's share links with it
-/// ([`delete_with_shares`]), only while the row is as it was read: the same
+/// Delete `stored`'s row only while it is as it was read: the same
 /// reservation's `claim_id` and the same status. `false` when it has changed
 /// since — taken over, completed or put back — so the blobs the caller
 /// deletes from what it read may not be all the row names, and the caller
-/// reads it again.
+/// reads it again. The object's shares go once its row has
+/// ([`delete_shares_of`]), and stay when it has not.
 pub async fn delete_if_unchanged(
     ctx: &dyn Context,
     stored: &StoredRow,
 ) -> Result<bool, WaferError> {
     let mut unchanged = still_claimed_by(&stored.row.id, stored.claim_id.as_deref());
     unchanged.push(status_is(stored.row.status));
-    let StoredRow { row, .. } = stored;
-    Ok(delete_row_and_shares(ctx, &row.bucket, &row.key, unchanged).await? > 0)
+    if db::delete_by_filters_count(ctx, TABLE, unchanged).await? == 0 {
+        return Ok(false);
+    }
+    delete_shares_of(ctx, &[&stored.row.id]).await;
+    Ok(true)
 }
 
 /// Test helper: delete the object row for `(bucket, key)` outright and leave
-/// its shares, as a concurrent request deleting the object does to an
-/// upload's row, and as every delete did before migration 006.
+/// its shares: a concurrent request's delete as far as an upload's row goes,
+/// and a delete whose share clean-up failed.
 #[cfg(test)]
 pub async fn delete_by_bucket_key(
     ctx: &dyn Context,

@@ -22,7 +22,7 @@ use crate::{
 };
 
 pub(super) async fn handle_list_shares(ctx: &dyn Context, msg: &Message) -> OutputStream {
-    match repo::shares::list_for_user(ctx, msg.user_id(), 100).await {
+    match repo::shares::list_for_user(ctx, msg.user_id(), 100, 0).await {
         Ok(page) => ok_json(&RecordListView::<ShareView>::from_page(page)),
         Err(e) => crud::db_error_internal(e, "Database error"),
     }
@@ -214,6 +214,7 @@ pub(super) async fn handle_create_share(
     let created_at = now.to_rfc3339();
     let new_share = repo::shares::NewShare {
         token: &token,
+        object_id: &object.id,
         bucket: &body.bucket,
         key: &body.key,
         created_by: msg.user_id(),
@@ -221,30 +222,17 @@ pub(super) async fn handle_create_share(
         expires_at: &expires_at,
         max_access_count,
     };
-    let share = match repo::shares::insert(ctx, new_share).await {
-        Ok(share) => share,
-        Err(e) => return crud::db_error_internal(e, "Database error"),
-    };
-
-    // Deleting a file ends the shares it has at that moment, and this one was
-    // not there yet if the delete landed after the lookup above. The file is
-    // the same one only while its row is: a name deleted and uploaded again
-    // has a new row, and the link must not open that file.
-    let refusal = match repo::objects::find_by_bucket_key(ctx, &body.bucket, &body.key).await {
-        Ok(Some(now)) if now.id == object.id => {
-            return ok_json(&ShareCreatedResponse {
-                id: share.id,
-                direct_url: super::share::link_path(&token),
-                token,
-            })
-        }
-        Ok(_) => err_not_found("File not found"),
-        Err(e) => crud::db_error_internal(e, "Object lookup failed"),
-    };
-    if let Err(e) = repo::shares::delete(ctx, &share.id).await {
-        tracing::error!(error = %e, share_id = %share.id, "could not remove a share whose file could not be confirmed");
+    // The share names the row read above. If that file is deleted before or
+    // after this insert, the link opens nothing, whatever is uploaded under
+    // the name next.
+    match repo::shares::insert(ctx, new_share).await {
+        Ok(share) => ok_json(&ShareCreatedResponse {
+            id: share.id,
+            direct_url: super::share::link_path(&token),
+            token,
+        }),
+        Err(e) => crud::db_error_internal(e, "Database error"),
     }
-    refusal
 }
 
 pub(super) async fn handle_delete_share(ctx: &dyn Context, msg: &Message) -> OutputStream {
@@ -376,6 +364,7 @@ mod tests {
             ctx,
             repo::shares::NewShare {
                 token: "share-token-1",
+                object_id: "object-1",
                 bucket: "photos",
                 key: "a.png",
                 created_by: owner,
@@ -569,7 +558,7 @@ mod tests {
 
         assert!(output_is_error(share_a_png(&ctx).await, "NotFound").await);
         assert!(
-            repo::shares::list_for_user(&ctx, "alice", 10)
+            repo::shares::list_for_user(&ctx, "alice", 10, 0)
                 .await
                 .expect("shares")
                 .rows
@@ -602,7 +591,7 @@ mod tests {
 
         assert!(output_is_error(share_a_png(&ctx).await, "AlreadyExists").await);
         assert!(
-            repo::shares::list_for_user(&ctx, "alice", 10)
+            repo::shares::list_for_user(&ctx, "alice", 10, 0)
                 .await
                 .expect("shares")
                 .rows
@@ -1291,7 +1280,7 @@ mod tests {
                 _ => panic!("max_access_count {max} must be refused"),
             }
         }
-        assert!(repo::shares::list_for_user(&ctx, "alice", 10)
+        assert!(repo::shares::list_for_user(&ctx, "alice", 10, 0)
             .await
             .expect("shares")
             .rows
