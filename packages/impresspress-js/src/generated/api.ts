@@ -3983,8 +3983,8 @@ export interface paths {
                                  */
                                 max_tokens_field: ("max_tokens" | "max_completion_tokens") | null;
                                 /**
-                                 * @description Explicit model list. Empty means the models are discovered from the
-                                 *     provider's `/v1/models`.
+                                 * @description The model ids this provider offers: as written by an admin, or as
+                                 *     stored by the last discovery run, which replaces the list.
                                  */
                                 models: string[];
                                 /** @description Unique provider name. This is the `backend_id` chat requests route on. */
@@ -4042,8 +4042,9 @@ export interface paths {
                          */
                         max_tokens_field?: ("max_tokens" | "max_completion_tokens") | null;
                         /**
-                         * @description Explicit model list. Omitted or empty means the models are discovered
-                         *     from the provider's `/v1/models`.
+                         * @description The model ids this provider offers. Omitted or empty means none until
+                         *     they are written here or a discovery run stores what the provider
+                         *     lists.
                          */
                         models?: string[] | null;
                         /** @description Unique provider name. Becomes the `backend_id` chat requests route on. */
@@ -4088,8 +4089,8 @@ export interface paths {
                              */
                             max_tokens_field: ("max_tokens" | "max_completion_tokens") | null;
                             /**
-                             * @description Explicit model list. Empty means the models are discovered from the
-                             *     provider's `/v1/models`.
+                             * @description The model ids this provider offers: as written by an admin, or as
+                             *     stored by the last discovery run, which replaces the list.
                              */
                             models: string[];
                             /** @description Unique provider name. This is the `backend_id` chat requests route on. */
@@ -4222,8 +4223,8 @@ export interface paths {
                              */
                             max_tokens_field: ("max_tokens" | "max_completion_tokens") | null;
                             /**
-                             * @description Explicit model list. Empty means the models are discovered from the
-                             *     provider's `/v1/models`.
+                             * @description The model ids this provider offers: as written by an admin, or as
+                             *     stored by the last discovery run, which replaces the list.
                              */
                             models: string[];
                             /** @description Unique provider name. This is the `backend_id` chat requests route on. */
@@ -4275,8 +4276,8 @@ export interface paths {
                     content: {
                         "application/json": {
                             /**
-                             * @description Model ids the provider reported — or its explicit list, when one is
-                             *     configured — now stored as the provider's `models`.
+                             * @description Model ids the provider reported, now stored as its `models` in place
+                             *     of whatever list it held.
                              */
                             models: string[];
                         };

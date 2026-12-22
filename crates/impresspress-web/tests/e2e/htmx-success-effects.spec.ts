@@ -32,10 +32,9 @@ import { answerConfirm } from './fixtures/confirm';
  * on the real pages, with the real header.
  *
  * Every case asserts the VISIBLE effect, not the attribute, and every case
- * drives the real server: nothing is intercepted except the provider's
- * model-discovery call, which would otherwise need a live LLM endpoint.
+ * drives the real server: nothing is intercepted.
  *
- * It writes (a provider, contexts, entries, a product), so it is part of
+ * It writes (contexts, entries, a product), so it is part of
  * `e2e:writes`, which CI runs against its own fresh server — never the one
  * the visual baselines are captured on.
  */
@@ -346,38 +345,6 @@ test.describe('htmx after-success effects under the served CSP', () => {
     await composer.locator('button[type="submit"]').click();
     await expect(page.locator('#entries-list')).toContainText('newest message');
     await expect.poll(() => scrolledToBottom(page, '#chat-messages')).toBe(true);
-    expect(refusals).toEqual([]);
-  });
-
-  test('adding an LLM provider reloads the page to show it, and so does Discover', async ({
-    page,
-  }) => {
-    await loginAsAdmin(page);
-    const refusals = watchEvalRefusals(page);
-    await gotoUnderCsp(page, '/b/llm/providers');
-
-    const name = `csp-provider-${Date.now().toString(36)}`;
-    // The create form waits in the Add provider modal.
-    await page.getByRole('button', { name: 'Add provider' }).first().click();
-    await page.locator('#new-name').fill(name);
-    await page.locator('#new-endpoint').fill('https://llm.example.com/v1');
-    const reloaded = page.waitForEvent('load');
-    await page.locator('form[hx-post="/b/llm/api/providers"] button[type="submit"]').click();
-    await reloaded;
-    const row = page.locator('tr', { hasText: name });
-    await expect(row).toBeVisible();
-
-    // Discovery would call the provider's endpoint; answer it here so the
-    // case needs no live LLM. The request still leaves the page through htmx,
-    // and the success effect is what is under test.
-    await page.route('**/b/llm/api/providers/*/discover-models', (route) =>
-      route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }),
-    );
-    const rediscovered = page.waitForEvent('load');
-    await row.getByRole('button', { name: 'Discover' }).click();
-    await answerConfirm(page, 'Discover models', 'confirm');
-    await rediscovered;
-    await expect(page.locator('tr', { hasText: name })).toBeVisible();
     expect(refusals).toEqual([]);
   });
 

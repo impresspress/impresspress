@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod admin_action_tests;
 pub mod assets;
 pub mod contracts;
 #[cfg(test)]

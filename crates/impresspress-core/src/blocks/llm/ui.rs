@@ -16,9 +16,10 @@
 
 use maud::{html, Markup};
 use wafer_core::clients::llm::ModelInfo;
-use wafer_run::{context::Context, Message, OutputStream};
+use wafer_run::{context::Context, Message, OutputStream, WaferError};
 
 use super::{
+    provider_admin::ProviderAdmin,
     providers::config::{ProviderConfig, ProviderProtocol},
     schema::{row_to_config, TABLE as PROVIDERS_TABLE},
     LlmBlock, EXAMPLE_KEY_VAR,
@@ -58,33 +59,137 @@ pub(super) async fn providers_page(
 ) -> OutputStream {
     // Admin gate enforced centrally from the declared `AuthLevel::Admin` on
     // `GET /b/llm/providers` (no per-handler `is_admin` re-check).
-
-    // Load all provider rows (both enabled and disabled) — the admin UI
-    // wants the full picture, not just the in-flight set.
-    let configs: Vec<(String, ProviderConfig)> = match db_read::list_bounded(
-        ctx,
-        PROVIDERS_TABLE,
-        vec![],
-        Bound::Curated("LLM providers are configured by an admin"),
-    )
-    .await
-    {
-        Ok(records) => records
-            .into_iter()
-            .filter_map(|rec| row_to_config(&rec).ok().map(|cfg| (rec.id, cfg)))
-            .collect(),
+    match providers_document(block, ctx, msg).await {
+        Ok(page) => ui::html_response(page),
         Err(e) => {
-            return super::pages::error_page(
+            super::pages::error_page(
                 ctx,
                 msg,
                 super::pages::Section::Providers,
                 "Providers",
                 e,
-                "llm providers page: provider read failed",
+                "llm providers page: read failed",
             )
             .await
         }
+    }
+}
+
+/// What a write submitted from the providers page says once it has landed.
+pub(super) struct AfterWrite<'a> {
+    done: &'a str,
+    toast: &'static str,
+    /// The provider a create or an update saved.
+    saved: Option<&'a str>,
+    /// The modal the write was submitted from.
+    modal: Option<&'a str>,
+}
+
+impl<'a> AfterWrite<'a> {
+    /// A row control's write.
+    pub(super) fn done(done: &'a str) -> Self {
+        Self {
+            done,
+            toast: "success",
+            saved: None,
+            modal: None,
+        }
+    }
+
+    /// A row control's write with a result the operator should look at.
+    pub(super) fn warning(done: &'a str) -> Self {
+        Self {
+            toast: "warning",
+            ..Self::done(done)
+        }
+    }
+
+    /// `provider` saved from the form in `modal`.
+    pub(super) fn saved(done: &'a str, provider: &'a str, modal: &'a str) -> Self {
+        Self {
+            saved: Some(provider),
+            modal: Some(modal),
+            ..Self::done(done)
+        }
+    }
+}
+
+/// The answer to a write submitted from the providers page: the page's body
+/// re-rendered for the control's `#content` target, a toast saying what was
+/// done, and the form's modal closed. A saved provider whose key variable has
+/// no value gets a warning toast; the re-rendered page carries the details
+/// ([`keyless_providers_notice`]).
+///
+/// The write has landed, so a page that cannot be re-read is a notice saying
+/// both, not an error status: htmx swaps only a 2xx.
+pub(super) async fn providers_page_after_write(
+    block: &LlmBlock,
+    ctx: &dyn Context,
+    msg: &Message,
+    after: AfterWrite<'_>,
+) -> OutputStream {
+    let page = match providers_document(block, ctx, msg).await {
+        Ok(page) => page,
+        Err(e) => {
+            let reason = crate::blocks::crud::db_error_notice(
+                e,
+                "llm providers page: re-read after a write failed",
+            );
+            return ui::swap_notice_response(&format!(
+                "{}, but the providers could not be reloaded: {reason}. Reload the page to see \
+                 them.",
+                after.done
+            ));
+        }
     };
+    let missing_key = after
+        .saved
+        .and_then(|name| missing_key_var(block.provider_admin.as_ref(), name));
+    let (message, toast) = match missing_key {
+        Some(var) => (format!("{}, but {var} has no value", after.done), "warning"),
+        None => (after.done.to_string(), after.toast),
+    };
+    match after.modal {
+        Some(modal) => ui::html_response_closing_modal(page, modal, &message, toast),
+        None => ui::html_response_with_toast(page, &message, toast),
+    }
+}
+
+/// The key variable that live provider `name` names but had no value when the
+/// providers were last loaded, so the router holds no key for it.
+fn missing_key_var(admin: &dyn ProviderAdmin, name: &str) -> Option<String> {
+    admin
+        .providers_snapshot()
+        .into_iter()
+        .find(|provider| provider.name == name && provider.api_key.is_none())
+        .and_then(|provider| provider.key_var)
+}
+
+/// The providers page's markup (htmx-aware, as every shelled page is).
+async fn providers_document(
+    block: &LlmBlock,
+    ctx: &dyn Context,
+    msg: &Message,
+) -> Result<Markup, WaferError> {
+    // Load all provider rows (both enabled and disabled) — the admin UI
+    // wants the full picture, not just the in-flight set.
+    let configs: Vec<(String, ProviderConfig)> = db_read::list_bounded(
+        ctx,
+        PROVIDERS_TABLE,
+        vec![],
+        Bound::Curated("LLM providers are configured by an admin"),
+    )
+    .await?
+    .into_iter()
+    .filter_map(|rec| row_to_config(&rec).ok().map(|cfg| (rec.id, cfg)))
+    .collect();
+    let keyless: Vec<(&str, String)> = configs
+        .iter()
+        .filter_map(|(_, cfg)| {
+            let var = missing_key_var(block.provider_admin.as_ref(), &cfg.name)?;
+            Some((cfg.name.as_str(), var))
+        })
+        .collect();
 
     let manages = block.provider_admin.manages_providers();
 
@@ -94,14 +199,17 @@ pub(super) async fn providers_page(
         @if !manages {
             (cannot_manage_providers_notice())
         }
+        @if !keyless.is_empty() {
+            (keyless_providers_notice(&keyless))
+        }
         (render_providers_table(&configs, manages))
         @if manages {
-            (components::modal(ADD_PROVIDER_MODAL_ID, "Add provider", provider_form(ProviderForm::New)))
+            (components::modal(ADD_PROVIDER_MODAL_ID, "Add provider", provider_form(ProviderForm::default())))
             @for (id, cfg) in &configs {
                 (components::modal(
                     &edit_modal_id(id),
                     &format!("Edit {}", cfg.name),
-                    provider_form(ProviderForm::Edit { id, cfg }),
+                    provider_form(ProviderForm::edit(id, cfg)),
                 ))
             }
         }
@@ -120,7 +228,7 @@ pub(super) async fn providers_page(
     } else {
         shell
     };
-    ui::shell_page(
+    ui::shell_document(
         ctx,
         msg,
         shell,
@@ -130,9 +238,46 @@ pub(super) async fn providers_page(
     .await
 }
 
+/// The variables page, searched for `key`.
+fn variable_href(key: &str) -> String {
+    format!(
+        "/b/admin/settings/variables?search={}",
+        crate::util::urlencode(key)
+    )
+}
+
+/// What the page says about providers whose key variable has no value: each
+/// provider, its variable, and where to set it. Setting the variable is not
+/// enough: a key is read when the providers are loaded, on a save or at boot.
+fn keyless_providers_notice(keyless: &[(&str, String)]) -> Markup {
+    components::callout(
+        components::CalloutTone::Warning,
+        "API key missing",
+        html! {
+            @for (name, var) in keyless {
+                p {
+                    strong { (components::breakable_id(name)) } " uses "
+                    code { (components::breakable_id(var)) } ", which has no value. "
+                    a href=(variable_href(var)) { "Set it in Settings › Variables" }
+                    ", then save the provider again."
+                }
+            }
+        },
+        None,
+    )
+}
+
+/// What the name of a variable this block owns starts with.
+pub(super) fn key_var_prefix() -> String {
+    format!(
+        "{}__",
+        crate::config_vars::screaming_block(LlmBlock::BLOCK_NAME)
+    )
+}
+
 /// The Add provider modal's element id, which its triggers name in
 /// `data-modal-target`.
-const ADD_PROVIDER_MODAL_ID: &str = "add-provider";
+pub(super) const ADD_PROVIDER_MODAL_ID: &str = "add-provider";
 
 /// The Add provider trigger: the header's primary and the empty list's
 /// secondary copy are drawn from this one label, target and icon.
@@ -143,7 +288,7 @@ const ADD_PROVIDER: (&str, ActionTarget<'static>, fn() -> Markup) = (
 );
 
 /// The element id of provider `id`'s edit modal.
-fn edit_modal_id(id: &str) -> String {
+pub(super) fn edit_modal_id(id: &str) -> String {
     format!("edit-provider-{id}")
 }
 
@@ -183,15 +328,46 @@ fn cannot_manage_providers_notice() -> Markup {
     )
 }
 
-/// Which provider form to render: the empty create form, or the edit form
-/// of one stored provider, filled with what it holds.
-#[derive(Clone, Copy)]
-enum ProviderForm<'a> {
-    New,
-    Edit {
-        id: &'a str,
-        cfg: &'a ProviderConfig,
-    },
+/// Which provider form to render, and what it holds. The default is the empty
+/// create form.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ProviderForm<'a> {
+    /// The stored provider being edited; `None` creates one.
+    pub(super) id: Option<&'a str>,
+    /// What the fields are filled with.
+    pub(super) cfg: Option<&'a ProviderConfig>,
+    /// Why the key variable was refused.
+    pub(super) key_var_error: Option<&'a str>,
+}
+
+impl<'a> ProviderForm<'a> {
+    fn edit(id: &'a str, cfg: &'a ProviderConfig) -> Self {
+        Self {
+            id: Some(id),
+            cfg: Some(cfg),
+            key_var_error: None,
+        }
+    }
+
+    /// What the form's element ids start with.
+    fn prefix(&self) -> String {
+        match self.id {
+            None => "new".to_string(),
+            Some(id) => format!("edit-{id}"),
+        }
+    }
+}
+
+/// `form` swapped over the form that was submitted: a refusal about one of
+/// its fields, which htmx would not swap in from an error status.
+pub(super) fn refused_provider_form(form: ProviderForm<'_>) -> OutputStream {
+    crate::http::ResponseBuilder::new()
+        .set_header("HX-Retarget", &format!("#{}-form", form.prefix()))
+        .set_header("HX-Reswap", "outerHTML")
+        .body(
+            provider_form(form).into_string().into_bytes(),
+            "text/html; charset=utf-8",
+        )
 }
 
 /// The provider form, in the Add provider modal or in one provider's edit
@@ -207,14 +383,13 @@ enum ProviderForm<'a> {
 /// Like every control on this page it needs htmx: there is no `action` or
 /// `method`, so the submit is htmx's or it is nothing.
 ///
-/// `hx-swap="none"` because the response is the provider as JSON for SDK
-/// callers; the page picks up the change by reloading. A refusal is a toast
-/// (chrome.js), which an open modal shows inside itself.
+/// A save is answered with the page's body ([`providers_page_after_write`]).
+/// A key variable the block may not read comes back as this form with the
+/// reason under the field ([`refused_provider_form`]); any other refusal is a
+/// toast (chrome.js), which an open modal shows inside itself.
 fn provider_form(form: ProviderForm<'_>) -> Markup {
-    let (prefix, cfg) = match form {
-        ProviderForm::New => ("new".to_string(), None),
-        ProviderForm::Edit { id, cfg } => (format!("edit-{id}"), Some(cfg)),
-    };
+    let prefix = form.prefix();
+    let cfg = form.cfg;
     let field = |name: &str| format!("{prefix}-{name}");
     // A new provider starts on `open_ai`, said with `selected` rather than
     // left to the browser's first-option default: the modal's Esc guard
@@ -224,23 +399,25 @@ fn provider_form(form: ProviderForm<'_>) -> Markup {
     let budget = cfg.and_then(|c| c.max_tokens_field);
     let models = cfg.map(|c| c.models.join(", ")).unwrap_or_default();
     let enabled = cfg.is_none_or(|c| c.enabled);
-    let submit = if cfg.is_some() {
+    let submit = if form.id.is_some() {
         "Save changes"
     } else {
         "Add provider"
     };
     let key_hint = field("key-var-hint");
+    let key_error = field("key-var-error");
+    let key_describedby = match form.key_var_error {
+        Some(_) => format!("{key_hint} {key_error}"),
+        None => key_hint.clone(),
+    };
     let budget_hint = field("max-tokens-field-hint");
     let models_hint = field("models-hint");
     html! {
         form
-            hx-post=[matches!(form, ProviderForm::New).then_some("/b/llm/api/providers")]
-            hx-patch=[match form {
-                ProviderForm::Edit { id, .. } => Some(format!("/b/llm/api/providers/{id}")),
-                ProviderForm::New => None,
-            }]
-            hx-swap="none"
-            data-reload-on-success
+            id=(field("form"))
+            hx-post=[form.id.is_none().then_some("/b/llm/api/providers")]
+            hx-patch=[form.id.map(|id| format!("/b/llm/api/providers/{id}"))]
+            hx-target="#content"
         {
             div .form-group {
                 label .form-label .required for=(field("name")) { "Name" }
@@ -254,7 +431,7 @@ fn provider_form(form: ProviderForm<'_>) -> Markup {
                 label .form-label for=(field("protocol")) { "Protocol" }
                 select .form-select name="protocol" id=(field("protocol")) {
                     @for p in [ProviderProtocol::OpenAi, ProviderProtocol::Anthropic, ProviderProtocol::OpenAiCompatible] {
-                        option value=(p.as_str()) selected[protocol == p] { (p.as_str()) }
+                        option value=(p.as_str()) selected[protocol == p] { (p.label()) }
                     }
                 }
             }
@@ -272,9 +449,17 @@ fn provider_form(form: ProviderForm<'_>) -> Markup {
                     value=[cfg.and_then(|c| c.key_var.as_deref())]
                     placeholder=(EXAMPLE_KEY_VAR)
                     autocomplete="off" spellcheck="false"
-                    aria-describedby=(key_hint);
+                    aria-invalid=[form.key_var_error.map(|_| "true")]
+                    aria-describedby=(key_describedby)
+                    autofocus[form.key_var_error.is_some()];
                 p .form-hint id=(key_hint) {
-                    "Admin variable name holding the API key. Leave empty for providers that don't need auth."
+                    "The variable holding the API key, created under Settings › Variables. Its \
+                     name starts with "
+                    code { (key_var_prefix()) }
+                    ". Leave empty for providers that don't need auth."
+                }
+                @if let Some(message) = form.key_var_error {
+                    p .form-error id=(key_error) role="alert" { (message) }
                 }
             }
             div .form-group {
@@ -294,8 +479,11 @@ fn provider_form(form: ProviderForm<'_>) -> Markup {
                 p .form-hint id=(budget_hint) {
                     "Only for an OpenAI-shaped endpoint that wants the other \
                      spelling than its protocol's — an Azure OpenAI reasoning \
-                     deployment on open_ai_compatible needs \
-                     max_completion_tokens. The anthropic protocol refuses this."
+                     deployment on "
+                    (ProviderProtocol::OpenAiCompatible.label())
+                    " needs max_completion_tokens. Not used by the "
+                    (ProviderProtocol::Anthropic.label())
+                    " protocol."
                 }
             }
             div .form-group {
@@ -308,7 +496,8 @@ fn provider_form(form: ProviderForm<'_>) -> Markup {
                     autocomplete="off" spellcheck="false"
                     aria-describedby=(models_hint);
                 p .form-hint id=(models_hint) {
-                    "Comma-separated. Optional: leave empty and use Discover on the provider once it is saved."
+                    "Comma-separated. For OpenAI and OpenAI-compatible providers you can leave \
+                     this empty and use Discover once the provider is saved."
                 }
             }
             div .form-group {
@@ -422,10 +611,10 @@ fn provider_cells(id: &str, cfg: &ProviderConfig, manages: bool) -> Vec<Markup> 
                 @if !cfg.enabled {
                     (components::badge(components::BadgeVariant::Secondary, "Disabled")) " "
                 }
-                (cfg.protocol.as_str()) " · " (models_text(cfg))
+                (cfg.protocol.label()) " · " (models_text(cfg))
             }
         },
-        components::badge(components::BadgeVariant::Secondary, cfg.protocol.as_str()),
+        components::badge(components::BadgeVariant::Secondary, cfg.protocol.label()),
         models_text(cfg),
         // Only the state that is not the default (design rule 11): a
         // provider is enabled unless it says otherwise.
@@ -444,32 +633,32 @@ fn provider_cells(id: &str, cfg: &ProviderConfig, manages: bool) -> Vec<Markup> 
             {
                 (icons::edit())
             }
-            button
-                .btn.btn--sm.btn--secondary
-                type="button"
-                hx-post={"/b/llm/api/providers/" (id) "/discover-models"}
-                // The answer is the JSON model list; the page reloads to
-                // show it, so nothing is swapped.
-                hx-swap="none"
-                hx-confirm={"Discover models for \"" (cfg.name) "\" from its /v1/models endpoint?"}
-                data-confirm-label="Discover models"
-                data-confirm-tone="primary"
-                data-reload-on-success
-                aria-label={"Discover models for " (cfg.name)}
-            {
-                "Discover"
+            @if cfg.protocol.supports_discovery() {
+                button
+                    .btn.btn--sm.btn--secondary
+                    type="button"
+                    // Where chrome.js puts focus back once the page body,
+                    // this button included, has been re-rendered.
+                    id={"discover-" (id)}
+                    hx-post={"/b/llm/api/providers/" (id) "/discover-models"}
+                    hx-target="#content"
+                    hx-confirm={"Ask \"" (cfg.name) "\" for its models? The answer replaces the models listed here."}
+                    data-confirm-label="Discover models"
+                    data-confirm-tone="primary"
+                    data-error-label={"Could not discover models for " (cfg.name)}
+                    aria-label={"Discover models for " (cfg.name)}
+                {
+                    "Discover"
+                }
             }
             button
                 .btn.btn--sm.btn--icon.btn--quiet-danger
                 type="button"
                 hx-delete={"/b/llm/api/providers/" (id)}
+                hx-target="#content"
                 hx-confirm={"Delete provider \"" (cfg.name) "\"?"}
                 data-confirm-label="Delete provider"
                 data-confirm-tone="danger"
-                // The page reloads rather than dropping the row in place, so
-                // deleting the last provider lands on the empty state.
-                hx-swap="none"
-                data-reload-on-success
                 aria-label={"Delete " (cfg.name)}
                 title="Delete provider"
             {
@@ -493,7 +682,7 @@ fn provider_cells(id: &str, cfg: &ProviderConfig, manages: bool) -> Vec<Markup> 
 /// `/b/llm/api/models/{backend}/{model}/status` via `hx-get` +
 /// `hx-trigger="load"` so a slow backend never blocks the first paint.
 pub(super) async fn models_page(
-    _block: &LlmBlock,
+    block: &LlmBlock,
     ctx: &dyn Context,
     msg: &Message,
 ) -> OutputStream {
@@ -521,34 +710,41 @@ pub(super) async fn models_page(
         ui::Shell::admin(super::pages::Section::Models.window_title(), "Models")
             .trail(super::pages::llm_trail("Models"))
             .subtitle("Every model the configured providers offer"),
-        ui::PageBody::from(render_models_table(&models))
-            .with_subnav(super::pages::sections(super::pages::Section::Models)),
+        ui::PageBody::from(render_models_table(&models, |backend_id| {
+            block.provider_admin.hosts_remotely(backend_id)
+        }))
+        .with_subnav(super::pages::sections(super::pages::Section::Models)),
     )
     .await
 }
 
 /// The models table's columns. Narrow, the provider and capabilities move to a
 /// line under the model (table.css `.llm-table--models`, which hides headers
-/// and cells by their label: a column renamed here is renamed there).
+/// and cells by their label: a column renamed here is renamed there). Actions
+/// is dropped when no listed model can be loaded or unloaded.
 const MODEL_COLUMNS: [components::TableCol<'static>; 5] = [
     components::TableCol::new("Model").primary(),
     components::TableCol::new("Provider"),
     components::TableCol::new("Capabilities"),
     components::TableCol::new("Status"),
-    components::TableCol::new("Actions").actions(),
+    components::TableCol::new("Actions").actions().optional(),
 ];
 
 /// Render the models table. Pure function of the typed `ModelInfo` slice so
 /// the shape can be tested without constructing a `Context`.
+/// `hosted_remotely` is `ProviderAdmin::hosts_remotely`, asked per backend.
 ///
 /// The empty state leads to the Providers page, which is where a model list
 /// comes from: a provider's own `models`, or Discover on its row.
-fn render_models_table(models: &[ModelInfo]) -> Markup {
+fn render_models_table(models: &[ModelInfo], hosted_remotely: impl Fn(&str) -> bool) -> Markup {
     let table = components::DataTable::new(&MODEL_COLUMNS)
         .rows(
             models
                 .iter()
-                .map(|m| components::TableRow::new(model_cells(m)))
+                .enumerate()
+                .map(|(row, m)| {
+                    components::TableRow::new(model_cells(row, m, hosted_remotely(&m.backend_id)))
+                })
                 .collect(),
         )
         .empty_state(
@@ -561,12 +757,14 @@ fn render_models_table(models: &[ModelInfo]) -> Markup {
     html! { div .llm-table .llm-table--models { (table) } }
 }
 
-/// One model's cells, in [`MODEL_COLUMNS`] order. Status loads lazily on row
-/// mount; actions (Load / Unload) are only meaningful for local backends,
-/// so we render them for every row and let the server-side handler 404 /
-/// no-op for backends that don't support it — this keeps the UI uniform
-/// without hardcoding a local-backend allowlist in the renderer.
-fn model_cells(model: &ModelInfo) -> Vec<Markup> {
+/// The cells of the model in row `row`, in [`MODEL_COLUMNS`] order.
+///
+/// Status loads lazily on row mount. Load and Unload are rendered only for a
+/// model this deployment runs: a remote provider hosts its own. Which of the
+/// two a local backend implements is not something it publishes, so one that
+/// lacks an operation refuses it when asked, with a toast saying so. A
+/// finished one swaps the model's new status into the row's status cell.
+fn model_cells(row: usize, model: &ModelInfo, remote: bool) -> Vec<Markup> {
     let backend_id = model.backend_id.as_str();
     let model_id = model.model_id.as_str();
     let display_name = if model.display_name.is_empty() {
@@ -595,9 +793,14 @@ fn model_cells(model: &ModelInfo) -> Vec<Markup> {
         }
     };
 
-    let status_url = format!("/b/llm/api/models/{backend_id}/{model_id}/status");
-    let load_url = format!("/b/llm/api/models/{backend_id}/{model_id}/load");
-    let unload_url = format!("/b/llm/api/models/{backend_id}/{model_id}/unload");
+    // Encoded: a model id may hold a `/` (`accounts/x/models/y`), and the
+    // route binds each id from one segment.
+    let model_url = format!(
+        "/b/llm/api/models/{}/{}",
+        crate::util::url_path_encode(backend_id),
+        crate::util::url_path_encode(model_id)
+    );
+    let status_id = format!("model-status-{row}");
 
     vec![
         html! {
@@ -610,7 +813,7 @@ fn model_cells(model: &ModelInfo) -> Vec<Markup> {
             // narrow for them.
             div .llm-table__meta {
                 (components::breakable_id(backend_id))
-                (capability_badges)
+                @if any_capability { (capability_badges) }
             }
         },
         // A provider's name, not a state: plain text that wraps, where a
@@ -623,37 +826,41 @@ fn model_cells(model: &ModelInfo) -> Vec<Markup> {
         html! {
             span
                 .text-muted .text-sm
-                hx-get=(status_url)
+                id=(status_id)
+                hx-get={(model_url) "/status"}
                 hx-trigger="load"
-                hx-swap="outerHTML"
             {
                 "Checking…"
             }
         },
         html! {
-            button
-                .btn.btn--sm.btn--secondary
-                type="button"
-                hx-post=(load_url)
-                hx-swap="none"
-                hx-confirm={"Load model \"" (model_id) "\" on backend \"" (backend_id) "\"?"}
-                data-confirm-label="Load model"
-                data-confirm-tone="primary"
-                aria-label={"Load " (display_name)}
-            {
-                "Load"
-            }
-            button
-                .btn.btn--sm.btn--quiet
-                type="button"
-                hx-post=(unload_url)
-                hx-swap="none"
-                hx-confirm={"Unload model \"" (model_id) "\" on backend \"" (backend_id) "\"?"}
-                data-confirm-label="Unload model"
-                data-confirm-tone="primary"
-                aria-label={"Unload " (display_name)}
-            {
-                "Unload"
+            @if !remote {
+                button
+                    .btn.btn--sm.btn--secondary
+                    type="button"
+                    hx-post={(model_url) "/load"}
+                    hx-target={"#" (status_id)}
+                    hx-confirm={"Load model \"" (model_id) "\" on backend \"" (backend_id) "\"?"}
+                    data-confirm-label="Load model"
+                    data-confirm-tone="primary"
+                    data-error-label={"Could not load " (display_name)}
+                    aria-label={"Load " (display_name)}
+                {
+                    "Load"
+                }
+                button
+                    .btn.btn--sm.btn--quiet
+                    type="button"
+                    hx-post={(model_url) "/unload"}
+                    hx-target={"#" (status_id)}
+                    hx-confirm={"Unload model \"" (model_id) "\" on backend \"" (backend_id) "\"?"}
+                    data-confirm-label="Unload model"
+                    data-confirm-tone="primary"
+                    data-error-label={"Could not unload " (display_name)}
+                    aria-label={"Unload " (display_name)}
+                {
+                    "Unload"
+                }
             }
         },
     ]
@@ -685,7 +892,7 @@ mod tests {
     /// handler answered 400 to every submit.
     #[test]
     fn the_add_provider_form_declares_no_encoding_extension() {
-        let m = provider_form(ProviderForm::New).into_string();
+        let m = provider_form(ProviderForm::default()).into_string();
 
         assert!(
             !m.contains("hx-ext"),
@@ -801,11 +1008,12 @@ mod tests {
         ];
         let m = render_providers_table(&configs, true).into_string();
 
-        // Each provider's name and protocol token is rendered verbatim.
+        // Each provider's name, and its protocol as the form's select says it.
         assert!(m.contains("openai-main"));
-        assert!(m.contains("open_ai"));
+        assert!(m.contains(r#"<span class="badge badge-secondary">OpenAI</span>"#));
+        assert!(!m.contains("open_ai"), "a stored token on the page: {m}");
         assert!(m.contains("anthropic-main"));
-        assert!(m.contains("anthropic"));
+        assert!(m.contains(r#"<span class="badge badge-secondary">Anthropic</span>"#));
 
         // Delete/Discover actions target the concrete row ID, not the name.
         assert!(
@@ -816,7 +1024,9 @@ mod tests {
             m.contains("/b/llm/api/providers/row-2"),
             "row-2 action URLs missing; got: {m}"
         );
-        assert!(m.contains("/discover-models"), "discover action missing");
+        // Discover only where the protocol has a model listing to read.
+        assert!(m.contains("/row-1/discover-models"), "got: {m}");
+        assert!(!m.contains("/row-2/discover-models"), "got: {m}");
 
         // Key-var column renders verbatim, no masking/translation (the
         // `<wbr>` break hints `breakable_id` adds are not characters).
@@ -887,7 +1097,7 @@ mod tests {
 
     #[test]
     fn render_models_table_empty_shows_hint() {
-        let m = render_models_table(&[]).into_string();
+        let m = render_models_table(&[], |_| false).into_string();
         assert!(
             m.contains("No models yet"),
             "empty-state hint missing; got: {m}"
@@ -916,7 +1126,7 @@ mod tests {
                 ..ModelCapabilities::default()
             },
         }];
-        let m = render_models_table(&models).into_string();
+        let m = render_models_table(&models, |_| false).into_string();
 
         // Display-name surfaced; model_id also rendered so admins can copy.
         assert!(m.contains("GPT-4o"));
@@ -1008,7 +1218,7 @@ mod tests {
     fn the_edit_form_patches_the_row_it_was_rendered_for_and_is_filled_in() {
         let configs = sample_configs();
         let (id, cfg) = &configs[0];
-        let m = provider_form(ProviderForm::Edit { id, cfg }).into_string();
+        let m = provider_form(ProviderForm::edit(id, cfg)).into_string();
 
         assert!(
             m.contains(r#"hx-patch="/b/llm/api/providers/row-1""#),
@@ -1047,7 +1257,7 @@ mod tests {
     /// again to discard changes".
     #[test]
     fn every_select_in_the_new_provider_form_names_its_starting_option() {
-        let m = provider_form(ProviderForm::New).into_string();
+        let m = provider_form(ProviderForm::default()).into_string();
         assert_eq!(m.matches("<select").count(), 2, "got: {m}");
         assert_eq!(m.matches(" selected>").count(), 2, "got: {m}");
         assert!(
@@ -1062,16 +1272,12 @@ mod tests {
     fn a_disabled_providers_edit_form_is_unticked() {
         let mut cfg = sample_configs().remove(0).1;
         cfg.enabled = false;
-        let m = provider_form(ProviderForm::Edit {
-            id: "row-1",
-            cfg: &cfg,
-        })
-        .into_string();
+        let m = provider_form(ProviderForm::edit("row-1", &cfg)).into_string();
         assert!(
             !m.contains("checked"),
             "the Enabled box must reflect the stored value; got: {m}"
         );
-        let new = provider_form(ProviderForm::New).into_string();
+        let new = provider_form(ProviderForm::default()).into_string();
         assert!(
             new.contains("checked"),
             "a new provider starts enabled; got: {new}"

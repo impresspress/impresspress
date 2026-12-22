@@ -22,6 +22,9 @@
 .callout--info .callout__body { color: var(--text-secondary); }
 .callout__body > :first-child { margin-top: 0; }
 .callout__body > :last-child { margin-bottom: 0; }
+/* A link in the sentence keeps the callout's own text colour, which is the
+   one checked against its tint; the underline marks it. */
+.callout__body a { color: inherit; }
 .callout__actions { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; flex: none; }
 .callout__code { font-size: 12px; padding: 1px var(--space-1); background: rgba(0,0,0,0.05); border-radius: 3px; }
 @media (max-width: 760px) {

@@ -722,7 +722,7 @@
                             "description": "Which field carries the output-token budget in this provider's chat\nbodies, or `null` to send the one its `protocol` implies."
                           },
                           "models": {
-                            "description": "Explicit model list. Empty means the models are discovered from the\nprovider's `/v1/models`.",
+                            "description": "The model ids this provider offers: as written by an admin, or as\nstored by the last discovery run, which replaces the list.",
                             "items": {
                               "type": "string"
                             },
@@ -825,7 +825,7 @@
                     "description": "Which field carries the output-token budget in this provider's chat\nbodies. Omit to send the one `protocol` implies, which is what all but\na handful of endpoints want. Refused on the `anthropic` protocol,\nwhose wire format has only one such field."
                   },
                   "models": {
-                    "description": "Explicit model list. Omitted or empty means the models are discovered\nfrom the provider's `/v1/models`.",
+                    "description": "The model ids this provider offers. Omitted or empty means none until\nthey are written here or a discovery run stores what the provider\nlists.",
                     "items": {
                       "type": "string"
                     },
@@ -910,7 +910,7 @@
                       "description": "Which field carries the output-token budget in this provider's chat\nbodies, or `null` to send the one its `protocol` implies."
                     },
                     "models": {
-                      "description": "Explicit model list. Empty means the models are discovered from the\nprovider's `/v1/models`.",
+                      "description": "The model ids this provider offers: as written by an admin, or as\nstored by the last discovery run, which replaces the list.",
                       "items": {
                         "type": "string"
                       },
@@ -1147,7 +1147,7 @@
                       "description": "Which field carries the output-token budget in this provider's chat\nbodies, or `null` to send the one its `protocol` implies."
                     },
                     "models": {
-                      "description": "Explicit model list. Empty means the models are discovered from the\nprovider's `/v1/models`.",
+                      "description": "The model ids this provider offers: as written by an admin, or as\nstored by the last discovery run, which replaces the list.",
                       "items": {
                         "type": "string"
                       },
@@ -1214,7 +1214,7 @@
                   "description": "`POST /b/llm/api/providers/{id}/discover-models` response body.",
                   "properties": {
                     "models": {
-                      "description": "Model ids the provider reported — or its explicit list, when one is\nconfigured — now stored as the provider's `models`.",
+                      "description": "Model ids the provider reported, now stored as its `models` in place\nof whatever list it held.",
                       "items": {
                         "type": "string"
                       },

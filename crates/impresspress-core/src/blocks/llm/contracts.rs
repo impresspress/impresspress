@@ -141,8 +141,8 @@ pub struct ProviderView {
     /// Which field carries the output-token budget in this provider's chat
     /// bodies, or `null` to send the one its `protocol` implies.
     pub max_tokens_field: Option<MaxTokensField>,
-    /// Explicit model list. Empty means the models are discovered from the
-    /// provider's `/v1/models`.
+    /// The model ids this provider offers: as written by an admin, or as
+    /// stored by the last discovery run, which replaces the list.
     pub models: Vec<String>,
     /// Whether chat requests may route to this provider.
     pub enabled: bool,
@@ -195,8 +195,9 @@ pub struct CreateProviderRequest {
     /// a handful of endpoints want. Refused on the `anthropic` protocol,
     /// whose wire format has only one such field.
     pub max_tokens_field: Option<MaxTokensField>,
-    /// Explicit model list. Omitted or empty means the models are discovered
-    /// from the provider's `/v1/models`.
+    /// The model ids this provider offers. Omitted or empty means none until
+    /// they are written here or a discovery run stores what the provider
+    /// lists.
     pub models: Option<Vec<String>>,
     /// Whether chat requests may route to this provider. Defaults to `true`
     /// when the JSON body omits it; an unticked checkbox on the form path is
@@ -277,8 +278,8 @@ pub struct ProviderDeleteResponse {
 /// `POST /b/llm/api/providers/{id}/discover-models` response body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DiscoveredModelsResponse {
-    /// Model ids the provider reported — or its explicit list, when one is
-    /// configured — now stored as the provider's `models`.
+    /// Model ids the provider reported, now stored as its `models` in place
+    /// of whatever list it held.
     pub models: Vec<String>,
 }
 
