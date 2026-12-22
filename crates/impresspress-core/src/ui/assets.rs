@@ -800,6 +800,11 @@ mod tests {
             "min-height",
             "the legal editor's page-height preview",
         ),
+        (
+            "#legal-editor:has(.callout) :is(.editor-textarea, .preview-content)",
+            "min-height",
+            "both of those panes, under the unpublished note",
+        ),
         (".avatar--lg", "height", "a large avatar image"),
         (".chart", "height", "a chart's plot area"),
         (

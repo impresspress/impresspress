@@ -375,8 +375,9 @@ test.describe('admin core pages at in-between widths', () => {
     '/b/llm/providers': () => ['Add provider'],
     '/b/llm/models': () => [],
     '/b/llm/settings': () => [],
-    '/b/legalpages/admin/privacy': () => ['Publish'],
-    '/b/legalpages/admin/terms': () => ['Publish'],
+    // Not written yet on this server: the empty state's own action.
+    '/b/legalpages/admin/privacy': () => ['Write the privacy policy'],
+    '/b/legalpages/admin/terms': () => ['Write the terms of service'],
     '/b/legalpages/admin/settings': () => ['Save settings'],
     '/b/legalpages/admin/endpoints': () => [],
     '/b/messages/': () => ['Create'],
@@ -421,9 +422,11 @@ test.describe('admin core pages at in-between widths', () => {
       });
       expect(picker.has, `the type picker cuts its option: ${JSON.stringify(picker)}`).toBeGreaterThanOrEqual(picker.need - 1);
 
-      // The legal editor: the tabs are the pane's top edge, and at 1280 the
-      // editor fills the screen without scrolling it.
+      // The legal editor, opened from its empty state (which writes nothing):
+      // the tabs are the pane's top edge, and at 1280 the editor fills the
+      // screen without scrolling it.
       await page.goto('/b/legalpages/admin/privacy', { waitUntil: 'networkidle' });
+      await page.getByRole('button', { name: 'Write the privacy policy' }).click();
       const editor = await page.evaluate(() => {
         const tabs = document.querySelector('#legal-editor .tabs')!.getBoundingClientRect();
         const pane = document.querySelector('#editor-edit-pane')!.getBoundingClientRect();

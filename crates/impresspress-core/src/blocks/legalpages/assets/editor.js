@@ -82,6 +82,33 @@
 
     // --- Save draft / publish ------------------------------------------------
 
+    // The field a refusal's `code` is about, or null: each field names the
+    // code of its own (`data-required-code`).
+    function refusedField(root, code) {
+        var fields = root.querySelectorAll('[data-required-code]');
+        for (var i = 0; i < fields.length; i++) {
+            if (fields[i].dataset.requiredCode === code) return fields[i];
+        }
+        return null;
+    }
+
+    function setFieldError(field, message) {
+        var error = document.getElementById(field.id + '-error');
+        error.textContent = message;
+        error.hidden = !message;
+    }
+
+    // Show a refusal at its field, on the tab that holds it, with focus there
+    // (chrome.js's `focusField` also marks the field invalid until it is edited).
+    function refuseField(root, field, message) {
+        var pane = field.closest('[role="tabpanel"]');
+        if (pane && pane.hidden) {
+            selectTab(root, document.getElementById(pane.getAttribute('aria-labelledby')), false);
+        }
+        setFieldError(field, message);
+        document.body.dispatchEvent(new CustomEvent('focusField', { detail: { id: field.id } }));
+    }
+
     function setStatus(status) {
         var badge = document.querySelector('#document-status .badge');
         badge.className = 'badge ' + (status === 'published' ? 'badge-success' : 'badge-warning');
@@ -95,6 +122,10 @@
         btn.disabled = true;
         btn.setAttribute('aria-busy', 'true');
         btn.textContent = publish ? 'Publishing…' : 'Saving…';
+        var titleField = document.getElementById('title-input');
+        var contentField = document.getElementById('editor');
+        var title = titleField.value;
+        var content = contentField.value;
 
         fetch(publish ? root.dataset.publishUrl : root.dataset.saveUrl, {
             method: 'POST',
@@ -102,8 +133,8 @@
             body: JSON.stringify({
                 doc_type: root.dataset.docType,
                 doc_id: root.dataset.docId,
-                title: document.getElementById('title-input').value,
-                content: document.getElementById('editor').value
+                title: title,
+                content: content
             })
         })
         .then(function(r) {
@@ -112,20 +143,33 @@
         })
         .then(function(res) {
             var data = res.data;
-            if (!res.ok) {
+            // Already live is an answer, not a failure: like a save that found
+            // nothing to store, it leaves the editor on the live version.
+            var alreadyLive = !res.ok && data.code === root.dataset.alreadyLiveCode;
+            if (!res.ok && !alreadyLive) {
+                var field = data.code ? refusedField(root, data.code) : null;
+                if (field) {
+                    refuseField(root, field, data.message);
+                    return;
+                }
                 toast(data.message || ('Saving failed (HTTP ' + res.status + ')'), 'error');
                 return;
             }
+            window.impresspressMarkSaved(root, [[titleField, title], [contentField, content]]);
             if (data.doc_id) root.dataset.docId = data.doc_id;
             if (data.status) setStatus(data.status);
             if (data.version) {
                 // The server numbered it; the next publish takes the one after.
                 document.getElementById('live-version').textContent = 'Live: v' + data.version;
                 document.getElementById('next-version').textContent = 'Publishes as v' + (data.version + 1);
+                var note = document.getElementById('unpublished-note');
+                if (note) note.remove();
             }
             var saved = document.getElementById('saved-at');
-            if (saved) saved.textContent = publish ? 'Published just now' : 'Saved just now';
-            toast(data.message || 'Saved', 'success');
+            var stored = res.ok && (publish || data.outcome === 'draft_saved');
+            if (saved && stored) saved.textContent = publish ? 'Published just now' : 'Saved just now';
+            else if (saved && data.saved_html) saved.innerHTML = 'Saved ' + data.saved_html;
+            toast(data.message || 'Saved', stored ? 'success' : 'info');
         })
         .catch(function(err) { toast('Saving failed: ' + err.message, 'error'); })
         .finally(function() {
@@ -148,6 +192,12 @@
         if (action === 'legalpages-editor-tab') selectTab(root, el, false);
         else if (action === 'legalpages-save') saveDocument(root, false);
         else if (action === 'legalpages-publish') saveDocument(root, true);
+    });
+
+    document.addEventListener('input', function(e) {
+        var root = editorRoot();
+        if (!root || !(e.target instanceof Element) || !root.contains(e.target)) return;
+        if (e.target.hasAttribute('data-required-code')) setFieldError(e.target, '');
     });
 
     document.addEventListener('keydown', function(e) {

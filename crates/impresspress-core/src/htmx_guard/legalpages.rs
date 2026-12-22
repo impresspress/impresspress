@@ -45,9 +45,10 @@ fn caller(action: &str, path: &str) -> Message {
     }
 }
 
-/// The block's own `Init`, which applies its migrations: 003 publishes the
-/// two default documents, so the public pages render a published document
-/// and the editor opens on one.
+/// The block's own `Init`, which applies its migrations: they leave no
+/// document. The terms are then published through the editor's endpoint, so
+/// the pages are crawled in both states: a published document and one nobody
+/// has written yet.
 async fn fixture() -> Fixture {
     let ctx = TestContext::with_admin().await;
     // Init runs in the block's own frame.
@@ -62,7 +63,22 @@ async fn fixture() -> Fixture {
         .await
         .expect("legalpages Init");
 
-    // A document 003 published, for the by-id row to read.
+    let published = crate::test_support::htmx::answer(
+        LegalPagesBlock::new()
+            .handle(
+                &ctx.clone().running_as(LegalPagesBlock::BLOCK_NAME),
+                admin_msg("create", "/b/legalpages/admin/publish"),
+                wafer_run::InputStream::from_bytes(
+                    br###"{"doc_type":"terms","title":"Terms","content":"## Use\n\nThe terms."}"###
+                        .to_vec(),
+                ),
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(published.status, 200, "publish terms: {}", published.body);
+
+    // Any document, for the by-id row to read.
     let listed = crate::test_support::htmx::answer(
         LegalPagesBlock::new()
             .handle(
@@ -76,7 +92,7 @@ async fn fixture() -> Fixture {
     let listed: serde_json::Value = serde_json::from_str(&listed.body).expect("the list is JSON");
     let document = listed["records"][0]["id"]
         .as_str()
-        .unwrap_or_else(|| panic!("003 published a document: {listed}"))
+        .unwrap_or_else(|| panic!("the block holds a document: {listed}"))
         .to_string();
 
     Fixture {

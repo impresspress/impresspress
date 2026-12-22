@@ -1,6 +1,7 @@
-//! Legalpages' `003_default_documents` on SQLite, through the real runner: a
-//! fresh install holds the two default documents, a database with any
-//! document gets none, and once 003 is recorded an emptied table stays empty
+//! Legalpages' `003_default_documents` and `004_remove_placeholder_documents`
+//! on SQLite, through the real runner: a fresh install holds no document, an
+//! upgraded database loses the placeholders it publishes and nothing else,
+//! and once 003 is recorded an emptied table stays empty
 //! (`impresspress_core::test_support::legalpages_default_documents`; the
 //! PostgreSQL lane is `impresspress-native`'s
 //! `tests/postgres_migration_history.rs`).
@@ -14,7 +15,7 @@ use wafer_core::interfaces::database::service::DatabaseService;
 use wafer_sql_utils::Backend;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn legalpages_003_seeds_the_defaults_into_an_empty_table_once() {
+async fn legalpages_004_removes_the_published_placeholders_and_nothing_else() {
     let dirs = Mutex::new(Vec::new());
     let new_db = || {
         let dir = tempfile::tempdir().expect("tempdir");
