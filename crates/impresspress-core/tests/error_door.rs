@@ -384,9 +384,8 @@ fn gated_block(rel: &str) -> Option<&'static str> {
 ///   gives it `Internal` or `FailedPrecondition`, never a WRAP code, and a
 ///   Stripe 429 is Stripe's rate limit, not the database's.
 /// - **Provider**: the cause is an outside party's answer — an OAuth
-///   provider's token or userinfo endpoint, an LLM provider behind the
-///   router (an `LlmError`, which carries no database code), or an embedding
-///   block's reply that broke its own contract.
+///   provider's token or userinfo endpoint, or an embedding block's reply
+///   that broke its own contract.
 /// - **Crypto**: the cause is the `wafer-run/crypto` service hashing a
 ///   password or drawing random bytes, which reads no table.
 /// - **Invariant**: the cause is this process, not a service — a row outside
@@ -661,18 +660,11 @@ const INVENTORIED_TAILS: &[(&str, &[Tail])] = &[
     ),
     (
         "llm/routes/providers.rs",
-        &[
-            Tail {
-                label: "Stored provider row invalid",
-                count: 2,
-                why: "invariant: an undecodable provider row",
-            },
-            Tail {
-                label: "context",
-                count: 1,
-                why: "provider: `llm_error_response`'s `LlmError` from the provider router",
-            },
-        ],
+        &[Tail {
+            label: "Stored provider row invalid",
+            count: 2,
+            why: "invariant: an undecodable provider row",
+        }],
     ),
     (
         "vector/pages.rs",
@@ -1114,18 +1106,11 @@ enum Evasion {
 ///
 /// A wrapper's own `err_internal` call is on its file's tail inventory once,
 /// however many callers it has; this list is what says the callers were read.
-const LISTED_WRAPPERS: &[(&str, &str, &str)] = &[
-    (
-        "products/purchase.rs",
-        "child_rows",
-        "invariant: every caller passes `…View::from_record` decodes of rows it already holds",
-    ),
-    (
-        "llm/routes/providers.rs",
-        "llm_error_response",
-        "provider: its cause is an `LlmError` from the provider router, a type with no database code",
-    ),
-];
+const LISTED_WRAPPERS: &[(&str, &str, &str)] = &[(
+    "products/purchase.rs",
+    "child_rows",
+    "invariant: every caller passes `…View::from_record` decodes of rows it already holds",
+)];
 
 /// Every way `src` could send a database failure through `err_internal`
 /// without [`err_internal_labels`] seeing the call site, one per finding.

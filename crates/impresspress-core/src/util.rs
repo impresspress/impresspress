@@ -629,12 +629,11 @@ pub(crate) fn validate_url_value(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The write rule for a config value, keyed by its key: the single check
-/// every config-value write surface runs before storing anything — the admin
-/// variables create/update paths (`blocks::admin::ops`) and the `config.set`
-/// writer (`blocks::config`) — so a value one surface refuses cannot be stored
-/// through another. The settings form runs [`validate_declared_config_value`],
-/// the same rule with the var's declaration in hand.
+/// The write rule for a config value judged by its key alone: what the
+/// `config.set` writer (`blocks::config`) runs, and the admin variables
+/// create/update paths (`blocks::admin::ops`) for a key nothing declares. Those
+/// paths and the settings form run [`validate_declared_config_value`] for a
+/// declared var.
 ///
 /// - A `_URL` key runs [`validate_url_value`] (SSRF).
 /// - A key with a declared [`crate::config_vars::ConfigValueRule`] runs it,
@@ -661,6 +660,18 @@ fn config_value_rule(key: &str, is_url: bool, value: &str) -> Result<(), String>
 
 /// Masked placeholder shown in place of a sensitive value.
 pub(crate) const MASKED_VALUE: &str = "********";
+
+/// A variable's value as a reader may see it: [`MASKED_VALUE`] for a sensitive
+/// one ([`is_sensitive_key`]), the value itself otherwise. An empty value is
+/// never masked: whether a secret has a value is not a secret, and a mask over
+/// nothing says that one is stored.
+pub(crate) fn masked_for_reading<'a>(key: &str, sensitive_flag: i64, value: &'a str) -> &'a str {
+    if !value.is_empty() && is_sensitive_key(key, sensitive_flag) {
+        MASKED_VALUE
+    } else {
+        value
+    }
+}
 
 /// SEC-060: a config value is sensitive when it's explicitly flagged
 /// sensitive **or** the key's own spelling or DECLARATION says it holds a

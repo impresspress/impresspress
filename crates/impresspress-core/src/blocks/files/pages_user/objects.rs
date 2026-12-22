@@ -383,13 +383,13 @@ pub async fn object_list_page(
 ) -> OutputStream {
     let user_id = msg.user_id().to_string();
     if user_id.is_empty() {
-        return crate::ui::not_found_response(msg);
+        return crate::ui::not_found_response(ctx, msg).await;
     }
     // SSR portal is strictly owner-scoped (no admin bypass) — see the
     // `bucket_owned_by` doc comment for the admin-policy split vs the JSON API.
     match crate::blocks::files::storage::bucket_owned_by(ctx, &user_id, bucket).await {
         Ok(true) => {}
-        Ok(false) => return crate::ui::not_found_response(msg),
+        Ok(false) => return crate::ui::not_found_response(ctx, msg).await,
         Err(e) => return crate::blocks::crud::db_error_page(msg, e, "object list page: ownership"),
     }
 

@@ -59,8 +59,10 @@ pub use super::openai::OpenAiSseDecoder as SseDecoder;
 
 /// Parse an OpenAI-compatible `/v1/models` response into `ModelInfo`s.
 ///
-/// Tolerant: missing `object`, `owned_by`, `created` fields are fine. Only
-/// `id` is required — it becomes the `model_id`. `display_name` falls back to
+/// Tolerant: missing `object`, `owned_by`, `created` fields are fine. The
+/// `data` array is required, so a JSON answer that is not a model list is an
+/// error and not an empty list; in an entry only `id` is — it becomes the
+/// `model_id`. `display_name` falls back to
 /// the id; `capabilities` defaults to all-false / unlimited.
 pub fn decode_models_response(
     bytes: &[u8],
@@ -88,7 +90,6 @@ pub enum DecodeError {
 
 #[derive(Deserialize)]
 struct ModelsResponse {
-    #[serde(default)]
     data: Vec<ModelEntry>,
 }
 

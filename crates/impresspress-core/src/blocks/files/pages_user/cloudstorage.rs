@@ -270,7 +270,7 @@ pub(crate) fn share_page_of(msg: &Message) -> u32 {
 pub async fn cloudstorage_page(ctx: &dyn Context, msg: &Message) -> OutputStream {
     let user_id = msg.user_id().to_string();
     if user_id.is_empty() {
-        return crate::ui::not_found_response(msg);
+        return crate::ui::not_found_response(ctx, msg).await;
     }
 
     // The quota card below refuses to render a figure it could not read; an

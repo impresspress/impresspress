@@ -19,6 +19,27 @@ use crate::{
     util::{parse_form_body, url_path_encode},
 };
 
+/// The Variables page.
+pub(crate) const VARIABLES_PATH: &str = "/b/admin/settings/variables";
+
+/// The query parameter that fills the Variables page's search box.
+const SEARCH_PARAM: &str = "search";
+
+/// The Variables page searched for `search`: where a page that shows a
+/// variable's value sends an admin to change it. The page opens the groups
+/// that hold a match and hides every other row ([`VAR_FILTER_JS`]).
+///
+/// Its callers are the LLM and Tickets settings pages, so it is compiled with
+/// either block; a page of another optional block that links here adds its
+/// feature to this list, the re-export's in `admin/mod.rs` and the link tests'.
+#[cfg(any(feature = "block-llm", feature = "block-tickets"))]
+pub(crate) fn variables_search_href(search: &str) -> String {
+    format!(
+        "{VARIABLES_PATH}?{SEARCH_PARAM}={}",
+        crate::util::urlencode(search)
+    )
+}
+
 /// Render JUST the variables settings body. The parent `settings_page`
 /// handler wraps this in the form-less `tabbed_page` shell — this body's
 /// Add-Variable modal renders its own `<form hx-post="/b/admin/variables">`
@@ -27,7 +48,7 @@ use crate::{
 ///
 /// `Err` when the variables table could not be listed: the caller answers
 /// it, never a table drawn without the rows.
-pub async fn settings_body(ctx: &dyn Context, _msg: &Message) -> Result<Markup, WaferError> {
+pub async fn settings_body(ctx: &dyn Context, msg: &Message) -> Result<Markup, WaferError> {
     // ONE read of the table and one of the process-environment marker per
     // render, here rather than inside each consumer. The groups and the bulk
     // control's count want the same rows; a second read for the count would
@@ -48,6 +69,7 @@ pub async fn settings_body(ctx: &dyn Context, _msg: &Message) -> Result<Markup, 
                 label: "Search variables by key, name or description",
                 placeholder: "Search by key, name or description",
                 controls: "variables-content",
+                value: msg.query(SEARCH_PARAM),
             }
             .render())
             div .filter-bar__actions {
@@ -90,14 +112,14 @@ pub async fn settings_body(ctx: &dyn Context, _msg: &Message) -> Result<Markup, 
 /// whichever block owns it; clearing it puts every group back the way the
 /// page drew it (`data-default-open`). `#var-filter-empty` says when nothing
 /// matches. The query survives a row control's redraw of `#content`.
+///
+/// A box the page drew with a query in it ([`variables_search_href`]) is
+/// applied as the script runs, which is on every render; the listeners are
+/// added once.
 const VAR_FILTER_JS: &str = r#"
 (function () {
-  if (window.__varFilterInit) return;
-  window.__varFilterInit = true;
-  document.addEventListener('input', function (e) {
-    var el = e.target;
-    if (!(el instanceof Element) || el.getAttribute('data-action') !== 'var-filter') return;
-    var query = el.value.trim().toLowerCase();
+  function apply(box) {
+    var query = box.value.trim().toLowerCase();
     var matched = 0;
     document.querySelectorAll('[data-fold="variable"]').forEach(function (group) {
       var fold = group.querySelector('details');
@@ -114,6 +136,14 @@ const VAR_FILTER_JS: &str = r#"
     });
     var empty = document.getElementById('var-filter-empty');
     if (empty) empty.hidden = !query || matched !== 0;
+  }
+  var drawn = document.querySelector('[data-action="var-filter"]');
+  if (drawn && drawn.value) apply(drawn);
+  if (window.__varFilterInit) return;
+  window.__varFilterInit = true;
+  document.addEventListener('input', function (e) {
+    var el = e.target;
+    if (el instanceof Element && el.getAttribute('data-action') === 'var-filter') apply(el);
   });
   // A row control's answer (Delete, an edit's Save) redraws `#content`,
   // search box and all; the query carries over the swap and is applied to
@@ -140,7 +170,7 @@ struct CreateVarForm<'a> {
     value: &'a str,
     description: &'a str,
     sensitive: bool,
-    error: Option<(ops::CreateField, String)>,
+    error: Option<(ops::VariableField, String)>,
 }
 
 impl Default for CreateVarForm<'_> {
@@ -172,14 +202,26 @@ impl Default for CreateVarForm<'_> {
 /// is sent; the server's refusal is what a request that skips the browser
 /// meets.
 fn create_variable_form(form: &CreateVarForm<'_>) -> Markup {
-    let error_for = |field: ops::CreateField| {
+    let error_for = |field: ops::VariableField| {
         form.error
             .as_ref()
             .filter(|(at, _)| *at == field)
             .map(|(_, message)| message.as_str())
     };
-    let key_error = error_for(ops::CreateField::Key);
-    let value_error = error_for(ops::CreateField::Value);
+    let key_error = error_for(ops::VariableField::Key);
+    let value_error = error_for(ops::VariableField::Value);
+    // The form opens with a plain field: Sensitive is on before anything is
+    // typed. Once a refused submission says the value is a secret, the field
+    // comes back masked and blank (SEC-060). Nothing is stored for a blank to
+    // keep, so sent back as drawn it is still an empty value.
+    let masked = form.error.is_some() && (form.sensitive || ops::is_sensitive_key(form.key, 0));
+    let value_dropped = masked && !form.value.is_empty();
+    let value_describedby = match (value_dropped, value_error.is_some()) {
+        (true, true) => Some("var-value-hint var-value-error"),
+        (true, false) => Some("var-value-hint"),
+        (false, true) => Some("var-value-error"),
+        (false, false) => None,
+    };
     let key_describedby = if key_error.is_some() {
         "var-key-hint var-key-error"
     } else {
@@ -214,12 +256,31 @@ fn create_variable_form(form: &CreateVarForm<'_>) -> Markup {
                 }
             }
             div .form-group {
-                label .form-label for="var-value" { "Value" }
-                input .form-input type="text" #var-value name="value" value=(form.value)
-                    placeholder="Value"
-                    aria-invalid=[value_error.map(|_| "true")]
-                    aria-describedby=[value_error.map(|_| "var-value-error")]
-                    autofocus[value_error.is_some()];
+                label .form-label .required[value_dropped] for="var-value" { "Value" }
+                @if masked {
+                    (components::SecretInput {
+                        id: "var-value",
+                        name: "value",
+                        placeholder: "Value",
+                        reveal_label: "Show value",
+                        describedby: value_describedby,
+                        required: value_dropped,
+                        invalid: value_error.is_some(),
+                    }.render())
+                } @else {
+                    input .form-input type="text" #var-value name="value" value=(form.value)
+                        placeholder="Value"
+                        aria-invalid=[value_error.map(|_| "true")]
+                        aria-describedby=[value_describedby]
+                        autofocus[value_error.is_some()];
+                }
+                // The error may be about Key, with the focus there, so the
+                // field itself says that its value is gone.
+                @if value_dropped {
+                    p .form-hint #var-value-hint {
+                        "A sensitive value is not kept after a refused save. Type it again."
+                    }
+                }
                 @if let Some(message) = value_error {
                     p .form-error #var-value-error role="alert" { (message) }
                 }
@@ -257,21 +318,20 @@ enum ValueState {
     Masked,
     /// Non-sensitive value present — show it verbatim.
     Plain(String),
-    /// No value stored (block-config tables distinguish this from empty).
+    /// No value: nothing is stored, or what is stored is empty.
     NotSet,
 }
 
 impl ValueState {
     /// Resolve the value cell from a key + raw value + sensitive flag, applying
     /// the SEC-060 key rule (suffix OR declaration) via
-    /// `ops::is_sensitive_key`. `track_unset`
-    /// controls whether an empty value renders as `(not set)` (block-config
-    /// tables) or as an empty `code` cell (flat DB-record tables).
-    fn resolve(key: &str, value: &str, sensitive_flag: i64, track_unset: bool) -> Self {
-        let sensitive = ops::is_sensitive_key(key, sensitive_flag);
-        if track_unset && value.is_empty() {
+    /// `ops::is_sensitive_key`. An empty value is `(not set)` in every table,
+    /// sensitive or not: a mask over nothing would say a secret is stored
+    /// ([`crate::util::masked_for_reading`]).
+    fn resolve(key: &str, value: &str, sensitive_flag: i64) -> Self {
+        if value.is_empty() {
             ValueState::NotSet
-        } else if sensitive {
+        } else if ops::is_sensitive_key(key, sensitive_flag) {
             ValueState::Masked
         } else {
             ValueState::Plain(value.to_string())
@@ -287,14 +347,12 @@ struct VarRow<'a> {
     /// Friendly name shown under the key (block-config tables only).
     name: Option<&'a str>,
     value: ValueState,
-    /// Declared default / auto-generate state (block-config tables only).
+    /// Declared default, shown beneath the value with the auto-generate state
+    /// (block-config tables only; see [`default_note`]).
     default: Option<&'a str>,
     auto_generate: bool,
     description: &'a str,
     warning: &'a str,
-    /// Whether to render the declared default beneath the value
-    /// (block-config tables).
-    show_default: bool,
     /// Whether this row offers the delete control.
     ///
     /// Explicit rather than derived from [`ValueState`], because only the
@@ -349,17 +407,8 @@ fn var_row(row: &VarRow) -> Vec<Markup> {
                         ValueState::NotSet => span .text-muted { "(not set)" },
                     }
                 }
-                @if row.show_default {
-                    @match row.default {
-                        Some(d) if !d.is_empty() => span .var-cell__note .cell-wrap {
-                            "Default: " code { (components::breakable_id(d)) }
-                        },
-                        _ => @if row.auto_generate {
-                            span .var-cell__note {
-                                (Badge::new(BadgeVariant::Info).render(html! { "Auto-generated" }))
-                            }
-                        },
-                    }
+                @if let Some(note) = row.default.and_then(|d| default_note(d, row.auto_generate)) {
+                    span .var-cell__note .cell-wrap { (note) }
                 }
             }
         },
@@ -390,6 +439,19 @@ fn var_row(row: &VarRow) -> Vec<Markup> {
             }
         },
     ]
+}
+
+/// What a declared variable is when nothing is stored for it, as its table row
+/// and its edit form both say it: the declared default, or that the value is
+/// generated. `None` when the declaration has neither.
+fn default_note(default: &str, auto_generate: bool) -> Option<Markup> {
+    if !default.is_empty() {
+        Some(html! { "Default: " code { (components::breakable_id(default)) } })
+    } else if auto_generate {
+        Some(Badge::new(BadgeVariant::Info).render(html! { "Auto-generated" }))
+    } else {
+        None
+    }
 }
 
 /// The first cell of every variable table: the key, then what an operator
@@ -451,6 +513,68 @@ struct StoredVar {
     pin: Option<variables::Pin>,
 }
 
+/// The flag [`ops::is_sensitive_key`] takes for a variable: the stored row's,
+/// or the declaration's own when nothing is stored. The table, the edit form
+/// and the save that reads the form back all take it from here, so none of
+/// them masks what another shows.
+fn effective_sensitive_flag(stored: Option<i64>, declared: Option<&wafer_run::ConfigVar>) -> i64 {
+    stored.unwrap_or_else(|| i64::from(declared.is_some_and(|var| var.is_sensitive())))
+}
+
+/// One variable as the page knows it: its stored row, its declaration, or
+/// both. A variable is on the page when it has either, and those are the
+/// variables that can be edited.
+struct KnownVar {
+    stored: Option<variables::VariableRow>,
+    declared: Option<wafer_run::ConfigVar>,
+}
+
+impl KnownVar {
+    async fn load(ctx: &dyn Context, key: &str) -> Result<Self, WaferError> {
+        Ok(Self {
+            stored: variables::get_by_key(ctx, key).await?,
+            declared: ops::declared_vars(ctx).remove(key),
+        })
+    }
+
+    fn exists(&self) -> bool {
+        self.stored.is_some() || self.declared.is_some()
+    }
+
+    fn stored_value(&self) -> &str {
+        self.stored.as_ref().map_or("", |row| row.value.as_str())
+    }
+
+    /// The declaration's text where there is one: it is the only source of a
+    /// declared variable's description, here as in the table
+    /// ([`ops::declared_vars`]).
+    fn description(&self) -> &str {
+        match (&self.declared, &self.stored) {
+            (Some(var), _) => &var.description,
+            (None, Some(row)) => &row.description,
+            (None, None) => "",
+        }
+    }
+
+    /// The warning, from the same source as [`Self::description`].
+    fn warning(&self) -> &str {
+        match (&self.declared, &self.stored) {
+            (Some(var), _) => &var.warning,
+            (None, Some(row)) => &row.warning,
+            (None, None) => "",
+        }
+    }
+
+    /// Whether the variable is masked as it stands, whatever a form submits.
+    fn is_masked(&self, key: &str) -> bool {
+        let stored = self.stored.as_ref().map(|row| i64::from(row.sensitive));
+        ops::is_sensitive_key(
+            key,
+            effective_sensitive_flag(stored, self.declared.as_ref()),
+        )
+    }
+}
+
 /// Build and render one row for a declared [`ConfigVar`] (the shared + per-block
 /// tables): pulls the stored value + sensitive flag from `var_map`, falling
 /// back to the var's declared sensitivity when no DB row exists, and shows the
@@ -462,20 +586,18 @@ fn config_var_row(
     declared_shared: &std::collections::HashSet<String>,
 ) -> Vec<Markup> {
     let stored = var_map.get(&var.key);
-    let (db_value, sensitive_flag) = stored
-        .map(|s| (s.value.as_str(), s.sensitive_flag))
-        .unwrap_or(("", var.is_sensitive() as i64));
+    let db_value = stored.map_or("", |s| s.value.as_str());
+    let sensitive_flag = effective_sensitive_flag(stored.map(|s| s.sensitive_flag), Some(var));
     var_row(&VarRow {
         pin: stored.and_then(|s| s.pin),
         offer_reset,
         key: &var.key,
         name: Some(&var.name),
-        value: ValueState::resolve(&var.key, db_value, sensitive_flag, true),
+        value: ValueState::resolve(&var.key, db_value, sensitive_flag),
         default: Some(&var.default),
         auto_generate: var.auto_generate,
         description: &var.description,
         warning: &var.warning,
-        show_default: true,
         // Only a stored override can be deleted, and only where
         // `ops::delete_variable` would delete it. The row stays: it exists
         // because a block DECLARES the key, and the page re-rendered after
@@ -779,17 +901,8 @@ fn variable_groups(
         })
         .collect();
 
-    // Every key a block or the shared set declares; a stored row outside it
-    // is unowned.
-    let mut known_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for block in blocks {
-        for ck in &block.config_keys {
-            known_keys.insert(ck.key.as_str());
-        }
-    }
-    for sv in &shared_vars {
-        known_keys.insert(sv.key.as_str());
-    }
+    // A stored row whose key is not declared is unowned.
+    let declared = ops::declared_vars(ctx);
 
     // Grants keyed by exact resource pattern, built once, so each block's
     // access line is an O(1) lookup per config key rather than a
@@ -866,7 +979,7 @@ fn variable_groups(
     }
     let unowned: Vec<&variables::VariableRow> = all_vars
         .iter()
-        .filter(|row| !known_keys.contains(row.key.as_str()))
+        .filter(|row| !declared.contains_key(&row.key))
         .collect();
     if !unowned.is_empty() {
         let (edited, pinned) = pins_of(&mut unowned.iter().map(|row| row.key.as_str()));
@@ -880,28 +993,19 @@ fn variable_groups(
                 .iter()
                 .map(|row| {
                     let key = row.key.as_str();
-                    // SEC-060: mask via the shared rule. `track_unset` is
-                    // false here so an empty value renders as an empty `code`
-                    // cell.
                     var_row(&VarRow {
                         key,
                         name: None,
-                        value: ValueState::resolve(
-                            key,
-                            &row.value,
-                            i64::from(row.sensitive),
-                            false,
-                        ),
+                        value: ValueState::resolve(key, &row.value, i64::from(row.sensitive)),
                         default: None,
                         auto_generate: false,
                         description: &row.description,
                         warning: &row.warning,
-                        show_default: false,
                         // Every row here exists in the database by definition
                         // — that is what "unowned" means — so these are the
                         // rows an operator needs to be able to remove. A
                         // declared shared var cannot reach this group
-                        // (`known_keys` covers it), so a
+                        // (`declared` covers it), so a
                         // `WAFER_RUN_SHARED__*` row here is stale and
                         // removable; only the JWT secret is kept.
                         deletable: key != crate::blocks::auth::JWT_SECRET_KEY,
@@ -965,8 +1069,7 @@ pub async fn handle_create_variable(
     // "absent" here is a post that bypassed the form, and it fails safe.
     let sensitive = body
         .get("sensitive")
-        .map(|value| crate::config_vars::is_truthy(value))
-        .unwrap_or(true);
+        .map(|value| crate::config_vars::is_truthy(value));
 
     // Key rule, URL/SSRF validation (the SSR path previously had none),
     // audit-log write, and the create live in the shared ops layer.
@@ -983,7 +1086,7 @@ pub async fn handle_create_variable(
                     key,
                     value,
                     description: description.unwrap_or_default(),
-                    sensitive,
+                    sensitive: sensitive.unwrap_or(ops::CREATE_SENSITIVE_UNSAID),
                     error: Some(error),
                 });
                 crate::http::ResponseBuilder::new()
@@ -1011,153 +1114,201 @@ pub async fn handle_create_variable(
     .await
 }
 
-/// `GET /b/admin/variables/{key}/edit` -- return modal edit form content.
-/// `{key}` is read only as the route table bound it.
+/// `GET /b/admin/variables/{key}/edit` -- return modal edit form content, for
+/// every key the page lists: one with a stored row, and one that is only
+/// declared, whose form opens empty. `{key}` is read only as the route table
+/// bound it.
 pub async fn handle_edit_variable_form(ctx: &dyn Context, msg: &Message) -> OutputStream {
-    let var_key = msg.var("key");
-    let row = match variables::get_by_key(ctx, var_key).await {
-        Ok(Some(row)) => row,
-        Ok(None) => return err_not_found("Variable not found"),
+    let key = msg.var("key");
+    let var = match KnownVar::load(ctx, key).await {
+        Ok(var) if var.exists() => var,
+        Ok(_) => return err_not_found("Variable not found"),
         Err(e) => return crud::db_error_internal(e, "Database error"),
     };
+    let form = edit_variable_form(&EditVarForm {
+        key,
+        var: &var,
+        value: var.stored_value(),
+        description: var.description(),
+        // Checked on the EFFECTIVE flag, not the stored one: a legacy row an
+        // older build stored unflagged for a required key would otherwise
+        // read as unchecked under a hint saying it is always sensitive.
+        sensitive: var.is_masked(key),
+        error: None,
+    });
+    ui::html_response_opening_modal(
+        components::modal(EDIT_MODAL_ID, "Edit variable", form),
+        EDIT_MODAL_ID,
+    )
+}
 
-    let key = row.key;
-    let sensitive = row.sensitive;
-    let value = row.value;
-    let description = row.description;
-    let warning = row.warning;
+/// What the Edit variable form holds: the variable as stored when it opens,
+/// and what the operator submitted, plus the refusal, when
+/// [`handle_update_variable`] answers with the form again.
+struct EditVarForm<'a> {
+    key: &'a str,
+    var: &'a KnownVar,
+    /// The stored or submitted value, in the page unless
+    /// [`Self::withholds_value`].
+    value: &'a str,
+    description: &'a str,
+    /// The Sensitive box: as stored, or as submitted. How Value is drawn is
+    /// [`Self::withholds_value`]'s to say, not this.
+    sensitive: bool,
+    /// Why the value was refused.
+    error: Option<&'a str>,
+}
+
+impl EditVarForm<'_> {
+    /// Whether Value is drawn masked and blank instead of holding `value`.
+    ///
+    /// A refused form comes back as it was sent, plus the sentence. All it may
+    /// leave out is a value SEC-060 keeps out of the page, because a
+    /// `type="password"` input masks the glyphs and not the bytes: any value of
+    /// a variable that is masked already, and one TYPED into a plain variable
+    /// that the same save makes sensitive. An empty value has nothing to hide,
+    /// so a plain variable's cleared field comes back cleared, whatever the
+    /// Sensitive box says; drawn as withheld, it would turn the clear into
+    /// "keep the stored value".
+    fn withholds_value(&self) -> bool {
+        self.var.is_masked(self.key) || (self.sensitive && !self.value.is_empty())
+    }
+}
+
+/// The hidden field by which the Edit variable form says that it drew Value
+/// blank without that being the value it stands for: a value is withheld
+/// ([`EditVarForm::withholds_value`]), or none is stored. Value sent back empty
+/// then means it was not touched. [`handle_update_variable`] reads it by
+/// presence.
+const BLANK_VALUE_KEEPS: &str = "value_blank_keeps";
+
+/// The Edit variable form, inside the modal [`handle_edit_variable_form`]
+/// answers with, and in place of itself when [`handle_update_variable`]
+/// refuses the value (as [`create_variable_form`] does for a create).
+fn edit_variable_form(form: &EditVarForm<'_>) -> Markup {
+    let key = form.key;
+    let var = form.var;
+    let is_set = !var.stored_value().is_empty();
+    let withheld = form.withholds_value();
+    let blank_keeps = withheld || var.stored.is_none();
+    let key_hint = var.declared.is_some() && !form.description.is_empty();
+    let warning = var.warning();
+    let default_note = var
+        .declared
+        .as_ref()
+        .and_then(|declared| default_note(&declared.default, declared.auto_generate));
     // A key the storage rule requires cannot be unflagged; show the control as
     // set-and-locked rather than offering a change that would be refused.
-    let required_sensitive = crate::config_vars::is_sensitive_for_storage(&key);
-    // Mask on the EFFECTIVE flag, not the stored one. A legacy row an older
-    // build stored unflagged for a required key — the row
-    // `repair_sensitive_flags` exists for, still unrepaired on a deployment
-    // that has not rebooted, which on Cloudflare means no `/_deploy/init`
-    // since the upgrade — would otherwise render its secret in a plain text
-    // input under a hint saying the variable is always sensitive.
-    //
-    // Spelled as `is_sensitive_key` rather than re-derived, because
-    // `handle_update_variable` has to ask the SAME question to read this
-    // widget's answer back, and the tables on the page behind the modal ask it
-    // too. One predicate, one union.
-    let show_sensitive = ops::is_sensitive_key(&key, i64::from(sensitive));
+    let required_sensitive = crate::config_vars::is_sensitive_for_storage(key);
     // Presence only, never the content: enough for the placeholder to tell a
     // configured secret from an unset one without publishing either.
-    let masked_placeholder = if value.is_empty() {
-        "Not configured".to_string()
-    } else {
+    let masked_placeholder = if is_set {
         format!("{} (set)", ops::MASKED_VALUE)
+    } else {
+        "Not configured".to_string()
     };
-
-    let markup = components::modal(
-        EDIT_MODAL_ID,
-        "Edit variable",
-        html! {
-            form hx-put={"/b/admin/variables/" (url_path_encode(&key))} hx-target="#content" {
-                div .form-group {
-                    label .form-label for="edit-key" { "Key" }
-                    // Read-only, not disabled: it stays focusable and
-                    // readable (a disabled field is skipped by the keyboard
-                    // and drawn below text contrast). It has no `name`, so it
-                    // is never posted; the key is the URL's.
-                    input .form-input #edit-key type="text" value=(key) readonly;
+    let value_describedby = match (default_note.is_some(), form.error.is_some()) {
+        (true, true) => Some("edit-value-default edit-value-error"),
+        (true, false) => Some("edit-value-default"),
+        (false, true) => Some("edit-value-error"),
+        (false, false) => None,
+    };
+    html! {
+        form #edit-var-form hx-put={"/b/admin/variables/" (url_path_encode(key))} hx-target="#content" {
+            div .form-group {
+                label .form-label for="edit-key" { "Key" }
+                // Read-only, not disabled: it stays focusable and
+                // readable (a disabled field is skipped by the keyboard
+                // and drawn below text contrast). It has no `name`, so it
+                // is never posted; the key is the URL's.
+                input .form-input #edit-key type="text" value=(key) readonly
+                    aria-describedby=[key_hint.then_some("edit-key-hint")];
+                // A declared variable is described by its declaration
+                // ([`KnownVar::description`]), so there is nothing to edit.
+                @if key_hint {
+                    p .form-hint #edit-key-hint { (form.description) }
                 }
-                div .form-group {
-                    label .form-label for="edit-value" { "Value" }
-                    @if show_sensitive {
-                        // SEC-060: the stored secret must not reach the DOM.
-                        // This rendered `value=(value)` inside the password
-                        // input, which is the pattern
-                        // `ui::settings_form::render_field` refuses and says
-                        // why: `type="password"` masks the glyphs, not the
-                        // bytes, so the secret was plain in page source, in
-                        // devtools and in the response body — one `hx-get` away
-                        // from tables that all mask it.
-                        //
-                        // Blank instead, with the placeholder carrying the only
-                        // thing an operator needs that the value itself was
-                        // carrying: whether one is set. `handle_update_variable`
-                        // reads an empty masked field back as "not supplied", so
-                        // saving the form without retyping the secret keeps it
-                        // and lands the rest of the edit, and typing a new one
-                        // still rotates it. The reveal toggle stays: it now
-                        // shows what the operator is TYPING, exactly as it does
-                        // on the shared settings form, which renders this same
-                        // blank-field-plus-eye pair.
-                        div .value-reveal-wrapper {
-                            input .form-input #edit-value
-                                type="password"
-                                name="value"
-                                value=""
-                                placeholder=(masked_placeholder);
-                            (components::reveal_toggle("edit-value", "Show value"))
-                        }
+            }
+            div .form-group {
+                label .form-label for="edit-value" { "Value" }
+                @if blank_keeps {
+                    input type="hidden" name=(BLANK_VALUE_KEEPS) value="1";
+                }
+                @if withheld {
+                    // The placeholder says whether a value is stored.
+                    (components::SecretInput {
+                        id: "edit-value",
+                        name: "value",
+                        placeholder: &masked_placeholder,
+                        reveal_label: "Show value",
+                        describedby: value_describedby,
+                        required: false,
+                        invalid: form.error.is_some(),
+                    }.render())
+                    @if is_set {
                         p .form-hint {
                             "Leave blank to keep the stored value. Typing a new one replaces it."
                         }
-                    } @else {
-                        input .form-input type="text" #edit-value name="value" value=(value);
                     }
+                } @else {
+                    input .form-input type="text" #edit-value name="value" value=(form.value)
+                        aria-invalid=[form.error.map(|_| "true")]
+                        aria-describedby=[value_describedby]
+                        autofocus[form.error.is_some()];
                 }
+                @if let Some(note) = default_note {
+                    p .form-hint .cell-wrap #edit-value-default { (note) }
+                }
+                @if let Some(message) = form.error {
+                    p .form-error #edit-value-error role="alert" { (message) }
+                }
+            }
+            @if var.declared.is_none() {
                 div .form-group {
                     label .form-label for="edit-desc" { "Description" }
-                    input .form-input type="text" #edit-desc name="description" value=(description);
+                    input .form-input type="text" #edit-desc name="description" value=(form.description);
                 }
-                div .form-group {
-                    label .form-checkbox {
-                        // A hidden field carries the answer and the checkbox
-                        // overrides it, exactly as the Add variable modal does:
-                        // `parse_form_body` keeps the LAST value for a repeated
-                        // key, so `sensitive` is always posted and the handler
-                        // never has to guess whether the field was on the form.
-                        //
-                        // A DISABLED checkbox is not serialized — not by
-                        // `FormData`, not by htmx's `shouldInclude` — so for a
-                        // required key the hidden field must already say `1`.
-                        // It said `0` here, under a separate presence marker,
-                        // which made every required-sensitive variable
-                        // uneditable: the form posted "not sensitive", the ops
-                        // guard refused the unflag, and the admin's value or
-                        // description edit was dropped with a 400. That hit
-                        // `..._OAUTH_GOOGLE_CLIENT_SECRET`,
-                        // `..._BOOTSTRAP_ADMIN_PASSWORD` and
-                        // `WAFER_RUN__AUTH__JWT_SECRET` — the last of which is
-                        // deliberately left rotatable by
-                        // `reject_runtime_owned_key`.
-                        @if required_sensitive {
-                            input type="hidden" name="sensitive" value="1";
-                            input type="checkbox" name="sensitive" value="1" checked disabled;
-                        } @else {
-                            input type="hidden" name="sensitive" value="0";
-                            @if show_sensitive {
-                                input type="checkbox" name="sensitive" value="1" checked;
-                            } @else {
-                                input type="checkbox" name="sensitive" value="1";
-                            }
-                        }
-                        span { "Sensitive — mask this value in listings and keep it out of exports" }
-                    }
-                    @if required_sensitive {
-                        p .form-hint {
-                            "This variable is always sensitive: its declaration, or its \
-                             _SECRET/_KEY name, requires it."
-                        }
-                    }
-                }
-                @if !warning.is_empty() {
-                    div .var-warning-banner {
-                        (ui::icons::triangle_alert()) (warning)
-                    }
-                }
-                (components::modal_footer(html! {
-                    (components::modal_cancel())
-                    (components::Action::primary("Save", components::ActionTarget::Submit { form: None }).render())
-                }))
             }
-        },
-    );
-
-    ui::html_response_opening_modal(markup, EDIT_MODAL_ID)
+            div .form-group {
+                label .form-checkbox {
+                    // A hidden field carries the answer and the checkbox
+                    // overrides it, exactly as the Add variable modal does:
+                    // `parse_form_body` keeps the LAST value for a repeated
+                    // key, so `sensitive` is always posted and the handler
+                    // never has to guess whether the field was on the form.
+                    //
+                    // A DISABLED checkbox is not serialized — not by
+                    // `FormData`, not by htmx's `shouldInclude` — so for a
+                    // required key the hidden field must already say `1`;
+                    // a `0` there would post an unflag the ops guard refuses,
+                    // and drop the rest of the edit with it.
+                    @if required_sensitive {
+                        input type="hidden" name="sensitive" value="1";
+                        input type="checkbox" name="sensitive" value="1" checked disabled;
+                    } @else {
+                        input type="hidden" name="sensitive" value="0";
+                        input type="checkbox" name="sensitive" value="1" checked[form.sensitive];
+                    }
+                    span { "Sensitive — mask this value in listings and keep it out of exports" }
+                }
+                @if required_sensitive {
+                    p .form-hint {
+                        "This variable is always sensitive: its declaration, or its \
+                         _SECRET/_KEY name, requires it."
+                    }
+                }
+            }
+            @if !warning.is_empty() {
+                div .var-warning-banner {
+                    (ui::icons::triangle_alert()) (warning)
+                }
+            }
+            (components::modal_footer(html! {
+                (components::modal_cancel())
+                (components::Action::primary("Save", components::ActionTarget::Submit { form: None }).render())
+            }))
+        }
+    }
 }
 
 /// The Add variable modal's element id: its trigger's `data-modal-target`,
@@ -1191,54 +1342,86 @@ pub async fn handle_update_variable(
     };
     let body = parse_form_body(&bytes);
 
-    // What `handle_edit_variable_form` rendered for this key: a masked field is
-    // rendered BLANK (SEC-060), so an empty `value` coming back from it is the
-    // browser saying "I did not touch this", not "clear it". Dropping the field
-    // is how that reaches `ops::update_variable` as the absence it is —
-    // otherwise the sensitive-empty guard refuses the request and the admin's
-    // description or flag edit dies with a 400, which is the same shape as the
-    // `disabled`-checkbox bug: a form posting something the server cannot read
-    // as "leave this alone".
-    //
-    // The stored flag is READ rather than derived from the key, because
-    // `show_sensitive` is the `is_sensitive_key` union and an ad hoc row an
-    // operator flagged sensitive is masked by it while the key alone says
-    // nothing. Reading the widget back off a narrower rule than the one that
-    // rendered it is exactly how the two drift.
-    //
     // Through `crud::db_error_internal` rather than `err_internal`, for the
     // reason `ops::stored_sensitive_flag`'s sibling read gives: this read names
     // its own table, so a `NotFound` really is a 500 — but a WRAP refusal is a
     // 403 and a quota a 429, and flattening those into "Internal server error"
     // is the drift `tests/error_door.rs` exists to stop.
-    let stored_flag = match variables::get_by_key(ctx, var_key).await {
-        Ok(Some(row)) => i64::from(row.sensitive),
-        Ok(None) => 0,
-        Err(e) => return crate::blocks::crud::db_error_internal(e, "Database error"),
+    let var = match KnownVar::load(ctx, var_key).await {
+        Ok(var) => var,
+        Err(e) => return crud::db_error_internal(e, "Database error"),
     };
-    let field_was_masked = ops::is_sensitive_key(var_key, stored_flag);
 
-    // Sensitive-empty guard, the masked-round-trip refusal, URL/SSRF validation
-    // (the SSR path previously had none), audit-log write, and the upsert live
-    // in the shared ops layer. A literal `MASKED_VALUE` is deliberately NOT
-    // dropped here: this form never renders it, so one arriving was typed, and
-    // the operator gets the same refusal the JSON API gives rather than a
-    // silent no-op reported as a save.
+    let value = body.get("value").map(|s| s.as_str());
+    let description = body.get("description").map(|s| s.as_str());
+    // Present whenever the surface offers the control — the edit modal always
+    // posts it, hidden field plus checkbox. Absent means the caller is not
+    // editing the flag, and the stored one is left alone.
+    let sensitive = body
+        .get("sensitive")
+        .map(|value| crate::config_vars::is_truthy(value));
+    let sensitive_as_submitted = sensitive.unwrap_or_else(|| var.is_masked(var_key));
+
+    // Whether an empty `value` means "leave the value alone" rather than
+    // "store nothing". Leaving it alone reaches `ops::update_variable` as an
+    // absent value: a stored variable keeps its value and lands the rest of
+    // the edit, and one with nothing stored is refused for want of a value.
+    //
+    // The edit form says so itself, with [`BLANK_VALUE_KEEPS`]: only the form
+    // knows how it drew the field, and the Sensitive box can be toggled after
+    // that. A cleared plain field is redrawn without it, so a refused clear
+    // stays a clear when it is sent again. The field is the client's to send,
+    // and honouring it is safe: all it can do is stop this request from writing
+    // an empty value.
+    //
+    // Without it, the variable as it stands decides, never the submitted flag:
+    //   * masked (the stored flag, or the key itself): left alone. Its reader
+    //     never saw the value, so empty is not a request to clear it.
+    //   * stored and not masked: an explicit clear, stored as empty.
+    //   * nothing stored: left alone, so refused, when the key itself is
+    //     masked; otherwise a row holding the empty value is created.
+    // `ops::update_variable` refuses the last two when the same request makes
+    // the variable sensitive.
+    let stored_flag = var
+        .stored
+        .as_ref()
+        .map_or(0, |row| i64::from(row.sensitive));
+    let blank_keeps =
+        body.contains_key(BLANK_VALUE_KEEPS) || ops::is_sensitive_key(var_key, stored_flag);
+
+    // Sensitive-empty guard, the masked-round-trip refusal, URL/SSRF
+    // validation, audit-log write, and the upsert live in the shared ops
+    // layer. A literal `MASKED_VALUE` is deliberately NOT dropped here: this
+    // form never renders it, so one arriving was typed, and the operator gets
+    // the same refusal the JSON API gives rather than a silent no-op reported
+    // as a save.
     let update = ops::VariableUpdate {
-        value: body
-            .get("value")
-            .map(|s| s.as_str())
-            .filter(|value| !(field_was_masked && value.is_empty())),
-        description: body.get("description").map(|s| s.as_str()),
-        // Present whenever the surface offers the control — the edit modal
-        // always posts it, hidden field plus checkbox. Absent means the caller
-        // is not editing the flag, and the stored one is left alone.
-        sensitive: body
-            .get("sensitive")
-            .map(|value| crate::config_vars::is_truthy(value)),
+        value: value.filter(|value| !(blank_keeps && value.is_empty())),
+        description,
+        sensitive,
     };
-    if let Err(out) = ops::update_variable(ctx, msg, var_key, update).await {
-        return out;
+    if let Err(refusal) = ops::update_variable(ctx, msg, var_key, update).await {
+        // From the modal, a refused value is the form again with the sentence
+        // under Value, otherwise as it was sent but for a value it must
+        // withhold ([`EditVarForm::withholds_value`]). Anything else gets the
+        // status the JSON API answers.
+        return match refusal.field_error() {
+            Some((ops::VariableField::Value, message)) if ui::is_htmx(msg) => {
+                let form = edit_variable_form(&EditVarForm {
+                    key: var_key,
+                    var: &var,
+                    value: value.unwrap_or_default(),
+                    description: description.unwrap_or_else(|| var.description()),
+                    sensitive: sensitive_as_submitted,
+                    error: Some(&message),
+                });
+                crate::http::ResponseBuilder::new()
+                    .set_header("HX-Retarget", "#edit-var-form")
+                    .set_header("HX-Reswap", "outerHTML")
+                    .body(form.into_string().into_bytes(), "text/html; charset=utf-8")
+            }
+            _ => refusal.into_response(),
+        };
     }
 
     super::settings::settings_page_closing_modal(
@@ -1426,7 +1609,7 @@ mod tests {
     /// `FormData`, not by htmx's `shouldInclude`), and an unchecked checkbox
     /// posts nothing. A hidden field with the same `name` is what carries the
     /// answer in either case — the pattern both variable modals use.
-    fn serialize_form(html: &str) -> std::collections::HashMap<String, String> {
+    pub(super) fn serialize_form(html: &str) -> std::collections::HashMap<String, String> {
         let mut out = std::collections::HashMap::new();
         for tag in html.split("<input").skip(1) {
             let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
@@ -1451,7 +1634,7 @@ mod tests {
         out
     }
 
-    fn urlencode_form(fields: &std::collections::HashMap<String, String>) -> Vec<u8> {
+    pub(super) fn urlencode_form(fields: &std::collections::HashMap<String, String>) -> Vec<u8> {
         fields
             .iter()
             .map(|(k, v)| {
@@ -1654,7 +1837,7 @@ mod tests {
         // Through the real admin surface, which is what stamps the pin.
         let msg = admin_msg("update", "/admin/settings");
         assert!(
-            ops::create_variable(&ctx, &msg, key, "AdminChoice", None, None, false)
+            ops::create_variable(&ctx, &msg, key, "AdminChoice", None, None, Some(false))
                 .await
                 .is_ok(),
             "the fixture's admin create must land"
@@ -1827,7 +2010,6 @@ mod tests {
             auto_generate: false,
             description: "App name",
             warning: "",
-            show_default: false,
             deletable: false,
             declared: false,
             pin: None,
@@ -1851,7 +2033,6 @@ mod tests {
             auto_generate: false,
             description: "d",
             warning: "",
-            show_default: false,
             deletable,
             declared: false,
             pin: None,
@@ -2245,7 +2426,7 @@ mod tests {
         }
         let msg = admin_msg("update", "/admin/settings");
         assert!(
-            ops::create_variable(&ctx, &msg, ADMIN_EDITED, "false", None, None, false)
+            ops::create_variable(&ctx, &msg, ADMIN_EDITED, "false", None, None, Some(false))
                 .await
                 .is_ok(),
             "the fixture's admin create must land"
@@ -2586,7 +2767,6 @@ mod tests {
             auto_generate: false,
             description: "",
             warning: "",
-            show_default: true,
             deletable: false,
             declared: true,
             pin: None,
@@ -2614,7 +2794,7 @@ mod tests {
         ctx.set_config(variables::HAS_PROCESS_ENV_CONFIG_KEY, "1");
         let msg = admin_msg("update", "/admin/settings");
         assert!(
-            ops::create_variable(&ctx, &msg, ADMIN_EDITED, "false", None, None, false)
+            ops::create_variable(&ctx, &msg, ADMIN_EDITED, "false", None, None, Some(false))
                 .await
                 .is_ok(),
             "the fixture's admin create must land"
@@ -2794,6 +2974,828 @@ mod tests {
 }
 
 #[cfg(test)]
+mod unset_variable_tests {
+    //! Declared variables with no stored row: every one the page lists can be
+    //! opened, saved and put back.
+
+    use wafer_core::clients::config;
+
+    use super::{
+        tests::{serialize_form, urlencode_form},
+        *,
+    };
+    use crate::{
+        blocks::{
+            admin::{
+                fixture_keys,
+                test_support::{browser_request, routed},
+            },
+            email::{
+                MAILGUN_API_KEY as SECRET, MAILGUN_DOMAIN as PLAIN,
+                RATE_LIMIT_WINDOW_SECS as WITH_DEFAULT,
+            },
+        },
+        config_vars::LOGO_URL_KEY as LOGO_URL,
+        test_support::{admin_msg, collect_or_panic, output_html, TestContext},
+    };
+
+    /// A fresh admin database under the declarations of every block this
+    /// build ships.
+    async fn full_ctx() -> TestContext {
+        let mut ctx = TestContext::with_admin().await;
+        for info in crate::blocks::all_block_infos() {
+            let name = info.name.clone();
+            ctx.register_block_info(&name, info);
+        }
+        ctx.running_as(crate::blocks::admin::ADMIN_BLOCK_ID)
+    }
+
+    /// `GET path` through the admin block's own dispatch.
+    async fn get(ctx: &TestContext, path: &str) -> (u16, String) {
+        let parts = browser_request(ctx, admin_msg("retrieve", path)).await;
+        (
+            parts.status,
+            String::from_utf8(parts.body).expect("UTF-8 body"),
+        )
+    }
+
+    async fn edit_form(ctx: &TestContext, key: &str) -> String {
+        let (status, html) = get(ctx, &format!("/b/admin/variables/{key}/edit")).await;
+        assert_eq!(status, 200, "{key}: {html}");
+        html
+    }
+
+    /// The edit form's own request: a `PUT` with `HX-Request` set.
+    async fn save(ctx: &TestContext, key: &str, body: &str) -> OutputStream {
+        let mut msg = admin_msg("update", &format!("/b/admin/variables/{key}"));
+        msg.set_meta("http.header.hx-request", "true");
+        handle_update_variable(
+            ctx,
+            &routed(msg),
+            InputStream::from_bytes(body.as_bytes().to_vec()),
+        )
+        .await
+    }
+
+    /// [`save`] with the fields of a form as the page drew it.
+    async fn send(
+        ctx: &TestContext,
+        key: &str,
+        fields: &std::collections::HashMap<String, String>,
+    ) -> OutputStream {
+        let body = String::from_utf8(urlencode_form(fields)).expect("utf-8");
+        save(ctx, key, &body).await
+    }
+
+    /// `key`'s stored value and masking flag.
+    async fn stored(ctx: &TestContext, key: &str) -> Option<(String, bool)> {
+        variables::get_by_key(ctx, key)
+            .await
+            .expect("read")
+            .map(|row| (row.value, row.sensitive))
+    }
+
+    /// `key`'s table row on the page.
+    async fn row(ctx: &TestContext, key: &str) -> String {
+        let (status, html) = get(ctx, VARIABLES_PATH).await;
+        assert_eq!(status, 200, "{html}");
+        let control = format!(r#"id="{}""#, edit_opener_id(key));
+        html.split("<tr")
+            .find(|row| row.contains(&control))
+            .unwrap_or_else(|| panic!("{key} has no row: {html}"))
+            .to_string()
+    }
+
+    /// The control the page draws and the handler behind it agree on which
+    /// variables exist: no edit URL in the page answers anything but a form.
+    #[tokio::test]
+    async fn every_edit_control_on_the_page_opens_a_form() {
+        let ctx = full_ctx().await;
+        // An unowned row too, so all three kinds of group are drawn.
+        ctx.store_variable(fixture_keys::LEGACY_THING, "v", false)
+            .await;
+
+        let (status, html) = get(&ctx, VARIABLES_PATH).await;
+        assert_eq!(status, 200, "{html}");
+        let urls: Vec<&str> = html
+            .split(r#"hx-get=""#)
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .filter(|url| url.starts_with("/b/admin/variables/") && url.ends_with("/edit"))
+            .collect();
+        let declared = ops::declared_vars(&ctx).len();
+        assert!(
+            declared > crate::config_vars::shared_config_vars().len(),
+            "blocks' own declarations too: {declared}"
+        );
+        assert_eq!(urls.len(), declared + 1, "one control per variable");
+
+        let mut refused = Vec::new();
+        for url in urls {
+            let (status, body) = get(&ctx, url).await;
+            if status != 200 || !body.contains(r#"id="edit-var-form""#) {
+                refused.push(format!("{status} {url}"));
+            }
+        }
+        assert!(refused.is_empty(), "{refused:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_declared_key_with_no_row_opens_a_form_built_from_its_declaration() {
+        let ctx = full_ctx().await;
+        let declared = ops::declared_vars(&ctx);
+        for key in [PLAIN, WITH_DEFAULT, SECRET, LOGO_URL] {
+            assert!(
+                variables::get_by_key(&ctx, key)
+                    .await
+                    .expect("read")
+                    .is_none(),
+                "{key} must have no stored row"
+            );
+            let html = edit_form(&ctx, key).await;
+            assert!(
+                html.contains(&format!(r#"value="{key}" readonly"#)),
+                "{html}"
+            );
+            let description = &declared[key].description;
+            assert!(!description.is_empty());
+            assert!(
+                html.contains(&html! { (description) }.into_string()),
+                "{key}: {html}"
+            );
+        }
+
+        let secret = edit_form(&ctx, SECRET).await;
+        assert!(
+            secret.contains(r#"type="password" name="value" value="""#),
+            "{secret}"
+        );
+        // A saved login filled in here would replace the secret on Save.
+        assert!(
+            secret.contains(r#"autocomplete="new-password""#),
+            "{secret}"
+        );
+        assert!(secret.contains("Not configured"), "{secret}");
+        assert!(!secret.contains("keep the stored value"), "{secret}");
+
+        // The default is what applies while the field is empty, in the words
+        // the table uses.
+        let with_default = edit_form(&ctx, WITH_DEFAULT).await;
+        let note = default_note(&declared[WITH_DEFAULT].default, false)
+            .expect("the key declares a default")
+            .into_string();
+        assert!(with_default.contains(&note), "{with_default}");
+        assert!(row(&ctx, WITH_DEFAULT).await.contains(&note));
+        assert!(
+            with_default.contains(r#"id="edit-value" type="text" name="value" value="""#),
+            "the default is not typed into the field: {with_default}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_neither_stored_nor_declared_has_no_edit_form() {
+        let ctx = full_ctx().await;
+        let (status, body) = get(
+            &ctx,
+            &format!("/b/admin/variables/{}/edit", fixture_keys::NOT_STORED_YET),
+        )
+        .await;
+        assert_eq!(status, 404, "{body}");
+    }
+
+    /// Setting a variable for the first time through the form: the config
+    /// read, the row and the form all have it, and deleting the override puts
+    /// the row back.
+    #[tokio::test]
+    async fn a_first_value_saved_through_the_form_is_read_shown_and_removable() {
+        let ctx = full_ctx().await;
+        assert!(row(&ctx, PLAIN).await.contains("(not set)"));
+
+        let page = output_html(save(&ctx, PLAIN, "value=mg.example.com&sensitive=0").await).await;
+        assert!(page.contains(r#"id="variables-content""#), "{page}");
+
+        assert_eq!(
+            config::get(&ctx, PLAIN).await.expect("config read"),
+            "mg.example.com"
+        );
+        let shown = row(&ctx, PLAIN).await;
+        assert!(
+            shown.contains(&components::breakable_id("mg.example.com").into_string()),
+            "{shown}"
+        );
+        assert!(!shown.contains("(not set)"), "{shown}");
+        assert!(shown.contains("hx-delete="), "{shown}");
+        assert!(edit_form(&ctx, PLAIN)
+            .await
+            .contains(r#"value="mg.example.com""#));
+
+        let msg = routed(admin_msg("delete", &format!("/b/admin/variables/{PLAIN}")));
+        output_html(handle_delete_variable(&ctx, &msg).await).await;
+        let back = row(&ctx, PLAIN).await;
+        assert!(
+            back.contains("(not set)") && !back.contains("hx-delete="),
+            "{back}"
+        );
+    }
+
+    /// A secret's first value is stored flagged and shown masked, and its
+    /// warning, which only the declaration holds, is still on the form.
+    #[tokio::test]
+    async fn a_first_secret_is_stored_sensitive_and_shown_masked() {
+        let ctx = full_ctx().await;
+        output_html(save(&ctx, SECRET, "value=key-typed&sensitive=1").await).await;
+        let stored = variables::get_by_key(&ctx, SECRET)
+            .await
+            .expect("read")
+            .expect("stored");
+        assert_eq!(stored.value, "key-typed");
+        assert!(stored.sensitive);
+        let shown = row(&ctx, SECRET).await;
+        assert!(
+            shown.contains("********") && !shown.contains("key-typed"),
+            "{shown}"
+        );
+        let form = edit_form(&ctx, SECRET).await;
+        assert!(!form.contains("key-typed"), "{form}");
+        assert!(form.contains("keep the stored value"), "{form}");
+    }
+
+    /// The declaration describes a declared variable whether or not a value
+    /// is stored for it, warning included.
+    #[tokio::test]
+    async fn a_declared_warning_is_on_the_form_before_and_after_a_save() {
+        let mut ctx = full_ctx().await;
+        // No block in this build declares a warning, so give one of the email
+        // block's variables one.
+        let mut info = crate::blocks::all_block_infos()
+            .into_iter()
+            .find(|info| info.config_keys.iter().any(|var| var.key == PLAIN))
+            .expect("the email block declares it");
+        for var in &mut info.config_keys {
+            if var.key == PLAIN {
+                var.warning = "Changes who mail comes from".to_string();
+            }
+        }
+        let name = info.name.clone();
+        ctx.register_block_info(&name, info);
+
+        assert!(edit_form(&ctx, PLAIN)
+            .await
+            .contains("Changes who mail comes from"));
+        output_html(save(&ctx, PLAIN, "value=mg.example.com&sensitive=0").await).await;
+        let form = edit_form(&ctx, PLAIN).await;
+        assert!(form.contains(r#"value="mg.example.com""#), "{form}");
+        assert!(form.contains("Changes who mail comes from"), "{form}");
+    }
+
+    /// A refused save comes back as the form, under Value, holding what was
+    /// typed; nothing is stored.
+    async fn assert_value_refused(ctx: &TestContext, key: &str, body: &str, typed: &str) -> String {
+        let buf = collect_or_panic(save(ctx, key, body).await).await;
+        let header = |name: &str| {
+            let name = format!("resp.header.{name}");
+            buf.meta
+                .iter()
+                .find(|m| m.key == name)
+                .map(|m| m.value.clone())
+        };
+        assert_eq!(
+            wafer_block::http_codec::resolve_status(&buf.meta, 200),
+            200,
+            "htmx 2 swaps only a 2xx"
+        );
+        assert_eq!(header("HX-Retarget").as_deref(), Some("#edit-var-form"));
+        assert_eq!(header("HX-Reswap").as_deref(), Some("outerHTML"));
+        assert_eq!(header("HX-Trigger"), None, "no toast, and the modal stays");
+        let html = String::from_utf8(buf.body).expect("utf-8");
+        assert!(html.starts_with(r#"<form id="edit-var-form""#), "{html}");
+        assert!(
+            html.contains(r#"id="edit-value-error" role="alert""#),
+            "{html}"
+        );
+        assert!(html.contains(r#"aria-invalid="true""#), "{html}");
+        assert!(
+            html.contains(&format!(r#"name="value" value="{typed}""#)),
+            "{html}"
+        );
+        assert!(
+            variables::get_by_key(ctx, key)
+                .await
+                .expect("read")
+                .is_none(),
+            "a refused save stores nothing"
+        );
+        html
+    }
+
+    #[tokio::test]
+    async fn a_refused_value_is_shown_in_the_form_with_what_was_typed() {
+        let ctx = full_ctx().await;
+        let html =
+            assert_value_refused(&ctx, LOGO_URL, "value=not-a-url&sensitive=0", "not-a-url").await;
+        assert!(
+            html.contains(">Not saved: invalid URL: relative URL without a base<"),
+            "the reason alone, beside the key's own field: {html}"
+        );
+        assert!(
+            !html.contains(r#"name="sensitive" value="1" checked"#),
+            "the box stays as it was submitted: {html}"
+        );
+    }
+
+    /// SEC-060: a refused secret is no more written back into the page than a
+    /// stored one. The field returns as it opened, with the reason under it.
+    #[tokio::test]
+    async fn a_refused_secret_is_not_in_the_response() {
+        let ctx = full_ctx().await;
+        const KEY: &str = fixture_keys::WEBHOOK_URL;
+        ctx.store_variable(KEY, "https://example.com/stored-token", true)
+            .await;
+        let buf =
+            collect_or_panic(save(&ctx, KEY, "value=typed-secret-token&sensitive=1").await).await;
+        let html = String::from_utf8(buf.body).expect("utf-8");
+        assert!(
+            html.contains(r#"id="edit-value-error" role="alert""#),
+            "{html}"
+        );
+        assert!(!html.contains("typed-secret-token"), "{html}");
+        assert!(!html.contains("stored-token"), "{html}");
+        assert!(
+            html.contains(r#"type="password" name="value" value="" placeholder="******** (set)""#),
+            "{html}"
+        );
+        assert_eq!(
+            variables::get_by_key(&ctx, KEY)
+                .await
+                .expect("read")
+                .expect("stored")
+                .value,
+            "https://example.com/stored-token"
+        );
+    }
+
+    /// SEC-060 goes by what is being submitted: a plain variable's value typed
+    /// with Sensitive ticked is a secret already, so the refusal draws the
+    /// masked field, blank, with the box still ticked. Sending that form back
+    /// as drawn keeps the stored value, as its hint says: the blank stands for
+    /// the value withheld, where a field that was sent empty comes back as the
+    /// clear it is (`clearing_a_shown_value_stores_it_empty`).
+    #[tokio::test]
+    async fn a_refused_value_submitted_as_sensitive_is_not_in_the_response() {
+        let ctx = full_ctx().await;
+        const KEY: &str = fixture_keys::WEBHOOK_URL;
+        const STORED: &str = "https://hooks.example/old";
+        ctx.store_variable(KEY, STORED, false).await;
+        assert!(
+            edit_form(&ctx, KEY)
+                .await
+                .contains(r#"type="text" name="value" value="https://hooks.example/old""#),
+            "the variable is not masked yet"
+        );
+
+        let refused = save(
+            &ctx,
+            KEY,
+            "value=http%3A%2F%2Fhooks.example%2FT0KEN&sensitive=0&sensitive=1",
+        )
+        .await;
+        let html = String::from_utf8(collect_or_panic(refused).await.body).expect("utf-8");
+        assert!(!html.contains("T0KEN"), "{html}");
+        assert!(
+            html.contains(r#"type="password" name="value" value="" placeholder="******** (set)""#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"type="checkbox" name="sensitive" value="1" checked"#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"id="edit-value-error" role="alert""#),
+            "{html}"
+        );
+        assert!(html.contains("keep the stored value"), "{html}");
+
+        output_html(send(&ctx, KEY, &serialize_form(&html)).await).await;
+        let row = variables::get_by_key(&ctx, KEY)
+            .await
+            .expect("read")
+            .expect("stored");
+        assert_eq!(row.value, STORED);
+        assert!(row.sensitive);
+    }
+
+    /// Unticking Sensitive on that masked, blank redraw still keeps the stored
+    /// value: how the field was drawn decides, not the box as it is now.
+    #[tokio::test]
+    async fn unticking_sensitive_on_a_masked_redraw_keeps_the_stored_value() {
+        let ctx = full_ctx().await;
+        const KEY: &str = fixture_keys::WEBHOOK_URL;
+        const STORED: &str = "https://hooks.example/old";
+        ctx.store_variable(KEY, STORED, false).await;
+
+        let mut fields = serialize_form(&edit_form(&ctx, KEY).await);
+        fields.insert("value".to_string(), "http://x".to_string());
+        fields.insert("sensitive".to_string(), "1".to_string());
+        let html = output_html(send(&ctx, KEY, &fields).await).await;
+        assert!(html.contains(r#"id="edit-value-error""#), "{html}");
+        assert!(html.contains("keep the stored value"), "{html}");
+
+        let mut fields = serialize_form(&html);
+        assert_eq!(fields["value"], "");
+        fields.insert("sensitive".to_string(), "0".to_string());
+        let page = output_html(send(&ctx, KEY, &fields).await).await;
+        assert!(page.contains(r#"id="variables-content""#), "{page}");
+        assert_eq!(stored(&ctx, KEY).await, Some((STORED.to_string(), false)));
+    }
+
+    /// Clearing a field that showed its value is a clear. With Sensitive
+    /// ticked in the same save it is refused, since it would leave a secret
+    /// holding nothing, and it is still a clear in the form that comes back:
+    /// refused again as it is, stored once Sensitive is unticked, and replaced
+    /// by a typed value.
+    #[tokio::test]
+    async fn clearing_a_shown_value_stores_it_empty() {
+        let ctx = full_ctx().await;
+        const KEY: &str = fixture_keys::SITE_MOTTO;
+        ctx.store_variable(KEY, "foo", false).await;
+        let mut sent = serialize_form(&edit_form(&ctx, KEY).await);
+        assert_eq!(sent["value"], "foo");
+        sent.insert("value".to_string(), String::new());
+        sent.insert("sensitive".to_string(), "1".to_string());
+        for _ in 0..2 {
+            let html = output_html(send(&ctx, KEY, &sent).await).await;
+            assert!(
+                html.contains("A sensitive variable cannot be empty"),
+                "{html}"
+            );
+            assert!(!html.contains("keep the stored value"), "{html}");
+            assert!(!html.contains("(set)"), "{html}");
+            assert_eq!(serialize_form(&html), sent, "the form as it was sent");
+            assert_eq!(stored(&ctx, KEY).await, Some(("foo".to_string(), false)));
+        }
+
+        for (field, typed, now) in [
+            ("sensitive", "0", (String::new(), false)),
+            ("value", "bar", ("bar".to_string(), true)),
+        ] {
+            let ctx = full_ctx().await;
+            ctx.store_variable(KEY, "foo", false).await;
+            let mut fields = sent.clone();
+            fields.insert(field.to_string(), typed.to_string());
+            output_html(send(&ctx, KEY, &fields).await).await;
+            assert_eq!(stored(&ctx, KEY).await, Some(now));
+        }
+    }
+
+    /// The marker, the placeholder and the hint are drawn together, and only
+    /// when the form withholds a value.
+    #[tokio::test]
+    async fn a_refused_form_says_blank_keeps_only_when_it_withholds_a_value() {
+        const KEY: &str = fixture_keys::WEBHOOK_URL;
+        const STORED: &str = "https://hooks.example/old";
+        for (stored_flag, value, withheld) in [
+            (false, "", false),
+            (false, "http://x", true),
+            (true, "http://x", true),
+        ] {
+            let ctx = full_ctx().await;
+            ctx.store_variable(KEY, STORED, stored_flag).await;
+            let mut fields = serialize_form(&edit_form(&ctx, KEY).await);
+            fields.insert("value".to_string(), value.to_string());
+            fields.insert("sensitive".to_string(), "1".to_string());
+            let html = output_html(send(&ctx, KEY, &fields).await).await;
+            let case = format!("stored {stored_flag}, sent {value:?}: {html}");
+            assert!(html.contains(r#"id="edit-value-error""#), "{case}");
+            assert_eq!(html.contains(BLANK_VALUE_KEEPS), withheld, "{case}");
+            assert_eq!(
+                html.contains(r#"placeholder="******** (set)""#),
+                withheld,
+                "{case}"
+            );
+            assert_eq!(html.contains("keep the stored value"), withheld, "{case}");
+            assert_eq!(
+                html.contains(r#"type="text" name="value" value="""#),
+                !withheld,
+                "{case}"
+            );
+            assert!(
+                html.contains(r#"type="checkbox" name="sensitive" value="1" checked"#),
+                "{case}"
+            );
+        }
+    }
+
+    /// A variable holding nothing cannot be marked sensitive without a value,
+    /// from the form or the API, however often the refused form is sent back.
+    /// One that is sensitive and empty already can still be edited.
+    #[tokio::test]
+    async fn an_empty_variable_cannot_be_marked_sensitive() {
+        let ctx = full_ctx().await;
+        const KEY: &str = fixture_keys::SITE_MOTTO;
+        ctx.store_variable(KEY, "", false).await;
+        let mut fields = serialize_form(&edit_form(&ctx, KEY).await);
+        fields.insert("sensitive".to_string(), "1".to_string());
+        for _ in 0..2 {
+            let html = output_html(send(&ctx, KEY, &fields).await).await;
+            assert!(
+                html.contains("A sensitive variable cannot be empty"),
+                "{html}"
+            );
+            fields = serialize_form(&html);
+        }
+        let api = |key: &str, body: serde_json::Value| {
+            let msg = routed(admin_msg("update", &format!("/b/admin/api/settings/{key}")));
+            let ctx = &ctx;
+            async move {
+                let input = InputStream::from_bytes(body.to_string().into_bytes());
+                let out = crate::blocks::admin::settings::handle_set(ctx, &msg, input).await;
+                crate::test_support::output_http_status(out).await
+            }
+        };
+        assert_eq!(
+            api(KEY, serde_json::json!({ "sensitive": true })).await,
+            400
+        );
+        assert_eq!(stored(&ctx, KEY).await, Some((String::new(), false)));
+
+        // An undeclared key is created sensitive unless told otherwise.
+        const NEW: &str = fixture_keys::NOT_STORED_YET;
+        assert_eq!(api(NEW, serde_json::json!({ "value": "" })).await, 400);
+        assert_eq!(stored(&ctx, NEW).await, None);
+
+        const EMPTY: &str = fixture_keys::MY_SERVICE_TOKEN;
+        ctx.store_variable(EMPTY, "", true).await;
+        let mut fields = serialize_form(&edit_form(&ctx, EMPTY).await);
+        fields.insert("description".to_string(), "after".to_string());
+        output_html(send(&ctx, EMPTY, &fields).await).await;
+        let row = variables::get_by_key(&ctx, EMPTY)
+            .await
+            .expect("read")
+            .expect("stored");
+        assert_eq!(
+            (row.value.as_str(), row.sensitive, row.description.as_str()),
+            ("", true, "after")
+        );
+    }
+
+    /// A sensitive variable holding nothing reads "(not set)" in the owned and
+    /// the unowned table; one holding a value is masked in both.
+    #[tokio::test]
+    async fn an_empty_sensitive_value_is_listed_as_not_set() {
+        let ctx = full_ctx().await;
+        const UNOWNED: &str = fixture_keys::MY_SERVICE_TOKEN;
+        for key in [SECRET, UNOWNED] {
+            ctx.store_variable(key, "", true).await;
+            let empty = row(&ctx, key).await;
+            assert!(empty.contains("(not set)"), "{key}: {empty}");
+            assert!(!empty.contains("********"), "{key}: {empty}");
+        }
+        let ctx = full_ctx().await;
+        for key in [SECRET, UNOWNED] {
+            ctx.store_variable(key, "key-stored", true).await;
+            let set = row(&ctx, key).await;
+            assert!(set.contains("********"), "{key}: {set}");
+            assert!(!set.contains("(not set)"), "{key}: {set}");
+            assert!(!set.contains("key-stored"), "{key}: {set}");
+        }
+    }
+
+    /// What an empty value means from a caller that is not the edit form: the
+    /// variable as it stands decides, whatever flag is sent with it.
+    #[tokio::test]
+    async fn a_blank_value_without_the_forms_marker_goes_by_the_stored_variable() {
+        const KEY: &str = fixture_keys::SITE_MOTTO;
+        for (flag, sent) in [
+            ("", None),
+            ("&sensitive=0", Some(false)),
+            ("&sensitive=1", Some(true)),
+        ] {
+            let body = format!("value={flag}");
+            let ctx = full_ctx().await;
+
+            // Masked by its stored flag: the value is kept.
+            ctx.store_variable(KEY, "kept", true).await;
+            output_html(save(&ctx, KEY, &body).await).await;
+            assert_eq!(
+                stored(&ctx, KEY).await,
+                Some(("kept".to_string(), sent.unwrap_or(true))),
+                "{body}"
+            );
+
+            // Not masked: the empty value is stored, unless the request makes
+            // the variable sensitive.
+            const OTHER: &str = fixture_keys::WEBHOOK_URL;
+            ctx.store_variable(OTHER, "https://hooks.example/old", false)
+                .await;
+            output_html(save(&ctx, OTHER, &body).await).await;
+            let expected = if sent == Some(true) {
+                ("https://hooks.example/old".to_string(), false)
+            } else {
+                (String::new(), false)
+            };
+            assert_eq!(stored(&ctx, OTHER).await, Some(expected), "{body}");
+
+            // Nothing stored: a plain key gets an empty row, by the same
+            // rule; a secret's is refused for want of a value.
+            output_html(save(&ctx, PLAIN, &body).await).await;
+            assert_eq!(
+                stored(&ctx, PLAIN).await,
+                (sent != Some(true)).then(|| (String::new(), false)),
+                "{body}"
+            );
+            let refused = output_html(save(&ctx, SECRET, &body).await).await;
+            assert!(refused.contains(r#"id="edit-value-error""#), "{refused}");
+            assert_eq!(stored(&ctx, SECRET).await, None, "{body}");
+        }
+    }
+
+    /// The edit form of a variable with nothing stored, saved untouched, asks
+    /// for a value: an empty row would mark the key as edited by an admin and
+    /// change nothing.
+    #[tokio::test]
+    async fn saving_an_unset_variable_blank_asks_for_a_value() {
+        let ctx = full_ctx().await;
+        for key in [PLAIN, SECRET] {
+            let fields = serialize_form(&edit_form(&ctx, key).await);
+            let body = String::from_utf8(urlencode_form(&fields)).expect("utf-8");
+            assert_value_refused(&ctx, key, &body, "").await;
+        }
+    }
+
+    /// A variable declared as a URL is held to the URL rule on every route
+    /// that writes it, although its key does not end in `_URL`.
+    #[tokio::test]
+    async fn a_declared_url_is_validated_whatever_its_key_is_called() {
+        use crate::blocks::{admin::settings, auth_ui::OAUTH_REDIRECT_URI_KEY as KEY};
+        let json = |body: serde_json::Value| InputStream::from_bytes(body.to_string().into_bytes());
+        let create = || {
+            let mut msg = admin_msg("create", "/b/admin/variables");
+            msg.set_meta("http.header.hx-request", "true");
+            msg
+        };
+        let api_key = || routed(admin_msg("update", &format!("/b/admin/api/settings/{KEY}")));
+        let api = || admin_msg("create", "/b/admin/api/settings");
+        let status = crate::test_support::output_http_status;
+
+        let ctx = full_ctx().await;
+        assert!(!KEY.ends_with("_URL") && ops::declared_vars(&ctx)[KEY].is_url());
+        for bad in ["not a url", "http://10.0.0.5/callback"] {
+            let typed = crate::util::urlencode(bad);
+            assert_value_refused(&ctx, KEY, &format!("value={typed}&sensitive=0"), bad).await;
+
+            let form = format!("key={KEY}&value={typed}&sensitive=0");
+            let out =
+                handle_create_variable(&ctx, &create(), InputStream::from_bytes(form.into_bytes()))
+                    .await;
+            let html = output_html(out).await;
+            assert!(html.contains(r#"id="var-value-error""#), "{html}");
+
+            let body = serde_json::json!({ "value": bad });
+            let out = settings::handle_set(&ctx, &api_key(), json(body)).await;
+            assert_eq!(status(out).await, 400, "{bad}");
+            let body = serde_json::json!({ "key": KEY, "value": bad });
+            let out = settings::handle_create(&ctx, &api(), json(body)).await;
+            assert_eq!(status(out).await, 400, "{bad}");
+            assert_eq!(stored(&ctx, KEY).await, None, "{bad}");
+        }
+
+        const GOOD: &str = "https://app.example.com/callback";
+        let good = crate::util::urlencode(GOOD);
+        output_html(save(&ctx, KEY, &format!("value={good}&sensitive=0")).await).await;
+        assert_eq!(stored(&ctx, KEY).await, Some((GOOD.to_string(), false)));
+
+        let ctx = full_ctx().await;
+        let form = format!("key={KEY}&value={good}&sensitive=0");
+        let out =
+            handle_create_variable(&ctx, &create(), InputStream::from_bytes(form.into_bytes()))
+                .await;
+        output_html(out).await;
+        assert_eq!(stored(&ctx, KEY).await, Some((GOOD.to_string(), false)));
+    }
+
+    /// A key nothing declares is still held to the URL rule by its `_URL`
+    /// suffix.
+    #[tokio::test]
+    async fn an_undeclared_url_key_is_validated_by_its_suffix() {
+        let ctx = full_ctx().await;
+        const KEY: &str = fixture_keys::WEBHOOK_URL;
+        assert!(!ops::declared_vars(&ctx).contains_key(KEY));
+        assert_value_refused(
+            &ctx,
+            KEY,
+            "value=http%3A%2F%2F10.0.0.5%2Fhook&sensitive=0",
+            "http://10.0.0.5/hook",
+        )
+        .await;
+        let mut msg = admin_msg("create", "/b/admin/variables");
+        msg.set_meta("http.header.hx-request", "true");
+        let form = format!("key={KEY}&value=http%3A%2F%2F10.0.0.5%2Fhook&sensitive=0");
+        let out =
+            handle_create_variable(&ctx, &msg, InputStream::from_bytes(form.into_bytes())).await;
+        let html = output_html(out).await;
+        assert!(html.contains(r#"id="var-value-error""#), "{html}");
+        assert_eq!(stored(&ctx, KEY).await, None);
+    }
+
+    /// The same refusal without htmx is the JSON API's 400.
+    #[tokio::test]
+    async fn a_refused_value_posted_without_htmx_is_a_400() {
+        let ctx = full_ctx().await;
+        let msg = routed(admin_msg(
+            "update",
+            &format!("/b/admin/variables/{LOGO_URL}"),
+        ));
+        let out = handle_update_variable(
+            &ctx,
+            &msg,
+            InputStream::from_bytes(b"value=not-a-url".to_vec()),
+        )
+        .await;
+        assert_eq!(crate::test_support::output_http_status(out).await, 400);
+    }
+
+    /// Follow `href`, a [`variables_search_href`] another page links to, and
+    /// check the page opens searched for it with a row for each of `keys`
+    /// among the matches.
+    #[cfg(any(feature = "block-llm", feature = "block-tickets"))]
+    async fn assert_search_link_lists(href: &str, keys: &[&str]) {
+        let (path, query) = href.split_once('?').expect("a searched link");
+        assert_eq!(path, VARIABLES_PATH);
+        let ctx = full_ctx().await;
+        let mut msg = admin_msg("retrieve", path);
+        for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            msg.set_meta(format!("req.query.{name}"), value.into_owned());
+        }
+        let search = msg.query(SEARCH_PARAM).to_string();
+        assert!(!search.is_empty(), "{href}");
+        let parts = browser_request(&ctx, msg).await;
+        let html = String::from_utf8(parts.body).expect("UTF-8 body");
+        assert!(
+            html.contains(&format!(
+                r#"aria-controls="variables-content" value="{search}""#
+            )),
+            "the search box holds the link's search: {html}"
+        );
+        for key in keys {
+            assert!(key.contains(&search), "{search} does not match {key}");
+            assert!(
+                html.contains(&format!(r#"id="{}""#, edit_opener_id(key))),
+                "{key} is not on the page"
+            );
+        }
+    }
+
+    #[cfg(any(feature = "block-llm", feature = "block-tickets"))]
+    fn edit_in_variables_href(html: &str) -> String {
+        html.split("<a ")
+            .find(|tag| tag.contains(">Edit in variables</a>"))
+            .and_then(|tag| tag.split(r#"href=""#).nth(1))
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_else(|| panic!("no Edit in variables link: {html}"))
+            .to_string()
+    }
+
+    #[cfg(feature = "block-llm")]
+    #[tokio::test]
+    async fn the_llm_settings_link_lists_the_two_defaults() {
+        let ctx = TestContext::with_llm().await;
+        let html = output_html(
+            crate::blocks::llm::pages::settings_page(
+                &ctx,
+                &admin_msg("retrieve", "/b/llm/settings"),
+            )
+            .await,
+        )
+        .await;
+        assert_search_link_lists(
+            &edit_in_variables_href(&html),
+            &[
+                crate::blocks::llm::DEFAULT_PROVIDER_VAR,
+                crate::blocks::llm::DEFAULT_MODEL_VAR,
+            ],
+        )
+        .await;
+    }
+
+    #[cfg(feature = "block-tickets")]
+    #[tokio::test]
+    async fn the_ticket_settings_link_lists_every_ticket_setting() {
+        let ctx = TestContext::with_tickets().await;
+        let html = output_html(
+            crate::blocks::tickets::pages::settings(
+                &ctx,
+                &admin_msg("retrieve", "/b/tickets/admin/settings"),
+            )
+            .await,
+        )
+        .await;
+        let vars = crate::blocks::tickets::config::config_vars();
+        let keys: Vec<&str> = vars.iter().map(|var| var.key.as_str()).collect();
+        assert_search_link_lists(&edit_in_variables_href(&html), &keys).await;
+    }
+}
+
+#[cfg(test)]
 mod create_form_tests {
     use wafer_run::InputStream;
 
@@ -2930,8 +3932,8 @@ mod create_form_tests {
 
     /// What a refused modal submit must come back as: a 2xx (htmx swaps
     /// nothing else) that replaces the form it was sent from, carrying the
-    /// sentence under Key as an alert the field points at, with what the
-    /// operator typed still in the fields. Returns the form's HTML.
+    /// sentence under Key as an alert the field points at, with the key the
+    /// operator typed still in the field. Returns the form's HTML.
     async fn assert_key_refused_in_place(out: OutputStream, sentence: &str, typed: &str) -> String {
         let buf = collect_or_panic(out).await;
         let header = |name: &str| {
@@ -3046,6 +4048,69 @@ mod create_form_tests {
             "{html}"
         );
         assert!(!html.contains("var-key-error"), "{html}");
+    }
+
+    /// SEC-060: a value sent with Sensitive on, or under a key that is itself
+    /// a secret's, is not in the refused form, whichever field was refused.
+    /// The field comes back masked and says to type it again.
+    #[tokio::test]
+    async fn a_refused_create_does_not_return_a_sensitive_value() {
+        let ctx = admin_ctx().await;
+        for body in [
+            "key=bad+key%21&value=http%3A%2F%2Fhooks.example%2FT0KEN&sensitive=0&sensitive=1",
+            "key=WAFER_RUN_SHARED__WEBHOOK_URL&value=http%3A%2F%2Fhooks.example%2FT0KEN&sensitive=1",
+            "key=bad+STRIPE_SECRET&value=T0KEN&sensitive=0",
+        ] {
+            let html = output_html(post_from_modal(&ctx, body).await).await;
+            assert!(html.contains(r#"class="form-error""#), "{body}: {html}");
+            assert!(!html.contains("T0KEN"), "{body}: {html}");
+            assert!(
+                html.contains(r#"id="var-value" type="password" name="value" value="""#),
+                "{body}: {html}"
+            );
+            assert!(
+                html.contains(r#"autocomplete="new-password""#),
+                "{body}: {html}"
+            );
+            assert!(html.contains("Type it again."), "{body}: {html}");
+            assert_eq!(
+                html.contains(r#"value="1" checked"#),
+                body.ends_with("sensitive=1"),
+                "{body}: {html}"
+            );
+        }
+    }
+
+    /// A taken key with a sensitive value comes back with the value gone, and
+    /// sending that form with a new key does not create an empty secret: it is
+    /// refused at Value.
+    #[tokio::test]
+    async fn a_refused_create_sent_again_without_its_value_is_refused_at_value() {
+        use super::tests::{serialize_form, urlencode_form};
+        use crate::blocks::admin::fixture_keys::{SITE_MOTTO, WEBHOOK_URL};
+        let ctx = admin_ctx().await;
+        ctx.store_variable(SITE_MOTTO, "taken", false).await;
+        let body = format!("key={SITE_MOTTO}&value=T0KEN&sensitive=0&sensitive=1");
+        let html = output_html(post_from_modal(&ctx, &body).await).await;
+        assert!(html.contains(r#"id="var-key-error""#), "{html}");
+        let value = html
+            .split("<input")
+            .find(|tag| tag.contains(r#"id="var-value""#))
+            .expect("the value field");
+        let tag = &value[..value.find('>').expect("a closed tag")];
+        assert!(tag.contains(" required"), "{tag}");
+
+        let mut fields = serialize_form(&html);
+        assert_eq!(fields["value"], "");
+        fields.insert("key".to_string(), WEBHOOK_URL.to_string());
+        let body = String::from_utf8(urlencode_form(&fields)).expect("utf-8");
+        let html = output_html(post_from_modal(&ctx, &body).await).await;
+        assert!(html.contains(r#"id="var-value-error""#), "{html}");
+        assert!(html.contains("cannot be empty: enter a value"), "{html}");
+        let row = variables::get_by_key(&ctx, WEBHOOK_URL)
+            .await
+            .expect("read");
+        assert!(row.is_none());
     }
 
     /// The same refusals reach a non-htmx post as the JSON API's statuses: a

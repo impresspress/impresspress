@@ -9,6 +9,9 @@ use super::repo;
 /// The block name the router gates.
 const BLOCK_NAME: &str = "impresspress/tickets";
 
+/// What every one of the block's keys starts with: the Variables page search
+/// that lists them.
+pub const KEY_PREFIX: &str = "IMPRESSPRESS__TICKETS__";
 pub const PUBLIC_ENABLED: &str = "IMPRESSPRESS__TICKETS__PUBLIC_SUBMISSIONS_ENABLED";
 pub const BACK_URL: &str = "IMPRESSPRESS__TICKETS__PUBLIC_BACK_URL";
 pub const SUPPORT_EMAIL: &str = "IMPRESSPRESS__TICKETS__SUPPORT_EMAIL";

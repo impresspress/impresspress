@@ -395,9 +395,11 @@ export function loadChromeDom({ clipboard } = {}) {
   });
   doc.body.appendChild(toastContainer);
 
-  const window = {
+  // The window is an event target of its own (`beforeunload`, `pageshow`),
+  // outside the document's tree.
+  const window = Object.assign(new StubNode(doc), {
     location: { reload() {} },
-  };
+  });
   const sandbox = {
     window,
     document: doc,
@@ -428,7 +430,7 @@ export function loadChromeDom({ clipboard } = {}) {
 
   return {
     doc,
-    // What chrome.js put on `window`: `impresspressConfirm`.
+    // What chrome.js put on `window`: `impresspressConfirm` and the like.
     window,
     body: doc.body,
     toastContainer,

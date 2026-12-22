@@ -501,7 +501,7 @@ async fn seed(path: &Path, variant: Variant) -> (String, HashMap<String, String>
     let now = impresspress_core::util::now_rfc3339();
     let now = now.as_str();
 
-    // Legal documents: the two 003 seeded, then drafts up to the size.
+    // Legal documents: archived versions up to the size.
     let have = count(&db, LEGAL_DOCUMENTS_TABLE).await;
     let docs: Vec<HashMap<String, Value>> = (have..LEGAL_DOCUMENTS)
         .map(|i| {

@@ -360,8 +360,8 @@ async fn groups_rows_dash_an_empty_description_and_mark_delete() {
     assert!(html.contains(r#"aria-label="Edit Consulting""#), "{html}");
 }
 
-/// A product that does not exist is the 404 page for a browser — not a 500,
-/// and not the error page inside the shell, which is for a read that failed.
+/// A record that does not exist is the 404 page for a browser, inside the
+/// admin shell with a way back to the dashboard — not a 500.
 #[tokio::test]
 async fn a_missing_product_is_the_404_page() {
     let ctx = ctx().await;
@@ -382,6 +382,10 @@ async fn a_missing_product_is_the_404_page() {
                 k.eq_ignore_ascii_case("content-type") && v.starts_with("text/html")
             }) && html.contains("404"),
             "{path}: the styled 404 page, not JSON: {html}"
+        );
+        assert!(
+            html.contains(r#"data-nav="admin""#) && html.contains("Back to the dashboard"),
+            "{path}: the 404 keeps the admin shell: {html}"
         );
     }
 }

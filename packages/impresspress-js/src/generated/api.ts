@@ -38,9 +38,10 @@ export interface paths {
                          */
                         args?: unknown[];
                         /**
-                         * @description One read-only statement: `SELECT`, `WITH`, `EXPLAIN` or a whitelisted
-                         *     `PRAGMA`. Anything else, more than one statement, or a statement that
-                         *     names a table holding credentials is refused.
+                         * @description One read-only statement of at most 100 KB (100,000 bytes): `SELECT`,
+                         *     `WITH`, an `EXPLAIN` of either, or a whitelisted `PRAGMA`. Anything
+                         *     else, more than one statement, or a statement that names a table
+                         *     holding credentials is refused.
                          */
                         query: string;
                     };
@@ -499,14 +500,15 @@ export interface paths {
                                 /** @description Variable name, e.g. `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL`. */
                                 key: string;
                                 /**
-                                 * @description Whether `value` is masked. True when the variable is flagged
-                                 *     sensitive, or the key is one this build knows to hold a secret: it ends in
-                                 *     `_SECRET` or `_KEY`, or its declaration is a password-typed or
-                                 *     auto-generated variable.
+                                 * @description Whether the variable is sensitive, so that a value it holds is masked.
+                                 *     True when the variable is flagged sensitive, or the key is one this
+                                 *     build knows to hold a secret: it ends in `_SECRET` or `_KEY`, or its
+                                 *     declaration is a password-typed or auto-generated variable.
                                  */
                                 sensitive: boolean;
                                 /**
-                                 * @description The stored value, or `"********"` when `sensitive` is true.
+                                 * @description The stored value. When `sensitive` is true, `"********"` instead, or
+                                 *     an empty string if nothing is stored in it.
                                  *
                                  *     Usually a string, but not always: on SQLite and D1 deployments a value
                                  *     that is a JSON object or array is answered as that JSON — a variable
@@ -3360,6 +3362,76 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/b/legalpages/api/documents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create document
+         * @description Saves the text as a new draft; `outcome` is `draft_saved` and the response is that draft. A draft holds a difference from the live text: when the published version already shows this text nothing is written, `outcome` is `unchanged` and the response is the published version, still with status 200.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        /** @description The Markdown body. */
+                        content: string;
+                        /**
+                         * @description Which document the text is for.
+                         * @enum {string}
+                         */
+                        doc_type: "terms" | "privacy";
+                        /** @description The heading of the public page. */
+                        title: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description Successful response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /**
+                             * @description The document's fields: its type, title, content, status and version,
+                             *     who created it, and its times.
+                             */
+                            data: {
+                                [key: string]: unknown;
+                            };
+                            /** @description The document's identifier. */
+                            id: string;
+                            /**
+                             * @description What a save did.
+                             *
+                             *     A draft holds a difference from the live text, so a save of the text
+                             *     already live leaves no draft.
+                             */
+                            outcome: "draft_saved" | "unchanged" | "draft_removed";
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/b/legalpages/api/documents/{id}": {
         parameters: {
             query?: never;
@@ -3375,7 +3447,7 @@ export interface paths {
         head?: never;
         /**
          * Update document
-         * @description Edits a draft in place. Published and archived versions are never changed: an edit to one is saved as a new draft of the same type, and the response is that draft.
+         * @description Edits a draft in place. Published and archived versions are never changed: an edit to one is saved as a new draft of the same type. The response is that draft and `outcome` is `draft_saved`. A draft holds a difference from the live text, so an edit that arrives at the text already published leaves none: a draft edited back to it is removed (`outcome` is `draft_removed`), an edit to any other version writes nothing (`unchanged`), and the response is the published version, still with status 200.
          */
         patch: {
             parameters: {
@@ -3402,7 +3474,26 @@ export interface paths {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": {
+                            /**
+                             * @description The document's fields: its type, title, content, status and version,
+                             *     who created it, and its times.
+                             */
+                            data: {
+                                [key: string]: unknown;
+                            };
+                            /** @description The document's identifier. */
+                            id: string;
+                            /**
+                             * @description What a save did.
+                             *
+                             *     A draft holds a difference from the live text, so a save of the text
+                             *     already live leaves no draft.
+                             */
+                            outcome: "draft_saved" | "unchanged" | "draft_removed";
+                        };
+                    };
                 };
             };
         };
@@ -3983,8 +4074,8 @@ export interface paths {
                                  */
                                 max_tokens_field: ("max_tokens" | "max_completion_tokens") | null;
                                 /**
-                                 * @description Explicit model list. Empty means the models are discovered from the
-                                 *     provider's `/v1/models`.
+                                 * @description The model ids this provider offers: as written by an admin, or as
+                                 *     stored by the last discovery run, which replaces the list.
                                  */
                                 models: string[];
                                 /** @description Unique provider name. This is the `backend_id` chat requests route on. */
@@ -4042,8 +4133,9 @@ export interface paths {
                          */
                         max_tokens_field?: ("max_tokens" | "max_completion_tokens") | null;
                         /**
-                         * @description Explicit model list. Omitted or empty means the models are discovered
-                         *     from the provider's `/v1/models`.
+                         * @description The model ids this provider offers. Omitted or empty means none until
+                         *     they are written here or a discovery run stores what the provider
+                         *     lists.
                          */
                         models?: string[] | null;
                         /** @description Unique provider name. Becomes the `backend_id` chat requests route on. */
@@ -4088,8 +4180,8 @@ export interface paths {
                              */
                             max_tokens_field: ("max_tokens" | "max_completion_tokens") | null;
                             /**
-                             * @description Explicit model list. Empty means the models are discovered from the
-                             *     provider's `/v1/models`.
+                             * @description The model ids this provider offers: as written by an admin, or as
+                             *     stored by the last discovery run, which replaces the list.
                              */
                             models: string[];
                             /** @description Unique provider name. This is the `backend_id` chat requests route on. */
@@ -4222,8 +4314,8 @@ export interface paths {
                              */
                             max_tokens_field: ("max_tokens" | "max_completion_tokens") | null;
                             /**
-                             * @description Explicit model list. Empty means the models are discovered from the
-                             *     provider's `/v1/models`.
+                             * @description The model ids this provider offers: as written by an admin, or as
+                             *     stored by the last discovery run, which replaces the list.
                              */
                             models: string[];
                             /** @description Unique provider name. This is the `backend_id` chat requests route on. */
@@ -4275,8 +4367,8 @@ export interface paths {
                     content: {
                         "application/json": {
                             /**
-                             * @description Model ids the provider reported — or its explicit list, when one is
-                             *     configured — now stored as the provider's `models`.
+                             * @description Model ids the provider reported, now stored as its `models` in place
+                             *     of whatever list it held.
                              */
                             models: string[];
                         };

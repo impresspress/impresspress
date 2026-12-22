@@ -317,8 +317,8 @@ pub struct AdminRoleDeleteResponse {
 // knows to hold a secret — it ends in `_SECRET`/`_KEY`, or a declared
 // `ConfigVar` for it is `InputType::Password` or `auto_generate`
 // (`config_vars::is_sensitive_for_storage`). A true answer substitutes
-// `crate::util::MASKED_VALUE` ("********") for the stored value. The
-// `sensitive` column is therefore a cache of that answer, not the only copy of
+// `crate::util::MASKED_VALUE` ("********") for the stored value, unless that
+// value is empty (`crate::util::masked_for_reading`). The `sensitive` column is therefore a cache of that answer, not the only copy of
 // it: a row an older build stored unflagged for a password-shaped key carrying
 // neither suffix — `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD` — is
 // masked here before `platform_state::variables::repair_sensitive_flags` ever
@@ -346,17 +346,18 @@ pub struct AdminSettingView {
     // Typed as `any` rather than `string` because the stored column is text
     // that the SQLite and D1 backends decode back into JSON when it looks like
     // an object or an array.
-    /// The stored value, or `"********"` when `sensitive` is true.
+    /// The stored value. When `sensitive` is true, `"********"` instead, or
+    /// an empty string if nothing is stored in it.
     ///
     /// Usually a string, but not always: on SQLite and D1 deployments a value
     /// that is a JSON object or array is answered as that JSON — a variable
     /// holding `["a","b"]` reads back as an array, one holding `on` as a
     /// string.
     pub value: serde_json::Value,
-    /// Whether `value` is masked. True when the variable is flagged
-    /// sensitive, or the key is one this build knows to hold a secret: it ends in
-    /// `_SECRET` or `_KEY`, or its declaration is a password-typed or
-    /// auto-generated variable.
+    /// Whether the variable is sensitive, so that a value it holds is masked.
+    /// True when the variable is flagged sensitive, or the key is one this
+    /// build knows to hold a secret: it ends in `_SECRET` or `_KEY`, or its
+    /// declaration is a password-typed or auto-generated variable.
     pub sensitive: bool,
 }
 
@@ -366,8 +367,9 @@ pub struct AdminSettingView {
 /// **Sensitive values are never present.** A variable is treated as sensitive
 /// when it is flagged sensitive in the database, or its key ends in `_SECRET`
 /// or `_KEY`, or its declaration is a password-typed or auto-generated
-/// variable; its value is then replaced with `"********"` before the response
-/// is built. Reading this endpoint cannot recover a secret, nor its length.
+/// variable; a value it holds is then replaced with `"********"` before the
+/// response is built, and an empty one stays empty. Reading this endpoint tells
+/// whether a secret is set, but cannot recover it, nor its length.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AdminSettingsResponse {
@@ -520,9 +522,10 @@ pub struct AdminExtensionView {
 /// `POST /b/admin/api/database/query` request body.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AdminSqlQueryRequest {
-    /// One read-only statement: `SELECT`, `WITH`, `EXPLAIN` or a whitelisted
-    /// `PRAGMA`. Anything else, more than one statement, or a statement that
-    /// names a table holding credentials is refused.
+    /// One read-only statement of at most 100 KB (100,000 bytes): `SELECT`,
+    /// `WITH`, an `EXPLAIN` of either, or a whitelisted `PRAGMA`. Anything
+    /// else, more than one statement, or a statement that names a table
+    /// holding credentials is refused.
     pub query: String,
     /// Positional bind values for the statement's `?` placeholders. Empty
     /// when omitted.

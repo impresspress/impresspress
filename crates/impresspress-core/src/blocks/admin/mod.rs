@@ -41,7 +41,12 @@ pub mod masked_config;
 pub mod migrations;
 mod ops;
 mod pages;
+#[cfg(any(feature = "block-llm", feature = "block-tickets"))]
+pub(crate) use pages::variables::variables_search_href;
 mod settings;
+mod sql_code_view;
+#[cfg(any(test, feature = "test-support"))]
+pub mod sql_explorer_proof;
 mod users;
 
 pub(crate) use iam::{PERMISSIONS_TABLE, ROLES_TABLE};
@@ -356,7 +361,8 @@ const ROUTES: &[EndpointRoute<Route>] = &[
              that value is masked. A variable is masked when it \
              carries the sensitive flag or its key ends in \
              `_SECRET` or `_KEY`; a masked value reads \
-             `********` and is never the real one. Treat an \
+             `********`, or empty when none is stored, and \
+             is never the real one. Treat an \
              unmasked value as readable configuration, not as \
              proof it holds no secret. Read-only: it cannot \
              change a setting.",
@@ -776,7 +782,7 @@ crate::impresspress_feature_block! {
         // matcher binds `{id}`, `{key}` and `{name}` into `req.param.*` for
         // the handlers' `msg.var` readers; nothing else in this block reads
         // a path.
-        let route = match endpoint_match::resolve(&mut msg, ROUTES) {
+        let route = match endpoint_match::resolve(ctx, &mut msg, ROUTES).await {
             Ok(route) => route,
             Err(not_found) => return not_found,
         };
@@ -1104,8 +1110,8 @@ mod tests {
 
     use super::*;
 
-    /// A mistyped admin URL is the styled 404 page in a browser and the JSON
-    /// 404 to an API caller.
+    /// A mistyped admin URL is the styled 404 page in a browser, inside the
+    /// admin shell, and the JSON 404 to an API caller.
     #[tokio::test]
     async fn an_unknown_admin_path_is_the_html_404_page_and_json_for_the_api() {
         let ctx = crate::test_support::TestContext::with_admin()
@@ -1119,6 +1125,8 @@ mod tests {
         assert_eq!(page.status, 404);
         let body = String::from_utf8(page.body).unwrap();
         assert!(crate::ui::layout::is_document(&body), "{body}");
+        assert!(body.contains(r#"data-nav="admin""#), "{body}");
+        assert!(body.contains("Back to the dashboard"), "{body}");
         let api = test_support::browser_request(
             &ctx,
             crate::test_support::admin_msg("retrieve", "/b/admin/api/nope"),

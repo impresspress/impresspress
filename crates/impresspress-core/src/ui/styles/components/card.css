@@ -150,7 +150,7 @@
 	min-height: 100vh;
 	display: flex;
 	flex-direction: column;
-	font-family: system-ui, -apple-system, sans-serif;
+	font-family: var(--font-ui);
 	line-height: 1.7;
 }
 .public-page__header {
@@ -198,6 +198,10 @@
 	margin: var(--space-8) auto;
 	padding: 0 var(--space-6);
 }
+/* `overflow: hidden` clips children to the rounded corners, so nothing may be
+   wider than the card: a long word or URL wraps (here for the heading, on
+   `.public-page__content` for the prose, which the editor's preview renders
+   without the card), and code blocks and tables scroll in their own box. */
 .public-page__card {
 	background: var(--surface-1);
 	border-radius: var(--radius-lg);
@@ -206,6 +210,7 @@
 }
 .public-page__head {
 	padding: 2.5rem var(--space-12) 0;
+	overflow-wrap: break-word;
 }
 .public-page__head h1 {
 	font-size: 1.85rem;
@@ -233,31 +238,28 @@
 }
 .public-page__content {
 	padding: var(--space-8) var(--space-12) 2.5rem;
-	font-family: Georgia, 'Times New Roman', serif;
 	font-size: 1.05rem;
 	line-height: 1.85;
 	color: #334155;
+	overflow-wrap: break-word;
 }
 .public-page__content h1 {
 	font-size: 1.6rem;
 	font-weight: 700;
 	margin: var(--space-6) 0 var(--space-3);
 	color: var(--text-primary);
-	font-family: system-ui, sans-serif;
 }
 .public-page__content h2 {
 	font-size: 1.35rem;
 	font-weight: 600;
 	margin: var(--space-8) 0 var(--space-3);
 	color: var(--text-primary);
-	font-family: system-ui, sans-serif;
 }
 .public-page__content h3 {
 	font-size: 1.1rem;
 	font-weight: 600;
 	margin: var(--space-6) 0 var(--space-2);
 	color: var(--text-primary);
-	font-family: system-ui, sans-serif;
 }
 .public-page__content p { margin-bottom: var(--space-4); }
 .public-page__content ul,
@@ -300,10 +302,13 @@
 	font-size: 0.9em;
 }
 .public-page__content pre code { background: none; padding: 0; }
+.public-page__table {
+	overflow-x: auto;
+	margin: var(--space-4) 0;
+}
 .public-page__content table {
 	width: 100%;
 	border-collapse: collapse;
-	margin: var(--space-4) 0;
 }
 .public-page__content th,
 .public-page__content td {

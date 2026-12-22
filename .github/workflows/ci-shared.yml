@@ -598,6 +598,16 @@ jobs:
           IMPRESSPRESS_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/impresspress_migration_replay
         run: cargo test --locked -p impresspress-native --features impresspress-core/postgres,impresspress-native/postgres --test raw_transaction -- --ignored --nocapture
 
+      # The corpus in `blocks::admin::sql_explorer_proof`: each statement the
+      # admin SQL explorer's read-only check accepts runs through the
+      # explorer's handler over a canary table and leaves it unchanged. The
+      # SQLite half runs in the main test job. It creates a database of its
+      # own.
+      - name: The SQL explorer's accepted corpus changes nothing on PostgreSQL
+        env:
+          IMPRESSPRESS_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/impresspress_migration_replay
+        run: cargo test --locked -p impresspress-native --features impresspress-core/postgres,impresspress-native/postgres --test sql_explorer_canary -- --ignored --nocapture
+
   cloudflare:
     name: Cloudflare wasm32 check
     # Ordered after `build-wasm.yml` by the caller, so the `impresspress-web-pkg`

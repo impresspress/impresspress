@@ -435,14 +435,19 @@ pub fn dispatch<H: Copy>(msg: &mut Message, table: &[EndpointRoute<H>]) -> Optio
 ///
 /// That answer is decided here, once, for every block —
 /// [`crate::ui::not_found_response`]: the styled 404 page for a browser
-/// navigating to a page path, the JSON `NotFound` for an API caller. Every
+/// navigating to a page path (inside the viewer's shell when signed in, which
+/// is what `ctx` is for), the JSON `NotFound` for an API caller. Every
 /// block's `handle()` resolves through here, so no block answers a browser's
 /// mistyped URL with a JSON error body.
-pub fn resolve<H: Copy>(
+pub async fn resolve<H: Copy>(
+    ctx: &dyn wafer_run::context::Context,
     msg: &mut Message,
     table: &[EndpointRoute<H>],
 ) -> Result<H, wafer_run::OutputStream> {
-    dispatch(msg, table).ok_or_else(|| crate::ui::not_found_response(msg))
+    match dispatch(msg, table) {
+        Some(handler) => Ok(handler),
+        None => Err(crate::ui::not_found_response(ctx, msg).await),
+    }
 }
 
 /// The access policy a path resolves to for a single block, combining its
@@ -543,11 +548,14 @@ mod tests {
     #[tokio::test]
     async fn resolve_answers_an_unmatched_page_path_with_the_html_404_and_api_with_json() {
         const TABLE: &[EndpointRoute<u8>] = &[EndpointRoute::admin(HttpMethod::Get, "/b/x/", 1)];
-        let answer = |path: &str, accept: &str| {
+        let ctx = crate::test_support::TestContext::new().await;
+        let answer = async |path: &str, accept: &str| {
             let mut msg = crate::test_support::admin_msg("retrieve", path);
             msg.set_meta("http.header.accept", accept);
-            let out = resolve(&mut msg, TABLE).expect_err("no row matches");
-            async move { wafer_block::http_codec::collect_http_response(out).await }
+            let out = resolve(&ctx, &mut msg, TABLE)
+                .await
+                .expect_err("no row matches");
+            wafer_block::http_codec::collect_http_response(out).await
         };
         let html = "text/html,application/xhtml+xml,*/*;q=0.8";
 
@@ -573,7 +581,7 @@ mod tests {
             );
         }
         let mut msg = crate::test_support::admin_msg("retrieve", "/b/x/");
-        assert_eq!(resolve(&mut msg, TABLE).ok(), Some(1));
+        assert_eq!(resolve(&ctx, &mut msg, TABLE).await.ok(), Some(1));
     }
 
     #[test]

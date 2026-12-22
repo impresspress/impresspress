@@ -378,7 +378,7 @@ async fn record_error_page(
     context: &str,
 ) -> OutputStream {
     if error.code == wafer_run::ErrorCode::NotFound {
-        return ui::not_found_response(msg);
+        return ui::not_found_response(ctx, msg).await;
     }
     error_page(ctx, msg, sections, title, error, context).await
 }
@@ -953,7 +953,7 @@ pub async fn deleted_product_close(
         // seller API route use — and the ENTIRE authorization boundary on the
         // owner form, since its declared tier only says "logged in". 404
         // rather than 403: a non-owner must not learn the product exists.
-        return ui::not_found_response(msg);
+        return ui::not_found_response(ctx, msg).await;
     }
     let offers = match repo::offers::list_for_product(ctx, product_id).await {
         Ok(offers) => offers,
@@ -1349,7 +1349,7 @@ pub async fn admin_seller_detail(
     });
     let seller = match repo::seller_accounts::get_row(ctx, seller_id).await {
         Ok(Some(seller)) => seller,
-        Ok(None) => return ui::not_found_response(msg),
+        Ok(None) => return ui::not_found_response(ctx, msg).await,
         Err(error) => {
             return error_page(
                 ctx,
@@ -2443,7 +2443,7 @@ pub async fn product_manager(
     if !admin && !super::handlers::is_owned_by(&product, msg.user_id()) {
         // The shared rule again — this page and the API that backs its
         // buttons must not disagree about who owns the product.
-        return ui::not_found_response(msg);
+        return ui::not_found_response(ctx, msg).await;
     }
     let offers = match repo::offers::list_for_product(ctx, product_id).await {
         Ok(offers) => offers,
@@ -3962,7 +3962,7 @@ async fn order_detail(
         }
     };
     if !visible {
-        return ui::not_found_response(msg);
+        return ui::not_found_response(ctx, msg).await;
     }
     let line_items = match repo::purchases::list_line_items(ctx, purchase_id).await {
         Ok(items) => items,

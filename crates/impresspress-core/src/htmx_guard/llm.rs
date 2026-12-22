@@ -1,6 +1,6 @@
 //! `impresspress/llm`: the chat page (with and without a thread), and the
 //! providers, models and settings pages, over a deployment that has one
-//! provider row, one model, one thread and one per-thread override — so every
+//! provider row, two models, one thread and one per-thread override — so every
 //! per-record control renders.
 
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -47,7 +47,12 @@ fn fixture() -> Pin<Box<dyn Future<Output = Fixture>>> {
         ctx.register_block(
             "wafer-run/llm",
             Arc::new(StubLlmServiceBlock {
-                models: vec![ModelInfo::new("probe-provider", "probe-model", "Probe")],
+                // One a remote provider hosts, and one of a backend that is
+                // no configured provider: only the latter has Load and Unload.
+                models: vec![
+                    ModelInfo::new("probe-provider", "probe-model", "Probe"),
+                    ModelInfo::new("probe-local", "probe-local-model", "Probe local"),
+                ],
                 ..Default::default()
             }),
         );

@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod admin_action_tests;
 pub mod assets;
 pub mod contracts;
 #[cfg(test)]
@@ -237,6 +239,9 @@ impl LlmBlock {
 
 pub(super) const DEFAULT_PROVIDER_VAR: &str = "IMPRESSPRESS__LLM__DEFAULT_PROVIDER";
 pub(super) const DEFAULT_MODEL_VAR: &str = "IMPRESSPRESS__LLM__DEFAULT_MODEL";
+/// What the two defaults' keys share ([`DEFAULT_PROVIDER_VAR`],
+/// [`DEFAULT_MODEL_VAR`]): the Variables page search that lists them.
+pub(super) const DEFAULTS_SEARCH: &str = "IMPRESSPRESS__LLM__DEFAULT_";
 pub(super) const DEFAULT_PROVIDER: &str = "impresspress/provider-llm";
 
 /// The variable name the provider form suggests for a provider's API key.
@@ -850,7 +855,7 @@ impl Block for LlmBlock {
         // no `user_id`/`is_admin` preamble and the provider/model handlers no
         // longer re-check `is_admin`. `{id}`/`{backend_id}`/`{model_id}` are
         // bound into `req.param.*` for the handlers' `msg.var` readers.
-        let route = match endpoint_match::resolve(&mut msg, ROUTES) {
+        let route = match endpoint_match::resolve(ctx, &mut msg, ROUTES).await {
             Ok(route) => route,
             Err(not_found) => return not_found,
         };

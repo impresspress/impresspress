@@ -239,12 +239,12 @@ pub async fn context_detail_page(ctx: &dyn Context, msg: &Message) -> OutputStre
     let context_id = msg.var("id");
 
     if context_id.is_empty() {
-        return ui::not_found_response(msg);
+        return ui::not_found_response(ctx, msg).await;
     }
 
     let context = match service::get_context(ctx, context_id).await {
         Ok(r) => r,
-        Err(e) if e.code == ErrorCode::NotFound => return ui::not_found_response(msg),
+        Err(e) if e.code == ErrorCode::NotFound => return ui::not_found_response(ctx, msg).await,
         // The 404 above is the SSR not-found *page*, so only the tail goes
         // through the one mapping — which is what makes a WRAP denial a 403
         // here instead of the 500 it used to be.

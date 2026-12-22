@@ -22,7 +22,8 @@
 // helper at the top level of this file would be a global. Section 4 was
 // unwrapped too until the pages
 // stopped calling `openModal`/`closeModal` from `onclick` attributes; it now
-// owns the shared delegated-action listener and exposes no globals. The rule
+// owns the shared delegated-action listener, and its only globals are the
+// `impresspress*` functions a block's own script calls. The rule
 // and the vocabulary are documented at the head of that section.
 //
 // The page loads this with `defer` from `<head>`, so the whole file runs
@@ -546,7 +547,8 @@ document.addEventListener("input", function (e) {
 //   re-rendered whole by the response is found again inside the request's
 //   target by its position there.
 //
-// Two ways in, and no other:
+// Two ways in for a page, and no other (chrome itself also asks here before
+// an htmx swap discards unsaved changes, see "Unsaved changes in the page"):
 //   hx-confirm="<question>" on an htmx control, with
 //     data-confirm-label="<label>" and data-confirm-tone="danger|primary"
 //     beside it. htmx asks through its `htmx:confirm` event, which this answers
@@ -765,6 +767,76 @@ document.addEventListener("input", function (e) {
         }
         return false;
     }
+
+    // ## Unsaved changes in the page
+    //
+    // An element with `data-unsaved-guard` holds fields a script saves (the
+    // legal document editor). While one of them differs from its default value
+    // (`formDirty`, the test the dialogs' Esc uses), the region's
+    // `[data-unsaved-marker]` is shown, and leaving asks first:
+    //
+    // - a navigation that unloads the document (a link, the palette, reload,
+    //   Back) through `beforeunload`, the one question the browser only lets
+    //   itself ask;
+    // - an htmx request that would swap the region out, which unloads nothing,
+    //   in the confirm dialog (the `htmx:confirm` listener below).
+    //
+    // A script that has saved the fields says so with
+    // `window.impresspressMarkSaved(region, [[field, value], …])`, naming the
+    // value it SENT: that becomes the field's default, so what was typed while
+    // the request was in flight is still unsaved.
+    //
+    // `leaving` holds the regions whose changes the reader has agreed to
+    // discard, so a swap answered with a redirect does not ask twice. Typing
+    // again, or a request that failed, withdraws it.
+    var GUARDED = "[data-unsaved-guard]";
+    var leaving = new WeakSet();
+
+    function showUnsaved(region) {
+        var marker = region.querySelector("[data-unsaved-marker]");
+        if (!marker) return;
+        if (formDirty(region)) marker.removeAttribute("hidden");
+        else marker.setAttribute("hidden", "");
+    }
+
+    // The region inside `scope` (or `scope` itself) that would lose changes.
+    function unsavedIn(scope) {
+        var regions = document.querySelectorAll(GUARDED);
+        for (var i = 0; i < regions.length; i++) {
+            var r = regions[i];
+            if (scope.contains(r) && !leaving.has(r) && formDirty(r)) return r;
+        }
+        return null;
+    }
+
+    window.impresspressMarkSaved = function (region, saved) {
+        saved.forEach(function (pair) { pair[0].defaultValue = pair[1]; });
+        showUnsaved(region);
+    };
+
+    document.addEventListener("input", function (e) {
+        var region = e.target instanceof Element ? e.target.closest(GUARDED) : null;
+        if (!region) return;
+        leaving.delete(region);
+        showUnsaved(region);
+    });
+    window.addEventListener("beforeunload", function (e) {
+        if (!unsavedIn(document)) return;
+        e.preventDefault();
+        // What browsers that do not take `preventDefault` here read instead.
+        e.returnValue = true;
+    });
+    // The browser puts typed text back into the fields when a page is returned
+    // to, with no `input` event.
+    window.addEventListener("pageshow", function () {
+        Array.prototype.forEach.call(document.querySelectorAll(GUARDED), showUnsaved);
+    });
+    document.body.addEventListener("htmx:afterRequest", function (e) {
+        if (e.detail && e.detail.successful === true) return;
+        Array.prototype.forEach.call(document.querySelectorAll(GUARDED), function (region) {
+            leaving.delete(region);
+        });
+    });
 
     var DISCARD_NOTE = "Press Esc again to discard changes";
     // The dialogs whose first Esc has been cancelled with the note showing.
@@ -1275,23 +1347,38 @@ document.addEventListener("input", function (e) {
         return { restore: function () { placeFocus(k); } };
     };
 
-    // htmx asks before any request whose element (or an ancestor) has
-    // `hx-confirm`; without one there is no question and nothing to answer.
-    // The label and tone are read off the element that asks the question.
+    // htmx fires this before every request. Two questions can hold one back:
+    // the element's own (`hx-confirm` on it or an ancestor; the label and tone
+    // are read off the element that carries it), then whether to discard the
+    // unsaved changes its swap would take out of the page (see "Unsaved
+    // changes in the page").
     document.body.addEventListener("htmx:confirm", function (e) {
         var d = e.detail || {};
-        if (!d.question) return;
+        var region = d.target instanceof Element ? unsavedIn(d.target) : null;
+        if (!d.question && !region) return;
         e.preventDefault();
         var elt = d.elt instanceof Element ? d.elt : null;
         var asker = elt ? elt.closest("[hx-confirm]") || elt : null;
-        askToConfirm({
+        var asked = d.question ? askToConfirm({
             question: d.question,
             label: asker ? asker.getAttribute("data-confirm-label") : null,
             tone: asker ? asker.getAttribute("data-confirm-tone") : null,
             opener: elt
+        }) : Promise.resolve(true);
+        asked.then(function (yes) {
+            if (!yes || !region) return yes;
+            return askToConfirm({
+                question: "You have unsaved changes. Leaving this page discards them.",
+                label: "Discard changes",
+                tone: "danger",
+                opener: elt
+            }).then(function (discard) {
+                if (discard) leaving.add(region);
+                return discard;
+            });
         }).then(function (yes) {
             if (!yes) return;
-            if (elt) keeping = noteFocusPlace(elt, d.target);
+            if (elt && d.question) keeping = noteFocusPlace(elt, d.target);
             d.issueRequest(true);
         });
     });

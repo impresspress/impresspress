@@ -1,4 +1,3 @@
-use wafer_core::clients::crypto;
 use wafer_run::{context::Context, ErrorCode, Message, OutputStream};
 
 use super::{
@@ -10,14 +9,9 @@ use crate::{
         crud,
         rate_limit::{check_rate_limit, ip_identity, RateLimit, RateLimitOutcome, UserRateLimiter},
     },
+    capability,
     http::{err_internal, err_internal_no_cause, err_not_found, err_unavailable},
-    util::hex_encode,
 };
-
-/// Bytes of entropy in a share token. 256 bits of CSPRNG output is what
-/// makes the token unguessable, which is the whole of its secrecy: it is a
-/// bearer credential naming one row, not a signed assertion about it.
-const SHARE_TOKEN_BYTES: usize = 32;
 
 /// Mint the opaque token that addresses a share link.
 ///
@@ -26,10 +20,12 @@ const SHARE_TOKEN_BYTES: usize = 32;
 /// [`handle_direct_access`] enforces both from that row, so a link lives
 /// exactly as long as the share its owner created and there is no second
 /// clock to disagree with it.
+///
+/// It is a [`capability`], which is what lets the request log recognise one
+/// wherever it turns up in a path.
 pub async fn generate_share_token(ctx: &dyn Context) -> Result<String, OutputStream> {
-    crypto::random_bytes(ctx, SHARE_TOKEN_BYTES)
+    capability::mint(ctx)
         .await
-        .map(|bytes| hex_encode(&bytes))
         .map_err(|e| err_internal("Token generation failed", e))
 }
 

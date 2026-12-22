@@ -18,7 +18,7 @@
                     "type": "array"
                   },
                   "query": {
-                    "description": "One read-only statement: `SELECT`, `WITH`, `EXPLAIN` or a whitelisted\n`PRAGMA`. Anything else, more than one statement, or a statement that\nnames a table holding credentials is refused.",
+                    "description": "One read-only statement of at most 100 KB (100,000 bytes): `SELECT`,\n`WITH`, an `EXPLAIN` of either, or a whitelisted `PRAGMA`. Anything\nelse, more than one statement, or a statement that names a table\nholding credentials is refused.",
                     "type": "string"
                   }
                 },
@@ -677,7 +677,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": false,
-                  "description": "Response body of `GET /b/admin/api/settings`: every configuration\nvariable, sorted by key.\n\n**Sensitive values are never present.** A variable is treated as sensitive\nwhen it is flagged sensitive in the database, or its key ends in `_SECRET`\nor `_KEY`, or its declaration is a password-typed or auto-generated\nvariable; its value is then replaced with `\"********\"` before the response\nis built. Reading this endpoint cannot recover a secret, nor its length.",
+                  "description": "Response body of `GET /b/admin/api/settings`: every configuration\nvariable, sorted by key.\n\n**Sensitive values are never present.** A variable is treated as sensitive\nwhen it is flagged sensitive in the database, or its key ends in `_SECRET`\nor `_KEY`, or its declaration is a password-typed or auto-generated\nvariable; a value it holds is then replaced with `\"********\"` before the\nresponse is built, and an empty one stays empty. Reading this endpoint tells\nwhether a secret is set, but cannot recover it, nor its length.",
                   "properties": {
                     "settings": {
                       "items": {
@@ -688,11 +688,11 @@
                             "type": "string"
                           },
                           "sensitive": {
-                            "description": "Whether `value` is masked. True when the variable is flagged\nsensitive, or the key is one this build knows to hold a secret: it ends in\n`_SECRET` or `_KEY`, or its declaration is a password-typed or\nauto-generated variable.",
+                            "description": "Whether the variable is sensitive, so that a value it holds is masked.\nTrue when the variable is flagged sensitive, or the key is one this\nbuild knows to hold a secret: it ends in `_SECRET` or `_KEY`, or its\ndeclaration is a password-typed or auto-generated variable.",
                             "type": "boolean"
                           },
                           "value": {
-                            "description": "The stored value, or `\"********\"` when `sensitive` is true.\n\nUsually a string, but not always: on SQLite and D1 deployments a value\nthat is a JSON object or array is answered as that JSON — a variable\nholding `[\"a\",\"b\"]` reads back as an array, one holding `on` as a\nstring."
+                            "description": "The stored value. When `sensitive` is true, `\"********\"` instead, or\nan empty string if nothing is stored in it.\n\nUsually a string, but not always: on SQLite and D1 deployments a value\nthat is a JSON object or array is answered as that JSON — a variable\nholding `[\"a\",\"b\"]` reads back as an array, one holding `on` as a\nstring."
                           }
                         },
                         "required": [

@@ -130,7 +130,7 @@ pub async fn detail(ctx: &dyn Context, msg: &Message) -> OutputStream {
     let view = match TicketPage::load(ctx, msg.var("id")).await {
         Ok(view) => view,
         Err(error) if error.code == wafer_run::ErrorCode::NotFound => {
-            return ui::not_found_response(msg)
+            return ui::not_found_response(ctx, msg).await
         }
         Err(error) => {
             return error_page(ctx, msg, Section::Inbox, error, "Could not load ticket").await
@@ -264,7 +264,9 @@ pub async fn settings(ctx: &dyn Context, msg: &Message) -> OutputStream {
             )
             .action(Action::secondary(
                 "Edit in variables",
-                ActionTarget::Link("/b/admin/settings/variables"),
+                ActionTarget::Link(&crate::blocks::admin::variables_search_href(
+                    super::config::KEY_PREFIX,
+                )),
             ))
             .flush()
             .render())

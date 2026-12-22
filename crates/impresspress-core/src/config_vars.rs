@@ -716,13 +716,20 @@ pub fn is_declared_key(key: &str) -> bool {
 /// one way — a masked value an admin can unmask is a nuisance, a published
 /// secret is not.
 ///
-/// This is the rule `admin::settings::handle_create` already applies to a POST
-/// that omits the field ("Absent means sensitive. A caller that does not say is
-/// protected"). It lives here so the PUT path gets it too: a
-/// `PATCH /b/admin/api/settings/WAFER_RUN_SHARED__MY_SERVICE_TOKEN` on a key with no row takes
-/// `upsert_by_key`'s create branch, whose patch carries no `sensitive`, and
-/// used to store the row unflagged — so the same ad hoc key was protected
-/// through POST and published through PUT.
+/// ## Two routes, two defaults
+///
+/// `POST /b/admin/api/settings` does not use this: there an absent flag means
+/// sensitive for EVERY key (`admin::ops::create_variable`). A caller creating a
+/// variable by hand may know something about the value that the declaration
+/// does not, and has a field to say so in; until it does, it is protected.
+///
+/// This is the default for a row an UPDATE creates. That caller is setting a
+/// value, not deciding about a row: `config.set` and every settings form come
+/// this way, and flagging each plain setting they save for the first time
+/// would mask it in Variables and leave it out of a seed bundle, with nobody
+/// having asked for either. For an ad hoc key the two
+/// routes agree, so `PATCH /b/admin/api/settings/WAFER_RUN_SHARED__MY_SERVICE_TOKEN`
+/// on a key with no row does not publish what a POST of it protects.
 ///
 /// ## The cost, weighed and accepted
 ///

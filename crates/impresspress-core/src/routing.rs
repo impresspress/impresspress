@@ -788,8 +788,8 @@ pub async fn route_to_block<B: std::borrow::Borrow<BlockInfo>>(
 ) -> OutputStream {
     let path = msg.path().to_string();
 
-    // Every page this request draws — the dispatched block's, and the 403
-    // `check_access` answers — takes its sidebar from the gate this router
+    // Every page this request draws — the dispatched block's, the 403
+    // `check_access` answers and the 404 below — takes its sidebar from the gate this router
     // applies. See `META_DISABLED_BLOCKS`.
     publish_gate(&mut msg, features, block_infos);
 
@@ -837,7 +837,7 @@ pub async fn route_to_block<B: std::borrow::Borrow<BlockInfo>>(
         // unmatched route gets — the HTML 404 page for a browser, JSON for an
         // API caller (`ui::not_found_response`).
         if !crate::features::is_enabled(features, block_infos, route.block) {
-            return crate::ui::not_found_response(&msg);
+            return crate::ui::not_found_response(ctx, &msg).await;
         }
 
         // Access gate. The coarse prefix tier is a floor; if the target
@@ -869,7 +869,7 @@ pub async fn route_to_block<B: std::borrow::Borrow<BlockInfo>>(
         // toggle exactly like the built-in `ROUTES` loop above (which they
         // bypassed before). Keep this gate in sync with that one.
         if !crate::features::is_enabled(features, block_infos, &route.block_name) {
-            return crate::ui::not_found_response(&msg);
+            return crate::ui::not_found_response(ctx, &msg).await;
         }
 
         // Access gate, refined by the target block's own declarations exactly
@@ -883,7 +883,7 @@ pub async fn route_to_block<B: std::borrow::Borrow<BlockInfo>>(
         return ctx.call_block(&route.block_name, msg, input).await;
     }
 
-    crate::ui::not_found_response(&msg)
+    crate::ui::not_found_response(ctx, &msg).await
 }
 
 /// Build a root redirect response. Extracted for unit testability.
@@ -1187,7 +1187,9 @@ mod tests {
     /// on the built-in routes and on a downstream-registered one.
     #[tokio::test]
     async fn a_disabled_blocks_page_is_the_html_404_for_a_browser_and_json_for_the_api() {
-        let ctx = crate::test_support::TestContext::new().await;
+        let ctx = crate::test_support::TestContext::new()
+            .await
+            .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
         let extra = vec![ExtraRoute::new(
             "/x/extra",
             "test/extra",
@@ -1217,6 +1219,11 @@ mod tests {
                     page,
                     "{path} {accept}: {body}"
                 );
+                assert_eq!(
+                    body.contains(r#"data-nav="admin""#),
+                    page,
+                    "{path} {accept}: the page keeps the admin's shell: {body}"
+                );
                 if !page {
                     assert!(
                         serde_json::from_str::<serde_json::Value>(&body).is_ok(),
@@ -1224,6 +1231,32 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A path no route covers answers a signed-in browser inside their own
+    /// shell and a signed-out one with the bare page: the caller's identity
+    /// is on the message by the time the router falls through its table.
+    #[tokio::test]
+    async fn an_unmatched_path_is_the_404_page_in_the_viewers_shell() {
+        use crate::test_support::{anon_msg, auth_msg};
+
+        let ctx = crate::test_support::TestContext::new()
+            .await
+            .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
+        for (mut msg, in_shell) in [
+            (auth_msg("retrieve", "/zzz-nope", "user_1"), true),
+            (anon_msg("retrieve", "/zzz-nope"), false),
+        ] {
+            msg.set_meta("http.header.accept", "text/html");
+            let out =
+                route_to_block::<BlockInfo>(&ctx, msg, InputStream::empty(), &AllEnabled, &[], &[])
+                    .await;
+            let parts = wafer_block::http_codec::collect_http_response(out).await;
+            let body = String::from_utf8_lossy(&parts.body);
+            assert_eq!(parts.status, 404, "{body}");
+            assert_eq!(body.contains(r#"data-nav="portal""#), in_shell, "{body}");
+            assert_eq!(body.contains("Go home"), !in_shell, "{body}");
         }
     }
 

@@ -49,6 +49,26 @@ impl ProviderProtocol {
         }
     }
 
+    /// The protocol's name for people: the provider form's select and the
+    /// providers table. The stored and published token is
+    /// [`as_str`](Self::as_str).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::OpenAiCompatible => "OpenAI-compatible",
+        }
+    }
+
+    /// Whether the provider router can ask a provider on this protocol for
+    /// its models: it reads the OpenAI-shaped `/models` list only.
+    pub fn supports_discovery(self) -> bool {
+        match self {
+            Self::OpenAi | Self::OpenAiCompatible => true,
+            Self::Anthropic => false,
+        }
+    }
+
     /// Whether a provider on this protocol may declare a
     /// [`ProviderConfig::max_tokens_field`] override.
     ///
@@ -110,7 +130,8 @@ pub struct ProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens_field: Option<MaxTokensField>,
 
-    /// Explicit model list. Empty means "discover via `/v1/models`".
+    /// The model ids this provider offers: typed by an admin, or stored by a
+    /// discovery run, which replaces the list.
     #[serde(default)]
     pub models: Vec<String>,
 

@@ -57,9 +57,53 @@ pub trait ProviderAdmin: wafer_run::MaybeSend + wafer_run::MaybeSync {
     /// without re-reading the DB on every request.
     fn providers_snapshot(&self) -> Vec<ProviderConfig>;
 
-    /// Query a provider's `/v1/models` endpoint and return the discovered
-    /// model list, caching it for subsequent `list_models` aggregation.
-    async fn discover_models(&self, provider_name: &str) -> Result<Vec<ModelInfo>, LlmError>;
+    /// Whether `backend_id` is one of the remote HTTP providers this router
+    /// is configured with. The provider hosts the models: neither
+    /// `load_model` nor `unload_model` is implemented for them, so the models
+    /// page offers neither and the routes refuse both.
+    fn hosts_remotely(&self, backend_id: &str) -> bool {
+        self.providers_snapshot()
+            .iter()
+            .any(|provider| provider.name == backend_id)
+    }
+
+    /// Ask `provider`'s `/models` endpoint which models it serves. Always a
+    /// request to the provider, whatever `provider.models` holds, and the
+    /// provider need not be part of the live set (a disabled one can be
+    /// asked). `provider.api_key` is the resolved key to send, if any.
+    ///
+    /// The live set is not touched: the caller stores the list and reloads.
+    async fn discover_models(
+        &self,
+        provider: &ProviderConfig,
+    ) -> Result<Vec<ModelInfo>, DiscoveryError>;
+}
+
+/// Why a provider did not yield a model list.
+///
+/// Each variant is a different thing for the operator to put right, which is
+/// why this is not an `LlmError`: that type has one `BackendError` for every
+/// status a provider answers. The strings are for the log: a transport error or
+/// a provider's error body can name hosts and accounts, and must not be
+/// returned to a client.
+#[derive(Debug, thiserror::Error)]
+pub enum DiscoveryError {
+    /// The protocol has no model listing this router can read, or there is no
+    /// router at all.
+    #[error("model discovery is not supported")]
+    NotSupported,
+    /// The endpoint may not be called ([`crate::util::validate_url_value`]).
+    #[error("endpoint refused: {0}")]
+    EndpointRefused(String),
+    /// No answer: the connection failed, timed out or broke off.
+    #[error("provider unreachable: {0}")]
+    Unreachable(String),
+    /// The provider answered with an HTTP error status.
+    #[error("provider answered {status}: {body}")]
+    Status { status: u16, body: String },
+    /// The provider answered 2xx with something that is not a model list.
+    #[error("unreadable model list: {0}")]
+    NotAModelList(String),
 }
 
 /// No-op `ProviderAdmin` for targets without the native HTTP provider backend
@@ -97,7 +141,10 @@ impl ProviderAdmin for NoopProviderAdmin {
         Vec::new()
     }
 
-    async fn discover_models(&self, _provider_name: &str) -> Result<Vec<ModelInfo>, LlmError> {
-        Err(LlmError::NotSupported)
+    async fn discover_models(
+        &self,
+        _provider: &ProviderConfig,
+    ) -> Result<Vec<ModelInfo>, DiscoveryError> {
+        Err(DiscoveryError::NotSupported)
     }
 }
