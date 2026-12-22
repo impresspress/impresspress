@@ -96,7 +96,11 @@ test.describe('admin variables', () => {
     await expect(key).toHaveAttribute('aria-describedby', 'var-key-hint var-key-error');
     await expect(key).toHaveValue('WAFER_RUN_SHARED__APP_NAME');
     await expect(key).toBeFocused();
-    await expect(page.locator('#var-value')).toHaveValue('Not saved');
+    // Sensitive is on by default, so what was typed is not sent back.
+    const value = page.locator('#var-value');
+    await expect(value).toHaveValue('');
+    await expect(value).toHaveAttribute('type', 'password');
+    await expect(page.locator('#var-value-hint')).toContainText('Type it again');
     await expect(modal).toBeVisible();
     await expect(page.locator('#toast-container .toast')).toHaveCount(0);
   });

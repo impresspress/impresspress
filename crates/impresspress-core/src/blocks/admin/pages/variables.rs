@@ -210,6 +210,17 @@ fn create_variable_form(form: &CreateVarForm<'_>) -> Markup {
     };
     let key_error = error_for(ops::VariableField::Key);
     let value_error = error_for(ops::VariableField::Value);
+    // The form opens with a plain field: Sensitive is on before anything is
+    // typed. Once a refused submission says the value is a secret, the field
+    // comes back masked and blank ([`value_is_masked`]).
+    let masked = form.error.is_some() && value_is_masked(form.key, None, form.sensitive);
+    let value_dropped = masked && !form.value.is_empty();
+    let value_describedby = match (value_dropped, value_error.is_some()) {
+        (true, true) => Some("var-value-hint var-value-error"),
+        (true, false) => Some("var-value-hint"),
+        (false, true) => Some("var-value-error"),
+        (false, false) => None,
+    };
     let key_describedby = if key_error.is_some() {
         "var-key-hint var-key-error"
     } else {
@@ -245,11 +256,28 @@ fn create_variable_form(form: &CreateVarForm<'_>) -> Markup {
             }
             div .form-group {
                 label .form-label for="var-value" { "Value" }
-                input .form-input type="text" #var-value name="value" value=(form.value)
-                    placeholder="Value"
-                    aria-invalid=[value_error.map(|_| "true")]
-                    aria-describedby=[value_error.map(|_| "var-value-error")]
-                    autofocus[value_error.is_some()];
+                @if masked {
+                    div .value-reveal-wrapper {
+                        input .form-input #var-value type="password" name="value" value=""
+                            placeholder="Value"
+                            aria-invalid=[value_error.map(|_| "true")]
+                            aria-describedby=[value_describedby]
+                            autofocus[value_error.is_some()];
+                        (components::reveal_toggle("var-value", "Show value"))
+                    }
+                } @else {
+                    input .form-input type="text" #var-value name="value" value=(form.value)
+                        placeholder="Value"
+                        aria-invalid=[value_error.map(|_| "true")]
+                        aria-describedby=[value_describedby]
+                        autofocus[value_error.is_some()];
+                }
+                // A blank value would be stored as it is, so say it is gone.
+                @if value_dropped {
+                    p .form-hint #var-value-hint {
+                        "A sensitive value is not kept after a refused save. Type it again."
+                    }
+                }
                 @if let Some(message) = value_error {
                     p .form-error #var-value-error role="alert" { (message) }
                 }
@@ -535,7 +563,7 @@ impl KnownVar {
         }
     }
 
-    /// Whether the edit form masks the value field.
+    /// Whether the variable is masked as it stands, whatever a form submits.
     fn is_masked(&self, key: &str) -> bool {
         let stored = self.stored.as_ref().map(|row| i64::from(row.sensitive));
         ops::is_sensitive_key(
@@ -543,6 +571,20 @@ impl KnownVar {
             effective_sensitive_flag(stored, self.declared.as_ref()),
         )
     }
+}
+
+/// SEC-060, for a value in a form: whether the variable is masked, or would be
+/// once saved as submitted. True when `sensitive` (the form's own control) is
+/// on, when the key itself requires it, and when `var`, the variable being
+/// edited, is masked already.
+///
+/// Such a value is never written into the page, stored or just typed: a
+/// `type="password"` input masks the glyphs, not the bytes, so it would be
+/// plain in page source and in the response body. Both forms draw their Value
+/// field from this answer, and [`handle_update_variable`] reads a blank field
+/// back by it.
+fn value_is_masked(key: &str, var: Option<&KnownVar>, sensitive: bool) -> bool {
+    sensitive || var.map_or_else(|| ops::is_sensitive_key(key, 0), |var| var.is_masked(key))
 }
 
 /// Build and render one row for a declared [`ConfigVar`] (the shared + per-block
@@ -1104,21 +1146,15 @@ pub async fn handle_edit_variable_form(ctx: &dyn Context, msg: &Message) -> Outp
         Ok(_) => return err_not_found("Variable not found"),
         Err(e) => return crud::db_error_internal(e, "Database error"),
     };
-    let masked = var.is_masked(key);
     let form = edit_variable_form(&EditVarForm {
         key,
         var: &var,
-        // SEC-060: the stored secret must not reach the DOM. A
-        // `type="password"` input masks the glyphs, not the bytes, so a value
-        // rendered into it is plain in page source and in the response body.
-        // The field is blank instead, and [`handle_update_variable`] reads an
-        // empty masked field back as "not supplied".
-        value: if masked { "" } else { var.stored_value() },
+        value: var.stored_value(),
         description: var.description(),
         // Checked on the EFFECTIVE flag, not the stored one: a legacy row an
         // older build stored unflagged for a required key would otherwise
         // read as unchecked under a hint saying it is always sensitive.
-        sensitive: masked,
+        sensitive: var.is_masked(key),
         error: None,
     });
     ui::html_response_opening_modal(
@@ -1128,13 +1164,13 @@ pub async fn handle_edit_variable_form(ctx: &dyn Context, msg: &Message) -> Outp
 }
 
 /// What the Edit variable form holds: the variable as stored when it opens,
-/// and what the operator submitted (a masked value excepted), plus the
-/// refusal, when [`handle_update_variable`] answers with the form again.
+/// and what the operator submitted, plus the refusal, when
+/// [`handle_update_variable`] answers with the form again.
 struct EditVarForm<'a> {
     key: &'a str,
     var: &'a KnownVar,
-    /// What an unmasked value field holds. A masked one is `""`: neither the
-    /// stored secret nor a refused one is written into the page (SEC-060).
+    /// The stored or submitted value. [`edit_variable_form`] writes it into
+    /// the page only when [`value_is_masked`] says it may.
     value: &'a str,
     description: &'a str,
     sensitive: bool,
@@ -1149,6 +1185,7 @@ fn edit_variable_form(form: &EditVarForm<'_>) -> Markup {
     let key = form.key;
     let var = form.var;
     let is_set = !var.stored_value().is_empty();
+    let masked = value_is_masked(key, Some(var), form.sensitive);
     let key_hint = var.declared.is_some() && !form.description.is_empty();
     let warning = var.warning();
     let default_note = var
@@ -1189,7 +1226,7 @@ fn edit_variable_form(form: &EditVarForm<'_>) -> Markup {
             }
             div .form-group {
                 label .form-label for="edit-value" { "Value" }
-                @if var.is_masked(key) {
+                @if masked {
                     // Always blank, on open and after a refused save; the
                     // placeholder says whether a value is stored. The toggle
                     // shows what is being typed.
@@ -1197,7 +1234,7 @@ fn edit_variable_form(form: &EditVarForm<'_>) -> Markup {
                         input .form-input #edit-value
                             type="password"
                             name="value"
-                            value=(form.value)
+                            value=""
                             placeholder=(masked_placeholder)
                             aria-invalid=[form.error.map(|_| "true")]
                             aria-describedby=[value_describedby]
@@ -1312,7 +1349,8 @@ pub async fn handle_update_variable(
     };
 
     // What [`edit_variable_form`] rendered decides what a blank `value` says.
-    // A masked field opens BLANK (SEC-060), so an empty one coming back is the
+    // A masked field is drawn BLANK (SEC-060), on open and again after a
+    // refused save that ticked Sensitive, so an empty one coming back is the
     // browser saying "I did not touch this", not "clear it" — and a variable
     // with no stored row opens blank too, with nothing to clear. Dropping the
     // field is how that reaches `ops::update_variable` as the absence it is:
@@ -1327,7 +1365,9 @@ pub async fn handle_update_variable(
     let sensitive = body
         .get("sensitive")
         .map(|value| crate::config_vars::is_truthy(value));
-    let blank_is_untouched = var.stored.is_none() || var.is_masked(var_key);
+    let sensitive_as_submitted = sensitive.unwrap_or_else(|| var.is_masked(var_key));
+    let blank_is_untouched =
+        var.stored.is_none() || value_is_masked(var_key, Some(&var), sensitive_as_submitted);
 
     // Sensitive-empty guard, the masked-round-trip refusal, URL/SSRF
     // validation, audit-log write, and the upsert live in the shared ops
@@ -1342,22 +1382,18 @@ pub async fn handle_update_variable(
     };
     if let Err(refusal) = ops::update_variable(ctx, msg, var_key, update).await {
         // From the modal, a refused value is the form again with the sentence
-        // under Value. An unmasked field keeps what was typed. A masked one
-        // comes back blank, as it first opened: SEC-060 covers a secret just
-        // typed as much as a stored one. Anything else gets the status the
-        // JSON API answers.
+        // under Value and the control as it was submitted. The form keeps the
+        // typed value only for a variable that is not masked and was not
+        // submitted as sensitive ([`value_is_masked`]). Anything else gets the
+        // status the JSON API answers.
         return match refusal.field_error() {
             Some((ops::VariableField::Value, message)) if ui::is_htmx(msg) => {
                 let form = edit_variable_form(&EditVarForm {
                     key: var_key,
                     var: &var,
-                    value: if var.is_masked(var_key) {
-                        ""
-                    } else {
-                        value.unwrap_or_default()
-                    },
+                    value: value.unwrap_or_default(),
                     description: description.unwrap_or_else(|| var.description()),
-                    sensitive: sensitive.unwrap_or_else(|| var.is_masked(var_key)),
+                    sensitive: sensitive_as_submitted,
                     error: Some(&message),
                 });
                 crate::http::ResponseBuilder::new()
@@ -3211,13 +3247,13 @@ mod unset_variable_tests {
     async fn a_refused_value_is_shown_in_the_form_with_what_was_typed() {
         let ctx = full_ctx().await;
         let html =
-            assert_value_refused(&ctx, LOGO_URL, "value=not-a-url&sensitive=1", "not-a-url").await;
+            assert_value_refused(&ctx, LOGO_URL, "value=not-a-url&sensitive=0", "not-a-url").await;
         assert!(
             html.contains(">Not saved: invalid URL: relative URL without a base<"),
             "the reason alone, beside the key's own field: {html}"
         );
         assert!(
-            html.contains(r#"name="sensitive" value="1" checked"#),
+            !html.contains(r#"name="sensitive" value="1" checked"#),
             "the box stays as it was submitted: {html}"
         );
     }
@@ -3251,6 +3287,54 @@ mod unset_variable_tests {
                 .value,
             "https://example.com/stored-token"
         );
+    }
+
+    /// SEC-060 goes by what is being submitted: a plain variable's value sent
+    /// with Sensitive ticked is a secret already, so the refusal draws the
+    /// masked field, blank, with the box still ticked. Sending that form back
+    /// as drawn keeps the stored value, as its hint says.
+    #[tokio::test]
+    async fn a_refused_value_submitted_as_sensitive_is_not_in_the_response() {
+        let ctx = full_ctx().await;
+        const KEY: &str = fixture_keys::WEBHOOK_URL;
+        const STORED: &str = "https://hooks.example/old";
+        ctx.store_variable(KEY, STORED, false).await;
+        assert!(
+            edit_form(&ctx, KEY)
+                .await
+                .contains(r#"type="text" name="value" value="https://hooks.example/old""#),
+            "the variable is not masked yet"
+        );
+
+        let refused = save(
+            &ctx,
+            KEY,
+            "value=http%3A%2F%2Fhooks.example%2FT0KEN&sensitive=0&sensitive=1",
+        )
+        .await;
+        let html = String::from_utf8(collect_or_panic(refused).await.body).expect("utf-8");
+        assert!(!html.contains("T0KEN"), "{html}");
+        assert!(
+            html.contains(r#"type="password" name="value" value="" placeholder="******** (set)""#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"type="checkbox" name="sensitive" value="1" checked"#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"id="edit-value-error" role="alert""#),
+            "{html}"
+        );
+        assert!(html.contains("keep the stored value"), "{html}");
+
+        output_html(save(&ctx, KEY, "value=&sensitive=0&sensitive=1").await).await;
+        let row = variables::get_by_key(&ctx, KEY)
+            .await
+            .expect("read")
+            .expect("stored");
+        assert_eq!(row.value, STORED);
+        assert!(row.sensitive);
     }
 
     /// A blank field on a variable with nothing stored is not a value: an
@@ -3497,8 +3581,8 @@ mod create_form_tests {
 
     /// What a refused modal submit must come back as: a 2xx (htmx swaps
     /// nothing else) that replaces the form it was sent from, carrying the
-    /// sentence under Key as an alert the field points at, with what the
-    /// operator typed still in the fields. Returns the form's HTML.
+    /// sentence under Key as an alert the field points at, with the key the
+    /// operator typed still in the field. Returns the form's HTML.
     async fn assert_key_refused_in_place(out: OutputStream, sentence: &str, typed: &str) -> String {
         let buf = collect_or_panic(out).await;
         let header = |name: &str| {
@@ -3613,6 +3697,33 @@ mod create_form_tests {
             "{html}"
         );
         assert!(!html.contains("var-key-error"), "{html}");
+    }
+
+    /// SEC-060: a value sent with Sensitive on, or under a key that is itself
+    /// a secret's, is not in the refused form, whichever field was refused.
+    /// The field comes back masked and says to type it again.
+    #[tokio::test]
+    async fn a_refused_create_does_not_return_a_sensitive_value() {
+        let ctx = admin_ctx().await;
+        for body in [
+            "key=bad+key%21&value=http%3A%2F%2Fhooks.example%2FT0KEN&sensitive=0&sensitive=1",
+            "key=WAFER_RUN_SHARED__WEBHOOK_URL&value=http%3A%2F%2Fhooks.example%2FT0KEN&sensitive=1",
+            "key=bad+STRIPE_SECRET&value=T0KEN&sensitive=0",
+        ] {
+            let html = output_html(post_from_modal(&ctx, body).await).await;
+            assert!(html.contains(r#"class="form-error""#), "{body}: {html}");
+            assert!(!html.contains("T0KEN"), "{body}: {html}");
+            assert!(
+                html.contains(r#"id="var-value" type="password" name="value" value="""#),
+                "{body}: {html}"
+            );
+            assert!(html.contains("Type it again."), "{body}: {html}");
+            assert_eq!(
+                html.contains(r#"value="1" checked"#),
+                body.ends_with("sensitive=1"),
+                "{body}: {html}"
+            );
+        }
     }
 
     /// The same refusals reach a non-htmx post as the JSON API's statuses: a
