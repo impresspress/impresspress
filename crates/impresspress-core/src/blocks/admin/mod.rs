@@ -41,6 +41,8 @@ pub mod masked_config;
 pub mod migrations;
 mod ops;
 mod pages;
+#[cfg(any(feature = "block-llm", feature = "block-tickets"))]
+pub(crate) use pages::variables::variables_search_href;
 mod settings;
 mod users;
 
@@ -356,7 +358,8 @@ const ROUTES: &[EndpointRoute<Route>] = &[
              that value is masked. A variable is masked when it \
              carries the sensitive flag or its key ends in \
              `_SECRET` or `_KEY`; a masked value reads \
-             `********` and is never the real one. Treat an \
+             `********`, or empty when none is stored, and \
+             is never the real one. Treat an \
              unmasked value as readable configuration, not as \
              proof it holds no secret. Read-only: it cannot \
              change a setting.",

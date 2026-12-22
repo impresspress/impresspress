@@ -7,7 +7,7 @@ use wafer_run::{
 
 use super::{
     contracts::{AdminSettingView, AdminSettingsResponse},
-    ops::{self, MASKED_VALUE},
+    ops,
 };
 use crate::{
     blocks::crud,
@@ -16,6 +16,7 @@ use crate::{
         block_settings::{self, BlockSettingsPatch},
         variables::{self, NewVariable, VariablePatch},
     },
+    util::masked_for_reading,
 };
 
 /// `GET /b/admin/api/settings/all`.
@@ -40,11 +41,7 @@ pub(super) async fn handle_list_full(ctx: &dyn Context) -> OutputStream {
                     let is_sensitive = ops::is_sensitive_key(&row.key, i64::from(row.sensitive));
                     let is_system = row.key.starts_with("WAFER_RUN_SHARED__");
                     // Mask sensitive values even in the "full" listing
-                    let value = if is_sensitive {
-                        MASKED_VALUE.to_string()
-                    } else {
-                        row.value.clone()
-                    };
+                    let value = masked_for_reading(&row.key, i64::from(row.sensitive), &row.value);
                     serde_json::json!({
                         "key": row.key,
                         "name": name,
@@ -72,18 +69,13 @@ pub(super) async fn handle_list(ctx: &dyn Context) -> OutputStream {
             // two identical reads differ byte for byte.
             let mut by_key = BTreeMap::new();
             for row in &rows {
-                let sensitive = ops::is_sensitive_key(&row.key, i64::from(row.sensitive));
-                let value = if sensitive {
-                    MASKED_VALUE.to_string()
-                } else {
-                    row.value.clone()
-                };
+                let flag = i64::from(row.sensitive);
                 by_key.insert(
                     row.key.clone(),
                     AdminSettingView {
                         key: row.key.clone(),
-                        value: serde_json::Value::String(value),
-                        sensitive,
+                        value: masked_for_reading(&row.key, flag, &row.value).into(),
+                        sensitive: ops::is_sensitive_key(&row.key, flag),
                     },
                 );
             }
@@ -95,6 +87,18 @@ pub(super) async fn handle_list(ctx: &dyn Context) -> OutputStream {
     }
 }
 
+/// A stored row in the `{id, data}` record envelope the single-variable routes
+/// have always published, declared without a schema until it is typed. The
+/// value is the one a reader may see ([`masked_for_reading`], SEC-060), so a
+/// secret is never sent back, not even to the request that stored it.
+fn row_response(mut row: variables::VariableRow) -> db::Record {
+    row.value = masked_for_reading(&row.key, i64::from(row.sensitive), &row.value).to_string();
+    db::Record {
+        data: row.to_data().into_iter().collect(),
+        id: row.id,
+    }
+}
+
 /// `GET /b/admin/api/settings/{key}`. `{key}` is read only as the route
 /// table bound it.
 pub(super) async fn handle_get(ctx: &dyn Context, msg: &Message) -> OutputStream {
@@ -103,7 +107,7 @@ pub(super) async fn handle_get(ctx: &dyn Context, msg: &Message) -> OutputStream
         Err(response) => return response,
     };
 
-    let mut row = match variables::get_by_key(ctx, key)
+    let row = match variables::get_by_key(ctx, key)
         .await
         .map_err(|e| crud::db_error(e, "Setting not found", "Database error"))
         .and_then(|row| require_row(row, "Setting not found"))
@@ -117,15 +121,7 @@ pub(super) async fn handle_get(ctx: &dyn Context, msg: &Message) -> OutputStream
     // the flag unset leaked its value here; it then masked on flag-or-suffix,
     // so an unrepaired `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD` row
     // leaked instead.
-    if ops::is_sensitive_key(key, i64::from(row.sensitive)) {
-        row.value = MASKED_VALUE.to_string();
-    }
-    // The row is echoed in the `{id, data}` record envelope this endpoint has
-    // always published; it is declared without a schema until it is typed.
-    ok_json(&db::Record {
-        id: row.id.clone(),
-        data: row.to_data().into_iter().collect(),
-    })
+    ok_json(&row_response(row))
 }
 
 /// `PATCH /b/admin/api/settings/{key}`. `{key}` is read only as the route
@@ -207,9 +203,6 @@ pub(super) async fn handle_set(
     )
     .await
     {
-        // Echoed in the `{id, data}` record envelope this endpoint has
-        // always published; declared without a schema until it is typed.
-        //
         // The stored value is never handed back to a request that did not send
         // it: the echo is the row AS STORED, so without this a
         // `PATCH {"sensitive": true}` would answer with the plaintext secret,
@@ -231,18 +224,13 @@ pub(super) async fn handle_set(
         //   right here precisely because the value came in with the request —
         //   the caller already knows it.
         Ok(row) => {
-            let mut data = row.to_data();
+            let mut record = row_response(row);
             if value.is_none() {
-                data.remove("value");
-            } else if ops::is_sensitive_key(&row.key, i64::from(row.sensitive)) {
-                data.insert("value".to_string(), serde_json::json!(MASKED_VALUE));
+                record.data.shift_remove("value");
             }
-            ok_json(&db::Record {
-                id: row.id,
-                data: data.into_iter().collect(),
-            })
+            ok_json(&record)
         }
-        Err(out) => out,
+        Err(refusal) => refusal.into_response(),
     }
 }
 
@@ -277,20 +265,16 @@ pub(super) async fn handle_create(
         body.value.as_deref().unwrap_or(""),
         body.name.as_deref(),
         body.description.as_deref(),
-        // Absent means sensitive. A caller that does not say is protected;
-        // one that wants a plain-text variable says `false`. The old `false`
-        // default published any key without a `_SECRET`/`_KEY` suffix in
-        // plain text unless the operator remembered the box.
-        body.sensitive.unwrap_or(true),
+        // Absent means sensitive, for every key. A caller that does not say is
+        // protected; one that wants a plain-text variable says `false`. A
+        // `PATCH` that creates the row defaults by key instead: see
+        // `config_vars::is_sensitive_by_default_when_created` for why the two
+        // differ.
+        body.sensitive,
     )
     .await
     {
-        // Echoed in the `{id, data}` record envelope this endpoint has
-        // always published; declared without a schema until it is typed.
-        Ok(row) => ok_json(&db::Record {
-            id: row.id.clone(),
-            data: row.to_data().into_iter().collect(),
-        }),
+        Ok(row) => ok_json(&row_response(row)),
         Err(refusal) => refusal.into_response(),
     }
 }
@@ -627,7 +611,7 @@ fn failed_writes(failed: &[(&str, WaferError)], declared: usize) -> WaferError {
 mod tests {
     use wafer_run::InputType;
 
-    use super::*;
+    use super::{ops::MASKED_VALUE, *};
     use crate::{
         config_vars::{FAVICON_URL_KEY, LOGO_ICON_URL_KEY},
         test_support::TestContext,
@@ -1874,52 +1858,80 @@ mod tests {
         );
     }
 
-    /// ...and it may be created empty while ASKING to be masked.
-    ///
-    /// This is the fixture that pins the guard to the KEY rather than to the
-    /// `sensitive` argument. The Add variable modal renders its Sensitive box
-    /// `checked` by default (`pages/variables.rs`, and
-    /// `create_modal_posts_the_flag_explicitly_and_is_checked_by_default`
-    /// asserts it), so every empty variable an operator creates through the UI
-    /// arrives here asking to be masked. Gating the refusal on the argument
-    /// would 400 all of them — and the whole suite would still pass without
-    /// this case, since the allowed case above says `"sensitive": false`.
-    ///
-    /// Safe to allow because what makes a blank row a TRAP is the boot seeder
-    /// owning the key and `delete_variable` protecting it, and both follow from
-    /// the key's declaration or spelling. This row is neither: it is deletable,
-    /// and nothing will ever try to seed it.
+    /// A create that asks to be masked needs a value as much as one whose key
+    /// is a secret's, and absent `sensitive` asks for it.
     #[tokio::test]
-    async fn creating_an_empty_ad_hoc_variable_marked_sensitive_is_allowed() {
-        use crate::test_support::{admin_msg, output_http_status};
+    async fn creating_an_empty_variable_marked_sensitive_is_refused() {
+        use crate::{
+            blocks::admin::fixture_keys::SITE_NOTES,
+            test_support::{admin_msg, output_http_status},
+        };
 
-        let ctx = TestContext::new()
+        let ctx = TestContext::with_admin()
             .await
             .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
-        crate::blocks::admin::migrations::apply(&ctx)
-            .await
-            .expect("apply admin migrations");
+        let create = |body: serde_json::Value| {
+            let msg = admin_msg("create", "/b/admin/api/settings");
+            let ctx = &ctx;
+            async move {
+                let input = InputStream::from_bytes(body.to_string().into_bytes());
+                output_http_status(handle_create(ctx, &msg, input).await).await
+            }
+        };
+        for body in [
+            serde_json::json!({ "key": SITE_NOTES, "value": "", "sensitive": true }),
+            serde_json::json!({ "key": SITE_NOTES, "value": "" }),
+            serde_json::json!({ "key": SITE_NOTES }),
+        ] {
+            assert_eq!(create(body.clone()).await, 400, "{body}");
+            let row = variables::get_by_key(&ctx, SITE_NOTES).await.expect("read");
+            assert!(row.is_none(), "{body}");
+        }
 
-        let post = crate::blocks::admin::test_support::routed(admin_msg(
-            "create",
-            "/b/admin/api/settings",
-        ));
-        let body = serde_json::to_vec(&serde_json::json!({
-            "key": crate::blocks::admin::fixture_keys::SITE_NOTES, "value": "", "sensitive": true
-        }))
-        .expect("serialize request body");
-        assert_eq!(
-            output_http_status(handle_create(&ctx, &post, InputStream::from_bytes(body)).await)
-                .await,
-            200,
-            "the Add variable modal's default flow must not be refused",
-        );
-        assert!(
-            variables::get_by_key(&ctx, crate::blocks::admin::fixture_keys::SITE_NOTES)
-                .await
-                .expect("read back")
-                .is_some()
-        );
+        let body = serde_json::json!({ "key": SITE_NOTES, "value": "v", "sensitive": true });
+        assert_eq!(create(body).await, 200);
+        let row = variables::get_by_key(&ctx, SITE_NOTES)
+            .await
+            .expect("read")
+            .expect("stored");
+        assert_eq!((row.value.as_str(), row.sensitive), ("v", true));
+    }
+
+    /// A sensitive variable holding nothing reads as empty on every read
+    /// route, still flagged; one holding a value reads as the mask.
+    #[tokio::test]
+    async fn an_empty_sensitive_value_is_not_masked() {
+        use crate::{
+            blocks::admin::fixture_keys::{MY_SERVICE_TOKEN, STRIPE_SECRET},
+            test_support::{admin_msg, output_json},
+        };
+
+        let ctx = TestContext::with_admin()
+            .await
+            .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
+        ctx.store_variable(MY_SERVICE_TOKEN, "", true).await;
+        ctx.store_variable(STRIPE_SECRET, "sk-stored", true).await;
+
+        let list = output_json(handle_list(&ctx).await).await;
+        let full = output_json(handle_list_full(&ctx).await).await;
+        for (key, shown) in [(MY_SERVICE_TOKEN, ""), (STRIPE_SECRET, MASKED_VALUE)] {
+            for rows in [&list["settings"], &full] {
+                let row = rows
+                    .as_array()
+                    .expect("a list")
+                    .iter()
+                    .find(|row| row["key"] == key)
+                    .expect("listed");
+                assert_eq!(row["value"], shown, "{row}");
+                assert_eq!(row["sensitive"], true, "{row}");
+            }
+            let msg = crate::blocks::admin::test_support::routed(admin_msg(
+                "retrieve",
+                &format!("/b/admin/api/settings/{key}"),
+            ));
+            let one = output_json(handle_get(&ctx, &msg).await).await;
+            assert_eq!(one["data"]["value"], shown, "{one}");
+        }
     }
 
     /// Making both fields optional must not make an empty body a way to
@@ -2359,6 +2371,173 @@ mod create_tests {
         )
         .await;
         assert!(sensitive_flag(&ctx, crate::blocks::admin::fixture_keys::SITE_MOTTO).await);
+    }
+
+    /// `POST` with `body` as given, and `PATCH` of the same key with the rest
+    /// of it, each on a fresh database: the status, the answer, and what is
+    /// stored.
+    async fn post_and_patch(
+        body: serde_json::Value,
+    ) -> [(u16, serde_json::Value, Option<(String, bool)>); 2] {
+        let key = body["key"].as_str().expect("a key").to_string();
+        let mut rest = body.clone();
+        rest.as_object_mut().expect("an object").remove("key");
+        let mut answers = Vec::new();
+        for (post, sent) in [(true, body), (false, rest)] {
+            let ctx = admin_ctx().await;
+            let input = InputStream::from_bytes(sent.to_string().into_bytes());
+            let out = if post {
+                handle_create(&ctx, &admin_msg("create", "/b/admin/api/settings"), input).await
+            } else {
+                let path = format!("/b/admin/api/settings/{key}");
+                let msg = crate::blocks::admin::test_support::routed(admin_msg("update", &path));
+                handle_set(&ctx, &msg, input).await
+            };
+            let parts = wafer_block::http_codec::collect_http_response(out).await;
+            let stored = variables::get_by_key(&ctx, &key).await.expect("read");
+            answers.push((
+                parts.status,
+                serde_json::from_slice(&parts.body).expect("a JSON answer"),
+                stored.map(|row| (row.value, row.sensitive)),
+            ));
+        }
+        answers.try_into().expect("two answers")
+    }
+
+    /// The two routes that can create a row read an absent `sensitive`
+    /// differently: a `POST` protects every key, a `PATCH` goes by the key's
+    /// declaration and protects what nothing declares.
+    #[tokio::test]
+    async fn an_absent_flag_is_sensitive_on_post_and_by_key_on_patch() {
+        use crate::blocks::{admin::fixture_keys::SITE_MOTTO, email::MAILGUN_DOMAIN};
+
+        // The flag each route stores, `None` where it refuses.
+        for (key, value, on_post, on_patch) in [
+            (MAILGUN_DOMAIN, "", None, Some(false)),
+            (MAILGUN_DOMAIN, "mg.example.com", Some(true), Some(false)),
+            (SITE_MOTTO, "", None, None),
+            (SITE_MOTTO, "move fast", Some(true), Some(true)),
+        ] {
+            let body = serde_json::json!({ "key": key, "value": value });
+            let answers = post_and_patch(body).await;
+            for ((status, answer, row), flag) in answers.into_iter().zip([on_post, on_patch]) {
+                assert_eq!(status, if flag.is_some() { 200 } else { 400 }, "{answer}");
+                assert_eq!(row, flag.map(|flag| (value.to_string(), flag)), "{answer}");
+                if let Some(flag) = flag {
+                    let shown = if flag { ops::MASKED_VALUE } else { value };
+                    assert_eq!(answer["data"]["value"], shown, "{answer}");
+                }
+            }
+
+            // Saying `false` is the way to a plain row on either route.
+            let body = serde_json::json!({ "key": key, "value": value, "sensitive": false });
+            for (status, answer, row) in post_and_patch(body).await {
+                assert_eq!(status, 200, "{answer}");
+                assert_eq!(row, Some((value.to_string(), false)), "{answer}");
+                assert_eq!(answer["data"]["value"], value, "{answer}");
+            }
+        }
+    }
+
+    /// The refusal of an empty sensitive value says why the variable counts as
+    /// sensitive, and offers `"sensitive": false` only where that would work.
+    #[tokio::test]
+    async fn an_empty_sensitive_value_is_refused_with_its_reason() {
+        use crate::blocks::{
+            admin::fixture_keys::{SITE_MOTTO, STRIPE_SECRET},
+            email::MAILGUN_DOMAIN,
+        };
+
+        const OPT_OUT: &str = r#""sensitive": false"#;
+        const UNSAID: &str = r#"No "sensitive" was sent, so"#;
+        for (body, reasons, opt_out) in [
+            (
+                serde_json::json!({ "key": SITE_MOTTO, "value": "" }),
+                [UNSAID, "No block declares"],
+                true,
+            ),
+            (
+                serde_json::json!({ "key": MAILGUN_DOMAIN, "value": "", "sensitive": true }),
+                ["This request marks"; 2],
+                true,
+            ),
+            (
+                serde_json::json!({ "key": STRIPE_SECRET, "value": "" }),
+                ["by its name or declaration"; 2],
+                false,
+            ),
+        ] {
+            let answers = post_and_patch(body).await;
+            for ((status, answer, row), reason) in answers.into_iter().zip(reasons) {
+                assert_eq!((status, row), (400, None), "{answer}");
+                let message = answer["message"].as_str().expect("a message");
+                assert!(message.contains(reason), "{message}");
+                assert!(message.contains("enter a value"), "{message}");
+                assert_eq!(message.contains(OPT_OUT), opt_out, "{message}");
+            }
+        }
+
+        // A key declared plain, which only the POST's default makes sensitive.
+        let body = serde_json::json!({ "key": MAILGUN_DOMAIN, "value": "" });
+        let [(status, answer, row), _] = post_and_patch(body).await;
+        assert_eq!((status, row), (400, None), "{answer}");
+        let message = answer["message"].as_str().expect("a message");
+        assert!(message.contains(UNSAID), "{message}");
+        assert!(message.contains(OPT_OUT), "{message}");
+
+        // Emptying a stored one: the remedy it names works.
+        let ctx = admin_ctx().await;
+        ctx.store_variable(SITE_MOTTO, "stored", true).await;
+        let path = format!("/b/admin/api/settings/{SITE_MOTTO}");
+        let patch = |body: serde_json::Value| {
+            let msg = crate::blocks::admin::test_support::routed(admin_msg("update", &path));
+            let ctx = &ctx;
+            async move {
+                let input = InputStream::from_bytes(body.to_string().into_bytes());
+                crate::test_support::output_http_json(handle_set(ctx, &msg, input).await).await
+            }
+        };
+        let refused = patch(serde_json::json!({ "value": "" })).await;
+        let message = refused["message"].as_str().expect("a message");
+        assert!(message.contains("is stored as sensitive"), "{message}");
+        assert!(message.contains(OPT_OUT), "{message}");
+        patch(serde_json::json!({ "sensitive": false })).await;
+        let emptied = patch(serde_json::json!({ "value": "" })).await;
+        assert_eq!(emptied["data"]["value"], "", "{emptied}");
+    }
+
+    /// Neither route that stores a value sends a sensitive one back; a plain
+    /// one is echoed as stored.
+    #[tokio::test]
+    async fn a_stored_value_is_echoed_only_when_it_is_not_sensitive() {
+        use crate::blocks::admin::fixture_keys::{SITE_MOTTO, STRIPE_SECRET};
+
+        for (body, shown, flag) in [
+            (
+                serde_json::json!({ "key": SITE_MOTTO, "value": "T0KEN" }),
+                ops::MASKED_VALUE,
+                1,
+            ),
+            (
+                serde_json::json!({ "key": STRIPE_SECRET, "value": "T0KEN", "sensitive": false }),
+                ops::MASKED_VALUE,
+                1,
+            ),
+            (
+                serde_json::json!({ "key": SITE_MOTTO, "value": "plain", "sensitive": false }),
+                "plain",
+                0,
+            ),
+        ] {
+            // A PATCH may not unflag a secret's key, so only its POST applies.
+            let routes = if body["key"] == STRIPE_SECRET { 1 } else { 2 };
+            for (status, answer, _) in post_and_patch(body).await.into_iter().take(routes) {
+                assert_eq!(status, 200, "{answer}");
+                assert_eq!(answer["data"]["value"], shown, "{answer}");
+                assert_eq!(answer["data"]["sensitive"], flag, "{answer}");
+                assert!(!answer.to_string().contains("T0KEN"), "{answer}");
+            }
+        }
     }
 
     #[tokio::test]
