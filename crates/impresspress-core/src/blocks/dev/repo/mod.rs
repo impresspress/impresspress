@@ -4,6 +4,19 @@
 //! convention — see `auth/repo/users.rs`). Every query goes through the typed
 //! `wafer_core::clients::database` client, so the schema stays swappable
 //! between SQLite/D1 and Postgres.
+//!
+//! What is here rather than in one of them is what spans two: the end of an
+//! activation, which changes the ledger and the journal together
+//! ([`commit_activation`], [`abandon_activation`]).
+
+use wafer_block::wire::database::BatchWriteResult;
+use wafer_core::clients::database as db;
+use wafer_run::{context::Context, ErrorCode, WaferError};
+
+use self::{
+    generations::GenerationStatus,
+    runtime_state::{ActivationPhase, RuntimeState},
+};
 
 pub mod builds;
 pub mod generations;
@@ -27,6 +40,108 @@ pub fn new_id() -> String {
 /// The current time, RFC 3339, as every other block stamps it.
 pub(crate) fn now() -> String {
     chrono::Utc::now().to_rfc3339()
+}
+
+/// Make generation `id` the live one: its row is `Active` as of `now`, the row
+/// it replaces is `Superseded`, and the journal names it as active with
+/// nothing in flight.
+///
+/// One batch, so the ledger and the journal never disagree about what is
+/// live: a reader, or the next start, finds all of it or none of it.
+///
+/// `state` is the journal as the activation found it. `superseded` is the
+/// generation that was serving; naming `id` itself supersedes nothing. That is
+/// boot finishing a generation the journal already calls active (a hand-edited
+/// row, or a future writer), which would otherwise end with nothing live.
+///
+/// `Err` when the batch failed, and also when `id` has no row to make live. A
+/// batch takes that for an update of nothing, so the rest of it is applied by
+/// then; [`abandon_activation`] puts either right.
+pub async fn commit_activation(
+    ctx: &dyn Context,
+    id: &str,
+    superseded: Option<&str>,
+    state: &RuntimeState,
+    now: &str,
+) -> Result<(), WaferError> {
+    let mut writes = vec![generations::set_status_op(
+        id,
+        GenerationStatus::Active,
+        None,
+        Some(now),
+    )];
+    if let Some(replaced) = superseded.filter(|replaced| *replaced != id) {
+        writes.push(generations::set_status_op(
+            replaced,
+            GenerationStatus::Superseded,
+            None,
+            None,
+        ));
+    }
+    writes.push(runtime_state::write_op(&RuntimeState {
+        active_generation_id: Some(id.to_string()),
+        generation: state.generation.saturating_add(1),
+        ..state.at_rest()
+    }));
+    match db::batch(ctx, writes).await?.first() {
+        Some(BatchWriteResult::Updated(Some(_))) => Ok(()),
+        _ => Err(WaferError::new(
+            ErrorCode::NotFound,
+            format!("generation {id} is not in the ledger"),
+        )),
+    }
+}
+
+/// Record that generation `id` did not go live: its row is `Failed` with
+/// `message`, and the generation that was serving is `Active`.
+///
+/// `owed` says whether something the activation changed is still to be put
+/// back. If so the journal goes on naming `id`, in phase
+/// [`ActivationPhase::Failed`]; if not, it is at rest. Why the generation
+/// failed is on its row either way.
+///
+/// One batch, as [`commit_activation`] is: until all of it is written the
+/// journal says what it said before, and the next activation or start settles
+/// it.
+///
+/// The serving generation's row is written although nothing before the commit
+/// changes it, because a commit can be applied and still answer with an error:
+/// the case [`commit_activation`] names, and in the browser at boot, where each
+/// write exports the database itself and one whose export failed is in memory
+/// all the same.
+pub async fn abandon_activation(
+    ctx: &dyn Context,
+    id: &str,
+    message: &str,
+    owed: bool,
+    state: &RuntimeState,
+) -> Result<(), WaferError> {
+    let mut writes = vec![generations::set_status_op(
+        id,
+        GenerationStatus::Failed,
+        Some(message),
+        None,
+    )];
+    let serving = state.active_generation_id.as_deref();
+    if let Some(serving) = serving.filter(|serving| *serving != id) {
+        writes.push(generations::set_status_op(
+            serving,
+            GenerationStatus::Active,
+            None,
+            None,
+        ));
+    }
+    let journal = if owed {
+        RuntimeState {
+            desired_generation_id: Some(id.to_string()),
+            activation_phase: ActivationPhase::Failed,
+            ..state.clone()
+        }
+    } else {
+        state.at_rest()
+    };
+    writes.push(runtime_state::write_op(&journal));
+    db::batch(ctx, writes).await.map(drop)
 }
 
 /// A JSON-encoded `TEXT` column, returned as **canonical** JSON (sorted keys,
@@ -118,7 +233,11 @@ mod tests {
 
     use wafer_core::clients::database::Record;
 
-    use super::json_text;
+    use super::{
+        generations::{GenerationCause, GenerationRow, NewGeneration},
+        *,
+    };
+    use crate::{blocks::dev::test_support::FakeControl, test_support::TestContext};
 
     fn record(value: serde_json::Value) -> Record {
         let mut data = HashMap::new();
@@ -157,6 +276,183 @@ mod tests {
 
         assert_eq!(json_text(&literal, "manifest"), CANONICAL);
         assert_eq!(json_text(&decoded, "manifest"), CANONICAL);
+    }
+
+    const NOW: &str = "2026-12-23T00:00:00+00:00";
+
+    async fn insert(ctx: &TestContext, id: &str) {
+        generations::insert(
+            ctx,
+            &NewGeneration {
+                id: id.to_string(),
+                parent_id: None,
+                cause: GenerationCause::SiteWrite,
+                site_manifest_json: r#"{"files":[]}"#.to_string(),
+                block_manifest_json: "[]".to_string(),
+                manifest_sha256: "aa".to_string(),
+            },
+        )
+        .await
+        .expect("insert a generation");
+    }
+
+    async fn row(ctx: &TestContext, id: &str) -> GenerationRow {
+        generations::get(ctx, id).await.expect("read a generation")
+    }
+
+    /// `serving` is live and `next` is being published: the ledger, and the
+    /// journal as the activation of `next` found it, which is what both ends
+    /// of an activation are given.
+    async fn publishing(ctx: &TestContext) -> RuntimeState {
+        insert(ctx, "serving").await;
+        insert(ctx, "next").await;
+        let found = RuntimeState {
+            active_generation_id: None,
+            desired_generation_id: None,
+            activation_phase: ActivationPhase::Idle,
+            generation: 0,
+        };
+        commit_activation(ctx, "serving", None, &found, "2026-12-22T00:00:00+00:00")
+            .await
+            .expect("commit the serving generation");
+        let found = runtime_state::read(ctx).await.expect("read the journal");
+        runtime_state::write(
+            ctx,
+            &RuntimeState {
+                desired_generation_id: Some("next".to_string()),
+                activation_phase: ActivationPhase::Publishing,
+                ..found.clone()
+            },
+        )
+        .await
+        .expect("journal the publish");
+        found
+    }
+
+    /// The new row, the one it replaces and the journal change in one batch.
+    #[tokio::test]
+    async fn a_commit_is_one_write() {
+        let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+        let found = publishing(&ctx).await;
+        let (ctx, log) = ctx.record_writes();
+
+        commit_activation(&ctx, "next", Some("serving"), &found, NOW)
+            .await
+            .expect("commit");
+
+        assert_eq!(log.lock().expect("write log").batch_ops, [3]);
+        let next = row(&ctx, "next").await;
+        assert_eq!(next.status, GenerationStatus::Active);
+        assert_eq!(next.activated_at.as_deref(), Some(NOW));
+        assert_eq!(
+            row(&ctx, "serving").await.status,
+            GenerationStatus::Superseded
+        );
+        assert_eq!(
+            runtime_state::read(&ctx).await.expect("read the journal"),
+            RuntimeState {
+                active_generation_id: Some("next".to_string()),
+                desired_generation_id: None,
+                activation_phase: ActivationPhase::Idle,
+                generation: found.generation + 1,
+            }
+        );
+    }
+
+    /// A generation does not replace itself.
+    #[tokio::test]
+    async fn committing_the_serving_generation_again_leaves_it_active() {
+        let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+        let found = publishing(&ctx).await;
+        commit_activation(&ctx, "serving", Some("serving"), &found, NOW)
+            .await
+            .expect("commit");
+        assert_eq!(row(&ctx, "serving").await.status, GenerationStatus::Active);
+    }
+
+    /// A generation that has left the ledger cannot go live, and the caller
+    /// is told; abandoning it then leaves the serving one as it was.
+    #[tokio::test]
+    async fn a_generation_without_a_row_does_not_go_live() {
+        let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+        let found = publishing(&ctx).await;
+        generations::delete_many(&ctx, &["next".to_string()])
+            .await
+            .expect("delete the row");
+
+        let refused = commit_activation(&ctx, "next", Some("serving"), &found, NOW)
+            .await
+            .expect_err("there is no row to make live");
+        assert!(refused.message.contains("next"), "{}", refused.message);
+
+        abandon_activation(&ctx, "next", "it is gone", false, &found)
+            .await
+            .expect("abandon");
+        assert_eq!(row(&ctx, "serving").await.status, GenerationStatus::Active);
+        assert_eq!(
+            runtime_state::read(&ctx).await.expect("read the journal"),
+            found
+        );
+    }
+
+    /// The same three rows, in one batch, for an activation that did not
+    /// happen.
+    #[tokio::test]
+    async fn abandoning_an_activation_is_one_write() {
+        let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+        let found = publishing(&ctx).await;
+        let (ctx, log) = ctx.record_writes();
+
+        abandon_activation(&ctx, "next", "disk is full", false, &found)
+            .await
+            .expect("abandon");
+
+        assert_eq!(log.lock().expect("write log").batch_ops, [3]);
+        let next = row(&ctx, "next").await;
+        assert_eq!(next.status, GenerationStatus::Failed);
+        assert_eq!(next.failure_message.as_deref(), Some("disk is full"));
+        assert_eq!(next.activated_at, None);
+        assert_eq!(row(&ctx, "serving").await.status, GenerationStatus::Active);
+        assert_eq!(
+            runtime_state::read(&ctx).await.expect("read the journal"),
+            found
+        );
+    }
+
+    /// While something is still to be put back, the journal goes on naming
+    /// the generation. The row says what the caller has to say each time.
+    #[tokio::test]
+    async fn the_journal_names_a_failed_generation_until_nothing_is_owed() {
+        let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+        let found = publishing(&ctx).await;
+
+        abandon_activation(&ctx, "next", "disk is full", true, &found)
+            .await
+            .expect("abandon");
+        let owed = runtime_state::read(&ctx).await.expect("read the journal");
+        assert_eq!(
+            owed,
+            RuntimeState {
+                desired_generation_id: Some("next".to_string()),
+                activation_phase: ActivationPhase::Failed,
+                ..found.clone()
+            }
+        );
+
+        abandon_activation(&ctx, "next", "disk is full; undone", false, &owed)
+            .await
+            .expect("settle");
+        assert_eq!(
+            runtime_state::read(&ctx).await.expect("read the journal"),
+            found
+        );
+        let next = row(&ctx, "next").await;
+        assert_eq!(next.status, GenerationStatus::Failed);
+        assert_eq!(
+            next.failure_message.as_deref(),
+            Some("disk is full; undone")
+        );
+        assert_eq!(row(&ctx, "serving").await.status, GenerationStatus::Active);
     }
 
     #[test]

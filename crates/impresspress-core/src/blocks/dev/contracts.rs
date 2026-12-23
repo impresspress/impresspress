@@ -29,7 +29,8 @@ pub struct StatusResponse {
     pub runtime_generation: u64,
     /// Blocks in the active generation.
     pub blocks: Vec<ActiveBlockView>,
-    /// The activation in progress, if any.
+    /// The activation in progress, or one that failed and is still to be put
+    /// back; null when there is neither.
     pub activation: Option<ActivationView>,
     /// What the sandbox's content stores hold right now.
     pub storage: StorageUsage,
@@ -98,7 +99,8 @@ pub struct ActiveBlockView {
     pub routes: Vec<DynamicRoute>,
 }
 
-/// An activation the sandbox is working through right now.
+/// An activation the sandbox is working through right now, or one that failed
+/// and is still to be put back (phase `failed`).
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ActivationView {
@@ -106,7 +108,8 @@ pub struct ActivationView {
     pub generation_id: String,
     /// Which phase it has reached.
     pub phase: ActivationPhase,
-    /// Human-readable detail for the progress panel.
+    /// Human-readable detail for the progress panel: why it failed, for phase
+    /// `failed`, and empty for every other.
     pub detail: String,
 }
 

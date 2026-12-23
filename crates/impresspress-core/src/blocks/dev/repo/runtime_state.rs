@@ -1,10 +1,18 @@
 //! The single-row activation journal (`impresspress__dev__runtime_state`).
 //!
-//! Written before and after every phase of an activation so a service worker
-//! that dies mid-swap can converge on restart: a non-empty
-//! `desired_generation_id` is a recovery journal, not a leftover.
+//! Written at the start of every phase of an activation, and with the
+//! generation's own row at its end ([`super::commit_activation`],
+//! [`super::abandon_activation`]), so a service worker that dies mid-swap can
+//! converge on restart: a non-empty `desired_generation_id` is a recovery
+//! journal, not a leftover. It is empty only when nothing is owed: the last
+//! activation went live, or everything it changed is put back.
 
-use wafer_block::db::{Filter, FilterOp};
+use std::collections::HashMap;
+
+use wafer_block::{
+    db::{Filter, FilterOp},
+    wire::database::BatchWrite,
+};
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
@@ -18,7 +26,7 @@ pub const TABLE: &str = "impresspress__dev__runtime_state";
 const SINGLETON_COLUMN: &str = "singleton_id";
 const SINGLETON_ID: i64 = 1;
 
-/// Where an in-flight activation has got to.
+/// Where an activation has got to.
 ///
 /// `Active` appears only in progress lists — once the swap is journalled the
 /// activation is over and the row rests at `Idle`.
@@ -37,7 +45,9 @@ pub enum ActivationPhase {
     Publishing,
     /// The generation is live.
     Active,
-    /// The activation was abandoned; the previous generation is still live.
+    /// The activation failed, and what it changed is not all put back yet:
+    /// the next publish or start tries again. The previous generation is
+    /// still the active one.
     Failed,
 }
 
@@ -75,12 +85,24 @@ pub struct RuntimeState {
     /// The generation currently serving, or `None` on a fresh instance.
     pub active_generation_id: Option<String>,
     /// The generation an in-flight (or interrupted) activation is converging
-    /// on. Non-empty on startup means recovery is owed.
+    /// on, or, in phase `Failed`, the one still to be undone. Non-empty on
+    /// startup means recovery is owed.
     pub desired_generation_id: Option<String>,
     /// Where that activation had got to.
     pub activation_phase: ActivationPhase,
     /// Monotonic counter, incremented once per completed activation.
     pub generation: u64,
+}
+
+impl RuntimeState {
+    /// This journal with nothing in flight and nothing owed.
+    pub fn at_rest(&self) -> Self {
+        Self {
+            desired_generation_id: None,
+            activation_phase: ActivationPhase::Idle,
+            ..self.clone()
+        }
+    }
 }
 
 impl Default for RuntimeState {
@@ -139,31 +161,42 @@ fn decode(record: &db::Record) -> Result<RuntimeState, WaferError> {
 
 /// Overwrite the journal with `state`, stamping `updated_at`.
 pub async fn write(ctx: &dyn Context, state: &RuntimeState) -> Result<(), WaferError> {
-    let data = crate::util::json_map(serde_json::json!({
+    db::update_by_filters(ctx, TABLE, vec![the_row()], columns(state)).await
+}
+
+/// [`write`] as one write of a batch, for the two moments the journal changes
+/// together with the generation it names (`super::commit_activation`,
+/// `super::abandon_activation`).
+pub fn write_op(state: &RuntimeState) -> BatchWrite {
+    BatchWrite::UpdateWhere {
+        collection: TABLE.to_string(),
+        filters: crate::util::to_wire_filters(&[the_row()]),
+        data: columns(state),
+    }
+}
+
+/// The filter that addresses the one row (see [`SINGLETON_COLUMN`]).
+fn the_row() -> Filter {
+    Filter {
+        field: SINGLETON_COLUMN.to_string(),
+        operator: FilterOp::Equal,
+        value: serde_json::json!(SINGLETON_ID),
+    }
+}
+
+/// Every column but the key, as `state` has them.
+fn columns(state: &RuntimeState) -> HashMap<String, serde_json::Value> {
+    crate::util::json_map(serde_json::json!({
         "active_generation_id": state.active_generation_id,
         "desired_generation_id": state.desired_generation_id,
         "activation_phase": state.activation_phase.as_str(),
         "generation": state.generation,
         "updated_at": super::now(),
-    }));
-
-    db::update_by_filters(
-        ctx,
-        TABLE,
-        vec![Filter {
-            field: SINGLETON_COLUMN.to_string(),
-            operator: FilterOp::Equal,
-            value: serde_json::json!(SINGLETON_ID),
-        }],
-        data,
-    )
-    .await
+    }))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
     use crate::{blocks::dev::test_support::FakeControl, test_support::TestContext};
 

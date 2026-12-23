@@ -103,9 +103,10 @@ var steps = document.getElementById('dev-progress-steps');
 
 // The activation ladder, in `ActivationPhase`'s own order and spelling (the
 // serde form is what `/b/dev/api/status` sends). `idle` — nothing in flight
-// — and `failed` — abandoned, the previous generation still live — are
-// states of the whole activation rather than steps within it, so they are
-// rendered on the list itself via `data-phase` and never as extra steps.
+// — and `failed` — it did not go live and is not all put back yet, the
+// previous generation still the active one — are states of the whole
+// activation rather than steps within it, so they are rendered on the list
+// itself via `data-phase` and never as extra steps.
 var PHASES = [
   ['validating', 'Validating'],
   ['building_runtime', 'Building runtime'],
@@ -154,8 +155,8 @@ function drawLadder(phase, finished) {
 // The ladder of an activation that has already FINISHED, and the generation
 // it produced — or `null` when this page has not watched one finish.
 //
-// The journal only describes an activation while it is in flight: the moment
-// the swap is recorded the row rests at `idle` (`repo/runtime_state.rs`), so
+// The journal says nothing of an activation that went live: the moment the
+// swap is recorded the row rests at `idle` (`repo/runtime_state.rs`), so
 // `/b/dev/api/status` stops mentioning the phases it passed through. A
 // compile that took forty seconds would therefore leave a BLANK ladder at the
 // next status read. Two accounts of a finished activation survive it: the
@@ -209,9 +210,9 @@ function renderStatus(status) {
     log('activation: ' + phase + (activation ? ' (' + activation.generation_id + ')' : ''));
     lastPhase = phase;
   }
-  // `detail` is free text the activation may carry for exactly this panel.
-  // Nothing sets it yet, so it is logged only when there is something to
-  // log rather than emitting a blank line on every poll.
+  // `detail` is free text the activation may carry for exactly this panel:
+  // why it failed, in phase `failed`, and empty in every other. Logged once
+  // per text, not on every poll.
   if (activation && activation.detail && activation.detail !== lastDetail) {
     log(activation.detail);
     lastDetail = activation.detail;
