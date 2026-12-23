@@ -103,7 +103,9 @@ by the same text.
 
 - has a site file whose name itself holds an escape, such as `a%20b.png`,
 - builds the addresses of such object keys in a client of their own,
-- decodes `request.param(..)` in a block written with `wafer_guest`,
+- has a block written with `wafer_guest` that decodes `request.param(..)`, or
+  whose paths or parameters hold more than letters, digits, `-`, `.`, `_` and
+  `~`,
 - or has a block or a host in Rust that compares the path, takes data out of
   it, or writes `req.resource`.
 
@@ -113,8 +115,11 @@ by the same text.
   its address `/a%20b.png`.
 - Encode a key part by part, and one with an empty part, a `.` or a `..` as a
   whole, its slashes as `%2F`.
-- Remove that decoding when the block is next compiled. A block that is already
-  compiled works as before.
+- Remove that decoding when the block is next compiled. A compiled block has to
+  be built again, with the new `wafer_guest`, only if a path it declares, or a
+  parameter it does not decode, contains a `*`, `[`, `]`, `^` or `|`, a `%` that
+  starts no escape, an escape that this spelling writes otherwise (`%40` is `@`,
+  `%c3` is `%C3`), or a `//`, which the path then has to write as `/`.
 - `msg.path()`, `req.resource` and `http.path` hold the one spelling, and
   `http.raw_path` the path as it was received: read a URL inside the path, or
   a signature over it, from there. Put a path of your own through
