@@ -43,7 +43,8 @@ pub async fn initialize() -> Result<(), JsValue> {
 }
 
 /// Resolves to `{ response, after }`: the service worker hands `response` to
-/// `respondWith` and `after` to `event.waitUntil`. See
+/// `respondWith` and `after` to `event.waitUntil`. Rejects only when the
+/// runtime can answer nothing any more. See
 /// `impresspress_browser::dispatch_request`.
 #[wasm_bindgen]
 pub async fn handle_request(req: web_sys::Request) -> Result<JsValue, JsValue> {

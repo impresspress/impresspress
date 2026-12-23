@@ -48,19 +48,19 @@ pub(crate) fn encode(offset: u64) -> String {
 /// caller *begins* a cursor walk, `Some(String::new())`), matching
 /// `wafer-block-local-storage::cursor_start_index`. A cursor that isn't valid
 /// base64 / UTF-8 / an offset is a client error, surfaced as
-/// [`StorageError::Internal`] with the same message shape as the local-storage
-/// backend.
+/// [`StorageError::InvalidArgument`] with the same message shape as the
+/// local-storage backend.
 pub(crate) fn decode(cursor: &str) -> Result<u64, StorageError> {
     if cursor.is_empty() {
         return Ok(0);
     }
     let bytes = Base64UrlUnpadded::decode_vec(cursor)
-        .map_err(|e| StorageError::Internal(format!("invalid storage list cursor: {e}")))?;
+        .map_err(|e| StorageError::InvalidArgument(format!("invalid storage list cursor: {e}")))?;
     let text = std::str::from_utf8(&bytes).map_err(|e| {
-        StorageError::Internal(format!("invalid storage list cursor (not utf-8): {e}"))
+        StorageError::InvalidArgument(format!("invalid storage list cursor (not utf-8): {e}"))
     })?;
     text.parse::<u64>().map_err(|e| {
-        StorageError::Internal(format!("invalid storage list cursor (not an offset): {e}"))
+        StorageError::InvalidArgument(format!("invalid storage list cursor (not an offset): {e}"))
     })
 }
 
@@ -125,27 +125,32 @@ mod tests {
         assert_ne!(token, "25");
     }
 
+    /// Why `decode` refuses `cursor`, which must be as the caller's mistake.
+    fn refusal(cursor: &str) -> String {
+        match decode(cursor) {
+            Err(StorageError::InvalidArgument(msg)) => msg,
+            other => panic!("expected StorageError::InvalidArgument, got {other:?}"),
+        }
+    }
+
     #[test]
     fn malformed_base64_is_client_error() {
-        match decode("not valid base64!!!") {
-            Err(StorageError::Internal(msg)) => {
-                assert!(msg.contains("invalid storage list cursor"), "got: {msg}");
-            }
-            other => panic!("expected StorageError::Internal, got {other:?}"),
-        }
+        let msg = refusal("not valid base64!!!");
+        assert!(msg.contains("invalid storage list cursor"), "got: {msg}");
+    }
+
+    #[test]
+    fn non_utf8_payload_is_client_error() {
+        let msg = refusal(&Base64UrlUnpadded::encode_string(&[0xff, 0xfe]));
+        assert!(msg.contains("not utf-8"), "got: {msg}");
     }
 
     #[test]
     fn non_offset_payload_is_client_error() {
         // Valid base64 of a non-numeric string — decodes to UTF-8 but not to an
         // offset.
-        let token = Base64UrlUnpadded::encode_string(b"some/object/key.txt");
-        match decode(&token) {
-            Err(StorageError::Internal(msg)) => {
-                assert!(msg.contains("not an offset"), "got: {msg}");
-            }
-            other => panic!("expected StorageError::Internal, got {other:?}"),
-        }
+        let msg = refusal(&Base64UrlUnpadded::encode_string(b"some/object/key.txt"));
+        assert!(msg.contains("not an offset"), "got: {msg}");
     }
 
     #[test]
