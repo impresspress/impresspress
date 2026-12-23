@@ -1,0 +1,293 @@
+//! What `impresspress deploy` says when it stops part-way: what it had
+//! already changed by then, which version is live, and what to do.
+//!
+//! The binary deploys a project with stand-ins for `wrangler`, `cargo` and
+//! `worker-build` (`support/cloudflare_cli.rs`), and both versions it uploads
+//! are previewed at a small server here, which answers the deploy's requests
+//! the way a Worker does.
+//!
+//! Without `embed-assets` the CLI has no assets of its own to publish, and
+//! refuses such a deploy before it asks for anything to be migrated.
+
+#![cfg(all(unix, feature = "embed-assets"))]
+
+#[path = "support/cloudflare_cli.rs"]
+mod cloudflare_cli;
+
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::Arc,
+    thread,
+};
+
+use impresspress::cli::helpers::cloudflare::{
+    assets::release_manifest_from_staged_dir,
+    prepared::{canonical_sha256, VerifyResponse, PREPARE_ENDPOINT, VERIFY_ENDPOINT},
+};
+use impresspress_core::{
+    builder::{BlockInitOutcome, BootReport, StepOutcome, DEPLOY_RESPONSE_SCHEMA_VERSION},
+    PreparedRuntimePlan, PreparedRuntimeStructure, WaferLockIdentity,
+};
+
+const DEPLOY_TOKEN: &str = "the-deploy-token";
+
+/// The plan a Worker built from the stand-in's wasm exports for a project
+/// without release assets and without a `wafer.lock`.
+fn plan() -> PreparedRuntimePlan {
+    let wasm = impresspress_core::util::sha256_hex(cloudflare_cli::WORKER_WASM);
+    let no_assets = tempfile::tempdir().unwrap();
+    let release = release_manifest_from_staged_dir(no_assets.path()).unwrap();
+    PreparedRuntimePlan::new_with_config_generation(
+        "site",
+        canonical_sha256(&wasm).unwrap(),
+        "1".repeat(32),
+        WaferLockIdentity::absent(),
+        release.prepared_identity().unwrap(),
+        PreparedRuntimeStructure {
+            application_blocks: Vec::new(),
+            routes: Vec::new(),
+            built_in_route_count: 0,
+            block_settings: Default::default(),
+            block_configs: Default::default(),
+            final_block_configs: Default::default(),
+            wrap_grants: Vec::new(),
+            deployment_wrap_grants: Vec::new(),
+        },
+    )
+    .unwrap()
+}
+
+/// The answer to a prepare request that did everything: the status and body.
+fn prepared() -> (u16, String) {
+    let report = BootReport {
+        sealed: true,
+        grants: StepOutcome::succeeded(),
+        seed: StepOutcome::succeeded(),
+        blocks: vec![BlockInitOutcome::succeeded("impresspress/admin")],
+        degraded: Vec::new(),
+        ok: true,
+    };
+    let body = serde_json::json!({
+        "schema_version": DEPLOY_RESPONSE_SCHEMA_VERSION,
+        "init_report": report,
+        "plan": plan(),
+    });
+    (200, body.to_string())
+}
+
+/// The answer to a verify request that found everything in place.
+fn verified() -> (u16, String) {
+    let body = serde_json::to_string(&VerifyResponse {
+        schema_version: DEPLOY_RESPONSE_SCHEMA_VERSION,
+        ok: true,
+        summary: plan().summary().unwrap(),
+        release_asset_verified: true,
+        release_asset: None,
+        password_hasher: impresspress_password::probe::Report {
+            protocol: impresspress_password::protocol::PROTOCOL_VERSION,
+            answer: impresspress_password::probe::Answer::MalformedHash,
+        },
+    });
+    (200, body.unwrap())
+}
+
+/// Answer one request the way an unpromoted Worker version does: 404 without
+/// the deploy token, `prepare` and [`verified`] on the two `/_deploy/`
+/// endpoints, and 200 on every page.
+fn answer(mut socket: TcpStream, prepare: &(u16, String)) {
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+        let read = socket.read(&mut chunk).unwrap();
+        assert!(read > 0, "the request ended inside its head");
+        head.extend_from_slice(&chunk[..read]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    let request = head.lines().next().unwrap();
+    let has_token = head
+        .lines()
+        .any(|line| line.eq_ignore_ascii_case(&format!("x-deploy-token: {DEPLOY_TOKEN}")));
+
+    let (status, body) = if !has_token {
+        (404, String::new())
+    } else if request.starts_with(&format!("POST {PREPARE_ENDPOINT} ")) {
+        prepare.clone()
+    } else if request.starts_with(&format!("POST {VERIFY_ENDPOINT} ")) {
+        verified()
+    } else {
+        (200, String::new())
+    };
+    write!(
+        socket,
+        "HTTP/1.1 {status} Answer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+/// The address of a server that [`answer`]s every request until the test ends.
+fn spawn_preview(prepare: (u16, String)) -> String {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let prepare = Arc::new(prepare);
+    thread::spawn(move || {
+        for socket in listener.incoming() {
+            let prepare = prepare.clone();
+            thread::spawn(move || answer(socket.unwrap(), &prepare));
+        }
+    });
+    format!("http://{address}")
+}
+
+/// Deploy to a Worker that already exists, whose prepare request is answered
+/// with `prepare`. Every `wrangler` command that contains `failing` fails.
+/// Returns what [`cloudflare_cli::run_cli`] does.
+fn deploy(prepare: (u16, String), failing: Option<&str>) -> (bool, String, Vec<String>) {
+    let programs = cloudflare_cli::stand_ins();
+    let answers = programs.path();
+    fs::write(
+        answers.join("secrets"),
+        "IMPRESSPRESS_DEPLOY_TOKEN\nWAFER_RUN__AUTH__JWT_SECRET\n",
+    )
+    .unwrap();
+    fs::write(answers.join("preview"), spawn_preview(prepare)).unwrap();
+    if let Some(command) = failing {
+        fs::write(answers.join("fails"), command).unwrap();
+    }
+    cloudflare_cli::run_cli(
+        answers,
+        "",
+        &[
+            "deploy",
+            "--target",
+            "cloudflare",
+            "--password-hasher",
+            "keep",
+        ],
+        &[("IMPRESSPRESS_DEPLOY_TOKEN", DEPLOY_TOKEN)],
+    )
+}
+
+/// Every one of `parts` is in `said`.
+fn assert_says(said: &str, parts: &[&str]) {
+    for part in parts {
+        assert!(said.contains(part), "{part:?} missing from:\n{said}");
+    }
+}
+
+/// The final version could not be uploaded, after the prepare request had
+/// migrated the database: nothing was promoted.
+#[test]
+fn a_deploy_stopped_after_prepare_says_the_database_is_migrated_and_what_is_live() {
+    let (ok, said, commands) = deploy(prepared(), Some("/wrangler-final.toml"));
+    assert!(!ok, "{said}");
+    assert_says(
+        &said,
+        &[
+            "the database is already migrated for this release",
+            "the previous version is still live",
+            "run the deploy again",
+            "wrangler versions upload failed",
+        ],
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|run| run.starts_with("versions deploy")),
+        "{commands:?}"
+    );
+}
+
+/// The prepare request itself failed, and may have migrated part of the
+/// database before it did.
+#[test]
+fn a_deploy_stopped_by_prepare_says_the_database_may_be_migrated() {
+    let failed = (500, "deploy_init: boot: seal failed".to_string());
+    let (ok, said, commands) = deploy(failed, None);
+    assert!(!ok, "{said}");
+    assert_says(
+        &said,
+        &[
+            "may already be migrated",
+            "the previous version is still live",
+            "run the deploy again",
+            "deploy_init: boot: seal failed",
+        ],
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|run| run.contains("wrangler-final.toml")),
+        "{commands:?}"
+    );
+}
+
+/// The promotion failed, which wrangler can also report after it has made the
+/// version live: the deploy does not guess, and names the command that says
+/// which one is. It waits 30 s before its concurrency smoke, as every deploy
+/// that gets this far.
+#[test]
+fn a_deploy_whose_promotion_failed_names_the_command_that_says_what_is_live() {
+    let (ok, said, commands) = deploy(prepared(), Some("versions deploy"));
+    assert!(!ok, "{said}");
+    let promotion = commands.last().unwrap();
+    let config = promotion
+        .strip_prefix("versions deploy final-1@100% --yes --config ")
+        .unwrap_or_else(|| panic!("{commands:?}\n{said}"));
+    assert_says(
+        &said,
+        &[
+            "the database is already migrated for this release",
+            "either version final-1 or the previous version is live",
+            &format!("`wrangler deployments status --config {config}`"),
+            "run the deploy again",
+        ],
+    );
+}
+
+/// Only the command that applies the cron schedule failed, after the
+/// promotion: the new version is live, and that one command is left to run.
+#[test]
+fn a_deploy_that_only_missed_its_schedule_says_the_new_version_is_live() {
+    let (ok, said, commands) = deploy(prepared(), Some("triggers deploy"));
+    assert!(!ok, "{said}");
+    let promoted = "versions deploy final-1@100% --yes --config ";
+    assert!(
+        commands.iter().any(|run| run.starts_with(promoted)),
+        "{commands:?}\n{said}"
+    );
+    let missed = commands.last().unwrap();
+    assert!(missed.starts_with("triggers deploy --config "), "{missed}");
+    assert_says(
+        &said,
+        &[
+            "version final-1 is live",
+            "only the cron schedule was not applied",
+            &format!("wrangler {missed}"),
+        ],
+    );
+    assert!(!said.contains("the previous version"), "{said}");
+}
+
+/// A Worker is always a release build, so every deploy says how its release
+/// profile could make it smaller and how large the module is, with or without
+/// `--release`. This one stops at its first upload, before anything is
+/// migrated or promoted, and has nothing to add to that command's error.
+#[test]
+fn every_deploy_checks_the_release_profile_and_the_wasm_size() {
+    let (ok, said, _) = deploy(prepared(), Some("/wrangler-candidate.toml"));
+    assert!(!ok, "{said}");
+    assert_says(
+        &said,
+        &[
+            "Suggested [profile.release]",
+            "-> WASM:",
+            "wrangler versions upload failed",
+        ],
+    );
+    assert!(!said.contains("migrated"), "{said}");
+    // What `impresspress build` names as the next step is this deploy.
+    assert!(!said.contains("Next step"), "{said}");
+}

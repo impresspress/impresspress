@@ -137,7 +137,9 @@ impl Metadata {
     }
 }
 
-/// `cargo metadata` for the consumer crate, with its lockfile left as is.
+/// `cargo metadata` for the consumer crate. Not `--locked`: cargo brings a
+/// `Cargo.lock` that no longer fits the manifests up to date here, as it does
+/// when it builds the crate.
 async fn consumer_metadata(repo_root: &Path) -> Result<Metadata> {
     let output = Command::new("cargo")
         .current_dir(repo_root)

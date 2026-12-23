@@ -200,6 +200,45 @@ file as an attachment whatever its type.
 an object that exists and whose bytes are missing or whose store is not
 answering. A read that storage refuses is a 403 or a 429.
 
+### Builds and deploys: the app name is checked, and a stopped deploy says what is live
+
+**What changes.** `[app] name` in `impresspress.toml` is one or more ASCII
+letters, digits, `-`, `_` or `.`. Any other name stops `build` and `serve`, for
+the web and the native target, before they build anything, with an error that
+names the key. A bundle that is given no name takes the one its wasm-pack files
+carry, which is checked in the same way. `boot_redirect` may contain a quote.
+Text that looks like a placeholder of the bundler, such as `__X__`, is kept as
+it is in the name, in `title` and in `boot_redirect`.
+
+`impresspress deploy --target cloudflare` says how far it got when it stops
+after the request that migrates the database:
+
+- whether the database is migrated for this release, or may be;
+- which version is live, or the command that says so;
+- what to do next: run the deploy again, or, when only the cron schedule is
+  missing, the one `wrangler triggers deploy` command that it prints.
+
+Its requests to the new version follow no redirect: one is an answer like any
+other, and fails the check that got it.
+
+`build`, `serve` and `deploy` with `--target cloudflare` always suggest what the
+release profile lacks and print the size of the module. A Worker is always a
+release build, and `--release` changes nothing for it.
+
+**Why.** The name stands in the scripts that start the app, so it has to be one
+they can carry. And once the database is migrated, a bare "wrangler failed"
+leaves open whether visitors already get the new version.
+
+**Who has to act.** Whoever has an `[app] name` with other characters, such as a
+space or an apostrophe, and whoever calls the bundler from Rust.
+
+**What to do.**
+
+- Rename the app in `[app] name`. Visitors see `title`, which may contain any
+  character.
+- In Rust, `impresspress_bundle::bundle::AppConfig::app_name` is an
+  `Option<AppName>`: `Some(AppName::parse("my-app")?)`.
+
 ### Files: reserved bucket names and keys that cannot be uploaded
 
 `POST /b/storage/api/buckets` refuses the names `admin`, `api`, `direct` and
