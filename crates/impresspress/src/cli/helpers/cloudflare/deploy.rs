@@ -210,14 +210,21 @@ fn free_plan_ten_ms_compatible_config(
 /// applied with the command `wrangler triggers deploy`". `impresspress deploy`
 /// is those two commands, so without this call the `[triggers] crons` an
 /// operator configured would never reach the live Worker.
+///
+/// An error names the whole command: when it is all that is left of a deploy,
+/// it can be run by hand ([`super::prepared::TwoStageDeploymentGate::explain`]).
 pub fn wrangler_triggers_deploy(wrangler_toml: &Path) -> Result<()> {
+    let command = format!(
+        "wrangler triggers deploy --config {}",
+        wrangler_toml.display()
+    );
     let status = Command::new("wrangler")
         .args(["triggers", "deploy", "--config"])
         .arg(wrangler_toml)
         .status()
-        .context("run wrangler triggers deploy")?;
+        .with_context(|| format!("run {command}"))?;
     if !status.success() {
-        bail!("wrangler triggers deploy failed (exit {:?})", status.code());
+        bail!("{command} failed (exit {:?})", status.code());
     }
     Ok(())
 }
@@ -274,7 +281,8 @@ fn parse_labeled_line(stdout: &str, label: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Promote an uploaded version to 100% of traffic.
+/// Promote an uploaded version to 100% of traffic. Wrangler can fail after it
+/// has done so, so the error names the command that says which version is live.
 pub fn wrangler_versions_promote(version_id: &str, wrangler_toml: &Path) -> Result<()> {
     let status = Command::new("wrangler")
         .args([
@@ -288,7 +296,12 @@ pub fn wrangler_versions_promote(version_id: &str, wrangler_toml: &Path) -> Resu
         .status()
         .context("run wrangler versions deploy")?;
     if !status.success() {
-        bail!("wrangler versions deploy failed (exit {:?})", status.code());
+        bail!(
+            "wrangler versions deploy failed (exit {:?}); `wrangler deployments status --config \
+             {}` says which version is live",
+            status.code(),
+            wrangler_toml.display()
+        );
     }
     Ok(())
 }
@@ -493,14 +506,6 @@ pub async fn smoke_authenticated_get(preview_url: &str, token: &str, path: &str)
     Ok(())
 }
 
-/// Exercise overlapping ordinary requests against the authenticated final
-/// preview before it is eligible for promotion.
-///
-/// A single `/health` request cannot detect request-concurrency failures in
-/// lazily initialized application blocks. This gate launches a bounded burst
-/// through the existing deploy-token preview bypass and requires every direct
-/// response to be 2xx. Unique query values prevent intermediary caching from
-/// collapsing the requests.
 /// Wait for the structural config generation written by `/_deploy/prepare` to
 /// propagate across Cloudflare colos before the concurrency burst starts.
 ///
@@ -533,6 +538,14 @@ async fn settle_for_kv_propagation(settle: std::time::Duration) {
     tokio::time::sleep(settle).await;
 }
 
+/// Exercise overlapping ordinary requests against the authenticated final
+/// preview before it is eligible for promotion.
+///
+/// A single `/health` request cannot detect request-concurrency failures in
+/// lazily initialized application blocks. This gate launches a bounded burst
+/// through the existing deploy-token preview bypass and requires every direct
+/// response to be 2xx. Unique query values prevent intermediary caching from
+/// collapsing the requests.
 pub async fn smoke_authenticated_concurrency(
     preview_url: &str,
     token: &str,
@@ -881,9 +894,9 @@ pub fn r2_upload_final_deployment_record(
     prepared_plan_hash: &str,
 ) -> Result<String> {
     let mut client = WranglerR2Client { bucket };
-    // Retries matter most here: this record is written AFTER promotion, so a
-    // lone spurious wrangler failure would fail a deploy whose Worker is
-    // already live.
+    // Retries matter here too: the database is already migrated, and nothing
+    // is promoted yet, so a lone spurious wrangler failure would stop the
+    // deploy between the two.
     let mut record_key = None;
     with_object_retries(
         "final deployment record",

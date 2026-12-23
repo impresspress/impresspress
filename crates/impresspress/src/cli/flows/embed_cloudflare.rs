@@ -10,34 +10,22 @@ use crate::cli::helpers::{
     cloudflare::{
         analytics, assets, build as cf_build, deploy as cf_deploy, env, first_create,
         password_hasher::{self, PasswordHasherMode},
+        prepared::TwoStageDeploymentGate,
         profile_check, wrangler,
     },
     frontend,
 };
 
-pub async fn build(repo_root: &Path, release: bool) -> Result<()> {
-    build_artifacts(repo_root, release, PasswordHasherMode::Deploy).await
+pub async fn build(repo_root: &Path) -> Result<()> {
+    build_artifacts(repo_root, PasswordHasherMode::Deploy).await
 }
 
 /// Build what a deploy uploads. Under [`PasswordHasherMode::Keep`] the
 /// password-hasher Worker is not built — nothing would deploy it — but its
 /// config is still generated: the deploy reads the hasher's secret names and
 /// deployment through it.
-async fn build_artifacts(
-    repo_root: &Path,
-    release: bool,
-    password_hasher: PasswordHasherMode,
-) -> Result<()> {
+async fn build_artifacts(repo_root: &Path, password_hasher: PasswordHasherMode) -> Result<()> {
     let cfg = env::load(repo_root)?;
-
-    // Inspect [profile.release] before we kick off the long cargo build.
-    // Warns only — doesn't block — but surfaces the most common cause of
-    // missing the Workers 1-second startup-CPU budget, which `wrangler
-    // deploy` enforces at deploy-validation time (error code 10021), not
-    // as a per-request runtime failure.
-    if release {
-        profile_check::check_release_profile(repo_root)?;
-    }
 
     let out_dir = repo_root.join("target/impresspress-cloudflare");
     if out_dir.exists() {
@@ -50,7 +38,14 @@ async fn build_artifacts(
     let hasher_path = wrangler::generate_password_hasher(&cfg, &out_dir)?;
     println!("-> {}", hasher_path.display());
 
-    cf_build::run(repo_root, release).await?;
+    // Inspect [profile.release] before we kick off the long cargo build.
+    // Warns only — doesn't block — but surfaces the most common cause of
+    // missing the Workers 1-second startup-CPU budget, which `wrangler
+    // deploy` enforces at deploy-validation time (error code 10021), not
+    // as a per-request runtime failure. After the configs, which refuse a
+    // project's overrides before any command runs.
+    profile_check::check_release_profile(repo_root)?;
+    cf_build::run(repo_root).await?;
 
     // The password-hasher Worker the main Worker's crypto service calls: its
     // own crate, staged against the consumer's `impresspress-password`.
@@ -72,10 +67,7 @@ async fn build_artifacts(
 
     // Post-build: measure the produced WASM. Warns if it's likely to
     // exceed the Workers startup-CPU cap on cold-start.
-    if release {
-        let wasm_path = repo_root.join("build/index_bg.wasm");
-        profile_check::check_wasm_size(&wasm_path)?;
-    }
+    profile_check::check_wasm_size(&repo_root.join("build/index_bg.wasm"))?;
 
     let report = assets::stage(
         repo_root,
@@ -117,8 +109,8 @@ async fn build_artifacts(
     Ok(())
 }
 
-pub async fn serve(repo_root: &Path, release: bool, port: Option<u16>) -> Result<()> {
-    build(repo_root, release).await?;
+pub async fn serve(repo_root: &Path, port: Option<u16>) -> Result<()> {
+    build(repo_root).await?;
 
     let out_dir = repo_root.join("target/impresspress-cloudflare");
     run_wrangler_dev(OsStr::new("wrangler"), &out_dir, port.unwrap_or(8787)).await
@@ -270,10 +262,21 @@ async fn wait_and_run_local_init(
     })))
 }
 
-pub async fn deploy(
+/// Build the project and make it the live version of its Worker. A deploy that
+/// stops after it asked for the database to be migrated says how far it got
+/// and which version is live ([`TwoStageDeploymentGate::explain`]).
+pub async fn deploy(repo_root: &Path, password_hasher_mode: PasswordHasherMode) -> Result<()> {
+    let mut deployment_gate = TwoStageDeploymentGate::new();
+    run_deploy(repo_root, password_hasher_mode, &mut deployment_gate)
+        .await
+        .map_err(|error| deployment_gate.explain(error))
+}
+
+/// The steps of [`deploy`], each recorded in `deployment_gate` once it is done.
+async fn run_deploy(
     repo_root: &Path,
-    release: bool,
     password_hasher_mode: PasswordHasherMode,
+    deployment_gate: &mut TwoStageDeploymentGate,
 ) -> Result<()> {
     let cfg = env::load(repo_root)?;
     let token_key = DEPLOY_TOKEN_KEY;
@@ -300,7 +303,7 @@ pub async fn deploy(
         std::env::var(token_key).ok(),
     )?;
 
-    build_artifacts(repo_root, release, password_hasher_mode).await?;
+    build_artifacts(repo_root, password_hasher_mode).await?;
 
     let out_dir = repo_root.join("target/impresspress-cloudflare");
     // `build()` emits a developer config with a Wrangler build hook for
@@ -317,8 +320,6 @@ pub async fn deploy(
             cfg.worker_name.clone(),
             &wasm_path,
         )?;
-    let mut deployment_gate =
-        crate::cli::helpers::cloudflare::prepared::TwoStageDeploymentGate::new();
     let prepared_release_assets = release_assets.prepared_identity()?;
 
     // 0. The password-hasher Worker first. Every version of the main Worker
@@ -450,10 +451,9 @@ pub async fn deploy(
         release_upload.objects_verified,
         release_upload.deployment_record_key,
     );
-    deployment_gate.assets_verified()?;
 
     // Publish impresspress's own UI asset set (CSS/JS/fonts/logos) to R2 at
-    // their hashed filenames. Independent of this app's release-asset gate
+    // their hashed filenames. Independent of this app's release assets
     // above: these are the shared static assets a lean (no `embed-assets`)
     // Cloudflare build drops at compile time, and `IMPRESSPRESS_ASSET_BASE_URL`
     // (set in every generated wrangler config via
@@ -487,6 +487,7 @@ pub async fn deploy(
              R2-backed target."
         );
     }
+    deployment_gate.assets_verified()?;
 
     // 3. One authenticated request owns every mutation: migrate, seed, reload
     //    final structural state, and export the strict immutable plan.
@@ -523,6 +524,9 @@ pub async fn deploy(
         &application_identity,
         &prepared_module,
     )?;
+    // Written now, for step 7: once the version is live, only the command that
+    // applies these settings is left to fail.
+    let triggers_toml = wrangler::generate_triggers(&cfg, repo_root, &out_dir)?;
     let final_upload = cf_deploy::wrangler_versions_upload(&final_toml)?;
     cf_deploy::verify_artifact_sha256(&wasm_path, &wasm_sha256)?;
     application_identity.verify_repo(repo_root, &wasm_path)?;
@@ -593,6 +597,7 @@ pub async fn deploy(
     // 6. Only the prepared second upload is eligible for promotion.
     deployment_gate.authorize_promotion()?;
     cf_deploy::wrangler_versions_promote(&final_upload.version_id, &final_upload.wrangler_toml)?;
+    deployment_gate.promoted(&final_upload.version_id)?;
     println!("-> promoted {}", final_upload.version_id);
 
     // 7. Worker-level settings last. Neither `wrangler versions upload` nor
@@ -601,7 +606,6 @@ pub async fn deploy(
     //    Worker only here. After promotion, deliberately: the schedule points
     //    at whatever code is serving, and until this line runs that is still
     //    the previous version.
-    let triggers_toml = wrangler::generate_triggers(&cfg, repo_root, &out_dir)?;
     cf_deploy::wrangler_triggers_deploy(&triggers_toml)?;
     println!(
         "-> applied worker-level settings ({})",
