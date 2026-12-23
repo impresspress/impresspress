@@ -922,80 +922,6 @@ pub fn make_database_service() -> std::sync::Arc<dyn DatabaseService> {
     std::sync::Arc::new(BrowserDatabaseService)
 }
 
-// ─── Shared DatabaseService conformance wiring ────────────────────────────────
-//
-// wafer-run #319 ships a backend-agnostic conformance suite
-// (`wafer_core::interfaces::database::conformance::run_conformance`) that drives
-// every `DatabaseService` op against a live service and asserts the concrete
-// observable behavior (CRUD round-trips, the full `FilterOp` surface, sorted /
-// paginated / projected / OR-grouped `list`, atomic `increment_field_where`,
-// insert-then-update and windowed-counter `upsert`, grouped aggregates, raw
-// SQL, schema management). It is the anti-drift mechanism: a `DatabaseService`
-// impl that silently no-ops or fails-open on any single op fails an assertion
-// instead of passing silently. Native SQLite and (gated) PostgreSQL already run
-// it inside wafer-run; this module wires the browser adapter in.
-//
-// ── Coverage achieved here: COMPILE-TIME conformance (no live run) ──
-//
-// `_browser_adapter_is_conformable` typechecks — for the real, shipping
-// `wasm32-unknown-unknown` target — that `BrowserDatabaseService` satisfies the
-// exact `DatabaseService` surface `run_conformance` drives, and that the suite
-// entry point exists under the enabled `conformance` feature. It is compiled by
-// an unconditional wasm32 CI step —
-// `cargo check --tests -p impresspress-browser --target wasm32-unknown-unknown`,
-// in `.github/workflows/ci-shared.yml`, the one body both gates run. The
-// `--tests` flag is required: this
-// `#[cfg(all(test, target_arch = "wasm32"))]` module needs the wasm32 dev-dep
-// `conformance` feature, which a plain `cargo check` (no `--tests`) does not
-// activate — so the plain check does NOT compile it. The dedicated
-// `wasm-pack test --node crates/impresspress-browser` job also builds it, but on
-// a pull request it is gated on a diff touching this crate, `impresspress-core`,
-// `Cargo.toml` or `Cargo.lock` (a merge runs it unconditionally), so on a pull
-// request that changes none of those the unconditional step above is what
-// catches trait-surface drift. A wafer-run pin bump does reach the gated job,
-// via `Cargo.lock`. If the trait surface drifts (a new required op, or a changed
-// signature) or the suite entry is removed/renamed/re-gated, this stops
-// compiling — surfacing the drift at the consumer rather than only inside
-// wafer-run. The assertion is never
-// executed and constructs no trait object, so it makes no sql.js/OPFS bridge
-// call.
-//
-// ── What runs live, and what only typechecks ──
-//
-// `sql_js_conformance` below drives this adapter against REAL sql.js under
-// `wasm-pack test --node`: `js/test/node-hooks.mjs` resolves bridge.js's static
-// `/vendor/sql-wasm-esm.js` import to the vendored build in
-// `crates/impresspress-bundle/assets/vendor/`, and the test installs an
-// in-memory stand-in for the OPFS directory `dbInit` reads and `dbFlush`
-// writes. It pins the unique-key classification (`AlreadyExists`) that
-// `impresspress_core::blocks::crud`'s 409 rests on. The full
-// `run_conformance(&BrowserDatabaseService).await` and
-// `run_existence_probe_conformance` are not run live; this module only
-// typechecks them, and the same two pieces are what a live run would use. So
-// the existence probe's strict decode on sql.js is covered at runtime only by
-// wafer-core's own codec and executor tests: the decode is wafer-core's
-// `exec::table_exists`, which no adapter can override.
-#[cfg(all(test, target_arch = "wasm32"))]
-mod conformance {
-    use wafer_core::interfaces::database::{
-        conformance::{run_conformance, run_existence_probe_conformance},
-        service::DatabaseService,
-    };
-
-    use super::BrowserDatabaseService;
-
-    /// Compile-time proof (never executed) that the browser adapter is a valid
-    /// argument to the shared conformance suite. Typechecking the call — with
-    /// the `&BrowserDatabaseService` → `&dyn DatabaseService` coercion
-    /// `run_conformance` requires — is what enforces the trait-surface
-    /// conformance; awaiting it here would run the whole suite live, which the
-    /// note above says this crate does not do.
-    async fn _browser_adapter_is_conformable(svc: &BrowserDatabaseService) {
-        run_conformance(svc as &dyn DatabaseService).await;
-        run_existence_probe_conformance(svc).await;
-    }
-}
-
 /// The sql.js-on-Node fixtures every live database test shares — this
 /// crate's, and those of a crate built on it (`impresspress-web`'s boot
 /// tests), which turns on the `test-support` feature for its test build only:
@@ -1101,24 +1027,45 @@ export function installMemoryOpfs() {
     }
 }
 
-/// **The `DatabaseService` contract on real sql.js.** A write that duplicates
-/// a primary or unique key is `AlreadyExists` — the 409
-/// `impresspress_core::blocks::crud` answers, without re-reading the key —
-/// and any other refused write is `Internal`. sql.js reports every refusal as
-/// a JS exception carrying only SQLite's text, so this is the one place the
-/// classification can be seen working: the exception comes from the vendored
-/// sql.js build the site serves, through `bridge.js`, into the adapter's own
-/// `create`.
+/// **The `DatabaseService` contract on real sql.js.** `run_conformance` is the
+/// suite wafer-run runs on native SQLite and on PostgreSQL. It drives every
+/// operation and asserts what a caller observes, so an adapter that departs
+/// from the others fails here, and so does a rule the browser's own SQLite
+/// version does not keep: 3.45 reads some decimals in a JSON text back as the
+/// number next to them, which a long list of decimals must not depend on.
+///
+/// The other tests pin what impresspress rests on. A write never adds a
+/// column. A write that duplicates a primary or unique key is `AlreadyExists`
+/// — the 409 `impresspress_core::blocks::crud` answers, without re-reading the
+/// key — and any other refused write is `Internal`. sql.js reports every
+/// refusal as a JS exception carrying only SQLite's text, so this is the one
+/// place the classification can be seen working: the exception comes from the
+/// vendored sql.js build the site serves, through `bridge.js`, into the
+/// adapter's own `create`.
 ///
 /// It runs on [`test_support`]'s in-memory OPFS and fresh database.
 #[cfg(all(test, target_arch = "wasm32"))]
 mod sql_js_conformance {
     use std::collections::HashMap;
 
-    use wafer_core::interfaces::database::service::{DatabaseError, DatabaseService};
+    use wafer_core::interfaces::database::{
+        conformance::{run_conformance, run_existence_probe_conformance},
+        service::{DatabaseError, DatabaseService},
+    };
     use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::test_support::fresh_db;
+
+    #[wasm_bindgen_test]
+    async fn the_shared_suite_passes_on_sql_js() {
+        let svc = fresh_db().await;
+        run_conformance(&svc).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn the_existence_probe_passes_on_sql_js() {
+        run_existence_probe_conformance(&fresh_db().await).await;
+    }
 
     fn row(id: &str, name: Option<&str>) -> HashMap<String, serde_json::Value> {
         let mut row = HashMap::from([("id".to_string(), serde_json::json!(id))]);
