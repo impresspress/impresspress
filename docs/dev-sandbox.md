@@ -316,16 +316,22 @@ rows that are exported, every Stripe/provider-linkage column (a product's
 is reset to "not yet synced" — those ids point at Stripe objects belonging
 to *this* instance, not wherever you re-host the export.
 
-Importing runs only on a fresh instance (nothing published yet). It applies
-`users`, then `local_credentials`, then `user_roles` — in that order, so
-each row's `user_id` already exists by the time it's referenced — and
-upserts every other table by id, so importing the same export twice
-converges to the same state instead of duplicating rows. This isn't wrapped
-in one database transaction: the typed database client the sandbox uses
-doesn't expose a cross-call transaction, so a crash partway through an
-import can leave some tables updated and others not. It's safe to just
-import the same bundle again — every write is keyed on the snapshot's own
-row ids.
+**When it is imported.** On the first load of the site, in each browser. The
+whole bundle is fetched and checked before any of it is stored, so a bundle
+that is incomplete or changed is refused and leaves nothing behind. A load
+that found no bundle, or could not fetch it, or refused it, is made up for by
+the next one, for as long as nobody uses the site: once there is a file in
+the workspace, or an account created since the first load, nothing is
+imported over them. The variable `IMPRESSPRESS__DEV__SEED_ERROR` says why a
+bundle is not on the site; `dev_status` reports it as `seed_error`. To import
+it after all, clear the site's data in that browser, which also deletes what
+was made there.
+
+The rows of `data.json` go into the database in one transaction, together
+with the generation the site becomes: a load that ends half way has brought
+all of them or none, and the next one goes on from there. `users`,
+`local_credentials` and `user_roles` replace what is there; every other table
+is upserted by id.
 
 To serve an exported bundle, unzip it and point an ordinary static file
 server at the unzipped directory:

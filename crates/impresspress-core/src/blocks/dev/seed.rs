@@ -11,6 +11,32 @@
 //! exporter (Plan 4) writes those paths and this reads them; a layout spelled
 //! at two sites is a layout that can be spelled two different ways.
 //!
+//! # When a bundle is imported
+//!
+//! By the first start that finds one, and for as long as the instance is
+//! nobody's ([`readiness`]). A first start can miss it: the origin has no
+//! bundle yet or does not answer, or a file is not what the manifest says it
+//! is. So every start looks again until a seed is in ([`on_boot`]).
+//!
+//! What somebody made here in the meantime ends that. A file in the
+//! workspace, or an account created since the first look, is never imported
+//! over. And a seed in the ledger is not imported again, whether it went
+//! live or not.
+//!
+//! A bundle is imported whole or not at all. What needs only the manifest is
+//! checked before anything is fetched, and everything is fetched and checked
+//! before anything is written. Then its files are stored, and last the
+//! workspace that names them, marked as nobody's work
+//! ([`Workspace::untouched_import`]). Its rows are stored in the one write
+//! that stages the generation it becomes ([`repo::stage_activation`]). So a
+//! start that ends before that write has left files that the next one
+//! replaces, and one that ends after it has left a generation that
+//! `activation::converge_on_boot` finishes.
+//!
+//! Until the seed is live, [`SEED_ERROR_KEY`] says why it is not. Whichever
+//! start finds the reason records it, and whichever takes the seed live
+//! deletes it, in the write that does so ([`repo::commit_activation`]).
+//!
 //! # Why a fetch seam rather than a URL
 //!
 //! `impresspress-core` has no HTTP client, and the host that does — the
@@ -80,22 +106,29 @@
 //! still parses the section, so it can refuse such a seed by name
 //! (`SANDBOX_SEED_REFUSAL`) rather than with serde's "unknown field".
 
+use std::{collections::BTreeMap, sync::Arc};
+
 use serde::{Deserialize, Serialize};
+use wafer_block::wire::database::BatchWrite;
 use wafer_run::context::Context;
 
 #[cfg(feature = "block-dev")]
 use super::repo::seed_info;
 use super::{
+    activation::{self, ActivationError, ActivationIntent, ActivationOutcome, Maintenance},
     artifacts, blobs,
     bypass::BypassRules,
     control::{DynamicBlockSpec, RuntimeControl},
     data_snapshot,
     generation::{GenerationManifest, SiteManifest},
     paths,
-    repo::{self, runtime_state},
+    repo::{self, generations::GenerationCause, runtime_state},
     validation,
     workspace::{self, Workspace},
+    DevShared,
 };
+// audit-allow: granted the same way — the accounts table is a `TABLE_ALLOWLIST` entry too, and `readiness` only reads it
+use crate::blocks::auth::repo::{now_iso, users};
 // audit-allow: the dev block grants itself this table — `dev::wrap_grants()` maps every `TABLE_ALLOWLIST` entry to `read_write(BLOCK_NAME, table)`, which the runtime honours from its flat grant list; the audit attributes grants to the declaring file's block and so cannot see it
 use crate::platform_state::variables::{self, VariablePatch};
 
@@ -201,13 +234,13 @@ pub struct SeedManifest {
     pub sandbox: Option<SandboxSeed>,
 }
 
-/// A future produced by [`SeedFetch::get`].
+/// A future produced by a [`SeedFetch`].
 ///
 /// `LocalBoxFuture`, not `BoxFuture`: the browser's `fetch` resolves through a
 /// `JsFuture`, which is not `Send`, and the sandbox is single-threaded on
 /// every target it runs on. A `Send` bound here would be a bound the only real
 /// implementation cannot satisfy.
-pub type FetchFuture<'a> = futures::future::LocalBoxFuture<'a, Result<Vec<u8>, String>>;
+pub type FetchFuture<'a, T = Vec<u8>> = futures::future::LocalBoxFuture<'a, Result<T, String>>;
 
 /// How the importer reads one file of the seed bundle.
 ///
@@ -219,18 +252,43 @@ pub type FetchFuture<'a> = futures::future::LocalBoxFuture<'a, Result<Vec<u8>, S
 /// both the service worker's `fetch` wrapper and the host tests' in-memory map
 /// are.
 pub trait SeedFetch {
-    /// Fetch `url` (an absolute path under [`ROOT`]).
+    /// Fetch `url` (an absolute path under [`ROOT`], percent-encoded), or
+    /// `None` when the host has no such file.
     ///
-    /// A file the bundle's manifest names but does not carry is an `Err`: the
-    /// manifest is the contract, and a partially-shipped bundle must not
-    /// import as a partial site. Only the *manifest itself* is allowed to be
-    /// absent, and that is the caller's probe, not this call.
-    fn get<'a>(&'a self, url: &'a str) -> FetchFuture<'a>;
+    /// Only the manifest is allowed to be absent, because that is how an
+    /// origin says it has no seed ([`on_boot`]). Every other file is asked for
+    /// with [`Self::get`].
+    fn try_get<'a>(&'a self, url: &'a str) -> FetchFuture<'a, Option<Vec<u8>>>;
+
+    /// Fetch a file the bundle's manifest names.
+    ///
+    /// One the bundle does not carry is an `Err`: the manifest is the
+    /// contract, and a partially-shipped bundle must not import as a partial
+    /// site.
+    fn get<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
+        Box::pin(async move {
+            self.try_get(url)
+                .await?
+                .ok_or_else(|| format!("{url}: the seed manifest names it, but it is not served"))
+        })
+    }
+}
+
+/// The address of the bundle's file at `path`, which is relative to [`ROOT`]
+/// and as the manifest and the file system spell it.
+///
+/// The one place a path becomes an address. A file may be named `c#.html` or
+/// `100%.html`, and in an address those characters mean something, so every
+/// segment is percent-encoded here; the host that serves the bundle decodes
+/// the path once and has the name again.
+fn address(path: &str) -> String {
+    let segments: Vec<String> = path.split('/').map(crate::util::url_path_encode).collect();
+    format!("{ROOT}{}", segments.join("/"))
 }
 
 /// URL of one site file.
 pub fn site_url(path: &str) -> String {
-    format!("{ROOT}site/{path}")
+    address(&format!("site/{path}"))
 }
 
 /// URL of one block's compiled artifact.
@@ -238,17 +296,17 @@ pub fn site_url(path: &str) -> String {
 /// `name` is the short workspace name (`hello`), not the registered
 /// `site/hello` — see [`short_name`].
 pub fn artifact_url(name: &str) -> String {
-    format!("{ROOT}blocks/{name}.wasm")
+    address(&format!("blocks/{name}.wasm"))
 }
 
 /// URL of one file of a block's crate sources.
 pub fn source_url(name: &str, path: &str) -> String {
-    format!("{ROOT}blocks/{name}/{path}")
+    address(&format!("blocks/{name}/{path}"))
 }
 
 /// URL of the data snapshot file.
 pub fn data_url(path: &str) -> String {
-    format!("{ROOT}{path}")
+    address(path)
 }
 
 /// Largest data snapshot a bundle may carry, in bytes.
@@ -268,11 +326,12 @@ pub fn data_url(path: &str) -> String {
 /// What bounded it from above was write cost, not memory: in the browser
 /// every database call that returns has saved the WHOLE sql.js database to
 /// OPFS (`dbFlush` in `impresspress-browser`'s `bridge.js`), so a row-per-call
-/// import saved it once per row. [`data_snapshot::import`] writes the whole
-/// snapshot in one `db::batch`, so an import costs one whole-database save.
-/// The limit stays at 2 MiB until a batched import
-/// of a larger snapshot has been timed on a real browser cold boot; that
-/// measurement, not the write count, is what a higher value has to rest on.
+/// import saved it once per row. The whole snapshot now goes into the one
+/// batch that stages the seed's generation ([`repo::stage_activation`]), so an
+/// import costs one whole-database save. The limit stays at 2 MiB until a
+/// batched import of a larger snapshot has been timed on a real browser cold
+/// boot; that measurement, not the write count, is what a higher value has to
+/// rest on.
 pub const MAX_DATA_BYTES: usize = 2 * 1024 * 1024;
 
 /// The one name the guide may have, beside the manifest.
@@ -291,7 +350,7 @@ pub const MAX_PROMPT_BYTES: usize = 4 * 1024;
 /// URL of the guide.
 #[cfg(feature = "block-dev")]
 pub fn guide_url(path: &str) -> String {
-    format!("{ROOT}{path}")
+    address(path)
 }
 
 /// The one name the sandbox's `llms.txt` may have, beside the manifest — and
@@ -306,7 +365,7 @@ pub const MAX_LLMS_BYTES: usize = paths::MAX_FILE_BYTES;
 /// URL of the sandbox's `llms.txt`.
 #[cfg(feature = "block-dev")]
 pub fn llms_url(path: &str) -> String {
-    format!("{ROOT}{path}")
+    address(path)
 }
 
 /// What a build without `block-dev` refuses a seed carrying a `sandbox`
@@ -333,30 +392,266 @@ pub fn short_name(registered: &str) -> &str {
     registered.strip_prefix("site/").unwrap_or(registered)
 }
 
-/// Whether this instance has never published anything.
+/// What an instance is to the seed its origin serves ([`readiness`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Readiness {
+    /// Nothing was ever staged here and nobody uses it: a seed is imported.
+    Fresh,
+    /// The ledger has a generation, whatever became of it: a seed was
+    /// imported before, or something was published. No seed is imported any
+    /// more.
+    Seeded,
+    /// Nothing was ever staged here, but somebody uses it, and a seed is not
+    /// imported over what they made. Carries the reason, as
+    /// [`SEED_ERROR_KEY`] records it.
+    InUse(String),
+}
+
+/// Whether a generation is in the ledger, whatever became of it.
 ///
-/// Both halves are required. `active_generation_id` alone would call an
-/// instance whose only generation *failed* fresh, and re-seeding over a
-/// workspace someone has already edited is the one outcome a seed import must
-/// never produce; an empty ledger alone would miss nothing today but says
-/// what is actually meant — "nothing has ever been staged here".
-pub async fn is_fresh(ctx: &dyn Context) -> Result<bool, String> {
+/// Both halves of the question are needed. `active_generation_id` alone would
+/// call an instance whose only generation *failed* fresh, and an empty ledger
+/// alone would miss nothing today but says what is actually meant — "nothing
+/// has ever been staged here".
+async fn is_seeded(ctx: &dyn Context) -> Result<bool, String> {
     let state = runtime_state::read(ctx).await.map_err(|e| e.message)?;
     if state.active_generation_id.is_some() {
-        return Ok(false);
+        return Ok(true);
     }
     let recent = repo::generations::list_recent(ctx, 1)
         .await
         .map_err(|e| e.message)?;
-    Ok(recent.is_empty())
+    Ok(!recent.is_empty())
 }
 
-/// Import `manifest` into a fresh instance and return the generation 0 the
-/// caller should activate.
+/// What this instance is to the seed its origin serves.
 ///
-/// `Ok(None)` when the instance is not fresh — a second boot, or a bundle that
-/// was already imported. That is the ordinary case on every boot after the
-/// first, not an error.
+/// The ledger is asked first ([`is_seeded`]).
+///
+/// Then the workspace. Files in it are somebody's work, except those an
+/// import stored and nobody has changed since
+/// ([`Workspace::untouched_import`]): the start that imported them ended
+/// before it had staged a generation, and the next one imports again.
+///
+/// Then the accounts, because a bundle's `data.json` replaces every one of
+/// them. The starter admin's is there before the first look for a seed, so
+/// an account created after that look
+/// ([`runtime_state::first_seed_check`]) is a person's. One made before looks
+/// were recorded cannot be told from the starter admin's. Nothing is asked
+/// when no look is recorded, or when there is no accounts table, because the
+/// runtime carries no auth block.
+pub async fn readiness(ctx: &dyn Context) -> Result<Readiness, String> {
+    if is_seeded(ctx).await? {
+        return Ok(Readiness::Seeded);
+    }
+
+    let ws = workspace::load(ctx).await.map_err(|e| e.message)?;
+    if !ws.files.is_empty() && !ws.untouched_import {
+        return Ok(Readiness::InUse(format!(
+            "this site is in use: its workspace holds {} file(s), and a seed does not replace them",
+            ws.files.len()
+        )));
+    }
+
+    let first_check = runtime_state::first_seed_check(ctx)
+        .await
+        .map_err(|e| e.message)?;
+    if let Some(since) = first_check {
+        if users::any_created_after(ctx, &since)
+            .await
+            .map_err(|e| e.message)?
+        {
+            return Ok(Readiness::InUse(
+                "this site is in use: an account was created on it since its first load, and a \
+                 seed does not replace it"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(Readiness::Fresh)
+}
+
+/// Record the first look for a seed ([`runtime_state::mark_first_seed_check`]),
+/// and settle with it whose the files are that a version before the mark
+/// left. For an instance that is not seeded.
+///
+/// Such a version did not mark what an import stored. But it published every
+/// change under `site/` before it answered, so where nothing was ever staged,
+/// a file there was left by an import that ended early (or by an edit that did,
+/// and was never answered). The files get the mark now
+/// ([`Workspace::untouched_import`]), and from here on it alone says whose
+/// they are: this start may not reach the origin, and the next one has to know
+/// it too. A block is edited without publishing anything, so files of blocks
+/// alone are somebody's work.
+///
+/// The mark is saved first: a start that ends in between has not looked yet.
+async fn record_first_look(ctx: &dyn Context) -> Result<(), String> {
+    let looked = runtime_state::first_seed_check(ctx)
+        .await
+        .map_err(|e| e.message)?;
+    if looked.is_some() {
+        return Ok(());
+    }
+    let mut ws = workspace::load(ctx).await.map_err(|e| e.message)?;
+    if !ws.untouched_import && !workspace::site_manifest(&ws).is_empty() {
+        ws.untouched_import = true;
+        workspace::save(ctx, &ws).await.map_err(|e| e.message)?;
+    }
+    runtime_state::mark_first_seed_check(ctx, &now_iso())
+        .await
+        .map_err(|e| e.message)
+}
+
+/// Put the origin's seed on this instance, when there is one and the
+/// instance is nobody's: import it and activate it as generation 0.
+///
+/// Runs on every start, before `activation::converge_on_boot`, which finishes
+/// or undoes a generation an earlier start staged. `Ok(None)` is the ordinary
+/// answer: a seed was imported before, the origin serves none, or somebody
+/// uses the instance.
+///
+/// The first look is recorded before anything is fetched
+/// ([`record_first_look`]): whatever this start finds, an account created
+/// from now on is one somebody made here.
+///
+/// An `Err` is for the caller to report. The same text is recorded in
+/// [`SEED_ERROR_KEY`] when it is about the bundle or its activation, and so
+/// is the reason no seed is put on an instance somebody uses. On such an
+/// instance the manifest only says whether there is a seed to speak of: one
+/// that cannot be fetched is no failure, and leaves what is recorded.
+pub async fn on_boot(
+    ctx: &dyn Context,
+    shared: &Arc<DevShared>,
+    fetch: &dyn SeedFetch,
+) -> Result<Option<ActivationOutcome>, String> {
+    if is_seeded(ctx).await? {
+        return Ok(None);
+    }
+    record_first_look(ctx).await?;
+    let readiness = readiness(ctx).await?;
+
+    let served = match fetch.try_get(MANIFEST_URL).await {
+        Ok(served) => served,
+        // Whether there is a seed is what could not be learned, so this is
+        // not "no seed": it is the reason the site is still empty.
+        Err(message) if readiness == Readiness::Fresh => {
+            record_failure(ctx, &message).await;
+            return Err(message);
+        }
+        // Somebody uses this instance, so none would be imported, and what is
+        // recorded about it still holds.
+        Err(message) => {
+            tracing::info!(
+                error = %message,
+                "dev sandbox: could not ask the origin for a seed; none is imported on a site \
+                 in use",
+            );
+            return Ok(None);
+        }
+    };
+    let Some(manifest) = served.as_deref().and_then(parse_manifest) else {
+        // No seed, so nothing is wrong with one: what an earlier start
+        // recorded is about a bundle this origin no longer serves.
+        clear_failure(ctx).await;
+        return Ok(None);
+    };
+    if let Readiness::InUse(reason) = readiness {
+        tracing::info!("dev sandbox: {reason}");
+        record_failure(ctx, &reason).await;
+        return Ok(None);
+    }
+    let Some(seed) = import(
+        ctx,
+        shared.control.as_ref(),
+        &shared.bypass,
+        &manifest,
+        fetch,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    match activation::request(
+        ctx,
+        shared,
+        GenerationCause::Seed,
+        seed,
+        // Boot runs outside any request: there is no reply to defer the
+        // cleanup behind, and a task deferred here would be dropped.
+        Maintenance::Inline,
+    )
+    .await
+    {
+        Ok(outcome) => Ok(Some(outcome)),
+        // The symptom is the one the importer records its refusals for, an
+        // empty site, so this is recorded beside them.
+        Err(e) => {
+            let message = not_live(ctx, &manifest, &e).await;
+            record_failure(ctx, &message).await;
+            Err(message)
+        }
+    }
+}
+
+/// Why a bundle that was fetched and checked is not live, for
+/// [`record_failure`].
+///
+/// Two things can have happened, and they differ in what the next start does.
+/// The generation could not be staged: then none of the bundle's rows is
+/// there either, and the next start imports again. Or it is in the ledger and
+/// did not go live: then no start does. The next start goes by the ledger
+/// ([`is_seeded`]), so it is asked which of the two it was.
+async fn not_live(ctx: &dyn Context, manifest: &SeedManifest, error: &ActivationError) -> String {
+    match is_seeded(ctx).await {
+        Ok(true) => not_started(error),
+        Ok(false) => match &manifest.data {
+            // Where to look when it is one of the rows that is refused.
+            Some(data) => format!(
+                "the seed was not imported (its rows are in {}): {error}",
+                data_url(&data.path)
+            ),
+            None => format!("the seed was not imported: {error}"),
+        },
+        Err(_) => format!("the seed could not be started: {error}"),
+    }
+}
+
+/// Why a seed whose generation is in the ledger is not live.
+fn not_started(error: &ActivationError) -> String {
+    format!("the seed was imported and could not be started: {error}")
+}
+
+/// Record why the seed is not live, for a start that could not finish the
+/// generation an earlier one staged (`activation::converge_on_boot`).
+/// Whatever is recorded until then is about an import that has worked since.
+pub(super) async fn record_not_started(ctx: &dyn Context, error: &ActivationError) {
+    record_failure(ctx, &not_started(error)).await;
+}
+
+/// The manifest in `bytes`, or `None` when they are not one.
+///
+/// A body that is not a seed manifest is "no seed", not a failure. A static
+/// host that answers every unknown path with the SPA's `index.html` is the
+/// common case, and on such a host the *absence* of a bundle looks exactly
+/// like this. Said at info: worth seeing when a seed was expected, and not a
+/// fault when one was not.
+fn parse_manifest(bytes: &[u8]) -> Option<SeedManifest> {
+    match serde_json::from_slice(bytes) {
+        Ok(manifest) => Some(manifest),
+        Err(e) => {
+            tracing::info!(
+                error = %e,
+                "dev sandbox: {MANIFEST_URL} did not parse as a seed manifest; booting with no \
+                 seed",
+            );
+            None
+        }
+    }
+}
+
+/// Import `manifest` into an instance that is [`Readiness::Fresh`] and return
+/// the generation 0 the caller should activate, with the rows that come with
+/// it; `Ok(None)` on any other.
 ///
 /// `control` is the runtime seam ([`RuntimeControl::inspect`]) — the boot
 /// caller has one (`impresspress-web`'s `attach` builds the control before
@@ -369,40 +664,43 @@ pub async fn is_fresh(ctx: &dyn Context) -> Result<bool, String> {
 /// the static host would never be shown, so the bundle is refused before
 /// anything is fetched, exactly as a site write to that path is.
 ///
-/// The order is: check every declared spec, fetch and check the sandbox block
-/// (its prompt and guide), fetch and inspect every artifact, check every
-/// guest report, then write the blobs and artifacts, then save the workspace,
-/// then import the data snapshot, and last record the sandbox block — so a
-/// `seed_info` row is never left behind by an import that was refused. The
-/// sandbox steps are `block-dev`'s; a build without it refuses a seed that
-/// has a sandbox block before any of this (`SANDBOX_SEED_REFUSAL`).
+/// The order is: check what needs only the manifest (the declared specs, and
+/// every path and size), fetch and check the sandbox block (its prompt and
+/// guide), fetch and inspect every artifact, check every guest report, fetch
+/// and check every file, fetch and check the data snapshot. Only then is
+/// anything written, so a bundle refused for whatever it says or carries has
+/// left nothing behind. The sandbox steps are `block-dev`'s; a build without
+/// it refuses a seed that has a sandbox block before any of this
+/// (`SANDBOX_SEED_REFUSAL`).
 ///
-/// A workspace saved before its blobs would name content that is not stored,
-/// and every later read of those paths would be a 500; in this order a
-/// failure part-way leaves stored bytes that no manifest names, which costs
-/// storage and nothing else — and a bundle refused for what its guests
-/// report has stored nothing at all.
+/// Written are the blobs, the artifacts, and last the workspace. A workspace
+/// saved before its blobs would name content that is not stored, and every
+/// later read of those paths would be a 500; in this order a failure part-way
+/// leaves stored bytes that no manifest names, which costs storage and
+/// nothing else.
 ///
-/// The returned manifest is *staged* — it has no id and no parent. Minting
-/// those is [`super::activation::request`]'s job, exactly as for every other
-/// generation.
+/// The bundle's rows are not written here: the data snapshot's, a build for
+/// each artifact, and the sandbox block. They travel in the returned intent,
+/// and are stored with the generation or not at all
+/// ([`repo::stage_activation`]).
+///
+/// The manifest in that intent is *staged* — it has no id and no parent.
+/// Minting those is [`super::activation::request`]'s job, exactly as for
+/// every other generation.
 pub async fn import(
     ctx: &dyn Context,
     control: &dyn RuntimeControl,
     bypass: &BypassRules,
     manifest: &SeedManifest,
     fetch: &dyn SeedFetch,
-) -> Result<Option<GenerationManifest>, String> {
+) -> Result<Option<ActivationIntent>, String> {
     let outcome = import_bundle(ctx, control, bypass, manifest, fetch).await;
-    match &outcome {
-        // An attempt that ran and failed, and an attempt that ran and worked:
-        // both are facts about THIS instance, and the second has to clear the
-        // first or a fixed bundle would boot into a stale complaint. A
-        // `Ok(None)` made no attempt at all (this instance is not fresh) and
-        // writes nothing.
-        Err(message) => record_failure(ctx, message).await,
-        Ok(Some(_)) => clear_failure(ctx).await,
-        Ok(None) => {}
+    // An attempt that failed is a fact about THIS instance. One that worked
+    // does not end what an earlier one recorded: the seed is not live yet
+    // ([`clear_failure_op`]). And `Ok(None)` made no attempt at all, because
+    // this instance is not `Fresh`.
+    if let Err(message) = &outcome {
+        record_failure(ctx, message).await;
     }
     outcome
 }
@@ -414,8 +712,8 @@ async fn import_bundle(
     bypass: &BypassRules,
     manifest: &SeedManifest,
     fetch: &dyn SeedFetch,
-) -> Result<Option<GenerationManifest>, String> {
-    if !is_fresh(ctx).await? {
+) -> Result<Option<ActivationIntent>, String> {
+    if readiness(ctx).await? != Readiness::Fresh {
         return Ok(None);
     }
     if manifest.schema_version != SCHEMA_VERSION {
@@ -436,19 +734,6 @@ async fn import_bundle(
             manifest.blocks.len(),
             paths::MAX_BLOCKS
         ));
-    }
-
-    // Every site path against the service worker's bypass rules, before a
-    // single byte is fetched — the same check every site write applies
-    // (`super::bypass`). A seeded site file the service worker sends to the
-    // static host would import, publish and never be shown, and the rules
-    // are the running worker's, so this is a refusal the bundle's author
-    // cannot have run beforehand: it names the path.
-    for entry in &manifest.site {
-        let workspace_path = format!("{}{}", workspace::SITE_PREFIX, entry.path);
-        bypass
-            .refuse_shadowed(&workspace_path)
-            .map_err(|refused| format!("the seed bundle's site file {refused}"))?;
     }
 
     // Every spec, before a single byte is fetched. Two reasons for the
@@ -502,10 +787,16 @@ async fn import_bundle(
         }
     }
 
-    // The sandbox block, if any — the first thing fetched, and verified
-    // before a single site byte is stored, so a bundle whose guide is wrong
-    // stores nothing at all. Held until the end, when the row is written
-    // beside the workspace it describes.
+    // Every file the bundle brings, as the manifest declares it. After the
+    // specs, because a block's sources land under its name.
+    let files = bundle_files(manifest);
+    let mut ws = declared_workspace(bypass, &files)?;
+    if let Some(declared) = &manifest.data {
+        within_limit(&data_url(&declared.path), declared, MAX_DATA_BYTES)?;
+    }
+
+    // The sandbox block, if any — the first thing fetched. Held until the
+    // rest of the bundle checks out.
     #[cfg(feature = "block-dev")]
     let sandbox = match &manifest.sandbox {
         Some(declared) => Some(fetch_sandbox(fetch, declared).await?),
@@ -619,69 +910,164 @@ async fn import_bundle(
         }
     }
 
-    let mut ws = Workspace::default();
-    for entry in &manifest.site {
-        let workspace_path = format!("{}{}", workspace::SITE_PREFIX, entry.path);
-        let bytes = fetch_verified(fetch, &site_url(&entry.path), entry, &workspace_path).await?;
-        store(ctx, &mut ws, &workspace_path, &bytes).await?;
+    // Every file's content, by hash: two paths with one content are one blob.
+    let mut contents: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+    for file in &files {
+        let bytes =
+            fetch_and_verify(fetch, &file.url, file.declared, paths::MAX_FILE_BYTES).await?;
+        contents.insert(&file.declared.sha256, bytes);
     }
 
-    for (block, bytes, info) in &inspected {
-        let name = short_name(&block.spec.name);
-        artifacts::put(ctx, bytes).await.map_err(|e| e.message)?;
-        record_seeded_build(ctx, &block.spec, bytes.len() as u64, info).await?;
-
-        for entry in &block.sources {
-            let workspace_path = format!("{}{name}/{}", workspace::BLOCKS_PREFIX, entry.path);
-            let bytes = fetch_verified(
-                fetch,
-                &source_url(name, &entry.path),
-                entry,
-                &workspace_path,
-            )
-            .await?;
-            store(ctx, &mut ws, &workspace_path, &bytes).await?;
+    // The rows that come with the generation. First the data snapshot's, if
+    // the bundle carries one: verified the same way as every other referenced
+    // file (design §10.2) — hash and size — and then by the snapshot's own
+    // rules, which are what turns it into the rows to write.
+    let mut rows = match &manifest.data {
+        Some(declared) => {
+            let url = data_url(&declared.path);
+            // The raw bytes live only as long as the parse: holding up to
+            // `MAX_DATA_BYTES` of JSON beside the parsed rows would be a
+            // second copy of the snapshot for nothing.
+            let snapshot: data_snapshot::DataSnapshot = {
+                let bytes = fetch_and_verify(fetch, &url, declared, MAX_DATA_BYTES).await?;
+                serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("{url}: not a valid data snapshot: {e}"))?
+            };
+            data_snapshot::import_writes(ctx, &snapshot)
+                .await
+                .map_err(|e| format!("{url}: {}", e.message))?
         }
+        None => Vec::new(),
+    };
+    // Then a build for each artifact, and the sandbox block.
+    for (block, bytes, info) in &inspected {
+        rows.push(seeded_build(&block.spec, bytes.len() as u64, info)?);
     }
+    #[cfg(feature = "block-dev")]
+    rows.extend(sandbox.as_ref().map(seed_info::write_op));
 
+    // The bundle is whole and nothing in it is refused. From here on it is
+    // written.
+    for (sha, bytes) in &contents {
+        blobs::put_hashed(ctx, sha, bytes)
+            .await
+            .map_err(|e| e.message)?;
+    }
+    for (_, bytes, _) in &inspected {
+        artifacts::put(ctx, bytes).await.map_err(|e| e.message)?;
+    }
+    ws.untouched_import = true;
     workspace::save(ctx, &ws).await.map_err(|e| e.message)?;
 
-    // The data snapshot, if the bundle carries one — after every file and
-    // block artifact is stored (so a snapshot referencing this generation's
-    // own content lands on a workspace that already has it), before the
-    // staged manifest is handed back for activation. Verified the same way
-    // as every other referenced file (design §10.2) — hash and size — via
-    // `fetch_and_verify`, not trusted unchecked the way
-    // a bare `Option<String>` path could only ever be.
-    if let Some(declared) = &manifest.data {
-        let url = data_url(&declared.path);
-        // The raw bytes live only as long as the parse: the rows are applied
-        // from the parsed snapshot, so holding up to `MAX_DATA_BYTES` of JSON
-        // beside them through every database write would be a second copy of
-        // the snapshot for nothing.
-        let snapshot: data_snapshot::DataSnapshot = {
-            let bytes = fetch_and_verify(fetch, &url, declared, MAX_DATA_BYTES).await?;
-            serde_json::from_slice(&bytes)
-                .map_err(|e| format!("{url}: not a valid data snapshot: {e}"))?
-        };
-        data_snapshot::import(ctx, &snapshot)
-            .await
-            .map_err(|e| format!("{url}: {}", e.message))?;
-    }
+    Ok(Some(ActivationIntent::Seed {
+        manifest: GenerationManifest::staged(
+            SiteManifest {
+                files: workspace::site_manifest(&ws),
+            },
+            manifest.blocks.iter().map(|b| b.spec.clone()).collect(),
+        ),
+        rows,
+    }))
+}
 
-    #[cfg(feature = "block-dev")]
-    if let Some(info) = &sandbox {
-        seed_info::write(ctx, info)
-            .await
-            .map_err(|e| format!("recording the seed's sandbox block: {}", e.message))?;
-    }
+/// One file a bundle brings into the workspace.
+struct BundleFile<'a> {
+    /// Where it lands: `site/…` or `blocks/<name>/…`.
+    workspace_path: String,
+    /// Where the bundle has it.
+    url: String,
+    /// What the manifest says it is.
+    declared: &'a SeedFile,
+}
 
-    Ok(Some(GenerationManifest::staged(
-        SiteManifest {
-            files: workspace::site_manifest(&ws),
-        },
-        manifest.blocks.iter().map(|b| b.spec.clone()).collect(),
-    )))
+/// Every file a bundle brings into the workspace: the site's, and each
+/// block's sources.
+fn bundle_files(manifest: &SeedManifest) -> Vec<BundleFile<'_>> {
+    let site = manifest.site.iter().map(|declared| BundleFile {
+        workspace_path: format!("{}{}", workspace::SITE_PREFIX, declared.path),
+        url: site_url(&declared.path),
+        declared,
+    });
+    let sources = manifest.blocks.iter().flat_map(|block| {
+        let name = short_name(&block.spec.name);
+        block.sources.iter().map(move |declared| BundleFile {
+            workspace_path: format!("{}{name}/{}", workspace::BLOCKS_PREFIX, declared.path),
+            url: source_url(name, &declared.path),
+            declared,
+        })
+    });
+    site.chain(sources).collect()
+}
+
+/// The workspace a bundle's manifest describes: every file at its path, with
+/// its declared hash and size.
+///
+/// Refuses what a workspace may not hold, by the rules a write through the
+/// files API meets, so a bundle that could not be stored is refused before
+/// any of it is fetched. What it returns is what is saved once every file has
+/// proved to be what was declared.
+fn declared_workspace(bypass: &BypassRules, files: &[BundleFile<'_>]) -> Result<Workspace, String> {
+    let mut ws = Workspace::default();
+    for BundleFile {
+        workspace_path,
+        url,
+        declared,
+    } in files
+    {
+        paths::validate_path(workspace_path)
+            .map_err(|e| format!("the seed bundle names {workspace_path:?}: {e}"))?;
+        // A site file the service worker sends to the static host would
+        // import, publish and never be shown. The rules are the running
+        // worker's, so this is a refusal the bundle's author cannot have run
+        // beforehand: it names the path.
+        bypass
+            .refuse_shadowed(workspace_path)
+            .map_err(|refused| format!("the seed bundle's site file {refused}"))?;
+        // The same file/directory rule the files API enforces. A bundle is a
+        // set of paths from another instance, and nothing about crossing the
+        // wire makes a pair of them agree about whether a name is a directory
+        // — while a bundle that got in would wedge this instance's publisher
+        // for good.
+        if let Some(clash) = ws.path_collision(workspace_path) {
+            return Err(format!(
+                "the seed bundle carries both {workspace_path:?} and {clash:?}; one name cannot \
+                 be a file in one entry and a directory in the other"
+            ));
+        }
+        if ws.files.len() >= paths::MAX_FILES {
+            return Err(format!(
+                "the seed bundle carries more than the {} files a workspace holds",
+                paths::MAX_FILES
+            ));
+        }
+        within_limit(url, declared, paths::MAX_FILE_BYTES)?;
+        // Charged once per content, as the files API does. All of it, also
+        // what a start that was cut short has already stored: the counters
+        // say what this workspace's store holds.
+        if !ws.references(&declared.sha256) {
+            ws.record_blob_stored(declared.size);
+        }
+        if ws.blob_bytes > paths::MAX_WORKSPACE_BYTES {
+            return Err(format!(
+                "the seed bundle is larger than the {}-byte workspace quota",
+                paths::MAX_WORKSPACE_BYTES
+            ));
+        }
+        ws.insert(workspace_path, declared.sha256.clone(), declared.size);
+    }
+    Ok(ws)
+}
+
+/// Refuse a file that is declared larger than `max_bytes`, the limit for its
+/// kind.
+fn within_limit(url: &str, declared: &SeedFile, max_bytes: usize) -> Result<(), String> {
+    if declared.size > max_bytes as u64 {
+        return Err(format!(
+            "{url}: declares {} bytes; the limit for this file is {max_bytes}",
+            declared.size,
+        ));
+    }
+    Ok(())
 }
 
 /// Fetch one declared file and check it is what the manifest said it was.
@@ -703,13 +1089,7 @@ async fn fetch_and_verify(
     declared: &SeedFile,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    if declared.size > max_bytes as u64 {
-        return Err(format!(
-            "{url}: declares {} bytes; the limit for this file is {max_bytes}",
-            declared.size,
-        ));
-    }
-
+    within_limit(url, declared, max_bytes)?;
     let bytes = fetch.get(url).await?;
     let actual = blobs::sha256_hex(&bytes);
     if actual != declared.sha256 {
@@ -726,20 +1106,6 @@ async fn fetch_and_verify(
         ));
     }
     Ok(bytes)
-}
-
-/// [`fetch_and_verify`] for a file that lands in the workspace (`site/…`,
-/// `blocks/<name>/…`): `workspace_path` gates the fetch, so a manifest entry
-/// naming `../../elsewhere` does not cause a request for it either.
-async fn fetch_verified(
-    fetch: &dyn SeedFetch,
-    url: &str,
-    declared: &SeedFile,
-    workspace_path: &str,
-) -> Result<Vec<u8>, String> {
-    paths::validate_path(workspace_path)
-        .map_err(|e| format!("the seed bundle names {workspace_path:?}: {e}"))?;
-    fetch_and_verify(fetch, url, declared, paths::MAX_FILE_BYTES).await
 }
 
 /// Check and fetch a bundle's sandbox block: the template name, the prompt
@@ -937,7 +1303,7 @@ fn describe(spec: &DynamicBlockSpec) -> String {
     )
 }
 
-/// Record a seeded artifact in the builds table.
+/// The row of a seeded artifact in the builds table.
 ///
 /// A seed drops compiled artifacts straight into the store, which would
 /// otherwise leave them the only artifacts no build row describes — and that
@@ -945,11 +1311,11 @@ fn describe(spec: &DynamicBlockSpec) -> String {
 /// `super::gc` deletes a row from when it collects the bytes. A seeded
 /// instance would report an empty artifact store while running four blocks.
 ///
-/// Written straight to [`BuildStatus::Valid`]: the bundle's spec is the
-/// accepted spec the exporting instance's ledger held, and generation 0 —
-/// which the caller activates next — already names the artifact, so the row is
-/// never the thing keeping it reachable and must not be left `Staged`, which
-/// is the collector's "a compile is still coming" marker.
+/// [`Valid`](repo::builds::BuildStatus::Valid) from the start: the bundle's
+/// spec is the accepted spec the exporting instance's ledger held, and
+/// generation 0, which is stored together with the row, names the artifact.
+/// So the row is never the thing keeping it reachable, and must not be
+/// `Staged`, which is the collector's "a compile is still coming" marker.
 ///
 /// `block_info_json` is the report [`RuntimeControl::inspect`] just read out
 /// of the artifact — the same value `blocks_api::stage` records, obtained the
@@ -959,35 +1325,26 @@ fn describe(spec: &DynamicBlockSpec) -> String {
 /// read. A `"null"` here (which is what this wrote before the importer had a
 /// control) therefore meant a seeded instance could never compile a block of
 /// its own — the first `dev_compile_block` came back `build-row-missing`.
-async fn record_seeded_build(
-    ctx: &dyn Context,
+fn seeded_build(
     spec: &DynamicBlockSpec,
     artifact_bytes: u64,
     info: &wafer_block::BlockInfo,
-) -> Result<(), String> {
+) -> Result<BatchWrite, String> {
     let block_info_json = serde_json::to_string(info).map_err(|e| {
         format!(
             "the seeded block {:?}'s BlockInfo did not encode: {e}",
             spec.name
         )
     })?;
-    let row = repo::builds::insert(
-        ctx,
-        &repo::builds::NewBuild {
-            block_name: spec.name.clone(),
-            source_manifest_sha256: String::new(),
-            artifact_sha256: spec.artifact_sha256.clone(),
-            block_info_json,
-            diagnostics_json: "[]".to_string(),
-            compiler_version: SEEDED_COMPILER_VERSION.to_string(),
-            artifact_bytes,
-        },
-    )
-    .await
-    .map_err(|e| e.message)?;
-    repo::builds::set_status(ctx, &row.id, repo::builds::BuildStatus::Valid, None, None)
-        .await
-        .map_err(|e| e.message)
+    Ok(repo::builds::insert_valid_op(&repo::builds::NewBuild {
+        block_name: spec.name.clone(),
+        source_manifest_sha256: String::new(),
+        artifact_sha256: spec.artifact_sha256.clone(),
+        block_info_json,
+        diagnostics_json: "[]".to_string(),
+        compiler_version: SEEDED_COMPILER_VERSION.to_string(),
+        artifact_bytes,
+    }))
 }
 
 /// What a seeded build records where a compile would record its toolchain: the
@@ -995,47 +1352,59 @@ async fn record_seeded_build(
 const SEEDED_COMPILER_VERSION: &str = "seed-bundle";
 
 // ---------------------------------------------------------------------------
-// Recording a refused import where someone can see it
+// Recording why a seed is not live where someone can see it
 // ---------------------------------------------------------------------------
 
-/// Admin variable a refused seed import writes its message to.
+/// The variable that says why the seed its origin serves is not live on this
+/// instance.
 ///
 /// Block-scoped (`{ORG}__{BLOCK}__*`), not `WAFER_RUN_SHARED__*`: this is the
-/// dev block's own record of what happened on this instance's first boot, not
-/// a setting an operator configures, and the block-scoped prefix is what keeps
+/// dev block's own record of what became of the seed on this instance, not a
+/// setting an operator configures, and the block-scoped prefix is what keeps
 /// it out of every deployment that does not carry the block. It is also what
 /// keeps it out of every EXPORT — `data_snapshot::variable_is_exportable`
 /// refuses an `IMPRESSPRESS_`-prefixed key outright, so one instance's seed
 /// failure can never travel into another instance's bundle.
 ///
-/// The variables table rather than the console because of where the failure
-/// lands: an exported bundle has no `/b/dev` (design amendment 19), so the
-/// page that would otherwise show a refused import does not exist there. What
-/// the owner of an exported site does have is `/b/admin/settings/variables`.
+/// The variables table rather than the console alone because of where the
+/// failure lands: an exported bundle has no `/b/dev` (design amendment 19), so
+/// the page that would otherwise show a refused import does not exist there,
+/// and the site's admin can read this variable.
 pub const SEED_ERROR_KEY: &str = "IMPRESSPRESS__DEV__SEED_ERROR";
 
-/// Name and description the row carries when this creates it, so the
-/// variables page shows a sentence rather than a bare key.
+/// Name and description the row carries when this creates it, so whoever
+/// lists the variables reads a sentence rather than a bare key.
 const SEED_ERROR_NAME: &str = "Seed import error";
 const SEED_ERROR_DESCRIPTION: &str =
-    "The last seed import on this instance refused the bundle served at /seed/, and this is \
-     why. The site is empty because nothing was imported. Fix the bundle and load the site in \
-     a fresh browser profile (or clear this site's data) to retry; the row clears itself on \
-     the next import that succeeds.";
+    "Why the site served at /seed/ is not live here. An import that was missed or refused \
+     is tried again on the next load, for as long as nobody has used this instance: made a file \
+     in the workspace, or created an account. A site that was imported and could not be started \
+     is not tried again. To import it after that, load the site in a fresh browser profile, or \
+     clear this site's data, which also deletes what was made here. The row clears itself when \
+     the site goes live, or when a load that still looks for it finds that nothing is served at \
+     /seed/ any more.";
 
-/// Record a refused import.
+/// Record why this instance's site is not the origin's seed.
 ///
 /// Best-effort by construction, and logged rather than returned: the caller is
-/// already returning a failure, and a write that could turn "the seed was
+/// already reporting this, and a write that could turn "the seed was
 /// refused" into "the seed was refused AND the ledger is broken" would replace
 /// the diagnosis with a worse one.
 ///
-/// Public for the one other failure with the same symptom and the same
-/// permanence: the boot caller activates the generation [`import`] hands back,
-/// and a seed that imported but would not activate leaves an equally empty
-/// site that no later boot retries (the failed generation is in the ledger, so
-/// `is_fresh` is false from then on).
-pub async fn record_failure(ctx: &dyn Context, message: &str) {
+/// It is not the end of the matter unless the instance is used: the next
+/// start tries a missed or refused import again ([`on_boot`]). The one
+/// failure no start retries is recorded here too: a seed that was imported
+/// and would not activate leaves an equally empty site, and its generation in
+/// the ledger ([`Readiness::Seeded`]). When the seed goes live after all, the
+/// row goes ([`clear_failure_op`]).
+///
+/// A text that is recorded already is not written again: every start of an
+/// instance in use has the same one, and in the browser each write exports
+/// the whole database.
+async fn record_failure(ctx: &dyn Context, message: &str) {
+    if matches!(last_failure(ctx).await, Ok(Some(recorded)) if recorded == message) {
+        return;
+    }
     // `key` is the table's `UNIQUE` column and `upsert_by_key` is the one
     // write path every platform shares (the Cloudflare row cache refuses the
     // atomic upsert on this table); a boot that fails twice updates one row.
@@ -1064,86 +1433,45 @@ pub async fn record_failure(ctx: &dyn Context, message: &str) {
     }
 }
 
-/// Clear the row a previous refusal left, after an import that worked.
+/// Clear what an earlier start recorded, for one that found no seed.
 ///
-/// Deleted rather than blanked: a healthy instance's variables page should not
-/// carry an empty explanation of a failure that is over. Deleting a key with
-/// no row affects nothing, which is what makes this callable unconditionally.
+/// Deleted rather than blanked: a healthy instance should not carry an empty
+/// explanation of a failure that is over. Asked for first, because every start
+/// of an instance whose origin has no seed comes here, and in the browser a
+/// delete that finds no row still exports the whole database.
 async fn clear_failure(ctx: &dyn Context) {
-    let cleared = variables::delete_by_key(ctx, SEED_ERROR_KEY).await;
+    let cleared = match variables::get_by_key(ctx, SEED_ERROR_KEY).await {
+        Ok(None) => return,
+        Ok(Some(_)) => variables::delete_by_key(ctx, SEED_ERROR_KEY)
+            .await
+            .map(drop),
+        Err(e) => Err(e),
+    };
     if let Err(e) = cleared {
         tracing::error!(
             error = %e.message,
-            "dev sandbox: the seed imported, but a previous refusal recorded in \
-             {SEED_ERROR_KEY} could not be cleared",
+            "dev sandbox: a previous refusal of the seed, recorded in {SEED_ERROR_KEY}, is over \
+             and could not be cleared",
         );
     }
 }
 
-/// The message a refused import left, if there is one.
+/// Clear it, as one write of the batch that takes the seed live
+/// ([`repo::commit_activation`]), so that nothing is recorded about a seed
+/// that is live, and what is recorded about one that is not stays.
+pub(super) fn clear_failure_op() -> BatchWrite {
+    variables::delete_by_key_op(SEED_ERROR_KEY)
+}
+
+/// What is recorded about this instance's seed, if anything is.
 ///
 /// Read from the row rather than through [`Context::config_get`]: the config
 /// snapshot a runtime resolves is built at boot, *before* the import that
 /// writes this runs, so a config read would answer with the previous boot's
 /// answer to a question about this one.
-///
-/// Workspace only (`block-dev`): its one reader is the status endpoint. A
-/// site's owner reads the row on `/b/admin/settings/variables`.
-#[cfg(feature = "block-dev")]
 pub async fn last_failure(ctx: &dyn Context) -> Result<Option<String>, wafer_run::WaferError> {
     Ok(variables::get_by_key(ctx, SEED_ERROR_KEY)
         .await?
         .map(|row| row.value)
         .filter(|message| !message.is_empty()))
-}
-
-/// Store one verified file's bytes and record it in the workspace under
-/// construction.
-///
-/// Charges [`Workspace::record_blob_stored`] only when the store actually
-/// grew, exactly as the files API does — two seed paths carrying the same
-/// asset cost one blob and must be counted once.
-async fn store(
-    ctx: &dyn Context,
-    ws: &mut Workspace,
-    workspace_path: &str,
-    bytes: &[u8],
-) -> Result<(), String> {
-    if ws.files.len() >= paths::MAX_FILES {
-        return Err(format!(
-            "the seed bundle carries more than the {} files a workspace holds",
-            paths::MAX_FILES
-        ));
-    }
-    // The same file/directory rule the files API enforces. A bundle is a set
-    // of paths from another instance, and nothing about crossing the wire
-    // makes a pair of them agree about whether a name is a directory — while
-    // a bundle that got in would wedge this instance's publisher for good.
-    if let Some(clash) = ws.path_collision(workspace_path) {
-        return Err(format!(
-            "the seed bundle carries both {workspace_path:?} and {clash:?}; one name cannot be \
-             a file in one entry and a directory in the other"
-        ));
-    }
-    let sha = blobs::sha256_hex(bytes);
-    let grows_by = if ws.references(&sha) {
-        0
-    } else {
-        bytes.len() as u64
-    };
-    if ws.blob_bytes.saturating_add(grows_by) > paths::MAX_WORKSPACE_BYTES {
-        return Err(format!(
-            "the seed bundle is larger than the {}-byte workspace quota",
-            paths::MAX_WORKSPACE_BYTES
-        ));
-    }
-    match blobs::put_hashed(ctx, &sha, bytes)
-        .await
-        .map_err(|e| e.message)?
-    {
-        blobs::Stored::New => ws.record_blob_stored(bytes.len() as u64),
-        blobs::Stored::Deduplicated => {}
-    }
-    ws.insert(workspace_path, sha, bytes.len() as u64);
-    Ok(())
 }

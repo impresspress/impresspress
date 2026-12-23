@@ -5,14 +5,16 @@
 //! `llms.txt`, which the publisher serves at `/llms.txt` for a site that has
 //! none.
 //!
-//! Written once, by `seed::import`, on the boot that seeds the instance;
-//! read on every reference call, status poll, workspace page render and
-//! publish. The
+//! Written once, in the batch that stages the generation the seed becomes
+//! (`super::stage_activation`); read on every reference call, status poll,
+//! workspace page render and publish. The
 //! migration seeds the row with every column `NULL`, and a `NULL` template is
 //! how the row says "this instance's seed carried no `sandbox` block" — an
 //! exported bundle never does (`export` writes `sandbox: None`).
 
 use wafer_block::db::{Filter, FilterOp, ListOptions};
+#[cfg(any(test, feature = "block-dev"))]
+use wafer_block::wire::database::BatchWrite;
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
@@ -172,21 +174,33 @@ fn singleton_filter() -> Filter {
     }
 }
 
-/// Overwrite the row with `info`, stamping `imported_at`.
+/// Overwrite the row with `info`, stamping `imported_at`, as one write of the
+/// batch that stages the seed's generation (`super::stage_activation`).
 ///
 /// Workspace only (`block-dev`: written by the seed import's sandbox steps
 /// and the boot repair, read by the workspace page and the reference and
 /// status handlers), and compiled for this crate's unit tests.
 #[cfg(any(test, feature = "block-dev"))]
+pub fn write_op(info: &SeedInfo) -> BatchWrite {
+    BatchWrite::UpdateWhere {
+        collection: TABLE.to_string(),
+        filters: crate::util::to_wire_filters(&[singleton_filter()]),
+        data: crate::util::json_map(serde_json::json!({
+            "template": info.template,
+            "suggested_prompt": info.suggested_prompt,
+            "guide_markdown": info.guide_markdown,
+            "llms_text": info.llms_text,
+            "imported_at": super::now(),
+        })),
+    }
+}
+
+/// [`write_op`] on its own, for a test that needs a seeded sandbox's row
+/// without importing a seed. Compiled for this crate's unit tests and for the
+/// `test-support` integration tests.
+#[cfg(any(test, all(feature = "block-dev", feature = "test-support")))]
 pub async fn write(ctx: &dyn Context, info: &SeedInfo) -> Result<(), WaferError> {
-    let data = crate::util::json_map(serde_json::json!({
-        "template": info.template,
-        "suggested_prompt": info.suggested_prompt,
-        "guide_markdown": info.guide_markdown,
-        "llms_text": info.llms_text,
-        "imported_at": super::now(),
-    }));
-    db::update_by_filters(ctx, TABLE, vec![singleton_filter()], data).await
+    db::batch(ctx, vec![write_op(info)]).await.map(drop)
 }
 
 #[cfg(test)]

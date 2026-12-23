@@ -180,9 +180,10 @@ pub async fn initialize(options: JsValue) -> Result<(), JsValue> {
 
     impresspress_browser::store_wafer(wafer).map_err(|e| JsValue::from_str(&e.to_string()))?;
 
-    // Seed on a fresh instance, converge on whatever the activation journal
-    // was in the middle of, and rebuild with the active block set — all before
-    // returning, because requests only start once `initialize()` resolves.
+    // Seed an instance nobody uses yet, converge on whatever the activation
+    // journal was in the middle of, and rebuild with the active block set —
+    // all before returning, because requests only start once `initialize()`
+    // resolves.
     //
     // This runs for an EXPORTED bundle too — the export shell, a site build.
     // It is the whole reason the export works: the archive ships a `seed/`

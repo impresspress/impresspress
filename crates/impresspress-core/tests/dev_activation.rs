@@ -1653,10 +1653,14 @@ async fn fail_a_rollback_and_its_undo(ctx: &TestContext, room: usize) -> Owed {
     }
 }
 
-/// `ctx`, with a ledger that refuses the next commit and nothing after it.
+/// `ctx`, with a ledger that refuses the commit of the next activation and
+/// nothing after it.
 fn commit_fails(ctx: &TestContext) -> FailingDbOpContext {
-    let commit = (ServiceOp::DATABASE_BATCH, generations::TABLE);
-    FailingDbOpContext::new(ctx.clone(), vec![commit]).once()
+    let batch = (ServiceOp::DATABASE_BATCH, generations::TABLE);
+    // The first one stages the generation.
+    FailingDbOpContext::new(ctx.clone(), vec![batch])
+        .after_passing(1)
+        .once()
 }
 
 /// The answer to a rollback to `target`, handled over `over`.
@@ -2027,10 +2031,12 @@ async fn an_activation_whose_failure_was_not_recorded_is_closed_by_the_next() {
     let ctx = TestContext::with_dev(FakeControl::new()).await;
     let target = publish(&ctx, TARGET, None).await;
     let live = publish(&ctx, LIVE, Some(TARGET)).await;
+    // Every batch but the one that stages the generation.
     let unwritable = FailingDbOpContext::new(
         ctx.clone(),
         vec![(ServiceOp::DATABASE_BATCH, generations::TABLE)],
-    );
+    )
+    .after_passing(1);
     let refused = roll_back(&ctx, &unwritable, &target).await;
     assert_eq!(refusal(refused).await.0, 500);
     let status = dev_status(&ctx).await;

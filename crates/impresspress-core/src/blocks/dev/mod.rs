@@ -548,7 +548,7 @@ fn with_no_store(mut error: WaferError) -> WaferError {
 /// - the published site, which `wafer-run/web` owns;
 /// - every [`data_snapshot::TABLE_ALLOWLIST`] table, one exact grant each
 ///   (never a `{org}__{block}__*` prefix) so the grant set says exactly what
-///   `data_snapshot::export`/[`data_snapshot::import`] actually touch — the
+///   `data_snapshot::export`/[`data_snapshot::import_writes`] actually touch — the
 ///   same closed-list discipline the allowlist itself exists for. This is
 ///   the dev block's own control-plane logic reading and writing another
 ///   block's rows directly, not a delegated call through that block's own

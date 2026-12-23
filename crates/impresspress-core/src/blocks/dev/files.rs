@@ -42,9 +42,9 @@
 //!   `NotFound` the handler can only report as corruption — the manifest it is
 //!   holding names content that no longer exists.
 //!
-//! ## Every read of `workspace.json` is under the lock
+//! ## A read of `workspace.json` is under the lock
 //!
-//! Without exception, and the list is short enough to state:
+//! The list is short enough to state:
 //! [`handle_read`], [`handle_list`], `gc::storage_usage` (the `/b/dev` page's
 //! ~3 Hz status poll), `activation::workspace_site` and `export::assemble`,
 //! alongside the seven mutators ([`handle_write`], [`handle_write_batch`],
@@ -56,6 +56,15 @@
 //! manifest back inside the activation that publish asked for — so it backs
 //! **every ordinary site write and delete**, not a rare path, and an unlocked
 //! read there answers a `500` on a write whose content is already saved.
+//!
+//! Two reads do without it, and need neither of the things it is for:
+//!
+//! * `refuse_missing_expected_hash` reads no content and writes nothing.
+//!   The hashes it names are hints, which the caller checks against its own
+//!   read.
+//! * A start's own: `stored_types::upgrade` and `seed::on_boot`, which also
+//!   save it, before anything is activated. No request is served before the
+//!   start is over, so there is nothing for them to interleave with.
 //!
 //! ## Reading a file's CONTENT is a different question, answered twice
 //!
@@ -72,10 +81,10 @@
 //!   retry-able `409` (`export::content_gone`) rather than to an internal
 //!   error, which is the honest answer for a read that can be repeated.
 //!
-//! So the rule is not "readers take the lock" but: *the manifest read is
-//! always locked; a content read is locked when it is bounded and mapped to a
-//! conflict when it is not.* `export`'s `content_gone` states the same pair
-//! from its side.
+//! So the rule is not "readers take the lock" but: *a request's manifest read
+//! is locked, unless it is a hint; a content read is locked when it is bounded
+//! and mapped to a conflict when it is not.* `export`'s `content_gone` states
+//! the same pair from its side.
 //!
 //! ## What it costs
 //!
