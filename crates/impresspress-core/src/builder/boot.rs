@@ -511,8 +511,8 @@ pub trait BootHooks {
 ///
 /// Native uses this funnel too, then runs the native-only
 /// [`Wafer::run_start_lifecycle`] + [`Wafer::bind_all`] steps afterwards: its
-/// HTTP-listener block binds the TCP socket in the `Start`-lifecycle `bind()`
-/// pass, which the stateless targets omit (they dispatch per-request via
+/// HTTP listener opens the port in the first and serves it from the second.
+/// The stateless targets omit both (they dispatch per-request via
 /// `wafer.run`).
 pub async fn boot(
     wafer: &mut Wafer,

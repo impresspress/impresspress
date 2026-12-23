@@ -5,7 +5,7 @@
 //! migrations and seeds the variables / block_settings tables pre-wafer
 //! through the shared `impresspress_core` seeders, builds the WAFER runtime,
 //! boots it — which applies every other block's pending migrations — and,
-//! once all of that succeeded, registers the HTTP listener and runs the
+//! once all of that succeeded, opens the HTTP listener's port and runs the
 //! `serve_until_shutdown` loop. A consumer adds its own blocks, config
 //! and flows through [`AppHooks`] — the same two hooks
 //! `impresspress_cloudflare::run` takes — and names the flow the listener
@@ -164,7 +164,7 @@ pub async fn run(
 }
 
 /// Build the runtime ([`build_native_runtime`]), point the HTTP listener at
-/// `listener_flow`, boot it and bind its socket: everything [`run`] does
+/// `listener_flow`, boot it and open its port: everything [`run`] does
 /// between reading its environment and serving until shutdown. The runtime
 /// it returns is serving on `infra.listen`.
 ///
@@ -173,9 +173,14 @@ pub async fn run(
 /// process holds the database's [`MigrationLock`] from before the first of
 /// them until the boot has run, and a second process booting against the
 /// same database waits for it. A boot that loses the lock part-way stops
-/// there and refuses to start. Nothing binds the socket
+/// there and refuses to start. Nothing opens the port
 /// until [`boot_native`] has succeeded: a failed migration is a refused
 /// start, never a server answering requests on a half-migrated schema.
+///
+/// The listener opens its port in the blocks' `Start`, which comes last. When
+/// a block's `Start` fails, every block is stopped again and the error names
+/// each one that failed and why: the listener on an address it cannot open, a
+/// WASM guest the operator built, a block `hooks` added.
 pub async fn start_native(
     infra: &InfraConfig,
     database: Arc<dyn DatabaseService>,
@@ -206,7 +211,10 @@ pub async fn start_native(
     let released = lock.release().await;
     let wafer = booted?;
     released?;
-    wafer.run_start_lifecycle().await;
+    if let Err(error) = wafer.run_start_lifecycle().await {
+        wafer.shutdown().await;
+        return Err(error).context("start the server's blocks");
+    }
     let wafer = wafer.bind_all();
     tracing::info!("WAFER runtime started — all blocks resolved");
     Ok(wafer)
@@ -232,8 +240,7 @@ async fn build_and_boot(
     // 9. Register observability hooks
     register_observability_hooks(&mut wafer);
 
-    // 11. Boot through the shared funnel, then run the native-only Start
-    //     lifecycle + socket bind. `builder::boot` owns the invariant
+    // 11. Boot through the shared funnel. `builder::boot` owns the invariant
     //     grants → seal → init_block(admin) → seed-hook → the rest
     //     ordering shared with the Cloudflare/browser targets, replacing the
     //     bespoke `start_with_priority(&[admin])`. Admin-first init guarantees
@@ -245,10 +252,12 @@ async fn build_and_boot(
     //     propagate strictly), skip auth's bootstrap, and surface as a login
     //     401 on the freshly-booted server in CI E2E.
     //
-    //     `start_native` then runs the Start lifecycle and binds the HTTP
-    //     socket — the steps `boot` deliberately omits because the stateless
-    //     targets dispatch per-request instead of binding (wafer-run #239
-    //     exposed them as `run_start_lifecycle` + `bind_all`).
+    //     `start_native` then runs the Start lifecycle, in which the HTTP
+    //     listener opens its port, and hands the blocks the runtime they
+    //     serve from — the steps `boot` deliberately omits because the
+    //     stateless targets dispatch per-request instead of listening
+    //     (wafer-run #239 exposed them as `run_start_lifecycle` +
+    //     `bind_all`).
     boot_native(&mut wafer).await?;
     Ok(wafer)
 }

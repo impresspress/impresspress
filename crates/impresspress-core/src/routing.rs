@@ -4,6 +4,7 @@
 //! All impresspress blocks are registered in the Wafer registry at boot; routing
 //! dispatches via `ctx.call_block` without any factory indirection.
 
+use wafer_block::http_codec::canonical_path;
 use wafer_run::{
     context::Context, AuthLevel, BlockEndpoint, BlockInfo, InputStream, Message, OutputStream,
 };
@@ -164,6 +165,8 @@ impl RouteAccess {
 /// at once.
 #[derive(Debug, Clone)]
 pub struct ExtraRoute {
+    /// Written as a request path is (`http_codec::canonical_path`), whichever
+    /// way the registrar wrote it: the router compares the two as text.
     pub prefix: String,
     pub access: RouteAccess,
     pub block_name: String,
@@ -187,7 +190,7 @@ impl ExtraRoute {
         access: RouteAccess,
     ) -> ExtraRoute {
         ExtraRoute {
-            prefix: prefix.into(),
+            prefix: canonical_path(&prefix.into()),
             access,
             block_name: block_name.into(),
             refine_undeclared: false,
@@ -207,7 +210,7 @@ impl ExtraRoute {
         access: RouteAccess,
     ) -> ExtraRoute {
         ExtraRoute {
-            prefix: prefix.into(),
+            prefix: canonical_path(&prefix.into()),
             access,
             block_name: block_name.into(),
             refine_undeclared: true,
@@ -353,7 +356,8 @@ pub const ROUTES: &[Route] = &[
 ///   still lists its nine endpoints. Each endpoint is listed just before the
 ///   route that serves it, and only when that route is the first to match
 ///   its path; an endpoint an earlier route shadows is not served and is
-///   left out.
+///   left out. Its template is written as a request path is, so that a `/**`
+///   at the end is the text it stands for and no `router@v1` wildcard.
 pub fn routes_config<B: std::borrow::Borrow<BlockInfo>>(
     block_infos: &[B],
     extra_routes: &[ExtraRoute],
@@ -382,9 +386,10 @@ pub fn routes_config<B: std::borrow::Borrow<BlockInfo>>(
         }
         for info in block_infos.iter().filter(|info| info.name == *block) {
             for ep in &info.endpoints {
-                if first_route(&ep.path) == Some(i) {
+                let path = endpoint_match::canonical_template(&ep.path);
+                if first_route(&path) == Some(i) {
                     routes.push(serde_json::json!({
-                        "path": ep.path,
+                        "path": path,
                         "methods": [ep.method.to_string()],
                         "block": block,
                     }));
@@ -560,7 +565,8 @@ pub fn effective_access(
     // The same matcher `route_to_block` uses, bare form of a slash-suffixed
     // prefix included, so the resolver can never disagree with the router
     // about which entry serves a declared path.
-    let prefix_matches = |prefix: &str| route_prefix_matches(prefix, &ep.path);
+    let path = endpoint_match::canonical_template(&ep.path);
+    let prefix_matches = |prefix: &str| route_prefix_matches(prefix, &path);
 
     // Built-in `ROUTES` win on prefix collision and are searched first —
     // same order, same matching, as `route_to_block`.
@@ -1459,12 +1465,17 @@ mod tests {
         let parsed =
             wafer_block_router::parse_routes(&cfg).expect("routes_config is router@v1 config");
         for route in &parsed {
-            // `router@v1` supports a wildcard only as a trailing `/**`.
-            let wildcard = route.path.strip_suffix("/**").unwrap_or(&route.path);
+            // `router@v1` supports a wildcard only as a trailing `/**`. Read
+            // as it is written here: in the matcher's own spelling any other
+            // `*` is text.
+            let wildcard = route
+                .raw_path
+                .strip_suffix("/**")
+                .unwrap_or(&route.raw_path);
             assert!(
                 !wildcard.contains('*'),
                 "not a router@v1 pattern: {}",
-                route.path
+                route.raw_path
             );
         }
         // A path under each built-in prefix resolves, through the router@v1
@@ -1515,6 +1526,119 @@ mod tests {
         // The bare prefix reaches the extra route in both tables.
         assert!(super::route_prefix_matches(&extra[0].prefix, "/app"));
         assert!(wafer_run::match_path(&parsed[app_route].path, "/app"));
+    }
+
+    /// A `/**` at the end of a `router@v1` path is its wildcard. At the end of
+    /// an endpoint's template it is text, and the table lists it as text.
+    #[test]
+    fn routes_config_lists_an_endpoint_that_ends_in_two_stars_as_text() {
+        let app = BlockInfo::new("example/app", "0.0.1", "http-handler@v1", "a")
+            .endpoints(vec![BlockEndpoint::get("/app/items/{id}/**")]);
+        let extra = [ExtraRoute::new("/app/", "example/app", RouteAccess::Public)];
+        let cfg = super::routes_config(std::slice::from_ref(&app), &extra);
+        let parsed =
+            wafer_block_router::parse_routes(&cfg).expect("routes_config is router@v1 config");
+        let endpoint = parsed
+            .iter()
+            .find(|route| route.block == "example/app")
+            .expect("the endpoint is listed before its prefix");
+        assert!(wafer_run::match_path(&endpoint.path, "/app/items/7/%2A%2A"));
+        assert!(!wafer_run::match_path(&endpoint.path, "/app/items/7/a"));
+    }
+
+    /// A project may write its prefixes and its endpoints with or without
+    /// escapes, and with a slash too many. The route table, the tier the router
+    /// enforces and the level the WebMCP manifest reads all take them for the
+    /// same address.
+    #[tokio::test]
+    async fn an_extra_route_and_its_declarations_work_in_any_spelling() {
+        use crate::test_support::TestContext;
+
+        for (prefix, template) in [
+            ("/x/my files/", "/x/my%20files/{id}/caf%c3%a9"),
+            ("/x/my%20files/", "/x/my files/{id}/café"),
+            ("/x/%6dy%20files/", "/x/my%20files/{id}/caf%C3%A9"),
+            ("/x//my files/", "/x/my%20files//{id}/./café"),
+        ] {
+            let endpoint = |level| BlockEndpoint::get(template).auth(level);
+            let info = |level| {
+                BlockInfo::new("test/files", "0.0.1", "http-handler@v1", "t")
+                    .endpoints(vec![endpoint(level)])
+            };
+            let extra = [ExtraRoute::new(prefix, "test/files", RouteAccess::Public)];
+            let mut ctx = TestContext::new().await;
+            ctx.register_block("test/files", DispatchProbeBlock::named("test/files"));
+
+            // The request as every adapter hands it on, an admin's or an
+            // anonymous caller's.
+            let request = |roles: Option<&str>| {
+                let mut msg = wafer_block::http_codec::build_http_message::<_, &str, &str>(
+                    "GET",
+                    "/x/my%20files/7/caf%c3%a9",
+                    "",
+                    "",
+                    [],
+                );
+                if let Some(roles) = roles {
+                    msg.set_meta("auth.user_id", "admin-1");
+                    msg.set_meta("auth.user_roles", roles);
+                }
+                msg
+            };
+            let admin_only = info(AuthLevel::Admin);
+            let route = async |info: &BlockInfo, msg: Message| {
+                route_to_block(
+                    &ctx,
+                    msg,
+                    InputStream::empty(),
+                    &AllEnabled,
+                    std::slice::from_ref(info),
+                    &extra,
+                )
+                .await
+            };
+            assert!(
+                crate::test_support::output_is_error(
+                    route(&admin_only, request(None)).await,
+                    "Unauthenticated"
+                )
+                .await,
+                "{template} under {prefix} is held to its declared level"
+            );
+            for (info, roles) in [
+                (&admin_only, Some("admin")),
+                (&info(AuthLevel::Public), None),
+            ] {
+                assert_eq!(
+                    crate::test_support::output_html(route(info, request(roles)).await).await,
+                    "DISPATCHED",
+                    "{template} under {prefix} is served to a caller at its level"
+                );
+            }
+            for level in [AuthLevel::Admin, AuthLevel::Public] {
+                assert_eq!(
+                    effective_access(&info(level), &endpoint(level), &extra),
+                    level,
+                    "{template} under {prefix}"
+                );
+            }
+
+            let table = wafer_block_router::parse_routes(&super::routes_config(
+                std::slice::from_ref(&admin_only),
+                &extra,
+            ))
+            .expect("routes_config is router@v1 config");
+            let position = |path: &str| {
+                table
+                    .iter()
+                    .position(|route| route.path == path)
+                    .unwrap_or_else(|| panic!("{path} is listed for {template} under {prefix}"))
+            };
+            assert!(
+                position("/x/my%20files/{id}/caf%C3%A9") < position("/x/my%20files/**"),
+                "an endpoint precedes its prefix"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2911,6 +3035,30 @@ mod tests {
                     "the {} entry serves the {} entry's prefix",
                     a.prefix,
                     b.prefix
+                );
+            }
+        }
+    }
+
+    /// The table's prefixes and the paths impresspress' own blocks declare are
+    /// written as a request path is, so the prefixes can be compared as they
+    /// are, and a page, the route table and the API documents name an address
+    /// as a request does.
+    #[test]
+    fn every_built_in_path_is_written_as_a_request_path_is() {
+        for route in ROUTES {
+            assert_eq!(
+                wafer_block::http_codec::canonical_path(route.prefix),
+                route.prefix
+            );
+        }
+        for info in &crate::blocks::all_block_infos() {
+            for ep in &info.endpoints {
+                assert_eq!(
+                    wafer_block::canonical_pattern(&ep.path),
+                    ep.path,
+                    "declared by {}",
+                    info.name
                 );
             }
         }

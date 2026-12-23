@@ -23,7 +23,7 @@
 //! `IMPRESSPRESS_TEST_POSTGRES_URL` naming a database it may create others
 //! from.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use impresspress_core::{
     blocks::{admin, auth},
@@ -32,7 +32,7 @@ use impresspress_core::{
         applied_migrations::{self, Origin},
         block_settings,
     },
-    test_support::migration_history as history,
+    test_support::{migration_history as history, CapturedEvents},
 };
 use impresspress_native::{InfraConfig, ListenerEnv};
 use impresspress_server::{start_native, AppHooks};
@@ -151,7 +151,7 @@ enum Database {
 }
 
 impl Database {
-    fn infra(&self, port: u16, storage_root: &str) -> InfraConfig {
+    fn infra(&self, storage_root: &str) -> InfraConfig {
         let (db_type, db_path, db_url) = match self {
             Self::Sqlite(path) => (wafer_sql_utils::Backend::Sqlite, path.clone(), None),
             Self::Postgres(url) => (
@@ -161,7 +161,7 @@ impl Database {
             ),
         };
         InfraConfig {
-            listen: format!("127.0.0.1:{port}"),
+            listen: "127.0.0.1:0".to_string(),
             db_type,
             db_path,
             db_url,
@@ -173,7 +173,7 @@ impl Database {
     }
 
     async fn open(&self) -> Arc<dyn DatabaseService> {
-        let infra = self.infra(0, "");
+        let infra = self.infra("");
         impresspress_native::make_database_service(
             infra.db_type,
             &infra.db_path,
@@ -184,18 +184,10 @@ impl Database {
     }
 }
 
-/// A port nothing is listening on, for the listener to bind.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind an ephemeral port")
-        .local_addr()
-        .expect("local addr")
-        .port()
-}
-
 /// What one boot did: the running server, or why it refused to start.
 struct Boot {
-    port: u16,
+    /// Where the server listens. `None` when no port was opened.
+    address: Option<SocketAddr>,
     result: anyhow::Result<Arc<wafer_run::Wafer>>,
 }
 
@@ -232,8 +224,7 @@ async fn boot_block(
     storage_root: &str,
     block: Arc<dyn wafer_run::Block>,
 ) -> Boot {
-    let port = free_port();
-    let infra = database.infra(port, storage_root);
+    let infra = database.infra(storage_root);
     let hooks = AppHooks {
         register_blocks: Box::new(move |builder| Ok(builder.extra_block(BLOCK, block))),
         register_post_build: Box::new(|wafer, _storage| {
@@ -244,6 +235,7 @@ async fn boot_block(
             Ok(())
         }),
     };
+    let logged = CapturedEvents::install();
     let result = start_native(
         &infra,
         database.open().await,
@@ -253,7 +245,10 @@ async fn boot_block(
         hooks,
     )
     .await;
-    Boot { port, result }
+    Boot {
+        address: logged.listening_address(),
+        result,
+    }
 }
 
 /// Boot, require that it started, and require that it answers a request.
@@ -262,23 +257,19 @@ async fn boot_and_serve(
     storage_root: &str,
     files: &'static [MigrationFile<'static>],
 ) -> Arc<wafer_run::Wafer> {
-    let Boot { port, result } = boot(database, storage_root, files).await;
+    let Boot { address, result } = boot(database, storage_root, files).await;
     let wafer = result.expect("the server starts");
-    assert_serves(port).await;
+    assert_serves(address).await;
     wafer
 }
 
-async fn assert_serves(port: u16) {
-    let url = format!("http://127.0.0.1:{port}/");
-    for _ in 0..50 {
-        if let Ok(resp) = reqwest::get(&url).await {
-            assert_eq!(resp.status().as_u16(), 200);
-            assert_eq!(resp.text().await.unwrap_or_default(), ANSWER);
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("nothing answered on port {port}");
+async fn assert_serves(address: Option<SocketAddr>) {
+    let address = address.expect("the server listens");
+    let answer = reqwest::get(format!("http://{address}/"))
+        .await
+        .expect("the server answers");
+    assert_eq!(answer.status().as_u16(), 200);
+    assert_eq!(answer.text().await.expect("read the answer"), ANSWER);
 }
 
 /// How many times `002` has run against the database.
@@ -360,13 +351,10 @@ async fn refused_listed(
     storage_root: &str,
     migrations: &'static BlockMigrations,
 ) -> String {
-    let Boot { port, result } = boot_listed(database, storage_root, migrations).await;
+    let Boot { address, result } = boot_listed(database, storage_root, migrations).await;
     let error = format!("{:#}", result.err().expect("the boot is refused"));
     assert!(error.contains("refusing to start"), "{error}");
-    assert!(
-        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
-        "a refused boot binds nothing"
-    );
+    assert_eq!(address, None, "a refused boot opens no port");
     error
 }
 
@@ -533,7 +521,7 @@ async fn a_pre_ledger_record_the_table_refuses(database: &Database, storage_root
 /// names the block and the file, and leaves the list pending, so the next
 /// boot with a fixed build applies it.
 async fn failure_refuses_the_boot(database: &Database, storage_root: &str) {
-    let Boot { port, result } = boot(database, storage_root, BROKEN).await;
+    let Boot { address, result } = boot(database, storage_root, BROKEN).await;
     let error = format!(
         "{:#}",
         result.err().expect("a failed migration refuses the boot")
@@ -544,10 +532,7 @@ async fn failure_refuses_the_boot(database: &Database, storage_root: &str) {
         error.contains("migration `002_broken` failed on"),
         "{error}"
     );
-    assert!(
-        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
-        "a refused boot binds nothing"
-    );
+    assert_eq!(address, None, "a refused boot opens no port");
     assert_eq!(
         applied(database, BLOCK).await,
         migration_helper::migration_set_hash(V1),
@@ -568,7 +553,7 @@ async fn failure_refuses_the_boot(database: &Database, storage_root: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn any_init_failure_refuses_the_boot() {
     let db = sqlite();
-    let Boot { port, result } = boot_block(
+    let Boot { address, result } = boot_block(
         &db.database,
         &db.storage_root,
         Arc::new(Migrating {
@@ -583,10 +568,7 @@ async fn any_init_failure_refuses_the_boot() {
     );
     assert!(error.contains("refusing to start"), "{error}");
     assert!(error.contains("a setting this block cannot use"), "{error}");
-    assert!(
-        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
-        "a refused boot binds nothing"
-    );
+    assert_eq!(address, None, "a refused boot opens no port");
     assert_eq!(
         applied(&db.database, BLOCK).await,
         migration_helper::migration_set_hash(V2)
@@ -1092,14 +1074,11 @@ async fn an_unsupported_admin_state_refuses_to_start(
     let admin_m = &admin::migrations::MIGRATIONS;
     let hash = admin_at(backend, "1f1763b4");
     build(database, backend, admin_m, &hash[..8]).await;
-    let Boot { port, result } = boot(database, storage_root, V1).await;
+    let Boot { address, result } = boot(database, storage_root, V1).await;
     let error = format!("{:#}", result.err().expect("the boot is refused"));
     assert!(error.contains(&hash[..8]), "{error}");
     assert!(error.contains("cannot be upgraded"), "{error}");
-    assert!(
-        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
-        "a refused boot binds nothing"
-    );
+    assert_eq!(address, None, "a refused boot opens no port");
     assert!(ledger_from(database, admin_m.block).await.is_empty());
     assert_eq!(applied(database, admin_m.block).await, hash);
 }
