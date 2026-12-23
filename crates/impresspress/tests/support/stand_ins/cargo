@@ -1,0 +1,7 @@
+#!/bin/sh
+# A stand-in for cargo that finds the manifest of the project it runs in, and
+# can do nothing else.
+PATH=/usr/bin:/bin
+echo "cargo $*" >> "$(dirname "$0")/calls"
+if [ "$1" = locate-project ]; then echo "$PWD/Cargo.toml"; exit 0; fi
+exit 2
