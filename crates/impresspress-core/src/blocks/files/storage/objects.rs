@@ -3096,12 +3096,11 @@ mod integration_tests {
         assert_eq!(notes["total_count"], serde_json::json!(3));
     }
 
-    /// **Fails on the pre-fix tree.** The listing's `prefix` is a literal,
-    /// case-sensitive key prefix on every backend: object keys are
-    /// case-sensitive (`a/B.txt` and `a/b.txt` are different objects), and
-    /// `%`, `_`, `*`, `?` and `[` match only themselves. It used to be a
-    /// LIKE, which ignores ASCII case on SQLite and D1. PostgreSQL runs the
-    /// same operator through wafer-run's shared conformance suite.
+    /// The listing's `prefix` is a literal, case-sensitive key prefix on every
+    /// backend: object keys are case-sensitive (`a/B.txt` and `a/b.txt` are
+    /// different objects), and `%`, `_`, `*`, `?` and `[` match only
+    /// themselves. PostgreSQL runs the same operator through wafer-run's
+    /// shared conformance suite.
     #[tokio::test]
     async fn the_object_listing_prefix_is_literal_and_case_sensitive() {
         let ctx = ctx_with_storage().await;
