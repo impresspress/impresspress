@@ -631,6 +631,12 @@ mod tests {
             (r#"name="dir\"; filename="a.txt""#, r"dir\", "a.txt"),
             (r#"name="a\""; filename="b.txt""#, r#"a""#, "b.txt"),
             (r#"name="a;b" ; filename = "c.txt" ; "#, "a;b", "c.txt"),
+            // What looks like a parameter in the quotes is a part of the name.
+            (
+                r#"name="a; filename=b"; filename="c.txt""#,
+                "a; filename=b",
+                "c.txt",
+            ),
             (
                 r#"name="a"; filename*=utf-8''x; filename="b.txt";"#,
                 "a",
