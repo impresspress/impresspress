@@ -293,6 +293,17 @@ pub fn wrangler_versions_promote(version_id: &str, wrangler_toml: &Path) -> Resu
     Ok(())
 }
 
+/// The client for the deploy's own requests to a Worker. It follows no
+/// redirect: every answer is that of the address the deploy asked, and the
+/// deploy token goes to no other.
+fn deploy_http_client(timeout: std::time::Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("build the deploy's http client")
+}
+
 /// POST /_deploy/init on the preview URL. Returns (ok, report_body).
 ///
 /// Generous timeout: the funnel legitimately runs migrations + seeds for
@@ -301,10 +312,7 @@ pub fn wrangler_versions_promote(version_id: &str, wrangler_toml: &Path) -> Resu
 pub async fn call_deploy_init(preview_url: &str, token: &str) -> Result<(bool, String)> {
     const DEPLOY_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
     let url = format!("{}/_deploy/init", preview_url.trim_end_matches('/'));
-    let resp = reqwest::Client::builder()
-        .timeout(DEPLOY_INIT_TIMEOUT)
-        .build()
-        .context("build deploy-init http client")?
+    let resp = deploy_http_client(DEPLOY_INIT_TIMEOUT)?
         .post(&url)
         .header("x-deploy-token", token)
         .send()
@@ -324,10 +332,7 @@ pub async fn call_deploy_init(preview_url: &str, token: &str) -> Result<(bool, S
 pub async fn call_deploy_prepare(preview_url: &str, token: &str) -> Result<PrepareResponse> {
     const PREPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
     let url = format!("{}{PREPARE_ENDPOINT}", preview_url.trim_end_matches('/'));
-    let response = reqwest::Client::builder()
-        .timeout(PREPARE_TIMEOUT)
-        .build()
-        .context("build deploy-prepare http client")?
+    let response = deploy_http_client(PREPARE_TIMEOUT)?
         .post(&url)
         .header("x-deploy-token", token)
         .send()
@@ -410,10 +415,7 @@ pub async fn call_deploy_verify(
     // remain immediate hard failures and persistent mismatches never promote.
     const VERIFY_RETRY_SECS: &[u64] = &[1, 2, 4, 8, 16, 30];
     let url = format!("{}{VERIFY_ENDPOINT}", preview_url.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .timeout(VERIFY_TIMEOUT)
-        .build()
-        .context("build deploy-verify http client")?;
+    let client = deploy_http_client(VERIFY_TIMEOUT)?;
     let representative = release.files.first().map(|entry| {
         (
             entry.logical_key.as_str(),
@@ -476,10 +478,7 @@ pub async fn smoke_authenticated_get(preview_url: &str, token: &str, path: &str)
     }
     const SMOKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
     let url = format!("{}{path}", preview_url.trim_end_matches('/'));
-    let response = reqwest::Client::builder()
-        .timeout(SMOKE_TIMEOUT)
-        .build()
-        .context("build deploy smoke http client")?
+    let response = deploy_http_client(SMOKE_TIMEOUT)?
         .get(&url)
         .header("x-deploy-token", token)
         .send()
@@ -552,11 +551,7 @@ pub async fn smoke_authenticated_concurrency(
                 .with_context(|| format!("parse concurrency smoke URL for path {path:?}"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let client = reqwest::Client::builder()
-        .timeout(CONCURRENT_SMOKE_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("build concurrent deploy smoke http client")?;
+    let client = deploy_http_client(CONCURRENT_SMOKE_TIMEOUT)?;
     let mut requests = tokio::task::JoinSet::new();
     let mut next_request_id = 0;
 
@@ -692,10 +687,7 @@ async fn bounded_response_summary(
 pub async fn smoke_preview_lockdown(preview_url: &str) -> Result<()> {
     const SMOKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
     let url = format!("{}/", preview_url.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .timeout(SMOKE_TIMEOUT)
-        .build()
-        .context("build preview-lockdown http client")?;
+    let client = deploy_http_client(SMOKE_TIMEOUT)?;
     for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
         let response = client
             .request(method.clone(), &url)
@@ -1211,7 +1203,7 @@ mod tests {
     use anyhow::Result;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
         sync::{Barrier, Mutex},
         task::JoinSet,
     };
@@ -1219,16 +1211,18 @@ mod tests {
     #[cfg(feature = "embed-assets")]
     use super::r2_upload_ui_assets_with_client;
     use super::{
-        artifact_sha256, call_deploy_prepare, free_plan_ten_ms_compatible_config,
-        parse_labeled_line, r2_upload_release_with_client, resolve_secret,
-        smoke_authenticated_concurrency, upload_deployment_record_with_client,
-        verify_artifact_sha256, DeploymentReleaseRecord, R2ObjectClient,
-        CONCURRENT_SMOKE_MAX_IN_FLIGHT, CONCURRENT_SMOKE_TOTAL_REQUESTS, FREE_PLAN_CPU_LIMIT_ERROR,
-        FREE_PLAN_CPU_LIMIT_ERROR_CODE,
+        artifact_sha256, call_deploy_init, call_deploy_prepare, call_deploy_verify,
+        free_plan_ten_ms_compatible_config, parse_labeled_line, r2_upload_release_with_client,
+        resolve_secret, smoke_authenticated_concurrency, smoke_authenticated_get,
+        smoke_preview_lockdown, upload_deployment_record_with_client, verify_artifact_sha256,
+        DeploymentReleaseRecord, R2ObjectClient, CONCURRENT_SMOKE_MAX_IN_FLIGHT,
+        CONCURRENT_SMOKE_TOTAL_REQUESTS, FREE_PLAN_CPU_LIMIT_ERROR, FREE_PLAN_CPU_LIMIT_ERROR_CODE,
     };
-    use crate::cli::helpers::cloudflare::assets::release_manifest_from_staged_dir;
     #[cfg(feature = "embed-assets")]
     use crate::cli::helpers::cloudflare::assets::ui_asset_entries;
+    use crate::cli::helpers::cloudflare::{
+        assets::release_manifest_from_staged_dir, prepared::tests::plan,
+    };
 
     fn configured_smoke_paths() -> Vec<String> {
         [
@@ -1242,23 +1236,47 @@ mod tests {
         .to_vec()
     }
 
-    /// A server that answers one request with `response` (a raw HTTP
-    /// response, head and body) and closes.
+    /// Read one request from `socket`, and answer it with `response` (a raw
+    /// HTTP response, head and body).
+    async fn answer(mut socket: TcpStream, response: &str) {
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = socket.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "client closed before request headers completed");
+            head.extend_from_slice(&chunk[..read]);
+        }
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    /// A server that answers one request with `response` and closes.
     async fn spawn_one_shot_server(response: String) -> String {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut head = Vec::new();
-            let mut chunk = [0u8; 1024];
-            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-                let read = socket.read(&mut chunk).await.unwrap();
-                assert!(read > 0, "client closed before request headers completed");
-                head.extend_from_slice(&chunk[..read]);
-            }
-            socket.write_all(response.as_bytes()).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            answer(socket, &response).await;
         });
         format!("http://{address}")
+    }
+
+    /// A server that answers one request with a redirect to a second server,
+    /// and the number of connections that second one has received. The second
+    /// answers each with `elsewhere`, so a call that goes there comes back.
+    async fn spawn_redirecting_server(elsewhere: String) -> (String, Arc<AtomicUsize>) {
+        let second = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let location = format!("Location: http://{}/\r\n", second.local_addr().unwrap());
+        let received = Arc::new(AtomicUsize::new(0));
+        let count = received.clone();
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = second.accept().await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                answer(socket, &elsewhere).await;
+            }
+        });
+        let first = spawn_one_shot_server(raw_response("302 Found", &location, "moved")).await;
+        (first, received)
     }
 
     fn raw_response(status: &str, extra_headers: &str, body: &str) -> String {
@@ -1317,6 +1335,60 @@ mod tests {
         );
         assert!(!message.contains("transient"), "{message}");
         assert!(!message.contains("Retry"), "{message}");
+    }
+
+    /// The deploy asks the preview address and no other. A redirect is an
+    /// answer of its own, and never the one a call needs: here for the init
+    /// call, whose failed answer is `(false, body)`, and below for the others.
+    #[tokio::test]
+    async fn the_init_call_takes_a_redirect_as_a_failed_answer() {
+        let (url, elsewhere) = spawn_redirecting_server(raw_response("200 OK", "", "{}")).await;
+        let answer = call_deploy_init(&url, "token").await.unwrap();
+        assert_eq!(elsewhere.load(Ordering::SeqCst), 0, "{answer:?}");
+        assert_eq!(answer, (false, "moved".to_string()));
+    }
+
+    #[tokio::test]
+    async fn the_prepare_call_takes_a_redirect_as_a_failed_answer() {
+        let (url, elsewhere) = spawn_redirecting_server(raw_response("200 OK", "", "{}")).await;
+        let error = call_deploy_prepare(&url, "token")
+            .await
+            .expect_err("a redirect is no prepared plan");
+        assert_eq!(elsewhere.load(Ordering::SeqCst), 0, "{error:#}");
+        assert!(error.to_string().contains("302 Found"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn the_verify_call_takes_a_redirect_as_a_failed_answer() {
+        let staged = tempfile::tempdir().unwrap();
+        let release = release_manifest_from_staged_dir(staged.path()).unwrap();
+        let (url, elsewhere) = spawn_redirecting_server(raw_response("200 OK", "", "{}")).await;
+        let error = call_deploy_verify(&url, "token", &plan(), &release)
+            .await
+            .expect_err("a redirect verifies nothing");
+        assert_eq!(elsewhere.load(Ordering::SeqCst), 0, "{error:#}");
+        assert!(error.to_string().contains("302 Found"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn the_smoke_request_takes_a_redirect_as_a_failed_answer() {
+        let (url, elsewhere) = spawn_redirecting_server(raw_response("200 OK", "", "ok")).await;
+        let answer = smoke_authenticated_get(&url, "token", "/health").await;
+        assert_eq!(elsewhere.load(Ordering::SeqCst), 0, "{answer:?}");
+        let error = answer.expect_err("a redirect is no healthy answer");
+        assert!(error.to_string().contains("302 Found"), "{error:#}");
+    }
+
+    /// The lockdown is the 404 of the preview itself, not of a page it sends
+    /// the visitor to.
+    #[tokio::test]
+    async fn the_lockdown_check_reads_the_previews_own_answer() {
+        let (url, elsewhere) =
+            spawn_redirecting_server(raw_response("404 Not Found", "", "")).await;
+        let answer = smoke_preview_lockdown(&url).await;
+        assert_eq!(elsewhere.load(Ordering::SeqCst), 0, "{answer:?}");
+        let error = answer.expect_err("a redirect is no lockdown");
+        assert!(error.to_string().contains("302 Found"), "{error:#}");
     }
 
     #[derive(Clone)]

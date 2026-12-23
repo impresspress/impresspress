@@ -458,7 +458,7 @@ pub fn parse_verify_response(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use impresspress_core::{
         builder::{BlockInitOutcome, StepOutcome},
         PreparedReleaseAssets, PreparedRuntimeStructure, PREPARED_RUNTIME_PLAN_SCHEMA_VERSION,
@@ -466,7 +466,8 @@ mod tests {
 
     use super::*;
 
-    fn plan() -> PreparedRuntimePlan {
+    /// A small plan that can be deployed.
+    pub(crate) fn plan() -> PreparedRuntimePlan {
         PreparedRuntimePlan::new_with_config_generation(
             "example",
             format!("sha256:{}", "a".repeat(64)),
