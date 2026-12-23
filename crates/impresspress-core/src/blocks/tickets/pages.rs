@@ -4,17 +4,23 @@
 //! the block's own admin routes (`forms`), which answers with the region it
 //! changed and a toast — never `fetch` plus a page reload.
 
+use std::collections::HashMap;
+
 use maud::{html, Markup};
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, ConfigVar, Message, OutputStream, WaferError};
 
 use super::{
     config::SecurityReadiness,
-    models::{EscalationKind, Priority, TicketSource, TicketStatus},
+    models::{
+        ActorType, EscalationKind, FieldRefusal, Priority, TicketField, TicketSource, TicketStatus,
+        NOTE_MAX_CHARS, REASON_MAX_CHARS,
+    },
+    people::{self, People},
     repo, service,
 };
 use crate::{
-    blocks::admin::masked_config::MaskedValue,
+    blocks::{admin::masked_config::MaskedValue, auth::repo::users::UserIdentity},
     endpoint_match,
     ui::{
         self,
@@ -24,8 +30,9 @@ use crate::{
         },
         icons,
         shell::Crumb,
-        templates::{self, DetailHero, DetailMeta},
+        templates::{self, DetailMeta},
     },
+    util::RecordExt,
 };
 
 /// The inbox, and the prefix of every ticket's own page.
@@ -53,6 +60,13 @@ const NEW_TYPE: (&str, ActionTarget<'static>, fn() -> Markup) = (
 /// The element a ticket's workflow and note forms swap with the re-rendered
 /// ticket.
 pub(super) const DETAIL_REGION: &str = "ticket-detail";
+/// The Workflow form, which a refused save swaps with itself: as it was sent,
+/// with the refusal at the field it is about.
+pub(super) const WORKFLOW_FORM: &str = "ticket-workflow";
+/// The note form and the New ticket form, each swapped with itself in the
+/// same way when it is refused.
+pub(super) const NOTE_FORM: &str = "ticket-note-form";
+pub(super) const NEW_TICKET_FORM: &str = "new-ticket-form";
 /// The element the type forms swap with the re-rendered type list.
 pub(super) const TYPES_REGION: &str = "ticket-types";
 /// The inbox's filter parameters, in the order the pagination links carry
@@ -64,12 +78,25 @@ const DISABLE_WHILE_SENDING: &str = "find button[type='submit']";
 
 pub async fn inbox(ctx: &dyn Context, msg: &Message) -> OutputStream {
     let (_, page_size, offset) = msg.pagination_params(25);
+    let assignees = match InboxAssignees::load(ctx, msg.query("assignee_id")).await {
+        Ok(assignees) => assignees,
+        Err(error) => {
+            return error_page(
+                ctx,
+                msg,
+                Section::Inbox,
+                error,
+                "Could not load the ticket assignees",
+            )
+            .await
+        }
+    };
     let filters = repo::TicketFilters {
         status: option(msg.query("status")),
         priority: option(msg.query("priority")),
         type_id: option(msg.query("type_id")),
         source: option(msg.query("source")),
-        assignee_id: option(msg.query("assignee_id")),
+        assignee: people::assignee_filter(msg.query("assignee_id"), &assignees.assignable),
     };
     let tickets =
         match repo::list_tickets(ctx, &filters, page_size.min(100) as u32, offset as i64).await {
@@ -94,6 +121,26 @@ pub async fn inbox(ctx: &dyn Context, msg: &Message) -> OutputStream {
             .await
         }
     };
+    // A type past the first hundred can still be what the list is filtered
+    // by, and is then offered under its title too.
+    let mut filter_types = types.clone();
+    let filtered_type = msg.query("type_id");
+    if !filtered_type.is_empty() && !types.iter().any(|kind| kind.id == filtered_type) {
+        match repo::get_type(ctx, filtered_type).await {
+            Ok(kind) => filter_types.push(kind),
+            Err(error) if error.code == wafer_run::ErrorCode::NotFound => {}
+            Err(error) => {
+                return error_page(
+                    ctx,
+                    msg,
+                    Section::Inbox,
+                    error,
+                    "Could not load ticket types",
+                )
+                .await
+            }
+        }
+    }
     let filtered = FILTER_KEYS.iter().any(|key| !msg.query(key).is_empty());
     let pagination = std::num::NonZeroU32::new(page_size.min(100) as u32).map(|per_page| {
         components::pagination(
@@ -105,8 +152,11 @@ pub async fn inbox(ctx: &dyn Context, msg: &Message) -> OutputStream {
     });
     let content = html! {
         (templates::list_page(
-            Some(filter_form(msg, &types, filtered)),
-            ticket_table(&tickets.records, filtered),
+            Some(filter_form(
+                msg,
+                &filter_types,
+                &assignees.options(), filtered)),
+            ticket_table(&tickets.records, inbox_empty_state(msg)),
             pagination,
         ))
         (create_ticket_modal(&types))
@@ -136,13 +186,13 @@ pub async fn detail(ctx: &dyn Context, msg: &Message) -> OutputStream {
             return error_page(ctx, msg, Section::Inbox, error, "Could not load ticket").await
         }
     };
-    let reference = view.reference().to_string();
+    let title = view.title();
     shell(
         ctx,
         msg,
-        ui::Shell::admin(&reference, &reference).trail(tickets_trail(&reference)),
+        ui::Shell::admin(&title, &title).trail(tickets_trail(&title)),
         Section::Inbox,
-        detail_region(&view),
+        detail_region(&view, Keep::Neither),
     )
     .await
 }
@@ -340,9 +390,68 @@ fn new_ticket_button() -> Markup {
     Action::secondary(label, target).icon(icon()).render()
 }
 
+/// Whom the inbox's Assignee filter can narrow the list to.
+struct InboxAssignees {
+    assignable: Vec<UserIdentity>,
+    /// The other assignees tickets hold, and the filter's own value when it
+    /// is an id that is none of the above.
+    others: Vec<String>,
+    /// The accounts behind `others`.
+    people: People,
+}
+
+impl InboxAssignees {
+    async fn load(ctx: &dyn Context, filter: &str) -> Result<Self, WaferError> {
+        let assignable = people::assignable(ctx).await?;
+        let mut others = repo::held_assignees(ctx).await?;
+        if !["", people::UNASSIGNED, people::NOT_ADMINISTRATOR].contains(&filter)
+            && !others.iter().any(|id| id == filter)
+        {
+            others.push(filter.to_string());
+        }
+        others.retain(|id| !assignable.iter().any(|person| person.id == *id));
+        let ids: Vec<&str> = others.iter().map(String::as_str).collect();
+        let people = people::named(ctx, &ids).await?;
+        Ok(Self {
+            assignable,
+            others,
+            people,
+        })
+    }
+
+    /// Unassigned, the active administrators, then everyone else tickets are
+    /// assigned to: together, and one by one as the ticket page names them.
+    fn options(&self) -> Vec<(String, String)> {
+        let mut options = vec![(people::UNASSIGNED.to_string(), "Unassigned".to_string())];
+        options.extend(assignee_options(&self.assignable, &self.people, None));
+        options.push((
+            people::NOT_ADMINISTRATOR.to_string(),
+            "Not an active administrator".to_string(),
+        ));
+        let mut others: Vec<(String, String)> = self
+            .others
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    assignee_name(&self.assignable, &self.people, id),
+                )
+            })
+            .collect();
+        others.sort_by_cached_key(|(id, name)| (name.to_lowercase(), id.clone()));
+        options.extend(others);
+        options
+    }
+}
+
 /// The inbox filters: one labelled control per filter, every option drawn
 /// from the value set the list endpoint accepts.
-fn filter_form(msg: &Message, types: &[db::Record], filtered: bool) -> Markup {
+fn filter_form(
+    msg: &Message,
+    types: &[db::Record],
+    assignees: &[(String, String)],
+    filtered: bool,
+) -> Markup {
     let statuses: Vec<(&str, String)> = TicketStatus::ALL
         .iter()
         .map(|s| (s.as_str(), humanize(s.as_str())))
@@ -364,6 +473,10 @@ fn filter_form(msg: &Message, types: &[db::Record], filtered: bool) -> Markup {
         .iter()
         .map(|s| (s.as_str(), source_label(s.as_str()).to_string()))
         .collect();
+    let assignees: Vec<(&str, String)> = assignees
+        .iter()
+        .map(|(value, label)| (value.as_str(), label.clone()))
+        .collect();
     let active = FILTER_KEYS
         .iter()
         .filter(|key| !msg.query(key).is_empty())
@@ -381,11 +494,7 @@ fn filter_form(msg: &Message, types: &[db::Record], filtered: bool) -> Markup {
             (filter_select("priority", "Priority", "All priorities", &priorities, msg))
             (filter_select("type_id", "Type", "All types", &kinds, msg))
             (filter_select("source", "Source", "All sources", &sources, msg))
-            div .form-group {
-                label .form-label for="ticket-filter-assignee_id" { "Assignee ID" }
-                input #ticket-filter-assignee_id .form-input name="assignee_id"
-                    value=(msg.query("assignee_id")) maxlength="160" autocomplete="off";
-            }
+            (filter_select("assignee_id", "Assignee", "Anyone or no one", &assignees, msg))
             div .ticket-filters__actions {
                 (Action::secondary("Apply filters", ActionTarget::Submit { form: None }).render())
                 @if filtered { (Action::quiet("Clear", ActionTarget::Link(INBOX)).render()) }
@@ -395,6 +504,9 @@ fn filter_form(msg: &Message, types: &[db::Record], filtered: bool) -> Markup {
     }
 }
 
+/// One filter. A value the list is filtered by that is none of `options` (a
+/// bookmarked address, say) is shown as the selected option all the same:
+/// the control never says one thing while the list is filtered by another.
 fn filter_select(
     name: &str,
     label: &str,
@@ -412,12 +524,83 @@ fn filter_select(
                 @for (value, text) in options {
                     option value=(value) selected[*value == selected] { (text) }
                 }
+                @if !selected.is_empty() && !options.iter().any(|(value, _)| *value == selected) {
+                    option value=(selected) selected { (people::unknown(selected)) }
+                }
             }
         }
     }
 }
 
-fn ticket_table(tickets: &[db::Record], filtered: bool) -> Markup {
+/// The people an Assignee picker offers, as `(account id, label)`: everyone
+/// assignable, then `current` when it is none of them — a stored or sent
+/// value stays selected as what it is, so saving another field does not
+/// reassign the ticket.
+fn assignee_options(
+    assignable: &[UserIdentity],
+    people: &People,
+    current: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut options: Vec<(String, String)> = assignable
+        .iter()
+        .map(|person| (person.id.clone(), people::full_name(person)))
+        .collect();
+    if let Some(id) = current
+        .filter(|id| !id.is_empty())
+        .filter(|id| !assignable.iter().any(|person| person.id == *id))
+    {
+        options.push((id.to_string(), assignee_name(assignable, people, id)));
+    }
+    options
+}
+
+/// The assignee `id` by name. One who cannot be assigned a ticket any more
+/// is still named, and said to be so; an id no account has is "Unknown".
+fn assignee_name(assignable: &[UserIdentity], people: &People, id: &str) -> String {
+    if let Some(person) = assignable.iter().find(|person| person.id == id) {
+        return people::full_name(person);
+    }
+    match people.get(id) {
+        Some(person) => format!(
+            "{} \u{2013} not an active administrator",
+            people::full_name(person)
+        ),
+        None => people::unknown(id),
+    }
+}
+
+/// The inbox's empty state: its title, its text, and whether it offers to
+/// clear the filters (or else to create a ticket).
+fn inbox_empty_state(msg: &Message) -> (&'static str, &'static str, bool) {
+    let active: Vec<&str> = FILTER_KEYS
+        .into_iter()
+        .filter(|key| !msg.query(key).is_empty())
+        .collect();
+    if active.is_empty() {
+        (
+            "No tickets yet",
+            "Reports sent through the public form and tickets you create appear here.",
+            false,
+        )
+    } else if active == ["assignee_id"] && msg.query("assignee_id") == people::NOT_ADMINISTRATOR {
+        (
+            "No tickets are assigned to someone who is no longer an administrator",
+            "Every assigned ticket is with an active administrator.",
+            true,
+        )
+    } else {
+        (
+            "No tickets match these filters",
+            "Try another status or priority, or clear the filters to see every ticket.",
+            true,
+        )
+    }
+}
+
+fn ticket_table(
+    tickets: &[db::Record],
+    (empty_title, empty_text, clear): (&str, &str, bool),
+) -> Markup {
     let rows = tickets
         .iter()
         .map(|ticket| {
@@ -446,32 +629,22 @@ fn ticket_table(tickets: &[db::Record], filtered: bool) -> Markup {
             .get(i)
             .map(|ticket| format!("{INBOX}/{}", ticket.id))
     });
-    let table = if filtered {
-        table.empty_state(
-            "No tickets match these filters",
-            "Try another status or priority, or clear the filters to see every ticket.",
-            Some(html! { a .btn .btn--secondary href=(INBOX) { "Clear filters" } }),
-        )
+    let way_on = if clear {
+        html! { a .btn .btn--secondary href=(INBOX) { "Clear filters" } }
     } else {
-        table.empty_state(
-            "No tickets yet",
-            "Reports sent through the public form and tickets you create appear here.",
-            Some(new_ticket_button()),
-        )
+        new_ticket_button()
     };
+    let table = table.empty_state(empty_title, empty_text, Some(way_on));
     html! { div .ticket-table .ticket-table--inbox { (table.render()) } }
 }
 
 fn create_ticket_modal(types: &[db::Record]) -> Markup {
-    let active: Vec<&db::Record> = types
-        .iter()
-        .filter(|kind| service::bool_field(kind, "active"))
-        .collect();
+    let any_active = types.iter().any(|kind| service::bool_field(kind, "active"));
     components::modal(
         CREATE_TICKET_MODAL,
         "New internal ticket",
         html! {
-            @if active.is_empty() {
+            @if !any_active {
                 (components::callout(
                     CalloutTone::Info,
                     "No active ticket type",
@@ -479,50 +652,107 @@ fn create_ticket_modal(types: &[db::Record]) -> Markup {
                     Some(html! { a .btn .btn--secondary href=(TYPES) { "Manage types" } }),
                 ))
             } @else {
-                // A created ticket answers with a redirect to its own page,
-                // so nothing on this page is swapped.
-                form hx-post=(INBOX) hx-swap="none" hx-disabled-elt=(DISABLE_WHILE_SENDING) {
-                    div .form-group {
-                        label .form-label .required for="new-ticket-type" { "Type" }
-                        select #new-ticket-type .form-select name="type_id" required {
-                            @for kind in &active {
-                                option value=(kind.id) { (service::str_field(kind, "title")) }
-                            }
-                        }
-                    }
-                    div .form-group {
-                        label .form-label .required for="new-ticket-subject" { "Subject" }
-                        input #new-ticket-subject .form-input name="subject" minlength="5"
-                            maxlength="160" required aria-describedby="new-ticket-subject-hint";
-                        p #new-ticket-subject-hint .form-hint { "One line, 5–160 characters." }
-                    }
-                    div .form-group {
-                        label .form-label .required for="new-ticket-description" { "Description" }
-                        textarea #new-ticket-description .form-textarea name="description" rows="5"
-                            minlength="20" maxlength="4000" required
-                            aria-describedby="new-ticket-description-hint" {}
-                        p #new-ticket-description-hint .form-hint {
-                            "At least 20 characters. Kept as the original report and cannot be "
-                            "edited later."
-                        }
-                    }
-                    div .form-group {
-                        label .form-label for="new-ticket-priority" { "Priority" }
-                        select #new-ticket-priority .form-select name="priority" {
-                            option value="" { "The type's default" }
-                            @for priority in Priority::ALL {
-                                option value=(priority.as_str()) { (humanize(priority.as_str())) }
-                            }
-                        }
-                    }
-                    (components::modal_footer(html! {
-                        (components::modal_cancel())
-                        (Action::primary("Create ticket", ActionTarget::Submit { form: None }).render())
-                    }))
-                }
+                (new_ticket_form(types, &NewTicketValues::default(), None))
             }
         },
     )
+}
+
+/// What the New ticket form holds: nothing, or a refused submission as it was
+/// sent.
+#[derive(Default)]
+pub(super) struct NewTicketValues {
+    pub(super) type_id: String,
+    pub(super) subject: String,
+    pub(super) description: String,
+    pub(super) priority: String,
+}
+
+/// The New ticket form holding `values`, with `refusal` at the field it is
+/// about. It offers the active types, and the one sent whatever has become of
+/// it.
+pub(super) fn new_ticket_form(
+    types: &[db::Record],
+    values: &NewTicketValues,
+    refusal: Option<&FieldRefusal>,
+) -> Markup {
+    let mut kinds: Vec<(String, String)> = types
+        .iter()
+        .filter(|kind| service::bool_field(kind, "active") || kind.id == values.type_id)
+        .map(|kind| {
+            (
+                kind.id.clone(),
+                service::str_field(kind, "title").to_string(),
+            )
+        })
+        .collect();
+    let mut priorities = vec![(String::new(), "The type's default".to_string())];
+    priorities.extend(
+        Priority::ALL
+            .iter()
+            .map(|priority| (priority.to_string(), humanize(priority.as_str()))),
+    );
+    for (options, value) in [
+        (&mut kinds, &values.type_id),
+        (&mut priorities, &values.priority),
+    ] {
+        if !value.is_empty() && !options.iter().any(|(option, _)| option == value) {
+            options.push((value.clone(), people::unknown(value)));
+        }
+    }
+    let kind = FieldNote::of(refusal, TicketField::Type, "new-ticket-type", false);
+    let subject = FieldNote::of(refusal, TicketField::Subject, "new-ticket-subject", true);
+    let description = FieldNote::of(
+        refusal,
+        TicketField::Description,
+        "new-ticket-description",
+        true,
+    );
+    let priority = FieldNote::of(refusal, TicketField::Priority, "new-ticket-priority", false);
+    html! {
+        // A created ticket answers with a redirect to its own page, so
+        // nothing on this page is swapped; a refusal swaps this form.
+        form id=(NEW_TICKET_FORM) hx-post=(INBOX) hx-swap="none"
+            hx-disabled-elt=(DISABLE_WHILE_SENDING) {
+            div .form-group {
+                label .form-label .required for=(kind.id) { "Type" }
+                (field_select(&kind, "type_id", &kinds, &values.type_id, true))
+                (kind.error())
+            }
+            div .form-group {
+                label .form-label .required for=(subject.id) { "Subject" }
+                input .form-input id=(subject.id) name="subject" minlength="5" maxlength="160"
+                    required value=(values.subject)
+                    aria-invalid=[subject.invalid()]
+                    aria-describedby=[subject.described_by()]
+                    autofocus[subject.error.is_some()];
+                p .form-hint id=(subject.hint_id()) { "One line, 5–160 characters." }
+                (subject.error())
+            }
+            div .form-group {
+                label .form-label .required for=(description.id) { "Description" }
+                textarea .form-textarea id=(description.id) name="description" rows="5"
+                    minlength="20" maxlength="4000" required
+                    aria-invalid=[description.invalid()]
+                    aria-describedby=[description.described_by()]
+                    autofocus[description.error.is_some()] { (values.description) }
+                p .form-hint id=(description.hint_id()) {
+                    "At least 20 characters. Kept as the original report and cannot be "
+                    "edited later."
+                }
+                (description.error())
+            }
+            div .form-group {
+                label .form-label for=(priority.id) { "Priority" }
+                (field_select(&priority, "priority", &priorities, &values.priority, false))
+                (priority.error())
+            }
+            (components::modal_footer(html! {
+                (components::modal_cancel())
+                (Action::primary("Create ticket", ActionTarget::Submit { form: None }).render())
+            }))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -534,12 +764,20 @@ pub(super) struct TicketPage {
     detail: service::TicketDetail,
     /// The ticket type's review track; `None` when the type row is gone.
     escalation: Option<String>,
+    /// Everyone the ticket may be assigned to.
+    assignable: Vec<UserIdentity>,
+    /// The accounts the ticket and its timeline name.
+    people: People,
+    /// The number of each ticket this one or its timeline names as an
+    /// original, by id; one deleted since is absent.
+    references: HashMap<String, String>,
 }
 
 impl TicketPage {
-    /// The ticket `id`, its timeline and analyses, and its type's escalation.
-    /// A ticket whose type row is gone has no escalation; a type read that
-    /// failed does not say so, and is returned rather than shown as "none".
+    /// The ticket `id`, its timeline and analyses, its type's escalation and
+    /// the names behind the ids it stores. A ticket whose type row is gone
+    /// has no escalation; a read that failed does not say so, and is
+    /// returned rather than shown as "none" or "Unknown".
     pub(super) async fn load(ctx: &dyn Context, id: &str) -> Result<Self, WaferError> {
         let detail = service::detail(ctx, id).await?;
         let escalation =
@@ -548,16 +786,91 @@ impl TicketPage {
                 Err(error) if error.code == wafer_run::ErrorCode::NotFound => None,
                 Err(error) => return Err(error),
             };
-        Ok(Self { detail, escalation })
+
+        let mut accounts = vec![service::str_field(&detail.ticket, "assignee_id").to_string()];
+        let mut originals = vec![service::str_field(&detail.ticket, "duplicate_of").to_string()];
+        for event in &detail.events {
+            accounts.push(service::str_field(event, "actor_id").to_string());
+            let recorded = RecordedChange::of(event);
+            for values in [&recorded.set, &recorded.previous] {
+                accounts.extend(text_value(values, "assignee_id").map(str::to_string));
+                originals.extend(text_value(values, "duplicate_of").map(str::to_string));
+            }
+        }
+        let accounts: Vec<&str> = accounts.iter().map(String::as_str).collect();
+        let originals: Vec<&str> = originals.iter().map(String::as_str).collect();
+        Ok(Self {
+            assignable: people::assignable(ctx).await?,
+            people: people::named(ctx, &accounts).await?,
+            references: repo::references_by_id(ctx, &originals).await?,
+            detail,
+            escalation,
+        })
     }
 
-    fn reference(&self) -> &str {
-        service::str_field(&self.detail.ticket, "reference")
+    /// The page's title: the ticket's number and its subject.
+    fn title(&self) -> String {
+        format!(
+            "{}: {}",
+            service::str_field(&self.detail.ticket, "reference"),
+            self.detail.untrusted_report.subject
+        )
+    }
+
+    /// The ticket `id` as people know it: its number, or the stored id when
+    /// the ticket is gone.
+    fn reference<'a>(&'a self, id: &'a str) -> &'a str {
+        self.references.get(id).map_or(id, String::as_str)
+    }
+
+    fn assignee_name(&self, id: &str) -> String {
+        assignee_name(&self.assignable, &self.people, id)
     }
 }
 
+/// What the Workflow form holds: the ticket's stored values, or a refused
+/// submission as it was sent.
+pub(super) struct WorkflowValues {
+    pub(super) status: String,
+    pub(super) priority: String,
+    pub(super) assignee_id: String,
+    pub(super) duplicate_of: String,
+    pub(super) reason: String,
+    pub(super) legal_hold: bool,
+}
+
+impl WorkflowValues {
+    fn stored(view: &TicketPage) -> Self {
+        let ticket = &view.detail.ticket;
+        let text = |name| service::str_field(ticket, name).to_string();
+        Self {
+            status: text("status"),
+            priority: text("priority"),
+            assignee_id: text("assignee_id"),
+            duplicate_of: view
+                .reference(service::str_field(ticket, "duplicate_of"))
+                .to_string(),
+            reason: String::new(),
+            legal_hold: service::bool_field(ticket, "legal_hold"),
+        }
+    }
+}
+
+/// The form a swap of the ticket page body leaves in the page as it is, with
+/// whatever is typed in it (`hx-preserve`).
+///
+/// The body holds two forms, and saving one redraws the timeline and the rail
+/// around both, so each save keeps the other's form. A page load keeps
+/// neither: the form in the page then may be another ticket's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Keep {
+    Neither,
+    Workflow,
+    Note,
+}
+
 /// The whole ticket page body: what the workflow and note forms swap.
-pub(super) fn detail_region(view: &TicketPage) -> Markup {
+pub(super) fn detail_region(view: &TicketPage, keep: Keep) -> Markup {
     let ticket = &view.detail.ticket;
     let report = &view.detail.untrusted_report;
     let id = ticket.id.as_str();
@@ -567,14 +880,6 @@ pub(super) fn detail_region(view: &TicketPage) -> Markup {
         .escalation
         .as_deref()
         .filter(|kind| *kind != EscalationKind::None.as_str());
-
-    let mut badges = vec![
-        status_badge(status),
-        priority_badge(service::str_field(ticket, "priority")),
-    ];
-    if legal_hold {
-        badges.push(components::badge(BadgeVariant::Warning, "Legal hold"));
-    }
 
     // One card per section beside the meta rail, the escalation notice
     // above them; the workflow's Save changes is the page's one primary.
@@ -599,14 +904,38 @@ pub(super) fn detail_region(view: &TicketPage) -> Markup {
         )
         .render(),
     );
-    sections.push(workflow_section(id, ticket));
-    sections.push(activity_section(id, &view.detail));
+    sections.push(
+        Card::titled(
+            "Workflow",
+            workflow_form(
+                view,
+                &WorkflowValues::stored(view),
+                None,
+                keep == Keep::Workflow,
+            ),
+        )
+        .render(),
+    );
+    sections.push(activity_section(id, view, keep == Keep::Note));
     sections.push(analyses_section(&view.detail));
 
     let assignee = service::str_field(ticket, "assignee_id");
     let duplicate_of = service::nullable_str_field(ticket, "duplicate_of").unwrap_or("");
     let expires_at = service::nullable_str_field(ticket, "expires_at").unwrap_or("");
     let mut meta = vec![
+        DetailMeta {
+            key: "Status",
+            value: html! {
+                span .ticket-badges {
+                    (status_badge(status))
+                    @if legal_hold { (components::badge(BadgeVariant::Warning, "Legal hold")) }
+                }
+            },
+        },
+        DetailMeta {
+            key: "Priority",
+            value: priority_badge(service::str_field(ticket, "priority")),
+        },
         DetailMeta {
             key: "Type",
             value: html! { (service::str_field(ticket, "type_title_snapshot")) },
@@ -619,7 +948,7 @@ pub(super) fn detail_region(view: &TicketPage) -> Markup {
             key: "Assignee",
             value: html! {
                 @if assignee.is_empty() { span .text-muted { "Unassigned" } }
-                @else { code { (components::breakable_id(assignee)) } }
+                @else { (components::breakable_id(&view.assignee_name(assignee))) }
             },
         },
         DetailMeta {
@@ -643,7 +972,12 @@ pub(super) fn detail_region(view: &TicketPage) -> Markup {
         meta.push(DetailMeta {
             key: "Duplicate of",
             value: html! {
-                a .ticket-link href={ (INBOX) "/" (duplicate_of) } { code { (components::breakable_id(duplicate_of)) } }
+                // Its original may since have been deleted by retention.
+                @if let Some(reference) = view.references.get(duplicate_of) {
+                    a .ticket-link href={ (INBOX) "/" (duplicate_of) } { code { (components::breakable_id(reference)) } }
+                } @else {
+                    "A deleted ticket (" code { (components::breakable_id(duplicate_of)) } ")"
+                }
             },
         });
     }
@@ -689,137 +1023,399 @@ pub(super) fn detail_region(view: &TicketPage) -> Markup {
 
     html! {
         div .ticket-detail id=(DETAIL_REGION) {
-            (templates::detail_page(
-                Some(DetailHero {
-                    icon: None,
-                    title: &report.subject,
-                    subtitle: None,
-                    badges,
-                    action_menu: None,
-                }),
-                sections,
-                meta,
-            ))
+            (templates::detail_page(sections, meta))
         }
     }
 }
 
-fn workflow_section(id: &str, ticket: &db::Record) -> Markup {
-    let current = service::str_field(ticket, "status");
-    let current_status = current.parse::<TicketStatus>().ok();
-    let reachable: Vec<TicketStatus> = TicketStatus::ALL
+/// The Workflow form holding `values`, with `refusal` at the field it is
+/// about: the sentence under the field as `role="alert"`, the field marked
+/// `aria-invalid`, described by the sentence and focused (`autofocus`, which
+/// htmx honours on a swap). Every control shows `values` whether or not the
+/// ticket would accept them, so a redrawn form is the one that was sent.
+/// `keep` leaves the form already in the page in its place ([`Keep`]).
+pub(super) fn workflow_form(
+    view: &TicketPage,
+    values: &WorkflowValues,
+    refusal: Option<&FieldRefusal>,
+    keep: bool,
+) -> Markup {
+    let ticket = &view.detail.ticket;
+    let current_status = service::str_field(ticket, "status")
+        .parse::<TicketStatus>()
+        .ok();
+    let closed = current_status.is_some_and(|status| !status.is_open());
+    let mut statuses: Vec<(String, String)> = TicketStatus::ALL
         .iter()
-        .copied()
-        .filter(|next| current_status.is_none_or(|from| from.can_transition_to(*next)))
+        .filter(|next| current_status.is_none_or(|from| from.can_transition_to(**next)))
+        .map(|status| (status.to_string(), humanize(status.as_str())))
         .collect();
-    let priority = service::str_field(ticket, "priority");
-    let duplicate_of = service::nullable_str_field(ticket, "duplicate_of").unwrap_or("");
-    let form = html! {
-            form hx-patch={ (INBOX) "/" (id) } hx-target={ "#" (DETAIL_REGION) }
-                hx-swap="outerHTML" hx-disabled-elt=(DISABLE_WHILE_SENDING) {
-                div .ticket-workflow__grid {
-                    div .form-group {
-                        label .form-label for="workflow-status" { "Status" }
-                        select #workflow-status .form-select name="status"
-                            aria-describedby=[current_status
-                                .filter(|s| !s.is_open())
-                                .map(|_| "workflow-status-hint")] {
-                            @for next in &reachable {
-                                option value=(next.as_str()) selected[next.as_str() == current] {
-                                    (humanize(next.as_str()))
-                                }
-                            }
-                        }
-                        @if current_status.is_some_and(|s| !s.is_open()) {
-                            p #workflow-status-hint .form-hint {
-                                "A closed ticket can only be reopened as Triaged."
-                            }
-                        }
-                    }
-                    div .form-group {
-                        label .form-label for="workflow-priority" { "Priority" }
-                        select #workflow-priority .form-select name="priority" {
-                            @for option in Priority::ALL {
-                                option value=(option.as_str()) selected[option.as_str() == priority] {
-                                    (humanize(option.as_str()))
-                                }
-                            }
-                        }
-                    }
-                    div .form-group {
-                        label .form-label for="workflow-assignee" { "Assignee ID" }
-                        input #workflow-assignee .form-input name="assignee_id" maxlength="160"
-                            value=(service::str_field(ticket, "assignee_id")) autocomplete="off"
-                            aria-describedby="workflow-assignee-hint";
-                        p #workflow-assignee-hint .form-hint { "Leave empty to unassign." }
-                    }
-                    div .form-group {
-                        label .form-label for="workflow-duplicate" { "Duplicate of" }
-                        input #workflow-duplicate .form-input name="duplicate_of" maxlength="160"
-                            value=(duplicate_of) autocomplete="off"
-                            aria-describedby="workflow-duplicate-hint";
-                        p #workflow-duplicate-hint .form-hint {
-                            "Needed when the status is Duplicate: the Ticket ID of the original, "
-                            "shown on its page."
+    let mut priorities: Vec<(String, String)> = Priority::ALL
+        .iter()
+        .map(|priority| (priority.to_string(), humanize(priority.as_str())))
+        .collect();
+    for (options, value) in [
+        (&mut statuses, &values.status),
+        (&mut priorities, &values.priority),
+    ] {
+        if !options.iter().any(|(option, _)| option == value) {
+            options.push((value.clone(), humanize(value)));
+        }
+    }
+    let mut assignees = vec![(String::new(), "Unassigned".to_string())];
+    assignees.extend(assignee_options(
+        &view.assignable,
+        &view.people,
+        Some(&values.assignee_id),
+    ));
+    let status = FieldNote::of(refusal, TicketField::Status, "workflow-status", closed);
+    let priority = FieldNote::of(refusal, TicketField::Priority, "workflow-priority", false);
+    let assignee = FieldNote::of(refusal, TicketField::Assignee, "workflow-assignee", false);
+    let duplicate = FieldNote::of(
+        refusal,
+        TicketField::DuplicateOf,
+        "workflow-duplicate",
+        true,
+    );
+    let reason = FieldNote::of(refusal, TicketField::Reason, "workflow-reason", true);
+    html! {
+        form id=(WORKFLOW_FORM) hx-preserve[keep] hx-patch={ (INBOX) "/" (ticket.id) }
+            hx-target={ "#" (DETAIL_REGION) } hx-swap="outerHTML"
+            hx-disabled-elt=(DISABLE_WHILE_SENDING) {
+            div .ticket-workflow__grid {
+                div .form-group {
+                    label .form-label for=(status.id) { "Status" }
+                    (field_select(&status, "status", &statuses, &values.status, false))
+                    @if closed {
+                        p .form-hint id=(status.hint_id()) {
+                            "A closed ticket can only be reopened as Triaged."
                         }
                     }
+                    (status.error())
                 }
                 div .form-group {
-                    label .form-label for="workflow-reason" { "Reason" }
-                    textarea #workflow-reason .form-textarea name="reason" rows="3" maxlength="4000"
-                        aria-describedby="workflow-reason-hint" {}
-                    p #workflow-reason-hint .form-hint {
-                        "Needed when closing the ticket (resolved, rejected, spam or duplicate). "
-                        "Recorded on the timeline."
+                    label .form-label for=(priority.id) { "Priority" }
+                    (field_select(&priority, "priority", &priorities, &values.priority, false))
+                    (priority.error())
+                }
+                div .form-group {
+                    label .form-label for=(assignee.id) { "Assignee" }
+                    (field_select(&assignee, "assignee_id", &assignees, &values.assignee_id, false))
+                    (assignee.error())
+                }
+                div .form-group {
+                    label .form-label for=(duplicate.id) { "Duplicate of" }
+                    input .form-input id=(duplicate.id) name="duplicate_of" maxlength="160"
+                        value=(values.duplicate_of) autocomplete="off" spellcheck="false"
+                        aria-invalid=[duplicate.invalid()]
+                        aria-describedby=[duplicate.described_by()]
+                        autofocus[duplicate.error.is_some()];
+                    p .form-hint id=(duplicate.hint_id()) {
+                        "Needed when the status is Duplicate: the number of the original ticket, "
+                        "TKT-\u{2026}"
                     }
-                }
-                label .form-checkbox {
-                    input type="checkbox" name="legal_hold" value="true"
-                        checked[service::bool_field(ticket, "legal_hold")];
-                    "Legal hold: keep this ticket past its retention period"
-                }
-                div .ticket-form-actions {
-                    (Action::primary("Save changes", ActionTarget::Submit { form: None }).render())
+                    (duplicate.error())
                 }
             }
-    };
-    Card::titled("Workflow", form).render()
+            div .form-group {
+                label .form-label for=(reason.id) { "Reason" }
+                textarea .form-textarea id=(reason.id) name="reason" rows="3"
+                    maxlength=(REASON_MAX_CHARS)
+                    aria-invalid=[reason.invalid()]
+                    aria-describedby=[reason.described_by()]
+                    autofocus[reason.error.is_some()] { (values.reason) }
+                p .form-hint id=(reason.hint_id()) {
+                    "Needed when closing the ticket (resolved, rejected, spam or duplicate). "
+                    "Recorded on the timeline."
+                }
+                (reason.error())
+            }
+            label .form-checkbox {
+                input type="checkbox" name="legal_hold" value="true" checked[values.legal_hold];
+                "Legal hold: keep this ticket past its retention period"
+            }
+            div .ticket-form-actions {
+                (Action::primary("Save changes", ActionTarget::Submit { form: None }).render())
+            }
+        }
+    }
 }
 
-fn activity_section(id: &str, detail: &service::TicketDetail) -> Markup {
-    let body = html! {
-            form hx-post={ (INBOX) "/" (id) "/notes" } hx-target={ "#" (DETAIL_REGION) }
-                hx-swap="outerHTML" hx-disabled-elt=(DISABLE_WHILE_SENDING) {
-                div .form-group {
-                    label .form-label for="ticket-note" { "Internal note" }
-                    textarea #ticket-note .form-textarea name="note" rows="3" maxlength="4000"
-                        required aria-describedby="ticket-note-hint" {}
-                    p #ticket-note-hint .form-hint { "Seen by administrators only." }
-                }
-                div .ticket-form-actions {
-                    (Action::secondary("Add note", ActionTarget::Submit { form: None }).render())
-                }
+/// What a form field's control is described by: its hint, if it has one, and
+/// its refusal, if the form was refused for it.
+struct FieldNote<'a> {
+    /// The control's id, which the hint's and the error's are made from.
+    id: &'static str,
+    hint: bool,
+    error: Option<&'a str>,
+}
+
+impl<'a> FieldNote<'a> {
+    /// The control `id` for `field`, with `refusal` if that is what it is about.
+    fn of(
+        refusal: Option<&'a FieldRefusal>,
+        field: TicketField,
+        id: &'static str,
+        hint: bool,
+    ) -> Self {
+        Self {
+            id,
+            hint,
+            error: refusal
+                .filter(|refusal| refusal.field == field)
+                .map(|refusal| refusal.message.as_str()),
+        }
+    }
+
+    fn hint_id(&self) -> String {
+        format!("{}-hint", self.id)
+    }
+
+    fn error_id(&self) -> String {
+        format!("{}-error", self.id)
+    }
+
+    fn invalid(&self) -> Option<&'static str> {
+        self.error.map(|_| "true")
+    }
+
+    fn described_by(&self) -> Option<String> {
+        let ids: Vec<String> = [
+            self.hint.then(|| self.hint_id()),
+            self.error.map(|_| self.error_id()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!ids.is_empty()).then(|| ids.join(" "))
+    }
+
+    fn error(&self) -> Markup {
+        html! {
+            @if let Some(message) = self.error {
+                p .form-error id=(self.error_id()) role="alert" { (message) }
             }
+        }
+    }
+}
+
+fn field_select(
+    field: &FieldNote<'_>,
+    name: &str,
+    options: &[(String, String)],
+    selected: &str,
+    required: bool,
+) -> Markup {
+    html! {
+        select .form-select id=(field.id) name=(name) required[required]
+            aria-invalid=[field.invalid()]
+            aria-describedby=[field.described_by()]
+            autofocus[field.error.is_some()] {
+            @for (value, label) in options {
+                option value=(value) selected[value == selected] { (label) }
+            }
+        }
+    }
+}
+
+/// The note form of the ticket `id`, holding `note`, with `refusal` at its
+/// field. `keep` leaves the form already in the page in its place ([`Keep`]).
+pub(super) fn note_form(
+    id: &str,
+    note: &str,
+    refusal: Option<&FieldRefusal>,
+    keep: bool,
+) -> Markup {
+    let field = FieldNote::of(refusal, TicketField::Note, "ticket-note", true);
+    html! {
+        form id=(NOTE_FORM) hx-preserve[keep] hx-post={ (INBOX) "/" (id) "/notes" }
+            hx-target={ "#" (DETAIL_REGION) } hx-swap="outerHTML"
+            hx-disabled-elt=(DISABLE_WHILE_SENDING) {
+            div .form-group {
+                label .form-label for=(field.id) { "Internal note" }
+                textarea .form-textarea id=(field.id) name="note" rows="3"
+                    maxlength=(NOTE_MAX_CHARS) required
+                    aria-invalid=[field.invalid()]
+                    aria-describedby=[field.described_by()]
+                    autofocus[field.error.is_some()] { (note) }
+                p .form-hint id=(field.hint_id()) { "Seen by administrators only." }
+                (field.error())
+            }
+            div .ticket-form-actions {
+                (Action::secondary("Add note", ActionTarget::Submit { form: None }).render())
+            }
+        }
+    }
+}
+
+fn activity_section(id: &str, view: &TicketPage, keep_note: bool) -> Markup {
+    let detail = &view.detail;
+    let body = html! {
+            (note_form(id, "", None, keep_note))
             @if detail.events_truncated {
                 p .ticket-section__intro { "Only the 200 most recent events are shown." }
             }
             ol .ticket-timeline {
                 @for event in &detail.events {
                     @let body = service::str_field(event, "body");
+                    @let said = event_sentences(view, event);
                     li .ticket-event {
                         div .ticket-event__head {
-                            strong { (event_label(service::str_field(event, "event_type"))) }
-                            span .ticket-event__actor {
-                                "by " (humanize(service::str_field(event, "actor_type")))
-                            }
+                            strong { (said.heading) }
+                            span .ticket-event__actor { "by " (event_actor(view, event)) }
                             (components::timestamp(service::str_field(event, "created_at")))
                         }
-                        @if !body.is_empty() { p .ticket-event__body .pre-wrap { (body) } }
+                        @if !said.also.is_empty() {
+                            ul .ticket-event__changes {
+                                @for change in &said.also { li { (change) } }
+                            }
+                        }
+                        @if !body.is_empty() {
+                            p .ticket-event__body .pre-wrap {
+                                // A change's reason, which can be one word;
+                                // a note is under its own heading.
+                                @if service::str_field(event, "event_type") != "note" {
+                                    span .ticket-event__label { "Reason:" } " "
+                                }
+                                (body)
+                            }
+                        }
                     }
                 }
             }
     };
     Card::titled("Activity", body).render()
+}
+
+/// The values a workflow event recorded: each one set, and the ones they
+/// replaced — empty for an entry recorded without them.
+struct RecordedChange {
+    set: serde_json::Map<String, serde_json::Value>,
+    previous: serde_json::Map<String, serde_json::Value>,
+}
+
+impl RecordedChange {
+    fn of(event: &db::Record) -> Self {
+        let mut set = event.json_object_field("metadata_json");
+        let previous = match set.remove(service::PREVIOUS) {
+            Some(serde_json::Value::Object(previous)) => previous,
+            _ => serde_json::Map::new(),
+        };
+        Self { set, previous }
+    }
+}
+
+/// The text recorded for `field`: `Some("")` for a field recorded as empty
+/// (`""` or null), `None` for one not recorded.
+fn text_value<'a>(
+    values: &'a serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Option<&'a str> {
+    values.get(field).map(|value| value.as_str().unwrap_or(""))
+}
+
+/// What a timeline entry says happened.
+struct EventSentences {
+    heading: String,
+    /// The entry's further changes, when one save made several.
+    also: Vec<String>,
+}
+
+/// A timeline entry in words: how the ticket was created, a note, or each
+/// value a workflow change set, with the one it replaced where the entry
+/// recorded it.
+fn event_sentences(view: &TicketPage, event: &db::Record) -> EventSentences {
+    let event_type = service::str_field(event, "event_type");
+    let only = |heading: String| EventSentences {
+        heading,
+        also: Vec::new(),
+    };
+    let RecordedChange { set, previous } = RecordedChange::of(event);
+    match event_type {
+        "note" => return only("Internal note".into()),
+        "created" => {
+            return only(match text_value(&set, "source").map(str::parse) {
+                Some(Ok(TicketSource::PublicForm)) => "Created from the public form".into(),
+                Some(Ok(TicketSource::Admin)) => "Created in the admin".into(),
+                Some(Ok(TicketSource::Api)) => "Created via API".into(),
+                Some(Ok(TicketSource::Ai)) => "Created via AI".into(),
+                Some(Err(_)) | None => "Created".into(),
+            })
+        }
+        _ => {}
+    }
+
+    let mut sentences = Vec::new();
+    if let Some(status) = text_value(&set, "status") {
+        let to = humanize(status);
+        sentences.push(match text_value(&previous, "status") {
+            Some(from) => format!("Moved from {} to {to}", humanize(from)),
+            None => format!("Moved to {to}"),
+        });
+    }
+    if let Some(priority) = text_value(&set, "priority") {
+        let to = humanize(priority);
+        sentences.push(match text_value(&previous, "priority") {
+            Some(from) => format!("Priority changed from {} to {to}", humanize(from)),
+            None => format!("Priority set to {to}"),
+        });
+    }
+    if let Some(assignee) = text_value(&set, "assignee_id") {
+        let name = |id: &str| match view.people.get(id) {
+            Some(person) => people::full_name(person),
+            None => people::unknown(id),
+        };
+        let from = text_value(&previous, "assignee_id").filter(|id| !id.is_empty());
+        sentences.push(match (from, assignee) {
+            (Some(from), "") => format!("Unassigned from {}", name(from)),
+            (None, "") => "Unassigned".into(),
+            (Some(from), to) => format!("Reassigned from {} to {}", name(from), name(to)),
+            (None, to) => format!("Assigned to {}", name(to)),
+        });
+    }
+    if let Some(original) = text_value(&set, "duplicate_of") {
+        let from = text_value(&previous, "duplicate_of").filter(|id| !id.is_empty());
+        sentences.push(match (from, original) {
+            (Some(from), "") => format!("No longer a duplicate of {}", view.reference(from)),
+            (None, "") => "No longer a duplicate".into(),
+            (Some(from), to) => format!(
+                "Duplicate of {} instead of {}",
+                view.reference(to),
+                view.reference(from)
+            ),
+            (None, to) => format!("Duplicate of {}", view.reference(to)),
+        });
+    }
+    if let Some(held) = set.get("legal_hold").and_then(serde_json::Value::as_bool) {
+        sentences.push(if held {
+            "Legal hold placed".into()
+        } else {
+            "Legal hold lifted".into()
+        });
+    }
+    if sentences.is_empty() {
+        return only(humanize(event_type));
+    }
+    EventSentences {
+        heading: sentences.remove(0),
+        also: sentences,
+    }
+}
+
+/// Who made a timeline entry. A public report records no account.
+fn event_actor(view: &TicketPage, event: &db::Record) -> String {
+    let id = service::str_field(event, "actor_id");
+    match view.people.get(id) {
+        Some(person) => people::short_name(person).to_string(),
+        None if !id.is_empty() => people::unknown(id),
+        None => match service::str_field(event, "actor_type").parse() {
+            Ok(ActorType::Public) => "the reporter".into(),
+            Ok(ActorType::System) => "the system".into(),
+            Ok(ActorType::Admin | ActorType::Api | ActorType::Ai) | Err(_) => {
+                "an unrecorded account".into()
+            }
+        },
+    }
 }
 
 fn analyses_section(detail: &service::TicketDetail) -> Markup {
@@ -864,16 +1460,6 @@ fn analyses_section(detail: &service::TicketDetail) -> Markup {
             }
     };
     Card::titled("Analyses", body).render()
-}
-
-/// A timeline entry's heading: a status the ticket moved to, a note, or the
-/// event type as written.
-fn event_label(event_type: &str) -> String {
-    match event_type.parse::<TicketStatus>() {
-        Ok(status) => format!("Moved to {}", humanize(status.as_str())),
-        Err(_) if event_type == "note" => "Internal note".into(),
-        Err(_) => humanize(event_type),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1491,7 +2077,7 @@ pub(super) mod render_tests {
             ("ticket-filter-priority", "Priority"),
             ("ticket-filter-type_id", "Type"),
             ("ticket-filter-source", "Source"),
-            ("ticket-filter-assignee_id", "Assignee ID"),
+            ("ticket-filter-assignee_id", "Assignee"),
         ] {
             assert!(
                 html.contains(&format!(
@@ -1562,19 +2148,256 @@ pub(super) mod render_tests {
         assert!(!html.contains("<table"), "no table over nothing: {html}");
     }
 
-    /// The ticket page: the reference as the last crumb under Tickets, the
-    /// subject with its badges in the hero, the workflow and note forms with
-    /// every field labelled, and the escalation callout.
+    /// The Assignee filter and the workflow's Assignee offer the same people,
+    /// by name and address, and both can say "no one"; a filter on someone
+    /// not offered still shows whom it is on.
+    #[tokio::test]
+    async fn the_assignee_is_picked_from_the_administrators() {
+        use crate::{blocks::auth::repo::users::InitialRole, test_support::seed_user};
+
+        let (ctx, _, ticket) = seeded().await;
+        let ana = seed_user("ana@example.com")
+            .display_name("Ana Lopez")
+            .role(InitialRole::Admin)
+            .insert(&ctx.fixture())
+            .await
+            .id;
+        seed_user("user@example.com").insert(&ctx.fixture()).await;
+        let offered = |html: &str, id: &str| {
+            let start = html.find(&format!(r#"id="{id}""#)).expect("the picker");
+            let select = &html[start..start + html[start..].find("</select>").expect("closed")];
+            select[select.find("<option").expect("options")..].to_string()
+        };
+        let person = format!(r#"<option value="{ana}">Ana Lopez (ana@example.com)</option>"#);
+
+        let html = page(&ctx, &format!("{INBOX}/{ticket}")).await;
+        assert_eq!(
+            offered(&html, "workflow-assignee"),
+            format!(r#"<option value="" selected>Unassigned</option>{person}"#)
+        );
+        let html = page(&ctx, INBOX).await;
+        assert_eq!(
+            offered(&html, "ticket-filter-assignee_id"),
+            format!(
+                r#"<option value="">Anyone or no one</option><option value="unassigned">Unassigned</option>{person}<option value="not-administrator">Not an active administrator</option>"#
+            )
+        );
+
+        let row = format!(r#"href="{INBOX}/{ticket}""#);
+        let html = page(&ctx, &format!("{INBOX}?assignee_id=unassigned")).await;
+        assert!(html.contains(&row), "{html}");
+        assert!(
+            html.contains(r#"<option value="unassigned" selected>Unassigned</option>"#),
+            "{html}"
+        );
+        let html = page(&ctx, &format!("{INBOX}?assignee_id={ana}")).await;
+        assert!(html.contains("No tickets match these filters"), "{html}");
+        let html = page(&ctx, &format!("{INBOX}?assignee_id=nobody")).await;
+        assert!(
+            html.contains(r#"<option value="nobody" selected>Unknown (nobody)</option>"#),
+            "{html}"
+        );
+    }
+
+    /// Tickets left with someone who cannot work them — an administrator who
+    /// was disabled, an id from before assignees were accounts — are listed
+    /// together by one option, and one by one under the names the ticket
+    /// page gives them. The JSON list takes the same value.
+    #[tokio::test]
+    async fn the_inbox_lists_tickets_that_need_reassigning() {
+        use crate::{
+            blocks::auth::repo::users::{self, InitialRole},
+            test_support::seed_user,
+        };
+
+        let (ctx, _, unassigned) = seeded().await;
+        let admin = |email: &'static str, name: &'static str| {
+            let fixture = ctx.fixture();
+            async move {
+                seed_user(email)
+                    .display_name(name)
+                    .role(InitialRole::Admin)
+                    .insert(&fixture)
+                    .await
+                    .id
+            }
+        };
+        let ana = admin("ana@example.com", "Ana Lopez").await;
+        let lee = admin("lee@example.com", "Lee Left").await;
+        let base = repo::get_ticket(&ctx, &unassigned)
+            .await
+            .expect("ticket")
+            .data
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        let held_by = |assignee: &str| {
+            let (ctx, mut data) = (&ctx, base.clone());
+            let id = uuid::Uuid::now_v7().to_string();
+            data.insert("reference".into(), serde_json::json!(format!("TKT-{id}")));
+            data.insert("id".into(), serde_json::json!(id));
+            data.insert("assignee_id".into(), serde_json::json!(assignee));
+            async move { repo::create_ticket(ctx, data).await.expect("create").id }
+        };
+        let anas = held_by(&ana).await;
+
+        let listed = |html: &str| {
+            [&unassigned, &anas]
+                .iter()
+                .filter(|id| html.contains(&format!(r#"href="{INBOX}/{id}""#)))
+                .count()
+        };
+        let path = format!("{INBOX}?assignee_id=not-administrator");
+        let html = page(&ctx, &path).await;
+        assert!(
+            html.contains("No tickets are assigned to someone who is no longer an administrator"),
+            "{html}"
+        );
+        assert_eq!(listed(&html), 0, "{html}");
+        let html = page(&ctx, &format!("{path}&status=spam")).await;
+        assert!(html.contains("No tickets match these filters"), "{html}");
+
+        let lees = held_by(&lee).await;
+        let legacy = held_by("admin-1").await;
+        users::set_disabled(&ctx.fixture(), &lee, true)
+            .await
+            .expect("disable");
+        let html = page(&ctx, &path).await;
+        assert_eq!(listed(&html), 0, "{html}");
+        for id in [&lees, &legacy] {
+            assert!(html.contains(&format!(r#"href="{INBOX}/{id}""#)), "{html}");
+        }
+        let one_by_one = [
+            (
+                lee.as_str(),
+                "Lee Left (lee@example.com) \u{2013} not an active administrator",
+                &lees,
+            ),
+            ("admin-1", "Unknown (admin-1)", &legacy),
+        ];
+        let options = one_by_one
+            .map(|(id, name, _)| format!(r#"<option value="{id}">{name}</option>"#))
+            .concat();
+        assert!(
+            html.contains(&format!(
+                r#"<option value="not-administrator" selected>Not an active administrator</option>{options}</select>"#
+            )),
+            "{html}"
+        );
+        for (id, name, ticket) in one_by_one {
+            let html = page(&ctx, &format!("{INBOX}?assignee_id={id}")).await;
+            assert!(
+                html.contains(&format!(r#"<option value="{id}" selected>{name}</option>"#)),
+                "{html}"
+            );
+            assert_eq!(html.matches("data-table__row--linked").count(), 1, "{html}");
+            assert!(html.contains(&format!(r#"href="{INBOX}/{ticket}""#)));
+            let html = page(&ctx, &format!("{INBOX}/{ticket}")).await;
+            assert!(
+                html.contains(&format!(r#"<option value="{id}" selected>{name}</option>"#)),
+                "the ticket page names them otherwise: {html}"
+            );
+        }
+
+        let html = page(&ctx, &format!("{path}&page_size=1")).await;
+        assert!(
+            html.contains("assignee_id=not-administrator&amp;page_size=1&amp;page=2"),
+            "{html}"
+        );
+
+        let mut msg = admin_msg("retrieve", "/b/tickets/api/admin/tickets");
+        msg.set_meta("req.query.assignee_id", "not-administrator");
+        assert!(endpoint_match::dispatch(&mut msg, crate::blocks::tickets::ROUTES).is_some());
+        let body = crate::test_support::output_json(
+            crate::blocks::tickets::TicketsBlock::new()
+                .handle(&ctx, msg, wafer_run::InputStream::empty())
+                .await,
+        )
+        .await;
+        assert_eq!(body["total_count"], 2, "{body}");
+    }
+
+    /// The Type filter offers the first hundred types; a list filtered by a
+    /// later one says which it is.
+    #[tokio::test]
+    async fn a_type_past_the_offered_ones_is_shown_by_its_title() {
+        let (ctx, kind, _) = seeded().await;
+        let first = repo::get_type(&ctx, &kind).await.expect("type").data;
+        let mut last = String::new();
+        for n in 0..=100 {
+            let mut data: HashMap<_, _> = first.clone().into_iter().collect();
+            last = uuid::Uuid::now_v7().to_string();
+            data.insert("id".into(), serde_json::json!(last));
+            data.insert("key".into(), serde_json::json!(format!("kind-{n}")));
+            data.insert("title".into(), serde_json::json!(format!("Kind {n}")));
+            data.insert("sort_order".into(), serde_json::json!(1_000 + n));
+            db::create(&ctx, repo::TYPES, data).await.expect("create");
+        }
+        let html = page(&ctx, INBOX).await;
+        assert!(!html.contains("Kind 100"), "{html}");
+        let html = page(&ctx, &format!("{INBOX}?type_id={last}")).await;
+        assert!(
+            html.contains(&format!(
+                r#"<option value="{last}" selected>Kind 100</option>"#
+            )),
+            "{html}"
+        );
+    }
+
+    /// Each filter still shows the value the list is filtered by when it is
+    /// none it offers, and keeps it when the form is applied again.
+    #[tokio::test]
+    async fn a_filter_shows_a_value_it_does_not_offer() {
+        let (ctx, _, _) = seeded().await;
+        for key in FILTER_KEYS {
+            for value in ["elsewhere", " new"] {
+                let query = crate::util::urlencode(value);
+                let html = page(&ctx, &format!("{INBOX}?{key}={query}")).await;
+                let start = html
+                    .find(&format!(r#"id="ticket-filter-{key}""#))
+                    .expect("the filter");
+                let select = &html[start..start + html[start..].find("</select>").expect("closed")];
+                assert_eq!(select.matches(" selected>").count(), 1, "{key}: {select}");
+                assert!(
+                    select.contains(&format!(
+                        r#"<option value="{value}" selected>Unknown ({value})</option>"#
+                    )),
+                    "{key}: {select}"
+                );
+                assert!(html.contains("No tickets match these filters"), "{key}");
+            }
+        }
+    }
+
+    /// The ticket page: its number and subject as the title under Tickets,
+    /// its state in the rail, the workflow and note forms with every field
+    /// labelled, and the escalation callout.
     #[tokio::test]
     async fn the_ticket_page_is_a_detail_page_with_labelled_forms() {
         let (ctx, _, ticket) = seeded().await;
+        let stored = repo::get_ticket(&ctx, &ticket).await.expect("ticket");
+        let reference = service::str_field(&stored, "reference");
         let html = page(&ctx, &format!("{INBOX}/{ticket}")).await;
         assert!(
             html.contains(&format!(r#"href="{INBOX}">Tickets</a>"#)),
             "crumb: {html}"
         );
         assert!(
-            html.contains(r#"<h2 class="detail-hero__title">Opening hours are incorrect</h2>"#),
+            html.contains(&format!(
+                r#"<h1 class="topbar__title">{reference}: Opening hours are incorrect</h1>"#
+            )),
+            "{html}"
+        );
+        assert_eq!(
+            html.matches("Opening hours are incorrect").count(),
+            2,
+            "the window title and the heading say it, nothing repeats it: {html}"
+        );
+        assert!(
+            html.contains(concat!(
+                r#"<dt>Status</dt><dd><span class="ticket-badges">"#,
+                r#"<span class="badge badge-warning">New</span></span></dd>"#,
+                r#"<dt>Priority</dt><dd><span class="badge badge-danger">Urgent</span></dd>"#
+            )),
             "{html}"
         );
         assert!(html.contains(r#"id="ticket-detail""#), "{html}");

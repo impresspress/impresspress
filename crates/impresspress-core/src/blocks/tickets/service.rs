@@ -8,11 +8,11 @@ use wafer_run::{context::Context, WaferError};
 
 use super::{
     models::{
-        validate_metadata, validate_note, ActorType, AnalysisInput, CreateTicketInput, Priority,
-        TicketSource, TicketStatus, TicketTypeInput, TicketTypeUpdate, ValidCreateTicket,
-        WorkflowUpdate,
+        validate_metadata, validate_note, ActorType, AnalysisInput, CreateTicketInput,
+        FieldRefusal, Priority, TicketField, TicketSource, TicketStatus, TicketTypeInput,
+        TicketTypeUpdate, ValidCreateTicket, WorkflowUpdate,
     },
-    repo,
+    people, repo,
 };
 use crate::{
     blocks::tickets::config::{
@@ -204,22 +204,39 @@ pub async fn create_ticket(
         ));
     }
 
-    let input = input.validate().map_err(ServiceError::Validation)?;
-    let ticket_type = load_type(ctx, &input.type_id).await?;
-    if !ticket_type.active {
-        return Err(ServiceError::Validation("ticket type is inactive".into()));
-    }
-    if source == TicketSource::PublicForm && !ticket_type.public_visible {
-        return Err(ServiceError::Validation(
-            "ticket type is not available for public submissions".into(),
+    let input = input.validate().map_err(ServiceError::Refused)?;
+    let ticket_type = match load_type(ctx, &input.type_id).await {
+        Err(ServiceError::Db(error)) if error.code == wafer_run::ErrorCode::NotFound => {
+            return Err(refused(
+                TicketField::Type,
+                "This ticket type no longer exists. Choose another.",
+            ))
+        }
+        loaded => loaded?,
+    };
+    let from_public_form = source == TicketSource::PublicForm;
+    if !ticket_type.active || (from_public_form && !ticket_type.public_visible) {
+        return Err(refused(
+            TicketField::Type,
+            "This ticket type is not in use any more. Choose another.",
         ));
     }
     if ticket_type.requires_contact
         && (input.reporter_email.is_empty() || !input.reporter_wants_reply)
     {
-        return Err(ServiceError::Validation(
-            "this ticket type requires a contact email and permission to reply".into(),
-        ));
+        // Only the public form takes a reporter's address.
+        return Err(if from_public_form {
+            refused(
+                TicketField::ReporterEmail,
+                "This type of report needs your email address and your permission to reply.",
+            )
+        } else {
+            refused(
+                TicketField::Type,
+                "Tickets of this type need the reporter's email address, so they can only come \
+                 from the public form. Choose another type.",
+            )
+        });
     }
 
     if let Some(hash) = dedupe_hash {
@@ -332,6 +349,79 @@ impl WorkflowOutcome {
 pub const REASON_WITHOUT_CHANGE: &str =
     "Nothing changed. To record a comment, add an internal note.";
 
+/// The key of a workflow event's metadata that holds the values its change
+/// replaced. Entries recorded without it say only what was set.
+pub const PREVIOUS: &str = "previous";
+
+fn refused(field: TicketField, message: impl Into<String>) -> ServiceError {
+    ServiceError::Refused(FieldRefusal::new(field, message))
+}
+
+/// The ticket `id`'s duplicate target once its status is `status`: `stored`
+/// is the target it has, `requested` what the request sent for it (a ticket
+/// number or id).
+///
+/// A duplicate always names an existing other ticket, and no other status
+/// names one: leaving Duplicate drops the target. A target the request sends
+/// that would be dropped is refused rather than ignored, unless it is the
+/// stored one, which a form re-sends as it shows it. The stored target is not
+/// looked up again: its ticket may since have been deleted by retention.
+async fn duplicate_target(
+    ctx: &dyn Context,
+    id: &str,
+    status: TicketStatus,
+    stored: Option<&str>,
+    requested: Option<&str>,
+) -> Result<Option<String>, ServiceError> {
+    let is_duplicate = status == TicketStatus::Duplicate;
+    let requested = match requested {
+        Some(text) if !text.is_empty() => text,
+        None if is_duplicate && stored.is_some() => return Ok(stored.map(str::to_string)),
+        _ if is_duplicate => {
+            return Err(refused(
+                TicketField::DuplicateOf,
+                "Enter the number of the original ticket. It starts with TKT- and is in the \
+                 title of that ticket's page.",
+            ))
+        }
+        _ => return Ok(None),
+    };
+    let target = if Some(requested) == stored {
+        Some(requested.to_string())
+    } else {
+        repo::find_ticket_id(ctx, requested)
+            .await
+            .map_err(ServiceError::Db)?
+    };
+    if !is_duplicate {
+        if target.is_some() && target.as_deref() == stored {
+            return Ok(None);
+        }
+        return Err(refused(
+            TicketField::DuplicateOf,
+            "Only a ticket with the status Duplicate has an original. Set the status to \
+             Duplicate, or clear this field.",
+        ));
+    }
+    match target {
+        None => Err(refused(
+            TicketField::DuplicateOf,
+            format!(
+                "There is no ticket \u{201c}{requested}\u{201d}. Check the number in the title of the \
+                 original's page."
+            ),
+        )),
+        Some(target) if target == id => Err(refused(
+            TicketField::DuplicateOf,
+            "A ticket cannot be a duplicate of itself. Enter the number of the original ticket.",
+        )),
+        Some(target) => Ok(Some(target)),
+    }
+}
+
+/// Change a ticket's workflow fields, and record the change on its timeline.
+/// The one writer of `status`, `priority`, `assignee_id`, `duplicate_of` and
+/// `legal_hold` after creation; the page form and the JSON API both call it.
 pub async fn update_workflow(
     ctx: &dyn Context,
     id: &str,
@@ -343,51 +433,22 @@ pub async fn update_workflow(
     let current_status =
         TicketStatus::from_str(str_field(&current, "status")).map_err(ServiceError::Validation)?;
     let requested_status = input
-        .validate(id, current_status)
-        .map_err(ServiceError::Validation)?;
+        .validate(current_status)
+        .map_err(ServiceError::Refused)?;
     let status_changed = requested_status.filter(|status| *status != current_status);
 
     let current_duplicate = nullable_str_field(&current, "duplicate_of")
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    let requested_duplicate = input
-        .duplicate_of
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
     let effective_status = status_changed.unwrap_or(current_status);
-    let effective_duplicate =
-        if status_changed.is_some() && effective_status != TicketStatus::Duplicate {
-            None
-        } else if input.duplicate_of.is_some() {
-            requested_duplicate
-        } else {
-            current_duplicate.clone()
-        };
-    if effective_status == TicketStatus::Duplicate {
-        let duplicate_id = effective_duplicate.as_deref().ok_or_else(|| {
-            ServiceError::Validation("duplicate tickets require a duplicate target".into())
-        })?;
-        if duplicate_id == id {
-            return Err(ServiceError::Validation(
-                "a ticket cannot duplicate itself".into(),
-            ));
-        }
-        match repo::get_ticket(ctx, duplicate_id).await {
-            Ok(_) => {}
-            Err(error) if error.code == wafer_run::ErrorCode::NotFound => {
-                return Err(ServiceError::Validation(
-                    "duplicate target does not exist".into(),
-                ));
-            }
-            Err(error) => return Err(ServiceError::Db(error)),
-        }
-    } else if effective_duplicate.is_some() {
-        return Err(ServiceError::Validation(
-            "duplicate_of is only valid for duplicate tickets".into(),
-        ));
-    }
+    let effective_duplicate = duplicate_target(
+        ctx,
+        id,
+        effective_status,
+        current_duplicate.as_deref(),
+        input.duplicate_of.as_deref().map(str::trim),
+    )
+    .await?;
 
     // Only the fields this request changes are written and recorded: a form
     // that re-sends every field it shows must not log the unchanged ones.
@@ -398,46 +459,79 @@ pub async fn update_workflow(
     let assignee_changed = input
         .assignee_id
         .as_deref()
+        .map(str::trim)
         .filter(|assignee| *assignee != str_field(&current, "assignee_id"));
+    if let Some(assignee) = assignee_changed.filter(|assignee| !assignee.is_empty()) {
+        // Judged only when it changes: a form re-sends the assignee it was
+        // drawn with, and a person who has since lost the role must not make
+        // every other field of their tickets unsaveable.
+        let assignable = people::assignable(ctx).await.map_err(ServiceError::Db)?;
+        if !assignable.iter().any(|person| person.id == assignee) {
+            return Err(refused(
+                TicketField::Assignee,
+                "A ticket can only be assigned to an administrator with an active account.",
+            ));
+        }
+    }
     let duplicate_changed = effective_duplicate != current_duplicate;
     let current_hold = bool_field(&current, "legal_hold");
     let effective_hold = input.legal_hold.unwrap_or(current_hold);
     let hold_changed = effective_hold != current_hold;
 
     let mut data = HashMap::new();
-    let mut changes = serde_json::Map::new();
+    let mut previous = serde_json::Map::new();
+    let mut change = |field: &str, from: serde_json::Value, to: serde_json::Value| {
+        data.insert(field.to_string(), to);
+        previous.insert(field.to_string(), from);
+    };
     if let Some(status) = status_changed {
-        data.insert("status".into(), serde_json::json!(status.as_str()));
-        changes.insert("status".into(), serde_json::json!(status.as_str()));
+        change(
+            "status",
+            serde_json::json!(current_status.as_str()),
+            serde_json::json!(status.as_str()),
+        );
     }
     if let Some(priority) = priority_changed {
-        data.insert("priority".into(), serde_json::json!(priority));
-        changes.insert("priority".into(), serde_json::json!(priority));
+        change(
+            "priority",
+            serde_json::json!(str_field(&current, "priority")),
+            serde_json::json!(priority),
+        );
     }
     if let Some(assignee) = assignee_changed {
-        data.insert("assignee_id".into(), serde_json::json!(assignee));
-        changes.insert("assignee_id".into(), serde_json::json!(assignee));
+        change(
+            "assignee_id",
+            serde_json::json!(str_field(&current, "assignee_id")),
+            serde_json::json!(assignee),
+        );
     }
     if duplicate_changed {
-        data.insert(
-            "duplicate_of".into(),
-            serde_json::json!(effective_duplicate),
-        );
-        changes.insert(
-            "duplicate_of".into(),
+        change(
+            "duplicate_of",
+            serde_json::json!(current_duplicate),
             serde_json::json!(effective_duplicate),
         );
     }
     if hold_changed {
-        data.insert("legal_hold".into(), serde_json::json!(effective_hold));
-        changes.insert("legal_hold".into(), serde_json::json!(effective_hold));
+        change(
+            "legal_hold",
+            serde_json::json!(current_hold),
+            serde_json::json!(effective_hold),
+        );
     }
     if data.is_empty() {
         if !input.reason.trim().is_empty() {
-            return Err(ServiceError::Validation(REASON_WITHOUT_CHANGE.into()));
+            return Err(refused(TicketField::Reason, REASON_WITHOUT_CHANGE));
         }
         return Ok(WorkflowOutcome::Unchanged(current));
     }
+    // The timeline entry: each value set, and the ones they replaced under
+    // `PREVIOUS`. Built before the derived columns below join `data`.
+    let mut changes: serde_json::Map<String, serde_json::Value> = data
+        .iter()
+        .map(|(field, value)| (field.clone(), value.clone()))
+        .collect();
+    changes.insert(PREVIOUS.into(), serde_json::Value::Object(previous));
 
     let now = crate::util::now_rfc3339();
     let lifecycle_changed = status_changed.is_some() || hold_changed;
@@ -498,7 +592,7 @@ pub async fn add_note(
     actor_type: ActorType,
     actor_id: &str,
 ) -> Result<db::Record, ServiceError> {
-    validate_note(note).map_err(ServiceError::Validation)?;
+    validate_note(note).map_err(ServiceError::Refused)?;
     let ticket = repo::get_ticket(ctx, id).await.map_err(ServiceError::Db)?;
     let expiry = nullable_str_field(&ticket, "expires_at");
     repo::append_event(
@@ -689,7 +783,7 @@ fn new_reference() -> String {
         .simple()
         .to_string()
         .to_ascii_uppercase();
-    format!("TKT-{}", &random[..16])
+    format!("{}{}", repo::REFERENCE_PREFIX, &random[..16])
 }
 
 pub fn str_field<'a>(record: &'a db::Record, name: &str) -> &'a str {
@@ -739,6 +833,9 @@ fn insert_opt_trimmed(
 pub enum ServiceError {
     #[error("{0}")]
     Validation(String),
+    /// A write refused for one of its fields.
+    #[error("{0}")]
+    Refused(FieldRefusal),
     #[error("{0}")]
     Conflict(String),
     #[error("{0}")]

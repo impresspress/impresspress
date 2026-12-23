@@ -14,6 +14,7 @@ use super::{
         ActorType, AnalysisInput, CreateTicketInput, Priority, TicketSource, TicketStatus,
         TicketTypeInput, TicketTypeUpdate, WorkflowUpdate,
     },
+    people,
     repo::{self, TicketFilters},
     service,
 };
@@ -36,12 +37,21 @@ pub async fn list_tickets(ctx: &dyn Context, msg: &Message) -> OutputStream {
         return err_bad_request("Invalid source filter");
     }
     let offset = i64::from(query.page.saturating_sub(1)) * i64::from(query.page_size);
+    let assignee_id = query.assignee_id.as_deref().unwrap_or_default();
+    let assignable = if assignee_id == people::NOT_ADMINISTRATOR {
+        match people::assignable(ctx).await {
+            Ok(people) => people,
+            Err(error) => return crud::db_error_internal(error, "Could not list tickets"),
+        }
+    } else {
+        Vec::new()
+    };
     let filters = TicketFilters {
         status: query.status.as_deref(),
         priority: query.priority.as_deref(),
         type_id: query.type_id.as_deref(),
         source: query.source.as_deref(),
-        assignee_id: query.assignee_id.as_deref(),
+        assignee: people::assignee_filter(assignee_id, &assignable),
     };
     match repo::list_tickets(ctx, &filters, query.page_size, offset).await {
         Ok(rows) => ok_json(&TicketListResponse::from_record_list(&rows)),
@@ -234,7 +244,7 @@ pub(super) fn too_large() -> OutputStream {
 
 /// The one mapping from a service failure to a response.
 ///
-/// The two domain arms are the service's own vocabulary; the third is a
+/// The domain arms are the service's own vocabulary; the last is a
 /// database failure and is classified by [`crud::db_error`], which is what
 /// makes a WRAP refusal on `impresspress__tickets__*` a **403** instead of
 /// the `500 Internal server error (ref: …)` this function used to answer for
@@ -242,6 +252,7 @@ pub(super) fn too_large() -> OutputStream {
 pub(super) fn service_error(error: service::ServiceError) -> OutputStream {
     match error {
         service::ServiceError::Validation(message) => err_bad_request(&message),
+        service::ServiceError::Refused(refusal) => err_bad_request(&refusal.message),
         service::ServiceError::Conflict(message) => err_conflict(&message),
         service::ServiceError::Db(error) => {
             crud::db_error(error, "Resource not found", "Database error")

@@ -17,7 +17,7 @@ use crate::{
     blocks::{crud, rate_limit::UserRateLimiter},
     http::ResponseBuilder,
     ui::{
-        components::{Action, ActionTarget},
+        components::{humanize, Action, ActionTarget},
         templates, SiteConfig,
     },
 };
@@ -237,7 +237,7 @@ pub async fn submit(
         return public_error(400, error);
     }
     if let Err(error) = submission.ticket.clone().validate() {
-        return public_error(400, &error);
+        return public_error(400, &error.message);
     }
 
     let now = abuse::now_secs();
@@ -308,6 +308,7 @@ pub async fn submit(
             success_response(msg, reference)
         }
         Err(service::ServiceError::Validation(message)) => public_error(400, &message),
+        Err(service::ServiceError::Refused(refusal)) => public_error(400, &refusal.message),
         Err(service::ServiceError::Conflict(_)) => {
             public_error(409, "The report could not be accepted")
         }
@@ -451,15 +452,17 @@ fn unavailable_markup(reasons: &[String], support_email: &str) -> Markup {
     html! {
         div .public-page__head {
             h1 { "Reporting is temporarily unavailable" }
+        }
+        div .public-page__content {
             @if support_email.is_empty() {
                 p { "Please try again later." }
             } @else {
                 p { "Please email " (support_email_link(support_email)) " instead." }
             }
-        }
-        @if cfg!(debug_assertions) {
-            ul {
-                @for reason in reasons { li { (reason) } }
+            // For whoever is setting the form up; a release build tells a
+            // visitor nothing about the deployment's configuration.
+            @if cfg!(debug_assertions) {
+                ul { @for reason in reasons { li { (humanize(reason)) } } }
             }
         }
     }

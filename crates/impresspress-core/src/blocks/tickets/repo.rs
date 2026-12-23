@@ -2,12 +2,15 @@
 
 use std::collections::HashMap;
 
-use wafer_block::db::{Filter, FilterOp, ListOptions, SortField};
+use wafer_block::{
+    db::{Filter, FilterOp, ListOptions, SortField},
+    wire::database as wire,
+};
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, WaferError};
 
 use super::models::{ActorType, AnalysisInput, TicketSource, ValidTicketType};
-use crate::util::json_map;
+use crate::util::{json_map, RecordExt};
 
 pub const TYPES: &str = "impresspress__tickets__types";
 pub const TICKETS: &str = "impresspress__tickets__tickets";
@@ -112,13 +115,27 @@ pub async fn update_type(
     db::update(ctx, TYPES, id, data).await
 }
 
+/// Which assignees a ticket list is narrowed to.
+#[derive(Debug, Default)]
+pub enum AssigneeFilter<'a> {
+    #[default]
+    Any,
+    /// Tickets with no assignee.
+    Unassigned,
+    /// Tickets with an assignee who is none of these accounts. Each id is one
+    /// bound parameter, and D1 binds at most 100 in a statement.
+    NoneOf(Vec<&'a str>),
+    /// Tickets assigned to this id.
+    Is(&'a str),
+}
+
 #[derive(Debug, Default)]
 pub struct TicketFilters<'a> {
     pub status: Option<&'a str>,
     pub priority: Option<&'a str>,
     pub type_id: Option<&'a str>,
     pub source: Option<&'a str>,
-    pub assignee_id: Option<&'a str>,
+    pub assignee: AssigneeFilter<'a>,
 }
 
 impl TicketFilters<'_> {
@@ -128,7 +145,15 @@ impl TicketFilters<'_> {
         push_filter(&mut filters, "priority", self.priority);
         push_filter(&mut filters, "type_id", self.type_id);
         push_filter(&mut filters, "source", self.source);
-        push_filter(&mut filters, "assignee_id", self.assignee_id);
+        match &self.assignee {
+            AssigneeFilter::Any => {}
+            AssigneeFilter::Unassigned => filters.push(eq("assignee_id", "")),
+            AssigneeFilter::NoneOf(ids) => {
+                filters.push(not_eq("assignee_id", ""));
+                filters.extend(ids.iter().map(|id| not_eq("assignee_id", id)));
+            }
+            AssigneeFilter::Is(id) => filters.push(eq("assignee_id", *id)),
+        }
         filters
     }
 }
@@ -158,8 +183,107 @@ pub async fn list_tickets(
     .await
 }
 
+/// How many assignees [`held_assignees`] names.
+const HELD_ASSIGNEES_LISTED: i64 = 200;
+
+/// The distinct assignee ids tickets hold, the first
+/// [`HELD_ASSIGNEES_LISTED`] by id.
+pub async fn held_assignees(ctx: &dyn Context) -> Result<Vec<String>, WaferError> {
+    let request = wire::AggregateRequest {
+        collection: TICKETS.into(),
+        select_columns: vec!["assignee_id".into()],
+        aggregates: vec![wire::AggregateColumnDef::Count {
+            alias: "held".into(),
+        }],
+        filters: crate::util::to_wire_filters(&[not_eq("assignee_id", "")]),
+        group_by: vec![wire::GroupByDef::Column("assignee_id".into())],
+        sort: vec![wire::SortFieldDef {
+            field: "assignee_id".into(),
+            desc: false,
+        }],
+        limit: HELD_ASSIGNEES_LISTED,
+        having: vec![],
+        offset: 0,
+    };
+    let rows = db::aggregate(ctx, request).await?;
+    Ok(rows
+        .iter()
+        .map(|row| row.str_field("assignee_id").to_string())
+        .collect())
+}
+
 pub async fn get_ticket(ctx: &dyn Context, id: &str) -> Result<db::Record, WaferError> {
     db::get(ctx, TICKETS, id).await
+}
+
+/// What every ticket number (the `reference` column) starts with.
+pub const REFERENCE_PREFIX: &str = "TKT-";
+
+/// The id of the ticket `text` names: its number as the pages show it, in
+/// any letter case, or its id. `None` when there is no such ticket.
+pub async fn find_ticket_id(ctx: &dyn Context, text: &str) -> Result<Option<String>, WaferError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let reference = text.to_ascii_uppercase();
+    let filter = if reference.starts_with(REFERENCE_PREFIX) {
+        eq("reference", reference)
+    } else {
+        eq("id", text)
+    };
+    let rows = db::list(
+        ctx,
+        TICKETS,
+        &ListOptions {
+            filters: vec![filter],
+            limit: Some(1),
+            skip_count: true,
+            columns: Some(vec!["id".into()]),
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(rows.records.into_iter().next().map(|row| row.id))
+}
+
+/// Ids bound to one [`references_by_id`] statement: under D1's cap of 100
+/// bound parameters per statement.
+const REFERENCES_PER_STATEMENT: usize = 90;
+
+/// The number of each ticket among `ids`, keyed by id. An id with no ticket
+/// (one deleted when its retention ran out) is absent. No ids, no query.
+pub async fn references_by_id(
+    ctx: &dyn Context,
+    ids: &[&str],
+) -> Result<HashMap<String, String>, WaferError> {
+    let mut wanted: Vec<&str> = ids.iter().copied().filter(|id| !id.is_empty()).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut found = HashMap::with_capacity(wanted.len());
+    for chunk in wanted.chunks(REFERENCES_PER_STATEMENT) {
+        let rows = db::list(
+            ctx,
+            TICKETS,
+            &ListOptions {
+                filters: vec![Filter {
+                    field: "id".into(),
+                    operator: FilterOp::In,
+                    value: serde_json::json!(chunk),
+                }],
+                limit: Some(REFERENCES_PER_STATEMENT as u32),
+                skip_count: true,
+                columns: Some(vec!["id".into(), "reference".into()]),
+                ..Default::default()
+            },
+        )
+        .await?;
+        for row in rows.records {
+            let reference = row.str_field("reference").to_string();
+            found.insert(row.id, reference);
+        }
+    }
+    Ok(found)
 }
 
 pub async fn find_by_dedupe(
@@ -300,6 +424,14 @@ pub async fn list_analyses(
 
 pub async fn count_tickets(ctx: &dyn Context, filters: Vec<Filter>) -> Result<i64, WaferError> {
     db::count(ctx, TICKETS, &filters).await
+}
+
+fn not_eq(field: &str, value: &str) -> Filter {
+    Filter {
+        field: field.into(),
+        operator: FilterOp::NotEqual,
+        value: value.into(),
+    }
 }
 
 pub fn eq(field: &str, value: impl Into<serde_json::Value>) -> Filter {

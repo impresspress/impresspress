@@ -218,7 +218,10 @@ pub struct TicketListQuery {
     /// Exact-match filter on origin. Rejected with 400 when it is not one of
     /// `"public_form"`, `"admin"`, `"api"`, `"ai"`.
     pub source: Option<String>,
-    /// Exact-match filter on the assigned reviewer's id.
+    /// Exact-match filter on the assignee's account id. `"unassigned"` selects
+    /// tickets with no assignee, and `"not-administrator"` those whose
+    /// assignee is not an active administrator: someone who has left, or an
+    /// id no account has.
     pub assignee_id: Option<String>,
 }
 
@@ -376,8 +379,11 @@ pub struct TicketEventView {
     /// Reviewer-authored text: the note for a `"note"` event, the reason for a
     /// workflow change, `""` otherwise. Never carries reporter text.
     pub body: String,
-    /// Structured context for the change (requested status, priority,
-    /// assignee, duplicate target, legal hold).
+    /// Structured context for the change. A workflow change holds each value
+    /// it set (`status`, `priority`, `assignee_id`, `duplicate_of`,
+    /// `legal_hold`) and, under `previous`, the values those replaced;
+    /// entries recorded before `previous` existed lack it. A `"created"`
+    /// event holds the ticket's `source`.
     #[schemars(with = "std::collections::BTreeMap<String, serde_json::Value>")]
     pub metadata: serde_json::Value,
     /// RFC 3339 timestamp retention will delete this entry at, tracking the

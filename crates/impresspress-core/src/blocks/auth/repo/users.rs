@@ -1081,6 +1081,81 @@ pub async fn emails_by_id(
         .collect())
 }
 
+/// Who an account is, for another block to name its owner on a page: no
+/// credential or token column is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserIdentity {
+    pub id: String,
+    pub email: String,
+    /// The name the Users page shows; empty when the account has none.
+    pub name: String,
+    /// Whether the account may sign in ([`UserRow::is_active`]).
+    pub active: bool,
+}
+
+/// Ids bound to one [`identities_by_id`] statement: under D1's cap of 100
+/// bound parameters per statement.
+const IDENTITIES_PER_STATEMENT: usize = 90;
+
+/// The [`UserIdentity`] of each account among `ids`, keyed by id. Disabled
+/// and soft-deleted accounts are included, marked inactive — the row they
+/// left behind still names them. An id with no account is absent from the
+/// map. Duplicate and empty ids are dropped.
+pub async fn identities_by_id(
+    ctx: &dyn Context,
+    ids: &[&str],
+) -> Result<HashMap<String, UserIdentity>, WaferError> {
+    let mut wanted: Vec<&str> = ids.iter().copied().filter(|id| !id.is_empty()).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut found = HashMap::with_capacity(wanted.len());
+    for chunk in wanted.chunks(IDENTITIES_PER_STATEMENT) {
+        let opts = ListOptions {
+            columns: Some(
+                [
+                    "id",
+                    "email",
+                    "display_name",
+                    "name",
+                    "disabled",
+                    "deleted_at",
+                ]
+                .map(String::from)
+                .to_vec(),
+            ),
+            filters: vec![Filter {
+                field: "id".to_string(),
+                operator: FilterOp::In,
+                value: Value::Array(chunk.iter().map(|id| json!(id)).collect()),
+            }],
+            limit: Some(IDENTITIES_PER_STATEMENT as u32),
+            skip_count: true,
+            ..Default::default()
+        };
+        let list = db::list(ctx, TABLE, &opts)
+            .await
+            .map_err(|e| db_failed("identities by id", e))?;
+        for record in &list.records {
+            let row = row_from_record(record)?;
+            let active = row.is_active();
+            let name = row
+                .name
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(row.display_name);
+            found.insert(
+                row.id.clone(),
+                UserIdentity {
+                    id: row.id,
+                    email: row.email,
+                    name: name.trim().to_string(),
+                    active,
+                },
+            );
+        }
+    }
+    Ok(found)
+}
+
 /// When the oldest live account was created (its stored `created_at`), or
 /// `None` when there is none. The admin dashboard's signup chart uses it to
 /// say how far its series actually goes back — a day before the first
@@ -1497,6 +1572,40 @@ mod lifecycle_and_listing_tests {
             (chrono::Utc::now() + chrono::Duration::days(1)).format("%Y-%m-%d")
         );
         assert!(daily_signups(&ctx, &future).await.unwrap().is_empty());
+    }
+
+    /// More ids than one statement binds are all answered; an admin's rename
+    /// wins over the signup name; a disabled and a deleted account are still
+    /// named, marked inactive; an unknown id is absent.
+    #[tokio::test]
+    async fn identities_by_id_names_every_known_account() {
+        let ctx = ctx().await;
+        let mut ids = Vec::new();
+        for n in 0..=IDENTITIES_PER_STATEMENT {
+            ids.push(seed(&ctx, &format!("p{n}@example.com")).await.id);
+        }
+        patch_admin_fields(
+            &ctx,
+            &ids[0],
+            &AdminUserPatch {
+                name: Some("Renamed".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("rename");
+        set_disabled(&ctx, &ids[1], true).await.expect("disable");
+        soft_delete(&ctx, &ids[2]).await.expect("delete");
+
+        let mut wanted: Vec<&str> = ids.iter().map(String::as_str).collect();
+        wanted.extend(["", "no-such-user"]);
+        let found = identities_by_id(&ctx, &wanted).await.expect("identities");
+        assert_eq!(found.len(), ids.len());
+        assert_eq!(found[&ids[0]].name, "Renamed");
+        assert_eq!(found[&ids[0]].email, "p0@example.com");
+        assert!(found[&ids[0]].active);
+        assert!(!found[&ids[1]].active, "disabled");
+        assert!(!found[&ids[2]].active, "deleted");
     }
 
     #[tokio::test]

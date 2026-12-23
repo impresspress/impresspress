@@ -27,6 +27,34 @@ pub const RETENTION_SPAM: &str = "IMPRESSPRESS__TICKETS__RETENTION_SPAM_DAYS";
 pub const RETENTION_REJECTED: &str = "IMPRESSPRESS__TICKETS__RETENTION_REJECTED_DAYS";
 pub const RETENTION_RESOLVED: &str = "IMPRESSPRESS__TICKETS__RETENTION_RESOLVED_DAYS";
 
+/// The shortest [`IDENTITY_SECRET`] the block accepts, in characters: 32
+/// characters of hex are 128 random bits.
+pub const IDENTITY_SECRET_MIN_CHARS: usize = 32;
+
+/// [`IDENTITY_SECRET`]'s rule, for every surface that stores it
+/// ([`config_value_rules`]) and for [`SecurityReadiness`], which judges the
+/// stored value. Empty means unset, which the rule allows and readiness
+/// reports.
+fn check_identity_secret(value: &str) -> Result<(), String> {
+    let chars = value.trim().chars().count();
+    if value.is_empty() || chars >= IDENTITY_SECRET_MIN_CHARS {
+        Ok(())
+    } else {
+        Err(format!(
+            "must be at least {IDENTITY_SECRET_MIN_CHARS} characters long"
+        ))
+    }
+}
+
+/// The value rules this block's readers apply
+/// ([`crate::config_vars::ConfigValueRule`]).
+pub fn config_value_rules() -> Vec<crate::config_vars::ConfigValueRule> {
+    vec![crate::config_vars::ConfigValueRule {
+        key: IDENTITY_SECRET,
+        check: check_identity_secret,
+    }]
+}
+
 pub fn config_vars() -> Vec<ConfigVar> {
     vec![
         ConfigVar::new(
@@ -66,7 +94,9 @@ pub fn config_vars() -> Vec<ConfigVar> {
         .optional(),
         ConfigVar::new(
             IDENTITY_SECRET,
-            "A long random secret that keys the anonymised reporter identities and form tokens; use a value not used anywhere else",
+            &format!(
+                "A long random secret, at least {IDENTITY_SECRET_MIN_CHARS} characters, that keys the anonymised reporter identities and form tokens; use a value not used anywhere else"
+            ),
             "",
         )
         .name("Identity secret")
@@ -131,8 +161,8 @@ fn number(key: &str, name: &str, description: &str, default: &str) -> ConfigVar 
 
 // Every field is a boolean "is this configured", never a configured value:
 // the two secrets behind `turnstile_secret_configured` and
-// `identity_secret_configured` are only ever tested for emptiness here, so
-// this shape cannot carry one. Reaching it needs admin auth in any case — the
+// `identity_secret_configured` are only ever tested for emptiness and length
+// here, so this shape cannot carry one. Reaching it needs admin auth in any case — the
 // public form renders `reasons` only under `debug_assertions`.
 /// Whether protected public reporting can currently accept a submission.
 ///
@@ -150,7 +180,8 @@ pub struct SecurityReadiness {
     pub site_key_configured: bool,
     /// Whether a Turnstile Siteverify secret is configured.
     pub turnstile_secret_configured: bool,
-    /// Whether the abuse-digest identity secret is configured.
+    /// Whether the abuse-digest identity secret is configured and at least 32
+    /// characters long.
     pub identity_secret_configured: bool,
     /// Whether both submission rate limits have a positive cap and window.
     pub positive_limits: bool,
@@ -185,10 +216,10 @@ impl SecurityReadiness {
             .await?
             .trim()
             .is_empty();
-        let identity_secret_configured = !config::get_default(ctx, IDENTITY_SECRET, "")
-            .await?
-            .trim()
-            .is_empty();
+        let identity_secret = config::get_default(ctx, IDENTITY_SECRET, "").await?;
+        let identity_secret_missing = identity_secret.trim().is_empty();
+        let identity_secret_configured =
+            !identity_secret_missing && check_identity_secret(&identity_secret).is_ok();
         let identity_max = positive(ctx, IDENTITY_MAX, 3).await?;
         let identity_window = positive(ctx, IDENTITY_WINDOW, 3_600).await?;
         let global_max = positive(ctx, GLOBAL_MAX, 100).await?;
@@ -206,7 +237,11 @@ impl SecurityReadiness {
                 turnstile_secret_configured,
                 "Turnstile server secret is missing",
             ),
-            (identity_secret_configured, "identity secret is missing"),
+            (!identity_secret_missing, "identity secret is missing"),
+            (
+                identity_secret_missing || identity_secret_configured,
+                "identity secret is too short",
+            ),
             (positive_limits, "rate limits must be positive"),
             (has_public_type, "no active public ticket type exists"),
         ];
@@ -304,6 +339,49 @@ mod tests {
             .reasons
             .iter()
             .any(|r| r == "tickets block is disabled"));
+    }
+
+    /// A short identity secret is refused by the rule every write surface
+    /// runs, and one that is stored anyway leaves public reporting off, with
+    /// the reason said.
+    #[tokio::test]
+    async fn a_short_identity_secret_is_refused_and_is_not_ready() {
+        use crate::test_support::{admin_msg, TestContext};
+
+        let long = "k".repeat(IDENTITY_SECRET_MIN_CHARS);
+        for (value, accepted) in [
+            ("", true),
+            ("short", false),
+            ("                                        ", false),
+            (long.as_str(), true),
+        ] {
+            assert_eq!(
+                crate::util::validate_config_value(IDENTITY_SECRET, value).is_ok(),
+                accepted,
+                "{value:?}"
+            );
+        }
+
+        for (value, reason) in [
+            ("", Some("identity secret is missing")),
+            ("short", Some("identity secret is too short")),
+            (long.as_str(), None),
+        ] {
+            let mut ctx = TestContext::with_tickets().await;
+            ctx.set_config(IDENTITY_SECRET, value);
+            let msg = admin_msg("retrieve", "/b/tickets/admin/settings");
+            let readiness = SecurityReadiness::load(&ctx, &msg)
+                .await
+                .expect("readiness");
+            assert_eq!(readiness.identity_secret_configured, reason.is_none());
+            let said: Vec<&str> = readiness
+                .reasons
+                .iter()
+                .map(String::as_str)
+                .filter(|r| r.contains("identity secret"))
+                .collect();
+            assert_eq!(said, reason.into_iter().collect::<Vec<_>>());
+        }
     }
 
     #[test]

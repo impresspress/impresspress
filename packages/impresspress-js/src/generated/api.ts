@@ -21844,7 +21844,10 @@ export interface paths {
                                 block_enabled: boolean;
                                 /** @description Whether at least one active, publicly visible ticket type exists. */
                                 has_public_type: boolean;
-                                /** @description Whether the abuse-digest identity secret is configured. */
+                                /**
+                                 * @description Whether the abuse-digest identity secret is configured and at least 32
+                                 *     characters long.
+                                 */
                                 identity_secret_configured: boolean;
                                 /** @description Whether both submission rate limits have a positive cap and window. */
                                 positive_limits: boolean;
@@ -22203,8 +22206,11 @@ export interface paths {
                                 /** @description Stable event identifier. */
                                 id: string;
                                 /**
-                                 * @description Structured context for the change (requested status, priority,
-                                 *     assignee, duplicate target, legal hold).
+                                 * @description Structured context for the change. A workflow change holds each value
+                                 *     it set (`status`, `priority`, `assignee_id`, `duplicate_of`,
+                                 *     `legal_hold`) and, under `previous`, the values those replaced;
+                                 *     entries recorded before `previous` existed lack it. A `"created"`
+                                 *     event holds the ticket's `source`.
                                  */
                                 metadata: {
                                     [key: string]: unknown;
@@ -22304,11 +22310,16 @@ export interface paths {
             requestBody: {
                 content: {
                     "application/json": {
-                        /** @description Id of the reviewer to assign, or `""` to unassign. */
+                        /**
+                         * @description Account id of the person to assign, or `""` to unassign. Must be an
+                         *     administrator whose account is active; the assignee the ticket already
+                         *     has is always accepted.
+                         */
                         assignee_id?: string | null;
                         /**
-                         * @description Id of the ticket this one duplicates. Required when moving to
-                         *     `"duplicate"`, and must name an existing, different ticket.
+                         * @description The ticket this one duplicates: its number (`"TKT-…"`) or its id.
+                         *     Required when moving to `"duplicate"`, refused with any other status,
+                         *     and must name an existing, different ticket.
                          */
                         duplicate_of?: string | null;
                         /** @description Suspend retention for this ticket. A ticket under hold never expires. */
@@ -22641,8 +22652,11 @@ export interface paths {
                             /** @description Stable event identifier. */
                             id: string;
                             /**
-                             * @description Structured context for the change (requested status, priority,
-                             *     assignee, duplicate target, legal hold).
+                             * @description Structured context for the change. A workflow change holds each value
+                             *     it set (`status`, `priority`, `assignee_id`, `duplicate_of`,
+                             *     `legal_hold`) and, under `previous`, the values those replaced;
+                             *     entries recorded before `previous` existed lack it. A `"created"`
+                             *     event holds the ticket's `source`.
                              */
                             metadata: {
                                 [key: string]: unknown;

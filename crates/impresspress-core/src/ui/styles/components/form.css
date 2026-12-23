@@ -172,6 +172,11 @@
 	display: block; margin-top: var(--space-2);
 	font-size: var(--text-sm); color: var(--accent-danger-text);
 }
+/* A refused field takes the focus, which scrolls it into view: with its label
+   above it and the sentence under its hint, not flush with the edge. */
+:is(.form-input, .form-select, .form-textarea)[aria-invalid="true"] {
+	scroll-margin-block: var(--space-8) calc(var(--space-8) * 3);
+}
 
 /* The label is the hit area of the 16px box it wraps, so it is the one
  * held to the target floor -- across as well as down, for a box whose only

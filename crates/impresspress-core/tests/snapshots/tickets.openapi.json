@@ -132,7 +132,7 @@
                           "type": "boolean"
                         },
                         "identity_secret_configured": {
-                          "description": "Whether the abuse-digest identity secret is configured.",
+                          "description": "Whether the abuse-digest identity secret is configured and at least 32\ncharacters long.",
                           "type": "boolean"
                         },
                         "positive_limits": {
@@ -214,7 +214,7 @@
             "name": "assignee_id",
             "required": false,
             "schema": {
-              "description": "Exact-match filter on the assigned reviewer's id.",
+              "description": "Exact-match filter on the assignee's account id. `\"unassigned\"` selects\ntickets with no assignee, and `\"not-administrator\"` those whose\nassignee is not an active administrator: someone who has left, or an\nid no account has.",
               "type": [
                 "string",
                 "null"
@@ -811,7 +811,7 @@
                           },
                           "metadata": {
                             "additionalProperties": true,
-                            "description": "Structured context for the change (requested status, priority,\nassignee, duplicate target, legal hold).",
+                            "description": "Structured context for the change. A workflow change holds each value\nit set (`status`, `priority`, `assignee_id`, `duplicate_of`,\n`legal_hold`) and, under `previous`, the values those replaced;\nentries recorded before `previous` existed lack it. A `\"created\"`\nevent holds the ticket's `source`.",
                             "type": "object"
                           },
                           "ticket_id": {
@@ -1022,14 +1022,14 @@
                 "description": "Request body of `PATCH /b/tickets/api/admin/tickets/{id}`.\n\nOnly workflow fields are mutable. The original report is immutable: no\nfield here can edit the subject, description, evidence URL or reporter\ncontact details.",
                 "properties": {
                   "assignee_id": {
-                    "description": "Id of the reviewer to assign, or `\"\"` to unassign.",
+                    "description": "Account id of the person to assign, or `\"\"` to unassign. Must be an\nadministrator whose account is active; the assignee the ticket already\nhas is always accepted.",
                     "type": [
                       "string",
                       "null"
                     ]
                   },
                   "duplicate_of": {
-                    "description": "Id of the ticket this one duplicates. Required when moving to\n`\"duplicate\"`, and must name an existing, different ticket.",
+                    "description": "The ticket this one duplicates: its number (`\"TKT-…\"`) or its id.\nRequired when moving to `\"duplicate\"`, refused with any other status,\nand must name an existing, different ticket.",
                     "type": [
                       "string",
                       "null"
@@ -1605,7 +1605,7 @@
                     },
                     "metadata": {
                       "additionalProperties": true,
-                      "description": "Structured context for the change (requested status, priority,\nassignee, duplicate target, legal hold).",
+                      "description": "Structured context for the change. A workflow change holds each value\nit set (`status`, `priority`, `assignee_id`, `duplicate_of`,\n`legal_hold`) and, under `previous`, the values those replaced;\nentries recorded before `previous` existed lack it. A `\"created\"`\nevent holds the ticket's `source`.",
                       "type": "object"
                     },
                     "ticket_id": {

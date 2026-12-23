@@ -1,15 +1,18 @@
 #![cfg(feature = "block-tickets")]
 
 use impresspress_core::{
-    blocks::tickets::{
-        models::{
-            ActorType, AnalysisInput, CreateTicketInput, TicketSource, TicketTypeInput,
-            TicketTypeUpdate, WorkflowUpdate,
+    blocks::{
+        auth::repo::users::InitialRole,
+        tickets::{
+            models::{
+                ActorType, AnalysisInput, CreateTicketInput, TicketSource, TicketTypeInput,
+                TicketTypeUpdate, WorkflowUpdate,
+            },
+            repo::{self, TicketFilters},
+            service, TicketsBlock,
         },
-        repo::{self, TicketFilters},
-        service, TicketsBlock,
     },
-    test_support::{admin_msg, output_html, output_json, TestContext},
+    test_support::{admin_msg, output_html, output_json, seed_user, TestContext},
 };
 use wafer_core::clients::database as db;
 use wafer_run::{Block as _, HttpMethod, InputStream};
@@ -46,6 +49,16 @@ fn ticket(type_id: &str) -> CreateTicketInput {
     }
 }
 
+/// An account a ticket can be assigned to, by id.
+async fn administrator(ctx: &TestContext) -> String {
+    seed_user("ana@example.com")
+        .display_name("Ana Lopez")
+        .role(InitialRole::Admin)
+        .insert(&ctx.fixture())
+        .await
+        .id
+}
+
 #[tokio::test]
 async fn migration_and_workflow_preserve_original_report() {
     let ctx = TestContext::with_tickets().await;
@@ -63,6 +76,7 @@ async fn migration_and_workflow_preserve_original_report() {
     .await
     .expect("create ticket");
     let original_description = service::str_field(&created, "description").to_string();
+    let admin = administrator(&ctx).await;
     let original_type_title = service::str_field(&created, "type_title_snapshot").to_string();
 
     service::update_type(
@@ -91,7 +105,7 @@ async fn migration_and_workflow_preserve_original_report() {
         WorkflowUpdate {
             status: Some("resolved".into()),
             priority: Some("high".into()),
-            assignee_id: Some("admin-1".into()),
+            assignee_id: Some(admin.clone()),
             duplicate_of: None,
             legal_hold: None,
             reason: "The listing was corrected.".into(),
@@ -296,7 +310,7 @@ async fn inbox_projection_omits_report_body_and_analysis_is_append_only() {
     )
     .await;
     for expected in [
-        "detail-hero",
+        "detail-meta",
         "provider-independent-model",
         "tickets-v1",
         "Suggested priority",
@@ -481,6 +495,7 @@ async fn admin_inbox_renders_all_filters_and_filter_preserving_pagination() {
     let kind = service::create_type(&ctx, ticket_type("admin-inbox"))
         .await
         .expect("create type");
+    let admin = administrator(&ctx).await;
     // Two tickets the filters below all match, one per page at
     // `page_size=1`: the pagination bar (and so its filter-carrying links)
     // renders only when the result spans more than one page.
@@ -501,7 +516,7 @@ async fn admin_inbox_renders_all_filters_and_filter_preserving_pagination() {
             WorkflowUpdate {
                 status: None,
                 priority: None,
-                assignee_id: Some("admin:one".into()),
+                assignee_id: Some(admin.clone()),
                 duplicate_of: None,
                 legal_hold: None,
                 reason: "Assign for the inbox filter.".into(),
@@ -516,7 +531,7 @@ async fn admin_inbox_renders_all_filters_and_filter_preserving_pagination() {
     let mut msg = admin_msg("retrieve", "/b/tickets/admin/tickets");
     msg.set_meta("req.query.status", "new");
     msg.set_meta("req.query.source", "admin");
-    msg.set_meta("req.query.assignee_id", "admin:one");
+    msg.set_meta("req.query.assignee_id", &admin);
     msg.set_meta("req.query.page_size", "1");
     let html = output_html(
         TicketsBlock::new()
@@ -529,7 +544,7 @@ async fn admin_inbox_renders_all_filters_and_filter_preserving_pagination() {
         "source filter missing: {html}"
     );
     assert!(
-        html.contains("Assignee ID"),
+        html.contains("Ana Lopez (ana@example.com)</option>"),
         "assignee filter missing: {html}"
     );
     assert!(
@@ -541,9 +556,9 @@ async fn admin_inbox_renders_all_filters_and_filter_preserving_pagination() {
         "pagination controls missing: {html}"
     );
     assert!(
-        html.contains(
-            "status=new&amp;source=admin&amp;assignee_id=admin%3Aone&amp;page_size=1&amp;page="
-        ),
+        html.contains(&format!(
+            "status=new&amp;source=admin&amp;assignee_id={admin}&amp;page_size=1&amp;page="
+        )),
         "pagination must retain encoded filters: {html}"
     );
 }

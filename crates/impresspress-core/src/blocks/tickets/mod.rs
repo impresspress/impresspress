@@ -8,6 +8,7 @@ pub mod maintenance;
 pub mod migrations;
 pub mod models;
 pub mod pages;
+pub mod people;
 pub mod public;
 pub mod repo;
 pub mod rest;
