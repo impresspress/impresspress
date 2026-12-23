@@ -419,6 +419,30 @@ mod tests {
         assert_eq!(file.content_type, None);
     }
 
+    /// Of several parts named `file` the first is the fallback, whatever the
+    /// case of its headers' names.
+    #[test]
+    fn falls_back_to_the_first_part_named_file() {
+        let body = concat!(
+            "--B\r\n",
+            "CONTENT-DISPOSITION: form-data; name=\"file\"\r\n",
+            "content-type: text/csv\r\n",
+            "\r\n",
+            "first\r\n",
+            "--B\r\n",
+            "Content-Disposition: form-data; name=\"file\"\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "second\r\n",
+            "--B--\r\n",
+        )
+        .as_bytes();
+
+        let file = file_of(body, "multipart/form-data; boundary=B").expect("fallback file part");
+        assert_eq!(file.content, b"first");
+        assert_eq!(file.content_type.as_deref(), Some("text/csv"));
+    }
+
     /// A part without its own `Content-Type` header reports `None` so the
     /// caller can apply its fallback (extension-based detection).
     #[test]
@@ -486,6 +510,22 @@ mod tests {
         ]
         .concat();
         assert_eq!(file_of(&epilogue, "multipart/form-data; boundary=B"), None);
+        // No part begins behind a line that goes on after the boundary.
+        for line in ["--Bx", "--B x"] {
+            let body = format!(
+                "--B\r\n\
+                 Content-Disposition: form-data; name=\"note\"\r\n\
+                 \r\n\
+                 text\r\n\
+                 {line}\r\n\
+                 Content-Disposition: form-data; filename=\"inner.txt\"\r\n\
+                 \r\n\
+                 x\r\n\
+                 --B--\r\n"
+            );
+            let file = file_of(body.as_bytes(), "multipart/form-data; boundary=B");
+            assert_eq!(file, None, "{line}");
+        }
     }
 
     #[test]
@@ -596,8 +636,9 @@ mod tests {
             (r#""a"b;c.txt""#, Some(r#"a"b;c.txt"#)),
             (r#""a"b\"c.txt""#, Some(r#"a"b\"c.txt"#)),
             (r#""a"b.txt"; size=1"#, Some(r#"a"b.txt"#)),
-            // Behind the name: an empty parameter, one without a value, and
-            // words that are none.
+            // Behind the name: the name once more, as RFC 5987 writes it, an
+            // empty parameter, one without a value, and words that are none.
+            (r#""a;b.txt"; filename*=UTF-8''a%3Bb.txt"#, Some("a;b.txt")),
             (r#""a;b.txt";;"#, Some("a;b.txt")),
             (r#""a;b.txt"; x"#, Some("a;b.txt")),
             (r#""a.txt"; b c"#, Some("a.txt")),
