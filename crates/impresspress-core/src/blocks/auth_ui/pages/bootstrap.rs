@@ -1,11 +1,12 @@
 //! GET /b/auth/bootstrap — bootstrap admin token redemption form.
 //!
-//! When `BOOTSTRAP_ADMIN_TOKEN` was set on first boot, no admin user was
-//! created — instead, a sha256(token) row was written to
-//! `wafer_run__auth__bootstrap_tokens` with a 24h expiry. This page is
-//! where the holder of that raw token redeems it: paste the token, choose
-//! an email + password, submit. The POST handler verifies, creates the
-//! admin user, consumes the token, and logs the caller in.
+//! When the server starts with `BOOTSTRAP_ADMIN_TOKEN` set while the site has
+//! no administrator, no admin user is created — instead, a sha256(token) row
+//! is written to `wafer_run__auth__bootstrap_tokens` with a 24h expiry. This
+//! page is where the holder of that raw token redeems it: paste the token,
+//! choose an email + password, submit. The POST handler
+//! (`auth_ui::api::bootstrap`) verifies the token, takes it, creates the
+//! admin user, and logs the caller in.
 
 use maud::html;
 use wafer_run::{context::Context, Message, OutputStream};

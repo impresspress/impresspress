@@ -32,7 +32,7 @@
 //! 4. **prepared build** — `boot_request_runtime(RequestBuild::Prepared)`,
 //!    hydrated from phase 1's plan.
 //!    - **4b** — the same, with a bootstrap email and password forwarded
-//!      while accounts exist: what a still-bound credential costs.
+//!      while there is an administrator: what a still-bound credential costs.
 //!    - **4c** — the same, with only the bootstrap email forwarded: the
 //!      normal leftover, which costs nothing.
 //! 5. **warm** — five requests on runtime 4 (its warm schema cache): `GET /`,
@@ -112,6 +112,7 @@ use impresspress_core::{
     features::BlockSettings,
     platform_state::{block_settings, user_roles, variables, wrap_grants},
     test_support::{
+        bootstrap_token,
         d1_shaped::{D1Shaped, Fault, Ledger, RoundTrip, Sent},
         InMemoryStorageService,
     },
@@ -1184,8 +1185,7 @@ const COLD_BUILDS: [&str; 6] = [
     PHASE_EMAIL,
 ];
 
-/// The bootstrap credentials a consumer forwards after the first deploy.
-const BOOTSTRAP_TOKEN: &str = "d1-read-cost-harness-bootstrap-token";
+/// The bootstrap password a consumer forwards after the first deploy.
 const BOOTSTRAP_PASSWORD: &str = "d1-read-cost-harness-bootstrap-password";
 
 const ALLOWED: &[Allowed] = &[
@@ -1241,7 +1241,7 @@ const ALLOWED: &[Allowed] = &[
         mixed: 1,
         shared: 1,
         because: "the runtime's variables snapshot, as on every prepared build; an email \
-                  alone cannot create an admin, so it costs no users read \
+                  alone cannot create an admin, so nothing asks whether there is one \
                   (D1-READ-COST PR 4c)",
     },
     Allowed {
@@ -1262,23 +1262,23 @@ const ALLOWED: &[Allowed] = &[
     },
     Allowed {
         phase: PHASE_TOKEN,
-        table: "wafer_run__auth__users",
+        table: "impresspress__admin__user_roles",
         class: Class::Scan,
         mixed: 1,
         shared: 1,
-        because: "a bootstrap key is configured, so auth's Init asks whether an account \
-                  exists: `users::any_exists`, one row at most (D1-READ-COST PR 4c), for \
-                  as long as the key stays bound",
+        because: "a bootstrap key is configured, so auth's Init asks whether there is an \
+                  administrator: `user_roles::admin_exists`, which ends at the first \
+                  `admin` grant, for as long as the key stays bound",
     },
     Allowed {
         phase: PHASE_PASSWORD,
-        table: "wafer_run__auth__users",
+        table: "impresspress__admin__user_roles",
         class: Class::Scan,
         mixed: 1,
         shared: 1,
-        because: "a bootstrap key is still bound after the first account: \
-                  `users::any_exists` reads one row, then the bootstrap is a no-op \
-                  (D1-READ-COST PR 4c)",
+        because: "a bootstrap key is still bound once there is an administrator: \
+                  `user_roles::admin_exists` ends at the first `admin` grant, then the \
+                  bootstrap is a no-op",
     },
     Allowed {
         phase: PHASE_TOKEN,
@@ -1286,11 +1286,11 @@ const ALLOWED: &[Allowed] = &[
         class: Class::Write,
         mixed: 1,
         shared: 1,
-        because: "the token path with no account yet: `bootstrap_tokens::insert_if_absent`, \
-                  one INSERT … ON CONFLICT DO NOTHING per cold build until the token is \
-                  redeemed. The table does not bump the config version \
-                  (`cache_key::bumps_config_version`), so no fleet rebuild \
-                  (D1-READ-COST PR 4c/4e)",
+        because: "the token path with no administrator yet: \
+                  `bootstrap_tokens::insert_if_absent`, one INSERT … ON CONFLICT DO \
+                  NOTHING per cold build until a token is redeemed. The table does not \
+                  bump the config version (`cache_key::bumps_config_version`), so no \
+                  fleet rebuild (D1-READ-COST PR 4c/4e)",
     },
     Allowed {
         phase: PHASE_DATABASE,
@@ -1427,7 +1427,7 @@ async fn run(variant: Variant) -> Run {
     let db = cold(&path, &ledger);
     let forwarded = HashMap::from([(
         BOOTSTRAP_ADMIN_TOKEN_KEY.to_string(),
-        BOOTSTRAP_TOKEN.to_string(),
+        bootstrap_token("d1-read-cost"),
     )]);
     let (wafer, _, _) = boot_request(&db, RequestBuild::Prepared, &plan, &forwarded).await;
     drop(wafer);
@@ -1537,8 +1537,8 @@ async fn run(variant: Variant) -> Run {
         &classifier,
         String::new(),
     ));
-    // 4b. A bootstrap credential still bound once accounts exist, on another
-    //     cold isolate.
+    // 4b. A bootstrap credential still bound once there is an administrator,
+    //     on another cold isolate.
     {
         let db = cold(&path, &ledger);
         let mut bound = request_config.clone();
@@ -1562,12 +1562,12 @@ async fn run(variant: Variant) -> Run {
         assert_eq!(
             classifier.table_rows(auth_repo::users::TABLE),
             users,
-            "a bootstrap credential creates no account once one exists"
+            "a bootstrap credential creates no account once there is an administrator"
         );
     }
 
-    // 4c. Only the bootstrap email still bound once accounts exist: the
-    //     normal leftover, which cannot create an admin.
+    // 4c. Only the bootstrap email still bound once there is an administrator:
+    //     the normal leftover, which cannot create an admin.
     {
         let db = cold(&path, &ledger);
         let mut bound = request_config.clone();

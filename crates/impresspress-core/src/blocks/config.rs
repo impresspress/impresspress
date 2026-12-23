@@ -388,23 +388,24 @@ impl VariablesConfigBlock {
         // deliberately: this surface exempts only the static
         // `config_vars::is_provisioning_only_key` (the bootstrap password),
         // while the admin PUT calls `ops::is_clearable_provisioning_credential`,
-        // which additionally exempts a bootstrap TOKEN that has already been
-        // redeemed. So `CONFIG_SET` refuses a clear the admin PUT accepts. The
-        // narrower rule is the correct one here and `ops.rs` says why: "is the
-        // token redeemed" is answered by counting admin users, and this
-        // operation runs over the raw `DatabaseService` with no `Context` to
-        // count through. Widening it here would exempt an UNREDEEMED token on
-        // the one surface that cannot check, and clearing a live token is a
-        // lockout with no way back on Cloudflare.
+        // which additionally exempts a bootstrap TOKEN once the site has an
+        // administrator. So `CONFIG_SET` refuses a clear the admin PUT accepts.
+        // The narrower rule is the correct one here and `ops.rs` says why: "is
+        // there an administrator" is read from admin's grants
+        // (`user_roles::admin_exists`), and this operation runs over the raw
+        // `DatabaseService` with no `Context` to read them through. Widening it
+        // here would exempt an UNREDEEMED token on the one surface that cannot
+        // check, and clearing a live token is a lockout with no way back on
+        // Cloudflare.
         //
         // The divergence is not reachable today, and the reason is simpler than
         // it looks. It concerns exactly one key — `BOOTSTRAP_ADMIN_TOKEN`,
-        // which the admin path exempts once redeemed and this one never does —
-        // and that key is in no `save_settings` allowlist at all. The only
-        // settings form carrying bootstrap keys is `admin::pages::authentication`,
-        // whose "Admin" section is the bootstrap EMAIL and PASSWORD; nothing
-        // renders the token. So this caller cannot submit a value for it,
-        // empty or otherwise.
+        // which the admin path exempts once there is an administrator and this
+        // one never does — and that key is in no `save_settings` allowlist at
+        // all. The only settings form carrying bootstrap keys is
+        // `admin::pages::authentication`, whose "Admin" section is the bootstrap
+        // EMAIL and PASSWORD; nothing renders the token. So this caller cannot
+        // submit a value for it, empty or otherwise.
         //
         // Note the narrowness: that is an argument about ONE key, not about
         // empty submissions in general. `save_settings` decides sensitivity

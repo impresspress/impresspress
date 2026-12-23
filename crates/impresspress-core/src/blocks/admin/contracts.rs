@@ -262,8 +262,9 @@ impl AdminRoleListResponse {
 /// `POST /b/admin/api/iam/roles` request body.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CreateRoleRequest {
-    /// Unique role name. This is the value stored in `user_roles.role` and
-    /// checked by the auth layer.
+    /// Unique role name, stored in `user_roles.role` and checked by the auth
+    /// layer. The spaces around it are dropped; an empty name, or one with a
+    /// comma, is refused with a 400.
     pub name: String,
     /// Human-readable description shown in the IAM UI. Empty when omitted.
     pub description: Option<String>,
@@ -274,8 +275,9 @@ pub struct CreateRoleRequest {
 }
 
 /// `PATCH /b/admin/api/iam/roles/{id}` request body. Every field is optional
-/// and only the ones present are applied. `name` is refused on a system role:
-/// renaming `admin` would break auth.
+/// and only the ones present are applied. `name` follows the rules of a new
+/// role's name, and is refused on a system role: renaming `admin` would break
+/// auth.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct UpdateRoleRequest {
     pub name: Option<String>,

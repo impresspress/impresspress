@@ -304,7 +304,10 @@ carry, with its size, and how many rows of each data table.) The zip holds:
 and presets, non-sensitive site configuration, and your own admin account —
 `users`, its password hash, and its role assignment, `Replace`d as a set so
 a fresh copy's own bootstrap admin is gone once yours is imported. You own
-that account, and the export's README says so.
+that account, and the export's README says so. A site that starts without an
+administrator makes its bootstrap admin: if you edit `data.json` so that it
+brings accounts and no administrator, the site has those accounts and its
+bootstrap admin.
 
 **What it deliberately leaves out:** everything scoped to *this running
 instance* rather than to the shop — orders, purchases, refunds,

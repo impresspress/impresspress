@@ -625,10 +625,10 @@ impl TestContext {
     /// `with_auth` (in-memory, zero readers) cannot produce.
     ///
     /// For auth tests whose subject is a statement that both reads and
-    /// writes: `oauth_pkce::take` and `bootstrap_tokens::take_valid_by_hash`
-    /// both consume their row with a single `DELETE … RETURNING`, and whether
-    /// that statement runs on the write connection or a read-only one is
-    /// invisible under `with_auth` and decisive here.
+    /// writes: `oauth_pkce::take` and `bootstrap_tokens::take_all_live` both
+    /// consume rows with a single `DELETE … RETURNING`, and whether that
+    /// statement runs on the write connection or a read-only one is invisible
+    /// under `with_auth` and decisive here.
     pub async fn with_auth_on_disk() -> Self {
         Self::new_on_disk()
             .await
@@ -5105,6 +5105,15 @@ pub const TEST_JWT_SECRET: &str = "test-jwt-secret-padded-to-min-32-bytes-aaaa";
 /// [`TEST_JWT_SECRET`] as `pipeline::handle_request` and the builder take it.
 pub fn test_jwt_secret() -> JwtSecret {
     JwtSecret::new(TEST_JWT_SECRET.to_string()).expect("the test secret is long enough")
+}
+
+/// A bootstrap token a site takes: `name`, filled up with dashes to the
+/// shortest length the setting allows.
+pub fn bootstrap_token(name: &str) -> String {
+    format!(
+        "{name:-<width$}",
+        width = crate::blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_MIN_LEN
+    )
 }
 
 /// Write the session row a real sign-in writes for `family`, owned by

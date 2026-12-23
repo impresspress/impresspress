@@ -32,14 +32,16 @@ use crate::crypto::JwtSecret;
 /// live for 30 days that had in fact been signed out for 23.
 pub const SESSION_LIFETIME_DAYS_KEY: &str = "WAFER_RUN_SHARED__AUTH__SESSION_LIFETIME_DAYS";
 
-/// `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL` — email of the admin user to
-/// create on first startup, together with [`BOOTSTRAP_ADMIN_PASSWORD_KEY`].
+/// `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL` — email of the first
+/// admin, a new account created together with
+/// [`BOOTSTRAP_ADMIN_PASSWORD_KEY`].
 ///
-/// Provisioning reads it once, on the first boot with an empty users table
-/// (`auth::bootstrap::run`); set alone, that boot fails. No sign-in reads it,
-/// so it grants nothing afterwards and may be cleared. The dev sandbox's
-/// one-click entry (`dev::enter`) still reads it to sign in to the seeded
-/// account, and offers the login page when it is cleared.
+/// Provisioning reads it while the site has no administrator
+/// (`auth::bootstrap::run`); set alone, a site without any account refuses to
+/// start. No sign-in reads it, so it grants nothing afterwards and may be
+/// cleared. The dev sandbox's one-click entry (`dev::enter`) still reads it
+/// to sign in to the seeded account, and offers the login page when it is
+/// cleared.
 pub const BOOTSTRAP_ADMIN_EMAIL_KEY: &str = "WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL";
 
 /// `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD` — password for the
@@ -48,8 +50,14 @@ pub const BOOTSTRAP_ADMIN_PASSWORD_KEY: &str = "WAFER_RUN_SHARED__AUTH__BOOTSTRA
 
 /// `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN` — one-time token used when
 /// no email/password is provided. Hashed and stored in `bootstrap_tokens`;
-/// the holder redeems it to create the first admin.
+/// the holder redeems it at `/b/auth/bootstrap` to create the first admin,
+/// and it is no credential anywhere else.
 pub const BOOTSTRAP_ADMIN_TOKEN_KEY: &str = "WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN";
+
+/// The fewest characters a [`BOOTSTRAP_ADMIN_TOKEN_KEY`] value may have
+/// ([`check_bootstrap_admin_token`]). Every text a site shows and every test
+/// takes the number from here; `README.md` and `RELEASE.md` write it out.
+pub const BOOTSTRAP_ADMIN_TOKEN_MIN_LEN: usize = 32;
 
 /// `WAFER_RUN_SHARED__AUTH__PASSWORD_MIN_LENGTH` — minimum password length
 /// enforced at signup. Existing accounts are not re-validated.
@@ -131,15 +139,17 @@ pub fn auth_config_vars() -> Vec<ConfigVar> {
         .name("Session lifetime (days)"),
         ConfigVar::new(
             BOOTSTRAP_ADMIN_EMAIL_KEY,
-            "Email of the first admin, created together with the password on first startup \
-             (empty users table). Used only then; you may clear it afterwards.",
+            "Email of the first admin: a new account, created together with the bootstrap \
+             password while the site has no administrator. Used only then; you may clear it \
+             afterwards.",
             "",
         )
         .name("Bootstrap admin email")
         .optional(),
         ConfigVar::new(
             BOOTSTRAP_ADMIN_PASSWORD_KEY,
-            "Password for the bootstrap admin account",
+            "Password of the first admin, used together with the bootstrap email while the site \
+             has no administrator.",
             "",
         )
         .name("Bootstrap admin password")
@@ -147,7 +157,11 @@ pub fn auth_config_vars() -> Vec<ConfigVar> {
         .optional(),
         ConfigVar::new(
             BOOTSTRAP_ADMIN_TOKEN_KEY,
-            "One-time token for provisioning the first admin (sha256 stored)",
+            &format!(
+                "One-time token that creates the first admin at /b/auth/bootstrap while the site \
+                 has no administrator. At least {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters; stored \
+                 as its sha256 and redeemable for 24 hours."
+            ),
             "",
         )
         .name("Bootstrap admin token")
@@ -224,6 +238,22 @@ fn check_jwt_secret(value: &str) -> Result<(), String> {
         .map_err(|_| format!("must be at least {MIN_JWT_SECRET_LEN} bytes long"))
 }
 
+/// The bootstrap token's rule: at least [`BOOTSTRAP_ADMIN_TOKEN_MIN_LEN`]
+/// characters, or empty, which means unset. The text gives the shortest length
+/// and never the value.
+///
+/// `auth::bootstrap::run` asks it as well: a value from the environment, a
+/// native process's own or what a Worker forwards, reaches it past the routes
+/// that write a setting.
+pub fn check_bootstrap_admin_token(value: &str) -> Result<(), String> {
+    if value.is_empty() || value.chars().count() >= BOOTSTRAP_ADMIN_TOKEN_MIN_LEN {
+        return Ok(());
+    }
+    Err(format!(
+        "must be at least {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters long"
+    ))
+}
+
 /// The value rules the auth block's readers apply
 /// ([`crate::config_vars::ConfigValueRule`]).
 pub fn config_value_rules() -> Vec<crate::config_vars::ConfigValueRule> {
@@ -235,6 +265,10 @@ pub fn config_value_rules() -> Vec<crate::config_vars::ConfigValueRule> {
         crate::config_vars::ConfigValueRule {
             key: super::JWT_SECRET_KEY,
             check: check_jwt_secret,
+        },
+        crate::config_vars::ConfigValueRule {
+            key: BOOTSTRAP_ADMIN_TOKEN_KEY,
+            check: check_bootstrap_admin_token,
         },
     ]
 }
@@ -265,12 +299,17 @@ impl AuthConfig {
     }
 
     /// Whether a credential that can create the first admin is configured:
-    /// an email and a password, or a token. An email alone cannot (it is the
-    /// misconfiguration `bootstrap::run` refuses), and it is the normal
-    /// leftover once an account exists.
+    /// an email and a password, or a token its rule accepts
+    /// ([`check_bootstrap_admin_token`]). A token that is too short cannot,
+    /// and an email alone cannot either: both are misconfigurations
+    /// `bootstrap::run` names, and the email is the normal leftover once the
+    /// site has an administrator.
     pub fn can_bootstrap_an_admin(&self) -> bool {
         (self.bootstrap_admin_email.is_some() && self.bootstrap_admin_password.is_some())
-            || self.bootstrap_admin_token.is_some()
+            || self
+                .bootstrap_admin_token
+                .as_deref()
+                .is_some_and(|token| check_bootstrap_admin_token(token).is_ok())
     }
 
     /// Build an [`AuthConfig`] by reading from the runtime config client.
@@ -376,6 +415,46 @@ mod tests {
         let cfg = AuthConfig::from_env_for_test(&[(BOOTSTRAP_ADMIN_TOKEN_KEY, "secret")]);
         assert_eq!(cfg.bootstrap_admin_token.as_deref(), Some("secret"));
         assert!(cfg.bootstrap_admin_email.is_none());
+    }
+
+    /// Counted in characters, not bytes, and unset is fine. The text says how
+    /// long a token has to be and never repeats the one it refuses.
+    #[test]
+    fn a_bootstrap_token_has_a_shortest_length() {
+        assert_eq!(check_bootstrap_admin_token(""), Ok(()));
+        for character in ["t", "\u{fc}"] {
+            let shortest = character.repeat(BOOTSTRAP_ADMIN_TOKEN_MIN_LEN);
+            assert_eq!(check_bootstrap_admin_token(&shortest), Ok(()));
+
+            let short = character.repeat(BOOTSTRAP_ADMIN_TOKEN_MIN_LEN - 1);
+            let refusal = check_bootstrap_admin_token(&short).expect_err("one too few");
+            assert!(
+                refusal.contains(&BOOTSTRAP_ADMIN_TOKEN_MIN_LEN.to_string()),
+                "{refusal}"
+            );
+            assert!(!refusal.contains(&short), "{refusal}");
+        }
+    }
+
+    /// What makes a Worker's cold isolate run the first-administrator step: a
+    /// credential that can create one.
+    #[test]
+    fn a_credential_that_creates_nobody_cannot_bootstrap_an_admin() {
+        let token = "t".repeat(BOOTSTRAP_ADMIN_TOKEN_MIN_LEN);
+        let email = (BOOTSTRAP_ADMIN_EMAIL_KEY, "a@b.c");
+        let password = (BOOTSTRAP_ADMIN_PASSWORD_KEY, "pw");
+        for (pairs, can) in [
+            (vec![email, password], true),
+            (vec![(BOOTSTRAP_ADMIN_TOKEN_KEY, token.as_str())], true),
+            (vec![], false),
+            (vec![email], false),
+            (vec![password], false),
+            (vec![(BOOTSTRAP_ADMIN_TOKEN_KEY, &token[1..])], false),
+            (vec![email, (BOOTSTRAP_ADMIN_TOKEN_KEY, &token[1..])], false),
+        ] {
+            let cfg = AuthConfig::from_env_for_test(&pairs);
+            assert_eq!(cfg.can_bootstrap_an_admin(), can, "{cfg:?}");
+        }
     }
 
     #[test]

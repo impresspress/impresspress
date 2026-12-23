@@ -1,5 +1,5 @@
-//! `AuthServiceImpl::require_role` — user role check + bootstrap-token
-//! fast path for Admin.
+//! `AuthServiceImpl::require_role` — an account's token, checked against the
+//! account's roles.
 
 use std::{sync::Arc, time::Duration};
 
@@ -9,7 +9,7 @@ use impresspress_core::{
         repo::bootstrap_tokens,
         service::{hash_token, AuthServiceImpl},
     },
-    test_support::seed_user,
+    test_support::{bootstrap_token, seed_user},
 };
 use wafer_core::interfaces::auth::service::{AuthError, AuthService, Role};
 use wafer_run::{context::Context, Message};
@@ -23,7 +23,7 @@ fn bearer(tok: &str) -> Message {
 }
 
 #[tokio::test]
-async fn require_role_user_admin_and_bootstrap_token() {
+async fn require_role_takes_an_account_s_token_and_no_bootstrap_token() {
     let raw_ctx = Arc::new(auth_fixture(impresspress_core::blocks::auth::AUTH_BLOCK_ID).await);
     let ctx: Arc<dyn Context> = raw_ctx.clone();
     migrations::apply(ctx.as_ref()).await.expect("migrations");
@@ -74,33 +74,23 @@ async fn require_role_user_admin_and_bootstrap_token() {
         .expect("user jwt");
     assert_eq!(got.0, plain.id);
 
-    // Bootstrap-token fast path — an unexpired row grants Admin.
-    let bt_raw = "bootstrap-raw";
-    bootstrap_tokens::insert_if_absent(ctx.as_ref(), &hash_token(bt_raw), "9999-01-01T00:00:00Z")
-        .await
-        .expect("seed bootstrap token");
-    svc.require_role(&*ctx, &bearer(bt_raw), Role::Admin)
-        .await
-        .expect("bootstrap-token grants admin");
-
-    // Expired bootstrap → Unauthorized/Forbidden (falls through to the JWT
-    // verify, which refuses it, then the PAT lookup, which misses).
-    let expired_raw = "bootstrap-expired";
+    // A bootstrap token is typed into the redemption form, and into nothing
+    // else: as a bearer it belongs to no account.
+    let bootstrap = bootstrap_token("bootstrap-raw");
     bootstrap_tokens::insert_if_absent(
         ctx.as_ref(),
-        &hash_token(expired_raw),
-        "1970-01-02T00:00:00Z",
+        &hash_token(&bootstrap),
+        "9999-01-01T00:00:00Z",
     )
     .await
-    .expect("seed expired bootstrap");
-    let err = svc
-        .require_role(&*ctx, &bearer(expired_raw), Role::Admin)
-        .await
-        .expect_err("expired bootstrap should fail");
-    assert!(
-        matches!(err, AuthError::Unauthorized | AuthError::Forbidden),
-        "expected Unauthorized/Forbidden, got {err:?}"
-    );
+    .expect("seed bootstrap token");
+    for role in [Role::Admin, Role::User] {
+        let err = svc
+            .require_role(&*ctx, &bearer(&bootstrap), role)
+            .await
+            .expect_err("a bootstrap token is no account's credential");
+        assert!(matches!(err, AuthError::Unauthorized), "got {err:?}");
+    }
 }
 
 /// A user granted admin only through the roles table (the admin IAM UI) is
