@@ -172,6 +172,8 @@ letters, digits, `-`, `_` or `.`. Any other name stops `build` and `serve`, for
 the web and the native target, before they build anything, with an error that
 names the key. A bundle that is given no name takes the one its wasm-pack files
 carry, which is checked in the same way. `boot_redirect` may contain a quote.
+Text that looks like a placeholder of the bundler, such as `__X__`, is kept as
+it is in the name, in `title` and in `boot_redirect`.
 
 `impresspress deploy --target cloudflare` says how far it got when it stops
 after the request that migrates the database:

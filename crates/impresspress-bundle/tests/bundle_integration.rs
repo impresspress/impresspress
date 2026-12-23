@@ -1312,6 +1312,39 @@ fn a_name_taken_from_the_runtimes_files_is_checked() {
     assert_eq!(snapshot(tmp.path()), before, "the directory was touched");
 }
 
+/// What an app is called and where its boot goes reach the browser as they
+/// were written, even where they look like a placeholder of the templates:
+/// one that stands for another value (`__SANDBOX__`) or for none (`__X__`).
+#[test]
+fn values_that_look_like_placeholders_are_rendered_as_they_were_written() {
+    let tmp = production_pkg_copy_with_index();
+    let app = AppConfig {
+        app_name: Some(AppName::parse("MY__APP__1").unwrap()),
+        app_title: Some("About __SANDBOX__ and __X__".to_string()),
+        boot_redirect: Some("/__SANDBOX__/__X__".to_string()),
+        ..AppConfig::default()
+    };
+    run(tmp.path(), tmp.path(), app).expect("bundler ok");
+    assert_scripts_parse(tmp.path());
+    let heading = format!("<h1>{APP_TITLE_OPEN}About __SANDBOX__ and __X__{APP_TITLE_CLOSE}</h1>");
+    for (file, text) in [
+        ("sw.js", "console.log('[MY__APP__1] Runtime ready.');"),
+        (
+            "loader.js",
+            "console.error('[MY__APP__1] OPFS wipe failed:', e);",
+        ),
+        (
+            "loader.js",
+            r#"return new URL("/__SANDBOX__/__X__", window.location.href);"#,
+        ),
+        ("index.html", "<title>About __SANDBOX__ and __X__</title>"),
+        ("index.html", &heading),
+    ] {
+        let rendered = fs::read_to_string(tmp.path().join(file)).unwrap();
+        assert!(rendered.contains(text), "{file} does not contain {text}");
+    }
+}
+
 /// A shell path the worker bypasses is a contradiction: the worker would
 /// hand the shell's own address to the static host, so the runtime could
 /// never answer it, and a boot whose URL is the shell's would load the shell
