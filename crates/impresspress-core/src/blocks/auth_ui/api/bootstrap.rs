@@ -6,9 +6,10 @@
 //! [`crate::blocks::auth::bootstrap`]. This handler is the redemption side:
 //! holder posts the raw token + chosen email/password, we check the token
 //! row, check that the site still has no administrator and that the address
-//! is free, hash the password, take every live token, create the admin user
-//! through the same write the env-var bootstrap uses, and mint a session
-//! cookie identical to the one [`super::login`] would issue.
+//! is free, hash the password, take every live token, check for an
+//! administrator once more, create the admin user through the same write the
+//! env-var bootstrap uses, and mint a session cookie identical to the one
+//! [`super::login`] would issue.
 //!
 //! The token names no account and grants nothing but this one redemption: a
 //! redemption that creates nobody leaves every token redeemable for as long
@@ -115,11 +116,11 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
 
     // 2. A token creates the first administrator, and always as a new
     //    account. Neither refusal touches the token: its holder may choose
-    //    another address.
-    match user_roles::admin_exists(ctx).await {
-        Ok(false) => {}
-        Ok(true) => return err_conflict("this site already has an administrator"),
-        Err(e) => return crud::db_error_internal(e, "bootstrap: administrator lookup"),
+    //    another address. This is where a site that has an administrator
+    //    ordinarily says so, before the request costs a hash or a write; the
+    //    answer that decides is step 5's.
+    if let Err(refused) = no_administrator_yet(ctx).await {
+        return refused;
     }
     let taken = TakenKey::new("user", "email address", &email);
     match users::find_by_email(ctx, &email).await {
@@ -140,9 +141,9 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
     //    (`take_all_live`), *before* creating the admin account. Two requests
     //    at once, with the same raw token or with different ones, can both
     //    pass steps 1 and 2, but the read and the delete here are one SQL
-    //    statement, so the database serializes the two attempts: only one
-    //    caller finds its own token among the rows, and only that one
-    //    proceeds past this point.
+    //    statement, so the database serializes the two attempts: a row goes
+    //    to one caller only, and only a caller that finds its own token among
+    //    its rows proceeds past this point.
     let tokens = match bootstrap_tokens::take_all_live(ctx).await {
         Ok(tokens) => tokens,
         Err(e) => return crud::db_error_internal(e, "bootstrap_tokens take"),
@@ -153,7 +154,19 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
         return err_unauthorized("invalid or expired bootstrap token");
     }
 
-    // 5. Create the admin user through the same write bootstrap-on-init
+    // 5. Ask for an administrator again, now that this request holds its
+    //    token: this answer decides. The hash takes its time, and meanwhile a
+    //    start can have created the configured administrator, or another
+    //    redemption its own. The token alone does not settle the second: a
+    //    start between that redemption's take and its write still finds no
+    //    administrator and installs the configured token again
+    //    (`auth::bootstrap::run`), and that row is the one taken here.
+    if let Err(refused) = no_administrator_yet(ctx).await {
+        put_back(ctx, &tokens).await;
+        return refused;
+    }
+
+    // 6. Create the admin user through the same write bootstrap-on-init
     //    uses, which keeps the legacy companion columns (`name`, `disabled`,
     //    `deleted_at`), the local_credentials row and the address proof
     //    (`proof::BOOTSTRAP`) consistent with the env-var path. When it
@@ -165,7 +178,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
         return crud::taken_key_or_db_error(e, taken, "create admin");
     }
 
-    // 6. Look up the just-created user so we have its id for session minting.
+    // 7. Look up the just-created user so we have its id for session minting.
     let user = match users::find_by_email(ctx, &email).await {
         Ok(Some(u)) => u,
         Ok(None) => {
@@ -176,9 +189,9 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
         Err(e) => return crud::db_error_internal(e, "users::find_by_email after bootstrap"),
     };
 
-    // 7. Mint a session — same shared token-issuance tail as login/signup,
+    // 8. Mint a session — same shared token-issuance tail as login/signup,
     //    for the roles the account holds and the `auth_version` of the row
-    //    step 6 read (see `TokenGrant`).
+    //    step 7 read (see `TokenGrant`).
     let grant = match TokenGrant::resolve(ctx, &user).await {
         Ok(grant) => grant,
         Err(e) => return crud::db_error_internal(e, "Failed to resolve user roles"),
@@ -199,7 +212,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
         Err(r) => return r,
     };
 
-    // 8. Set the auth cookie + redirect to a real post-login destination. The
+    // 9. Set the auth cookie + redirect to a real post-login destination. The
     //    form is a plain HTML POST (no JS), so a 302 with Set-Cookie is the
     //    right completion signal. Honor WAFER_RUN_SHARED__POST_LOGIN_REDIRECT
     //    (validated) like login/oauth, defaulting to the admin home — the old
@@ -208,7 +221,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
         Ok(admin_default) => admin_default,
         Err(e) => return crud::db_error_internal(e, "Could not read the post-login redirect"),
     };
-    // Bootstrap redemption always creates the admin account (step 5 above),
+    // Bootstrap redemption always creates the admin account (step 6 above),
     // so `is_admin` is always `true` here — routed through the same
     // single-sourced rule as login/OAuth (`redirect::default_post_login_redirect`)
     // for consistency, not because the outcome differs.
@@ -220,6 +233,19 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
         .empty()
 }
 
+/// `Ok` while the site has no administrator, or else what a redemption, which
+/// only ever creates the first one, answers.
+async fn no_administrator_yet(ctx: &dyn Context) -> Result<(), OutputStream> {
+    match user_roles::admin_exists(ctx).await {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(err_conflict("this site already has an administrator")),
+        Err(e) => Err(crud::db_error_internal(
+            e,
+            "bootstrap: administrator lookup",
+        )),
+    }
+}
+
 /// Put back the `tokens` a redemption took when it created nobody. Should
 /// that fail as well, the answer is still what the redemption failed with, and
 /// the log says how to get a token again.
@@ -227,8 +253,8 @@ async fn put_back(ctx: &dyn Context, tokens: &[LiveToken]) {
     if let Err(e) = bootstrap_tokens::put_back(ctx, tokens).await {
         tracing::error!(
             error = %e,
-            "auth: a failed bootstrap redemption could not put the tokens back; the next start \
-             installs the configured one again"
+            "auth: a bootstrap redemption that created nobody could not put the tokens back; \
+             while the site has no administrator, the next start installs the configured one again"
         );
     }
 }
@@ -237,12 +263,23 @@ async fn put_back(ctx: &dyn Context, tokens: &[LiveToken]) {
 mod tests {
     use std::sync::Arc;
 
+    use wafer_core::interfaces::auth::service::AuthService as _;
+
     use super::*;
     use crate::{
-        blocks::auth::repo::test_faults::{drop_trigger, fail_inserts_into},
+        blocks::auth::{
+            config::{
+                BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY,
+            },
+            repo::test_faults::{drop_trigger, fail_inserts_into},
+            service::AuthServiceImpl,
+        },
         db_read::{self, Bound},
         platform_state::user_roles,
-        test_support::{bootstrap_token, seed_user, RendezvousDbOpContext, TestContext},
+        test_support::{
+            bootstrap_token, seed_user, AfterDbOpContext, FailingDbOpContext,
+            RendezvousDbOpContext, TestContext,
+        },
         util::RecordExt as _,
     };
 
@@ -300,6 +337,18 @@ mod tests {
             )),
         );
         ctx.running_as(crate::blocks::auth_ui::AUTH_UI_BLOCK_ID)
+    }
+
+    /// Auth's `Init` on `site`, as a start with `settings` configured runs it.
+    fn start(
+        site: &TestContext,
+        settings: &[(&str, &str)],
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut site = site.clone().running_as(crate::blocks::auth::AUTH_BLOCK_ID);
+        for (key, value) in settings {
+            site.set_config(key, value);
+        }
+        async move { AuthServiceImpl.init(&site).await.expect("the site starts") }
     }
 
     /// Redeem `raw` for an administrator at `email`, and answer the status
@@ -473,6 +522,107 @@ mod tests {
         assert_eq!(made, 1, "one redemption succeeds: {a:?} {b:?}");
         let admins = user_roles::list_by_role(&ctx, "admin").await.unwrap();
         assert_eq!(admins.len(), 1, "{admins:?}");
+    }
+
+    /// A start creates the configured administrator while a redemption hashes
+    /// its password: that one stays the only administrator, and the token is
+    /// back as it was.
+    ///
+    /// Names `users::TABLE` only to aim the start: the lookup of the address
+    /// is the last thing the redemption reads before the hash.
+    #[tokio::test]
+    async fn an_administrator_created_during_the_hash_stays_the_only_one() {
+        let ctx = site_on_disk().await;
+        let csrf = csrf_field(&ctx, &bootstrap_msg());
+        let (raw, _) = install_token(&ctx, "during-the-hash").await;
+        let before = token_rows(&ctx).await;
+        let configured = [
+            (BOOTSTRAP_ADMIN_EMAIL_KEY, "root@x.test"),
+            (BOOTSTRAP_ADMIN_PASSWORD_KEY, "correct-horse-battery"),
+        ];
+        let racing = AfterDbOpContext::new(
+            ctx.clone(),
+            "database.list",
+            users::TABLE,
+            start(&ctx, &configured),
+        );
+
+        let (status, body) = redeem(&racing, &csrf, &raw, "b@x.test").await;
+
+        assert_eq!(roles_of(&ctx, "root@x.test").await.unwrap(), ["admin"]);
+        assert_eq!(status, 409, "{body}");
+        assert!(
+            body.contains("this site already has an administrator"),
+            "{body}"
+        );
+        assert_eq!(roles_of(&ctx, "b@x.test").await, None);
+        assert_eq!(token_rows(&ctx).await, before);
+    }
+
+    /// One token, redeemed twice at the same moment, with a start in between:
+    /// after the first redemption took the token and before it created the
+    /// administrator, the start still finds none and installs the configured
+    /// token again. The second redemption takes that one, and there is still
+    /// one administrator.
+    ///
+    /// Names the two tables only to aim the interleaving.
+    #[tokio::test]
+    async fn a_token_installed_again_during_a_redemption_makes_no_second_administrator() {
+        let ctx = site_on_disk().await;
+        let csrf = csrf_field(&ctx, &bootstrap_msg());
+        let raw = bootstrap_token("configured");
+        let configured = [(BOOTSTRAP_ADMIN_TOKEN_KEY, raw.as_str())];
+        start(&ctx, &configured).await;
+        let first = AfterDbOpContext::new(
+            ctx.clone(),
+            "database.take_where",
+            bootstrap_tokens::TABLE,
+            start(&ctx, &configured),
+        );
+        let during_the_second_ones_hash = {
+            let (csrf, raw) = (csrf.clone(), raw.clone());
+            async move {
+                let (status, body) = redeem(&first, &csrf, &raw, "a@x.test").await;
+                assert_eq!(status, 302, "{body}");
+                assert!(first.fired(), "a start ran inside the first redemption");
+            }
+        };
+        let second = AfterDbOpContext::new(
+            ctx.clone(),
+            "database.list",
+            users::TABLE,
+            during_the_second_ones_hash,
+        );
+
+        let (status, body) = redeem(&second, &csrf, &raw, "b@x.test").await;
+
+        assert_eq!(roles_of(&ctx, "a@x.test").await.unwrap(), ["admin"]);
+        assert_eq!(status, 409, "{body}");
+        assert!(
+            body.contains("this site already has an administrator"),
+            "{body}"
+        );
+        assert_eq!(roles_of(&ctx, "b@x.test").await, None);
+        assert_eq!(token_rows(&ctx).await.len(), 1, "the token is back");
+    }
+
+    /// When the second look for an administrator fails, nobody is created and
+    /// the tokens are back as they were.
+    #[tokio::test]
+    async fn a_failed_second_look_puts_the_token_back() {
+        let ctx = site_on_disk().await;
+        let csrf = csrf_field(&ctx, &bootstrap_msg());
+        let (raw, _) = install_token(&ctx, "second-look").await;
+        let before = token_rows(&ctx).await;
+        let failing =
+            FailingDbOpContext::new(ctx.clone(), vec![("database.list", user_roles::TABLE)])
+                .after_passing(1);
+
+        let (status, body) = redeem(&failing, &csrf, &raw, "admin@example.com").await;
+
+        assert!(status >= 500, "{status} {body}");
+        assert_eq!(roles_of(&ctx, "admin@example.com").await, None);
+        assert_eq!(token_rows(&ctx).await, before);
     }
 
     /// Without a token that is good now, the answer is the same whatever
