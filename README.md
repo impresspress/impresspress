@@ -26,7 +26,7 @@ The folder you start from is the project, and it can be new and empty: the serve
 
 The email and password are read while the site has no administrator: a start creates the admin from them, always as a new account, and ignores them once there is one. Instead of the two you can set `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN` to a random value of at least 32 characters and redeem it at `/b/auth/bootstrap` within 24 hours, choosing the email and password there. With only the email set, a site without any account refuses to start.
 
-The same variables can live in a `.env` file in the directory you start from (or the file `IMPRESSPRESS_ENV_FILE` names); a variable already exported wins. An empty one (`IMPRESSPRESS_LISTEN=`) counts as not set and has its default, here `0.0.0.0:8090`. `serve --port` replaces the port of `IMPRESSPRESS_LISTEN` and keeps its host.
+The same variables can live in a `.env` file in the directory you start from (or the file `IMPRESSPRESS_ENV_FILE` names); a variable exported with a value wins. An empty one (`IMPRESSPRESS_LISTEN=`) counts as not set: the line of the `.env` file applies, or else the default, here `0.0.0.0:8090`. `IMPRESSPRESS_PASSWORD_PEPPER_REQUIRED` is the exception: it has to be `true` or `false`, and an empty one stops the start. `serve --port` replaces the port of `IMPRESSPRESS_LISTEN` and keeps its host.
 
 Every start applies the database's pending block migrations before the server takes a request, and refuses to start if a block fails to initialize or if the `.env` file cannot be read or has a line it cannot parse (quote a value that contains spaces: `KEY="two words"`). Before 1.0 an upgrade may require wiping `data/`; a change to auth's migrations signs every user out.
 

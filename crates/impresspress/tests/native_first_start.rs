@@ -125,9 +125,9 @@ async fn an_empty_folder_starts() {
     assert!(project.path("data/impresspress.db").is_file());
 }
 
-/// Only the server's own user can read the database and the two files SQLite
-/// keeps beside it, and a database that others could read is closed to them
-/// at the next start.
+/// Only the server's own user can open the database and the files beside it,
+/// the two of SQLite and the lock of the migrations, and files that others
+/// could open are closed to them at the next start.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_database_belongs_to_the_server_alone() {
@@ -135,7 +135,8 @@ async fn the_database_belongs_to_the_server_alone() {
 
     let project = Project::new();
     std::fs::create_dir(project.path("data")).expect("create the data folder");
-    let files = ["", "-wal", "-shm"].map(|end| project.path(&format!("data/impresspress.db{end}")));
+    let files = ["", "-wal", "-shm", ".migrate.lock"]
+        .map(|end| project.path(&format!("data/impresspress.db{end}")));
     let modes = || {
         files.each_ref().map(|file| {
             let file =
@@ -145,7 +146,7 @@ async fn the_database_belongs_to_the_server_alone() {
     };
 
     let mut server = project.started(&[]).await;
-    assert_eq!(modes(), ["600"; 3], "the files of a new database");
+    assert_eq!(modes(), ["600"; 4], "the files of a new database");
     server.kill().await.expect("stop the server");
 
     for file in &files {
@@ -154,8 +155,8 @@ async fn the_database_belongs_to_the_server_alone() {
     let _server = project.started(&[]).await;
     assert_eq!(
         modes(),
-        ["600"; 3],
-        "the files of a database others could read"
+        ["600"; 4],
+        "the files of a database others could open"
     );
 }
 
@@ -171,7 +172,7 @@ async fn an_absolute_database_path_is_used_as_it_is() {
 }
 
 /// `NAME=` in an env file or a shell sets nothing: a server that is given
-/// every setting, and all of them empty, has the defaults.
+/// every setting but one, and all of them empty, has the defaults.
 #[tokio::test]
 async fn an_empty_setting_is_unset() {
     let project = Project::new();
@@ -193,7 +194,6 @@ async fn an_empty_setting_is_unset() {
         "IMPRESSPRESS_SHUTDOWN_GRACE_SECS",
         "IMPRESSPRESS_PASSWORD_PEPPER_KEY",
         "IMPRESSPRESS_PASSWORD_PEPPER_PREVIOUS_KEYS",
-        "IMPRESSPRESS_PASSWORD_PEPPER_REQUIRED",
         // The first administrator, read while the site has none.
         "WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL",
         "WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD",
@@ -203,6 +203,29 @@ async fn an_empty_setting_is_unset() {
     let _server = project.started(&settings).await;
     assert!(project.path("data/impresspress.db").is_file());
     assert!(project.path("data/storage").is_dir());
+}
+
+/// The one that is missing there: whether a password hash needs the pepper is
+/// `true` or `false`, and an empty answer is not taken for either.
+#[tokio::test]
+async fn an_empty_pepper_requirement_is_refused() {
+    const REQUIRED: &str = "IMPRESSPRESS_PASSWORD_PEPPER_REQUIRED";
+    let printed = Project::new().refused(&[(REQUIRED, OsStr::new(""))]).await;
+    assert!(printed.contains(REQUIRED), "{printed}");
+}
+
+/// A service file that names a setting without a value leaves it to the
+/// project's `.env`.
+#[tokio::test]
+async fn an_empty_setting_gets_the_env_files_value() {
+    let project = Project::new();
+    std::fs::write(project.path(".env"), "IMPRESSPRESS_DB_PATH=site.db\n")
+        .expect("write the env file");
+    let _server = project
+        .started(&[("IMPRESSPRESS_DB_PATH", OsStr::new(""))])
+        .await;
+    assert!(project.path("site.db").is_file());
+    assert!(!project.path("data/impresspress.db").exists());
 }
 
 /// The address too: an empty one is the default address, whose port `--port`

@@ -1,7 +1,7 @@
 //! Environment-variable bootstrap helpers for native WAFER apps.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     io,
     path::{Path, PathBuf},
@@ -14,14 +14,19 @@ use wafer_sql_utils::Backend;
 const ENV_FILE_VAR: &str = "IMPRESSPRESS_ENV_FILE";
 
 /// Read the setting `key` from the process environment, by the rules this
-/// crate and `impresspress-server` read every setting by.
+/// crate and `impresspress-server` read their settings by.
 ///
 /// An empty value is `None`: `FOO=` in a shell or an env file sets nothing, so
 /// the setting has its default. A value that is not UTF-8 text is an error
 /// that names `key` and never shows the value, which can be a secret.
 pub fn env_value(key: &str) -> Result<Option<String>> {
+    Ok(env_text(key)?.filter(|value| !value.is_empty()))
+}
+
+/// [`env_value`] for a setting that has a rule of its own for an empty value,
+/// which is `Some("")` here.
+pub fn env_text(key: &str) -> Result<Option<String>> {
     std::env::var_os(key)
-        .filter(|value| !value.is_empty())
         .map(|value| text_value(key, value))
         .transpose()
 }
@@ -36,8 +41,12 @@ fn text_value(key: &str, value: OsString) -> Result<String> {
 /// Load the env file into the process environment. Honors
 /// `IMPRESSPRESS_ENV_FILE` for an explicit path (absolute or relative to the
 /// current process cwd; set but empty counts as unset); otherwise loads
-/// `<dir>/.env`. A variable already
-/// set in the process environment keeps its value, an empty one included.
+/// `<dir>/.env`.
+///
+/// A variable that has a value in the process environment keeps it. One that
+/// is missing or empty gets the value of its line, because `FOO=` in a service
+/// file sets nothing, as in [`env_value`]. When the file has two lines for one
+/// variable, the first one counts.
 ///
 /// `<dir>/.env` is optional: when there is none, nothing is loaded and this
 /// returns `Ok`. Every other failure is an error — a file that cannot be
@@ -79,7 +88,7 @@ fn load_env_file(path: &Path, presence: Presence) -> Result<()> {
         }
         Err(e) => return Err(anyhow!(e).context(format!("read env file {}", path.display()))),
     };
-    match dotenvy::from_read(content.as_bytes()) {
+    match set_variables(&content) {
         Ok(()) => Ok(()),
         Err(dotenvy::Error::LineParse(text, index)) => {
             let at = match failing_line(&content, &text, index) {
@@ -97,12 +106,33 @@ fn load_env_file(path: &Path, presence: Presence) -> Result<()> {
     }
 }
 
-/// The first error dotenvy reports for `content`, parsed the way
-/// `dotenvy::from_read` parses it (a leading byte-order mark is skipped)
-/// but without touching the environment.
-fn first_parse_error(content: &str) -> Option<dotenvy::Error> {
+/// Set the variables of the env file `content` in the process environment,
+/// where [`load_dotenv`] says so, up to the first line that cannot be parsed.
+fn set_variables(content: &str) -> dotenvy::Result<()> {
+    let mut names = HashSet::new();
+    for variable in variables(content) {
+        let (name, value) = variable?;
+        let is_set = std::env::var_os(&name).is_some_and(|value| !value.is_empty());
+        // The first line of a name counts, also when that one is empty.
+        if names.insert(name.clone()) && !is_set {
+            // Before the next line is parsed, which can use it as `${name}`.
+            std::env::set_var(name, value);
+        }
+    }
+    Ok(())
+}
+
+/// The variables of the env file `content`, which can start with a byte-order
+/// mark. Each line is parsed when its variable is asked for.
+fn variables(content: &str) -> dotenvy::Iter<&[u8]> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    dotenvy::from_read_iter(content.as_bytes()).find_map(Result::err)
+    dotenvy::from_read_iter(content.as_bytes())
+}
+
+/// The first error dotenvy reports for `content`, parsed the way
+/// [`set_variables`] parses it but without touching the environment.
+fn first_parse_error(content: &str) -> Option<dotenvy::Error> {
+    variables(content).find_map(Result::err)
 }
 
 /// The 1-based physical line of `content` that dotenvy failed on with
@@ -196,17 +226,20 @@ mod tests {
 
     use super::*;
 
-    /// Set and not empty, or unset: a setting is nothing in between.
+    /// Set and not empty, or unset: a setting is nothing in between. Only its
+    /// text tells an empty one from a missing one.
     #[test]
     fn an_empty_setting_is_unset() {
         // No other test uses it: the process environment is shared.
         const KEY: &str = "ENV_VALUE_TEST_SETTING";
-        for (value, read) in [("", None), (" ", Some(" ")), ("text", Some("text"))] {
-            std::env::set_var(KEY, value);
-            assert_eq!(env_value(KEY).unwrap().as_deref(), read, "{value:?}");
+        for (text, value) in [("", None), (" ", Some(" ")), ("text", Some("text"))] {
+            std::env::set_var(KEY, text);
+            assert_eq!(env_value(KEY).unwrap().as_deref(), value, "{text:?}");
+            assert_eq!(env_text(KEY).unwrap().as_deref(), Some(text));
         }
         std::env::remove_var(KEY);
         assert_eq!(env_value(KEY).unwrap(), None);
+        assert_eq!(env_text(KEY).unwrap(), None);
     }
 
     /// A value the server cannot read is an error that names its key, never a
@@ -322,6 +355,77 @@ mod env_file_tests {
             std::env::var("ENV_FILE_TEST_WELL_FORMED_KEPT").unwrap(),
             "from-process"
         );
+    }
+
+    /// Load `content` with `set` in the process environment before.
+    fn load_over(set: &[(&str, &str)], content: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        for (key, value) in set {
+            std::env::set_var(key, value);
+        }
+        load_env_file(&write(&dir, content), Presence::Optional).unwrap();
+    }
+
+    /// `NAME=` in a service file sets nothing, so the line of the env file
+    /// does, whichever kind of setting it is. A later line that uses the name
+    /// sees the same value as the server.
+    #[test]
+    fn an_empty_variable_gets_the_value_of_its_line() {
+        load_over(
+            &[
+                ("ENV_FILE_TEST_EMPTY", ""),
+                ("ENV_FILE_TEST__EMPTY", ""),
+                ("ENV_FILE_TEST_FULL", "from-process"),
+            ],
+            "ENV_FILE_TEST_EMPTY=from-file\n\
+             ENV_FILE_TEST__EMPTY=from-file\n\
+             ENV_FILE_TEST_FULL=from-file\n\
+             ENV_FILE_TEST_USES=\"${ENV_FILE_TEST_EMPTY} ${ENV_FILE_TEST_FULL}\"\n",
+        );
+        for (key, value) in [
+            ("ENV_FILE_TEST_EMPTY", "from-file"),
+            ("ENV_FILE_TEST__EMPTY", "from-file"),
+            ("ENV_FILE_TEST_FULL", "from-process"),
+            ("ENV_FILE_TEST_USES", "from-file from-process"),
+        ] {
+            assert_eq!(std::env::var(key).unwrap(), value, "{key}");
+        }
+    }
+
+    /// Of two lines with one name the first counts, also when it is the empty
+    /// one.
+    #[test]
+    fn the_first_line_of_a_name_counts() {
+        load_over(
+            &[],
+            "ENV_FILE_TEST_TWICE=first\n\
+             ENV_FILE_TEST_TWICE=second\n\
+             ENV_FILE_TEST_TWICE_EMPTY=\n\
+             ENV_FILE_TEST_TWICE_EMPTY=second\n",
+        );
+        assert_eq!(std::env::var("ENV_FILE_TEST_TWICE").unwrap(), "first");
+        assert_eq!(std::env::var("ENV_FILE_TEST_TWICE_EMPTY").unwrap(), "");
+    }
+
+    /// Some editors start a file with a byte-order mark.
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_the_first_name() {
+        load_over(&[], "\u{feff}ENV_FILE_TEST_MARK=read\n");
+        assert_eq!(std::env::var("ENV_FILE_TEST_MARK").unwrap(), "read");
+    }
+
+    /// A variable that has a value the server cannot read has a value all the
+    /// same: reading the setting is what fails, and the file does not hide it.
+    #[cfg(unix)]
+    #[test]
+    fn a_variable_that_is_not_text_keeps_its_value() {
+        use std::os::unix::ffi::OsStringExt;
+
+        const KEY: &str = "ENV_FILE_TEST_NOT_TEXT";
+        let not_text = OsString::from_vec(b"\xff".to_vec());
+        std::env::set_var(KEY, &not_text);
+        load_over(&[], &format!("{KEY}=from-file\n"));
+        assert_eq!(std::env::var_os(KEY), Some(not_text));
     }
 
     /// The reported bug: an unquoted value with a space stopped the load at

@@ -70,7 +70,7 @@ fn infra_for(db_path: &Path, storage_root: &Path) -> InfraConfig {
 }
 
 /// What `run()` passes `password_peppers_from_env`: a lookup into the process
-/// environment (`impresspress_native::env_value`), here a fixed map, so no
+/// environment (`impresspress_native::env_text`), here a fixed map, so no
 /// test mutates the real one.
 fn process_env(vars: &[(&str, &str)]) -> impl Fn(&str) -> anyhow::Result<Option<String>> {
     let vars: HashMap<String, String> = vars
@@ -507,7 +507,7 @@ async fn a_peppered_hash_whose_key_is_gone_is_a_503_logged_as_a_config_fault() {
 /// malformed key is never echoed.
 #[test]
 fn a_malformed_pepper_fails_the_boot_naming_the_variable() {
-    for required in ["1", "yes", "TRUE"] {
+    for required in ["1", "yes", "TRUE", ""] {
         let err = password_peppers_from_env(process_env(&[
             (PASSWORD_PEPPER_KEY_VAR, KEY),
             (PASSWORD_PEPPER_REQUIRED_VAR, required),

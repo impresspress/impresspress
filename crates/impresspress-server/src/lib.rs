@@ -23,8 +23,9 @@ use impresspress_core::{
     crypto::JwtSecret,
 };
 use impresspress_native::{
-    collect_app_env_vars, env_value, init_tracing, load_dotenv, migration_lock::MigrationLock,
-    register_http_listener, register_observability_hooks, serve_until_shutdown, InfraConfig,
+    collect_app_env_vars, env_text, env_value, init_tracing, load_dotenv,
+    migration_lock::MigrationLock, register_http_listener, register_observability_hooks,
+    serve_until_shutdown, InfraConfig,
 };
 use impresspress_password::pepper::{self as password_pepper, PasswordPeppers};
 use wafer_core::interfaces::{
@@ -132,7 +133,7 @@ pub async fn run(
 
     // 4b. The password pepper, straight from the process environment into the
     // crypto service and nowhere else — see `password_peppers_from_env`.
-    let password_peppers = password_peppers_from_env(env_value)?;
+    let password_peppers = password_peppers_from_env(env_text)?;
 
     // 5. Construct the platform database service up front. Native seeds the
     //    variables / block_settings tables BEFORE the wafer exists because its
@@ -511,9 +512,10 @@ pub async fn build_native_runtime(
 }
 
 /// Read the password pepper from the process environment through `var`,
-/// which answers `None` for an unset variable; `run` passes [`env_value`]. A
-/// variable `var` cannot read fails the boot: it is never taken for "no
-/// pepper".
+/// which answers `None` for an unset variable; `run` passes [`env_text`],
+/// because `password_pepper::password_peppers` has its own rules for an empty
+/// one: a key is unset then, and the requirement is refused. A variable `var`
+/// cannot read fails the boot: it is never taken for "no pepper".
 ///
 /// The three `IMPRESSPRESS_PASSWORD_PEPPER_*` variables are infrastructure
 /// keys, and the process environment — or the `.env` file `load_dotenv` reads

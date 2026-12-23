@@ -53,8 +53,8 @@ site never sends it.
 - Set `IMPRESSPRESS_LISTEN` or `--port` to an address that is free, and let the
   service manager start a server that ended again (`Restart=on-failure` in a
   systemd unit, `--restart on-failure` with Docker).
-- An empty `IMPRESSPRESS_LISTEN` counts as not set: the address is the default
-  one, `0.0.0.0:8090`.
+- An empty `IMPRESSPRESS_LISTEN` counts as not set: the address is that of the
+  `.env` file, or the default one, `0.0.0.0:8090`.
 - Let `Start` fail only when the block is of no use without what it did not get.
 - In code, `Wafer::run_start_lifecycle()` returns a `Result`: on an error call
   `shutdown()`, and do not go on to `bind_all()`. `listen` of
@@ -154,9 +154,13 @@ body with another one than 204, 205 or 304.
 it creates `data/`, with the database and the storage folder in it. With that,
 how a native server reads its settings, keeps its database and is built:
 
-- A setting that is there but empty (`IMPRESSPRESS_DB_PATH=` in a `.env` file)
-  counts as not set, so it has its default. Before, most of them ended the
-  start.
+- A setting that is there but empty (`IMPRESSPRESS_DB_PATH=`) counts as not set.
+  When it is empty in the environment of the process, such as in a service file,
+  the line of the `.env` file applies, and without one the setting has its
+  default. Before, an empty variable kept the `.env` file from setting it, and
+  most empty settings ended the start.
+- `IMPRESSPRESS_PASSWORD_PEPPER_REQUIRED` is the exception. It has to be `true`
+  or `false`, and an empty one still ends the start.
 - A setting whose value is not UTF-8 text ends the start with an error that
   names the setting and does not show the value. What other programs keep in
   the environment does not matter.
@@ -166,9 +170,9 @@ how a native server reads its settings, keeps its database and is built:
   `IMPRESSPRESS_MODEL_CACHE_DIR` starts at the project's folder, and so do their
   defaults under `data/`. For `impresspress serve` that is the folder it is
   started in: its data stays where it is.
-- On Linux and macOS the database, and the `-wal` and `-shm` files SQLite keeps
-  beside it, have mode `0600`: only the user the server runs as, and root, can
-  open them. The next start gives an existing database this mode. Where it
+- On Linux and macOS the database and the files beside it (`-wal`, `-shm` and
+  `.migrate.lock`) have mode `0600`: only the user the server runs as, and root,
+  can open them. The next start gives an existing database this mode. Where it
   cannot, because the file belongs to another user or its disk has no
   permissions (FAT, exFAT), the server starts all the same, and a warning in its
   log names the file. On Windows they have the access rights of the folder they
@@ -186,6 +190,7 @@ reads it through the server.
 - has an app in Rust that gives `impresspress_server::run` another folder than
   the one the app is started in,
 - writes `file:` before the path of the database,
+- exports an empty variable to keep a line of the `.env` file from applying,
 - has another program read the database file itself, such as a backup,
 - finds the warning "other users of this machine can open this file of the
   database" in the server's log,
@@ -197,6 +202,7 @@ reads it through the server.
 
 - Move `data/` into the folder the app gives to `run`, or set absolute paths.
 - Leave `file:` out: `IMPRESSPRESS_DB_PATH=/srv/site/site.db`.
+- Take the line out of the `.env` file, or export the value you want.
 - Run that program as the server's user or as root.
 - Give the files to the server's user (`chown <user> data/impresspress.db*`), or
   keep the database on a disk with permissions. The site works without that,
@@ -204,8 +210,9 @@ reads it through the server.
 - Start `target/release-native/impresspress`. The one in `target/release/` is
   from an earlier build.
 - `InfraConfig::from_env` takes the project's folder. The other three return a
-  `Result`, and so does the reader that the last two take:
-  `impresspress_native::env_value` is the one for the process environment.
+  `Result`, and so does the reader that the last two take. For the process
+  environment that is `impresspress_native::env_value`, and for
+  `password_peppers_from_env` it is `env_text`, which keeps an empty value.
 
 ### Workers: the token secret is required
 

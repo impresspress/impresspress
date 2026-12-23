@@ -23,7 +23,8 @@
 //! - **SQLite**: an exclusive `flock` on [`sqlite_lock_path`], a file next to
 //!   the database. The kernel releases it when the file is closed — at the
 //!   latest when the process exits, however it exits. Nothing can take it
-//!   from a live holder.
+//!   from a live holder. On Unix the file has the mode of the database,
+//!   because whoever can open it can hold the lock.
 //! - **PostgreSQL**: a session-level `pg_advisory_lock` on a connection of
 //!   the lock's own. The server releases it when that session ends. The
 //!   session can end under a live holder (a dropped connection, an operator
@@ -31,12 +32,18 @@
 //!   a failed ping through [`MigrationLock::lost`]; the boot that holds the
 //!   lock then stops, because another process may already hold it.
 
-use std::{fs::File, path::PathBuf, time::Duration};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{anyhow, Context, Result};
 use tokio::sync::watch;
 
-use crate::InfraConfig;
+#[cfg(unix)]
+use crate::database::{give_mode, mode_of, set_mode};
+use crate::{database::open_or_create, InfraConfig};
 
 /// How often the PostgreSQL holder pings its session.
 pub const HEARTBEAT: Duration = Duration::from_secs(5);
@@ -71,7 +78,10 @@ impl MigrationLock {
         match infra.db_type {
             wafer_sql_utils::Backend::Postgres => acquire_postgres(infra.db_url.as_deref()).await,
             wafer_sql_utils::Backend::Sqlite => {
-                Self::acquire_file(sqlite_lock_path(&infra.db_path)).await
+                let lock = sqlite_lock_path(&infra.db_path);
+                #[cfg(unix)]
+                prepare_lock_file(&lock, Path::new(&infra.db_path), set_mode)?;
+                Self::acquire_file(lock).await
             }
         }
     }
@@ -79,12 +89,7 @@ impl MigrationLock {
     /// Wait until this process holds an exclusive lock on the file at `path`,
     /// creating it if it does not exist.
     pub async fn acquire_file(path: PathBuf) -> Result<Self> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("open the migration lock file {}", path.display()))?;
+        let file = open_lock_file(&path)?;
         let file = match file.try_lock() {
             Ok(()) => file,
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -138,6 +143,38 @@ impl MigrationLock {
         }
         Ok(())
     }
+}
+
+/// Open the lock file at `path`, creating it if it does not exist.
+fn open_lock_file(path: &Path) -> Result<File> {
+    open_or_create(path).with_context(|| format!("open the migration lock file {}", path.display()))
+}
+
+/// Make sure that the lock file `lock` of the database in the file `database`
+/// is there, with the mode of the database, or with `0600` while there is
+/// none. `set_mode` gives a file a mode; when it cannot, the log says so
+/// ([`give_mode`]).
+#[cfg(unix)]
+fn prepare_lock_file(
+    lock: &Path,
+    database: &Path,
+    set_mode: impl Fn(&Path, u32) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Not `mode_of`: the database can be behind a link.
+    let mode = match std::fs::metadata(database) {
+        Ok(database) => database.permissions().mode() & 0o777,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o600,
+        Err(e) => {
+            return Err(e).with_context(|| format!("find the database file {}", database.display()))
+        }
+    };
+    if mode_of(lock)?.is_none() {
+        open_lock_file(lock)?;
+    }
+    give_mode(lock, mode, set_mode)?;
+    Ok(())
 }
 
 #[cfg(feature = "postgres")]
@@ -240,6 +277,45 @@ pub mod postgres {
                 lost.send_replace(true);
                 return;
             }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use impresspress_core::test_support::CapturedEvents;
+
+    use super::*;
+
+    /// A lock file that others can open and whose mode stays as it is stops no
+    /// start: the log names it. One that they can open no further than the
+    /// database is not worth a second warning.
+    #[test]
+    fn a_lock_file_whose_mode_cannot_be_changed_is_a_warning() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let database = dir.path().join("site.db");
+        let lock = dir.path().join("site.db.migrate.lock");
+        for file in [&database, &lock] {
+            std::fs::write(file, "").expect("create a file");
+        }
+        set_mode(&lock, 0o644).expect("open it to others");
+
+        for (database_mode, warned) in [(0o600, vec![lock.display().to_string()]), (0o644, vec![])]
+        {
+            set_mode(&database, database_mode).expect("set the database's mode");
+            let log = CapturedEvents::install();
+            prepare_lock_file(&lock, &database, |_, _| {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            })
+            .expect("the start goes on");
+            let files: Vec<String> = log
+                .events()
+                .into_iter()
+                .filter(|event| event.level == tracing::Level::WARN)
+                .map(|event| event.fields["file"].clone())
+                .collect();
+            assert_eq!(files, warned, "beside a database of mode {database_mode:o}");
+            assert_eq!(mode_of(&lock).expect("find the lock file"), Some(0o644));
         }
     }
 }

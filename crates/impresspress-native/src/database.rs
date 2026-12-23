@@ -109,8 +109,10 @@ fn prepare_database_file(path: &Path) -> Result<()> {
         // the locks its other handles hold on it, SQLite's included.
         Ok(found) if found.is_file() => {}
         Ok(_) => bail!("the database's path {} is not a file", path.display()),
-        Err(e) if e.kind() == ErrorKind::NotFound => create_database_file(path)
-            .with_context(|| format!("create the database file {}", path.display()))?,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            open_or_create(path)
+                .with_context(|| format!("create the database file {}", path.display()))?;
+        }
         Err(e) => {
             return Err(e).with_context(|| format!("find the database file {}", path.display()))
         }
@@ -120,22 +122,19 @@ fn prepare_database_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn create_database_file(path: &Path) -> std::io::Result<()> {
+/// Open the file `path` for writing, and create it when it is not there: on
+/// Unix with mode `0600`.
+pub(crate) fn open_or_create(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     // Not `create_new`: the path can be a link to a file that is not there yet.
     options.create(true).truncate(false).write(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?;
-    Ok(())
+    options.open(path)
 }
 
 /// Take away the access that other users have to the database file `path` and
-/// to its side files, with `set_mode`, which gives a file a mode.
-///
-/// A file can keep its mode: one that belongs to another user, and any file on
-/// a disk without permissions (FAT, exFAT). The server works with such a
-/// database, so this is a warning and not an error.
+/// to its side files, with `set_mode` ([`give_mode`]).
 #[cfg(unix)]
 fn close_to_others(
     path: &Path,
@@ -149,20 +148,11 @@ fn close_to_others(
         let mut file = database.clone().into_os_string();
         file.push(end);
         let file = std::path::PathBuf::from(file);
-        let Some(mode) = mode_open_to_others(&file)? else {
+        // The side files come and go with the servers that open the database.
+        let Some(mode) = mode_of(&file)? else {
             continue;
         };
-        let refusal = set_mode(&file, mode & 0o700).err();
-        // The mode it has now is what counts: a disk without permissions can
-        // take the call and change nothing.
-        if mode_open_to_others(&file)?.is_some() {
-            tracing::warn!(
-                file = %file.display(),
-                error = refusal.map(|e| e.to_string()),
-                "other users of this machine can open this file of the database, and its mode \
-                 cannot be changed: give the file to the user the server runs as, or keep the \
-                 database on a disk with permissions"
-            );
+        if !give_mode(&file, mode & 0o700, &set_mode)? {
             // One warning is enough. And the side files of a database that stays
             // open stay as they are: whoever shares it needs them too.
             break;
@@ -171,24 +161,53 @@ fn close_to_others(
     Ok(())
 }
 
-/// The mode of `file`, when that lets other users open it.
+/// Give `file`, one of the files of a database, the mode `mode` with
+/// `set_mode`. The answer is whether other users have no more access to it
+/// than that.
+///
+/// A file can keep its mode: one that belongs to another user, and any file on
+/// a disk without permissions (FAT, exFAT). The server works with such a file,
+/// so this is a warning and not an error.
 #[cfg(unix)]
-fn mode_open_to_others(file: &Path) -> Result<Option<u32>> {
+pub(crate) fn give_mode(
+    file: &Path,
+    mode: u32,
+    set_mode: impl Fn(&Path, u32) -> std::io::Result<()>,
+) -> Result<bool> {
+    let now = mode_of(file)?;
+    if now.is_none() || now == Some(mode) {
+        return Ok(true);
+    }
+    let refusal = set_mode(file, mode).err();
+    // The mode it has now is what counts: a disk without permissions can take
+    // the call and change nothing.
+    if mode_of(file)?.is_none_or(|now| now & 0o077 & !mode == 0) {
+        return Ok(true);
+    }
+    tracing::warn!(
+        file = %file.display(),
+        error = refusal.map(|e| e.to_string()),
+        "other users of this machine can open this file of the database, and its mode \
+         cannot be changed: give the file to the user the server runs as, or keep the \
+         database on a disk with permissions"
+    );
+    Ok(false)
+}
+
+/// The mode of `file`, or `None` when there is no such file. A link is none.
+#[cfg(unix)]
+pub(crate) fn mode_of(file: &Path) -> Result<Option<u32>> {
     use std::os::unix::fs::PermissionsExt;
 
     match std::fs::symlink_metadata(file) {
-        Ok(found) => {
-            let mode = found.permissions().mode();
-            Ok((found.is_file() && mode & 0o077 != 0).then_some(mode))
-        }
-        // The side files come and go with the servers that open the database.
+        Ok(found) => Ok(found.is_file().then(|| found.permissions().mode() & 0o777)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("find {}", file.display())),
     }
 }
 
 #[cfg(unix)]
-fn set_mode(file: &Path, mode: u32) -> std::io::Result<()> {
+pub(crate) fn set_mode(file: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode))
