@@ -698,6 +698,9 @@ in impresspress.toml.\n\n"
 ///   returns a `[vars]` entry of the same name as well) creates the first
 ///   admin from them, so the pair is an admin login and goes in as Worker
 ///   secrets.
+/// - The bootstrap token, which a consumer may forward instead: whoever has it
+///   creates the first admin at `/b/auth/bootstrap`, with a password of their
+///   own.
 /// - The token secret, which signs every session, and the deploy token, which
 ///   the `/_deploy/` endpoints ask for: `impresspress deploy` sets both as
 ///   Worker secrets and `impresspress serve` makes both for each session, so no
@@ -707,7 +710,9 @@ in impresspress.toml.\n\n"
 fn refuse_secrets_in_vars(value: &toml::Value, cfg: &CloudflareConfig) -> Result<()> {
     use impresspress_core::{
         blocks::auth::{
-            config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
+            config::{
+                BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY,
+            },
             JWT_SECRET_KEY,
         },
         config_vars::DEPLOY_TOKEN_KEY,
@@ -753,13 +758,20 @@ fn refuse_secrets_in_vars(value: &toml::Value, cfg: &CloudflareConfig) -> Result
                  impresspress.toml."
             );
         }
-        for var in [BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY] {
+        let a_login = "together with its pair it is a login to the first admin account";
+        for (var, why) in [
+            (BOOTSTRAP_ADMIN_EMAIL_KEY, a_login),
+            (BOOTSTRAP_ADMIN_PASSWORD_KEY, a_login),
+            (
+                BOOTSTRAP_ADMIN_TOKEN_KEY,
+                "whoever reads it can create the first admin account",
+            ),
+        ] {
             if vars.contains_key(var) {
                 anyhow::bail!(
                     "{var} is set under {table} in the wrangler overrides, where it is plain \
-                     text (in the file and in the Cloudflare dashboard), and together with its \
-                     pair it is a login to the first admin account. Remove it and set it with \
-                     `wrangler secret put {var} --name {worker_name}`.",
+                     text (in the file and in the Cloudflare dashboard), and {why}. Remove it \
+                     and set it with `wrangler secret put {var} --name {worker_name}`.",
                     worker_name = cfg.worker_name,
                 );
             }

@@ -1071,6 +1071,52 @@ async fn an_env_export_the_seeder_refuses_does_not_reach_a_blocks_init() {
     );
 }
 
+/// A bootstrap token that is too short creates nobody, so it stops a site that
+/// has no account yet, and the last line names the setting.
+///
+/// The seeder keeps such a value out of the variables table, and the start
+/// reads it all the same: with no stored row, `config.get` answers from the
+/// process environment. Only a server's own process has that, so this runs
+/// the binary.
+#[tokio::test]
+async fn a_bootstrap_token_that_is_too_short_stops_a_new_site() {
+    use impresspress_core::{
+        blocks::auth::config::{BOOTSTRAP_ADMIN_TOKEN_KEY, BOOTSTRAP_ADMIN_TOKEN_MIN_LEN},
+        test_support::bootstrap_token,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let token = bootstrap_token("short");
+    let short = &token[1..];
+    let server = tokio::process::Command::new(env!("CARGO_BIN_EXE_impresspress"))
+        .current_dir(tmp.path())
+        .env("IMPRESSPRESS_LISTEN", "127.0.0.1:0")
+        .env("IMPRESSPRESS_DB_PATH", tmp.path().join("site.sqlite3"))
+        .env("IMPRESSPRESS_STORAGE_ROOT", tmp.path().join("storage"))
+        .env(BOOTSTRAP_ADMIN_TOKEN_KEY, short)
+        .kill_on_drop(true)
+        .output();
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(60), server)
+        .await
+        .expect("the server stops by itself")
+        .expect("run the server");
+
+    let log = String::from_utf8_lossy(&stopped.stdout);
+    let error = String::from_utf8_lossy(&stopped.stderr);
+    assert_eq!(stopped.status.code(), Some(1), "{log}{error}");
+    assert!(
+        error.contains(&format!(
+            "{BOOTSTRAP_ADMIN_TOKEN_KEY} must be at least {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} \
+             characters long"
+        )),
+        "{error}"
+    );
+    assert!(
+        !log.contains(short) && !error.contains(short),
+        "never the token itself: {log}{error}"
+    );
+}
+
 /// The test discovery documents are built from the build's block manifest
 /// (`impresspress_core::test_support::real_block_infos`, which is
 /// `blocks::all_block_infos()` plus the dev sandbox where its feature is on),

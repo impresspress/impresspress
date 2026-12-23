@@ -24,7 +24,7 @@ Open <http://127.0.0.1:8090/b/auth/login> and sign in with `admin@example.com` a
 
 The folder you start from is the project, and it can be new and empty: the server creates `data/` in it, with the database `data/impresspress.db` and the stored files in `data/storage/`. `IMPRESSPRESS_DB_PATH` and `IMPRESSPRESS_STORAGE_ROOT` put them somewhere else; a relative path starts at the project's folder. On Linux and macOS only the user the server runs as can open the database and the files it stores, as long as their disk has permissions (FAT and exFAT have none).
 
-The email and password are read only on the first start, while there are no accounts: they create the admin, and are ignored after that. Set the email without the password (or a `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN`) and that first start refuses to run.
+The email and password are read while the site has no administrator: a start creates the admin from them, always as a new account, and ignores them once there is one. Instead of the two you can set `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN` to a random value of at least 32 characters and redeem it at `/b/auth/bootstrap` within 24 hours, choosing the email and password there. With only the email set, a site without any account refuses to start.
 
 The same variables can live in a `.env` file in the directory you start from (or the file `IMPRESSPRESS_ENV_FILE` names); a variable already exported wins. An empty one (`IMPRESSPRESS_LISTEN=`) counts as not set and has its default, here `0.0.0.0:8090`. `serve --port` replaces the port of `IMPRESSPRESS_LISTEN` and keeps its host.
 

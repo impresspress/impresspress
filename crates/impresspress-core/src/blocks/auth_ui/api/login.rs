@@ -266,7 +266,7 @@ mod tests {
         collect_or_panic(out).await;
     }
 
-    /// Provision the first admin the way Init does on an empty users table.
+    /// Provision the first admin the way Init does.
     async fn provision_admin(ctx: &TestContext, email: &str, password: &str) {
         bootstrap::bootstrap_with_email_password(ctx, email, password)
             .await

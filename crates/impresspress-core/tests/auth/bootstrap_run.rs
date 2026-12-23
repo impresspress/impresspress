@@ -1,17 +1,22 @@
 //! `bootstrap::run` — covers email+password, token, email-only,
-//! empty-config, and already-seeded paths.
+//! empty-config, and that an administrator ends it while an ordinary account
+//! does not.
 
 use impresspress_core::{
     blocks::auth::{
         bootstrap,
-        config::AuthConfig,
+        config::{
+            AuthConfig, BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY,
+            BOOTSTRAP_ADMIN_TOKEN_KEY,
+        },
         migrations,
         repo::{bootstrap_tokens, local_credentials, users},
-        service::hash_token,
+        service::{hash_token, AuthServiceImpl},
     },
-    test_support::seed_user,
+    test_support::{bootstrap_token, seed_user},
     util::RecordExt as _,
 };
+use wafer_core::interfaces::auth::service::AuthService as _;
 
 use crate::common::auth_fixture;
 
@@ -35,8 +40,14 @@ fn cfg_email_pw(email: &str, pw: &str) -> AuthConfig {
     ])
 }
 
-fn cfg_token(token: &str) -> AuthConfig {
-    AuthConfig::from_env_for_test(&[("WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN", token)])
+/// The token named `name` as the site's token setting ([`bootstrap_token`]).
+fn cfg_token(name: &str) -> AuthConfig {
+    AuthConfig::from_env_for_test(&[(BOOTSTRAP_ADMIN_TOKEN_KEY, &bootstrap_token(name))])
+}
+
+/// The hash a token named `name` is stored under.
+fn token_hash(name: &str) -> Vec<u8> {
+    hash_token(&bootstrap_token(name))
 }
 
 fn cfg_email_only(email: &str) -> AuthConfig {
@@ -115,15 +126,15 @@ async fn email_only_on_an_empty_table_is_refused() {
     );
 }
 
-/// The same email-only configuration on a table that already has an
-/// account is a no-op, like every other configuration there: the email is
-/// spent, and a later settings edit cannot fail a running site's boot.
+/// The same email-only configuration on a site that has its administrator
+/// is a no-op, like every other configuration there: the email is spent, and
+/// a later settings edit cannot fail a running site's boot.
 #[tokio::test]
 async fn email_only_after_provisioning_is_a_noop() {
     let ctx = auth_fixture(impresspress_core::blocks::auth::AUTH_BLOCK_ID).await;
     migrations::apply(&ctx).await.expect("migrations");
     seed_user("existing@x.io")
-        .display_name("E")
+        .role(users::InitialRole::Admin)
         .insert(&ctx)
         .await;
 
@@ -152,7 +163,7 @@ async fn token_path_inserts_bootstrap_token_row() {
 
     // The bootstrap_tokens row uses sha256(raw) as PK; is_valid checks
     // existence + unexpired.
-    let valid = bootstrap_tokens::is_valid(&ctx, &hash_token("secret-token"))
+    let valid = bootstrap_tokens::is_valid(&ctx, &token_hash("secret-token"))
         .await
         .expect("is_valid");
     assert!(valid, "bootstrap token row must be installed and unexpired");
@@ -185,8 +196,8 @@ fn iso(at: chrono::DateTime<chrono::Utc>) -> String {
     at.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-/// **The token step runs on every `Init` while no account exists, and only
-/// the first one installs anything.** Every runtime build runs `Init` (each
+/// **The token step runs on every `Init` while no administrator exists, and
+/// only the first one installs anything.** Every runtime build runs `Init` (each
 /// native start, each Cloudflare isolate and prepared plan), so the second
 /// one meeting the first one's row is the ordinary case. It used to insert
 /// the same `token_hash` again, fail the UNIQUE constraint and fail `Init`.
@@ -208,7 +219,7 @@ async fn the_token_step_installs_once_however_often_init_runs() {
         "later Inits leave the first one's row as it is"
     );
     assert!(
-        bootstrap_tokens::is_valid(&ctx, &hash_token("secret-token"))
+        bootstrap_tokens::is_valid(&ctx, &token_hash("secret-token"))
             .await
             .expect("is_valid")
     );
@@ -225,7 +236,7 @@ async fn a_later_init_keeps_the_first_install_s_expiry() {
     migrations::apply(&ctx).await.expect("migrations");
     let expires = iso(chrono::Utc::now() + chrono::Duration::hours(1));
     assert!(
-        bootstrap_tokens::insert_if_absent(&ctx, &hash_token("secret-token"), &expires)
+        bootstrap_tokens::insert_if_absent(&ctx, &token_hash("secret-token"), &expires)
             .await
             .expect("the first install")
     );
@@ -248,7 +259,7 @@ async fn an_expired_token_is_not_revived_by_a_later_init() {
     migrations::apply(&ctx).await.expect("migrations");
     let expired = iso(chrono::Utc::now() - chrono::Duration::hours(1));
     assert!(
-        bootstrap_tokens::insert_if_absent(&ctx, &hash_token("secret-token"), &expired)
+        bootstrap_tokens::insert_if_absent(&ctx, &token_hash("secret-token"), &expired)
             .await
             .expect("the first install")
     );
@@ -259,7 +270,7 @@ async fn an_expired_token_is_not_revived_by_a_later_init() {
 
     assert_eq!(token_rows(&ctx).await[0].1, expired);
     assert!(
-        !bootstrap_tokens::is_valid(&ctx, &hash_token("secret-token"))
+        !bootstrap_tokens::is_valid(&ctx, &token_hash("secret-token"))
             .await
             .expect("is_valid")
     );
@@ -273,14 +284,14 @@ async fn an_expired_token_is_not_revived_by_a_later_init() {
         "a different token gets its own row"
     );
     assert!(
-        bootstrap_tokens::is_valid(&ctx, &hash_token("the-next-token"))
+        bootstrap_tokens::is_valid(&ctx, &token_hash("the-next-token"))
             .await
             .expect("is_valid")
     );
 }
 
-/// **A redeemed token is not installed again.** Redemption spends the row
-/// and creates the admin; from then on `Init` finds an account and does
+/// **A redeemed token is not installed again.** Redemption takes the row
+/// and creates the admin; from then on `Init` finds an administrator and does
 /// nothing, so the token still in the config cannot come back.
 #[tokio::test]
 async fn a_redeemed_token_is_not_installed_again() {
@@ -289,15 +300,12 @@ async fn a_redeemed_token_is_not_installed_again() {
     let cfg = cfg_token("secret-token");
     bootstrap::run(&ctx, &cfg).await.expect("the first Init");
 
-    // What `POST /b/auth/api/bootstrap` does: spend the token, then create
+    // What `POST /b/auth/api/bootstrap` does: take the tokens, then create
     // the admin.
-    assert!(
-        bootstrap_tokens::take_valid_by_hash(&ctx, &hash_token("secret-token"))
-            .await
-            .expect("take")
-    );
+    let taken = bootstrap_tokens::take_all_live(&ctx).await.expect("take");
+    assert_eq!(taken.len(), 1);
     seed_user("root@x.io")
-        .display_name("Admin")
+        .role(users::InitialRole::Admin)
         .insert(&ctx)
         .await;
 
@@ -342,28 +350,64 @@ async fn no_config_is_noop() {
     assert_eq!(users::count(&ctx).await.expect("count"), 0);
 }
 
+/// The first administrator is set up while there is none: an account that
+/// signed up before does not change that, whichever credential is configured.
 #[tokio::test]
-async fn skipped_when_users_already_exist() {
-    let ctx = auth_fixture(impresspress_core::blocks::auth::AUTH_BLOCK_ID).await;
+async fn an_ordinary_account_does_not_end_the_bootstrap() {
+    let mut ctx = auth_fixture(impresspress_core::blocks::auth::AUTH_BLOCK_ID).await;
     migrations::apply(&ctx).await.expect("migrations");
+    let user = seed_user("existing@x.io").insert(&ctx).await;
 
-    seed_user("existing@x.io")
-        .display_name("E")
-        .insert(&ctx)
-        .await;
-
-    bootstrap::run(&ctx, &cfg_email_pw("new@x.io", "pw"))
-        .await
-        .expect("bootstrap run");
-
+    ctx.set_config(BOOTSTRAP_ADMIN_TOKEN_KEY, &bootstrap_token("secret-token"));
+    AuthServiceImpl.init(&ctx).await.expect("Init with a token");
     assert!(
-        users::find_by_email(&ctx, "new@x.io")
+        bootstrap_tokens::is_valid(&ctx, &token_hash("secret-token"))
             .await
-            .expect("lookup")
-            .is_none(),
-        "must not create new admin when table non-empty"
+            .expect("is_valid"),
+        "the token is installed"
     );
-    assert_eq!(users::count(&ctx).await.expect("count"), 1);
+
+    ctx.set_config(BOOTSTRAP_ADMIN_EMAIL_KEY, "root@x.io");
+    ctx.set_config(BOOTSTRAP_ADMIN_PASSWORD_KEY, "correct-horse-battery");
+    AuthServiceImpl
+        .init(&ctx)
+        .await
+        .expect("Init with an email and a password");
+    let root = users::find_by_email(&ctx, "root@x.io")
+        .await
+        .expect("lookup")
+        .expect("the administrator");
+    assert_eq!(roles_of(&ctx, &root.id).await, ["admin"]);
+    assert_eq!(roles_of(&ctx, &user.id).await, ["user"]);
+}
+
+/// Once there is an administrator, neither credential does anything: no
+/// second account, and no token to redeem.
+#[tokio::test]
+async fn an_administrator_ends_it() {
+    let token = bootstrap_token("secret-token");
+    for credential in [
+        &[
+            (BOOTSTRAP_ADMIN_EMAIL_KEY, "new@x.io"),
+            (BOOTSTRAP_ADMIN_PASSWORD_KEY, "correct-horse-battery"),
+        ][..],
+        &[(BOOTSTRAP_ADMIN_TOKEN_KEY, token.as_str())][..],
+    ] {
+        let mut ctx = auth_fixture(impresspress_core::blocks::auth::AUTH_BLOCK_ID).await;
+        migrations::apply(&ctx).await.expect("migrations");
+        seed_user("root@x.io")
+            .role(users::InitialRole::Admin)
+            .insert(&ctx)
+            .await;
+        for (key, value) in credential {
+            ctx.set_config(key, value);
+        }
+
+        AuthServiceImpl.init(&ctx).await.expect("Init");
+
+        assert_eq!(users::count(&ctx).await.expect("count"), 1);
+        assert_eq!(token_rows(&ctx).await, []);
+    }
 }
 
 /// Spec 2.2.1: the eleven-column map `bootstrap_with_email_password` used to
