@@ -1,13 +1,18 @@
 //! POST /b/auth/api/bootstrap — bootstrap admin token redemption.
 //!
-//! The first-boot bootstrap flow can install a sha256(token) row into
-//! `wafer_run__auth__bootstrap_tokens` (24h expiry) instead of creating an
-//! admin user directly — see [`crate::blocks::auth::bootstrap`]. This
-//! handler is the redemption side: holder posts the raw token + chosen
-//! email/password, we check the token row, hash the password, consume the
-//! token row, create the admin user through the same write the env-var
-//! bootstrap uses, and mint a session cookie identical to the one
-//! [`super::login`] would issue.
+//! While a site has no administrator, auth's `Init` can install a
+//! sha256(token) row into `wafer_run__auth__bootstrap_tokens` (24h expiry)
+//! instead of creating an admin user directly — see
+//! [`crate::blocks::auth::bootstrap`]. This handler is the redemption side:
+//! holder posts the raw token + chosen email/password, we check the token
+//! row, check that the site still has no administrator and that the address
+//! is free, hash the password, take every live token, create the admin user
+//! through the same write the env-var bootstrap uses, and mint a session
+//! cookie identical to the one [`super::login`] would issue.
+//!
+//! The token names no account and grants nothing but this one redemption: a
+//! redemption that creates nobody leaves every token redeemable for as long
+//! as it was, and one that creates the administrator ends them all.
 //!
 //! Request body is `application/x-www-form-urlencoded` (the GET page
 //! submits a plain HTML form — no JS).
@@ -19,17 +24,22 @@ use crate::{
         auth::{
             bootstrap, hash_new_password,
             helpers::{issue_tokens_and_cookie, Rotation, SessionLifetime, TokenGrant},
-            repo::{bootstrap_tokens, users},
+            repo::{
+                bootstrap_tokens::{self, LiveToken},
+                users,
+            },
             service::hash_token,
         },
         auth_ui::redirect::{configured_admin_default, default_post_login_redirect},
-        crud,
+        crud::{self, TakenKey},
         errors::error_response,
     },
     http::{
-        err_bad_request, err_forbidden, err_internal_no_cause, err_unauthorized, ResponseBuilder,
+        err_bad_request, err_conflict, err_forbidden, err_internal_no_cause, err_unauthorized,
+        ResponseBuilder,
     },
-    util::parse_form_body,
+    platform_state::user_roles,
+    util::{hex_encode, parse_form_body},
 };
 
 pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> OutputStream {
@@ -93,16 +103,32 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
         Err(r) => return r,
     };
 
-    // 1. Refuse an unknown or expired token before the password is hashed,
-    //    so a caller without one cannot spend the crypto service's work.
-    //    This read decides nothing on its own: step 3 is the atomic consume.
+    // 1. Refuse an unknown or expired token before anything else is looked
+    //    up or computed: a caller without one gets this answer whatever
+    //    accounts the site has, and cannot spend the crypto service's work.
+    //    This read decides nothing on its own: step 4 is the atomic take.
     match bootstrap_tokens::is_valid(ctx, &token_hash).await {
         Ok(true) => {}
         Ok(false) => return err_unauthorized("invalid or expired bootstrap token"),
         Err(e) => return crud::db_error_internal(e, "bootstrap_tokens lookup"),
     }
 
-    // 2. Hash the password while the token is still unspent: a crypto
+    // 2. A token creates the first administrator, and always as a new
+    //    account. Neither refusal touches the token: its holder may choose
+    //    another address.
+    match user_roles::admin_exists(ctx).await {
+        Ok(false) => {}
+        Ok(true) => return err_conflict("this site already has an administrator"),
+        Err(e) => return crud::db_error_internal(e, "bootstrap: administrator lookup"),
+    }
+    let taken = TakenKey::new("user", "email address", &email);
+    match users::find_by_email(ctx, &email).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return taken.conflict(),
+        Err(e) => return crud::db_error_internal(e, "bootstrap: address lookup"),
+    }
+
+    // 3. Hash the password while the token is still unspent: a crypto
     //    service that cannot be reached is a 503 the holder can retry with
     //    the same token.
     let password_hash = match hash_new_password(ctx, &password).await {
@@ -110,31 +136,36 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
         Err(response) => return response,
     };
 
-    // 3. Atomically validate AND consume the token in a single
-    //    `DELETE ... RETURNING` round trip (`take_valid_by_hash`), *before*
-    //    creating the admin account. Two concurrent requests presenting the
-    //    same raw token can both pass step 1, but the read and the delete
-    //    here are one SQL statement, so the database serializes the two
-    //    attempts — only one caller can ever observe `true` here, so only
-    //    one can proceed past this point.
-    match bootstrap_tokens::take_valid_by_hash(ctx, &token_hash).await {
-        Ok(true) => {}
-        Ok(false) => return err_unauthorized("invalid or expired bootstrap token"),
-        Err(e) => return crud::db_error_internal(e, "bootstrap_tokens lookup"),
+    // 4. Take every live token in a single `DELETE ... RETURNING` round trip
+    //    (`take_all_live`), *before* creating the admin account. Two requests
+    //    at once, with the same raw token or with different ones, can both
+    //    pass steps 1 and 2, but the read and the delete here are one SQL
+    //    statement, so the database serializes the two attempts: only one
+    //    caller finds its own token among the rows, and only that one
+    //    proceeds past this point.
+    let tokens = match bootstrap_tokens::take_all_live(ctx).await {
+        Ok(tokens) => tokens,
+        Err(e) => return crud::db_error_internal(e, "bootstrap_tokens take"),
+    };
+    let own_hash = hex_encode(&token_hash);
+    if !tokens.iter().any(|token| token.token_hash == own_hash) {
+        put_back(ctx, &tokens).await;
+        return err_unauthorized("invalid or expired bootstrap token");
     }
 
-    // 4. Create the admin user through the same write bootstrap-on-init
+    // 5. Create the admin user through the same write bootstrap-on-init
     //    uses, which keeps the legacy companion columns (`name`, `disabled`,
     //    `deleted_at`), the local_credentials row and the address proof
-    //    (`proof::BOOTSTRAP`) consistent with the env-var path. The token is
-    //    already consumed (step 3), so a failure here just means the caller
-    //    needs a fresh token from an operator — it can't reopen the
-    //    single-use race.
+    //    (`proof::BOOTSTRAP`) consistent with the env-var path. When it
+    //    creates nobody, the tokens go back as they were and the holder can
+    //    redeem again; `AlreadyExists` is an account that took the address
+    //    since step 2.
     if let Err(e) = bootstrap::create_admin(ctx, &email, &password_hash).await {
-        return crud::db_error_internal(e, "create admin");
+        put_back(ctx, &tokens).await;
+        return crud::taken_key_or_db_error(e, taken, "create admin");
     }
 
-    // 5. Look up the just-created user so we have its id for session minting.
+    // 6. Look up the just-created user so we have its id for session minting.
     let user = match users::find_by_email(ctx, &email).await {
         Ok(Some(u)) => u,
         Ok(None) => {
@@ -145,9 +176,9 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
         Err(e) => return crud::db_error_internal(e, "users::find_by_email after bootstrap"),
     };
 
-    // 6. Mint a session — same shared token-issuance tail as login/signup,
+    // 7. Mint a session — same shared token-issuance tail as login/signup,
     //    for the roles the account holds and the `auth_version` of the row
-    //    step 5 read (see `TokenGrant`).
+    //    step 6 read (see `TokenGrant`).
     let grant = match TokenGrant::resolve(ctx, &user).await {
         Ok(grant) => grant,
         Err(e) => return crud::db_error_internal(e, "Failed to resolve user roles"),
@@ -168,7 +199,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
         Err(r) => return r,
     };
 
-    // 7. Set the auth cookie + redirect to a real post-login destination. The
+    // 8. Set the auth cookie + redirect to a real post-login destination. The
     //    form is a plain HTML POST (no JS), so a 302 with Set-Cookie is the
     //    right completion signal. Honor WAFER_RUN_SHARED__POST_LOGIN_REDIRECT
     //    (validated) like login/oauth, defaulting to the admin home — the old
@@ -177,7 +208,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
         Ok(admin_default) => admin_default,
         Err(e) => return crud::db_error_internal(e, "Could not read the post-login redirect"),
     };
-    // Bootstrap redemption always creates the admin account (step 4 above),
+    // Bootstrap redemption always creates the admin account (step 5 above),
     // so `is_admin` is always `true` here — routed through the same
     // single-sourced rule as login/OAuth (`redirect::default_post_login_redirect`)
     // for consistency, not because the outcome differs.
@@ -189,11 +220,31 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
         .empty()
 }
 
+/// Put back the `tokens` a redemption took when it created nobody. Should
+/// that fail as well, the answer is still what the redemption failed with, and
+/// the log says how to get a token again.
+async fn put_back(ctx: &dyn Context, tokens: &[LiveToken]) {
+    if let Err(e) = bootstrap_tokens::put_back(ctx, tokens).await {
+        tracing::error!(
+            error = %e,
+            "auth: a failed bootstrap redemption could not put the tokens back; the next start \
+             installs the configured one again"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
 
     use super::*;
-    use crate::test_support::TestContext;
+    use crate::{
+        blocks::auth::repo::test_faults::{drop_trigger, fail_inserts_into},
+        db_read::{self, Bound},
+        platform_state::user_roles,
+        test_support::{bootstrap_token, seed_user, RendezvousDbOpContext, TestContext},
+        util::RecordExt as _,
+    };
 
     /// Register a real crypto block on the test context — bootstrap admin
     /// creation goes through `crypto::hash` for the password, and session
@@ -220,20 +271,251 @@ mod tests {
         format!("csrf_token={token}")
     }
 
+    /// `hours` from now, as a token's expiry is stored.
+    fn in_hours(hours: i64) -> String {
+        (chrono::Utc::now() + chrono::Duration::hours(hours))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    }
+
+    /// Install a token named after `name` for 24 hours, as `Init` does, and
+    /// answer the token and its hash.
+    async fn install_token(ctx: &TestContext, name: &str) -> (String, Vec<u8>) {
+        let raw = bootstrap_token(name);
+        let hash = hash_token(&raw);
+        bootstrap_tokens::insert_if_absent(ctx, &hash, &in_hours(24))
+            .await
+            .unwrap();
+        (raw, hash)
+    }
+
+    /// A site with its database in a file, as a native server has it: reads
+    /// run on connections of their own, beside the one that writes.
+    async fn site_on_disk() -> TestContext {
+        let mut ctx = TestContext::with_auth_on_disk().await;
+        ctx.register_block(
+            "wafer-run/crypto",
+            Arc::new(wafer_core::service_blocks::crypto::CryptoBlock::new(
+                Arc::new(crate::test_support::real_crypto_service()),
+            )),
+        );
+        ctx.running_as(crate::blocks::auth_ui::AUTH_UI_BLOCK_ID)
+    }
+
+    /// Redeem `raw` for an administrator at `email`, and answer the status
+    /// and the body.
+    async fn redeem(ctx: &dyn Context, csrf: &str, raw: &str, email: &str) -> (u16, String) {
+        let form = format!("token={raw}&email={email}&password=test1234&{csrf}");
+        let out = handle(
+            ctx,
+            &bootstrap_msg(),
+            InputStream::from_bytes(form.into_bytes()),
+        )
+        .await;
+        let response = wafer_block::http_codec::collect_http_response(out).await;
+        let body = String::from_utf8(response.body).expect("UTF-8 body");
+        (response.status, body)
+    }
+
+    /// Create an account through the sign-up route's handler.
+    async fn sign_up(ctx: &TestContext, email: &str) {
+        let (limiter, msg) = crate::blocks::auth_ui::api::test_mail_request();
+        let body = serde_json::json!({ "email": email, "password": "test1234" }).to_string();
+        let out = crate::blocks::auth_ui::api::signup::handle(
+            &limiter,
+            ctx,
+            &msg,
+            InputStream::from_bytes(body.into_bytes()),
+        )
+        .await;
+        let signed_up = crate::test_support::output_json(out).await;
+        assert_eq!(signed_up["user"]["email"], email, "{signed_up}");
+    }
+
+    /// The roles the account at `email` holds; `None` when there is no such
+    /// account.
+    async fn roles_of(ctx: &TestContext, email: &str) -> Option<Vec<String>> {
+        let user = users::find_by_email(ctx, email).await.unwrap()?;
+        let grants = user_roles::list_for_user(ctx, &user.id).await.unwrap();
+        Some(grants.into_iter().map(|grant| grant.role).collect())
+    }
+
+    /// Every installed token, as its hash and its expiry.
+    async fn token_rows(ctx: &TestContext) -> Vec<(String, String)> {
+        let mut rows: Vec<(String, String)> = db_read::list_bounded(
+            ctx,
+            bootstrap_tokens::TABLE,
+            Vec::new(),
+            Bound::OnePer("token a test installed"),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row.str_field("token_hash").to_string(),
+                row.str_field("expires_at").to_string(),
+            )
+        })
+        .collect();
+        rows.sort();
+        rows
+    }
+
+    /// An address that has an account is refused by name. The account stays
+    /// what it is, and the same token makes an administrator of another
+    /// address.
+    #[tokio::test]
+    async fn a_taken_address_keeps_the_token() {
+        let ctx = site_on_disk().await;
+        let csrf = csrf_field(&ctx, &bootstrap_msg());
+        sign_up(&ctx, "a@x.test").await;
+        let (raw, hash) = install_token(&ctx, "taken-address").await;
+
+        let (status, body) = redeem(&ctx, &csrf, &raw, "a@x.test").await;
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains("a@x.test"), "names the address: {body}");
+        assert_eq!(roles_of(&ctx, "a@x.test").await.unwrap(), ["user"]);
+        assert!(bootstrap_tokens::is_valid(&ctx, &hash).await.unwrap());
+
+        let (status, body) = redeem(&ctx, &csrf, &raw, "b@x.test").await;
+        assert_eq!(status, 302, "{body}");
+        assert_eq!(roles_of(&ctx, "b@x.test").await.unwrap(), ["admin"]);
+    }
+
+    /// A token makes the first administrator, so one that is still installed
+    /// when the site has an administrator makes none.
+    #[tokio::test]
+    async fn a_site_with_an_administrator_refuses_a_token() {
+        let ctx = site_on_disk().await;
+        let csrf = csrf_field(&ctx, &bootstrap_msg());
+        seed_user("root@x.test")
+            .role(users::InitialRole::Admin)
+            .insert(&ctx)
+            .await;
+        let (raw, _) = install_token(&ctx, "left-over").await;
+
+        let (status, body) = redeem(&ctx, &csrf, &raw, "b@x.test").await;
+        assert_eq!(status, 409, "{body}");
+        assert!(
+            body.contains("this site already has an administrator"),
+            "{body}"
+        );
+        assert_eq!(roles_of(&ctx, "b@x.test").await, None);
+    }
+
+    /// A redemption takes every installed token before it creates the
+    /// account. When the account cannot be created they are all back, each
+    /// redeemable until the moment it was before.
+    ///
+    /// Names `users::TABLE` only to aim the failing trigger.
+    #[tokio::test]
+    async fn a_failed_create_puts_the_token_back() {
+        let ctx = site_on_disk().await;
+        let csrf = csrf_field(&ctx, &bootstrap_msg());
+        let (raw, hash) = install_token(&ctx, "redeemed").await;
+        bootstrap_tokens::insert_if_absent(
+            &ctx,
+            &hash_token(&bootstrap_token("another")),
+            &in_hours(3),
+        )
+        .await
+        .unwrap();
+        let before = token_rows(&ctx).await;
+        let trigger = fail_inserts_into(&ctx, users::TABLE).await;
+
+        let (status, body) = redeem(&ctx, &csrf, &raw, "admin@example.com").await;
+        assert!(status >= 500, "{status} {body}");
+        assert!(bootstrap_tokens::is_valid(&ctx, &hash).await.unwrap());
+        assert_eq!(token_rows(&ctx).await, before);
+
+        drop_trigger(&ctx, &trigger).await;
+        let (status, body) = redeem(&ctx, &csrf, &raw, "admin@example.com").await;
+        assert_eq!(status, 302, "the same token redeems: {body}");
+    }
+
+    /// One redemption is the end of every installed token.
+    #[tokio::test]
+    async fn redeeming_one_token_ends_the_others() {
+        let ctx = site_on_disk().await;
+        let csrf = csrf_field(&ctx, &bootstrap_msg());
+        let (first, _) = install_token(&ctx, "first").await;
+        let (second, _) = install_token(&ctx, "second").await;
+
+        let (status, body) = redeem(&ctx, &csrf, &first, "a@x.test").await;
+        assert_eq!(status, 302, "{body}");
+        assert_eq!(token_rows(&ctx).await, [], "no token is left");
+
+        let (status, body) = redeem(&ctx, &csrf, &second, "b@x.test").await;
+        assert!(matches!(status, 401 | 409), "{status} {body}");
+        assert_eq!(roles_of(&ctx, "b@x.test").await, None);
+    }
+
+    /// Two tokens redeemed at the same moment make one administrator. Both
+    /// redemptions are held at their lookup of the address until the other one
+    /// is there too, so each has seen a site without an administrator.
+    ///
+    /// Names `users::TABLE` only to aim the rendezvous.
+    #[tokio::test]
+    async fn two_different_tokens_at_once_make_one_administrator() {
+        let ctx = site_on_disk().await;
+        let csrf = csrf_field(&ctx, &bootstrap_msg());
+        let (first, _) = install_token(&ctx, "first").await;
+        let (second, _) = install_token(&ctx, "second").await;
+        let together = RendezvousDbOpContext::new(ctx.clone(), "database.list", users::TABLE, 2);
+
+        let (a, b) = tokio::join!(
+            redeem(&together, &csrf, &first, "a@x.test"),
+            redeem(&together, &csrf, &second, "b@x.test"),
+        );
+
+        let made = [&a, &b].iter().filter(|(status, _)| *status == 302).count();
+        assert_eq!(made, 1, "one redemption succeeds: {a:?} {b:?}");
+        let admins = user_roles::list_by_role(&ctx, "admin").await.unwrap();
+        assert_eq!(admins.len(), 1, "{admins:?}");
+    }
+
+    /// Without a token that is good now, the answer is the same whatever
+    /// accounts the site has.
+    #[tokio::test]
+    async fn without_a_live_token_the_answer_is_always_the_same() {
+        let ctx = site_on_disk().await;
+        let csrf = csrf_field(&ctx, &bootstrap_msg());
+        let expired = bootstrap_token("expired");
+        bootstrap_tokens::insert_if_absent(&ctx, &hash_token(&expired), &in_hours(-1))
+            .await
+            .unwrap();
+        let unknown = bootstrap_token("unknown");
+
+        let mut answers = Vec::new();
+        for site in ["no account", "the address taken", "an administrator"] {
+            match site {
+                "the address taken" => sign_up(&ctx, "a@x.test").await,
+                "an administrator" => {
+                    seed_user("root@x.test")
+                        .role(users::InitialRole::Admin)
+                        .insert(&ctx)
+                        .await;
+                }
+                _ => {}
+            }
+            for token in [&expired, &unknown] {
+                answers.push((site, redeem(&ctx, &csrf, token, "a@x.test").await));
+            }
+        }
+
+        assert_eq!(answers[0].1 .0, 401);
+        for (site, answer) in &answers {
+            assert_eq!(answer, &answers[0].1, "{site}");
+        }
+    }
+
     #[tokio::test]
     async fn redeems_valid_token_creates_admin_and_consumes_row() {
         let ctx = ctx_with_crypto().await;
         let msg = bootstrap_msg();
 
-        // Seed a bootstrap token row (sha256 of "test-token-xyz").
-        let raw = "test-token-xyz";
-        let hash = hash_token(raw);
-        let expires = (chrono::Utc::now() + chrono::Duration::hours(24))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        bootstrap_tokens::insert_if_absent(&ctx, &hash, &expires)
-            .await
-            .unwrap();
+        let (raw, hash) = install_token(&ctx, "test-token-xyz").await;
 
         // POST the form.
         let form = format!(
@@ -269,14 +551,7 @@ mod tests {
         let ctx = ctx_with_crypto().await;
         let msg = bootstrap_msg();
 
-        let raw = "no-csrf-token";
-        let hash = hash_token(raw);
-        let expires = (chrono::Utc::now() + chrono::Duration::hours(24))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        bootstrap_tokens::insert_if_absent(&ctx, &hash, &expires)
-            .await
-            .unwrap();
+        let (raw, hash) = install_token(&ctx, "no-csrf-token").await;
 
         // No `csrf_token` field at all.
         let form = format!("token={raw}&email=admin@example.com&password=test1234");
@@ -295,14 +570,7 @@ mod tests {
         let ctx = ctx_with_crypto().await;
         let msg = bootstrap_msg();
 
-        let raw = "wrong-csrf-token";
-        let hash = hash_token(raw);
-        let expires = (chrono::Utc::now() + chrono::Duration::hours(24))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        bootstrap_tokens::insert_if_absent(&ctx, &hash, &expires)
-            .await
-            .unwrap();
+        let (raw, hash) = install_token(&ctx, "wrong-csrf-token").await;
 
         let form =
             format!("token={raw}&email=admin@example.com&password=test1234&csrf_token=bogus");
@@ -325,14 +593,7 @@ mod tests {
         ctx.unset_config(crate::blocks::auth::JWT_SECRET_KEY);
         let msg = bootstrap_msg();
 
-        let raw = "unconfigured-token";
-        let hash = hash_token(raw);
-        let expires = (chrono::Utc::now() + chrono::Duration::hours(24))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        bootstrap_tokens::insert_if_absent(&ctx, &hash, &expires)
-            .await
-            .unwrap();
+        let (raw, hash) = install_token(&ctx, "unconfigured-token").await;
 
         let key = primitives::derive_block_key(b"", "impresspress/csrf");
         let csrf_token =
@@ -363,14 +624,7 @@ mod tests {
         msg.set_meta("http.header.sec-fetch-site", "cross-site");
         msg.set_meta("http.header.origin", "https://evil.example");
 
-        let raw = "cross-site-token";
-        let hash = hash_token(raw);
-        let expires = (chrono::Utc::now() + chrono::Duration::hours(24))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        bootstrap_tokens::insert_if_absent(&ctx, &hash, &expires)
-            .await
-            .unwrap();
+        let (raw, hash) = install_token(&ctx, "cross-site-token").await;
 
         let form = format!(
             "token={raw}&email=admin@example.com&password=test1234&{}",
@@ -402,19 +656,12 @@ mod tests {
         // Reproduces the single-use race directly (not just the repo-level
         // primitive): the same raw token, redeemed a second time, must be
         // rejected rather than creating a second admin — proving
-        // `take_valid_by_hash`'s atomic consume is actually wired into the
-        // handler in the "consume before create" order.
+        // `take_all_live`'s atomic take is actually wired into the handler
+        // in the "take before create" order.
         let ctx = ctx_with_crypto().await;
         let msg = bootstrap_msg();
 
-        let raw = "single-use-token";
-        let hash = hash_token(raw);
-        let expires = (chrono::Utc::now() + chrono::Duration::hours(24))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        bootstrap_tokens::insert_if_absent(&ctx, &hash, &expires)
-            .await
-            .unwrap();
+        let (raw, _) = install_token(&ctx, "single-use-token").await;
 
         let form = format!(
             "token={raw}&email=admin@example.com&password=test1234&{}",
@@ -441,7 +688,7 @@ mod tests {
         );
 
         // Only one admin user exists — the second attempt never reached
-        // `bootstrap_with_email_password`.
+        // `create_admin`.
         let count = crate::blocks::auth::repo::users::count(&ctx).await.unwrap();
         assert_eq!(
             count, 1,
@@ -463,14 +710,7 @@ mod tests {
         let ctx = ctx_with_crypto().await;
         let msg = bootstrap_msg();
 
-        let raw = "concurrent-token";
-        let hash = hash_token(raw);
-        let expires = (chrono::Utc::now() + chrono::Duration::hours(24))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        bootstrap_tokens::insert_if_absent(&ctx, &hash, &expires)
-            .await
-            .unwrap();
+        let (raw, _) = install_token(&ctx, "concurrent-token").await;
 
         let csrf = csrf_field(&ctx, &msg);
         let form_a = format!("token={raw}&email=admin-a@example.com&password=test1234&{csrf}");
@@ -543,14 +783,7 @@ mod tests {
         let ctx = ctx_with_crypto().await;
         let msg = bootstrap_msg();
         // Even with a valid token row, the handler must reject password <8 chars.
-        let raw = "another-token";
-        let hash = hash_token(raw);
-        let expires = (chrono::Utc::now() + chrono::Duration::hours(24))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        bootstrap_tokens::insert_if_absent(&ctx, &hash, &expires)
-            .await
-            .unwrap();
+        let (raw, hash) = install_token(&ctx, "another-token").await;
 
         let form = format!(
             "token={raw}&email=admin@example.com&password=short&{}",
@@ -574,14 +807,7 @@ mod tests {
         // "admin123" is 8 chars — the old `password.len() < 8` check let it
         // through. It must now be rejected via the shared blocklist
         // (`validate_new_password`) routed through in Task 5.
-        let raw = "common-pw-token";
-        let hash = hash_token(raw);
-        let expires = (chrono::Utc::now() + chrono::Duration::hours(24))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        bootstrap_tokens::insert_if_absent(&ctx, &hash, &expires)
-            .await
-            .unwrap();
+        let (raw, hash) = install_token(&ctx, "common-pw-token").await;
 
         let form = format!(
             "token={raw}&email=admin@example.com&password=admin123&{}",
@@ -603,14 +829,7 @@ mod tests {
         use wafer_run::{MetaGet, META_RESP_STATUS};
         let ctx = ctx_with_crypto().await;
         let msg = bootstrap_msg();
-        let raw = "redirect-token";
-        let hash = hash_token(raw);
-        let expires = (chrono::Utc::now() + chrono::Duration::hours(24))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        bootstrap_tokens::insert_if_absent(&ctx, &hash, &expires)
-            .await
-            .unwrap();
+        let (raw, _) = install_token(&ctx, "redirect-token").await;
 
         let form = format!(
             "token={raw}&email=admin@example.com&password=test1234&{}",
@@ -640,14 +859,7 @@ mod tests {
 
         let (ctx, hasher) = TestContext::with_auth_and_faulty_hasher().await;
         let msg = bootstrap_msg();
-        let raw = "outage-token";
-        let hash = hash_token(raw);
-        let expires = (chrono::Utc::now() + chrono::Duration::hours(24))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        bootstrap_tokens::insert_if_absent(&ctx, &hash, &expires)
-            .await
-            .unwrap();
+        let (raw, hash) = install_token(&ctx, "outage-token").await;
         let form = format!(
             "token={raw}&email=admin@example.com&password=test1234&{}",
             csrf_field(&ctx, &msg)

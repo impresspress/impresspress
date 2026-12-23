@@ -17,10 +17,10 @@
 /// On Cloudflare a `WAFER_RUN_SHARED__*` key is read from D1's variables
 /// table, which an admin edits and which has no rows before the first deploy
 /// creates it. Request config is how a consumer hands its blocks a Worker
-/// secret instead: with both set, the auth block's `Init` in the first
-/// `/_deploy/prepare` creates this account as the admin (the same bootstrap
-/// `impresspress serve` runs from the process environment), and does
-/// nothing once any account exists.
+/// secret instead: with both set, the auth block's `Init`, in the next
+/// `/_deploy/prepare` or cold isolate, creates this account as the admin (the
+/// same bootstrap `impresspress serve` runs from the process environment),
+/// and does nothing once the site has an administrator.
 #[cfg(feature = "target-cloudflare")]
 fn bootstrap_admin_config(env: &worker::Env) -> std::collections::HashMap<String, String> {
     use impresspress_core::blocks::auth::config::{

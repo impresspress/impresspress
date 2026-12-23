@@ -1,29 +1,36 @@
-//! First-run bootstrap for the `wafer-run/auth` block.
+//! The first administrator of a site, set up by the `wafer-run/auth` block.
 //!
-//! On `Init`, if the `wafer_run__auth__users` table is empty, [`run`] picks
-//! one of these paths based on which bootstrap vars are set:
+//! On `Init`, while the site has no administrator
+//! ([`user_roles::admin_exists`]), [`run`] picks one of these paths based on
+//! which bootstrap vars are set:
 //!
 //! 1. `BOOTSTRAP_ADMIN_EMAIL` + `BOOTSTRAP_ADMIN_PASSWORD` — hash the password
 //!    via `wafer-run/crypto` and create the admin account, its `admin`
 //!    grant, its `local_credentials` row and its address proof
-//!    ([`create_admin`]).
+//!    ([`create_admin`]). It is always a new account: one that already has
+//!    the address keeps its role, and the log says to choose another address.
 //! 2. `BOOTSTRAP_ADMIN_TOKEN` — store sha256(token) in `bootstrap_tokens`
 //!    with a 24h expiry, unless that token's row is already there. The holder
 //!    later redeems it at `POST /b/auth/api/bootstrap`
 //!    (`auth_ui::api::bootstrap`), which creates the admin through
 //!    [`create_admin`] too.
-//! 3. `BOOTSTRAP_ADMIN_EMAIL` alone — refused: `Init` fails. Nothing would
-//!    create the first admin, and no sign-in grants a role from the email.
+//! 3. A value that creates nobody: `BOOTSTRAP_ADMIN_EMAIL` alone, since no
+//!    sign-in grants a role from it, or a token its rule refuses
+//!    ([`check_bootstrap_admin_token`]). `Init` fails on a site without any
+//!    account and says which keys to set. A site that has accounts starts,
+//!    and logs the same text as an error. Such a token gets here when it is
+//!    stored or forwarded; one in a native server's environment does not,
+//!    because the seeder leaves a value its rule refuses out and logs it
+//!    (`platform_state::variables::seed_and_load`).
 //! 4. Nothing set, or a password without an email — log and do nothing;
 //!    leaves the operator to provision with a token.
 //!
-//! These are the only two ways an admin is created without an admin: no
+//! 1 and 2 are the only ways an admin is created without an admin: no
 //! signup, login, refresh or OAuth sign-in reads the bootstrap email.
 //!
-//! If the `users` table is non-empty, [`run`] is a no-op regardless of
-//! config — bootstrap is a first-run mechanism only, never a "re-seed"
-//! trigger. So every one of these values is spent once an account exists,
-//! and a later settings edit cannot fail a running site's `Init`.
+//! Ordinary accounts do not end this, an administrator does: from then on
+//! [`run`] is a no-op regardless of config, every one of these values is
+//! spent, and a later settings edit cannot fail a running site's `Init`.
 //!
 //! # When it runs
 //!
@@ -35,64 +42,66 @@
 //!   (`MigrationOutcome::Applied`): no recorded migration state for auth,
 //!   even on Cloudflare's request path;
 //! - and on **any** build while a credential that can create the first
-//!   admin is configured — an email and a password, or a token
-//!   ([`AuthConfig::can_bootstrap_an_admin`]). That is how a credential
-//!   configured after the first deploy still bootstraps. A key counts
-//!   wherever `CONFIG_GET` finds it:
-//!   - a row in the variables table (the admin settings write one);
+//!   admin is configured — an email and a password, or a token its rule
+//!   accepts ([`AuthConfig::can_bootstrap_an_admin`]). That is how a
+//!   credential configured after the first deploy still bootstraps. A key
+//!   counts wherever `CONFIG_GET` finds it:
+//!   - a row in the variables table (the settings API writes one);
 //!   - on Cloudflare, a consumer's forwarded `request_config`
 //!     (`builder::request_path::add_request_config`), which lands on the
 //!     request's boot map: the Worker captures no bootstrap key of its own,
 //!     so a key bound as a Worker secret is invisible to it.
 //!
-//!   It costs every cold isolate one `users` row read ([`users::any_exists`],
-//!   plus the table's column introspection on a cold schema cache) for as
-//!   long as the credential stays configured, plus, on the token path with
-//!   no account yet, the token row's `INSERT … ON CONFLICT DO NOTHING` until
-//!   the token is redeemed. So clear a spent credential where it lives:
-//!   in the admin settings for a stored row (the password and a redeemed
-//!   token are clearable there), with `wrangler secret delete` on the
-//!   consumer for a forwarded one.
+//!   It costs every cold isolate one read of `user_roles`
+//!   ([`user_roles::admin_exists`], plus the table's column introspection on
+//!   a cold schema cache) for as long as the credential stays configured.
+//!   While the site has no administrator it costs, on top of that, the token
+//!   row's `INSERT … ON CONFLICT DO NOTHING`, or the lookup of an address
+//!   that somebody else has. So clear a spent credential where it lives:
+//!   through the settings API for a stored row (which clears the password,
+//!   and the token once there is an administrator), with
+//!   `wrangler secret delete` on the consumer for a forwarded one.
 //!
-//! An email alone is not such a credential. Before the first account it is
-//! a misconfiguration [`run`] refuses by name, which every provisioning build
-//! reports; after it, it is the normal leftover (it may stay set, and the dev
-//! sandbox reads it), so it must not cost a cold isolate anything.
+//! An email alone is not such a credential, and neither is a token that is
+//! too short. While the site has no administrator each is a misconfiguration
+//! that [`run`] names, and every provisioning build reports it. The email is
+//! also the normal leftover afterwards (it may stay set, and the dev sandbox
+//! reads it), so it must not cost a cold isolate anything.
 //!
-//! A Cloudflare cold isolate with no such credential configured reads
-//! nothing from `users`. "Has the bootstrap happened" is not stamped anywhere: the
-//! `users` table is the fact, and a stamp written from the request path
-//! would bump the fleet's config version.
+//! A Cloudflare cold isolate with no such credential configured asks nothing
+//! about administrators. "Has the bootstrap happened" is not stamped
+//! anywhere: the `admin` grant is the fact, and a stamp written from the
+//! request path would bump the fleet's config version.
 //!
 //! The token step installs a token once, on the first `Init` that sees it
-//! with no account yet, and every later one finds that row and leaves it alone
-//! ([`bootstrap_tokens::insert_if_absent`]). The token stays redeemable for
-//! 24 hours from that first install, however often the runtime is rebuilt;
-//! a token that expired unredeemed stays expired, and the operator
-//! configures a different one.
+//! while the site has no administrator, and every later one finds that row
+//! and leaves it alone ([`bootstrap_tokens::insert_if_absent`]). The token
+//! stays redeemable for 24 hours from that first install, however often the
+//! runtime is rebuilt; a token that expired unredeemed stays expired, and the
+//! operator configures a different one.
 //!
-//! Configuring a different token installs a row of its own and does not
-//! revoke the earlier one. That is a known gap, not a design: until the
-//! earlier row expires it can still be redeemed — even after another token
-//! has created the admin, minting a second admin — and it still answers
-//! `AuthServiceImpl::require_role(Admin)` as a bearer. `run` does not revoke
-//! on rotation, because an isolate still on the old config during a rollout
-//! would delete the new row and re-install its own; the fix belongs to
-//! redemption (spend every row once the first account exists) and to
-//! `require_role` (honour a token only while `users` is empty).
+//! Configuring a different token installs a row of its own and leaves the
+//! earlier one: an isolate still on the old config during a rollout would
+//! otherwise delete the new row and re-install its own. Whichever token is
+//! redeemed first creates the administrator and takes every other live one
+//! with it ([`bootstrap_tokens::take_all_live`]), and the redemption refuses
+//! a token once there is an administrator.
 
 use wafer_core::clients::crypto;
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
 use super::{
     config::{
-        AuthConfig, BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY,
-        BOOTSTRAP_ADMIN_TOKEN_KEY,
+        check_bootstrap_admin_token, AuthConfig, BOOTSTRAP_ADMIN_EMAIL_KEY,
+        BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY,
     },
     repo::{bootstrap_tokens, local_credentials, users},
     service::hash_token,
 };
-use crate::migration_helper::{self, MigrationOutcome};
+use crate::{
+    migration_helper::{self, MigrationOutcome},
+    platform_state::user_roles,
+};
 
 /// Why [`run`] did not complete.
 ///
@@ -102,10 +111,11 @@ use crate::migration_helper::{self, MigrationOutcome};
 /// other (`service::backend_error`).
 #[derive(Debug)]
 pub enum RunError {
-    /// The configured values cannot create the first admin. The error is
-    /// `InvalidArgument`, and its message names the keys to set.
+    /// The configured values cannot create the first admin, on a site without
+    /// any account. The error is `InvalidArgument`, and its message names the
+    /// keys to set.
     Misconfigured(WaferError),
-    /// Counting the users or provisioning the admin failed.
+    /// Asking for an administrator or provisioning one failed.
     Failed(WaferError),
 }
 
@@ -118,14 +128,14 @@ pub fn should_run(ctx: &dyn Context, outcome: MigrationOutcome, cfg: &AuthConfig
 }
 
 /// Run the bootstrap step. Idempotent: returns `Ok(())` without side-effects
-/// when the `users` table already holds an account, which it asks with one
-/// row read ([`users::any_exists`]).
+/// when the site has an administrator, which it asks with one read
+/// ([`user_roles::admin_exists`]).
 pub async fn run(ctx: &dyn Context, cfg: &AuthConfig) -> Result<(), RunError> {
-    if users::any_exists(ctx)
+    if user_roles::admin_exists(ctx)
         .await
         .map_err(|e| RunError::Failed(bootstrap_failed(e)))?
     {
-        tracing::debug!("auth: bootstrap skipped, the users table already has an account");
+        tracing::debug!("auth: bootstrap skipped, the site has an administrator");
         return Ok(());
     }
 
@@ -135,12 +145,14 @@ pub async fn run(ctx: &dyn Context, cfg: &AuthConfig) -> Result<(), RunError> {
         cfg.bootstrap_admin_token.as_deref(),
     ) {
         (Some(email), Some(password), _) => {
-            bootstrap_with_email_password(ctx, email, password)
+            create_configured_admin(ctx, email, password)
                 .await
                 .map_err(RunError::Failed)?;
-            tracing::info!("auth: bootstrapped admin user: {email}");
         }
         (_, _, Some(token)) => {
+            if let Err(why) = check_bootstrap_admin_token(token) {
+                return creates_nobody(ctx, &format!("{BOOTSTRAP_ADMIN_TOKEN_KEY} {why}")).await;
+            }
             if bootstrap_with_token(ctx, token)
                 .await
                 .map_err(RunError::Failed)?
@@ -152,22 +164,81 @@ pub async fn run(ctx: &dyn Context, cfg: &AuthConfig) -> Result<(), RunError> {
                 );
             }
         }
-        // The operator named an admin and nothing would create it: no
-        // sign-in grants a role from the email. Booting would leave the site
-        // without the admin its operator configured, so `Init` fails and
-        // says what is missing.
         (Some(_), None, None) => {
-            return Err(RunError::Misconfigured(WaferError::new(
-                ErrorCode::InvalidArgument,
-                format!(
-                    "{BOOTSTRAP_ADMIN_EMAIL_KEY} is set without {BOOTSTRAP_ADMIN_PASSWORD_KEY} \
-                     or {BOOTSTRAP_ADMIN_TOKEN_KEY}; nothing would create the first admin"
-                ),
-            )));
+            let why = format!(
+                "{BOOTSTRAP_ADMIN_EMAIL_KEY} is set without {BOOTSTRAP_ADMIN_PASSWORD_KEY} or \
+                 {BOOTSTRAP_ADMIN_TOKEN_KEY}"
+            );
+            return creates_nobody(ctx, &why).await;
         }
         _ => {
-            tracing::info!("auth: no bootstrap admin configured (users table empty)");
+            tracing::info!("auth: the site has no administrator, and none is configured");
         }
+    }
+    Ok(())
+}
+
+/// Answer for values that create nobody; `why` names the keys to set.
+///
+/// The operator named an admin, and a site without any account would come up
+/// without it: its `Init` fails. A site that has accounts is in use, so it
+/// starts, and the log says it.
+async fn creates_nobody(ctx: &dyn Context, why: &str) -> Result<(), RunError> {
+    let text = format!("{why}; nothing would create the first admin");
+    if users::any_exists(ctx)
+        .await
+        .map_err(|e| RunError::Failed(bootstrap_failed(e)))?
+    {
+        tracing::error!("auth: {text}");
+        return Ok(());
+    }
+    Err(RunError::Misconfigured(WaferError::new(
+        ErrorCode::InvalidArgument,
+        text,
+    )))
+}
+
+/// Create the configured admin, unless `email` belongs to an account.
+///
+/// The first administrator is always a new account: whoever has the address
+/// already keeps the role they have, and one logged error names the address
+/// for the operator to change. The lookup comes before the hash, so that a
+/// start which creates nobody does not pay for one.
+///
+/// Two starts at once over one database (two Cloudflare isolates, two native
+/// processes) both get here. The second one meets the account the first one
+/// created, at the lookup or at the insert, and there is nothing to report:
+/// the site has its administrator.
+async fn create_configured_admin(
+    ctx: &dyn Context,
+    email: &str,
+    password: &str,
+) -> Result<(), WaferError> {
+    let email = users::normalize_email(email);
+    let account = users::find_by_email(ctx, &email)
+        .await
+        .map_err(bootstrap_failed)?;
+    if account.is_none() {
+        match bootstrap_with_email_password(ctx, &email, password).await {
+            Ok(()) => {
+                tracing::info!("auth: bootstrapped admin user: {email}");
+                return Ok(());
+            }
+            // The address got its account since the lookup.
+            Err(e) if e.code == ErrorCode::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if user_roles::admin_exists(ctx)
+        .await
+        .map_err(bootstrap_failed)?
+    {
+        tracing::debug!("auth: another start created the bootstrap admin");
+    } else {
+        tracing::error!(
+            "auth: {email}, the address in {BOOTSTRAP_ADMIN_EMAIL_KEY}, belongs to an existing \
+             account, so the site still has no administrator; choose another address"
+        );
     }
     Ok(())
 }
@@ -183,9 +254,10 @@ pub(crate) async fn bootstrap_with_email_password(
 
 /// Create the verified admin account `email` whose password hashes to
 /// `password_hash`: the account, its credential and its address proof
-/// (`proof::BOOTSTRAP`) in one write. The redemption route
-/// (`auth_ui::api::bootstrap`) hashes first itself, so a crypto outage is
-/// answered before the single-use token is spent.
+/// (`proof::BOOTSTRAP`) in one write; `AlreadyExists` when an account has the
+/// address. The redemption route (`auth_ui::api::bootstrap`) hashes first
+/// itself, so a crypto outage is answered before the single-use token is
+/// spent.
 pub(crate) async fn create_admin(
     ctx: &dyn Context,
     email: &str,
@@ -197,11 +269,11 @@ pub(crate) async fn create_admin(
     let email = users::normalize_email(email);
 
     // The account, its `admin` grant, its password and its proof in one
-    // atomic write. As separate writes, a failure between them left an admin
-    // with no password, or an account that is not an admin — and since `run`
-    // only bootstraps an EMPTY users table, no later boot would repair it.
-    // The grant is an ordinary `user_roles` row, so another admin can remove
-    // it through IAM like any other.
+    // atomic write. As separate writes, a failure between them would leave an
+    // admin with no password, which ends the bootstrap (`run` asks for an
+    // administrator), or an account that is no admin and holds the address
+    // the next start needs. The grant is an ordinary `user_roles` row, so
+    // another admin can remove it through IAM like any other.
     //
     // A bootstrapped admin is inherently trusted: the operator chose this
     // address in config, or the holder of the operator's single-use token
@@ -251,19 +323,198 @@ fn bootstrap_failed(error: WaferError) -> WaferError {
 
 #[cfg(test)]
 mod tests {
+    use wafer_core::interfaces::auth::service::{AuthError, AuthService as _};
+
     use super::*;
     use crate::{
-        blocks::auth::repo::{
-            local_credentials,
-            test_faults::{drop_trigger, fail_inserts_into, fail_updates_of},
+        blocks::auth::{
+            config::BOOTSTRAP_ADMIN_TOKEN_MIN_LEN,
+            repo::{
+                local_credentials,
+                test_faults::{drop_trigger, fail_inserts_into, fail_updates_of},
+            },
+            service::AuthServiceImpl,
         },
-        test_support::TestContext,
+        platform_state::user_roles,
+        test_support::{bootstrap_token, seed_user, AfterDbOpContext, CapturedEvents, TestContext},
     };
 
+    /// A site in auth's own frame, whose next `Init` is a server's start, with
+    /// `settings` configured.
+    async fn site(settings: &[(&str, &str)]) -> TestContext {
+        let mut ctx = TestContext::with_auth_and_crypto()
+            .await
+            .running_as(crate::blocks::auth::AUTH_BLOCK_ID);
+        ctx.set_config(migration_helper::RUN_MIGRATIONS_KEY, "1");
+        for (key, value) in settings {
+            ctx.set_config(key, value);
+        }
+        ctx
+    }
+
+    /// The lines logged at ERROR so far, each with its fields.
+    fn error_lines(events: &CapturedEvents) -> Vec<String> {
+        events
+            .events()
+            .iter()
+            .filter(|event| event.level == tracing::Level::ERROR)
+            .map(|event| format!("{:?}", event.fields))
+            .collect()
+    }
+
+    /// The roles `user_id` holds.
+    async fn roles_of(ctx: &TestContext, user_id: &str) -> Vec<String> {
+        user_roles::list_for_user(ctx, user_id)
+            .await
+            .expect("list grants")
+            .into_iter()
+            .map(|grant| grant.role)
+            .collect()
+    }
+
+    /// A first administrator is a new account. When the configured address has
+    /// an account already, or gets one while the server starts, that account
+    /// stays what it is, the server starts, and one error names the address to
+    /// change.
+    ///
+    /// Names `users::TABLE` only to aim the interleaving.
+    #[tokio::test]
+    async fn a_configured_address_that_is_taken_is_not_promoted() {
+        for taken_before in [true, false] {
+            let ctx = site(&[
+                (BOOTSTRAP_ADMIN_EMAIL_KEY, " Root@X.test "),
+                (BOOTSTRAP_ADMIN_PASSWORD_KEY, "correct-horse-battery"),
+            ])
+            .await;
+            let account = ctx.clone();
+            let sign_up = async move {
+                seed_user("root@x.test").insert(&account).await;
+            };
+            let events = CapturedEvents::install();
+
+            let started = if taken_before {
+                sign_up.await;
+                AuthServiceImpl.init(&ctx).await
+            } else {
+                let after_lookup =
+                    AfterDbOpContext::new(ctx.clone(), "database.list", users::TABLE, sign_up);
+                AuthServiceImpl.init(&after_lookup).await
+            };
+            started.unwrap_or_else(|e| panic!("taken before: {taken_before}: {e:?}"));
+
+            let user = users::find_by_email(&ctx, "root@x.test")
+                .await
+                .expect("lookup")
+                .expect("the account");
+            assert_eq!(roles_of(&ctx, &user.id).await, ["user"]);
+            assert!(!local_credentials::has_password(&ctx, &user.id)
+                .await
+                .expect("credentials lookup"));
+            assert_eq!(users::count(&ctx).await.expect("count"), 1);
+            let errors = error_lines(&events);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(
+                errors[0].contains("root@x.test") && errors[0].contains("choose another address"),
+                "{errors:?}"
+            );
+        }
+    }
+
+    /// Two servers starting at once over one database both see a site without
+    /// an administrator, and one of them creates the account. The other one
+    /// meets it when it looks the address up, or when it inserts its own, and
+    /// starts like the first.
+    ///
+    /// Names the two tables only to aim the interleaving.
+    #[tokio::test]
+    async fn losing_the_race_to_create_the_administrator_is_not_an_error() {
+        const EMAIL: &str = "root@x.test";
+        const PASSWORD: &str = "correct-horse-battery";
+        for read in [users::TABLE, user_roles::TABLE] {
+            let ctx = site(&[
+                (BOOTSTRAP_ADMIN_EMAIL_KEY, EMAIL),
+                (BOOTSTRAP_ADMIN_PASSWORD_KEY, PASSWORD),
+            ])
+            .await;
+            let other = ctx.clone();
+            let racing = AfterDbOpContext::new(ctx.clone(), "database.list", read, async move {
+                bootstrap_with_email_password(&other, EMAIL, PASSWORD)
+                    .await
+                    .expect("the other server creates the administrator");
+            });
+            let events = CapturedEvents::install();
+
+            AuthServiceImpl
+                .init(&racing)
+                .await
+                .unwrap_or_else(|e| panic!("after the read of {read}: {e:?}"));
+
+            assert!(racing.fired(), "the start reads {read}");
+            assert_eq!(error_lines(&events), [""; 0], "after the read of {read}");
+            assert_eq!(users::count(&ctx).await.expect("count"), 1);
+        }
+    }
+
+    /// What `Init` says about a setting that creates nobody: the refusal of a
+    /// site that has no account yet, and the one error of a site that has one
+    /// and starts.
+    async fn said_about(key: &str, value: &str) -> [String; 2] {
+        let ctx = site(&[(key, value)]).await;
+        let refusal = match AuthServiceImpl.init(&ctx).await {
+            Err(AuthError::Backend(refusal)) => refusal,
+            other => panic!("a new site must refuse to start: {other:?}"),
+        };
+        assert_eq!(refusal.code, ErrorCode::InvalidArgument);
+
+        seed_user("someone@x.test").insert(&ctx).await;
+        let events = CapturedEvents::install();
+        AuthServiceImpl
+            .init(&ctx)
+            .await
+            .expect("a site that has accounts starts");
+        let mut errors = error_lines(&events);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+
+        assert_eq!(users::count(&ctx).await.expect("count"), 1);
+        assert!(!bootstrap_tokens::is_valid(&ctx, &hash_token(value))
+            .await
+            .expect("token lookup"));
+        [refusal.message, errors.remove(0)]
+    }
+
+    #[tokio::test]
+    async fn an_email_alone_with_accounts_still_starts() {
+        for said in said_about(BOOTSTRAP_ADMIN_EMAIL_KEY, "root@x.test").await {
+            for key in [
+                BOOTSTRAP_ADMIN_EMAIL_KEY,
+                BOOTSTRAP_ADMIN_PASSWORD_KEY,
+                BOOTSTRAP_ADMIN_TOKEN_KEY,
+            ] {
+                assert!(said.contains(key), "names {key}: {said}");
+            }
+        }
+    }
+
+    /// A Worker's variables pass no route that checks them, so `Init` asks the
+    /// setting's own rule.
+    #[tokio::test]
+    async fn a_token_that_is_too_short_is_not_installed() {
+        let short = &bootstrap_token("short")[1..];
+        for said in said_about(BOOTSTRAP_ADMIN_TOKEN_KEY, short).await {
+            assert!(said.contains(BOOTSTRAP_ADMIN_TOKEN_KEY), "{said}");
+            assert!(
+                said.contains(&format!(
+                    "at least {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters"
+                )),
+                "{said}"
+            );
+            assert!(!said.contains(short), "never the token itself: {said}");
+        }
+    }
+
     /// The admin and its password are one write. As two, a failure between
-    /// them left an admin with no password in a users table that is no
-    /// longer empty — and `run` bootstraps only an empty one, so no later
-    /// boot could repair it.
+    /// them would leave an admin with no password — and `run` bootstraps only
+    /// a site without an administrator, so no later boot could repair it.
     #[tokio::test]
     async fn a_failed_password_write_leaves_the_table_empty_for_the_next_boot() {
         let ctx = TestContext::with_auth_and_crypto().await;
@@ -296,10 +547,10 @@ mod tests {
 
     /// The address proof is part of the same write: a bootstrapped admin
     /// without it could never be adopted by an OAuth provider that asserts
-    /// its address, and since `run` bootstraps only an empty users table, no
-    /// later boot would add it. The proof is the batch's last statement, an
-    /// update of the row the first one created, so failing it must undo the
-    /// account and its password too.
+    /// its address, and since `run` bootstraps only a site without an
+    /// administrator, no later boot would add it. The proof is the batch's
+    /// last statement, an update of the row the first one created, so failing
+    /// it must undo the account and its password too.
     #[tokio::test]
     async fn a_failed_proof_write_leaves_the_table_empty_for_the_next_boot() {
         let ctx = TestContext::with_auth_and_crypto().await;

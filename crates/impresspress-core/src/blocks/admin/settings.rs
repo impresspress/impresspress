@@ -1471,7 +1471,7 @@ mod tests {
     /// constant is refused, not that the round trip produces it.
     #[tokio::test]
     async fn patching_back_a_masked_value_cannot_overwrite_the_secret() {
-        use crate::test_support::{admin_msg, output_http_status, output_json};
+        use crate::test_support::{admin_msg, output_json};
 
         let ctx = TestContext::new()
             .await
@@ -1504,8 +1504,10 @@ mod tests {
         ));
         let body = serde_json::to_vec(&serde_json::json!({ "value": read_back }))
             .expect("serialize request body");
-        let status =
-            output_http_status(handle_set(&ctx, &put, InputStream::from_bytes(body)).await).await;
+        let refused = wafer_block::http_codec::collect_http_response(
+            handle_set(&ctx, &put, InputStream::from_bytes(body)).await,
+        )
+        .await;
 
         assert_eq!(
             variables::get_by_key(&ctx, key)
@@ -1517,8 +1519,13 @@ mod tests {
             "a masked round trip must not overwrite the stored secret",
         );
         assert_eq!(
-            status, 400,
+            refused.status, 400,
             "and the client must be told, not given a 200 for a write that did not happen",
+        );
+        let text = String::from_utf8(refused.body).expect("UTF-8 body");
+        assert!(
+            text.contains("is the mask"),
+            "as the mask it is, not as a token that is too short: {text}"
         );
     }
 
@@ -1673,6 +1680,62 @@ mod tests {
                 "{action} {path}"
             );
         }
+    }
+
+    /// The settings API stores a bootstrap token of the shortest allowed
+    /// length. One character less answers a 400 that gives the key and that
+    /// length but not the token, on create and on update, and changes nothing.
+    #[tokio::test]
+    async fn the_settings_api_takes_a_bootstrap_token_of_the_shortest_length_and_no_shorter_one() {
+        use wafer_block::http_codec::collect_http_response;
+
+        use crate::{
+            blocks::{
+                admin::{test_support::routed, ADMIN_BLOCK_ID},
+                auth::config::{BOOTSTRAP_ADMIN_TOKEN_KEY as KEY, BOOTSTRAP_ADMIN_TOKEN_MIN_LEN},
+            },
+            test_support::{admin_msg, bootstrap_token},
+        };
+
+        let ctx = TestContext::with_admin().await.running_as(ADMIN_BLOCK_ID);
+        let enough = bootstrap_token("stored");
+        let short = &enough[1..];
+        let post = |value: &str| {
+            let body = serde_json::json!({ "key": KEY, "value": value }).to_string();
+            let msg = routed(admin_msg("create", "/b/admin/api/settings"));
+            let ctx = &ctx;
+            async move {
+                let input = InputStream::from_bytes(body.into_bytes());
+                collect_http_response(handle_create(ctx, &msg, input).await).await
+            }
+        };
+        let patch = |value: &str| {
+            let body = serde_json::json!({ "value": value }).to_string();
+            let msg = routed(admin_msg("update", &format!("/b/admin/api/settings/{KEY}")));
+            let ctx = &ctx;
+            async move {
+                let input = InputStream::from_bytes(body.into_bytes());
+                collect_http_response(handle_set(ctx, &msg, input).await).await
+            }
+        };
+        let assert_refused = |answer: wafer_block::http_codec::HttpResponseParts| {
+            let text = String::from_utf8(answer.body).expect("UTF-8 body");
+            assert_eq!(answer.status, 400, "{text}");
+            assert!(
+                text.contains(KEY)
+                    && text.contains(&format!(
+                        "at least {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters"
+                    )),
+                "{text}"
+            );
+            assert!(!text.contains(short), "{text}");
+        };
+
+        assert_refused(post(short).await);
+        assert_eq!(stored_value(&ctx, KEY).await, None);
+        assert_eq!(post(&enough).await.status, 200);
+        assert_refused(patch(short).await);
+        assert_eq!(stored_value(&ctx, KEY).await, Some(enough));
     }
 
     /// The remedy the refusal names has to exist: a `PATCH` that leaves `value`

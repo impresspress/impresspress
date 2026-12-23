@@ -25,7 +25,7 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 use wafer_block::{
-    db::{Filter, FilterOp},
+    db::{Filter, FilterOp, ListOptions},
     wire::database::BatchWrite,
 };
 use wafer_core::clients::database::{self as db, RecordData};
@@ -245,6 +245,32 @@ pub async fn count_all(ctx: &dyn Context) -> Result<i64, WaferError> {
     db::count(ctx, TABLE, &[]).await
 }
 
+/// Whether the site has an administrator: whether any account holds the
+/// `admin` role. One row at most, never a `COUNT(*)` (`limit 1`,
+/// `skip_count`); no index leads with `role`, so the read passes over the
+/// grants stored before the first `admin` one.
+///
+/// This is the one question that decides whether a first administrator can
+/// still be set up, and everything that depends on the answer asks it here:
+/// `auth::bootstrap::run` on `Init`, the redemption of a bootstrap token
+/// (`auth_ui::api::bootstrap`), and the rule that says when a stored
+/// bootstrap token may be cleared (`admin::ops`). Ordinary accounts do not
+/// answer it.
+pub async fn admin_exists(ctx: &dyn Context) -> Result<bool, WaferError> {
+    let page = db::list(
+        ctx,
+        TABLE,
+        &ListOptions {
+            filters: vec![eq("role", "admin")],
+            limit: Some(1),
+            skip_count: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(!page.records.is_empty())
+}
+
 /// EVERY grant of `role`, for a rename to carry along or a delete to revoke.
 ///
 /// Exhaustive on purpose. A role rename rewrites each grant, a role delete
@@ -408,6 +434,28 @@ mod tests {
             panic!("first grant must create the row");
         };
         assert_eq!(row.assigned_by, "");
+    }
+
+    /// An `admin` grant answers it, whoever holds it and however many other
+    /// grants there are; no other role does.
+    #[tokio::test]
+    async fn admin_exists_from_the_first_admin_grant_to_the_last() {
+        let ctx = TestContext::with_admin()
+            .await
+            .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
+        assert!(!admin_exists(&ctx).await.expect("no grants"));
+        for (user, role) in [("u-1", "user"), ("u-2", "administrator")] {
+            assign(&ctx, user, role, "").await.expect("assign");
+        }
+        assert!(!admin_exists(&ctx).await.expect("other roles"));
+
+        let Assigned::Created(admin) = assign(&ctx, "u-1", "admin", "").await.expect("assign")
+        else {
+            panic!("first grant must create the row");
+        };
+        assert!(admin_exists(&ctx).await.expect("an admin"));
+        remove(&ctx, &admin.id).await.expect("remove");
+        assert!(!admin_exists(&ctx).await.expect("the admin is gone"));
     }
 
     /// The bulk lookup behind the admin user list buckets every requested

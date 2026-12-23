@@ -887,6 +887,13 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             // the account's grant, the last write of its batch, so the
             // account row must not survive it.
             "blocks/auth_ui/api/signup.rs",
+            // A fault injector: auth's `Init` tests refuse the read of the
+            // `admin` grants to prove a settled request-path build does not
+            // send it, and that a provisioning or freshly migrated one does.
+            "blocks/auth/service.rs",
+            // A fault injector: the start-up race test has another server
+            // create the administrator right after that read.
+            "blocks/auth/bootstrap.rs",
         ],
     ),
     (
@@ -929,18 +936,20 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             // `break_reads` cannot reach.
             "blocks/auth_ui/api/change_password.rs",
             "blocks/auth_ui/api/reset_password.rs",
-            // A fault injector: the bootstrap's account write is one batch
+            // Fault injectors: the bootstrap's account write is one batch
             // whose last statement updates the row its first one created
             // (the address proof), and the test fails exactly that update
             // (`test_faults::fail_updates_of`) to prove the account and its
             // password are undone with it. Only an in-database failure of
             // the batch's last statement reaches that, and it names a table.
+            // The start-up race tests put another writer's account right
+            // after the bootstrap's lookup of the address.
             "blocks/auth/bootstrap.rs",
-            // A fault injector: auth's `Init` tests refuse every users read
-            // to prove a settled request-path build sends none, and that a
-            // provisioning or freshly migrated one does.
-            // No other read decides it, so only this table can be named.
-            "blocks/auth/service.rs",
+            // Fault injectors: the redemption tests fail the insert of the
+            // account, the first write of its batch, to prove every token is
+            // back, and hold two redemptions at their lookup of the address,
+            // so that both have seen a site without an administrator.
+            "blocks/auth_ui/api/bootstrap.rs",
             // A fault injector: the security page reads the provider links
             // and THEN the user's `email_verified` flag, and the branch under
             // test is the flag read. `break_reads` fails the link list first;

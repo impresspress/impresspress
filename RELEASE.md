@@ -225,6 +225,52 @@ login page. After three seconds the page now says that the visitor is signed in
 and offers "Continue", to where a sign-in without a return address goes. The
 signup page does the same.
 
+### First administrator: set up while the site has none
+
+**What changes.**
+
+- **An administrator ends the setup, not the first account.** The settings for
+  the first administrator, `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL` with
+  `..._PASSWORD`, or `..._TOKEN`, are read while the site has no administrator,
+  however many visitors have signed up by then. Once there is one they are
+  ignored, as before.
+- **The administrator is always a new account.** When the configured address
+  belongs to an account already, that account keeps its role, the site starts,
+  and the log says to choose another address.
+- **A token has at least 32 characters.** `/b/admin/api/settings` refuses a
+  shorter one, and no start installs one. A native server that finds a shorter
+  one in its environment starts without it, and its log names the setting.
+- **Settings that create nobody** are an email without a password or a token, and
+  a shorter token that is stored or that a Worker passes on. They stop the start
+  or the deploy of a site without any account. A site that has accounts but no
+  administrator starts, and its log says which setting to correct.
+- **Redeeming a token** at `/b/auth/bootstrap` answers a 409 when the site has an
+  administrator or the address has an account. After that, or when the account
+  could not be created, every token is redeemable for as long as it was before.
+  The redemption that creates the administrator ends every other token.
+- **A token is redeemed and used for nothing else.** `require_role` of `auth@v1`
+  takes the credentials of an account, and no bootstrap token.
+
+**Why.** Visitors may sign up before the administrator is set up, and a mistake
+in the settings can be corrected in the same place.
+
+**Who has to act.**
+
+- A site that has no administrator yet and is set up with a shorter token.
+- Whoever sends the token as a bearer credential (`Authorization: Bearer`).
+- A site that has accounts, no administrator, and one of these settings: its next
+  start or deploy creates the administrator, or installs the token.
+
+**What to do.**
+
+- Set a longer token, such as the output of `openssl rand -hex 32`, and start
+  the server or deploy again. A site that has its administrator needs no token:
+  remove a shorter one from the environment of a native server, whose log names
+  it at each start.
+- Redeem the token at `/b/auth/bootstrap`, and sign in as that administrator for
+  the calls that carried the token.
+- Remove the settings if the site should have no administrator.
+
 ### Pages: which addresses answer JSON to a browser
 
 An address is the API's when it starts `/b/{block}/api/` or

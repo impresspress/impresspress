@@ -324,8 +324,10 @@ pub async fn find_by_email(ctx: &dyn Context, email: &str) -> Result<Option<User
 }
 
 /// Whether the table holds any account, live or not: one row read, never a
-/// `COUNT(*)` over the table (`limit 1`, `skip_count`). The question the
-/// bootstrap asks, and the one "has the bootstrap token been redeemed" is.
+/// `COUNT(*)` over the table (`limit 1`, `skip_count`). What tells a new site
+/// from one in use when the configured values create no administrator
+/// (`auth::bootstrap::run`); whether there is an administrator is
+/// [`crate::platform_state::user_roles::admin_exists`].
 pub async fn any_exists(ctx: &dyn Context) -> Result<bool, WaferError> {
     let page = db::list(
         ctx,

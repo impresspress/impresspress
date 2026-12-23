@@ -111,14 +111,15 @@ deploy by hand with `wrangler versions upload`, you have to run it yourself.
 The same bootstrap `impresspress serve` runs from the process environment
 (`auth::bootstrap`): with `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL` and
 `..._PASSWORD` set, the auth block's `Init` creates that account as the admin
-when there are no accounts yet, and does nothing once there are. On Workers
-the two are Worker secrets, which `src/lib.rs` hands to
+while the site has no administrator, and does nothing once it has one. The
+address must not belong to an account that signed up before. On Workers the two
+are Worker secrets, which `src/lib.rs` hands to
 `impresspress_cloudflare::run_with_config` as request config
 (`bootstrap_admin_config`); a `WAFER_RUN_SHARED__*` key is otherwise read from
 D1's variables table, which nobody can edit before there is an admin.
 
-Set them before the deploy that first runs `/_deploy/prepare` on the
-database — the first deploy, or any later one while there are no accounts:
+Set them before a deploy, whose `/_deploy/prepare` creates the admin — the
+first deploy, or any later one while there is no administrator:
 
 ```sh
 npx wrangler secret put WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL --name impresspress-webmcp-demo
@@ -131,7 +132,7 @@ first (it creates the Worker; the database gets no accounts from it), then the
 three commands above. Sign in at `/b/auth/login` with that email and password.
 
 Then delete the password secret and deploy again: it is a plaintext copy of
-the admin's password, and nothing reads it after first boot:
+the admin's password, and nothing reads it once the admin exists:
 
 ```sh
 npx wrangler secret delete WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD --name impresspress-webmcp-demo
