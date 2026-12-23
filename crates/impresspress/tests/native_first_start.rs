@@ -194,6 +194,10 @@ async fn an_empty_setting_is_unset() {
         "IMPRESSPRESS_PASSWORD_PEPPER_KEY",
         "IMPRESSPRESS_PASSWORD_PEPPER_PREVIOUS_KEYS",
         "IMPRESSPRESS_PASSWORD_PEPPER_REQUIRED",
+        // The first administrator, read while the site has none.
+        "WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL",
+        "WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD",
+        "WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN",
     ]
     .map(|setting| (setting, OsStr::new("")));
     let _server = project.started(&settings).await;
