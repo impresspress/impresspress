@@ -1,4 +1,5 @@
-//! `impresspress serve --port` reaches a native server.
+//! `impresspress serve --port` reaches a native server, and that server
+//! serves the project's own files.
 //!
 //! The sealed flow used to drop the flag, so the server bound whatever
 //! `IMPRESSPRESS_LISTEN` said; the embedded flow dropped it too, though it
@@ -59,6 +60,70 @@ async fn sealed_native_serves_on_the_port_flag_keeping_the_env_host() {
     .await
     .expect("nothing answered on the --port port");
     assert!(status.is_success(), "/health on --port answered {status}");
+}
+
+/// A site file is served under the address its name has, whatever the name
+/// holds: a space is `%20` in the address, and a `%` that is part of the name
+/// is `%25`.
+///
+/// This runs the program itself. `serve` loads its env file into the process
+/// environment, where the other test's values are, so a second server needs a
+/// process of its own.
+#[tokio::test]
+async fn a_file_with_a_space_in_its_name_is_served() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    // Where the search for a surrounding Cargo package stops.
+    std::fs::create_dir(root.join(".git")).expect("create .git");
+    let images = root.join("public/images");
+    std::fs::create_dir_all(&images).expect("create public/images");
+    std::fs::write(images.join("My Photo.png"), b"a photo").expect("write a file");
+    std::fs::write(images.join("50%20off.png"), b"a banner").expect("write a file");
+
+    let port = free_port();
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_impresspress"))
+        .args(["serve", "--port", &port.to_string()])
+        .current_dir(root)
+        .env("IMPRESSPRESS_LISTEN", format!("127.0.0.1:{port}"))
+        .env("IMPRESSPRESS_DB_PATH", root.join("impresspress.db"))
+        .env("IMPRESSPRESS_STORAGE_ROOT", root.join("data/storage"))
+        .env("IMPRESSPRESS_MODEL_CACHE_DIR", root.join("models"))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start the server");
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            if let Some(status) = server.try_wait().expect("ask for the server's status") {
+                panic!("the server stopped before answering: {status}");
+            }
+            if client.get(format!("{base}/health")).send().await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the server did not answer");
+
+    for (address, content) in [
+        ("/images/My%20Photo.png", "a photo"),
+        ("/images/50%2520off.png", "a banner"),
+    ] {
+        let response = client
+            .get(format!("{base}{address}"))
+            .send()
+            .await
+            .expect("send the request");
+        assert_eq!(response.status(), 200, "{address}");
+        assert_eq!(
+            response.text().await.expect("read the file"),
+            content,
+            "{address}"
+        );
+    }
 }
 
 #[tokio::test]

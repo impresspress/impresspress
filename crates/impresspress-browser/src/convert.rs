@@ -174,8 +174,8 @@ pub async fn request_to_message(
     }
 
     // `build_http_message` builds `kind`, `http.*` and normalized `req.*` meta
-    // from the method+path. Paths are served exactly as received — nothing in
-    // the request path rewrites them.
+    // from the method and the path, which it writes in its one spelling. The
+    // path is handed over as received: nothing here strips a part of it.
     let mut msg = http_codec::build_http_message(
         &method,
         &path,

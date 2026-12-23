@@ -927,16 +927,18 @@ impl Auth {
 
 /// One decoded HTTP request.
 ///
-/// Every field is already decoded: `query` and `headers` come from the
-/// request's meta (the host splits and percent-decodes the URL), `params`
+/// Every field but `path` is already decoded: `query` and `headers` come from
+/// the request's meta (the host splits and percent-decodes the URL), `params`
 /// from the route template that matched, and `body` is the raw bytes.
 #[derive(Clone, Debug, Default)]
 pub struct Request {
     /// Uppercased HTTP method.
     pub method: String,
-    /// Request path, without the query string.
+    /// Request path, without the query string. Percent-encoded, in the one
+    /// spelling the host gives every request (`/b/x/my%20files`).
     pub path: String,
-    /// Path parameters captured by the matched route's `{name}` segments.
+    /// Path parameters captured by the matched route's `{name}` segments,
+    /// decoded.
     pub params: Vec<(String, String)>,
     /// Decoded query parameters, in the order the host reported them.
     pub query: Vec<(String, String)>,
@@ -1317,6 +1319,10 @@ impl Block {
     /// First declaration wins. Matching is per whole segment, so
     /// `/b/x/items/{id}` matches `/b/x/items/7` and never `/b/x/items/7/tags`
     /// — a prefix match would let one endpoint swallow another's routes.
+    /// A template may be written with or without percent-encoding:
+    /// `/b/x/my files` and `/b/x/my%20files` are the same route. The path of a
+    /// request has no `//` and no `.` or `..` in it, so a template with one
+    /// matches nothing.
     pub fn route(&self, method: &str, path: &str) -> Option<(&Endpoint, Vec<(String, String)>)> {
         for endpoint in &self.endpoints {
             if endpoint.method.as_str() != method {
@@ -1330,7 +1336,11 @@ impl Block {
     }
 }
 
-/// Match `path` against a route `template`, capturing `{name}` segments.
+/// Match `path` against a route `template`, capturing `{name}` segments,
+/// decoded.
+///
+/// The host percent-encodes `path`. The author of the template may not have,
+/// so two literal segments are the same when they spell the same text.
 fn match_path(template: &str, path: &str) -> Option<Vec<(String, String)>> {
     let expected: Vec<&str> = template.split('/').collect();
     let actual: Vec<&str> = path.split('/').collect();
@@ -1346,12 +1356,43 @@ fn match_path(template: &str, path: &str) -> Option<Vec<(String, String)>> {
             // An empty capture would make `/b/x/items/` match
             // `/b/x/items/{id}` with an id of `""`.
             Some(_) if actual.is_empty() => return None,
-            Some(name) => params.push((name.to_string(), (*actual).to_string())),
-            None if expected != actual => return None,
+            Some(name) => {
+                // Bytes that are not text stay escaped, where the handler can
+                // see them.
+                let value = String::from_utf8(percent_decode(actual))
+                    .unwrap_or_else(|_| actual.to_string());
+                params.push((name.to_string(), value));
+            }
+            None if percent_decode(expected) != percent_decode(actual) => return None,
             None => {}
         }
     }
     Some(params)
+}
+
+/// The bytes a path segment spells. A `%` that starts no escape is a `%`.
+fn percent_decode(segment: &str) -> Vec<u8> {
+    let bytes = segment.as_bytes();
+    let digit = |at: usize| {
+        bytes
+            .get(at)
+            .and_then(|byte| char::from(*byte).to_digit(16))
+    };
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        match (bytes[at], digit(at + 1), digit(at + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                decoded.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            (byte, ..) => {
+                decoded.push(byte);
+                at += 1;
+            }
+        }
+    }
+    decoded
 }
 
 /// Route one request to its handler.

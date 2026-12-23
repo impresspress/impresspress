@@ -404,14 +404,18 @@ where
     // every request, including the fresh-runtime `/_deploy/*` funnels.
     impresspress_core::ui::assets::set_base_url_override(environment.asset_base_url());
 
-    if req.path() == "/_deploy/verify" {
+    // The path as every block reads it, in its one spelling, so the Worker's
+    // own routes and the site's take the same addresses for theirs.
+    let path = wafer_block::http_codec::canonical_path(&req.path());
+
+    if path == "/_deploy/verify" {
         return prepared_verify_endpoint(&req, &env, &environment).await;
     }
-    if req.path() == "/_deploy/prepared" {
+    if path == "/_deploy/prepared" {
         return prepared_status_endpoint(&req, &environment);
     }
-    if req.path() == "/_deploy/init" || req.path() == "/_deploy/prepare" {
-        let prepare_plan = req.path() == "/_deploy/prepare";
+    if path == "/_deploy/init" || path == "/_deploy/prepare" {
+        let prepare_plan = path == "/_deploy/prepare";
         return deploy_init_endpoint(
             req,
             env,
@@ -456,7 +460,7 @@ where
     // workers.dev lockdown so a preview host keeps hiding CSS/JS along with
     // everything else, matching how the embedded path behaves on that host.
     #[cfg(not(feature = "embed-assets"))]
-    if let Some((key, content_type)) = static_asset_target(&req.path()) {
+    if let Some((key, content_type)) = static_asset_target(&path) {
         return serve_static_asset_from_r2(&env, key, content_type).await;
     }
 
@@ -2592,15 +2596,22 @@ mod entry_wiring_tests {
         }
     }
 
-    /// `req` through `run_with_config` on a cold isolate, whose Env has `vars`
-    /// and a KV namespace that refuses every call: the response, what the
-    /// invocation logged and cost, and how many calls KV had.
+    /// `req` through `run_with_config` on a cold isolate, whose Env has `vars`,
+    /// a KV namespace that refuses every call and an empty R2 bucket: the
+    /// response, what the invocation logged and cost, and how many calls KV had.
     async fn send(
         req: worker::Request,
         vars: &[(&str, &str)],
     ) -> (worker::Response, invocation_log::Captured, f64) {
         let env = runtime_cache::tests::env_with_failing_kv();
         set_vars(&env, vars);
+        let empty_bucket = js_sys::Function::new_no_args(
+            "return new (class R2Bucket { async get() { return null; } })();",
+        )
+        .call0(&JsValue::NULL)
+        .expect("the fake bucket builds");
+        js_sys::Reflect::set(&env, &runner::R2_BINDING.into(), &empty_bucket)
+            .expect("bind the bucket");
         let ctx = worker::Context::new(
             JsValue::from(js_sys::Object::new()).unchecked_into::<worker::worker_sys::Context>(),
         );
@@ -2795,6 +2806,41 @@ mod entry_wiring_tests {
             let captured = cron(&env, vars).await;
             assert_eq!(runtime_cache::tests::kv_calls(&env), 0.0, "it asked KV");
             assert_only_the_command_was_logged(&captured);
+        }
+    }
+
+    /// The Worker's own routes read the path as every block does, in its one
+    /// spelling: each way to write a `/_deploy/` or `/b/static/` address is
+    /// answered by the same code, and what is none of them goes on to the
+    /// site (a 503 here, without a token secret).
+    #[wasm_bindgen_test]
+    async fn the_workers_own_routes_answer_every_spelling_of_their_path() {
+        for (path, status) in [
+            ("/_deploy/prepared", 404),
+            ("/%5Fdeploy/%70repared", 404),
+            ("//_deploy//prepared", 404),
+            ("/_deploy%2Fprepared", 503),
+        ] {
+            let (response, ..) = fetch_at(path, &[]).await;
+            assert_eq!(response.status_code(), status, "{path}");
+        }
+
+        // With the assets in the bucket, which here holds none of them.
+        #[cfg(not(feature = "embed-assets"))]
+        {
+            let asset = impresspress_core::ui::assets::entry("app.css").filename;
+            let (first, rest) = asset.split_at(1);
+            let escaped = format!("%{:02X}{rest}", first.as_bytes()[0]);
+            for path in [
+                format!("/b/static/{asset}"),
+                format!("/b/static/{escaped}"),
+                format!("//b/static//{asset}"),
+            ] {
+                let (response, ..) = fetch_at(&path, &[]).await;
+                assert_eq!(response.status_code(), 404, "{path}");
+            }
+            let (response, ..) = fetch_at("/b/static/app.css", &[]).await;
+            assert_eq!(response.status_code(), 503, "no asset has that name");
         }
     }
 

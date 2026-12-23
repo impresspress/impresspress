@@ -4710,11 +4710,15 @@ pub fn api_key_header(mut msg: Message, key: &str) -> Message {
     msg
 }
 
-/// Build an anonymous request `Message`. No `auth.user_id` meta set.
+/// Build an anonymous request `Message`. No `auth.user_id` meta set. The path
+/// is in the spelling every adapter gives it.
 pub fn anon_msg(action: &str, path: &str) -> Message {
     let mut m = Message::new("http.request");
     m.set_meta("req.action", action);
-    m.set_meta("req.resource", path);
+    m.set_meta(
+        "req.resource",
+        wafer_block::http_codec::canonical_path(path),
+    );
     m
 }
 

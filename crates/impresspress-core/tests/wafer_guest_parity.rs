@@ -264,6 +264,58 @@ fn request_frame_is_decoded_and_routed_with_path_params() {
     assert!(block.route("GET", "/b/newsletter/subscribe").is_none());
 }
 
+/// A route template may be written with or without percent-encoding, and a
+/// handler reads a path parameter as the text the client meant. The request is
+/// the one every adapter builds, whose path has one spelling.
+#[test]
+fn a_template_matches_in_any_spelling_and_its_parameters_are_decoded() {
+    use wafer_guest::{Block, Ctx, Endpoint, Method, Request, Response};
+
+    fn name_of(request: &Request, _ctx: &Ctx) -> Response {
+        Response::text(200, request.param("name").expect("the parameter"))
+    }
+    let answer = |template: &str, path: &str| {
+        let block =
+            Block::new("site/hello", "").endpoint(Endpoint::new(Method::Get, template, name_of));
+        let message =
+            wafer_block::http_codec::build_http_message::<_, &str, &str>("GET", path, "", "", []);
+        let frame =
+            serde_json::to_vec(&wafer_block::abi::CallFrameRef(&message, b"")).expect("encode");
+        let request = Request::from_frame(&frame).expect("decode");
+        let response = wafer_guest::dispatch(&block, &request);
+        (
+            response.status,
+            String::from_utf8(response.body).expect("text"),
+        )
+    };
+
+    for template in [
+        "/b/hello/my files/{name}",
+        "/b/hello/my%20files/{name}",
+        "/b/hello/%6dy%20files/{name}",
+    ] {
+        for (path, name) in [
+            ("/b/hello/my%20files/caf%c3%a9", "café"),
+            ("/b/hello/my%20files/a%2Fb", "a/b"),
+            ("/b/hello/my%20files/100%25", "100%"),
+            // Bytes that are not text stay as they were sent.
+            ("/b/hello/my%20files/%FF", "%FF"),
+        ] {
+            assert_eq!(
+                answer(template, path),
+                (200, name.to_string()),
+                "{path} on {template}"
+            );
+        }
+        for path in ["/b/hello/my%2520files/a", "/b/hello/my/files/a"] {
+            assert_eq!(answer(template, path).0, 404, "{path} on {template}");
+        }
+    }
+    // An escaped separator is part of its segment, in a template too.
+    assert_eq!(answer("/b/hello/a%2Fb/{name}", "/b/hello/a%2Fb/c").0, 200);
+    assert_eq!(answer("/b/hello/a%2Fb/{name}", "/b/hello/a/b/c").0, 404);
+}
+
 /// An empty `auth.user_id` is how the host spells "nobody is signed in".
 #[test]
 fn an_anonymous_request_has_no_user() {
