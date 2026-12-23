@@ -83,7 +83,7 @@ pub struct MultipartFile<'b> {
     /// The part's body — the actual file bytes, as they stand in the request.
     pub content: &'b [u8],
     /// `filename` parameter of the part's `Content-Disposition`. `None` when
-    /// it has none, and when nobody can tell where the one it has ends.
+    /// it has none, and when no quote ends the one it has.
     pub filename: Option<String>,
     /// The part's own `Content-Type` header, if present.
     pub content_type: Option<String>,
@@ -185,7 +185,13 @@ fn read_part(part: &[u8]) -> Option<Part<'_>> {
 /// `form-data; name="file"; filename="a;b.txt"`. `filename*` (RFC 5987) is
 /// another name than `filename`.
 fn parameter<'h>(header: &'h str, name: &str) -> Option<&'h str> {
-    split_parameters(header).find_map(|parameter| {
+    let mut rest = Some(header);
+    let mut parameters = std::iter::from_fn(|| {
+        let (parameter, behind) = split_parameter(rest?);
+        rest = behind;
+        Some(parameter)
+    });
+    parameters.find_map(|parameter| {
         let (found, value) = parameter.split_once('=')?;
         found
             .trim()
@@ -194,32 +200,53 @@ fn parameter<'h>(header: &'h str, name: &str) -> Option<&'h str> {
     })
 }
 
+/// The first parameter of `header`, and what stands behind the `;` after it.
+///
+/// A value in quotes ends at the first `"` that [`ends_value`], whether or
+/// not a backslash stands in front of it. A browser escapes no backslash: it
+/// sends the name `dir\` as `"dir\"`. Other clients do not escape a quote. A
+/// value without such a `"` is all the rest of `header`.
+fn split_parameter(header: &str) -> (&str, Option<&str>) {
+    let value = header
+        .find(['=', ';'])
+        .and_then(|at| header[at..].strip_prefix('='));
+    let behind_quotes = match value.and_then(|value| value.trim_start().strip_prefix('"')) {
+        Some(quoted) => quoted
+            .match_indices('"')
+            .map(|(at, _)| &quoted[at + 1..])
+            .find(|behind| ends_value(behind))
+            .unwrap_or_default(),
+        None => header,
+    };
+    match behind_quotes.split_once(';') {
+        Some((_, rest)) => (&header[..header.len() - rest.len() - 1], Some(rest)),
+        None => (header, None),
+    }
+}
+
+/// Whether a `"` ends its value, by what stands behind it: the end of the
+/// header, or a `;` and then nothing more or another parameter.
+///
+/// This looks no further than to the next `"`. So a header is read in one
+/// pass, however many quotes it holds.
+fn ends_value(behind: &str) -> bool {
+    let behind = behind.trim_start();
+    let Some(next) = behind.strip_prefix(';').map(str::trim_start) else {
+        return behind.is_empty();
+    };
+    // The name of a parameter is a token (RFC 9110 §5.6.2).
+    let behind_name = next
+        .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c));
+    next.is_empty() || (behind_name.len() < next.len() && behind_name.trim_start().starts_with('='))
+}
+
 /// The text of a parameter's value, in quotes or not. `None` for one that
-/// opens with a quote and does not end with one: nobody can tell where it ends.
+/// opens with a quote and has no other that ends it.
 fn read_value(value: &str) -> Option<String> {
     match value.strip_prefix('"') {
         Some(quoted) => quoted.strip_suffix('"').map(unescape),
         None => Some(value.to_string()),
     }
-}
-
-/// `header` split at every `;` that is not in quotes. Quotes open only behind
-/// a `=`, and one that [`unescape`] reads as text does not close them.
-fn split_parameters(header: &str) -> impl Iterator<Item = &str> {
-    let mut opens = false;
-    let mut quoted = false;
-    let mut escaped = false;
-    header.split(move |c| {
-        let splits = c == ';' && !quoted;
-        match c {
-            _ if escaped => escaped = false,
-            '\\' => escaped = quoted,
-            '"' => quoted = opens && !quoted,
-            _ => {}
-        }
-        opens = c == '=' || (opens && c.is_whitespace());
-        splits
-    })
 }
 
 /// The text of a value in quotes: `\"` in it is a `"`, and `\\` a `\`.
@@ -523,6 +550,8 @@ mod tests {
         for (sent, name) in [
             (r#""a;b.txt""#, Some("a;b.txt")),
             (r#""a\"b;c.txt""#, Some(r#"a"b;c.txt"#)),
+            (r#""a\";b.txt""#, Some(r#"a";b.txt"#)),
+            (r#""a\"""#, Some(r#"a""#)),
             // A backslash in front of anything else is one of the name's own.
             (r#""C:\dir\x.txt""#, Some(r"C:\dir\x.txt")),
             (r#""C:\\dir\\x.txt""#, Some(r"C:\dir\x.txt")),
@@ -531,13 +560,14 @@ mod tests {
             (r#""a%22b.txt""#, Some("a%22b.txt")),
             // Some clients do not escape a quote.
             (r#""a"b.txt""#, Some(r#"a"b.txt"#)),
+            (r#""a"b;c.txt""#, Some(r#"a"b;c.txt"#)),
             (r#""a"b.txt"; size=1"#, Some(r#"a"b.txt"#)),
             // Without quotes around it, a name ends at the first `;`.
             ("a.txt", Some("a.txt")),
             (r#"a"b.txt ; size="1""#, Some(r#"a"b.txt"#)),
-            // Where these end cannot be told. Their part is the file anyway.
-            (r#""a"b;c.txt""#, None),
+            // No quote ends these. Their part is the file anyway.
             (r#""a.txt"#, None),
+            (r#"""#, None),
         ] {
             let body = format!(
                 "--B\r\n\
@@ -549,6 +579,59 @@ mod tests {
             let file = file_of(body.as_bytes(), "multipart/form-data; boundary=B")
                 .expect("the part with a `filename`");
             assert_eq!(file.filename.as_deref(), name, "{sent}");
+        }
+    }
+
+    /// A value in quotes ends at the first quote behind which the header ends
+    /// or goes on with a parameter, also when a backslash stands in front of it.
+    #[test]
+    fn a_value_in_quotes_ends_where_the_next_parameter_begins() {
+        for (parameters, name, filename) in [
+            // As a browser sends the field `dir\`.
+            (r#"name="dir\"; filename="a.txt""#, r"dir\", "a.txt"),
+            (r#"name="a\""; filename="b.txt""#, r#"a""#, "b.txt"),
+            (r#"name="a;b" ; filename = "c.txt" ; "#, "a;b", "c.txt"),
+            (
+                r#"name="a"; filename*=utf-8''x; filename="b.txt";"#,
+                "a",
+                "b.txt",
+            ),
+        ] {
+            let header = format!("form-data; {parameters}");
+            let text = |of| parameter(&header, of).and_then(read_value);
+            assert_eq!(text("name").as_deref(), Some(name), "{header}");
+            assert_eq!(text("filename").as_deref(), Some(filename), "{header}");
+        }
+        assert_eq!(
+            boundary_of(r#"multipart/form-data; boundary="a"b;c\"; charset=utf-8"#),
+            Some(Boundary(r#"a"b;c\"#.to_string()))
+        );
+    }
+
+    /// A header can be as long as the body around it, and full of quotes. It
+    /// is read in one pass: with another one for each quote or parameter, this
+    /// test would run for hours.
+    #[test]
+    fn a_header_of_a_megabyte_is_read_in_one_pass() {
+        let megabyte_of = |piece: &str| piece.repeat(1024 * 1024 / piece.len());
+        for piece in [
+            "\"",
+            "\"; ",
+            "\"; a",
+            "\\\"b;",
+            "=\"b;",
+            "\" ;=",
+            "\"\t\t\t\t",
+        ] {
+            let value = format!("\"{}b\"", megabyte_of(piece));
+            let header = format!("form-data; filename={value}; name=\"file\"");
+            let filename = parameter(&header, "filename");
+            assert!(filename == Some(&value), "{piece:?}: not the whole value");
+            assert_eq!(parameter(&header, "name"), Some("\"file\""), "{piece:?}");
+        }
+        for piece in ["; ", "; a", ";=", "; a=\"\"", "; a=\"b", "; a=\";"] {
+            let header = format!("form-data{}", megabyte_of(piece));
+            assert_eq!(parameter(&header, "filename"), None, "{piece:?}");
         }
     }
 

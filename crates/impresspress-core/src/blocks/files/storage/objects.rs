@@ -2749,6 +2749,8 @@ mod integration_tests {
         for (filename, key, bytes) in [
             ("a;b.txt", "a;b.txt", b"bytes".as_slice()),
             (r#"a\"b;c.txt"#, r#"a"b;c.txt"#, b"bytes"),
+            (r#"a\";b.txt"#, r#"a";b.txt"#, b"bytes"),
+            (r#"not"escaped;c.txt"#, r#"not"escaped;c.txt"#, b"bytes"),
             ("folder; one/a.txt", "folder; one/a.txt", b"bytes"),
             ("empty.txt", "empty.txt", b""),
         ] {
@@ -2769,10 +2771,33 @@ mod integration_tests {
         }
     }
 
-    /// Nobody can tell where the name in `filename="a"b;c.txt"` ends. Its part
-    /// is the file all the same: `?key=` stores that part's bytes, not those
-    /// of a part behind it with a clear name. Only an upload that needs the
-    /// name for its key is refused.
+    /// A browser sends a field called `dir\` as `name="dir\"`. The name of the
+    /// file comes behind it, and the file is stored as any other is.
+    #[tokio::test]
+    async fn a_field_name_may_end_in_a_backslash() {
+        let ctx = ctx_with_storage().await;
+        seed_bucket(&ctx, "assets", "alice").await;
+        let envelope = String::from_utf8(multipart_envelope("XX", "a.txt", b"bytes"))
+            .expect("text")
+            .replace(r#"name="file""#, r#"name="dir\""#);
+
+        for (query_key, key) in [("x.txt", "x.txt"), ("", "a.txt")] {
+            let msg = upload_msg("assets", query_key, "multipart/form-data; boundary=XX");
+            let body = InputStream::from_bytes(envelope.clone().into_bytes());
+            let out = handle_upload_object(&ctx, &msg, body).await;
+
+            assert_eq!(output_json(out).await["key"], serde_json::json!(key));
+            let (stored, _) = stored_object(&ctx, "assets", key)
+                .await
+                .unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert_eq!(stored, b"bytes", "{key}");
+        }
+    }
+
+    /// No quote ends the name in `filename="a.txt`, so nobody can tell what it
+    /// is. Its part is the file all the same: `?key=` stores that part's
+    /// bytes, not those of a part behind it with a clear name. Only an upload
+    /// that needs the name for its key is refused.
     #[tokio::test]
     async fn a_file_whose_name_cannot_be_read_is_stored_under_the_key_it_is_given() {
         let ctx = ctx_with_storage().await;
@@ -2780,7 +2805,10 @@ mod integration_tests {
         let form = "multipart/form-data; boundary=XX";
         // One body with both parts: the second begins at the delimiter that
         // ends the first.
-        let first = multipart_envelope("XX", r#"a"b;c.txt"#, b"first");
+        let first = String::from_utf8(multipart_envelope("XX", "a.txt", b"first"))
+            .expect("text")
+            .replace(r#"filename="a.txt""#, r#"filename="a.txt"#)
+            .into_bytes();
         let second = multipart_envelope("XX", "second.txt", b"second");
         let body = [
             first.strip_suffix(b"--\r\n").expect("closing delimiter"),

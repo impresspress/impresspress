@@ -265,9 +265,8 @@ that writes its own `Content-Type` has to name the boundary its body uses.
 
 When such an upload has no `?key=`, the file's name in the body is its key.
 Quotes now hold that name together: `filename="a;b.txt"` is stored as
-`a;b.txt`. Between them, `\"` stands for `"` and `\\` for `\`. When nobody can
-tell where a name ends, as in `filename="a"b;c.txt"`, the answer is a 400 that
-asks for `?key=`.
+`a;b.txt`. Between them, `\"` stands for `"` and `\\` for `\`. A name that no
+quote ends, as in `filename="a.txt`, gets a 400 that asks for `?key=`.
 
 **Embedders (Rust):** in `impresspress_core::multipart`, `multipart_header`
 takes the place of `multipart_boundary`, and `extract_multipart_file` takes the
