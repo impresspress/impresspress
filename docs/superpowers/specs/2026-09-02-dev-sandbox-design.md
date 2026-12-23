@@ -1398,9 +1398,16 @@ and read together with this list.
     and nobody has changed since (`untouched_import` in `workspace.json`); and
     no account was created since the first look for a seed
     (`first_seed_check_at` in `runtime_state`), because the snapshot replaces
-    every account. Why a seed is not live is recorded in
-    `IMPRESSPRESS__DEV__SEED_ERROR`, for a manifest that could not be fetched
-    and for an instance in use as well.
+    every account. What an earlier version imported and did not stage has no
+    mark. But every change under `site/` has always been published at once, so
+    site files without a generation are an import's, and the first look marks
+    them.
+
+    Why a seed is not live is recorded in `IMPRESSPRESS__DEV__SEED_ERROR`, for
+    a manifest that could not be fetched and for an instance in use as well.
+    Whichever start finds the reason records it, one that cannot finish what
+    an earlier start staged included, and the commit that takes the seed live
+    deletes it.
 
     The whole bundle is fetched and checked before anything is written. Then
     the blobs, the artifacts and the marked workspace are stored. The rows —

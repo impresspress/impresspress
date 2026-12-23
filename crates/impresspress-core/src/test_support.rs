@@ -3288,6 +3288,9 @@ pub struct FailingDbOpContext {
     /// How many matching calls to fail after those, shared the same way.
     /// `usize::MAX` is every one; see [`FailingDbOpContext::once`].
     failures_left: Arc<std::sync::atomic::AtomicUsize>,
+    /// Whether a failed call is made all the same; see
+    /// [`FailingDbOpContext::although_applied`].
+    applied: bool,
 }
 
 /// Request-body shape shared by every `wafer-run/database` wire request:
@@ -3356,7 +3359,17 @@ impl FailingDbOpContext {
             error,
             passes_before_failing: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             failures_left: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+            applied: false,
         }
+    }
+
+    /// Make a failed call all the same, and answer the error instead of what
+    /// it answered: a write that is in the database although its caller is
+    /// told that it failed. That is what a write is in the browser when the
+    /// export that should save it fails.
+    pub fn although_applied(mut self) -> Self {
+        self.applied = true;
+        self
     }
 
     /// Fail one matching call and let every later one through: a write that
@@ -3419,18 +3432,25 @@ impl Context for FailingDbOpContext {
                 Err(e) => return OutputStream::error(e),
             };
             let collections = named_collections(&msg, &bytes);
-            if self
-                .failing
-                .iter()
-                .any(|(op, table)| *op == msg.action() && collections.iter().any(|c| c == table))
-                && !self.let_one_pass()
-            {
+            let fails =
+                self.failing.iter().any(|(op, table)| {
+                    *op == msg.action() && collections.iter().any(|c| c == table)
+                }) && !self.let_one_pass();
+            if fails && !self.applied {
                 return OutputStream::error(self.error.clone());
             }
-            return self
+            let answer = self
                 .inner
                 .call_block(name, msg, InputStream::from_bytes(bytes))
                 .await;
+            if !fails {
+                return answer;
+            }
+            // Read to its end, because a call is over only then.
+            return match answer.collect_buffered().await {
+                Ok(_) => OutputStream::error(self.error.clone()),
+                Err(refused) => OutputStream::error(refused.into()),
+            };
         }
         self.inner.call_block(name, msg, input).await
     }

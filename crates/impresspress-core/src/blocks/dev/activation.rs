@@ -51,7 +51,8 @@
 //!   ([`converge_on_boot`]).
 //!
 //! The commit is one write ([`repo::commit_activation`]), and nothing that
-//! follows it fails the activation: the generation is live.
+//! follows it fails the activation: the generation is live. What was recorded
+//! about a seed that was not live yet goes in that write.
 //!
 //! **The journal is at rest only when nothing is owed.** Putting something
 //! back can fail as well, on a disk that is full for example. The journal then
@@ -109,7 +110,7 @@ use super::{
         generations::{GenerationCause, GenerationRow, GenerationStatus, NewGeneration},
         runtime_state::{ActivationPhase, RuntimeState},
     },
-    retention, workspace,
+    retention, seed, workspace,
 };
 use crate::util::now_millis;
 
@@ -1041,12 +1042,19 @@ impl<'a> Run<'a> {
 
         // --- Commit --------------------------------------------------------
         let now = repo::now();
+        // What was recorded about a seed that was not live is over then.
+        let also = if row.cause == GenerationCause::Seed {
+            vec![seed::clear_failure_op()]
+        } else {
+            Vec::new()
+        };
         repo::commit_activation(
             self.ctx,
             &row.id,
             previous.map(|(row, _)| row.id.as_str()),
             state,
             &now,
+            also,
         )
         .await
         .map_err(storage_error)?;
@@ -1639,6 +1647,9 @@ pub async fn converge_on_boot(
                         error = %e,
                         "dev sandbox: could not finish the activation the journal names",
                     );
+                    if row.cause == GenerationCause::Seed {
+                        seed::record_not_started(ctx, &e).await;
+                    }
                 }
             }
             // Not a failed boot either, whatever becomes of it: an instance

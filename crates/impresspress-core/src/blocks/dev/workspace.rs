@@ -142,7 +142,9 @@ pub struct Workspace {
     /// generation whose they are: an import that ended before its generation
     /// was staged left them, and the next one may replace them
     /// (`super::seed::readiness`). Absent reads as `false`: they are
-    /// somebody's work.
+    /// somebody's work. A start that finds what a version without the mark
+    /// left settles once which of the two it is
+    /// (`super::seed::record_first_look`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub untouched_import: bool,
 }

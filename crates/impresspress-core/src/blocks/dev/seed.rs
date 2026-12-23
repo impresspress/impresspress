@@ -33,6 +33,10 @@
 //! replaces, and one that ends after it has left a generation that
 //! `activation::converge_on_boot` finishes.
 //!
+//! Until the seed is live, [`SEED_ERROR_KEY`] says why it is not. Whichever
+//! start finds the reason records it, and whichever takes the seed live
+//! deletes it, in the write that does so ([`repo::commit_activation`]).
+//!
 //! # Why a fetch seam rather than a URL
 //!
 //! `impresspress-core` has no HTTP client, and the host that does — the
@@ -403,12 +407,26 @@ pub enum Readiness {
     InUse(String),
 }
 
+/// Whether a generation is in the ledger, whatever became of it.
+///
+/// Both halves of the question are needed. `active_generation_id` alone would
+/// call an instance whose only generation *failed* fresh, and an empty ledger
+/// alone would miss nothing today but says what is actually meant — "nothing
+/// has ever been staged here".
+async fn is_seeded(ctx: &dyn Context) -> Result<bool, String> {
+    let state = runtime_state::read(ctx).await.map_err(|e| e.message)?;
+    if state.active_generation_id.is_some() {
+        return Ok(true);
+    }
+    let recent = repo::generations::list_recent(ctx, 1)
+        .await
+        .map_err(|e| e.message)?;
+    Ok(!recent.is_empty())
+}
+
 /// What this instance is to the seed its origin serves.
 ///
-/// The ledger is asked first, and both halves of the question are needed.
-/// `active_generation_id` alone would call an instance whose only generation
-/// *failed* fresh, and an empty ledger alone would miss nothing today but
-/// says what is actually meant — "nothing has ever been staged here".
+/// The ledger is asked first ([`is_seeded`]).
 ///
 /// Then the workspace. Files in it are somebody's work, except those an
 /// import stored and nobody has changed since
@@ -418,19 +436,12 @@ pub enum Readiness {
 /// Then the accounts, because a bundle's `data.json` replaces every one of
 /// them. The starter admin's is there before the first look for a seed, so
 /// an account created after that look
-/// ([`runtime_state::first_seed_check`]) is a person's. It is not asked for
-/// when no look is recorded — this is the first start, or the first since
-/// looks are recorded — or when there is no accounts table, because the
+/// ([`runtime_state::first_seed_check`]) is a person's. One made before looks
+/// were recorded cannot be told from the starter admin's. Nothing is asked
+/// when no look is recorded, or when there is no accounts table, because the
 /// runtime carries no auth block.
 pub async fn readiness(ctx: &dyn Context) -> Result<Readiness, String> {
-    let state = runtime_state::read(ctx).await.map_err(|e| e.message)?;
-    if state.active_generation_id.is_some() {
-        return Ok(Readiness::Seeded);
-    }
-    let recent = repo::generations::list_recent(ctx, 1)
-        .await
-        .map_err(|e| e.message)?;
-    if !recent.is_empty() {
+    if is_seeded(ctx).await? {
         return Ok(Readiness::Seeded);
     }
 
@@ -460,6 +471,37 @@ pub async fn readiness(ctx: &dyn Context) -> Result<Readiness, String> {
     Ok(Readiness::Fresh)
 }
 
+/// Record the first look for a seed ([`runtime_state::mark_first_seed_check`]),
+/// and settle with it whose the files are that a version before the mark
+/// left. For an instance that is not seeded.
+///
+/// Such a version did not mark what an import stored. But it published every
+/// change under `site/` before it answered, so where nothing was ever staged,
+/// a file there was left by an import that ended early (or by an edit that did,
+/// and was never answered). The files get the mark now
+/// ([`Workspace::untouched_import`]), and from here on it alone says whose
+/// they are: this start may not reach the origin, and the next one has to know
+/// it too. A block is edited without publishing anything, so files of blocks
+/// alone are somebody's work.
+///
+/// The mark is saved first: a start that ends in between has not looked yet.
+async fn record_first_look(ctx: &dyn Context) -> Result<(), String> {
+    let looked = runtime_state::first_seed_check(ctx)
+        .await
+        .map_err(|e| e.message)?;
+    if looked.is_some() {
+        return Ok(());
+    }
+    let mut ws = workspace::load(ctx).await.map_err(|e| e.message)?;
+    if !ws.untouched_import && !workspace::site_manifest(&ws).is_empty() {
+        ws.untouched_import = true;
+        workspace::save(ctx, &ws).await.map_err(|e| e.message)?;
+    }
+    runtime_state::mark_first_seed_check(ctx, &now_iso())
+        .await
+        .map_err(|e| e.message)
+}
+
 /// Put the origin's seed on this instance, when there is one and the
 /// instance is nobody's: import it and activate it as generation 0.
 ///
@@ -469,8 +511,8 @@ pub async fn readiness(ctx: &dyn Context) -> Result<Readiness, String> {
 /// uses the instance.
 ///
 /// The first look is recorded before anything is fetched
-/// ([`runtime_state::mark_first_seed_check`]): whatever this start finds, an
-/// account created from now on is one somebody made here.
+/// ([`record_first_look`]): whatever this start finds, an account created
+/// from now on is one somebody made here.
 ///
 /// An `Err` is for the caller to report. The same text is recorded in
 /// [`SEED_ERROR_KEY`] when it is about the bundle or its activation, and so
@@ -482,13 +524,11 @@ pub async fn on_boot(
     shared: &Arc<DevShared>,
     fetch: &dyn SeedFetch,
 ) -> Result<Option<ActivationOutcome>, String> {
-    let readiness = readiness(ctx).await?;
-    if readiness == Readiness::Seeded {
+    if is_seeded(ctx).await? {
         return Ok(None);
     }
-    runtime_state::mark_first_seed_check(ctx, &now_iso())
-        .await
-        .map_err(|e| e.message)?;
+    record_first_look(ctx).await?;
+    let readiness = readiness(ctx).await?;
 
     let served = match fetch.try_get(MANIFEST_URL).await {
         Ok(served) => served,
@@ -559,12 +599,12 @@ pub async fn on_boot(
 /// Two things can have happened, and they differ in what the next start does.
 /// The generation could not be staged: then none of the bundle's rows is
 /// there either, and the next start imports again. Or it is in the ledger and
-/// did not go live: then no start does. [`readiness`] is what the next start
-/// goes by, so it is asked which of the two it was.
+/// did not go live: then no start does. The next start goes by the ledger
+/// ([`is_seeded`]), so it is asked which of the two it was.
 async fn not_live(ctx: &dyn Context, manifest: &SeedManifest, error: &ActivationError) -> String {
-    match readiness(ctx).await {
-        Ok(Readiness::Seeded) => format!("the seed was imported and could not be started: {error}"),
-        Ok(Readiness::Fresh | Readiness::InUse(_)) => match &manifest.data {
+    match is_seeded(ctx).await {
+        Ok(true) => not_started(error),
+        Ok(false) => match &manifest.data {
             // Where to look when it is one of the rows that is refused.
             Some(data) => format!(
                 "the seed was not imported (its rows are in {}): {error}",
@@ -574,6 +614,18 @@ async fn not_live(ctx: &dyn Context, manifest: &SeedManifest, error: &Activation
         },
         Err(_) => format!("the seed could not be started: {error}"),
     }
+}
+
+/// Why a seed whose generation is in the ledger is not live.
+fn not_started(error: &ActivationError) -> String {
+    format!("the seed was imported and could not be started: {error}")
+}
+
+/// Record why the seed is not live, for a start that could not finish the
+/// generation an earlier one staged (`activation::converge_on_boot`).
+/// Whatever is recorded until then is about an import that has worked since.
+pub(super) async fn record_not_started(ctx: &dyn Context, error: &ActivationError) {
+    record_failure(ctx, &not_started(error)).await;
 }
 
 /// The manifest in `bytes`, or `None` when they are not one.
@@ -643,15 +695,12 @@ pub async fn import(
     fetch: &dyn SeedFetch,
 ) -> Result<Option<ActivationIntent>, String> {
     let outcome = import_bundle(ctx, control, bypass, manifest, fetch).await;
-    match &outcome {
-        // An attempt that ran and failed, and an attempt that ran and worked:
-        // both are facts about THIS instance, and the second has to clear the
-        // first or a fixed bundle would boot into a stale complaint. A
-        // `Ok(None)` made no attempt at all (this instance is not `Fresh`)
-        // and writes nothing.
-        Err(message) => record_failure(ctx, message).await,
-        Ok(Some(_)) => clear_failure(ctx).await,
-        Ok(None) => {}
+    // An attempt that failed is a fact about THIS instance. One that worked
+    // does not end what an earlier one recorded: the seed is not live yet
+    // ([`clear_failure_op`]). And `Ok(None)` made no attempt at all, because
+    // this instance is not `Fresh`.
+    if let Err(message) = &outcome {
+        record_failure(ctx, message).await;
     }
     outcome
 }
@@ -1331,8 +1380,9 @@ const SEED_ERROR_DESCRIPTION: &str =
      is tried again on the next load, for as long as nobody has used this instance: made a file \
      in the workspace, or created an account. A site that was imported and could not be started \
      is not tried again. To import it after that, load the site in a fresh browser profile, or \
-     clear this site's data, which also deletes what was made here. The row clears itself when an \
-     import succeeds, or when nothing is served at /seed/ any more.";
+     clear this site's data, which also deletes what was made here. The row clears itself when \
+     the site goes live, or when a load that still looks for it finds that nothing is served at \
+     /seed/ any more.";
 
 /// Record why this instance's site is not the origin's seed.
 ///
@@ -1345,7 +1395,8 @@ const SEED_ERROR_DESCRIPTION: &str =
 /// start tries a missed or refused import again ([`on_boot`]). The one
 /// failure no start retries is recorded here too: a seed that was imported
 /// and would not activate leaves an equally empty site, and its generation in
-/// the ledger ([`Readiness::Seeded`]).
+/// the ledger ([`Readiness::Seeded`]). When the seed goes live after all, the
+/// row goes ([`clear_failure_op`]).
 ///
 /// A text that is recorded already is not written again: every start of an
 /// instance in use has the same one, and in the browser each write exports
@@ -1382,8 +1433,7 @@ async fn record_failure(ctx: &dyn Context, message: &str) {
     }
 }
 
-/// Clear the row a previous refusal left, after an import that worked or a
-/// start that found no seed.
+/// Clear what an earlier start recorded, for one that found no seed.
 ///
 /// Deleted rather than blanked: a healthy instance should not carry an empty
 /// explanation of a failure that is over. Asked for first, because every start
@@ -1404,6 +1454,13 @@ async fn clear_failure(ctx: &dyn Context) {
              and could not be cleared",
         );
     }
+}
+
+/// Clear it, as one write of the batch that takes the seed live
+/// ([`repo::commit_activation`]), so that nothing is recorded about a seed
+/// that is live, and what is recorded about one that is not stays.
+pub(super) fn clear_failure_op() -> BatchWrite {
+    variables::delete_by_key_op(SEED_ERROR_KEY)
 }
 
 /// What is recorded about this instance's seed, if anything is.

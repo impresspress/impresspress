@@ -50,8 +50,8 @@ pub struct StatusResponse {
     ///
     /// Null once the seed is live, and where the origin serves none. A sandbox
     /// whose seed was refused boots with an empty site and no other sign of
-    /// it, so this is where the cause is read. The next load tries again,
-    /// until the sandbox is in use.
+    /// it, so this is where the cause is read. The next load tries a missed or
+    /// refused import again, until the sandbox is in use.
     pub seed_error: Option<String>,
     /// The template this sandbox was seeded from, or null when the seed
     /// carried no sandbox block. What an agent reads to know which guide

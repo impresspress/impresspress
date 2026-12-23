@@ -201,12 +201,14 @@ them or none, and the next load goes on from there.
 A load that finds no bundle, or one it cannot fetch or has to refuse, is made
 up for by the next, for as long as nobody uses the site: once the workspace
 holds a file, or an account was created since the first load, nothing is
-imported over them. A seed that was imported and could not be started is not
+imported over them. An import that an earlier version left half done is made
+up for as well. A seed that was imported and could not be started is not
 imported again.
 
 `IMPRESSPRESS__DEV__SEED_ERROR`, which `dev_status` reports as `seed_error`,
-says why the bundle is not on the site. That now includes a manifest that
-could not be fetched, and a site that is in use.
+says why the bundle is not on the site, and is gone as soon as it is. That now
+includes a manifest that could not be fetched, a site that is in use, and a
+seed that a later load could not start.
 
 A file whose name contains a space, `#`, `?` or `%` can be exported and
 imported like any other.

@@ -54,6 +54,9 @@ use wafer_block::{
     db::{Filter, FilterOp},
     wire::database::{BatchWrite, OnConflict, UpsertRequest},
 };
+// For the export and the tests: the rows of an import are written by whoever
+// stages its generation.
+#[cfg(any(test, feature = "block-dev", feature = "test-support"))]
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, ErrorCode, WaferError};
 

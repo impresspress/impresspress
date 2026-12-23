@@ -3151,7 +3151,7 @@
                       "type": "integer"
                     },
                     "seed_error": {
-                      "description": "Why the seed its origin serves is not live on this instance, if it is not.\n\nNull once the seed is live, and where the origin serves none. A sandbox\nwhose seed was refused boots with an empty site and no other sign of\nit, so this is where the cause is read. The next load tries again,\nuntil the sandbox is in use.",
+                      "description": "Why the seed its origin serves is not live on this instance, if it is not.\n\nNull once the seed is live, and where the origin serves none. A sandbox\nwhose seed was refused boots with an empty site and no other sign of\nit, so this is where the cause is read. The next load tries a missed or\nrefused import again, until the sandbox is in use.",
                       "type": [
                         "string",
                         "null"

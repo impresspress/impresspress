@@ -31,9 +31,9 @@ use impresspress_core::{
             validation, workspace, DevShared,
         },
     },
-    test_support::{anon_msg, output_http_status, TestContext},
+    test_support::{anon_msg, output_http_status, FailingDbOpContext, TestContext},
 };
-use wafer_block::{Allowlist, BlockCapabilities};
+use wafer_block::{Allowlist, BlockCapabilities, ServiceOp};
 use wafer_core::clients::{config, database as db, storage};
 use wafer_run::{AuthLevel, BlockEndpoint, BlockInfo};
 
@@ -1549,33 +1549,21 @@ async fn a_refused_import_records_its_reason_for_the_admin() {
     );
 }
 
-/// An instance that is not fresh makes no attempt, so it records nothing —
-/// and an import that works clears what an earlier refusal left, or a fixed
-/// bundle would boot into a stale complaint.
+/// An import that works clears what an earlier refusal left, or a fixed bundle
+/// would boot into a stale complaint.
 #[tokio::test]
 async fn an_import_that_works_clears_an_earlier_refusal() {
-    let (ctx, control) = fixture().await;
-    seed::import(
-        &ctx,
-        control.as_ref(),
-        &fake_bypass_rules(),
-        &manifest(),
-        &bundle().with(&seed::site_url("assets/app.js"), b"alert('gotcha')"),
-    )
-    .await
-    .expect_err("the tampered bundle is refused");
+    let (ctx, _control) = fixture().await;
+    let shared = ctx.dev_shared();
+    seed::on_boot(&ctx, &shared, &changed_bundle())
+        .await
+        .expect_err("the tampered bundle is refused");
     assert!(recorded_seed_error(&ctx).await.is_some());
 
-    seed::import(
-        &ctx,
-        control.as_ref(),
-        &fake_bypass_rules(),
-        &manifest(),
-        &bundle(),
-    )
-    .await
-    .expect("the intact bundle imports")
-    .expect("still fresh — the refusal stored nothing");
+    seed::on_boot(&ctx, &shared, &served(&manifest(), bundle()))
+        .await
+        .expect("the intact bundle imports")
+        .expect("still fresh — the refusal stored nothing");
 
     assert_eq!(recorded_seed_error(&ctx).await, None);
     assert_eq!(seed::last_failure(&ctx).await.expect("read"), None);
@@ -2131,7 +2119,13 @@ async fn a_start_that_was_cut_short_is_made_up_for_with_the_version_served_now()
         .expect("boot")
         .expect("the second start imports");
     assert_eq!(seeded.generation.site_files, Some(2));
+    assert_only_the_next_version_is_here(&ctx, &second).await;
+}
 
+/// That [`next_version`]'s bundle, whose manifest is `second` and whose
+/// product is the "Big mug", is live: nothing of it is there twice, and
+/// nothing of the version before it is left.
+async fn assert_only_the_next_version_is_here(ctx: &TestContext, second: &SeedManifest) {
     for entry in &second.site {
         let published = ctx
             .storage_get("wafer-run/web", "site", &entry.path)
@@ -2139,7 +2133,7 @@ async fn a_start_that_was_cut_short_is_made_up_for_with_the_version_served_now()
             .unwrap_or_else(|e| panic!("{} is not live: {e:?}", entry.path));
         assert_eq!(blobs::sha256_hex(&published), entry.sha256);
     }
-    let ws = workspace::load(&ctx).await.expect("workspace");
+    let ws = workspace::load(ctx).await.expect("workspace");
     assert_eq!(
         ws.files.keys().collect::<Vec<_>>(),
         [
@@ -2148,17 +2142,16 @@ async fn a_start_that_was_cut_short_is_made_up_for_with_the_version_served_now()
             "site/index.html"
         ]
     );
-    // Nothing is there twice, and nothing of the first version is left.
     assert_eq!(
-        stored(&ctx, blobs::FOLDER).await,
+        stored(ctx, blobs::FOLDER).await,
         ws.files
             .values()
             .map(|entry| entry.sha256.clone())
             .collect::<BTreeSet<_>>()
     );
-    assert_eq!(stored(&ctx, artifacts::FOLDER).await.len(), 1);
+    assert_eq!(stored(ctx, artifacts::FOLDER).await.len(), 1);
     assert_eq!(
-        rows_brought(&ctx).await,
+        rows_brought(ctx).await,
         [
             ["Big mug"],
             ["owner@shop.example"],
@@ -2166,7 +2159,117 @@ async fn a_start_that_was_cut_short_is_made_up_for_with_the_version_served_now()
             ["shop"]
         ]
     );
-    assert_eq!(recorded_seed_error(&ctx).await, None);
+    assert_eq!(recorded_seed_error(ctx).await, None);
+}
+
+/// End a first start of a version before this one between the import and its
+/// generation, with [`shop_data`]'s `data`.
+///
+/// That version marked no files, wrote every row before the generation, and
+/// did not record when a seed was first looked for. The bundle has no block,
+/// so that no row is missing here: that version wrote a build for each, too.
+async fn end_a_start_of_an_older_version(ctx: &TestContext, shared: &Arc<DevShared>, data: &[u8]) {
+    let (manifest, files) = with_data(data);
+    let manifest = SeedManifest {
+        blocks: Vec::new(),
+        ..manifest
+    };
+    end_a_start_before_its_generation_is_staged(ctx, shared, &served(&manifest, files)).await;
+    let mut ws = workspace::load(ctx).await.expect("workspace");
+    ws.untouched_import = false;
+    workspace::save(ctx, &ws).await.expect("save the workspace");
+    data_snapshot::import(ctx, &serde_json::from_slice(data).expect("the snapshot"))
+        .await
+        .expect("write the rows");
+    seed_info::write(
+        ctx,
+        &seed_info::SeedInfo {
+            template: "blank".to_string(),
+            suggested_prompt: "Build me a shop.".to_string(),
+            guide_markdown: String::from_utf8(GUIDE.to_vec()).expect("text"),
+            llms_text: None,
+        },
+    )
+    .await
+    .expect("write the sandbox's row");
+    forget_the_first_look(ctx).await;
+}
+
+/// No version before this one recorded when a seed was first looked for.
+async fn forget_the_first_look(ctx: &TestContext) {
+    let forgotten = db::exec_raw(
+        &ctx.fixture(),
+        "UPDATE impresspress__dev__runtime_state SET first_seed_check_at = NULL",
+        &[],
+    )
+    .await
+    .expect("forget the look");
+    assert_eq!(forgotten, 1);
+}
+
+/// An import that a version before this one left half done is made up for as
+/// well, although nothing in the workspace says that it was one. The start
+/// that finds it may not reach the origin, and leaves it to the next.
+#[tokio::test]
+async fn an_import_an_older_version_left_half_done_is_made_up_for() {
+    for offline_at_first in [false, true] {
+        let (ctx, _control) = shop_fixture().await;
+        let shared = ctx.dev_shared();
+        end_a_start_of_an_older_version(&ctx, &shared, &shop_data("prod-1", "Mug")).await;
+
+        if offline_at_first {
+            seed::on_boot(&ctx, &shared, &UnreachableOrigin)
+                .await
+                .expect_err("the manifest could not be fetched");
+        }
+        let (second, files) = next_version(&shop_data("prod-1", "Big mug"));
+        seed::on_boot(&ctx, &shared, &served(&second, files))
+            .await
+            .expect("boot")
+            .unwrap_or_else(|| panic!("nothing imported (offline at first: {offline_at_first})"));
+        assert_only_the_next_version_is_here(&ctx, &second).await;
+    }
+}
+
+/// Files without a mark are taken for an import's only by the first look, and
+/// only when some of them are the site's. A block is edited without publishing
+/// anything, and from the first look on an import marks what it stores.
+#[tokio::test]
+async fn files_that_may_be_somebodys_work_are_kept() {
+    let origin = served(&manifest(), bundle());
+    for (whose, site_files) in [
+        ("a block, on an instance of an older version", false),
+        ("a site without a mark, after the first look", true),
+    ] {
+        let (ctx, _control) = fixture().await;
+        let shared = ctx.dev_shared();
+        if site_files {
+            end_a_start_before_its_generation_is_staged(&ctx, &shared, &origin).await;
+            let mut ws = workspace::load(&ctx).await.expect("workspace");
+            ws.untouched_import = false;
+            workspace::save(&ctx, &ws)
+                .await
+                .expect("save the workspace");
+        } else {
+            write_file(&ctx, "blocks/mine/src/lib.rs", "// my own block\n", None).await;
+        }
+        let before = workspace::load(&ctx).await.expect("workspace");
+
+        for start in ["the first start", "the next start"] {
+            let seeded = seed::on_boot(&ctx, &shared, &origin).await;
+            assert!(
+                seeded.expect("the start goes on").is_none(),
+                "{whose}: {start}"
+            );
+            assert_eq!(
+                workspace::load(&ctx).await.expect("workspace"),
+                before,
+                "{whose}: {start}"
+            );
+            let recorded = recorded_seed_error(&ctx).await.expect("the reason");
+            assert!(recorded.contains("in use"), "{whose}: {recorded}");
+        }
+    }
 }
 
 /// So it does when that version has the same product under another id,
@@ -2315,6 +2418,85 @@ async fn a_start_that_was_cut_short_after_staging_is_finished_by_the_next() {
         [["Mug"], ["owner@shop.example"], ["site/hello"], ["blank"]]
     );
     assert_eq!(recorded_seed_error(&ctx).await, None);
+}
+
+/// What is recorded about a seed is over when it is live, whichever start gets
+/// that far.
+#[tokio::test]
+async fn a_seed_that_takes_several_starts_ends_with_nothing_recorded() {
+    let (ctx, control) = shop_fixture().await;
+    let shared = ctx.dev_shared();
+    let missed = seed::on_boot(&ctx, &shared, &UnreachableOrigin)
+        .await
+        .expect_err("the manifest could not be fetched");
+    let (manifest, files) = with_data(&shop_data("prod-1", "Mug"));
+    let origin = served(&manifest, files);
+    end_a_start_after_its_generation_is_staged(&ctx, &shared, &control, &origin).await;
+    assert_eq!(recorded_seed_error(&ctx).await, Some(missed));
+
+    let blocks = activation::converge_on_boot(&ctx, &shared)
+        .await
+        .expect("converge");
+    assert_eq!(blocks, [hello_spec()]);
+    assert_eq!(recorded_seed_error(&ctx).await, None);
+}
+
+/// In the browser a write can be in the database and still be answered with an
+/// error, because saving the database failed. A start that meets this when it
+/// stages the seed says that the seed could not be started, and finishes it a
+/// moment later.
+#[tokio::test]
+async fn a_seed_that_goes_live_after_all_ends_with_nothing_recorded() {
+    let (ctx, _control) = shop_fixture().await;
+    let shared = ctx.dev_shared();
+    let staging = (ServiceOp::DATABASE_BATCH, repo::generations::TABLE);
+    let unsaved = FailingDbOpContext::new(ctx.clone(), vec![staging])
+        .once()
+        .although_applied();
+    let (manifest, files) = with_data(&shop_data("prod-1", "Mug"));
+    let error = seed::on_boot(&unsaved, &shared, &served(&manifest, files))
+        .await
+        .expect_err("the write that stages the seed is answered with an error");
+    assert!(error.contains("was imported"), "{error}");
+    assert_eq!(recorded_seed_error(&ctx).await, Some(error));
+
+    let blocks = activation::converge_on_boot(&ctx, &shared)
+        .await
+        .expect("converge");
+    assert_eq!(blocks, [hello_spec()]);
+    assert_eq!(
+        ctx.storage_get("wafer-run/web", "site", "index.html")
+            .await
+            .expect("the published index"),
+        INDEX.to_vec()
+    );
+    assert_eq!(recorded_seed_error(&ctx).await, None);
+}
+
+/// A start that cannot finish the seed an earlier one staged says why, as the
+/// earlier one would have. What was recorded before that is about an import
+/// that has worked since.
+#[tokio::test]
+async fn a_staged_seed_that_a_later_start_cannot_finish_says_why() {
+    let (ctx, control) = shop_fixture().await;
+    let shared = ctx.dev_shared();
+    seed::on_boot(&ctx, &shared, &UnreachableOrigin)
+        .await
+        .expect_err("the manifest could not be fetched");
+    let (manifest, files) = with_data(&shop_data("prod-1", "Mug"));
+    let origin = served(&manifest, files);
+    end_a_start_after_its_generation_is_staged(&ctx, &shared, &control, &origin).await;
+
+    control.fail_next_rebuild("the block does not start");
+    let blocks = activation::converge_on_boot(&ctx, &shared)
+        .await
+        .expect("the start goes on");
+    assert!(blocks.is_empty(), "{blocks:?}");
+    let recorded = recorded_seed_error(&ctx).await.expect("the reason");
+    assert!(
+        recorded.contains("was imported") && recorded.contains("the block does not start"),
+        "{recorded}"
+    );
 }
 
 /// A seed whose generation cannot be started is there all the same, with its
