@@ -1,0 +1,9 @@
+#!/bin/sh
+# A stand-in for worker-build, whose version and module are the files
+# `worker-build-version` and `worker.wasm` in the folder of the link that a
+# test starts it through.
+PATH=/usr/bin:/bin
+dir=$(dirname "$0")
+echo "worker-build $*" >> "$dir/calls"
+if [ "$1" = --version ]; then printf '%s\n' "$(cat "$dir/worker-build-version")"; exit 0; fi
+mkdir -p build && cat "$dir/worker.wasm" > build/index_bg.wasm

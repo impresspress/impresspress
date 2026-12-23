@@ -1,0 +1,4 @@
+#!/bin/sh
+# A stand-in for any program: it writes its arguments, one a line, to the file
+# `arguments` in the folder of the link that a test starts it through.
+printf '%s\n' "$@" > "$(dirname "$0")/arguments"

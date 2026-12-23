@@ -290,6 +290,39 @@ not a whole number from 1 to 2147483647 with a 400 whose `code` is
 the field out (or send `null`). Links already stored with such a value keep
 working without a limit.
 
+### Cloudflare: the network limits apply to what a Worker fetches
+
+**What changes.** The five settings of the `wafer-run/network` block mean the
+same on a Worker as on a native server. They apply to every request a block
+sends out: to a payment, mail or sign-in provider, to Turnstile, or to
+whatever a block of the site's own calls.
+
+| Setting | What it limits | Default |
+|---|---|---|
+| `WAFER_RUN__NETWORK__MAX_RESPONSE_BYTES` | the size of a response body | 52428800 (50 MiB) |
+| `WAFER_RUN__NETWORK__CONNECT_TIMEOUT_SECS` | the time to connect | 10 |
+| `WAFER_RUN__NETWORK__READ_TIMEOUT_SECS` | each wait for data from the upstream | 30 |
+| `WAFER_RUN__NETWORK__REQUEST_TIMEOUT_SECS` | a buffered request in total, its redirects included | 30 |
+| `WAFER_RUN__NETWORK__STREAM_TIMEOUT_SECS` | a streamed request in total | none |
+
+A site that sets none of them has the defaults now. A request that reaches a
+limit ends with an error that names it, and its connection is closed. Workers
+do not report when a connection is made, so a response has the connect and the
+read time together to begin.
+
+**Why.** An upstream that answers slowly, or without end, costs the site no
+more than the request that called it.
+
+**Who has to act.** A site on Cloudflare that relies on longer or larger
+answers than the defaults allow: a buffered request that takes more than 30 s,
+a stream that sends nothing for more than 30 s, or a body of more than 50 MiB.
+Each of these ends with an error now.
+
+**What to do.** Set the limit such a request needs, as a stored variable
+(`POST /b/admin/api/settings`) or in the request config the site's Worker
+passes to `impresspress_cloudflare::run_with_config`. A Worker var that is not
+passed on there is not read. Every value is a whole number from 1 up.
+
 ### Cloudflare: `/health` says whether D1 failed the last attempt (`backend`); wafer-run #483
 
 **What was wrong.** Since a retry checks D1 before it rebuilds (the entry
