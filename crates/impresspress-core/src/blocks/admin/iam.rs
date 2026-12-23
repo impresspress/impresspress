@@ -1909,6 +1909,46 @@ mod tests {
         );
     }
 
+    /// A role from before names were checked may have a comma in its name. It
+    /// is renamed like any other, and whoever holds it holds it under the new
+    /// name.
+    #[tokio::test]
+    async fn a_role_with_a_comma_in_its_name_is_renamed_with_its_grants() {
+        const OLD: &str = "billing, support";
+        let ctx = TestContext::with_auth()
+            .await
+            .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
+        let id = define_role(&ctx, "billing").await;
+        db::update(
+            &ctx,
+            ROLES_TABLE,
+            &id,
+            HashMap::from([("name".to_string(), serde_json::json!(OLD))]),
+        )
+        .await
+        .expect("store the name as an earlier version did");
+        ctx.seed_auth_user("u-1").await;
+        user_roles::assign(&ctx, "u-1", OLD, "")
+            .await
+            .expect("grant the role");
+
+        let out = handle_update_role(
+            &ctx,
+            &update_role_msg(&id),
+            body_input(serde_json::json!({ "name": "billing-support" })),
+        )
+        .await;
+
+        let renamed = output_json(out).await;
+        assert_eq!(renamed["name"], "billing-support", "{renamed}");
+        assert!(renamed["warning"].is_null(), "{renamed}");
+        let grants = user_roles::list_for_user(&ctx, "u-1")
+            .await
+            .expect("grants");
+        let roles: Vec<_> = grants.iter().map(|grant| grant.role.as_str()).collect();
+        assert_eq!(roles, ["billing-support"]);
+    }
+
     /// A role delete whose revocation pass AFTER the row delete fails still
     /// reports the deletion, and still leaves its audit row.
     ///

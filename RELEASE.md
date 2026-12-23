@@ -282,14 +282,16 @@ signup page does the same.
   or the deploy of a site without any account. A site that has accounts but no
   administrator starts, and its log says which setting to correct.
 - **Redeeming a token** at `/b/auth/bootstrap` answers a 409 when the site has an
-  administrator or the address has an account. After that, or when the account
-  could not be created, every token is redeemable for as long as it was before.
-  The redemption that creates the administrator ends every other token.
+  administrator or the address has an account. A redemption that creates nobody
+  leaves every token as it was. The one that creates the administrator ends every
+  other token.
 - **A token is redeemed and used for nothing else.** `require_role` of `auth@v1`
   takes the credentials of an account, and no bootstrap token.
 - **Role names.** `POST /b/admin/api/iam/roles` and
   `PATCH /b/admin/api/iam/roles/{id}` drop the spaces around a name and refuse
-  an empty one, or one with a comma, with a 400.
+  an empty one, or one with a comma, with a 400. A role that already has a comma
+  in its name keeps it, and each part between the commas counts as a role of its
+  own: rename it with `PATCH /b/admin/api/iam/roles/{id}`.
 
 **Why.** Visitors may sign up before the administrator is set up, and a mistake
 in the settings can be corrected in the same place.
@@ -300,6 +302,8 @@ in the settings can be corrected in the same place.
 - Whoever sends the token as a bearer credential (`Authorization: Bearer`).
 - A site that has accounts, no administrator, and one of these settings: its next
   start or deploy creates the administrator, or installs the token.
+- A project that has the token under `[vars]` in its wrangler overrides: a build
+  or a deploy refuses it there, as it does the email and the password.
 
 **What to do.**
 
@@ -310,6 +314,8 @@ in the settings can be corrected in the same place.
 - Redeem the token at `/b/auth/bootstrap`, and sign in as that administrator for
   the calls that carried the token.
 - Remove the settings if the site should have no administrator.
+- Take the token out of `[vars]` and set it with `wrangler secret put
+  WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN --name <worker>`.
 
 ### Pages: which addresses answer JSON to a browser
 
