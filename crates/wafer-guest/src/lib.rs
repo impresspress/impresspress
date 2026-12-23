@@ -1319,10 +1319,9 @@ impl Block {
     /// First declaration wins. Matching is per whole segment, so
     /// `/b/x/items/{id}` matches `/b/x/items/7` and never `/b/x/items/7/tags`
     /// — a prefix match would let one endpoint swallow another's routes.
-    /// A template may be written with or without percent-encoding:
-    /// `/b/x/my files` and `/b/x/my%20files` are the same route. The path of a
-    /// request has no `//` and no `.` or `..` in it, so a template with one
-    /// matches nothing.
+    /// A template may be written in any spelling: `/b/x/my files`,
+    /// `/b/x/my%20files` and `/b/x//my%20files` are the same route. It has no
+    /// wildcard: `*` is a character like any other.
     pub fn route(&self, method: &str, path: &str) -> Option<(&Endpoint, Vec<(String, String)>)> {
         for endpoint in &self.endpoints {
             if endpoint.method.as_str() != method {
@@ -1339,11 +1338,12 @@ impl Block {
 /// Match `path` against a route `template`, capturing `{name}` segments,
 /// decoded.
 ///
-/// The host percent-encodes `path`. The author of the template may not have,
-/// so two literal segments are the same when they spell the same text.
+/// The host writes every `path` in one spelling. The author of the template
+/// may not have, so its segments are taken as the host takes them, and two
+/// literal ones are the same when they spell the same text.
 fn match_path(template: &str, path: &str) -> Option<Vec<(String, String)>> {
-    let expected: Vec<&str> = template.split('/').collect();
-    let actual: Vec<&str> = path.split('/').collect();
+    let expected = template_segments(template)?;
+    let actual: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
     if expected.len() != actual.len() {
         return None;
     }
@@ -1368,6 +1368,29 @@ fn match_path(template: &str, path: &str) -> Option<Vec<(String, String)>> {
         }
     }
     Some(params)
+}
+
+/// The segments of a route `template`, without the empty ones and with `.` and
+/// `..` resolved, escaped or not. A slash at the end stays, as an empty last
+/// segment. `None` when the template does not start with `/`.
+fn template_segments(template: &str) -> Option<Vec<&str>> {
+    let mut segments = Vec::new();
+    let mut ends_in_slash = false;
+    for segment in template.strip_prefix('/')?.split('/') {
+        let text = percent_decode(segment);
+        ends_in_slash = matches!(text.as_slice(), b"" | b"." | b"..");
+        match text.as_slice() {
+            b"" | b"." => {}
+            b".." => {
+                segments.pop();
+            }
+            _ => segments.push(segment),
+        }
+    }
+    if ends_in_slash {
+        segments.push("");
+    }
+    Some(segments)
 }
 
 /// The bytes a path segment spells. A `%` that starts no escape is a `%`.

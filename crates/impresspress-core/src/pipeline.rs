@@ -3857,6 +3857,12 @@ mod secret_path_redaction_tests {
                 );
             }
         }
+        // A template has no wildcard: `**` at its end is a segment as well.
+        assert_eq!(
+            redact_capability_path_vars("/b/x/abc123/%2A%2A", &declaring(&["/b/x/{token}/**"]))
+                .as_deref(),
+            Some("/b/x/{token}/%2A%2A")
+        );
     }
 
     /// A request that differs from a template in case, or in its last slash,

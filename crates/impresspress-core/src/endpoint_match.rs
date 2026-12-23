@@ -32,7 +32,8 @@
 //!
 //! ## Template syntax
 //!
-//! - A literal segment matches itself exactly.
+//! - A literal segment matches itself exactly. There is no wildcard: `*` is a
+//!   character like any other.
 //! - `{name}` matches exactly one path segment and binds it to `req.param.name`.
 //! - `{name...}` (trailing, "rest") matches one or more remaining segments
 //!   (joined by `/`) and binds the whole remainder to `req.param.name`.
@@ -76,7 +77,9 @@ pub fn action_for_method(method: HttpMethod) -> &'static str {
 }
 
 /// `template` in the one spelling request paths have
-/// ([`wafer_block::canonical_pattern`]), so that the two compare as text.
+/// ([`wafer_block::canonical_pattern`]), so that the two compare as text. A
+/// `/**` at the end is the wildcard of a pattern; a template has none, so
+/// there it is text.
 ///
 /// Nearly every template is written that way. The router goes through all of
 /// a block's for one request, and the request log through all of a site's, so
@@ -89,10 +92,12 @@ pub(crate) fn canonical_template(template: &str) -> Cow<'_, str> {
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     };
     if !template.contains("//") && template.split('/').all(plain) {
-        Cow::Borrowed(template)
-    } else {
-        Cow::Owned(canonical_pattern(template))
+        return Cow::Borrowed(template);
     }
+    Cow::Owned(match template.strip_suffix("/**") {
+        Some(folder) => canonical_pattern(&format!("{folder}/%2A%2A")),
+        None => canonical_pattern(template),
+    })
 }
 
 /// Match `path` against `template`, returning the bound `{name}` path variables
@@ -740,6 +745,29 @@ mod tests {
         assert!(match_template("/b/x/a%2Fb", "/b/x/a/b").is_none());
         // A placeholder is braces around a whole segment, not their escapes.
         assert!(match_template("/b/x/%7Bid%7D", "/b/x/7").is_none());
+    }
+
+    /// A `/**` at the end of a route pattern is a wildcard. A template has
+    /// none: there it is a segment like any other, after a placeholder too.
+    #[test]
+    fn a_template_that_ends_in_two_stars_is_that_text() {
+        use wafer_run::BlockEndpoint;
+        for (template, sent, params) in [
+            ("/b/x/**", "/b/x/**", vec![]),
+            ("/b/x/a/**", "/b/x/a/**", vec![]),
+            ("/b/x/{id}/**", "/b/x/7/**", vec![("id".to_string(), "7")]),
+        ] {
+            let path = wafer_block::http_codec::canonical_path(sent);
+            assert_eq!(match_template(template, &path), Some(params), "{template}");
+            let endpoints = [BlockEndpoint::get(template).auth(AuthLevel::Admin)];
+            assert_eq!(
+                endpoint_auth(&endpoints, "retrieve", &path),
+                Some(AuthLevel::Admin),
+                "{template}"
+            );
+        }
+        assert!(match_template("/b/x/{id}/**", "/b/x/7/a").is_none());
+        assert!(match_template("/b/x/{id}/**", "/b/x/7").is_none());
     }
 
     #[test]

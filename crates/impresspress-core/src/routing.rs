@@ -356,7 +356,8 @@ pub const ROUTES: &[Route] = &[
 ///   still lists its nine endpoints. Each endpoint is listed just before the
 ///   route that serves it, and only when that route is the first to match
 ///   its path; an endpoint an earlier route shadows is not served and is
-///   left out.
+///   left out. Its template is written as a request path is, so that a `/**`
+///   at the end is the text it stands for and no `router@v1` wildcard.
 pub fn routes_config<B: std::borrow::Borrow<BlockInfo>>(
     block_infos: &[B],
     extra_routes: &[ExtraRoute],
@@ -385,9 +386,10 @@ pub fn routes_config<B: std::borrow::Borrow<BlockInfo>>(
         }
         for info in block_infos.iter().filter(|info| info.name == *block) {
             for ep in &info.endpoints {
-                if first_route(&endpoint_match::canonical_template(&ep.path)) == Some(i) {
+                let path = endpoint_match::canonical_template(&ep.path);
+                if first_route(&path) == Some(i) {
                     routes.push(serde_json::json!({
-                        "path": ep.path,
+                        "path": path,
                         "methods": [ep.method.to_string()],
                         "block": block,
                     }));
@@ -1524,6 +1526,24 @@ mod tests {
         // The bare prefix reaches the extra route in both tables.
         assert!(super::route_prefix_matches(&extra[0].prefix, "/app"));
         assert!(wafer_run::match_path(&parsed[app_route].path, "/app"));
+    }
+
+    /// A `/**` at the end of a `router@v1` path is its wildcard. At the end of
+    /// an endpoint's template it is text, and the table lists it as text.
+    #[test]
+    fn routes_config_lists_an_endpoint_that_ends_in_two_stars_as_text() {
+        let app = BlockInfo::new("example/app", "0.0.1", "http-handler@v1", "a")
+            .endpoints(vec![BlockEndpoint::get("/app/items/{id}/**")]);
+        let extra = [ExtraRoute::new("/app/", "example/app", RouteAccess::Public)];
+        let cfg = super::routes_config(std::slice::from_ref(&app), &extra);
+        let parsed =
+            wafer_block_router::parse_routes(&cfg).expect("routes_config is router@v1 config");
+        let endpoint = parsed
+            .iter()
+            .find(|route| route.block == "example/app")
+            .expect("the endpoint is listed before its prefix");
+        assert!(wafer_run::match_path(&endpoint.path, "/app/items/7/%2A%2A"));
+        assert!(!wafer_run::match_path(&endpoint.path, "/app/items/7/a"));
     }
 
     /// A project may write its prefixes and its endpoints with or without
