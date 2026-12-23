@@ -291,8 +291,7 @@ mod tests {
 
     use super::{generations::GenerationCause, *};
     use crate::{
-        blocks::dev::{seed::SEED_ERROR_KEY, test_support::FakeControl},
-        platform_state::variables,
+        blocks::dev::{activation::ActivationError, seed, test_support::FakeControl},
         test_support::TestContext,
     };
 
@@ -508,20 +507,13 @@ mod tests {
     async fn a_commit_takes_what_ends_with_it_into_its_write() {
         let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
         let found = publishing(&ctx).await;
-        variables::upsert_by_key(
-            &ctx,
-            SEED_ERROR_KEY,
-            variables::VariablePatch {
-                value: Some("not live yet".to_string()),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("record a reason");
+        let reason = ActivationError::Runtime("the block does not start".to_string());
+        seed::record_not_started(&ctx, &reason).await;
+        assert!(seed::last_failure(&ctx).await.expect("read").is_some());
         let (ctx, log) = ctx.record_writes();
         let noted = config_generation::writes_noted_on_this_thread();
 
-        let over = vec![variables::delete_by_key_op(SEED_ERROR_KEY)];
+        let over = vec![seed::clear_failure_op()];
         commit_activation(&ctx, "next", Some("serving"), &found, NOW, over)
             .await
             .expect("commit");
@@ -529,12 +521,7 @@ mod tests {
         assert_eq!(log.lock().expect("write log").batch_ops, [4]);
         assert_eq!(config_generation::writes_noted_on_this_thread(), noted + 1);
         assert_eq!(row(&ctx, "next").await.status, GenerationStatus::Active);
-        assert_eq!(
-            variables::get_by_key(&ctx, SEED_ERROR_KEY)
-                .await
-                .expect("read the variables"),
-            None
-        );
+        assert_eq!(seed::last_failure(&ctx).await.expect("read"), None);
     }
 
     /// A generation does not replace itself.
