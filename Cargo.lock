@@ -2604,6 +2604,7 @@ dependencies = [
  "impresspress-core",
  "js-sys",
  "maud",
+ "memchr",
  "miniz_oxide",
  "percent-encoding",
  "proc-macro2",

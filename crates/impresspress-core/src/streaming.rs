@@ -104,9 +104,9 @@ pub const MAX_NETWORK_RESPONSE_BYTES: usize =
 /// # Why it is not simply larger
 ///
 /// The wasm adapters hold the body whole (128 MB on a Cloudflare Worker, one
-/// shared linear memory in the Service Worker), and a multipart upload holds
-/// the envelope and the extracted file at once. A genuinely larger upload
-/// needs those adapters to hand the transport's byte stream to
+/// shared linear memory in the Service Worker), and an upload holds it beside
+/// the copies its call to the storage block makes of the file. A genuinely
+/// larger upload needs those adapters to hand the transport's byte stream to
 /// `wafer_run::InputStream::from_stream`, mapping every read error to an `Err`
 /// item, and the files block to store it without collecting it first.
 ///

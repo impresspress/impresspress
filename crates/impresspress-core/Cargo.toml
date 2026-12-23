@@ -274,6 +274,9 @@ reqwest = { workspace = true, optional = true }
 # drives `url_path_encode`'s RFC-3986 path-segment AsciiSet.
 url = "2"
 percent-encoding = "2"
+# Substring search for `multipart`: finds every delimiter of an upload in one
+# pass over the body. `serde_json` brings the same crate into every target.
+memchr = { workspace = true }
 
 # Markdown → HTML renderer for the legalpages block. Replaces the
 # ammonia HTML-sanitizer pipeline. Optional + gated under
