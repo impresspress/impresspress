@@ -40,22 +40,31 @@ The Variables page and `/b/admin/api/settings` store only a secret that the
 next start can use: fewer than 32 bytes are refused, and the answer says so.
 
 `impresspress serve --target cloudflare` gives the local Worker a new secret
-for each session, as it does with the deploy token. One that the project's
-wrangler overrides set under `[vars]` is used instead, and needs 32 bytes too.
+for each session, as it does with the deploy token, and `impresspress deploy`
+sets one as a Worker secret, so no project has to write one down. `build`,
+`serve` and `deploy` refuse the key under `[vars]`, or any `[env.<name>.vars]`,
+in the project's wrangler overrides: a var is plain text in that file and in
+the Cloudflare dashboard.
 
 **Why.** Sessions and form tokens all depend on the secret, so it is checked
 before a site serves, instead of by each part that uses it.
 
-**Who has to act.** Whoever runs a Worker without a usable secret, and whoever
-builds a runtime or checks tokens in code of their own. A site deployed with
+**Who has to act.** Whoever runs a Worker without a usable secret, whoever has
+the secret under `[vars]` in the wrangler overrides, and whoever builds a
+runtime or checks tokens in code of their own. A site deployed with
 `impresspress deploy` has a secret: the deploy sets one on a Worker that has
 none and stops when the one it finds is too short.
 
 **What to do.**
 
-- For a Worker: `openssl rand -hex 32 | npx wrangler secret put
-  WAFER_RUN__AUTH__JWT_SECRET --name <worker_name>`. The site serves as soon as
-  the secret is set. Replacing a secret signs everyone out.
+- For a Worker without a usable secret: `openssl rand -hex 32 | npx wrangler
+  secret put WAFER_RUN__AUTH__JWT_SECRET --name <worker_name>`. The site serves
+  as soon as the secret is set. Replacing a secret signs everyone out.
+- With the secret under `[vars]`: remove it from the wrangler overrides. If the
+  Worker is deployed with it, delete the variable in the Cloudflare dashboard as
+  well, right before the next `impresspress deploy`: no secret can be added
+  while a variable has its name. That deploy sets a new secret before it builds,
+  and everyone signs in again.
 - In code, the secret is an `impresspress_core::crypto::JwtSecret`, whose `new`
   refuses fewer than 32 bytes:
   - `ImpresspressBuilder::jwt_secret` takes it, and `build` refuses a builder

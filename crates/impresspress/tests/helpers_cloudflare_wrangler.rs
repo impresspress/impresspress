@@ -473,6 +473,47 @@ fn a_bootstrap_admin_credential_in_the_main_workers_vars_is_refused() {
     }
 }
 
+/// The token secret is a Worker secret too, so the build refuses it in
+/// `[vars]` and in an environment's own vars. The error says who sets one and
+/// what is left to do on a Worker that is deployed with the var, and never
+/// echoes the value.
+#[test]
+fn a_token_secret_in_the_main_workers_vars_is_refused() {
+    use impresspress_core::blocks::auth::JWT_SECRET_KEY;
+
+    let tmp = tempdir().unwrap();
+    let repo_root = tmp.path();
+    let out = repo_root.join("target/impresspress-cloudflare");
+    fs::create_dir_all(&out).unwrap();
+    let overrides_path = repo_root.join("wrangler.overrides.toml");
+    let mut cfg = sample_cfg();
+    cfg.wrangler_overrides_path = Some("wrangler.overrides.toml".into());
+    let value = "0123456789abcdef0123456789abcdef";
+
+    for table in ["[vars]", "[env.staging.vars]"] {
+        fs::write(
+            &overrides_path,
+            format!("{table}\n{JWT_SECRET_KEY} = \"{value}\"\n"),
+        )
+        .unwrap();
+        for result in [
+            generate(&cfg, repo_root, &out),
+            generate_upload(&cfg, repo_root, &out),
+        ] {
+            let err = format!("{:#}", result.expect_err(table));
+            for expected in [
+                format!("{JWT_SECRET_KEY} is set under {table}").as_str(),
+                "`impresspress deploy` sets one as a Worker secret",
+                "`impresspress serve` makes a new one for each session",
+                "delete the variable",
+            ] {
+                assert!(err.contains(expected), "no {expected:?} in: {err}");
+            }
+            assert!(!err.contains(value), "the error echoed the value: {err}");
+        }
+    }
+}
+
 /// The pepper belongs to the password-hasher Worker, and the main Worker
 /// reads none of its settings. Put under the main Worker's `[vars]` through an
 /// override file, a key would be plain text in a committed file and in the

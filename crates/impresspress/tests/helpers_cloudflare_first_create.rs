@@ -5,7 +5,7 @@
 //! the CLI sends and how it reads the answers — Cloudflare's "no such
 //! Worker" error included — without a Cloudflare account. Then the whole
 //! first-create sequence runs through that same script: plan, create,
-//! secrets.
+//! secrets. A configuration the CLI refuses stops it before any of that.
 
 #![cfg(unix)]
 
@@ -206,6 +206,74 @@ fn a_first_deploy_creates_the_worker_and_the_next_one_needs_its_token() {
         [status.clone(), list.clone(), status, list],
         "a Worker that holds both secrets is given neither again"
     );
+}
+
+/// A token secret that the wrangler overrides set under `[vars]` stops
+/// `deploy` and `serve` before they run anything: nothing is asked of the
+/// account or set on it, and nothing is built. The binary itself runs here,
+/// and the only `wrangler` and `cargo` it finds are the stand-in.
+#[test]
+fn a_token_secret_in_the_vars_stops_deploy_and_serve_before_they_run_anything() {
+    const VALUE: &str = "0123456789abcdef0123456789abcdef";
+    let project = tempfile::tempdir().unwrap();
+    for (file, text) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"site\"\nversion = \"0.0.0\"\n".to_string(),
+        ),
+        (
+            "impresspress.toml",
+            r#"[cloudflare]
+account_id = "acct"
+worker_name = "site"
+compatibility_date = "2026-05-01"
+wrangler_overrides_path = "wrangler.overrides.toml"
+
+[cloudflare.d1]
+binding = "DB"
+database_name = "site-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[cloudflare.r2]
+binding = "STORAGE"
+bucket_name = "site-assets"
+"#
+            .to_string(),
+        ),
+        (
+            "wrangler.overrides.toml",
+            format!("[vars]\nWAFER_RUN__AUTH__JWT_SECRET = \"{VALUE}\"\n"),
+        ),
+    ] {
+        fs::write(project.path().join(file), text).unwrap();
+    }
+    let programs = tempfile::tempdir().unwrap();
+    let stand_in = fake_wrangler(programs.path(), "exists");
+    fs::copy(&stand_in, programs.path().join("cargo")).unwrap();
+
+    for command in ["deploy", "serve"] {
+        let ran = std::process::Command::new(env!("CARGO_BIN_EXE_impresspress"))
+            .args([command, "--target", "cloudflare"])
+            .current_dir(project.path())
+            .env_clear()
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", programs.path().display()),
+            )
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stderr);
+        assert!(!ran.status.success(), "{command}: {said}");
+        assert_eq!(calls(programs.path()), [] as [&str; 0], "{command}: {said}");
+        assert!(
+            said.contains("WAFER_RUN__AUTH__JWT_SECRET is set under [vars]"),
+            "{command}: {said}"
+        );
+        assert!(
+            !said.contains(VALUE),
+            "{command}: the error echoed the value: {said}"
+        );
+    }
 }
 
 /// The placeholder names the main Worker and its account, serves the module
