@@ -141,9 +141,6 @@ wafer-sql-utils = { workspace = true }
 # cancellation is a `tokio-util` `CancellationToken`.
 futures = "0.3"
 tokio-util = "0.7"
-# `tests/native_sse_streams.rs` waits for the HTTP listener's `listening`
-# tracing event (its bind signal) through a subscriber layer.
-tracing-subscriber = { workspace = true }
 # `test-support` for `bundle::sandbox_mode::fixture`: the fake runtimes the
 # web-flow tests bundle declare a sandbox mode, as every real one does.
 impresspress-bundle = { path = "../impresspress-bundle", features = [
@@ -154,7 +151,9 @@ impresspress-bundle = { path = "../impresspress-bundle", features = [
 # URL root are the same string, and the latter lives behind that feature. Not
 # a regular dependency, so no shipped binary gains the sandbox from it.
 # `test-support` for `test_support::d1_shaped`, the D1-shaped database
-# `tests/login_d1_round_trips.rs` counts a sign-in's round trips through.
+# `tests/login_d1_round_trips.rs` counts a sign-in's round trips through, and
+# for `CapturedEvents`, which tells `tests/native_sse_streams.rs` the address
+# its server opened.
 impresspress-core = { path = "../impresspress-core", default-features = false, features = [
     "block-dev",
     "test-support",

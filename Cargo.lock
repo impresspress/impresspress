@@ -2508,7 +2508,6 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "wafer-block",
  "wafer-core",
@@ -6158,8 +6157,8 @@ name = "wafer-block-web"
 version = "0.1.0"
 source = "git+https://github.com/wafer-run/wafer-run?rev=94e8ad527bd8d1a71dc38a75c768de4a3b5ffaad#94e8ad527bd8d1a71dc38a75c768de4a3b5ffaad"
 dependencies = [
- "percent-encoding",
  "async-trait",
+ "percent-encoding",
  "tracing",
  "wafer-block",
  "wafer-block-macro",
