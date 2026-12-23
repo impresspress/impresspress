@@ -603,8 +603,8 @@ pub async fn find_stored_by_id(
     }
 }
 
-/// Which of `ids` have a row. One statement; at most
-/// [`shares::IDS_PER_STATEMENT`] ids, which is what a page of shares names.
+/// Which of `ids` have a row. One statement however many ids there are, and
+/// none for none.
 pub(super) async fn existing_ids(
     ctx: &dyn Context,
     ids: &HashSet<&str>,
@@ -619,8 +619,7 @@ pub(super) async fn existing_ids(
             operator: FilterOp::In,
             value: serde_json::json!(ids),
         }],
-        // No `limit`: it would be one bound parameter more than D1 takes for
-        // a full page, and `id` is the primary key.
+        // `id` is the primary key, so there is at most one row per id.
         limit: None,
         skip_count: true,
         ..Default::default()

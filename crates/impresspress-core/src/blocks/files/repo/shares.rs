@@ -21,10 +21,7 @@
 
 use std::collections::HashSet;
 
-use wafer_block::{
-    db::{Filter, FilterOp, ListOptions, SortField},
-    wire::database::BatchWrite,
-};
+use wafer_block::db::{Filter, FilterOp, ListOptions, SortField};
 use wafer_core::clients::database::{self as db, Record};
 use wafer_run::{context::Context, WaferError};
 
@@ -144,10 +141,8 @@ impl ShareRow {
     }
 }
 
-/// How many shares a page of either share table lists. No more than
-/// [`IDS_PER_STATEMENT`], because one statement asks after all their files.
+/// How many shares a page of either share table lists.
 pub const SHARES_PER_PAGE: u32 = 100;
-const _: () = assert!(SHARES_PER_PAGE as usize <= IDS_PER_STATEMENT);
 
 /// One page of a share table: what [`listing`] read.
 #[derive(Debug, Clone)]
@@ -387,30 +382,21 @@ pub(super) async fn object_ids_in_bucket(
         .collect())
 }
 
-/// Object ids named by one statement: D1 binds at most 100 parameters.
-pub(super) const IDS_PER_STATEMENT: usize = 100;
-
-/// Delete the shares of `object_ids`, whose rows are gone. One database call
+/// Delete the shares of `object_ids`, whose rows are gone. One statement
 /// however many ids there are, and none for none.
 pub(super) async fn delete_for_objects(
     ctx: &dyn Context,
     object_ids: &[&str],
 ) -> Result<(), WaferError> {
-    let deletes: Vec<BatchWrite> = object_ids
-        .chunks(IDS_PER_STATEMENT)
-        .map(|ids| BatchWrite::DeleteWhere {
-            collection: TABLE.to_string(),
-            filters: crate::util::to_wire_filters(&[Filter {
-                field: "object_id".to_string(),
-                operator: FilterOp::In,
-                value: serde_json::json!(ids),
-            }]),
-        })
-        .collect();
-    if deletes.is_empty() {
+    if object_ids.is_empty() {
         return Ok(());
     }
-    db::batch(ctx, deletes).await.map(drop)
+    let of_these = Filter {
+        field: "object_id".to_string(),
+        operator: FilterOp::In,
+        value: serde_json::json!(object_ids),
+    };
+    db::delete_by_filters(ctx, TABLE, vec![of_these]).await
 }
 
 /// CAS-style increment of `access_count` for a share row. Returns `Ok(true)`

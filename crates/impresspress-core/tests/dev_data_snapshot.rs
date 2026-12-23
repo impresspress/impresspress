@@ -2458,6 +2458,82 @@ fn second_offer_rows(
     (offer, component)
 }
 
+/// However many offers a carried product has, one statement clears their
+/// variables and one their components, and one archives the offers the product
+/// no longer has.
+#[tokio::test]
+async fn an_import_clears_and_archives_any_number_of_offers_in_one_statement_each() {
+    const OFFERS: usize = 150;
+    let (ctx, log) = counting_ctx().await;
+    // `prod_imported` with `OFFERS` offers of one component each.
+    let bundle = |prefix: &str| {
+        let mut bundle = priced_offer_bundle(Vec::new(), Vec::new());
+        let (offers, components) = (0..OFFERS)
+            .map(|n| second_offer_rows(&format!("{prefix}_{n}")))
+            .unzip();
+        bundle.tables.insert(OFFERS_TABLE.to_string(), offers);
+        bundle
+            .tables
+            .insert(OFFER_COMPONENTS_TABLE.to_string(), components);
+        bundle
+    };
+    let components_of = |prefix: &'static str| {
+        let ctx = &ctx;
+        async move {
+            db::list_all(ctx, OFFER_COMPONENTS_TABLE, Vec::new())
+                .await
+                .unwrap()
+                .iter()
+                .filter(|component| component.id.starts_with(prefix))
+                .count()
+        }
+    };
+    let archived = |prefix: &'static str| {
+        let ctx = &ctx;
+        async move {
+            db::list_all(ctx, OFFERS_TABLE, Vec::new())
+                .await
+                .unwrap()
+                .iter()
+                .filter(|offer| offer.id.starts_with(prefix))
+                .filter(|offer| offer.data["status"] == json!("archived"))
+                .count()
+        }
+    };
+
+    data_snapshot::import(&as_dev(&ctx), &bundle("spring"))
+        .await
+        .unwrap();
+    assert_eq!(archived("spring").await, 0);
+    let mut summer = bundle("summer");
+    data_snapshot::import(&as_dev(&ctx), &summer).await.unwrap();
+    assert_eq!(archived("spring").await, OFFERS);
+    assert_eq!(
+        components_of("spring").await,
+        OFFERS,
+        "an archived offer is kept whole"
+    );
+    assert_eq!(components_of("summer").await, OFFERS);
+
+    summer
+        .tables
+        .insert(OFFER_COMPONENTS_TABLE.to_string(), Vec::new());
+    data_snapshot::import(&as_dev(&ctx), &summer).await.unwrap();
+    assert_eq!(archived("summer").await, 0);
+    assert_eq!(components_of("spring").await, OFFERS);
+    assert_eq!(components_of("summer").await, 0);
+
+    let (clears, archive, product) = (2, 1, 1);
+    assert_eq!(
+        log.lock().unwrap().batch_ops,
+        [
+            clears + product + 2 * OFFERS,
+            clears + archive + product + 2 * OFFERS,
+            clears + product + OFFERS,
+        ]
+    );
+}
+
 /// The HTTP status the public pricing preview answers for `offer_id`.
 async fn preview_status(ctx: &TestContext, offer_id: &str) -> u16 {
     let out = ctx

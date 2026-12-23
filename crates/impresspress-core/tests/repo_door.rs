@@ -1118,8 +1118,8 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             // the `variables` door above
             "secret_tables.rs",
             "blocks/files/mod.rs",
-            // `("database.batch", shares::TABLE)` — the object and bucket
-            // deletes whose clean-up of the share links fails
+            // `("database.delete_where", shares::TABLE)` — the object and
+            // bucket deletes whose clean-up of the share links fails
             "blocks/files/storage/objects.rs",
             "blocks/files/storage/buckets.rs",
             // `("database.get", shares::TABLE)` — the share-delete
@@ -1133,8 +1133,8 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             // shares::TABLE)` — the public link's outage tests: a lookup
             // that failed must not read as a revoked link, and an access
             // the counter could not record must not be served; and
-            // `("database.batch", shares::TABLE)` — a share that outlives its
-            // file because the clean-up failed
+            // `("database.delete_where", shares::TABLE)` — a share that
+            // outlives its file because the clean-up failed
             "blocks/files/share.rs",
             // category 2: `files/error_mapping_tests.rs` aims each WRAP
             // denial at the one read or write its route site makes
