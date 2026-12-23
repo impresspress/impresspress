@@ -1,3 +1,4 @@
+pub mod app_name;
 pub mod build_id;
 pub mod bypass;
 pub mod hash;
@@ -13,6 +14,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub use self::{
+    app_name::{AppName, InvalidAppName},
     bypass::{BypassRules, SEED_BYPASS_PREFIX},
     shell_path::{InvalidShellPath, ShellPath},
 };
@@ -123,8 +125,9 @@ impl SandboxShell {
 #[derive(Default)]
 pub struct AppConfig {
     /// Log prefix shown in sw.js / loader.js console messages
-    /// (e.g. `"impresspress-web"`). Defaults to the discovered base name.
-    pub app_name: Option<String>,
+    /// (e.g. `"impresspress-web"`) — [`AppName`], whose module docs give what
+    /// a valid one is. Defaults to the discovered base name.
+    pub app_name: Option<AppName>,
     /// Title rendered into `<title>` and `<h1>` in index.html.
     /// Defaults to the discovered base name with underscores replaced by
     /// spaces.
@@ -210,8 +213,10 @@ pub struct AppConfig {
 /// Returns `Some((base, js_filename, wasm_filename))` or `None` when nothing
 /// is found (caller may still run in template-only mode).
 ///
-/// Errors when more than one `_bg.wasm` file is found (ambiguous).
-fn discover_wasm_pair(pkg_dir: &Path) -> Result<Option<(String, String, String)>> {
+/// Errors when more than one `_bg.wasm` file is found (ambiguous), or when
+/// the base name is not an [`AppName`]: the scripts are rendered with it, as
+/// the app's name when the configuration gives none and in the two file names.
+fn discover_wasm_pair(pkg_dir: &Path) -> Result<Option<(AppName, String, String)>> {
     let mut candidates: Vec<String> = Vec::new();
     for entry in std::fs::read_dir(pkg_dir)
         .with_context(|| format!("reading pkg dir {}", pkg_dir.display()))?
@@ -230,6 +235,12 @@ fn discover_wasm_pair(pkg_dir: &Path) -> Result<Option<(String, String, String)>
             let base = candidates.remove(0);
             let js = format!("{base}.js");
             let wasm = format!("{base}_bg.wasm");
+            let base = AppName::parse(&base).with_context(|| {
+                format!(
+                    "the bundle's files are named after {}",
+                    pkg_dir.join(&wasm).display()
+                )
+            })?;
             Ok(Some((base, js, wasm)))
         }
         n => anyhow::bail!(
@@ -536,8 +547,9 @@ fn build_template_vars(
 ) -> BTreeMap<String, String> {
     let app_name = app
         .app_name
-        .clone()
-        .unwrap_or_else(|| base_name.to_string());
+        .as_ref()
+        .map_or(base_name, AppName::as_str)
+        .to_string();
     let app_title = app
         .app_title
         .clone()
@@ -568,16 +580,21 @@ fn build_template_vars(
             .collect::<Vec<_>>()
             .join("\n    "),
     );
+    // Rendered between the quotes of `'[__APP_NAME__] …'`: an `AppName` holds
+    // no character that needs escaping there.
     vars.insert("APP_NAME".to_string(), app_name);
     // `index.html` is the only template that shows the title, and it shows
     // it as text: in `<title>` and between `APP_TITLE_OPEN`/`_CLOSE`.
     // Escaped, so a title is never markup — and can never contain the
     // closing tag whoever replaces it looks for.
     vars.insert("APP_TITLE".to_string(), html_text(&app_title));
-    vars.insert("BOOT_REDIRECT".to_string(), boot_redirect);
-    // Rendered as a JavaScript value, `const SHELL_URL = __SHELL_URL__;`: the
-    // path as a JSON string, so no character a valid path may carry (`'`
-    // among them) can end the literal early.
+    // Rendered as JavaScript values, `new URL(__BOOT_REDIRECT__, …)` and
+    // `const SHELL_URL = __SHELL_URL__;`: each path as a JSON string, so no
+    // character it may carry (`'` among them) can end the literal early.
+    vars.insert(
+        "BOOT_REDIRECT".to_string(),
+        serde_json::to_string(&boot_redirect).expect("a string serializes"),
+    );
     vars.insert(
         "SHELL_URL".to_string(),
         serde_json::to_string(app.shell_path.as_str()).expect("a string serializes"),
