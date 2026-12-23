@@ -62,9 +62,9 @@
 //! * `refuse_missing_expected_hash` reads no content and writes nothing.
 //!   The hashes it names are hints, which the caller checks against its own
 //!   read.
-//! * A start's: `stored_types::upgrade`, `seed::readiness` and the import
-//!   that follows it. No request is served before the start is over, so
-//!   there is nothing for them to interleave with.
+//! * A start's own: `stored_types::upgrade` and `seed::on_boot`, which also
+//!   save it, before anything is activated. No request is served before the
+//!   start is over, so there is nothing for them to interleave with.
 //!
 //! ## Reading a file's CONTENT is a different question, answered twice
 //!
