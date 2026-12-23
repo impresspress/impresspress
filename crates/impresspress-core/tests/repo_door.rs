@@ -894,6 +894,10 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             // A fault injector: the start-up race test has another server
             // create the administrator right after that read.
             "blocks/auth/bootstrap.rs",
+            // A fault injector: a redemption reads the `admin` grants before
+            // the hash and again once it has taken the tokens, and the test
+            // fails the second read to prove every token is back.
+            "blocks/auth_ui/api/bootstrap.rs",
         ],
     ),
     (
