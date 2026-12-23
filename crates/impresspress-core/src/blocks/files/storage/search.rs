@@ -86,29 +86,19 @@ mod integration_tests {
             .unwrap_or_default()
     }
 
-    /// Regression test for SB-5. The search term is literal text:
-    /// `handle_search` filters with `FilterOp::ContainsIgnoreCase`, which
-    /// wafer-sql-utils LIKE-escapes and renders under an explicit
-    /// `ESCAPE '\'` clause — SQLite's `LIKE` has NO default escape character,
-    /// so a bare `\` in the pattern is just an ordinary literal byte without
-    /// that clause.
+    /// The search term is literal text: `handle_search` filters with
+    /// `FilterOp::ContainsIgnoreCase`, in which no character is a wildcard.
     ///
     /// Seeds a file whose name contains `_` (`my_report.pdf`) alongside a
-    /// decoy that an *unescaped* `_` wildcard would also match
-    /// (`myXreport.pdf`); asserting the result is exactly the underscore file
-    /// (not zero, not both) rules out either pre-SB-5A failure mode. Verified
-    /// (2026-07-11) against wafer-run main (543e788, pre-ESCAPE): the pattern
-    /// becomes `%my\_report%` with a literal backslash that appears in no
-    /// real filename, so the query actually matched **zero** rows — worse
-    /// than "underscore still wildcards", the block-side escaping of that time
-    /// broke search entirely on SQLite/D1. Against wafer-run `fix/sb5a-sql-like-escape`
-    /// (b1e6c68, ESCAPE `'\'` present) this passes.
+    /// decoy that `_` would also match as the wildcard it is in a `LIKE`
+    /// pattern (`myXreport.pdf`). Exactly the underscore file is found: not
+    /// both, and not neither, as a search for an escaped text would.
     #[tokio::test]
-    async fn search_escapes_underscore_as_literal_not_wildcard() {
+    async fn search_takes_an_underscore_literally() {
         let ctx = TestContext::with_files().await;
         seed_object(&ctx, "bucket", "my_report.pdf", "alice").await;
-        // Decoy: only matches `%my_report%` if `_` is treated as a
-        // single-char wildcard instead of the literal `_` it should be.
+        // Decoy: only found if `_` is treated as a single-character wildcard
+        // instead of the literal `_` it should be.
         seed_object(&ctx, "bucket", "myXreport.pdf", "alice").await;
 
         let mut msg = auth_msg("retrieve", "/b/storage/api/search", "alice");
@@ -119,7 +109,7 @@ mod integration_tests {
         assert_eq!(
             keys,
             vec!["my_report.pdf"],
-            "underscore in query must be escaped as a literal, not treated as a wildcard (got: {keys:?})"
+            "an underscore in the query matches only itself (got: {keys:?})"
         );
     }
 }

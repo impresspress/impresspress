@@ -286,6 +286,16 @@ describe("StorageService", () => {
     expect(init.method).toBe("DELETE");
   });
 
+  it("an object key with a part an address cannot hold is sent as one segment", () => {
+    const address = (key: string) => client().storage.getDownloadUrl("my-bucket", key);
+    const objects = "http://api.test/b/storage/api/buckets/my-bucket/objects/";
+    expect(address("a//b c.txt")).toBe(`${objects}a%2F%2Fb%20c.txt`);
+    expect(address("nested/")).toBe(`${objects}nested%2F`);
+    expect(address("a/./b.txt")).toBe(`${objects}a%2F.%2Fb.txt`);
+    // `fetch` resolves dot segments before it sends an address.
+    expect(new URL(address("a/./b.txt")).href).toBe(address("a/./b.txt"));
+  });
+
   it("downloadFile returns a Blob from the raw (non-JSON) object route", async () => {
     fetchMock.mockResolvedValueOnce(fakeBlobResponse("hello", "text/plain"));
     const blob = await client().storage.downloadFile("my-bucket", "hello.txt");

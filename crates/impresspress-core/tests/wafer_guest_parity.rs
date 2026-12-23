@@ -264,6 +264,142 @@ fn request_frame_is_decoded_and_routed_with_path_params() {
     assert!(block.route("GET", "/b/newsletter/subscribe").is_none());
 }
 
+/// A route template may be written with or without percent-encoding, and a
+/// handler reads a path parameter as the text the client meant. The request is
+/// the one every adapter builds, whose path has one spelling.
+#[test]
+fn a_template_matches_in_any_spelling_and_its_parameters_are_decoded() {
+    use wafer_guest::{Block, Ctx, Endpoint, Method, Request, Response};
+
+    fn name_of(request: &Request, _ctx: &Ctx) -> Response {
+        Response::text(200, request.param("name").expect("the parameter"))
+    }
+    let answer = |template: &str, path: &str| {
+        let block =
+            Block::new("site/hello", "").endpoint(Endpoint::new(Method::Get, template, name_of));
+        let message =
+            wafer_block::http_codec::build_http_message::<_, &str, &str>("GET", path, "", "", []);
+        let frame =
+            serde_json::to_vec(&wafer_block::abi::CallFrameRef(&message, b"")).expect("encode");
+        let request = Request::from_frame(&frame).expect("decode");
+        let response = wafer_guest::dispatch(&block, &request);
+        (
+            response.status,
+            String::from_utf8(response.body).expect("text"),
+        )
+    };
+
+    for template in [
+        "/b/hello/my files/{name}",
+        "/b/hello/my%20files/{name}",
+        "/b/hello/%6dy%20files/{name}",
+    ] {
+        for (path, name) in [
+            ("/b/hello/my%20files/caf%c3%a9", "café"),
+            ("/b/hello/my%20files/a%2Fb", "a/b"),
+            ("/b/hello/my%20files/100%25", "100%"),
+            // Bytes that are not text stay as they were sent.
+            ("/b/hello/my%20files/%FF", "%FF"),
+        ] {
+            assert_eq!(
+                answer(template, path),
+                (200, name.to_string()),
+                "{path} on {template}"
+            );
+        }
+        for path in ["/b/hello/my%2520files/a", "/b/hello/my/files/a"] {
+            assert_eq!(answer(template, path).0, 404, "{path} on {template}");
+        }
+    }
+    // An escaped separator is part of its segment, in a template too.
+    assert_eq!(answer("/b/hello/a%2Fb/{name}", "/b/hello/a%2Fb/c").0, 200);
+    assert_eq!(answer("/b/hello/a%2Fb/{name}", "/b/hello/a/b/c").0, 404);
+}
+
+/// The router decides by a block's templates who may ask for a path, and the
+/// block decides by the same templates which handler answers. So both take a
+/// template the same way: every template here is compared with every path, and
+/// each row names one that its template matches.
+#[test]
+fn the_router_and_a_block_match_a_template_alike() {
+    use impresspress_core::{endpoint_match::match_template, util::url_path_decode};
+    use wafer_guest::{Block, Endpoint, Method, Request, Response};
+
+    /// The names a template binds, each with its value.
+    type Binds = &'static [(&'static str, &'static str)];
+    // A template, a path as a client may send it, and what the template binds.
+    let table: &[(&str, &str, Binds)] = &[
+        ("/b/hello/list", "/b/hello/list", &[]),
+        ("/b/hello/list/", "/b/hello/list/", &[]),
+        ("/b/hello/{id}", "/b/hello/7", &[("id", "7")]),
+        ("/b/hello/{id}/", "/b/hello/a%2Fb/", &[("id", "a/b")]),
+        // A `*` is a character, in either spelling and in any place.
+        ("/b/hello/*", "/b/hello/%2a", &[]),
+        ("/b/hello/%2A", "/b/hello/*", &[]),
+        ("/b/hello/**", "/b/hello/**", &[]),
+        ("/b/hello/a/**", "/b/hello/a/%2A%2A", &[]),
+        ("/b/hello/a/**/", "/b/hello/a/**/", &[]),
+        ("/b/hello/**/a", "/b/hello/**/a", &[]),
+        ("/b/hello/{id}/**", "/b/hello/7/**", &[("id", "7")]),
+        (
+            "/b/hello/{id}/**/{at}",
+            "/b/hello/7/**/8",
+            &[("id", "7"), ("at", "8")],
+        ),
+        // Empty segments are merged, and dot segments resolved.
+        ("/b/hello//list", "/b/hello/list", &[]),
+        ("//b/hello/list//", "/b/hello//list/", &[]),
+        (
+            "/b/./hello/{id}/%2E/tags",
+            "/b/hello/7/./tags",
+            &[("id", "7")],
+        ),
+        ("/b/hello/a/../list", "/b/hello/list", &[]),
+        ("/b/hello/{id}/%2e./list", "/b/hello/7/../list", &[]),
+        ("/b/hello/a/..", "/b/hello/", &[]),
+        ("/b/hello/a/.", "/b/hello/a/", &[]),
+    ];
+
+    for (template, own_path, binds) in table {
+        let block =
+            Block::new("site/hello", "").endpoint(Endpoint::new(Method::Get, template, |_, _| {
+                Response::text(200, "")
+            }));
+        for (_, sent, _) in table {
+            // The request every adapter builds, and the frame a block gets.
+            let message = wafer_block::http_codec::build_http_message::<_, &str, &str>(
+                "GET",
+                sent,
+                "",
+                "",
+                [],
+            );
+            let frame = serde_json::to_vec(&wafer_block::abi::CallFrameRef(&message, b""))
+                .expect("encode the call frame");
+            let request = Request::from_frame(&frame).expect("decode the call frame");
+
+            let router: Option<Vec<(String, String)>> = match_template(template, message.path())
+                .map(|params| {
+                    params
+                        .into_iter()
+                        .map(|(name, value)| (name, url_path_decode(value)))
+                        .collect()
+                });
+            let guest = block
+                .route(&request.method, &request.path)
+                .map(|(_, params)| params);
+            assert_eq!(guest, router, "{sent} on {template}");
+            if sent == own_path {
+                let binds = binds
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect();
+                assert_eq!(router, Some(binds), "{sent} on {template}");
+            }
+        }
+    }
+}
+
 /// An empty `auth.user_id` is how the host spells "nobody is signed in".
 #[test]
 fn an_anonymous_request_has_no_user() {

@@ -299,10 +299,18 @@ export class StorageService extends BaseService {
 }
 
 /**
- * Encode an object key for use as a path segment. Keys may contain `/`
- * (the server binds them via a `{key...}` rest param, not a single
- * segment) — encode each segment individually so the slashes survive.
+ * Encode an object key as the rest of a path. The server binds it with a
+ * `{key...}` rest param, so the key's slashes stay slashes, and each part
+ * between them is encoded.
+ *
+ * An address has no empty part, no `.` and no `..`: `a//b.txt` arrives at the
+ * server as `a/b.txt`. A key with such a part is encoded whole, its slashes
+ * as `%2F`, and the server binds that to the same key.
  */
 function encodeObjectKey(key: string): string {
-  return key.split("/").map(encodeURIComponent).join("/");
+  const parts = key.split("/");
+  if (parts.some((part) => part === "" || part === "." || part === "..")) {
+    return encodeURIComponent(key);
+  }
+  return parts.map(encodeURIComponent).join("/");
 }

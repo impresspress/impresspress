@@ -201,3 +201,50 @@ fn list_tiebreak_and_error_body_surface_is_pinned() {
     let body: serde_json::Value = serde_json::from_slice(&parts.body).expect("a JSON body");
     assert_eq!(body["code"], "not_found");
 }
+
+/// What the request path and the bodyless statuses rest on (#501, #503): the
+/// one spelling of a path, the path as received beside it, the same spelling
+/// for a route template, and which statuses are sent without a body.
+#[test]
+fn path_spelling_and_bodyless_status_surface_is_pinned() {
+    use wafer_block::http_codec;
+
+    let received = "//b/x/my%20files/%7ea";
+    let msg = http_codec::build_http_message::<_, &str, &str>("GET", received, "", "", []);
+    assert_eq!(msg.path(), "/b/x/my%20files/~a");
+    assert_eq!(msg.path(), http_codec::canonical_path(received));
+    assert_eq!(msg.get_meta(http_codec::META_HTTP_RAW_PATH), received);
+
+    // In a template a whole segment in braces stays a placeholder, and a
+    // wildcard is only the `/**` at its end.
+    assert_eq!(
+        wafer_block::canonical_pattern("/b/x/my files/{id}"),
+        "/b/x/my%20files/{id}"
+    );
+    assert_eq!(wafer_block::canonical_pattern("/b/*/**"), "/b/%2A/**");
+
+    for (status, allowed) in [(200, true), (204, false), (205, false), (304, false)] {
+        assert_eq!(http_codec::status_allows_body(status), allowed, "{status}");
+    }
+}
+
+/// What a native start rests on (#507): `run_start_lifecycle` answers with the
+/// blocks that did not start, and the error's text names each one and why.
+#[test]
+fn start_failure_surface_is_pinned() {
+    use wafer_block::error::{BlockStartError, RuntimeError};
+    use wafer_run::{ErrorCode, WaferError};
+
+    async fn _answers_with_what_failed(wafer: &wafer_run::Wafer) -> Result<(), RuntimeError> {
+        wafer.run_start_lifecycle().await
+    }
+
+    let failed = RuntimeError::BlockStart(vec![BlockStartError {
+        block: "test/x".to_string(),
+        error: WaferError::new(ErrorCode::Unavailable, "its port is taken"),
+        init_failure: None,
+    }]);
+    let shown = failed.to_string();
+    assert!(shown.contains("`test/x`"), "{shown}");
+    assert!(shown.contains("its port is taken"), "{shown}");
+}
