@@ -20,8 +20,8 @@
 //!    account and says which keys to set. A site that has accounts starts,
 //!    and logs the same text as an error. Such a token gets here when it is
 //!    stored or forwarded; one in a native server's environment does not,
-//!    because the seeder leaves a value its rule refuses out and logs it
-//!    (`platform_state::variables::seed_and_load`).
+//!    because the boot seeders log a value its rule refuses and leave it out
+//!    ([`crate::config_vars::ConfigValueRule`]).
 //! 4. Nothing set, or a password without an email — log and do nothing;
 //!    leaves the operator to provision with a token.
 //!
