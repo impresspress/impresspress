@@ -266,6 +266,51 @@ mod tests {
         assert!(body["page_size"].is_i64());
     }
 
+    /// The largest page there is, a hundred accounts, lists every one of them
+    /// with the role it holds. Asked for through the router, as the admin's
+    /// own requests are.
+    #[tokio::test]
+    async fn a_page_of_100_accounts_lists_each_with_its_role() {
+        use std::{collections::BTreeMap, sync::Arc};
+
+        use crate::blocks::{
+            admin::{AdminBlock, ADMIN_BLOCK_ID},
+            auth::repo::users::InitialRole,
+        };
+
+        let mut ctx = TestContext::with_auth().await;
+        ctx.register_block(ADMIN_BLOCK_ID, Arc::new(AdminBlock::new()));
+        let mut wanted = BTreeMap::new();
+        for i in 0..100 {
+            let role = if i % 2 == 0 {
+                InitialRole::User
+            } else {
+                InitialRole::Admin
+            };
+            let user = crate::test_support::seed_user(&format!("account-{i}@example.com"))
+                .role(role)
+                .insert(&ctx.fixture())
+                .await;
+            wanted.insert(user.id, serde_json::json!([role.as_str()]));
+        }
+
+        let mut msg = admin_msg("retrieve", "/b/admin/api/users");
+        msg.set_meta("req.query.page_size", "100");
+        let body = output_json(ctx.dispatch_resolved(msg).await).await;
+
+        let listed: BTreeMap<String, serde_json::Value> = body["records"]
+            .as_array()
+            .expect("the page's accounts")
+            .iter()
+            .map(|user| {
+                let id = user["id"].as_str().expect("an account's id");
+                (id.to_string(), user["roles"].clone())
+            })
+            .collect();
+        assert_eq!(listed, wanted);
+        assert_eq!(body["total_count"], serde_json::json!(100));
+    }
+
     /// No credential material reaches the wire, checked against the serialized
     /// body rather than a field list so a nested or renamed leak still trips it.
     #[tokio::test]

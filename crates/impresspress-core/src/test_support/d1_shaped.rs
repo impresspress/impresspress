@@ -16,6 +16,11 @@
 //! - **One round trip per primitive**, with a `run_batch`/`run_transaction`
 //!   one round trip for all of its statements (D1's `db.batch()`).
 //!
+//! And in a third, which decides whether a statement runs there at all:
+//!
+//! - **D1's limits on a statement** ([`StatementLimits::D1`]): one that binds
+//!   too many values, or whose text, value or pattern is too long, fails.
+//!
 //! Every `get`/`list`/`create`/... is the shared `DbExec` default D1 runs too,
 //! so the statements recorded are the ones D1 would be sent — the table-exists
 //! probe included, which the shared `exec::table_exists` sends through
@@ -50,7 +55,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use wafer_block_sqlite::service::SQLiteDatabaseService;
+use wafer_block_sqlite::service::{SQLiteDatabaseService, StatementLimits};
 use wafer_core::interfaces::database::{
     codec::JsonColumns,
     exec::{BatchOp, BatchResult, DbExec, TxOp, TxResult},
@@ -186,17 +191,17 @@ struct CallLimit {
 }
 
 impl D1Shaped {
-    /// A cold isolate over `inner`: an empty schema cache, reporting into
-    /// `ledger`.
-    pub fn new(inner: SQLiteDatabaseService, ledger: Arc<Ledger>) -> Self {
-        Self {
-            inner,
-            cache: SchemaCache::new(),
+    /// A cold isolate over an empty in-memory database.
+    ///
+    /// # Panics
+    ///
+    /// When the database cannot be opened: this is fixture setup.
+    pub fn open_in_memory(ledger: Arc<Ledger>) -> Self {
+        Self::over(
+            SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1)
+                .expect("open in-memory sqlite"),
             ledger,
-            fault: Mutex::new(None),
-            no_rows: Mutex::new(None),
-            call_limit: Mutex::new(None),
-        }
+        )
     }
 
     /// A cold isolate over the SQLite file at `path`.
@@ -206,10 +211,24 @@ impl D1Shaped {
     /// When the file cannot be opened: this is fixture setup.
     pub fn open(path: &std::path::Path, ledger: Arc<Ledger>) -> Self {
         let path = path.to_str().expect("a UTF-8 database path");
-        Self::new(
-            SQLiteDatabaseService::open(path).expect("open the SQLite database"),
+        Self::over(
+            SQLiteDatabaseService::open_with_limits(path, StatementLimits::D1)
+                .expect("open the SQLite database"),
             ledger,
         )
+    }
+
+    /// A cold isolate over `inner`, which the callers above opened with D1's
+    /// limits: an empty schema cache, reporting into `ledger`.
+    fn over(inner: SQLiteDatabaseService, ledger: Arc<Ledger>) -> Self {
+        Self {
+            inner,
+            cache: SchemaCache::new(),
+            ledger,
+            fault: Mutex::new(None),
+            no_rows: Mutex::new(None),
+            call_limit: Mutex::new(None),
+        }
     }
 
     /// The ledger this decorator records into.
@@ -365,12 +384,7 @@ pub async fn spent_by_a_failed_list(
 ) -> Arc<D1Shaped> {
     use wafer_core::interfaces::database::service::DatabaseService;
 
-    let fresh = || {
-        Arc::new(D1Shaped::new(
-            SQLiteDatabaseService::open_in_memory().expect("open in-memory sqlite"),
-            Arc::new(Ledger::default()),
-        ))
-    };
+    let fresh = || Arc::new(D1Shaped::open_in_memory(Arc::new(Ledger::default())));
     let measure = fresh();
     DatabaseService::list(&*measure, table, opts)
         .await
@@ -568,11 +582,62 @@ mod tests {
 
     fn shaped() -> (Arc<D1Shaped>, Arc<Ledger>) {
         let ledger = Arc::new(Ledger::default());
-        let db = Arc::new(D1Shaped::new(
-            SQLiteDatabaseService::open_in_memory().expect("open sqlite"),
-            ledger.clone(),
-        ));
+        let db = Arc::new(D1Shaped::open_in_memory(ledger.clone()));
         (db, ledger)
+    }
+
+    /// Every database a fixture opens takes what D1 takes in one statement,
+    /// 100 bound values and a pattern of 50 bytes, and refuses one more.
+    #[tokio::test]
+    async fn every_fixture_database_has_d1s_limits() {
+        use serde_json::json;
+
+        use crate::test_support::TestContext;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ledger = Arc::new(Ledger::default());
+        let in_memory = TestContext::new().await;
+        let on_disk = TestContext::new_on_disk().await;
+        let shaped_file = D1Shaped::open(&tmp.path().join("limits.sqlite3"), ledger.clone());
+        let databases: [(&str, Arc<dyn DatabaseService>); 4] = [
+            ("TestContext::new", in_memory.database_service()),
+            ("TestContext::new_on_disk", on_disk.database_service()),
+            (
+                "D1Shaped::open_in_memory",
+                Arc::new(D1Shaped::open_in_memory(ledger)),
+            ),
+            ("D1Shaped::open", Arc::new(shaped_file)),
+        ];
+        let a_list = |values: usize| {
+            let places = vec!["?"; values].join(", ");
+            let sql = format!("SELECT 1 AS found WHERE 1 IN ({places})");
+            (sql, vec![json!(1); values])
+        };
+        let a_pattern = |bytes: usize| {
+            let sql = "SELECT 1 AS found WHERE ?1 LIKE ?1".to_string();
+            (sql, vec![json!("a".repeat(bytes))])
+        };
+        for (name, db) in databases {
+            for ((sql, values), (past_sql, past_values), refusal) in [
+                (a_list(100), a_list(101), "too many SQL variables"),
+                (
+                    a_pattern(50),
+                    a_pattern(51),
+                    "LIKE or GLOB pattern too complex",
+                ),
+            ] {
+                let found = db
+                    .query_raw(&sql, &values)
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}, at the limit: {e}"));
+                assert_eq!(found.len(), 1, "{name}");
+                let refused = db
+                    .query_raw(&past_sql, &past_values)
+                    .await
+                    .expect_err("past the limit");
+                assert!(refused.to_string().contains(refusal), "{name}: {refused}");
+            }
+        }
     }
 
     /// The fault switch fails a statement naming the table, records it as

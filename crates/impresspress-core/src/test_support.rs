@@ -6,7 +6,9 @@
 //! client stack without running a server process. In-memory by default
 //! ([`TestContext::new`]); [`TestContext::new_on_disk`] is the same thing
 //! over a file-backed service, for the tests whose subject is the read/write
-//! connection split only that topology has.
+//! connection split only that topology has. Both are held to D1's limits on
+//! a statement ([`StatementLimits::D1`]): a statement that needs more than D1
+//! takes fails here too.
 //!
 //! Every `call_block` goes through the runtime's own admission
 //! (`wafer_run::runtime::call_gates::admit_call`: call depth, cancellation,
@@ -56,6 +58,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use wafer_block_sqlite::service::{SQLiteDatabaseService, StatementLimits};
 use wafer_core::interfaces::crypto::service::{CryptoError, CryptoService};
 use wafer_run::{
     context::Context,
@@ -272,11 +275,12 @@ impl Drop for TempDbFile {
 }
 
 impl TestContext {
-    /// Construct a `TestContext` with a fresh in-memory SQLite database.
+    /// Construct a `TestContext` with a fresh in-memory SQLite database that
+    /// takes no more in one statement than D1 does ([`StatementLimits::D1`]).
     pub async fn new() -> Self {
         Self::over(
             Arc::new(
-                wafer_block_sqlite::service::SQLiteDatabaseService::open_in_memory()
+                SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1)
                     .expect("open in-memory sqlite"),
             ),
             None,
@@ -315,8 +319,9 @@ impl TestContext {
             "impresspress-test-{}-{nonce}.db",
             std::process::id()
         ));
-        let svc = wafer_block_sqlite::service::SQLiteDatabaseService::open(
+        let svc = SQLiteDatabaseService::open_with_limits(
             path.to_str().expect("temp dir path is UTF-8"),
+            StatementLimits::D1,
         )
         .expect("open file-backed sqlite");
         assert!(
