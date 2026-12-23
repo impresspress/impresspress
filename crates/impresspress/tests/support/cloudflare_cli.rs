@@ -1,13 +1,14 @@
 //! The `impresspress` binary run against stand-ins for the programs a
-//! Cloudflare deploy starts: shell scripts that answer the way the real ones
-//! do and append what they were asked to `calls`. The tests read from it which
-//! commands the CLI sent, and need no Cloudflare account and no wasm build.
+//! Cloudflare deploy starts: the shell scripts in `stand_ins/`, which answer
+//! the way the real ones do and append what they were asked to `calls`. The
+//! tests read from it which commands the CLI sent, and need no Cloudflare
+//! account and no wasm build.
 //!
 //! Included with `#[path]` by the test files that use it.
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -17,18 +18,20 @@ use impresspress::cli::helpers::cloudflare::build::WORKER_BUILD_VERSION;
 /// The Worker module the stand-in `worker-build` writes: an empty one.
 pub const WORKER_WASM: &[u8] = b"\0asm\x01\0\0\0";
 
-/// How wrangler 4 prints Cloudflare's answer for a Worker the account does
-/// not have (its `renderError`: message, then `[code: N]`).
-const NOT_FOUND_STDERR: &str = "✘ [ERROR] A request to the Cloudflare API \
-(/accounts/acct/workers/scripts/site/deployments) failed.\n\n  This Worker does not exist on \
-your account. [code: 10007]\n";
-
-/// Write `script` to `dir/name`, as a program.
-fn program(dir: &Path, name: &str, script: &str) -> PathBuf {
-    let path = dir.join(name);
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    path
+/// Place the stand-in `name` in `dir`, as a link to its script in
+/// `stand_ins/`. The script reads and writes its files in the folder of the
+/// link, so each test has its own.
+///
+/// No test writes a program that it starts. A program cannot be started while
+/// its file is open for writing, and a child that another test thread forks
+/// in that moment has the file open until it starts its own program.
+fn program(dir: &Path, name: &str) -> PathBuf {
+    let link = dir.join(name);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/support/stand_ins")
+        .join(name);
+    symlink(script, &link).unwrap();
+    link
 }
 
 /// A stand-in `wrangler` in `dir`. It appends each invocation's arguments,
@@ -50,86 +53,7 @@ fn program(dir: &Path, name: &str, script: &str) -> PathBuf {
 /// `r2 object get`. `auth token` fails, as when nobody is logged in.
 pub fn fake_wrangler(dir: &Path, status: &str) -> PathBuf {
     fs::write(dir.join("status"), status).unwrap();
-    program(
-        dir,
-        "wrangler",
-        &format!(
-            r#"#!/bin/sh
-PATH=/usr/bin:/bin
-dir='{dir}'
-if [ -f "$dir/fails" ]; then
-  case "$*" in *"$(cat "$dir/fails")"*)
-    echo "$*" >> "$dir/calls"
-    echo 'This command was told to fail.' >&2
-    exit 1 ;;
-  esac
-fi
-case "$1 $2" in
-  "deployments status")
-    echo "$*" >> "$dir/calls"
-    case "$(cat "$dir/status")" in
-      exists) echo '{{"id":"d1","versions":[{{"version_id":"deployed-1","percentage":100}}]}}'; exit 0 ;;
-      absent) printf '%s' '{not_found}' >&2; exit 1 ;;
-      *) echo 'Not logged in.' >&2; exit 1 ;;
-    esac ;;
-  "secret put")
-    echo "$* <- $(cat)" >> "$dir/calls"
-    echo "$3" >> "$dir/secrets"
-    exit 0 ;;
-  "secret list")
-    echo "$*" >> "$dir/calls"
-    echo 'Fetching secrets...'
-    printf '['
-    sep=''
-    if [ -f "$dir/secrets" ]; then
-      while read -r name; do printf '%s{{"name":"%s","type":"secret_text"}}' "$sep" "$name"; sep=','; done < "$dir/secrets"
-    fi
-    echo ']'
-    exit 0 ;;
-  "versions view")
-    echo "$*" >> "$dir/calls"
-    echo '{{"resources":{{"bindings":[{{"type":"plain_text","name":"IMPRESSPRESS_PASSWORD_PEPPER_REQUIRED","text":"false"}}]}}}}'
-    exit 0 ;;
-  "versions upload")
-    echo "$*" >> "$dir/calls"
-    case "$*" in
-      */wrangler-candidate.toml) version=candidate-1 ;;
-      */wrangler-final.toml) version=final-1 ;;
-      *) exit 2 ;;
-    esac
-    echo "Worker Version ID: $version"
-    echo "Version Preview URL: $(cat "$dir/preview")"
-    exit 0 ;;
-  "versions deploy" | "triggers deploy")
-    echo "$*" >> "$dir/calls"
-    exit 0 ;;
-  "r2 object")
-    echo "$*" >> "$dir/calls"
-    object="$dir/r2/$4"
-    mkdir -p "$(dirname "$object")"
-    case "$3 $5" in
-      "put --file") cat "$6" > "$object" ;;
-      "put --pipe") cat > "$object" ;;
-      "get --pipe") cat "$object" ;;
-      *) exit 2 ;;
-    esac
-    exit $? ;;
-  "auth token")
-    echo "$*" >> "$dir/calls"
-    echo 'Not logged in.' >&2
-    exit 1 ;;
-  deploy*)
-    echo "$*" >> "$dir/calls"
-    echo exists > "$dir/status"
-    exit 0 ;;
-esac
-echo "unexpected: $*" >> "$dir/calls"
-exit 2
-"#,
-            dir = dir.display(),
-            not_found = NOT_FOUND_STDERR,
-        ),
-    )
+    program(dir, "wrangler")
 }
 
 /// What the stand-ins in `dir` were asked, in order.
@@ -148,32 +72,10 @@ pub fn stand_ins() -> tempfile::TempDir {
     let programs = tempfile::tempdir().unwrap();
     let dir = programs.path();
     fake_wrangler(dir, "exists");
-    program(
-        dir,
-        "cargo",
-        &format!(
-            r#"#!/bin/sh
-echo "cargo $*" >> '{dir}/calls'
-if [ "$1" = locate-project ]; then echo "$PWD/Cargo.toml"; exit 0; fi
-exit 2
-"#,
-            dir = dir.display()
-        ),
-    );
+    program(dir, "cargo");
+    program(dir, "worker-build");
+    fs::write(dir.join("worker-build-version"), WORKER_BUILD_VERSION).unwrap();
     fs::write(dir.join("worker.wasm"), WORKER_WASM).unwrap();
-    program(
-        dir,
-        "worker-build",
-        &format!(
-            r#"#!/bin/sh
-PATH=/usr/bin:/bin
-echo "worker-build $*" >> '{dir}/calls'
-if [ "$1" = --version ]; then echo '{WORKER_BUILD_VERSION}'; exit 0; fi
-mkdir -p build && cat '{dir}/worker.wasm' > build/index_bg.wasm
-"#,
-            dir = dir.display()
-        ),
-    );
     programs
 }
 
