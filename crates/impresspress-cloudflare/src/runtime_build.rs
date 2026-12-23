@@ -1,10 +1,11 @@
 //! Building a Cloudflare runtime: the services, both config surfaces, and the
 //! Worker's wrappers around the hosted boot funnels.
 //!
-//! [`build_runtime`] wires this request's D1/KV/R2/crypto/network/logger
-//! services into an `ImpresspressBuilder`, hands both config surfaces over in
-//! one `RuntimeConfig::install` call, runs the consumer's registrations and
-//! returns a [`BuiltRuntime`] — built, but neither sealed nor booted.
+//! [`build_runtime`] wires this request's D1/KV/R2/crypto/logger services and
+//! the runtime's network service into an `ImpresspressBuilder`, hands both
+//! config surfaces over in one `RuntimeConfig::install` call, runs the
+//! consumer's registrations and returns a [`BuiltRuntime`] — built, but
+//! neither sealed nor booted.
 //!
 //! Sealing and booting is `impresspress_core::builder`'s: the deploy funnel
 //! (`boot_deploy_runtime`) and the two request-path builds
@@ -48,8 +49,8 @@ pub(crate) struct BuiltRuntime {
     pub(crate) db: Arc<dyn DatabaseService>,
     /// Concrete request-current services used while building/sealing this
     /// disposable runtime. The cached [`runtime_cache::ReadyRuntime`] never
-    /// copies this field; it retains only the Wafer whose service blocks are
-    /// stateless forwarding proxies.
+    /// copies this field; it retains only the Wafer, whose service blocks hold
+    /// no request's handle ([`request_services`]).
     pub(crate) services: std::rc::Rc<request_services::RequestServices>,
     /// Same settings snapshot the router owns. Deploy init updates it after
     /// admin migration + structural seeding so the disposable candidate
@@ -261,8 +262,8 @@ pub(crate) async fn read_variables(
 
 /// Build (but do not seal or boot) the WAFER runtime for a request over what
 /// `source` already read: wire the KV-cached D1 handle and this request's
-/// R2/crypto/network/logger services, run the consumer's block registrations,
-/// and build + config-snapshot the runtime. Synchronous: it reaches no
+/// R2/crypto/logger services, run the consumer's block registrations, and
+/// build + config-snapshot the runtime. Synchronous: it reaches no
 /// backend, so whatever fails here is a fault.
 ///
 /// This is the runtime that serves requests — a cold build, a rebuild, or a
@@ -446,7 +447,6 @@ where
     let bucket: Arc<dyn StorageService> = make_r2_storage_service(env, runner::R2_BINDING)
         .map_err(|e| format!("R2 binding {:?}: {e}", runner::R2_BINDING))?;
     let crypto = request_crypto_service(env, environment)?;
-    let network = make_fetch_network_service();
     let logger = console_logger(environment.cf_log_level());
 
     // Hand both surfaces over at once. The concrete map-backed service is what
@@ -476,12 +476,12 @@ where
         bucket,
         cfg_svc,
         crypto,
-        network,
         logger,
         cfg_source,
     );
 
-    // The cached runtime receives only stateless forwarding proxies. Builder
+    // The cached runtime receives no request's service, only the forwarding
+    // proxies and its own network service (`request_path_builder`). Builder
     // construction is synchronous but reads ConfigService immediately, so it
     // runs under the same request scope as async dispatch.
     let storage_proxy = request_services::storage_proxy();
@@ -583,7 +583,7 @@ fn request_config_surfaces(
 /// Binding lookup and service allocation are cheap; D1/KV/R2 operations stay
 /// lazy until a block actually calls them.
 ///
-/// The cold path's equivalent is [`build_runtime`], which builds the same six
+/// The cold path's equivalent is [`build_runtime`], which builds the same
 /// services and then a Wafer around them. Both take their Env-derived config
 /// from the same [`CfEnvironment`] method, so the two paths cannot disagree
 /// about what the environment currently says.
@@ -614,7 +614,6 @@ pub(crate) fn warm_request_services(
 
     let config = make_config_service(config_map);
     let crypto = request_crypto_service(env, environment)?;
-    let network = make_fetch_network_service();
     let logger = console_logger(environment.cf_log_level());
     let config_source = request_config_source(db.clone(), overlay, variables_snapshot.clone());
 
@@ -624,7 +623,6 @@ pub(crate) fn warm_request_services(
         storage,
         config,
         crypto,
-        network,
         logger,
         config_source,
     ))
@@ -652,12 +650,14 @@ fn request_crypto_service(
 
 /// The settings every runtime this Worker builds takes, over the builder
 /// `install_config_surfaces` returned: the stateless request-scoped proxies
-/// an isolate-cached runtime may keep, the token secret, the block settings
-/// and the variables snapshot — and `InitWait::Refuse`. A Worker may stop a
-/// request part-way, so no dispatch may run a block's `Init` (it would hold
-/// the slot's attempt lock for the runtime's life): only the boot initializes,
-/// and the request path's `Serving` boot refuses any other mode, so without it
-/// every route would answer 500.
+/// an isolate-cached runtime may keep, a network service of its own (which
+/// holds no request's handle either, see [`request_services`]), the token
+/// secret, the block settings and the variables snapshot — and
+/// `InitWait::Refuse`. A Worker may stop a request part-way, so no dispatch
+/// may run a block's `Init` (it would hold the slot's attempt lock for the
+/// runtime's life): only the boot initializes, and the request path's
+/// `Serving` boot refuses any other mode, so without it every route would
+/// answer 500.
 fn request_path_builder(
     builder: ImpresspressBuilder,
     storage_proxy: Arc<dyn StorageService>,
@@ -670,7 +670,7 @@ fn request_path_builder(
         .storage(storage_proxy)
         .crypto(request_services::crypto_proxy())
         .jwt_secret(jwt_secret)
-        .network(request_services::network_proxy())
+        .network(make_fetch_network_service())
         .logger(request_services::logger_proxy())
         .block_settings(block_settings)
         .config_source(request_services::config_source_proxy())

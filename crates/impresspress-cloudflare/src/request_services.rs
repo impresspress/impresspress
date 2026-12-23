@@ -7,6 +7,13 @@
 //! [`RequestServices`] bundle, and takes it out again before yielding back to
 //! the Workers executor.
 //!
+//! The network service has no proxy, because it holds no request's handle:
+//! `fetch` is a global, and runs in whichever request is being polled. The
+//! Wafer holds the one
+//! [`WorkerFetchService`](crate::network_service::WorkerFetchService) itself,
+//! so the service whose limits the network block's `Init` configures is the
+//! service that fetches.
+//!
 //! The poll boundary is the important part. Workers may interleave fetch
 //! events whenever one request returns `Poll::Pending`; a plain
 //! thread-local "current request" set once around an `.await` would therefore
@@ -92,10 +99,6 @@ use wafer_core::interfaces::{
         WriteOp, WriteOutcome,
     },
     logger::service::{Field, LoggerService},
-    network::service::{
-        NetworkError, NetworkService, Request as NetworkRequest, Response as NetworkResponse,
-        ResponseHead,
-    },
     storage::service::{
         FolderInfo, ListOptions as StorageListOptions, ObjectInfo, ObjectList, StorageError,
         StorageService,
@@ -270,7 +273,6 @@ pub(crate) struct RequestServices {
     storage: Option<Arc<dyn StorageService>>,
     config: Option<Arc<dyn ConfigService>>,
     crypto: Option<Arc<dyn CryptoService>>,
-    network: Option<Arc<dyn NetworkService>>,
     logger: Option<Arc<dyn LoggerService>>,
     config_source: Option<Arc<dyn ConfigSource>>,
     release_assets: Result<Option<Arc<ReleaseAssetIdentity>>, String>,
@@ -294,18 +296,12 @@ fn next_marker() -> usize {
 }
 
 impl RequestServices {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one argument per service handle the caller already owns; a bundle \
-                  struct would be this list with a name on it"
-    )]
     pub(crate) fn new(
         environment: &crate::environment::CfEnvironment,
         database: Arc<dyn DatabaseService>,
         storage: Arc<dyn StorageService>,
         config: Arc<dyn ConfigService>,
         crypto: Arc<dyn CryptoService>,
-        network: Arc<dyn NetworkService>,
         logger: Arc<dyn LoggerService>,
         config_source: Arc<dyn ConfigSource>,
     ) -> Rc<Self> {
@@ -314,7 +310,6 @@ impl RequestServices {
             storage: Some(storage),
             config: Some(config),
             crypto: Some(crypto),
-            network: Some(network),
             logger: Some(logger),
             config_source: Some(config_source),
             release_assets: ReleaseAssetIdentity::from_environment(environment),
@@ -329,7 +324,6 @@ impl RequestServices {
             storage: None,
             config: None,
             crypto: None,
-            network: None,
             logger: None,
             config_source: None,
             release_assets: Ok(None),
@@ -347,7 +341,6 @@ impl RequestServices {
             storage: None,
             config: None,
             crypto: Some(crypto),
-            network: None,
             logger: None,
             config_source: None,
             release_assets: Ok(None),
@@ -366,7 +359,6 @@ impl RequestServices {
             storage: None,
             config: None,
             crypto: None,
-            network: None,
             logger: None,
             config_source: None,
             release_assets: Ok(None),
@@ -389,7 +381,6 @@ impl RequestServices {
             storage: Some(storage),
             config: None,
             crypto: None,
-            network: None,
             logger: None,
             config_source: None,
             release_assets: Ok(Some(Arc::new(release_assets))),
@@ -681,14 +672,6 @@ fn crypto() -> Result<Arc<dyn CryptoService>, CryptoError> {
         .and_then(|services| services.crypto.clone())
         .ok_or_else(|| {
             CryptoError::Other("Cloudflare crypto service used outside request poll scope".into())
-        })
-}
-
-fn network() -> Result<Arc<dyn NetworkService>, NetworkError> {
-    current()
-        .and_then(|services| services.network.clone())
-        .ok_or_else(|| {
-            NetworkError::Other("Cloudflare network service used outside request poll scope".into())
         })
 }
 
@@ -1113,23 +1096,6 @@ impl CryptoService for ScopedCryptoService {
 }
 
 #[derive(Default)]
-pub(crate) struct ScopedNetworkService;
-
-#[wafer_block::wafer_async_trait]
-impl NetworkService for ScopedNetworkService {
-    async fn do_request(&self, req: &NetworkRequest) -> Result<NetworkResponse, NetworkError> {
-        network()?.do_request(req).await
-    }
-
-    async fn do_request_streaming(
-        &self,
-        req: &NetworkRequest,
-    ) -> Result<(ResponseHead, OutputStream), NetworkError> {
-        network()?.do_request_streaming(req).await
-    }
-}
-
-#[derive(Default)]
 pub(crate) struct ScopedLoggerService;
 
 impl ScopedLoggerService {
@@ -1214,10 +1180,6 @@ pub(crate) fn config_proxy() -> Arc<dyn ConfigService> {
 
 pub(crate) fn crypto_proxy() -> Arc<dyn CryptoService> {
     Arc::new(ScopedCryptoService)
-}
-
-pub(crate) fn network_proxy() -> Arc<dyn NetworkService> {
-    Arc::new(ScopedNetworkService)
 }
 
 pub(crate) fn logger_proxy() -> Arc<dyn LoggerService> {
