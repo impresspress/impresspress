@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use base64ct::{Base64, Encoding};
 use impresspress_core::{
     blocks::dev::{
-        activation::{self, ActivationIntent},
+        activation,
         control::{DynamicBlockSpec, DynamicRoute, RouteAccessKind, ValidationStage},
         paths::MAX_BLOCKS,
         repo::{
@@ -966,7 +966,7 @@ async fn seeded_instance(control: &std::sync::Arc<FakeControl>) -> TestContext {
     let (manifest, fetch, info) = greeter_bundle();
     control.set_validated_info(info);
     let ctx = TestContext::with_dev(control.clone()).await;
-    let generation = seed::import(
+    let intent = seed::import(
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
@@ -980,9 +980,7 @@ async fn seeded_instance(control: &std::sync::Arc<FakeControl>) -> TestContext {
         &ctx,
         &ctx.dev_shared(),
         GenerationCause::Seed,
-        ActivationIntent::Seed {
-            manifest: generation,
-        },
+        intent,
         activation::Maintenance::Inline,
     )
     .await

@@ -62,12 +62,9 @@ use std::{
 };
 
 use impresspress_core::blocks::dev::{
-    activation::{self, ActivationIntent, Maintenance},
-    artifacts,
+    activation, artifacts,
     control::{DynamicBlockSpec, RuntimeControl, ValidationFailure, ValidationStage},
-    repo::generations::GenerationCause,
-    seed::{self, SeedManifest},
-    stored_types, BypassRules, DevShared, BLOCK_NAME,
+    seed, stored_types, BypassRules, DevShared, BLOCK_NAME,
 };
 use wafer_run::{
     context::Context, wasm::WasmiBlock, Block, BlockInfo, BlockRuntime, ErrorCode, FuelLimit,
@@ -528,11 +525,7 @@ pub(crate) struct SwFetch;
 
 impl SwFetch {
     /// `Ok(None)` for a 404.
-    ///
-    /// Only [`seed::MANIFEST_URL`] is allowed to be absent — that is how a
-    /// bundle says "no seed" — so the [`seed::SeedFetch`] impl below turns the
-    /// same answer into an error for every other file.
-    async fn try_get(&self, url: &str) -> Result<Option<Vec<u8>>, String> {
+    async fn fetch(&self, url: &str) -> Result<Option<Vec<u8>>, String> {
         let global: web_sys::ServiceWorkerGlobalScope = js_sys::global()
             .dyn_into()
             .map_err(|_| "the seed can only be fetched from a service worker global".to_string())?;
@@ -562,12 +555,8 @@ impl SwFetch {
 }
 
 impl seed::SeedFetch for SwFetch {
-    fn get<'a>(&'a self, url: &'a str) -> seed::FetchFuture<'a> {
-        Box::pin(async move {
-            self.try_get(url)
-                .await?
-                .ok_or_else(|| format!("{url}: the seed manifest names it, but it is not served"))
-        })
+    fn try_get<'a>(&'a self, url: &'a str) -> seed::FetchFuture<'a, Option<Vec<u8>>> {
+        Box::pin(self.fetch(url))
     }
 }
 
@@ -657,8 +646,9 @@ pub fn attach(factory: RuntimeFactory, options: SandboxOptions) -> (Rc<RuntimeFa
 ///
 /// In order:
 ///
-/// 1. **Seed**, when this instance has never published anything. A bundle with
-///    no `/seed/manifest.json` is the ordinary case and not an error.
+/// 1. **Seed** ([`seed::on_boot`]), when nothing was ever staged here and
+///    nobody uses this instance. An origin with no `/seed/manifest.json` is
+///    the ordinary case and not an error.
 /// 2. **Converge** on whatever the activation journal says was in flight, and
 ///    learn the block set the active generation declares.
 /// 3. **Rebuild**, unless the runtime already carries exactly that block set,
@@ -693,8 +683,8 @@ pub fn attach(factory: RuntimeFactory, options: SandboxOptions) -> (Rc<RuntimeFa
 /// boots with nothing dynamic still serves the page, the ledger and the
 /// diagnostics that say why. An exported site that refuses to boot would
 /// show its visitors nothing and its admin nothing either; one that boots
-/// still serves its admin, where a refused seed is recorded as
-/// `IMPRESSPRESS__DEV__SEED_ERROR` on `/b/admin/settings/variables`.
+/// still serves its admin, who can read why in the variable
+/// `IMPRESSPRESS__DEV__SEED_ERROR`.
 ///
 /// [`Site`]: impresspress_core::sandbox_mode::SandboxMode::Site
 /// [`Workspace`]: impresspress_core::sandbox_mode::SandboxMode::Workspace
@@ -729,25 +719,36 @@ pub async fn install(sandbox: &Sandbox) {
         ),
     }
 
-    if let Err(e) = seed_on_boot(&ctx, shared).await {
+    match seed::on_boot(&ctx, shared, &SwFetch).await {
+        Ok(None) => {}
+        Ok(Some(seeded)) => web_sys::console::log_1(
+            &format!(
+                "impresspress: dev sandbox imported the seed as generation {} ({} site files, {} \
+                 blocks)",
+                seeded.generation.id,
+                count(seeded.generation.site_files),
+                count(seeded.generation.blocks)
+            )
+            .into(),
+        ),
         // What happened, and what to do about it. This is the whole of the
         // failure's visibility on an EXPORTED bundle's first boot — the site
         // is empty, there is no `/b/dev` to ask, and a visitor sees a blank
         // page — so the line says where the same message is recorded for the
-        // site's own admin, and that the instance stays in this state until
-        // it is thrown away.
-        web_sys::console::error_1(
+        // site's own admin, and what makes the next load different.
+        Err(e) => web_sys::console::error_1(
             &format!(
-                "impresspress: the seed bundle at {} was not imported: {e}\nThis site will \
-                 stay empty. The same message is recorded as {} on \
-                 /b/admin/settings/variables. Fix the bundle under /seed/, then load the site \
-                 in a fresh browser profile (or clear this site's data) to retry — an instance \
-                 only ever seeds once.",
+                "impresspress: the seed bundle at {} is not live on this site: {e}\nThe site is \
+                 empty. The same message is recorded as the variable {}. An import that was \
+                 missed or refused is tried again on the next load, until this site is used: \
+                 fix the bundle under /seed/ and load the site again. A seed that was imported \
+                 and could not be started is not tried again; for that, load the site in a \
+                 fresh browser profile (or clear this site's data).",
                 seed::MANIFEST_URL,
                 seed::SEED_ERROR_KEY,
             )
             .into(),
-        );
+        ),
     }
 
     let blocks = match activation::converge_on_boot(&ctx, shared).await {
@@ -784,94 +785,6 @@ pub async fn install(sandbox: &Sandbox) {
         )
         .into(),
     );
-}
-
-/// Import generation 0 from the origin's seed bundle, when there is one and
-/// this instance has never published anything.
-async fn seed_on_boot(ctx: &dyn Context, shared: &Arc<DevShared>) -> Result<(), String> {
-    // Freshness first: this runs on every boot, and an instance that has been
-    // used has no business fetching a bundle it will refuse to import.
-    if !seed::is_fresh(ctx).await? {
-        return Ok(());
-    }
-    let fetch = SwFetch;
-    let Some(bytes) = fetch.try_get(seed::MANIFEST_URL).await? else {
-        return Ok(());
-    };
-    // A 200 whose body is not a seed manifest is "no seed", not a failure. A
-    // static host that answers every unknown path with the SPA's `index.html`
-    // is the common case, and on such a host the *absence* of a bundle looks
-    // exactly like this. Said at info: worth seeing when a seed was expected,
-    // and not a fault when one was not.
-    let manifest: SeedManifest = match serde_json::from_slice(&bytes) {
-        Ok(manifest) => manifest,
-        Err(e) => {
-            web_sys::console::info_1(
-                &format!(
-                    "impresspress: {} did not parse as a seed manifest ({e}) — booting with \
-                     no seed",
-                    seed::MANIFEST_URL
-                )
-                .into(),
-            );
-            return Ok(());
-        }
-    };
-    // `shared.control` is the same `BrowserRuntimeControl` every later
-    // activation rebuilds through: the importer uses it to `inspect` each
-    // seeded artifact under deny-all capabilities and run the four validation
-    // rules that need the guest's own `BlockInfo` (see `seed`'s module docs).
-    // `shared.bypass` is what this worker handed `initialize()`: a seed's
-    // site file at a path it bypasses would never be shown, so the import
-    // refuses it like any other bad bundle.
-    let Some(generation) = seed::import(
-        ctx,
-        shared.control.as_ref(),
-        &shared.bypass,
-        &manifest,
-        &fetch,
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-    // A seed that imported but could not be activated leaves exactly the
-    // symptom the import path records — an empty site — and leaves it
-    // permanently: the failed generation is in the ledger, so `is_fresh` is
-    // false on every later boot and nothing retries. The importer's own
-    // recorder is what the admin reads, so this failure is written there too
-    // rather than to the console alone.
-    let outcome = match activation::request(
-        ctx,
-        shared,
-        GenerationCause::Seed,
-        ActivationIntent::Seed {
-            manifest: generation,
-        },
-        // Boot runs outside any request: there is no reply to defer the
-        // cleanup behind, and a task deferred here would be dropped.
-        Maintenance::Inline,
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            let message = format!("the seed imported but could not be activated: {e}");
-            seed::record_failure(ctx, &message).await;
-            return Err(message);
-        }
-    };
-    web_sys::console::log_1(
-        &format!(
-            "impresspress: dev sandbox imported the seed as generation {} ({} site files, {} \
-             blocks)",
-            outcome.generation.id,
-            count(outcome.generation.site_files),
-            count(outcome.generation.blocks)
-        )
-        .into(),
-    );
-    Ok(())
 }
 
 /// A [`GenerationSummary`](impresspress_core::blocks::dev::generation::GenerationSummary)
