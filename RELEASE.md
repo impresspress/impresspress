@@ -167,11 +167,13 @@ it can be sent again. When something cannot be put back, because the disk is
 full for example, `dev_status` goes on showing the publish, with phase
 `failed` and the reason. The next edit of the site, the next publish or the
 next start puts it back first, and nothing new is published until that has
-worked.
+worked. Only a file whose content is no longer stored is not waited for: it
+stays as it is, and the failed generation names it.
 
 In the browser, a request that fails answers with its own error, also when the
 database cannot be saved at its end. One that succeeded still answers 500
-then.
+then, `dev_status` included. The journal on the disk goes on saying
+`publishing` for a publish that fails meanwhile, so a start finishes it.
 
 **Why.** So that a publish is always either finished or undone, and its answer
 says what happened.

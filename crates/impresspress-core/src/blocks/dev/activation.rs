@@ -61,6 +61,11 @@
 //! last saved. If the failure could not be saved either, it finds a publish
 //! that was cut off, and finishes that.)
 //!
+//! What can never be put back is not owed. A file of the live site whose
+//! content is no longer stored is passed over ([`republish_site`]): the
+//! published folder keeps what it has at its path, and the generation that
+//! failed names it.
+//!
 //! # Why it lives on `DevShared`
 //!
 //! The browser runtime is rebuilt (and the dev block re-instantiated) by the
@@ -87,6 +92,8 @@ use wafer_run::{context::Context, WaferError};
 #[cfg(feature = "block-dev")]
 use wafer_run::{ErrorCode, OutputStream};
 
+#[cfg(feature = "block-dev")]
+use super::control::GenerationAnnouncement;
 use super::{
     blobs,
     control::DynamicBlockSpec,
@@ -98,10 +105,8 @@ use super::{
         generations::{GenerationCause, GenerationRow, GenerationStatus, NewGeneration},
         runtime_state::{ActivationPhase, RuntimeState},
     },
-    retention,
+    retention, workspace,
 };
-#[cfg(feature = "block-dev")]
-use super::{control::GenerationAnnouncement, workspace};
 use crate::util::now_millis;
 
 // ---------------------------------------------------------------------------
@@ -141,8 +146,8 @@ pub struct ProgressStep {
 /// request described a state that cannot be built (fix the request), the host
 /// could not build it (retry or roll back), or persistence failed (retry).
 /// Whichever it is, what was live before is live again; where something could
-/// not be put back, the message says so after the failure itself, and that the
-/// next publish or start tries again.
+/// not be put back, the message says so after the failure itself, and whether
+/// the next publish or start tries again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivationError {
     /// The manifest referenced content that is not stored. Reported as `422`:
@@ -1036,8 +1041,8 @@ impl<'a> Run<'a> {
     ///
     /// Returns `error`, the first failure, for the caller. What could not be
     /// put back is logged and added to its text, so the caller and the
-    /// generation's `failure_message` both name it; the site and the
-    /// workspace are then still owed ([`undo`]).
+    /// generation's `failure_message` both name it; [`undo`] says what of the
+    /// site and the workspace is then still owed.
     ///
     /// The runtime goes back first (design §7.3: a failure after the swap
     /// restores the previous `Rc`), through
@@ -1080,12 +1085,12 @@ impl<'a> Run<'a> {
             None => shared.workspace_manifest.lock().await,
         };
         let undone = undo(ctx, &held, staged, changed).await;
-        if let Err(owed) = &undone {
-            error.add(owed.clone());
+        if let Ok(Some(note)) | Err(note) = &undone {
+            error.add(note.clone());
         }
         let reason = error.to_string();
         if let Err(e) =
-            repo::abandon_activation(ctx, &row.id, Some(&reason), undone.is_err(), state).await
+            repo::abandon_activation(ctx, &row.id, &reason, undone.is_err(), state).await
         {
             tracing::error!(
                 generation_id = %row.id,
@@ -1157,35 +1162,36 @@ impl<'a> Run<'a> {
 /// Both are tried, whatever becomes of the other. An `Err` names what could
 /// not be put back and why. It is owed then, and the caller records that
 /// ([`repo::abandon_activation`]) before it lets go of the workspace's lock,
-/// which `_held` is.
+/// which `_held` is. After an `Ok` nothing is owed; it names what can never
+/// be put back, if there is any ([`left_as_they_are`]).
 async fn undo(
     ctx: &dyn Context,
     _held: &WorkspaceGuard<'_>,
     staged: Staged<'_>,
     changed: Changed,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let mut owed = Vec::new();
-    let mut restored = |what: &str, outcome: Result<(), WaferError>| {
-        if let Err(e) = outcome {
-            tracing::error!(
-                generation_id = %staged.row.id,
-                error = %e.message,
-                "dev sandbox: after a failed activation, restoring {what} failed",
-            );
-            owed.push(format!("restoring {what} failed: {}", e.message));
+    let mut failed = |what: &str, e: WaferError| {
+        tracing::error!(
+            generation_id = %staged.row.id,
+            error = %e.message,
+            "dev sandbox: after a failed activation, restoring {what} failed",
+        );
+        owed.push(format!("restoring {what} failed: {}", e.message));
+    };
+    let lost = match restore_site(ctx, staged, changed.site).await {
+        Ok(lost) => lost,
+        Err(e) => {
+            failed("the previous site", e);
+            None
         }
     };
-    restored(
-        "the previous site",
-        restore_site(ctx, staged, changed.site).await,
-    );
     #[cfg(feature = "block-dev")]
-    restored(
-        "the workspace",
-        restore_workspace(ctx, staged, changed.workspace).await,
-    );
+    if let Err(e) = restore_workspace(ctx, staged, changed.workspace).await {
+        failed("the workspace", e);
+    }
     if owed.is_empty() {
-        return Ok(());
+        return Ok(lost);
     }
     owed.push("the next publish or start tries again".to_string());
     Err(owed.join("; "))
@@ -1193,14 +1199,14 @@ async fn undo(
 
 /// Give the published folder the files it had before `staged`, if a run may
 /// have changed them: the one that has just failed (`publishing`), or an
-/// earlier one.
+/// earlier one. Names the ones that can never be put back, if there are any.
 async fn restore_site(
     ctx: &dyn Context,
     staged: Staged<'_>,
     publishing: bool,
-) -> Result<(), WaferError> {
+) -> Result<Option<String>, WaferError> {
     if !publishing && !staged.resumes() {
-        return Ok(());
+        return Ok(None);
     }
     let nothing = SiteManifest::default();
     let serving = match staged.previous {
@@ -1209,9 +1215,28 @@ async fn restore_site(
         None if staged.row.parent_id.is_none() => &nothing,
         // Something was, and it cannot be read any more (`active_or_clear`).
         // Nothing says what the folder held then, so it stays as it is.
-        None => return Ok(()),
+        None => return Ok(None),
     };
-    republish_site(ctx, &staged.manifest.site, serving).await
+    republish_site(ctx, Some(&staged.manifest.site), serving)
+        .await
+        .map(left_as_they_are)
+}
+
+/// How the generation that failed names the files of the live site that can
+/// never be put back: `paths`, as [`republish_site`] returns them. `None` when
+/// there are none.
+fn left_as_they_are(paths: Vec<String>) -> Option<String> {
+    let paths: Vec<String> = paths
+        .into_iter()
+        .map(|path| format!("{}{path}", workspace::SITE_PREFIX))
+        .collect();
+    (!paths.is_empty()).then(|| {
+        format!(
+            "these files of the previous site stay as they are, because their content is no \
+             longer stored: {}",
+            paths.join(", ")
+        )
+    })
 }
 
 /// Undo a rollback's [`Run::adopt_site`]: `before` is the workspace it kept,
@@ -1288,14 +1313,14 @@ async fn settle(
                 state,
             };
             let undone = undo(ctx, held, staged, Changed::default()).await;
-            // A row that is `Failed` says why already.
-            let reason = match (&undone, row.status) {
-                (_, GenerationStatus::Failed) => None,
-                (Ok(()), _) => Some(ABANDONED.to_string()),
-                (Err(owed), _) => Some(format!("{ABANDONED}; {owed}")),
+            let reason = match (&row.failure_message, &undone) {
+                // It says why it failed already, and that something is owed.
+                (Some(said), Ok(None) | Err(_)) => said.clone(),
+                (Some(said), Ok(Some(lost))) => format!("{said}; {lost}"),
+                (None, Ok(None)) => ABANDONED.to_string(),
+                (None, Ok(Some(note)) | Err(note)) => format!("{ABANDONED}; {note}"),
             };
-            let recorded =
-                repo::abandon_activation(ctx, id, reason.as_deref(), undone.is_err(), state).await;
+            let recorded = repo::abandon_activation(ctx, id, &reason, undone.is_err(), state).await;
             undone.map_err(|owed| {
                 ActivationError::Storage(format!(
                     "generation {id} did not go live and is not undone yet: {owed}"
@@ -1315,10 +1340,13 @@ async fn settle(
                 "dev sandbox: the activation journal names a generation that cannot be loaded; \
                  restoring the active generation",
             );
-            abandon_dangling(ctx, id).await;
-            restore_active_site(ctx, previous)
-                .await
-                .map_err(storage_error)?;
+            let restored = restore_active_site(ctx, previous).await;
+            let reason = match &restored {
+                Ok(Some(lost)) => format!("{UNREADABLE_AT_BOOT}; {lost}"),
+                Ok(None) | Err(_) => UNREADABLE_AT_BOOT.to_string(),
+            };
+            abandon_dangling(ctx, id, &reason).await;
+            restored.map_err(storage_error)?;
             repo::runtime_state::write(ctx, &state.at_rest())
                 .await
                 .map_err(storage_error)?;
@@ -1539,7 +1567,7 @@ async fn missing_content(
 /// (`Run::abandon`), what the earlier process had already published among it,
 /// and the reason is logged and kept on the generation. One that has failed
 /// already (phase `Failed`) is undone instead, and so is one that cannot even
-/// be loaded, as far as that is possible (`settle`). What cannot be put back
+/// be loaded, as far as that is possible (`settle`). What is owed after that
 /// stays in the journal for the next publish or start, and the sandbox boots
 /// with the generation that is live.
 ///
@@ -1795,7 +1823,7 @@ async fn active_or_clear(
                 "dev sandbox: the activation journal names an active generation that cannot be \
                  loaded; clearing it and booting with nothing dynamic",
             );
-            abandon_dangling(ctx, &id).await;
+            abandon_dangling(ctx, &id, UNREADABLE_AT_BOOT).await;
             let cleared = RuntimeState {
                 active_generation_id: None,
                 ..state.clone()
@@ -1817,14 +1845,18 @@ async fn active_or_clear(
 /// stale extra object, not a wrong `index.html`, because the entrypoint is
 /// always rewritten last. (A generation that loads is put back by [`undo`],
 /// which knows its files.)
+///
+/// Names the files that can never be put back, as [`restore_site`] does.
 async fn restore_active_site(
     ctx: &dyn Context,
     previous: Option<&(GenerationRow, GenerationManifest)>,
-) -> Result<(), WaferError> {
+) -> Result<Option<String>, WaferError> {
     let Some((_, manifest)) = previous else {
-        return Ok(());
+        return Ok(None);
     };
-    publish_site(ctx, None, &manifest.site).await.map(drop)
+    republish_site(ctx, None, &manifest.site)
+        .await
+        .map(left_as_they_are)
 }
 
 /// A generation the journal names, as recovery reads it.
@@ -1873,24 +1905,18 @@ async fn load_journalled(ctx: &dyn Context, id: &str) -> Result<Journalled, Wafe
 const UNREADABLE_AT_BOOT: &str = "abandoned at boot: its stored manifest could not be read back";
 
 /// Record on its row that a generation the journal pointed at could not be
-/// loaded.
+/// loaded: `reason` is [`UNREADABLE_AT_BOOT`], and what follows from it.
 ///
 /// Best effort by design: the row may not exist at all (that is one of the two
 /// ways loading it fails), and one that cannot be marked must not stop the
 /// instance from booting.
-async fn abandon_dangling(ctx: &dyn Context, id: &str) {
+async fn abandon_dangling(ctx: &dyn Context, id: &str, reason: &str) {
     if repo::generations::get(ctx, id).await.is_err() {
         // Nothing to mark: the journal outlived the row.
         return;
     }
-    if let Err(e) = repo::generations::set_status(
-        ctx,
-        id,
-        GenerationStatus::Failed,
-        Some(UNREADABLE_AT_BOOT),
-        None,
-    )
-    .await
+    if let Err(e) =
+        repo::generations::set_status(ctx, id, GenerationStatus::Failed, Some(reason), None).await
     {
         tracing::error!(
             generation_id = %id,

@@ -1379,10 +1379,16 @@ and read together with this list.
     /b/dev/api/status` shows the failed one as `activation` meanwhile, with
     the reason as its `detail`. What the attempt added is deleted before what
     it replaced is written back, since on a full disk the one is the room for
-    the other.
+    the other. A file whose content the store no longer has can never be put
+    back, so it is not owed: it is logged, named in the row's
+    `failure_message` and passed over, and the folder keeps what it has there.
 
     In the browser an answer is replaced over a failed export at the
     request's end only when it reports success. An error goes out as it is.
+    So while the database cannot be saved, the status is answered with that
+    500 too. The journal on the disk goes on saying `Publishing` for a
+    publish that fails meanwhile, and a start finishes it instead of undoing
+    it.
 
 ## 21. Definition of done
 
