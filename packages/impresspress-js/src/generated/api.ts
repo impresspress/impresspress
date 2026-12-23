@@ -233,8 +233,9 @@ export interface paths {
                         /** @description Human-readable description shown in the IAM UI. Empty when omitted. */
                         description?: string | null;
                         /**
-                         * @description Unique role name. This is the value stored in `user_roles.role` and
-                         *     checked by the auth layer.
+                         * @description Unique role name, stored in `user_roles.role` and checked by the auth
+                         *     layer. The spaces around it are dropped; an empty name, or one with a
+                         *     comma, is refused with a 400.
                          */
                         name: string;
                         /**
