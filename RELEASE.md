@@ -428,7 +428,9 @@ in the settings can be corrected in the same place.
 - A site that has no administrator yet and is set up with a shorter token.
 - Whoever sends the token as a bearer credential (`Authorization: Bearer`).
 - A site that has accounts, no administrator, and one of these settings: its next
-  start or deploy creates the administrator, or installs the token.
+  start or deploy creates the administrator, or installs the token. On a native
+  server the values an earlier start stored count too, also when they are no
+  longer in its environment.
 - A project that has the token under `[vars]` in its wrangler overrides: a build
   or a deploy refuses it there, as it does the email and the password.
 
@@ -440,7 +442,23 @@ in the settings can be corrected in the same place.
   it at each start.
 - Redeem the token at `/b/auth/bootstrap`, and sign in as that administrator for
   the calls that carried the token.
-- Remove the settings if the site should have no administrator.
+- On a Worker, remove the settings if the site should have no administrator.
+- On a native server, choose before the first start of this version. Stop the
+  server, delete the stored values, and set the address and password you want, or
+  a token, in its environment; set none of them if the site should have no
+  administrator.
+
+  ```sql
+  DELETE FROM impresspress__admin__variables
+   WHERE key IN ('WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL',
+                 'WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD',
+                 'WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN');
+  ```
+
+  The environment alone does not always decide. An address and a password there
+  replace stored ones, and a token replaces a stored token, but a stored address
+  and password come before any token, and the upgrade boot of "Config: your
+  `.env` applies again, and one boot decides the ties" keeps every stored value.
 - Take the token out of `[vars]` and set it with `wrangler secret put
   WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN --name <worker>`.
 
