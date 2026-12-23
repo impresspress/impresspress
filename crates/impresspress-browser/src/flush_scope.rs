@@ -40,9 +40,9 @@
 //! one export. A scope that mutated nothing and ends when everything is
 //! exported writes nothing. After a failed export the exported-through epoch
 //! stays behind, so while OPFS keeps failing every later request, read-only
-//! status polls included, attempts an export and answers 500, until one
-//! export succeeds; that follows from the rule and is intended — no reply
-//! vouches for a database that is not on disk.
+//! status polls included, attempts an export, and none reports success (it
+//! answers 500 instead) until one export succeeds; that follows from the rule
+//! and is intended — no reply vouches for a database that is not on disk.
 //!
 //! ## Interleaved requests
 //!

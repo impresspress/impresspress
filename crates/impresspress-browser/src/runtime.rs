@@ -113,17 +113,21 @@ pub fn restore_wafer(previous: Rc<wafer_run::Wafer>) {
 /// is in an export that has been written — so a response that reports a
 /// change done means the change is durable, even when the change was
 /// written from another request's poll (a coalesced activation). When that
-/// export fails the response is a 500, whatever the flow answered, because
-/// the reply must not claim a durability it does not have. The change is not
-/// undone, though: it is already live in the in-memory database, every later
-/// read sees it, and the next export that succeeds persists it — possibly
-/// this request's own after-response flush. A caller that retries on the
-/// 500 therefore repeats a change that did happen (a retried
-/// `dev_write_file` creates another generation). The failure is reported
-/// only as this `tracing::error` in the console: the request's audit row was
-/// queued with the flow's own status, so under the browser's default
-/// `errors` policy no `request_logs` row records it at all, and under `all`
-/// the row carries that status, not 500.
+/// export fails, an answer that reports success (below 400) is replaced by a
+/// 500, because the reply must not claim a durability it does not have. The
+/// change is not undone, though: it is already live in the in-memory
+/// database, every later read sees it, and the next export that succeeds
+/// persists it — possibly this request's own after-response flush. A caller
+/// that retries on the 500 therefore repeats a change that did happen (a
+/// retried `dev_write_file` creates another generation). An error answer
+/// goes out as it is: it claims nothing as saved, and it is what says why
+/// the request failed.
+///
+/// The failed export itself is reported only as this `tracing::error` in the
+/// console: the request's audit row was queued with the flow's own status, so
+/// under the browser's default `errors` policy no `request_logs` row records
+/// a replaced answer at all, and under `all` the row carries the flow's
+/// status, not 500.
 ///
 /// The request also runs inside its own
 /// [`AfterResponse`](impresspress_core::after_response::AfterResponse)
@@ -186,12 +190,14 @@ pub async fn dispatch_request(
             "the request's changes were not written to OPFS; they stay live in memory \
              and the next successful export persists them"
         );
-        let response = build_error_response(
-            500,
-            "impresspress-browser: the change is live but could not be saved to browser \
-             storage yet; the next successful save persists it, so retrying repeats it",
-        )?;
-        return Ok((response, work));
+        if matches!(&result, Ok(response) if response.status() < 400) {
+            let response = build_error_response(
+                500,
+                "impresspress-browser: the change is live but could not be saved to browser \
+                 storage yet; the next successful save persists it, so retrying repeats it",
+            )?;
+            return Ok((response, work));
+        }
     }
     Ok((result?, work))
 }
@@ -404,10 +410,11 @@ mod tests {
 
     /// A request through the real `site-main` pipeline
     /// (`impresspress_core::handle_request`, via the router block the
-    /// browser runtime registers) to one test block, which writes a row on
-    /// `/b/a2test/write` and fails with a 500 on `/b/a2test/fail`. The
-    /// pipeline queues the request's audit row on the scope
-    /// `dispatch_request` opens, exactly as for any browser request.
+    /// browser runtime registers) to one test block, which writes rows on
+    /// `/b/a2test/write`, fails with a 500 on `/b/a2test/fail`, and does
+    /// both on `/b/a2test/write-and-fail`. The pipeline queues the request's
+    /// audit row on the scope `dispatch_request` opens, exactly as for any
+    /// browser request.
     mod after_response_order {
         use std::{collections::HashMap, sync::Arc};
 
@@ -417,8 +424,8 @@ mod tests {
         };
         use wafer_core::interfaces::database::service::DatabaseService;
         use wafer_run::{
-            context::Context, Block, BlockInfo, InputStream, LifecycleEvent, Message, OutputStream,
-            WaferError,
+            context::Context, Block, BlockInfo, ErrorCode, InputStream, LifecycleEvent, Message,
+            OutputStream, WaferError,
         };
 
         use super::*;
@@ -437,6 +444,8 @@ mod tests {
         const WRITES: &str = "a2_writes";
         const LOGS: &str = impresspress_core::platform_state::request_logs::TABLE;
         const BLOCK: &str = "a2test/mutator";
+        /// Why `/b/a2test/write-and-fail` fails.
+        const REASON: &str = "a2test: the rows are written, the rest is not";
 
         struct Mutator;
 
@@ -476,6 +485,9 @@ mod tests {
                     if let Err(e) = BrowserDatabaseService.create(WRITES, row).await {
                         return impresspress_core::http::err_internal("a2test: write", e);
                     }
+                }
+                if msg.path().ends_with("/write-and-fail") {
+                    return OutputStream::error(WaferError::new(ErrorCode::Internal, REASON));
                 }
                 impresspress_core::http::ok_json(&serde_json::json!({ "ok": true }))
             }
@@ -701,6 +713,38 @@ mod tests {
                 "the next successful flush persisted the request's rows"
             );
             assert_eq!(logged(&db).await, 1, "and the audit row");
+        }
+
+        /// **An error says what went wrong**: a request that changes rows and
+        /// then fails is answered with its own status and reason, also when
+        /// its flush fails, since that answer claims nothing as saved. Its
+        /// after-response work persists the rows, as after a success. Fails
+        /// if a failed flush replaces the flow's error.
+        #[wasm_bindgen_test]
+        async fn a_failed_request_answers_with_its_own_error_when_its_flush_fails() {
+            let db = install("all").await;
+            let before = opfs_writes();
+
+            fail_next_opfs_write();
+            let (response, after) = dispatch_request(post("/b/a2test/write-and-fail"))
+                .await
+                .expect("dispatch");
+
+            assert_eq!(response.status(), 500);
+            let body = wasm_bindgen_futures::JsFuture::from(response.text().expect("body"))
+                .await
+                .expect("read body")
+                .as_string()
+                .expect("text");
+            assert!(body.contains(REASON), "the flow's own reason: {body}");
+            assert_eq!(opfs_writes(), before, "the request's export failed");
+
+            wasm_bindgen_futures::JsFuture::from(after)
+                .await
+                .expect("after-response work");
+            assert_eq!(opfs_writes() - before, 1, "the after-response flush wrote");
+            crate::db_init().await.expect("reopen from OPFS");
+            assert_eq!(written(&db).await, 2, "and with it the request's rows");
         }
 
         /// Under the browser default `errors`, a 200 leaves no row and costs
