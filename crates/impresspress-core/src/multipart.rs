@@ -22,9 +22,11 @@
 
 use memchr::memmem;
 
-/// What separates the parts of a `multipart/form-data` body: 1 to 70 of the
-/// characters RFC 2046 §5.1.1 allows, the last of them not a space. A line
-/// break is not among them, so a delimiter never spans two lines.
+/// What separates the parts of a `multipart/form-data` body: 1 to 70 printable
+/// ASCII characters, the last of them not a space. RFC 2046 §5.1.1 allows only
+/// some of these, but clients in use send others, such as `*****`, and those
+/// separate the parts just as well. A line break is not among them, so a
+/// delimiter never spans two lines.
 ///
 /// [`multipart_header`] is the only way to get one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,9 +34,9 @@ pub struct Boundary(String);
 
 impl Boundary {
     fn new(value: String) -> Option<Self> {
-        let allowed = |b: u8| b.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(&b);
-        let usable =
-            (1..=70).contains(&value.len()) && value.bytes().all(allowed) && !value.ends_with(' ');
+        let usable = (1..=70).contains(&value.len())
+            && value.bytes().all(|b| matches!(b, b' '..=b'~'))
+            && !value.ends_with(' ');
         usable.then_some(Self(value))
     }
 }
@@ -61,7 +63,7 @@ pub fn multipart_header(content_type: &str) -> MultipartHeader {
     {
         return MultipartHeader::NotMultipart;
     }
-    let Some(value) = parameter(content_type, "boundary") else {
+    let Some(value) = parameter(content_type, "boundary").and_then(read_value) else {
         return MultipartHeader::Malformed(
             "The Content-Type multipart/form-data has no readable boundary",
         );
@@ -69,8 +71,8 @@ pub fn multipart_header(content_type: &str) -> MultipartHeader {
     match Boundary::new(value) {
         Some(boundary) => MultipartHeader::Boundary(boundary),
         None => MultipartHeader::Malformed(
-            "The multipart boundary must be 1 to 70 letters, digits, spaces or any of \
-             '()+_,-./:=? and must not end in a space",
+            "The multipart boundary must be 1 to 70 printable ASCII characters and must not end \
+             in a space",
         ),
     }
 }
@@ -80,8 +82,8 @@ pub fn multipart_header(content_type: &str) -> MultipartHeader {
 pub struct MultipartFile<'b> {
     /// The part's body — the actual file bytes, as they stand in the request.
     pub content: &'b [u8],
-    /// `filename` parameter of the part's `Content-Disposition`, if it has a
-    /// readable one.
+    /// `filename` parameter of the part's `Content-Disposition`. `None` when
+    /// it has none, and when nobody can tell where the one it has ends.
     pub filename: Option<String>,
     /// The part's own `Content-Type` header, if present.
     pub content_type: Option<String>,
@@ -90,10 +92,10 @@ pub struct MultipartFile<'b> {
 /// Find the file part of a buffered `multipart/form-data` body.
 ///
 /// The file part is the first part whose `Content-Disposition` has a
-/// `filename` parameter, falling back to the first part named `file` (the
-/// field name the impresspress file browser uses) when no part declares a
-/// filename. Returns `None` when the framing is malformed or no file part
-/// exists.
+/// `filename` parameter, whether or not the name in it can be read, falling
+/// back to the first part named `file` (the field name the impresspress file
+/// browser uses) when no part declares a filename. Returns `None` when the
+/// framing is malformed or no file part exists.
 pub fn extract_multipart_file<'b>(
     body: &'b [u8],
     boundary: &Boundary,
@@ -117,23 +119,33 @@ pub fn extract_multipart_file<'b>(
         if part.starts_with(b"--") {
             break; // The closing delimiter: only the epilogue comes after it.
         }
-        let Some((name, file)) = read_part(part) else {
+        let Some(part) = read_part(part) else {
             continue;
         };
-        if file.filename.is_some() {
-            return Some(file);
+        if part.has_filename {
+            return Some(part.file);
         }
-        if name.as_deref() == Some("file") {
-            named_file.get_or_insert(file);
+        if part.name.as_deref() == Some("file") {
+            named_file.get_or_insert(part.file);
         }
     }
     named_file
 }
 
-/// Read a part — all that stands between two delimiters — with its field
-/// name. `None` when its delimiter's line does not end where it should, or no
-/// empty line ends its headers.
-fn read_part(part: &[u8]) -> Option<(Option<String>, MultipartFile<'_>)> {
+/// What [`extract_multipart_file`] chooses the file part by, and the part as
+/// the file it would be.
+struct Part<'b> {
+    /// `name` parameter of its `Content-Disposition`, if it has a readable one.
+    name: Option<String>,
+    /// Whether its `Content-Disposition` has a `filename` parameter.
+    has_filename: bool,
+    file: MultipartFile<'b>,
+}
+
+/// Read a part: all that stands between two delimiters. `None` when its
+/// delimiter's line does not end where it should, or no empty line ends its
+/// headers.
+fn read_part(part: &[u8]) -> Option<Part<'_>> {
     let headers_end = memmem::find(part, b"\r\n\r\n")?;
     let headers = String::from_utf8_lossy(&part[..headers_end]);
     let mut lines = headers.split("\r\n");
@@ -156,26 +168,35 @@ fn read_part(part: &[u8]) -> Option<(Option<String>, MultipartFile<'_>)> {
         }
     }
 
-    let file = MultipartFile {
-        content: &part[headers_end + 4..],
-        filename: parameter(disposition, "filename"),
-        content_type,
-    };
-    Some((parameter(disposition, "name"), file))
+    let filename = parameter(disposition, "filename");
+    Some(Part {
+        name: parameter(disposition, "name").and_then(read_value),
+        has_filename: filename.is_some(),
+        file: MultipartFile {
+            content: &part[headers_end + 4..],
+            filename: filename.and_then(read_value),
+            content_type,
+        },
+    })
 }
 
-/// The first parameter called `name`, whatever its case, of a header value
-/// such as `form-data; name="file"; filename="a;b.txt"`. `filename*`
-/// (RFC 5987) is another name than `filename`. A value that opens with a
-/// quote and does not end with one is not read.
-fn parameter(header: &str, name: &str) -> Option<String> {
-    let value = split_parameters(header).find_map(|parameter| {
+/// The value, as it was sent, of the first parameter called `name`, whatever
+/// its case, of a header value such as
+/// `form-data; name="file"; filename="a;b.txt"`. `filename*` (RFC 5987) is
+/// another name than `filename`.
+fn parameter<'h>(header: &'h str, name: &str) -> Option<&'h str> {
+    split_parameters(header).find_map(|parameter| {
         let (found, value) = parameter.split_once('=')?;
         found
             .trim()
             .eq_ignore_ascii_case(name)
             .then(|| value.trim())
-    })?;
+    })
+}
+
+/// The text of a parameter's value, in quotes or not. `None` for one that
+/// opens with a quote and does not end with one: nobody can tell where it ends.
+fn read_value(value: &str) -> Option<String> {
     match value.strip_prefix('"') {
         Some(quoted) => quoted.strip_suffix('"').map(unescape),
         None => Some(value.to_string()),
@@ -436,18 +457,24 @@ mod tests {
         );
     }
 
-    /// RFC 2046 §5.1.1: `boundary := 0*69<bchars> bcharsnospace`.
     #[test]
-    fn a_boundary_is_1_to_70_of_the_allowed_characters() {
+    fn a_boundary_is_1_to_70_printable_ascii_characters() {
         let longest = "b".repeat(70);
-        for value in ["b", "'()+_,-./:=?", " b b", longest.as_str()] {
+        for value in ["b", "*****", " b b", longest.as_str()] {
             assert_eq!(
                 boundary_of(&format!("multipart/form-data; boundary=\"{value}\"")),
                 Some(Boundary(value.to_string()))
             );
         }
+        for c in ' '..='~' {
+            let escape = if matches!(c, '"' | '\\') { "\\" } else { "" };
+            assert_eq!(
+                boundary_of(&format!("multipart/form-data; boundary=\"b{escape}{c}b\"")),
+                Some(Boundary(format!("b{c}b")))
+            );
+        }
         let too_long = "b".repeat(71);
-        for value in ["", "b ", "*****", "b\u{fc}", r#"b\"b"#, too_long.as_str()] {
+        for value in ["", " ", "b ", "b\u{fc}", too_long.as_str()] {
             assert_malformed(&format!("multipart/form-data; boundary=\"{value}\""));
         }
         // Quotes that hold only a part of the value.
@@ -484,7 +511,8 @@ mod tests {
             parameter(
                 "form-data; name=\"f\"; filename=\"plain.txt\"; filename*=utf-8''x",
                 "filename"
-            ),
+            )
+            .and_then(read_value),
             Some("plain.txt".to_string())
         );
     }
@@ -507,18 +535,19 @@ mod tests {
             // Without quotes around it, a name ends at the first `;`.
             ("a.txt", Some("a.txt")),
             (r#"a"b.txt ; size="1""#, Some(r#"a"b.txt"#)),
-            // Where this one ends cannot be told.
+            // Where these end cannot be told. Their part is the file anyway.
             (r#""a"b;c.txt""#, None),
+            (r#""a.txt"#, None),
         ] {
             let body = format!(
                 "--B\r\n\
-                 Content-Disposition: form-data; name=\"file\"; filename={sent}\r\n\
+                 Content-Disposition: form-data; name=\"upload\"; filename={sent}\r\n\
                  \r\n\
                  x\r\n\
                  --B--\r\n"
             );
             let file = file_of(body.as_bytes(), "multipart/form-data; boundary=B")
-                .expect("the part named `file`");
+                .expect("the part with a `filename`");
             assert_eq!(file.filename.as_deref(), name, "{sent}");
         }
     }

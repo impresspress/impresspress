@@ -2673,7 +2673,8 @@ mod integration_tests {
 
     /// The boundary is what tells the file from the envelope around it, so a
     /// `multipart/form-data` request that gives no usable one is refused with
-    /// the reason, its body unread. A usable one has at most 70 characters.
+    /// the reason, its body unread. A usable one has at most 70 characters, and
+    /// they may be any that print.
     #[tokio::test]
     async fn a_multipart_upload_needs_a_usable_boundary() {
         use std::sync::{
@@ -2716,18 +2717,24 @@ mod integration_tests {
             assert!(rows.is_empty(), "{parameter:?}: nothing is stored");
         }
 
-        let msg = upload_msg(
-            "assets",
-            "a.txt",
-            &format!("multipart/form-data; boundary={longest}"),
-        );
-        let envelope = multipart_envelope(&longest, "a.txt", b"bytes");
-        let out = handle_upload_object(&ctx, &msg, InputStream::from_bytes(envelope)).await;
-        assert_eq!(output_json(out).await["uploaded"], serde_json::json!(true));
-        let (stored, _) = stored_object(&ctx, "assets", "a.txt")
-            .await
-            .expect("stored object");
-        assert_eq!(stored, b"bytes");
+        for (key, boundary) in [("longest.txt", longest.as_str()), ("stars.txt", "*****")] {
+            let msg = upload_msg(
+                "assets",
+                key,
+                &format!("multipart/form-data; boundary={boundary}"),
+            );
+            let envelope = multipart_envelope(boundary, "a.txt", b"bytes");
+            let out = handle_upload_object(&ctx, &msg, InputStream::from_bytes(envelope)).await;
+            assert_eq!(
+                output_json(out).await["uploaded"],
+                serde_json::json!(true),
+                "{boundary}"
+            );
+            let (stored, _) = stored_object(&ctx, "assets", key)
+                .await
+                .expect("stored object");
+            assert_eq!(stored, b"bytes", "{boundary}");
+        }
     }
 
     /// Without `?key=` a file is stored under the name its part gives it, and
@@ -2760,6 +2767,41 @@ mod integration_tests {
                 .expect(key);
             assert_eq!(row.size, bytes.len() as i64, "{key}");
         }
+    }
+
+    /// Nobody can tell where the name in `filename="a"b;c.txt"` ends. Its part
+    /// is the file all the same: `?key=` stores that part's bytes, not those
+    /// of a part behind it with a clear name. Only an upload that needs the
+    /// name for its key is refused.
+    #[tokio::test]
+    async fn a_file_whose_name_cannot_be_read_is_stored_under_the_key_it_is_given() {
+        let ctx = ctx_with_storage().await;
+        seed_bucket(&ctx, "assets", "alice").await;
+        let form = "multipart/form-data; boundary=XX";
+        // One body with both parts: the second begins at the delimiter that
+        // ends the first.
+        let first = multipart_envelope("XX", r#"a"b;c.txt"#, b"first");
+        let second = multipart_envelope("XX", "second.txt", b"second");
+        let body = [
+            first.strip_suffix(b"--\r\n").expect("closing delimiter"),
+            second.strip_prefix(b"--XX").expect("first delimiter"),
+        ]
+        .concat();
+
+        let msg = upload_msg("assets", "", form);
+        let out = handle_upload_object(&ctx, &msg, InputStream::from_bytes(body.clone())).await;
+        let answer = refusal(out).await;
+        assert!(answer.contains("?key="), "{answer}");
+        let rows = repo::objects::list_all(&ctx).await.expect("rows");
+        assert!(rows.is_empty(), "nothing is stored");
+
+        let msg = upload_msg("assets", "x.txt", form);
+        let out = handle_upload_object(&ctx, &msg, InputStream::from_bytes(body)).await;
+        assert_eq!(output_json(out).await["uploaded"], serde_json::json!(true));
+        let (stored, _) = stored_object(&ctx, "assets", "x.txt")
+            .await
+            .expect("stored object");
+        assert_eq!(stored, b"first");
     }
 
     /// The name a file part gives is held to the rule every new key is, all
