@@ -11,8 +11,9 @@ use anyhow::Result;
 ///
 /// # Errors
 ///
-/// Returns an error if the listener fails to bind. Per-connection failures
-/// are logged at debug and dropped; they don't bring down the loop.
+/// Returns an error if the listener fails to bind, or if accepting a
+/// connection fails, which ends the server. A failure on an accepted
+/// connection ends that connection only, and is not reported.
 pub async fn serve_static(dir: &Path, port: u16) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     serve_listener(listener, dir).await

@@ -543,7 +543,7 @@ function destination() {
 
 // The app's boot URL.
 function bootUrl() {
-    return new URL('__BOOT_REDIRECT__', window.location.href);
+    return new URL(__BOOT_REDIRECT__, window.location.href);
 }
 
 // The newest version of the worker `registration` has: the one coming in,

@@ -24,6 +24,8 @@ pub enum Command {
         target: Option<Target>,
 
         /// Use the release profile. Default is debug for fast iteration.
+        /// A Cloudflare Worker is always a release build, with or without
+        /// this.
         #[arg(long)]
         release: bool,
     },
@@ -32,6 +34,7 @@ pub enum Command {
         #[arg(long)]
         target: Option<Target>,
 
+        /// Build with the release profile, as `build --release` does.
         #[arg(long)]
         release: bool,
 
@@ -64,6 +67,8 @@ pub enum Command {
         #[arg(long)]
         target: Option<Target>,
 
+        /// Changes nothing: a Cloudflare Worker is always a release build.
+        /// Accepted so that `build`, `serve` and `deploy` take the same flag.
         #[arg(long)]
         release: bool,
 

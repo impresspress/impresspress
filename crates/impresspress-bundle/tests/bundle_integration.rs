@@ -3,7 +3,7 @@ use std::{fs, path::PathBuf};
 use impresspress_bundle::bundle::{
     run,
     sandbox_mode::fixture::{custom_section, runtime_declaring},
-    AppConfig, BypassRules, SandboxShell, ShellPath, APP_TITLE_CLOSE, APP_TITLE_OPEN,
+    AppConfig, AppName, BypassRules, SandboxShell, ShellPath, APP_TITLE_CLOSE, APP_TITLE_OPEN,
     EXPORT_SHELL_ROOT,
 };
 
@@ -1120,6 +1120,18 @@ fn node_test(test_file: &str, rendered: &str, var: &str) {
     );
 }
 
+/// A JavaScript engine accepts both scripts rendered into `dir`.
+fn assert_scripts_parse(dir: &std::path::Path) {
+    // `.mjs`: the worker is registered as a module (it `import`s the wasm
+    // glue), and that is how it has to be parsed.
+    let module = dir.join("sw-check.mjs");
+    fs::copy(dir.join("sw.js"), &module).unwrap();
+    node(&["--check".as_ref(), module.as_os_str()], &[]);
+    // `loader.js` is a classic script, and is checked as one.
+    let loader = dir.join("loader.js");
+    node(&["--check".as_ref(), loader.as_os_str()], &[]);
+}
+
 /// The shipped templates, rendered, are scripts a JavaScript engine accepts.
 /// Every other test in this file reads the worker as text, and text that
 /// contains the right substrings can still be a file no browser will run.
@@ -1133,14 +1145,7 @@ fn the_rendered_worker_parses() {
         };
         declare_runtime(tmp.path(), app.sandbox);
         run(tmp.path(), tmp.path(), app).expect("bundler ok");
-        // `.mjs`: the worker is registered as a module (it `import`s the wasm
-        // glue), and that is how it has to be parsed.
-        let module = tmp.path().join("sw-check.mjs");
-        fs::copy(tmp.path().join("sw.js"), &module).unwrap();
-        node(&["--check".as_ref(), module.as_os_str()], &[]);
-        // `loader.js` is a classic script, and is checked as one.
-        let loader = tmp.path().join("loader.js");
-        node(&["--check".as_ref(), loader.as_os_str()], &[]);
+        assert_scripts_parse(tmp.path());
     }
 }
 
@@ -1228,19 +1233,115 @@ fn a_shell_path_is_rendered_into_both_scripts_from_one_value() {
         assert_eq!(sw.matches("const SHELL_URL = ").count(), 1, "{path}");
         assert_eq!(loader.matches("const SHELL_URL = ").count(), 1, "{path}");
 
-        let module = tmp.path().join("sw-check.mjs");
-        fs::copy(tmp.path().join("sw.js"), &module).unwrap();
-        node(&["--check".as_ref(), module.as_os_str()], &[]);
-        node(
-            &["--check".as_ref(), tmp.path().join("loader.js").as_os_str()],
-            &[],
-        );
+        assert_scripts_parse(tmp.path());
 
         let manifest: impresspress_bundle::bundle::manifest::AssetManifest = serde_json::from_str(
             &fs::read_to_string(tmp.path().join("asset-manifest.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(manifest.shell_path.as_str(), path);
+    }
+}
+
+/// `[app] boot_redirect` is rendered as a JSON string, so a quote a path may
+/// carry (`'`) cannot end the literal: both scripts still parse, and the
+/// loader goes to the path as it was written.
+#[test]
+fn a_boot_redirect_is_rendered_as_a_javascript_string() {
+    for (path, literal) in [
+        ("/it's", r#""/it's""#),
+        (r"/a\b", r#""/a\\b""#),
+        ("/b/home", r#""/b/home""#),
+        ("/", r#""/""#),
+    ] {
+        let tmp = rendered_shell(AppConfig {
+            boot_redirect: Some(path.to_string()),
+            ..AppConfig::default()
+        });
+        assert_scripts_parse(tmp.path());
+        let loader = fs::read_to_string(tmp.path().join("loader.js")).unwrap();
+        let boot_url: Vec<&str> = loader
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("return new URL("))
+            .collect();
+        let expected = format!("return new URL({literal}, window.location.href);");
+        assert_eq!(boot_url, [expected.as_str()], "{path}");
+    }
+}
+
+/// A bundle that is given no name takes the one its runtime's files carry,
+/// and that name is checked as a configured one is: it stands in the same
+/// strings of both scripts. A refusal names the file and leaves the directory
+/// as it was.
+#[test]
+fn a_name_taken_from_the_runtimes_files_is_checked() {
+    let named = |base: &str| {
+        let tmp = production_pkg_copy();
+        for suffix in [".js", "_bg.wasm"] {
+            fs::rename(
+                tmp.path().join(format!("app{suffix}")),
+                tmp.path().join(format!("{base}{suffix}")),
+            )
+            .unwrap();
+        }
+        let glue = tmp.path().join(format!("{base}.js"));
+        let body = fs::read_to_string(&glue).unwrap();
+        let literal = format!("'{base}_bg.wasm'");
+        fs::write(&glue, body.replace("'app_bg.wasm'", &literal)).unwrap();
+        tmp
+    };
+
+    let tmp = named("my_shop");
+    run(tmp.path(), tmp.path(), AppConfig::default()).expect("bundler ok");
+    assert_scripts_parse(tmp.path());
+    let sw = fs::read_to_string(tmp.path().join("sw.js")).unwrap();
+    assert!(
+        sw.contains("console.log('[my_shop] Runtime ready.');"),
+        "{sw}"
+    );
+
+    let tmp = named("joe's");
+    let before = snapshot(tmp.path());
+    let error = run(tmp.path(), tmp.path(), AppConfig::default()).expect_err("joe's");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("joe's_bg.wasm") && message.contains(r#"name "joe's" "#),
+        "{message}"
+    );
+    assert_eq!(snapshot(tmp.path()), before, "the directory was touched");
+}
+
+/// What an app is called and where its boot goes reach the browser as they
+/// were written, even where they look like a placeholder of the templates:
+/// one that stands for another value (`__SANDBOX__`) or for none (`__X__`).
+#[test]
+fn values_that_look_like_placeholders_are_rendered_as_they_were_written() {
+    let tmp = production_pkg_copy_with_index();
+    let app = AppConfig {
+        app_name: Some(AppName::parse("MY__APP__1").unwrap()),
+        app_title: Some("About __SANDBOX__ and __X__".to_string()),
+        boot_redirect: Some("/__SANDBOX__/__X__".to_string()),
+        ..AppConfig::default()
+    };
+    run(tmp.path(), tmp.path(), app).expect("bundler ok");
+    assert_scripts_parse(tmp.path());
+    let heading = format!("<h1>{APP_TITLE_OPEN}About __SANDBOX__ and __X__{APP_TITLE_CLOSE}</h1>");
+    for (file, text) in [
+        ("sw.js", "console.log('[MY__APP__1] Runtime ready.');"),
+        (
+            "loader.js",
+            "console.error('[MY__APP__1] OPFS wipe failed:', e);",
+        ),
+        (
+            "loader.js",
+            r#"return new URL("/__SANDBOX__/__X__", window.location.href);"#,
+        ),
+        ("index.html", "<title>About __SANDBOX__ and __X__</title>"),
+        ("index.html", &heading),
+    ] {
+        let rendered = fs::read_to_string(tmp.path().join(file)).unwrap();
+        assert!(rendered.contains(text), "{file} does not contain {text}");
     }
 }
 
@@ -1623,7 +1724,7 @@ fn the_boot_shell_shows_the_title_only_where_it_can_be_found_again() {
 fn the_loader_bakes_the_app_name_into_console_lines_only() {
     let tmp = production_pkg_copy();
     let app = AppConfig {
-        app_name: Some("zq-build-name".to_string()),
+        app_name: Some(AppName::parse("zq-build-name").unwrap()),
         ..AppConfig::default()
     };
     run(tmp.path(), tmp.path(), app).expect("bundler ok");

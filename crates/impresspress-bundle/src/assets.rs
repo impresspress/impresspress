@@ -224,7 +224,7 @@ mod tests {
         std::fs::write(&src, include_bytes!("../assets/loader.js.tmpl")).unwrap();
         let mut vars = BTreeMap::new();
         vars.insert("APP_NAME".into(), "demo-app".into());
-        vars.insert("BOOT_REDIRECT".into(), "/".into());
+        vars.insert("BOOT_REDIRECT".into(), "\"/\"".into());
         vars.insert("OPFS_WIPE_ON_RECOVERY".into(), "false".into());
         vars.insert("SHELL_URL".into(), "\"/\"".into());
 

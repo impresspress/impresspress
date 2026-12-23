@@ -117,7 +117,7 @@ pub fn worker_build_command(crate_dir: &Path) -> Command {
 ///
 /// Returns an error if `worker-build` cannot be installed, fails to spawn,
 /// or exits non-zero, or if its output module cannot be rewritten.
-pub async fn run(repo_root: &Path, _release: bool) -> Result<()> {
+pub async fn run(repo_root: &Path) -> Result<()> {
     ensure_worker_build_installed().await?;
 
     let status = worker_build_command(repo_root)
