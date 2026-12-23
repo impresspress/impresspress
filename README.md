@@ -22,7 +22,7 @@ IMPRESSPRESS_LISTEN=127.0.0.1:8090 \
 
 Open <http://127.0.0.1:8090/b/auth/login> and sign in with `admin@example.com` and `admin123`.
 
-The folder you start from is the project, and it can be new and empty: the server creates `data/` in it, with the database `data/impresspress.db` and the stored files in `data/storage/`. `IMPRESSPRESS_DB_PATH` and `IMPRESSPRESS_STORAGE_ROOT` put them somewhere else; a relative path starts at the project's folder. On Linux and macOS only the user the server runs as can open the database and the files it stores.
+The folder you start from is the project, and it can be new and empty: the server creates `data/` in it, with the database `data/impresspress.db` and the stored files in `data/storage/`. `IMPRESSPRESS_DB_PATH` and `IMPRESSPRESS_STORAGE_ROOT` put them somewhere else; a relative path starts at the project's folder. On Linux and macOS only the user the server runs as can open the database and the files it stores, as long as their disk has permissions (FAT and exFAT have none).
 
 The email and password are read only on the first start, while there are no accounts: they create the admin, and are ignored after that. Set the email without the password (or a `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN`) and that first start refuses to run.
 

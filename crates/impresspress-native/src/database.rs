@@ -79,14 +79,15 @@ async fn make_postgres_database_service_dispatch(
 /// On Unix only the user this process runs as, and root, can open the database
 /// and the `-wal` and `-shm` files SQLite keeps beside it, which hold its
 /// newest rows: a new file is created with mode `0600`, and an open takes away
-/// the access that an existing one gives to other users. On Windows the files
-/// have the access rights of the folder they are in.
+/// the access that an existing one gives to other users. Where the mode cannot
+/// be changed, the database opens all the same, and a warning in the log names
+/// the file. On Windows the files have the access rights of the folder they are
+/// in.
 ///
 /// # Errors
 ///
 /// Returns an error if `path` is not a file, if the file cannot be created or
-/// opened, if its mode cannot be changed (it belongs to another user), or if
-/// the SQLite handle fails to initialise.
+/// opened, or if the SQLite handle fails to initialise.
 pub fn make_sqlite_database_service(path: &str) -> Result<Arc<dyn DatabaseService>> {
     prepare_database_file(Path::new(path))?;
     let svc = wafer_block_sqlite::service::SQLiteDatabaseService::open(path)
@@ -94,9 +95,10 @@ pub fn make_sqlite_database_service(path: &str) -> Result<Arc<dyn DatabaseServic
     Ok(Arc::new(svc))
 }
 
-/// Make sure that the database file `path` is there and that no other user can
-/// open it, before SQLite does: SQLite would create it with the mode that any
-/// new file gets, and it gives the side files the mode of the database.
+/// Make sure that the database file `path` is there and, where that is
+/// possible, that no other user can open it, before SQLite does: SQLite would
+/// create it with the mode that any new file gets, and it gives the side files
+/// the mode of the database.
 fn prepare_database_file(path: &Path) -> Result<()> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)
@@ -114,7 +116,7 @@ fn prepare_database_file(path: &Path) -> Result<()> {
         }
     }
     #[cfg(unix)]
-    close_to_others(path)?;
+    close_to_others(path, set_mode)?;
     Ok(())
 }
 
@@ -129,11 +131,16 @@ fn create_database_file(path: &Path) -> std::io::Result<()> {
 }
 
 /// Take away the access that other users have to the database file `path` and
-/// to its side files.
+/// to its side files, with `set_mode`, which gives a file a mode.
+///
+/// A file can keep its mode: one that belongs to another user, and any file on
+/// a disk without permissions (FAT, exFAT). The server works with such a
+/// database, so this is a warning and not an error.
 #[cfg(unix)]
-fn close_to_others(path: &Path) -> Result<()> {
-    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
-
+fn close_to_others(
+    path: &Path,
+    set_mode: impl Fn(&Path, u32) -> std::io::Result<()>,
+) -> Result<()> {
     // SQLite keeps the side files next to the file a link stands for.
     let database = path
         .canonicalize()
@@ -141,26 +148,50 @@ fn close_to_others(path: &Path) -> Result<()> {
     for end in ["", "-wal", "-shm"] {
         let mut file = database.clone().into_os_string();
         file.push(end);
-        let closed = std::fs::symlink_metadata(&file).and_then(|found| {
-            let mode = found.permissions().mode();
-            if found.is_file() && mode & 0o077 != 0 {
-                std::fs::set_permissions(&file, Permissions::from_mode(mode & 0o700))
-            } else {
-                Ok(())
-            }
-        });
-        match closed {
-            // The side files come and go with the servers that open the database.
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            closed => closed.with_context(|| {
-                format!(
-                    "close {} to other users (it has to belong to the server's user)",
-                    file.display()
-                )
-            })?,
+        let file = std::path::PathBuf::from(file);
+        let Some(mode) = mode_open_to_others(&file)? else {
+            continue;
+        };
+        let refusal = set_mode(&file, mode & 0o700).err();
+        // The mode it has now is what counts: a disk without permissions can
+        // take the call and change nothing.
+        if mode_open_to_others(&file)?.is_some() {
+            tracing::warn!(
+                file = %file.display(),
+                error = refusal.map(|e| e.to_string()),
+                "other users of this machine can open this file of the database, and its mode \
+                 cannot be changed: give the file to the user the server runs as, or keep the \
+                 database on a disk with permissions"
+            );
+            // One warning is enough. And the side files of a database that stays
+            // open stay as they are: whoever shares it needs them too.
+            break;
         }
     }
     Ok(())
+}
+
+/// The mode of `file`, when that lets other users open it.
+#[cfg(unix)]
+fn mode_open_to_others(file: &Path) -> Result<Option<u32>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    match std::fs::symlink_metadata(file) {
+        Ok(found) => {
+            let mode = found.permissions().mode();
+            Ok((found.is_file() && mode & 0o077 != 0).then_some(mode))
+        }
+        // The side files come and go with the servers that open the database.
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("find {}", file.display())),
+    }
+}
+
+#[cfg(unix)]
+fn set_mode(file: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode))
 }
 
 /// Open a PostgreSQL connection via `url` and wrap it in
@@ -276,10 +307,7 @@ mod tests {
 
     #[cfg(unix)]
     fn open_to_others(path: &std::path::Path, mode: u32) {
-        use std::os::unix::fs::PermissionsExt;
-
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        super::set_mode(path, mode).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     }
 
     /// A database whose path is a link, to a file that is not there at first:
@@ -306,6 +334,40 @@ mod tests {
         }
         let _second = open().expect("open it again");
         assert_eq!(files.each_ref().map(|file| mode(file)), [0o600; 3]);
+    }
+
+    /// A mode that stays as it is, because the file belongs to another user or
+    /// its disk has no permissions, stops no start. The log says once which
+    /// file others can open, and the files stay as they are.
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_that_cannot_be_changed_is_one_warning() {
+        use std::{io::ErrorKind, path::Path};
+
+        use impresspress_core::test_support::CapturedEvents;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let folder = dir.path().canonicalize().expect("the folder's own path");
+        let files = ["", "-wal", "-shm"].map(|end| folder.join(format!("site.db{end}")));
+        for file in &files {
+            std::fs::write(file, "").expect("create a file");
+            open_to_others(file, 0o644);
+        }
+        let answers: [fn(&Path, u32) -> std::io::Result<()>; 2] = [
+            // A file of another user.
+            |_, _| Err(ErrorKind::PermissionDenied.into()),
+            // A disk without permissions that takes the call.
+            |_, _| Ok(()),
+        ];
+        for answer in answers {
+            let log = CapturedEvents::install();
+            super::close_to_others(&files[0], answer).expect("the start goes on");
+            let events = log.events();
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(events[0].level, tracing::Level::WARN);
+            assert_eq!(events[0].fields["file"], files[0].display().to_string());
+            assert_eq!(files.each_ref().map(|file| mode(file)), [0o644; 3]);
+        }
     }
 
     /// A folder given as the database is refused as it is: its mode is not

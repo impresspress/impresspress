@@ -168,8 +168,11 @@ how a native server reads its settings, keeps its database and is built:
   started in: its data stays where it is.
 - On Linux and macOS the database, and the `-wal` and `-shm` files SQLite keeps
   beside it, have mode `0600`: only the user the server runs as, and root, can
-  open them. The next start gives an existing database this mode. On Windows
-  they have the access rights of the folder they are in.
+  open them. The next start gives an existing database this mode. Where it
+  cannot, because the file belongs to another user or its disk has no
+  permissions (FAT, exFAT), the server starts all the same, and a warning in its
+  log names the file. On Windows they have the access rights of the folder they
+  are in.
 - `just build` puts the program in `target/release-native/`. It is built with
   the new profile `release-native`, for speed instead of size, and so are the
   packages of a release.
@@ -184,7 +187,8 @@ reads it through the server.
   the one the app is started in,
 - writes `file:` before the path of the database,
 - has another program read the database file itself, such as a backup,
-- runs the server as another user than the one the database file belongs to,
+- finds the warning "other users of this machine can open this file of the
+  database" in the server's log,
 - starts `target/release/impresspress` after `just build`,
 - or calls `InfraConfig::from_env`, `collect_app_env_vars`,
   `ListenerEnv::from_vars` or `password_peppers_from_env`.
@@ -194,8 +198,9 @@ reads it through the server.
 - Move `data/` into the folder the app gives to `run`, or set absolute paths.
 - Leave `file:` out: `IMPRESSPRESS_DB_PATH=/srv/site/site.db`.
 - Run that program as the server's user or as root.
-- Give the files to the server's user: `chown <user> data/impresspress.db*`. A
-  start that may not change their mode ends with an error that names the file.
+- Give the files to the server's user (`chown <user> data/impresspress.db*`), or
+  keep the database on a disk with permissions. The site works without that,
+  too.
 - Start `target/release-native/impresspress`. The one in `target/release/` is
   from an earlier build.
 - `InfraConfig::from_env` takes the project's folder. The other three return a
@@ -4480,8 +4485,11 @@ Before tagging a release, verify:
 - [ ] Test the binary locally:
   ```bash
   cargo build -p impresspress --profile release-native
+  ./target/release-native/impresspress --version
   ./target/release-native/impresspress
   ```
+  `--version` has to print the version you are about to tag:
+  `impresspress 0.2.0` for the tag `v0.2.0`.
 - [ ] If this release changes config variables or CLI flags, update the docs
 - [ ] If this release ships a migration that repairs existing data or changes
       what users see (any auth migration signs everyone out), add an entry to
