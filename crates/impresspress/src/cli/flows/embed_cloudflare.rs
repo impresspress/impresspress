@@ -625,12 +625,12 @@ pub async fn deploy(
 
 /// `impresspress deploy secret`: set the worker secrets the deploy funnel
 /// needs (`IMPRESSPRESS_DEPLOY_TOKEN` + the auth JWT secret) via `wrangler
-/// secret put`. Each value is taken from the same-named env var when set,
-/// otherwise a fresh 32-byte hex token is generated — for the JWT secret that
-/// signs every user out. `impresspress deploy` sets both itself when it
-/// creates a site's Worker; this is for setting them again. Requires the
-/// generated `wrangler.toml` (run `impresspress build --target cloudflare`
-/// first).
+/// secret put`. Each value is taken from the same-named env var when set
+/// (a JWT secret of fewer than 32 bytes is refused), otherwise a fresh 32-byte
+/// hex token is generated — for the JWT secret that signs every user out.
+/// `impresspress deploy` sets both itself when it creates a site's Worker;
+/// this is for setting them again. Requires the generated `wrangler.toml` (run
+/// `impresspress build --target cloudflare` first).
 pub async fn deploy_secret(repo_root: &Path) -> Result<()> {
     let out_dir = repo_root.join("target/impresspress-cloudflare");
     let wrangler_toml = out_dir.join("wrangler.toml");

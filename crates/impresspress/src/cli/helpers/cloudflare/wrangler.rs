@@ -684,7 +684,8 @@ in impresspress.toml.\n\n"
 }
 
 /// Refuse a config whose `[vars]`, or any `[env.<name>.vars]`, holds a
-/// password pepper setting, a bootstrap-admin credential or the token secret.
+/// password pepper setting, a bootstrap-admin credential, the token secret or
+/// the deploy token.
 ///
 /// A value there is plain text — in this file, in the override file it came
 /// from (which a consumer repo commits) and in the Cloudflare dashboard.
@@ -697,15 +698,19 @@ in impresspress.toml.\n\n"
 ///   returns a `[vars]` entry of the same name as well) creates the first
 ///   admin from them, so the pair is an admin login and goes in as Worker
 ///   secrets.
-/// - The token secret, which signs every session: `impresspress deploy` sets
-///   one as a Worker secret and `impresspress serve` makes one for each
-///   session, so no project has to write it down.
+/// - The token secret, which signs every session, and the deploy token, which
+///   the `/_deploy/` endpoints ask for: `impresspress deploy` sets both as
+///   Worker secrets and `impresspress serve` makes both for each session, so no
+///   project has to write them down.
 ///
 /// The error names the var, its table and what to do instead, never the value.
 fn refuse_secrets_in_vars(value: &toml::Value, cfg: &CloudflareConfig) -> Result<()> {
-    use impresspress_core::blocks::auth::{
-        config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
-        JWT_SECRET_KEY,
+    use impresspress_core::{
+        blocks::auth::{
+            config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
+            JWT_SECRET_KEY,
+        },
+        config_vars::DEPLOY_TOKEN_KEY,
     };
     use impresspress_password::pepper::{
         PASSWORD_PEPPER_KEY_VAR, PASSWORD_PEPPER_PREVIOUS_KEYS_VAR, PASSWORD_PEPPER_REQUIRED_VAR,
@@ -759,16 +764,19 @@ fn refuse_secrets_in_vars(value: &toml::Value, cfg: &CloudflareConfig) -> Result
                 );
             }
         }
-        if vars.contains_key(JWT_SECRET_KEY) {
-            anyhow::bail!(
-                "{JWT_SECRET_KEY} is set under {table} in the wrangler overrides, where it is \
-                 plain text (in the file and in the Cloudflare dashboard). Remove it: \
-                 `impresspress deploy` sets one as a Worker secret, and `impresspress serve` \
-                 makes a new one for each session. If the Worker {worker_name} is deployed with \
-                 it, delete the variable in the Cloudflare dashboard as well, right before the \
-                 next deploy: no secret can be added while a variable has its name.",
-                worker_name = cfg.worker_name,
-            );
+        for var in [JWT_SECRET_KEY, DEPLOY_TOKEN_KEY] {
+            if vars.contains_key(var) {
+                anyhow::bail!(
+                    "{var} is set under {table} in the wrangler overrides, where it is plain \
+                     text (in the file and in the Cloudflare dashboard). Remove it: \
+                     `impresspress deploy` sets one as a Worker secret, and `impresspress serve` \
+                     makes a new one for each session. If the Worker {worker_name} is deployed \
+                     with it, delete the variable in the Cloudflare dashboard as well, right \
+                     before the next deploy: no secret can be added while a variable has its \
+                     name.",
+                    worker_name = cfg.worker_name,
+                );
+            }
         }
     }
     Ok(())

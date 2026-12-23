@@ -473,13 +473,13 @@ fn a_bootstrap_admin_credential_in_the_main_workers_vars_is_refused() {
     }
 }
 
-/// The token secret is a Worker secret too, so the build refuses it in
-/// `[vars]` and in an environment's own vars. The error says who sets one and
-/// what is left to do on a Worker that is deployed with the var, and never
-/// echoes the value.
+/// The token secret and the deploy token are Worker secrets too, so the build
+/// refuses them in `[vars]` and in an environment's own vars. The error says
+/// who sets one and what is left to do on a Worker that is deployed with the
+/// var, and never echoes the value.
 #[test]
-fn a_token_secret_in_the_main_workers_vars_is_refused() {
-    use impresspress_core::blocks::auth::JWT_SECRET_KEY;
+fn a_token_secret_or_deploy_token_in_the_main_workers_vars_is_refused() {
+    use impresspress_core::{blocks::auth::JWT_SECRET_KEY, config_vars::DEPLOY_TOKEN_KEY};
 
     let tmp = tempdir().unwrap();
     let repo_root = tmp.path();
@@ -491,25 +491,23 @@ fn a_token_secret_in_the_main_workers_vars_is_refused() {
     let value = "0123456789abcdef0123456789abcdef";
 
     for table in ["[vars]", "[env.staging.vars]"] {
-        fs::write(
-            &overrides_path,
-            format!("{table}\n{JWT_SECRET_KEY} = \"{value}\"\n"),
-        )
-        .unwrap();
-        for result in [
-            generate(&cfg, repo_root, &out),
-            generate_upload(&cfg, repo_root, &out),
-        ] {
-            let err = format!("{:#}", result.expect_err(table));
-            for expected in [
-                format!("{JWT_SECRET_KEY} is set under {table}").as_str(),
-                "`impresspress deploy` sets one as a Worker secret",
-                "`impresspress serve` makes a new one for each session",
-                "delete the variable",
+        for var in [JWT_SECRET_KEY, DEPLOY_TOKEN_KEY] {
+            fs::write(&overrides_path, format!("{table}\n{var} = \"{value}\"\n")).unwrap();
+            for result in [
+                generate(&cfg, repo_root, &out),
+                generate_upload(&cfg, repo_root, &out),
             ] {
-                assert!(err.contains(expected), "no {expected:?} in: {err}");
+                let err = format!("{:#}", result.expect_err(&format!("{var} under {table}")));
+                for expected in [
+                    format!("{var} is set under {table}").as_str(),
+                    "`impresspress deploy` sets one as a Worker secret",
+                    "`impresspress serve` makes a new one for each session",
+                    "delete the variable",
+                ] {
+                    assert!(err.contains(expected), "no {expected:?} in: {err}");
+                }
+                assert!(!err.contains(value), "the error echoed the value: {err}");
             }
-            assert!(!err.contains(value), "the error echoed the value: {err}");
         }
     }
 }
