@@ -80,9 +80,8 @@ pub async fn commit_activation(
     }
     writes.push(runtime_state::write_op(&RuntimeState {
         active_generation_id: Some(id.to_string()),
-        desired_generation_id: None,
-        activation_phase: ActivationPhase::Idle,
         generation: state.generation.saturating_add(1),
+        ..state.at_rest()
     }));
     match db::batch(ctx, writes).await?.first() {
         Some(BatchWriteResult::Updated(Some(_))) => Ok(()),
@@ -94,15 +93,17 @@ pub async fn commit_activation(
 }
 
 /// Record that generation `id` did not go live: its row is `Failed` with
-/// `message`, the generation that was serving is `Active`, and the journal is
-/// at rest naming that one.
+/// `message` (with the one it has when that is `None`), and the generation
+/// that was serving is `Active`.
+///
+/// `owed` says whether something the activation changed is still to be put
+/// back. If so the journal goes on naming `id`, in phase
+/// [`ActivationPhase::Failed`]; if not, it is at rest. Why the generation
+/// failed is on its row either way.
 ///
 /// One batch, as [`commit_activation`] is: until all of it is written the
-/// journal still names `id`, and the next start finishes or fails it again.
-///
-/// At rest is `Idle`, not `Failed`: the journal answers "is a recovery owed?",
-/// and a generation that has been abandoned owes none. Why it failed is on the
-/// row, which keeps it.
+/// journal says what it said before, and the next activation or start settles
+/// it.
 ///
 /// The serving generation's row is written although nothing before the commit
 /// changes it, because a commit can be applied and still answer with an error:
@@ -112,13 +113,14 @@ pub async fn commit_activation(
 pub async fn abandon_activation(
     ctx: &dyn Context,
     id: &str,
-    message: &str,
+    message: Option<&str>,
+    owed: bool,
     state: &RuntimeState,
 ) -> Result<(), WaferError> {
     let mut writes = vec![generations::set_status_op(
         id,
         GenerationStatus::Failed,
-        Some(message),
+        message,
         None,
     )];
     let serving = state.active_generation_id.as_deref();
@@ -130,12 +132,16 @@ pub async fn abandon_activation(
             None,
         ));
     }
-    writes.push(runtime_state::write_op(&RuntimeState {
-        active_generation_id: state.active_generation_id.clone(),
-        desired_generation_id: None,
-        activation_phase: ActivationPhase::Idle,
-        generation: state.generation,
-    }));
+    let journal = if owed {
+        RuntimeState {
+            desired_generation_id: Some(id.to_string()),
+            activation_phase: ActivationPhase::Failed,
+            ..state.clone()
+        }
+    } else {
+        state.at_rest()
+    };
+    writes.push(runtime_state::write_op(&journal));
     db::batch(ctx, writes).await.map(drop)
 }
 
@@ -380,7 +386,7 @@ mod tests {
             .expect_err("there is no row to make live");
         assert!(refused.message.contains("next"), "{}", refused.message);
 
-        abandon_activation(&ctx, "next", "it is gone", &found)
+        abandon_activation(&ctx, "next", Some("it is gone"), false, &found)
             .await
             .expect("abandon");
         assert_eq!(row(&ctx, "serving").await.status, GenerationStatus::Active);
@@ -398,7 +404,7 @@ mod tests {
         let found = publishing(&ctx).await;
         let (ctx, log) = ctx.record_writes();
 
-        abandon_activation(&ctx, "next", "disk is full", &found)
+        abandon_activation(&ctx, "next", Some("disk is full"), false, &found)
             .await
             .expect("abandon");
 
@@ -412,6 +418,39 @@ mod tests {
             runtime_state::read(&ctx).await.expect("read the journal"),
             found
         );
+    }
+
+    /// While something is still to be put back, the journal goes on naming
+    /// the generation; once it is, the row keeps the reason it had.
+    #[tokio::test]
+    async fn the_journal_names_a_failed_generation_until_nothing_is_owed() {
+        let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+        let found = publishing(&ctx).await;
+
+        abandon_activation(&ctx, "next", Some("disk is full"), true, &found)
+            .await
+            .expect("abandon");
+        let owed = runtime_state::read(&ctx).await.expect("read the journal");
+        assert_eq!(
+            owed,
+            RuntimeState {
+                desired_generation_id: Some("next".to_string()),
+                activation_phase: ActivationPhase::Failed,
+                ..found.clone()
+            }
+        );
+
+        abandon_activation(&ctx, "next", None, false, &owed)
+            .await
+            .expect("settle");
+        assert_eq!(
+            runtime_state::read(&ctx).await.expect("read the journal"),
+            found
+        );
+        let next = row(&ctx, "next").await;
+        assert_eq!(next.status, GenerationStatus::Failed);
+        assert_eq!(next.failure_message.as_deref(), Some("disk is full"));
+        assert_eq!(row(&ctx, "serving").await.status, GenerationStatus::Active);
     }
 
     #[test]

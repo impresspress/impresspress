@@ -1364,9 +1364,25 @@ and read together with this list.
     rollback finished at boot does the same. Step 6 is one write: the new
     row `Active`, the one it replaces `Superseded`, the journal at rest.
     Every failure before that takes one way out: the retained runtime, the
-    site and the workspace go back, the row is `Failed` with the reason, and
-    the journal is at rest. Boot takes the same way for a generation it
-    cannot finish. Nothing after step 6 fails the call.
+    site and the workspace go back, and the row is `Failed` with the reason.
+    Boot takes the same way for a generation it cannot finish. Nothing after
+    step 6 fails the call.
+
+    **The journal is at rest only when nothing is owed.** If the site or the
+    workspace cannot be put back, on a full disk for example, the journal
+    goes on naming the generation, in phase `Failed`. It is then undone, and
+    not finished, because its caller was told that it failed: before the next
+    edit of the site is saved, before the next activation composes its
+    manifest, and at the next start. While that does not work, an edit or an
+    activation is refused with the reason and changes nothing, and a start
+    logs it and goes on with the generation that is live. `GET
+    /b/dev/api/status` shows the failed one as `activation` meanwhile, with
+    the reason as its `detail`. What the attempt added is deleted before what
+    it replaced is written back, since on a full disk the one is the room for
+    the other.
+
+    In the browser an answer is replaced over a failed export at the
+    request's end only when it reports success. An error goes out as it is.
 
 ## 21. Definition of done
 

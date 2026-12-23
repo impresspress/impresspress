@@ -47,10 +47,10 @@
 //! Without exception, and the list is short enough to state:
 //! [`handle_read`], [`handle_list`], `gc::storage_usage` (the `/b/dev` page's
 //! ~3 Hz status poll), `activation::workspace_site` and `export::assemble`,
-//! alongside the six mutators ([`handle_write`], [`handle_write_batch`],
-//! [`handle_delete`], `scaffold::handle_create`, `gc::collect_interleaved` and
-//! a rollback's `activation::Run::adopt_site`, whose lock also covers what
-//! undoes it). `workspace_site` is the one that matters most
+//! alongside the seven mutators ([`handle_write`], [`handle_write_batch`],
+//! [`handle_delete`], `scaffold::handle_create`, `gc::collect_interleaved`,
+//! a rollback's `activation::Run::adopt_site` and `activation::undo`, which
+//! takes its site out again). `workspace_site` is the one that matters most
 //! and was the last to get it: [`handle_write`] and [`handle_delete`] release
 //! the guard before they publish, and `workspace_site` is what reads the
 //! manifest back inside the activation that publish asked for — so it backs
@@ -92,8 +92,15 @@
 //! The deadlock rule is unchanged and the readers keep it: the lock is never
 //! held across an `activation::request`, so nothing holding it waits on the
 //! queue, inside which an activation takes it: `activation::workspace_site`
-//! for every one, `activation::Run::adopt_site` for a rollback. The former
-//! carries the full argument.
+//! for every one, `activation::Run` for a rollback and for one that fails.
+//! The former carries the full argument.
+//!
+//! # An edit is made to the site that is live
+//!
+//! A rollback that failed can leave its site in the workspace, when putting
+//! back what was there fails too. A change to `site/` takes that out before it
+//! reads the manifest (`lock_for_edit`), so its hash check, its save and the
+//! publish that follows are all about the site that is live.
 //!
 //! # Refusal shapes
 //!
@@ -121,7 +128,9 @@ use base64ct::{Base64, Encoding};
 use wafer_run::{context::Context, ErrorCode, InputStream, Message, OutputStream};
 
 use super::{
-    activation::{self, ActivationIntent, ActivationOutcome, Maintenance, ProgressStep},
+    activation::{
+        self, ActivationError, ActivationIntent, ActivationOutcome, Maintenance, ProgressStep,
+    },
     blobs,
     contracts::{
         FileConflict, FileDeleteRequest, FileDeleteResponse, FileEncoding, FileListQuery,
@@ -264,7 +273,10 @@ pub async fn handle_write(
     // the mutation is what has to be serialized, not the activation it asks
     // for.
     let entry = {
-        let _serialized = shared.workspace_manifest.lock().await;
+        let _serialized = match lock_for_edit(ctx, shared, &area).await {
+            Ok(held) => held,
+            Err(refusal) => return refusal,
+        };
         let mut ws = match workspace::load(ctx).await {
             Ok(ws) => ws,
             Err(e) => return no_store_db_error_internal(e, "dev workspace load"),
@@ -475,7 +487,10 @@ pub async fn handle_write_batch(
     // Under `shared.workspace_manifest` for the reason `handle_write` gives,
     // and released before the publish below for the same one.
     let mut written = {
-        let _serialized = shared.workspace_manifest.lock().await;
+        let _serialized = match lock_for_edit(ctx, shared, &area).await {
+            Ok(held) => held,
+            Err(refusal) => return refusal,
+        };
         let mut ws = match workspace::load(ctx).await {
             Ok(ws) => ws,
             Err(e) => return no_store_db_error_internal(e, "dev workspace load"),
@@ -685,7 +700,10 @@ pub async fn handle_delete(
     {
         // Same serialization as a write, for the same reason: a delete is a
         // read-modify-write of the whole manifest.
-        let _serialized = shared.workspace_manifest.lock().await;
+        let _serialized = match lock_for_edit(ctx, shared, &area).await {
+            Ok(held) => held,
+            Err(refusal) => return refusal,
+        };
         let mut ws = match workspace::load(ctx).await {
             Ok(ws) => ws,
             Err(e) => return no_store_db_error_internal(e, "dev workspace load"),
@@ -712,6 +730,25 @@ pub async fn handle_delete(
         generation,
         progress,
     })
+}
+
+/// `DevShared::workspace_manifest`, held for a change to a file in `area`; or
+/// the refusal to send, when nothing may change there yet.
+///
+/// Only `site/` can be waiting for something
+/// ([`activation::lock_for_site_edit`]). No activation changes a block's
+/// source.
+async fn lock_for_edit<'a>(
+    ctx: &dyn Context,
+    shared: &'a DevShared,
+    area: &WorkspaceArea,
+) -> Result<activation::WorkspaceGuard<'a>, OutputStream> {
+    if !matches!(area, WorkspaceArea::Site) {
+        return Ok(shared.workspace_manifest.lock().await);
+    }
+    activation::lock_for_site_edit(ctx, shared)
+        .await
+        .map_err(ActivationError::into_response)
 }
 
 /// Publish the workspace's `site/` half as a new generation, when the file

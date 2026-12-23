@@ -38,9 +38,10 @@ pub enum GenerationStatus {
     Active,
     // Every writer stores the reason in the row's `failure_message`, which
     // `GenerationSummary` publishes: `super::abandon_activation` (validation
-    // or activation failed), `activation::retire_abandoned` (in flight when
-    // the process ended) and `activation::abandon_dangling` (the journalled
-    // generation could not be loaded).
+    // or activation failed, or ended without a word), `activation::
+    // retire_abandoned` (in flight when the process ended) and
+    // `activation::abandon_dangling` (the journalled generation could not be
+    // loaded).
     /// Abandoned: its validation or activation failed, the sandbox stopped
     /// before its activation finished, or on the next start its stored
     /// manifest could not be read back. `failure_message` says which.

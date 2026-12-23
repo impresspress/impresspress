@@ -3219,9 +3219,15 @@ export interface paths {
                     };
                     content: {
                         "application/json": {
-                            /** @description The activation in progress, if any. */
+                            /**
+                             * @description The activation in progress, or one that failed and is still to be put
+                             *     back; null when there is neither.
+                             */
                             activation: {
-                                /** @description Human-readable detail for the progress panel. */
+                                /**
+                                 * @description Human-readable detail for the progress panel: why it failed, for phase
+                                 *     `failed`, and empty for every other.
+                                 */
                                 detail: string;
                                 /** @description The generation being activated. */
                                 generation_id: string;

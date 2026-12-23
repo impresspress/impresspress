@@ -157,13 +157,24 @@ migration deletes has to be created again.
 **What changes.** The sandbox's journal names the generation being published,
 and is saved, before the first file of the site is written. A service worker
 that stops after that finishes the publish on its next start, for a rollback
-the workspace's files included. A publish that fails puts back what it had
-changed, and its generation is `failed` with the reason. That goes for a
-rollback whose workspace cannot be updated too: it answers 500, the site and
-the workspace stay as they were, and it can be sent again. Each publish saves
-the browser database one more time.
+the workspace's files included. Each publish saves the browser database one
+more time.
 
-**Why.** So that a publish is always either finished or undone.
+A publish that fails puts back what it had changed, and its generation is
+`failed` with the reason. That goes for a rollback whose workspace cannot be
+updated too: it answers 500, the site and the workspace stay as they were, and
+it can be sent again. When something cannot be put back, because the disk is
+full for example, `dev_status` goes on showing the publish, with phase
+`failed` and the reason. The next edit of the site, the next publish or the
+next start puts it back first, and nothing new is published until that has
+worked.
+
+In the browser, a request that fails answers with its own error, also when the
+database cannot be saved at its end. One that succeeded still answers 500
+then.
+
+**Why.** So that a publish is always either finished or undone, and its answer
+says what happened.
 
 **Who has to act.** Only an embedder with its own `RuntimeControl`
 (`impresspress_core::blocks::dev::control`), which must implement a new

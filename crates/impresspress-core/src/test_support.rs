@@ -1225,6 +1225,22 @@ impl TestContext {
             .fail_next_put_to(&store_folder(block, folder), key, message);
     }
 
+    /// Leave room for `puts` more `put`s in the fixture's object store, and
+    /// refuse every one after them with `message` until
+    /// [`Self::free_storage`]. A `delete` makes room for one more.
+    ///
+    /// A disk that fills up half way through a request, where whatever the
+    /// request does about its own failure needs room as well. The one-shot
+    /// refusals above cannot say that.
+    pub fn fill_storage_after(&self, puts: usize, message: &str) {
+        self.storage().fill_after(puts, message);
+    }
+
+    /// Make room again after [`Self::fill_storage_after`].
+    pub fn free_storage(&self) {
+        self.storage().free();
+    }
+
     /// Make the fixture's object store refuse the next `delete` of one object,
     /// deleting nothing.
     pub fn fail_next_storage_delete_of(&self, block: &str, folder: &str, key: &str, message: &str) {
@@ -3216,6 +3232,9 @@ pub struct FailingDbOpContext {
     /// [`FailingDbOpContext::after_passing`]). Shared across clones so a
     /// handler's `clone_arc` sees the same countdown.
     passes_before_failing: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many matching calls to fail after those, shared the same way.
+    /// `usize::MAX` is every one; see [`FailingDbOpContext::once`].
+    failures_left: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Request-body shape shared by every `wafer-run/database` wire request:
@@ -3283,7 +3302,16 @@ impl FailingDbOpContext {
             failing,
             error,
             passes_before_failing: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            failures_left: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
         }
+    }
+
+    /// Fail one matching call and let every later one through: a write that
+    /// is refused, where the write that records the refusal is not.
+    pub fn once(self) -> Self {
+        self.failures_left
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        self
     }
 
     /// Let the first `n` matching calls through untouched and fail only from
@@ -3296,13 +3324,16 @@ impl FailingDbOpContext {
         self
     }
 
-    /// Consume one allowed pass. `true` when this matching call should still
-    /// reach the inner context.
+    /// Consume one allowed pass, or else one failure. `true` when this
+    /// matching call should still reach the inner context: a pass was left,
+    /// or no failure is.
     fn let_one_pass(&self) -> bool {
         use std::sync::atomic::Ordering;
-        self.passes_before_failing
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
+        let take_one = |left: &std::sync::atomic::AtomicUsize| {
+            left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        };
+        take_one(&self.passes_before_failing) || !take_one(&self.failures_left)
     }
 }
 
@@ -5355,6 +5386,9 @@ pub struct InMemoryStorageService {
     /// One-shot `delete` refusals, keyed and installed the same way by
     /// [`Self::fail_next_delete_of`].
     fail_deletes: Mutex<std::collections::BTreeMap<(String, String), String>>,
+    /// Set by [`Self::fill_after`]: how many more `put`s there is room for,
+    /// and what every one after them is refused with.
+    full: Mutex<Option<(usize, String)>>,
     /// Every read in the order it arrived, as `"{op} {folder}/{key}"` with
     /// `op` one of `get` and `get_streaming`. Kept apart from [`Self::ops`],
     /// whose consumers assert the exact sequence of writes.
@@ -5415,6 +5449,19 @@ impl InMemoryStorageService {
             .lock()
             .expect("fail_puts mutex")
             .insert((folder.to_string(), key.to_string()), message.to_string());
+    }
+
+    /// Leave room for `puts` more `put`s, and refuse every one after them with
+    /// `message`, storing nothing, until [`Self::free`]. Reads and deletes go
+    /// on working, as they do on a full disk, and each object deleted makes
+    /// room for one more.
+    pub fn fill_after(&self, puts: usize, message: &str) {
+        *self.full.lock().expect("full mutex") = Some((puts, message.to_string()));
+    }
+
+    /// Make room again after [`Self::fill_after`].
+    pub fn free(&self) {
+        *self.full.lock().expect("full mutex") = None;
     }
 
     /// Make the next `delete` of `folder`/`key` refuse with `message`,
@@ -5507,6 +5554,16 @@ impl wafer_core::interfaces::storage::service::StorageService for InMemoryStorag
         {
             return Err(wafer_core::interfaces::storage::service::StorageError::Internal(message));
         }
+        if let Some((room, message)) = self.full.lock().expect("full mutex").as_mut() {
+            let Some(left) = room.checked_sub(1) else {
+                return Err(
+                    wafer_core::interfaces::storage::service::StorageError::Internal(
+                        message.clone(),
+                    ),
+                );
+            };
+            *room = left;
+        }
         self.folders
             .lock()
             .expect("folders mutex poisoned")
@@ -5586,8 +5643,11 @@ impl wafer_core::interfaces::storage::service::StorageService for InMemoryStorag
             .lock()
             .expect("objects mutex poisoned")
             .remove(&(folder.to_string(), key.to_string()))
-            .map(|_| ())
-            .ok_or(wafer_core::interfaces::storage::service::StorageError::NotFound)
+            .ok_or(wafer_core::interfaces::storage::service::StorageError::NotFound)?;
+        if let Some((room, _)) = self.full.lock().expect("full mutex").as_mut() {
+            *room += 1;
+        }
+        Ok(())
     }
 
     async fn list(

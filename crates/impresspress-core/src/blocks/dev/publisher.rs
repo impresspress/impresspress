@@ -40,9 +40,13 @@
 //! the same pair, forever.
 //!
 //! A colliding deletion therefore runs before the write it collides with. This
-//! is the *only* reordering, and it is safe on the reader argument above:
-//! those two paths are the same name, so the old file was already unreachable
-//! the moment the new one was meant to exist.
+//! is the *only* reordering of a publish, and it is safe on the reader argument
+//! above: those two paths are the same name, so the old file was already
+//! unreachable the moment the new one was meant to exist.
+//!
+//! The way back from a publish that failed ([`republish_site`]) makes every
+//! deletion first. What the attempt added may be what filled the disk, and is
+//! then the room that the files it replaced need.
 //!
 //! The backend must also drop a directory the deletions have emptied
 //! (`bridge.js::storageDelete` prunes upward), or the emptied `blog` would
@@ -131,6 +135,32 @@ pub async fn publish_site(
     prev: Option<&SiteManifest>,
     next: &SiteManifest,
 ) -> Result<Vec<String>, WaferError> {
+    publish(ctx, prev, next, false).await
+}
+
+/// Publish `live` again over a publish of `attempted` that failed, however
+/// far it had got.
+///
+/// As [`publish_site`], but with every deletion first (see the module docs).
+/// No reader of the live site misses those files: its document names none of
+/// them.
+pub async fn republish_site(
+    ctx: &dyn Context,
+    attempted: &SiteManifest,
+    live: &SiteManifest,
+) -> Result<(), WaferError> {
+    publish(ctx, Some(attempted), live, true).await.map(drop)
+}
+
+/// The one publish behind [`publish_site`] and [`republish_site`], which says
+/// whether every deletion comes before the first write or only the ones a
+/// write needs out of its way.
+async fn publish(
+    ctx: &dyn Context,
+    prev: Option<&SiteManifest>,
+    next: &SiteManifest,
+    deletions_first: bool,
+) -> Result<Vec<String>, WaferError> {
     let recorded = seed_info::llms(ctx).await?;
     let sandbox_llms = recorded.text.map(SandboxLlms::new);
     // What is in the folder: `prev`'s files, and the sandbox's `llms.txt` if
@@ -150,16 +180,16 @@ pub async fn publish_site(
     }
     let next_by_path = published_view(&next.files, sandbox_llms.as_ref());
 
-    let (colliding, rest): (Vec<&str>, Vec<&str>) = prev_by_path
+    let (first, rest): (Vec<&str>, Vec<&str>) = prev_by_path
         .keys()
         .filter(|path| !next_by_path.contains_key(*path))
         .copied()
-        .partition(|path| collides_with_any(path, &next_by_path));
+        .partition(|path| deletions_first || collides_with_any(path, &next_by_path));
 
     let mut touched = Vec::new();
 
     // 1. Deletions that stand in the way of a write below.
-    for path in &colliding {
+    for path in &first {
         remove(ctx, path).await?;
         touched.push(path.to_string());
     }

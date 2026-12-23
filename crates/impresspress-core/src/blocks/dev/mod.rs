@@ -608,7 +608,9 @@ pub struct DevShared {
     /// holder that keeps it past the save is a rollback, which replaces the
     /// manifest's site before it commits: until the commit, or until it has
     /// put back what it changed (`activation::Run`), an edit would be made to
-    /// a site that may not go live.
+    /// a site that may not go live. If that cannot be put back, the journal
+    /// says so before the lock is released, and the next edit of the site
+    /// tries again first (`activation::lock_for_site_edit`).
     ///
     /// In every build, not only with the workspace: the store is the runtime
     /// half's (the seed import writes it and the collector reads it), and an
