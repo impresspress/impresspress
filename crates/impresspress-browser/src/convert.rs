@@ -174,8 +174,8 @@ pub async fn request_to_message(
     }
 
     // `build_http_message` builds `kind`, `http.*` and normalized `req.*` meta
-    // from the method+path. Paths are served exactly as received — nothing in
-    // the request path rewrites them.
+    // from the method and the path, which it writes in its one spelling. The
+    // path is handed over as received: nothing here strips a part of it.
     let mut msg = http_codec::build_http_message(
         &method,
         &path,
@@ -809,6 +809,52 @@ mod response_tests {
 
         assert_eq!(resp.status(), 500);
         assert_eq!(resp.headers().get("x-note").unwrap(), None);
+    }
+
+    /// A status that allows no body is answered with that status, the
+    /// response's headers and no body, whatever the block sent with it. A
+    /// `Response` cannot be built from such a status and a body.
+    #[wasm_bindgen_test]
+    async fn a_status_without_a_body_is_answered_without_one() {
+        for status in ["204", "205", "304"] {
+            let stream = OutputStream::respond_with_meta(
+                b"not sent".to_vec(),
+                vec![
+                    meta("resp.status", status),
+                    meta("resp.header.X-Note", "kept"),
+                ],
+            );
+
+            let resp = output_to_response(stream)
+                .await
+                .unwrap_or_else(|e| panic!("build a {status} response: {e:?}"));
+
+            assert_eq!(resp.status().to_string(), status);
+            assert!(resp.body().is_none(), "a {status} has no body");
+            assert_eq!(resp.headers().get("content-type").unwrap(), None);
+            assert_eq!(
+                resp.headers().get("x-note").unwrap().as_deref(),
+                Some("kept")
+            );
+        }
+    }
+
+    /// A status outside 200 to 599, which no `Response` can be built with, is
+    /// answered with the codec's 500.
+    #[wasm_bindgen_test]
+    async fn a_status_no_response_can_have_is_a_500() {
+        for status in ["150", "700"] {
+            let stream = OutputStream::respond_with_meta(
+                b"not sent".to_vec(),
+                vec![meta("resp.status", status)],
+            );
+
+            let resp = output_to_response(stream)
+                .await
+                .unwrap_or_else(|e| panic!("answer a status of {status}: {e:?}"));
+
+            assert_eq!(resp.status(), 500, "for a status of {status}");
+        }
     }
 
     /// A marked stream that terminates before any body chunk (an empty

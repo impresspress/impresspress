@@ -78,19 +78,26 @@ pub fn group_objects_by_prefix<'a>(
     FolderListing { folders, files }
 }
 
-/// URL-encode a prefix (folder path) by splitting on '/', encoding each segment,
-/// and rejoining with '/'. Preserves the trailing slash if present.
-fn url_encode_prefix(prefix: &str) -> String {
-    if prefix.is_empty() {
-        return String::new();
+/// A file's key, or a folder's without its last slash, as the end of an
+/// address. The slashes stay slashes, except in a key with an empty part or a
+/// `.` or `..`: an address has none of those, so there the slashes are escaped
+/// and the key is one segment.
+fn url_key(key: &str) -> String {
+    let mut parts = key.split('/');
+    if parts.any(|part| matches!(part, "" | "." | "..")) {
+        return url_path_encode(key);
     }
-    // Split on '/', encode each segment, rejoin.
-    let trimmed = prefix.trim_end_matches('/');
-    let parts: Vec<String> = trimmed.split('/').map(url_path_encode).collect();
-    if parts.is_empty() {
-        return String::new();
-    }
-    parts.join("/") + "/"
+    let parts: Vec<String> = key.split('/').map(url_path_encode).collect();
+    parts.join("/")
+}
+
+/// The address of a folder's page (`Route::FolderListPage`).
+fn folder_path(bucket: &str, folder: &str) -> String {
+    format!(
+        "/b/storage/{}/{}/",
+        url_path_encode(bucket),
+        url_key(folder)
+    )
 }
 
 /// table.css `.object-table` hides headers and cells by their label, so a
@@ -127,11 +134,10 @@ fn upload_secondary() -> Markup {
 /// The address a browser opens the object at (`Route::OpenFile`): the file, or
 /// a page that says why there is none.
 fn file_path(bucket: &str, key: &str) -> String {
-    let key: Vec<String> = key.split('/').map(url_path_encode).collect();
     format!(
         "/b/storage/files/{}/{}",
         url_path_encode(bucket),
-        key.join("/")
+        url_key(key)
     )
 }
 
@@ -184,8 +190,8 @@ fn render_bulk_bar() -> Markup {
 /// is too narrow for the date column, the date becomes one line under the
 /// file's name (`.object-table__meta`), so the name keeps its room.
 ///
-/// Folder rows link into `/b/storage/{bucket}/{prefix}{folder}/`. File rows
-/// show the filename portion (after the `current_prefix`), link to the file
+/// Folder rows link to the folder's page ([`folder_path`]). File rows show the
+/// filename portion (after the `current_prefix`), link to the file
 /// ([`file_path`]), carry a checkbox named after the file for bulk actions and
 /// a "more actions" menu trigger. A folder has neither, nor a size or date:
 /// those cells are empty, so a card drops them.
@@ -198,7 +204,7 @@ pub fn render_objects_table(
         TableRow::new(vec![
             html! {},
             html! {
-                a .row--folder__link href={"/b/storage/" (url_path_encode(bucket)) "/" (url_encode_prefix(current_prefix)) (url_path_encode(folder)) "/"} {
+                a .row--folder__link href=(folder_path(bucket, &format!("{current_prefix}{folder}"))) {
                     span aria-hidden="true" { (icons::folder()) }
                     (folder)
                 }
@@ -338,19 +344,17 @@ pub fn render_breadcrumbs(bucket: &str, current_prefix: &str) -> Markup {
         return html! {};
     }
     let last_idx = segments.len();
-    let encoded_bucket = url_path_encode(bucket);
 
     html! {
         nav .breadcrumbs aria-label="Folder" {
             ol {
-                li { a href={"/b/storage/" (encoded_bucket) "/"} { (bucket) } }
+                li { a href={"/b/storage/" (url_path_encode(bucket)) "/"} { (bucket) } }
                 @for (i, seg) in segments.iter().enumerate() {
                     li {
                         @if i + 1 == last_idx {
                             span aria-current="page" { (seg) }
                         } @else {
-                            @let cumulative: String = segments[..=i].iter().map(|s| url_path_encode(s)).collect::<Vec<_>>().join("/");
-                            a href={"/b/storage/" (encoded_bucket) "/" (cumulative) "/"} { (seg) }
+                            a href=(folder_path(bucket, &segments[..=i].join("/"))) { (seg) }
                         }
                     }
                 }
@@ -711,6 +715,54 @@ mod tests {
             html.contains(r#"href="/b/storage/photos/my%20files/sub/""#),
             "folder href should URL-encode prefix space: {html}"
         );
+    }
+
+    /// Every address the page builds names the object or folder it was built
+    /// for, when it comes back as a request does: through the adapters' message
+    /// and the block's route table. A path has no empty part and no `.`, so a
+    /// key with one is written with its slashes escaped.
+    #[test]
+    fn every_address_leads_back_to_its_key() {
+        use crate::blocks::files::test_support::routed;
+        let bound = |address: &str, name: &str| {
+            let msg = wafer_block::http_codec::build_http_message::<_, &str, &str>(
+                "GET",
+                address,
+                "",
+                "",
+                [],
+            );
+            routed(msg).var(name).to_string()
+        };
+        for (key, address) in [
+            ("a.png", "a.png"),
+            ("my files/50% off.png", "my%20files/50%25%20off.png"),
+            ("nested/", "nested%2F"),
+            ("a//b.txt", "a%2F%2Fb.txt"),
+            ("a/./b c.txt", "a%2F.%2Fb%20c.txt"),
+        ] {
+            let path = file_path("photos", key);
+            assert_eq!(path, format!("/b/storage/files/photos/{address}"));
+            assert_eq!(bound(&path, "key"), key);
+        }
+
+        // The page of the folder `a/./`: its trail leads to each folder above
+        // it, and its table to the folder in it.
+        let listing = FolderListing {
+            folders: vec!["sub dir".into()],
+            files: Vec::new(),
+        };
+        let trail = render_breadcrumbs("photos", "a/./b/").into_string();
+        let table = render_objects_table("photos", "a/./", &listing).into_string();
+        for (html, folder, address) in [
+            (&trail, "a", "a/"),
+            (&trail, "a/.", "a%2F./"),
+            (&table, "a/./sub dir", "a%2F.%2Fsub%20dir/"),
+        ] {
+            let path = format!("/b/storage/photos/{address}");
+            assert!(html.contains(&format!("href=\"{path}\"")), "{path}: {html}");
+            assert_eq!(bound(&path, "prefix"), folder);
+        }
     }
 
     /// Every control a file row carries is named after the file: the

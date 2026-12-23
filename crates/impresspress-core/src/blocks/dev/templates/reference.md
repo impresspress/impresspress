@@ -135,12 +135,13 @@ A handler is a plain function:
 fn subscribe(request: &Request, ctx: &Ctx) -> Response { /* … */ }
 ```
 
-`Request` is already decoded:
+`Request` is already decoded, except for its path:
 
 | Field / method | What it holds |
 | --- | --- |
-| `request.method`, `request.path` | Uppercased method, path without the query |
-| `request.param("id")` | A `{id}` captured by the route template |
+| `request.method` | Uppercased method |
+| `request.path` | Path without the query, still percent-encoded (`/b/x/my%20files`) |
+| `request.param("id")` | A `{id}` captured by the route template, decoded |
 | `request.query("page")` | A decoded query parameter |
 | `request.header("accept")` | A request header; names are lowercase. `cookie` and `authorization` never arrive (see [Headers](#headers)) |
 | `request.json()` | The body as `json::Json` |
@@ -225,9 +226,10 @@ Endpoint::new(Method::Get, "/b/newsletter/subscribers/{id}", get_subscriber)
 ```
 
 Matching is per whole segment, so `/b/x/items/{id}` matches `/b/x/items/7`
-and never `/b/x/items/7/tags`. The first endpoint declared that matches wins,
-so declare the specific route before the general one. A request that matches
-nothing gets a `404`.
+and never `/b/x/items/7/tags`. A path may be written with or without
+percent-encoding: `/b/x/my files` and `/b/x/my%20files` are the same route. The
+first endpoint declared that matches wins, so declare the specific route before
+the general one. A request that matches nothing gets a `404`.
 
 `Method` is `Get`, `Post`, `Patch` or `Delete`. There is no `Put`: the
 runtime's endpoint type has no such method, so a block that declared one

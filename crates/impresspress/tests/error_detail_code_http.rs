@@ -73,7 +73,10 @@ async fn a_refused_login_is_answered_with_its_detail_code() {
     .await
     .expect("seal");
     assert!(report.ok, "boot must succeed: {report:?}");
-    wafer.run_start_lifecycle().await;
+    wafer
+        .run_start_lifecycle()
+        .await
+        .expect("every block starts");
     let wafer = wafer.bind_all();
 
     let body = br#"{"email":"nobody@example.com","password":"not-the-password"}"#;

@@ -5,7 +5,7 @@
 //! the `wafer-run/http-listener` block before start; `serve_until_shutdown`
 //! awaits a ctrl-c / SIGTERM signal and shuts the runtime down. Splitting
 //! them lets the consumer boot the runtime (seal, `Init`, the `Start`
-//! lifecycle, the socket bind) between the two.
+//! lifecycle that opens the port, `bind_all`) between the two.
 
 use std::sync::Arc;
 

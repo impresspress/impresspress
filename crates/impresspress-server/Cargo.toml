@@ -38,7 +38,8 @@ workspace = true
 # boot a runtime with no feature blocks at all — about 2 MB instead of about
 # 20 MB — and the runtime probes would only cover the full set when another
 # selected package happened to enable it. `test-support` for the migration
-# history engine `tests/boot_migrations.rs` builds pre-ledger databases with.
+# history engine `tests/boot_migrations.rs` builds pre-ledger databases with,
+# and for `CapturedEvents`, which tells a test the address its server opened.
 impresspress-core = { path = "../impresspress-core", features = ["test-support"] }
 wafer-sql-utils = { workspace = true }
 tempfile = "3"

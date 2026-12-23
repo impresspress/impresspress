@@ -428,10 +428,11 @@ pub fn is_admin(msg: &wafer_run::Message) -> bool {
 /// the caller's auth identity from the originating request.
 ///
 /// Sets the routing metas the receiving block's dispatcher keys off
-/// (`req.action`, `req.resource`, `http.method`, `http.path`) and forwards
-/// `auth.user_id` / `auth.user_email` / `auth.user_roles` when present, so the
-/// callee sees the same caller identity it would on a direct HTTP request.
-/// Empty auth fields are skipped rather than forwarded as empty strings.
+/// (`req.action`, `req.resource`, `http.method`, `http.path`), the path in the
+/// one spelling every adapter gives it, and forwards `auth.user_id` /
+/// `auth.user_email` / `auth.user_roles` when present, so the callee sees the
+/// same caller identity it would on a direct HTTP request. Empty auth fields
+/// are skipped rather than forwarded as empty strings.
 ///
 /// All three identity fields forward on every call; a previous hand-rolled
 /// copy dropped `auth.user_email` on read paths, an unexplained asymmetry that
@@ -443,7 +444,7 @@ pub fn block_request(
     original: &wafer_run::Message,
 ) -> wafer_run::Message {
     // A query string is split off the path and decoded into `req.query.*`,
-    // exactly as `wafer_block::http_codec::request_from_http` does for a real
+    // exactly as `wafer_block::http_codec::build_http_message` does for a real
     // request. Without this the whole `path?a=b` string landed in
     // `req.resource`, where `endpoint_match::dispatch` compares it segment by
     // segment against the route template — so `contexts/{id}/entries?kind=message`
@@ -451,12 +452,14 @@ pub fn block_request(
     // (which reads `req.query.kind`, never `req.resource`) read `""` anyway.
     // Both `blocks::llm` calls that carry a filter were affected: the model
     // history and the chat sidebar came back empty on every request.
-    let (path, query) = resource.split_once('?').unwrap_or((resource, ""));
+    let (raw_path, query) = resource.split_once('?').unwrap_or((resource, ""));
+    let path = wafer_block::http_codec::canonical_path(raw_path);
     let mut msg = wafer_run::Message::new(format!("{action}:{path}"));
     msg.set_meta("req.action", action);
-    msg.set_meta("req.resource", path);
+    msg.set_meta("req.resource", path.as_str());
     msg.set_meta("http.method", method);
     msg.set_meta("http.path", path);
+    msg.set_meta("http.raw_path", raw_path);
     msg.set_meta("http.raw_query", query);
     for (name, value) in parse_form_body(query.as_bytes()) {
         msg.set_meta(format!("http.query.{name}"), value.clone());
@@ -500,13 +503,12 @@ pub fn url_path_encode(s: &str) -> String {
 /// Percent-decode a URL path segment — the inverse of [`url_path_encode`].
 ///
 /// Every part of impresspress that reads an id or key back out of a path owes
-/// this: adapters hand the pipeline the path exactly as it appeared on the
-/// wire (axum's `Uri::path`, `url::Url::path` on Cloudflare, `Url.pathname`
-/// in the Service Worker), so an id encoded into an `href` arrives with its
-/// escapes intact. Route matching has to happen on that encoded form — a
-/// decoded `/` would split the route — so the decode belongs on the extracted
-/// value, which is what `endpoint_match::dispatch` does with every variable
-/// it binds.
+/// this: a request path reaches the pipeline percent-encoded, in the one
+/// spelling `wafer_block::http_codec::canonical_path` gives it, so whatever a
+/// segment cannot hold as it is (a space, a `/`, a `%`) is still an escape.
+/// Route matching has to happen on that encoded form — a decoded `/` would
+/// split the route — so the decode belongs on the extracted value, which is
+/// what `endpoint_match::dispatch` does with every variable it binds.
 ///
 /// A sequence that does not decode to valid UTF-8 yields `s` unchanged.
 /// Non-text bytes are never a record id or an object key here, so the
@@ -1062,6 +1064,31 @@ mod tests {
         assert_eq!(msg.query("q"), "two words");
         assert_eq!(msg.get_meta("http.query.kind"), "message");
         assert_eq!(msg.get_meta("http.raw_query"), "kind=message&q=two+words");
+    }
+
+    /// The callee compares the path as it does on a request of its own, so it
+    /// gets the path the way every adapter writes it, and as the caller wrote
+    /// it in `http.raw_path`.
+    #[test]
+    fn block_request_writes_the_path_as_an_adapter_does() {
+        let written = "/b/messages//api/contexts/%7ea%2fb c";
+        let msg = block_request(
+            "retrieve",
+            "GET",
+            &format!("{written}?kind=message"),
+            &wafer_run::Message::new("http.request"),
+        );
+        let over_http = wafer_block::http_codec::build_http_message::<_, &str, &str>(
+            "GET",
+            written,
+            "kind=message",
+            "",
+            [],
+        );
+        assert_eq!(msg.path(), "/b/messages/api/contexts/~a%2Fb%20c");
+        for key in ["req.resource", "http.path", "http.raw_path"] {
+            assert_eq!(msg.get_meta(key), over_http.get_meta(key), "{key}");
+        }
     }
 
     #[test]

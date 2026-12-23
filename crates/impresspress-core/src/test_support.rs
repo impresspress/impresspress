@@ -4814,11 +4814,15 @@ pub fn api_key_header(mut msg: Message, key: &str) -> Message {
     msg
 }
 
-/// Build an anonymous request `Message`. No `auth.user_id` meta set.
+/// Build an anonymous request `Message`. No `auth.user_id` meta set. The path
+/// is in the spelling every adapter gives it.
 pub fn anon_msg(action: &str, path: &str) -> Message {
     let mut m = Message::new("http.request");
     m.set_meta("req.action", action);
-    m.set_meta("req.resource", path);
+    m.set_meta(
+        "req.resource",
+        wafer_block::http_codec::canonical_path(path),
+    );
     m
 }
 
@@ -4943,12 +4947,11 @@ pub async fn output_status(out: OutputStream) -> u16 {
 /// meta. The mapping is `wafer_block::http_codec`'s, the same one the real
 /// adapters use, so this reports the status the caller would actually see.
 pub async fn output_http_status(out: OutputStream) -> u16 {
-    match out.collect_buffered().await {
-        Ok(buf) => wafer_block::http_codec::resolve_status(&buf.meta, 200),
-        Err(TerminalNotResponse::Halt(buf)) => {
-            wafer_block::http_codec::resolve_status(&buf.meta, 200)
+    let terminal = out.collect_buffered().await;
+    match &terminal {
+        Ok(_) | Err(TerminalNotResponse::Halt(_) | TerminalNotResponse::Error(_)) => {
+            wafer_block::http_codec::terminal_to_http_response(terminal).status
         }
-        Err(TerminalNotResponse::Error(e)) => wafer_block::http_codec::resolve_error_status(&e),
         Err(other) => panic!("unexpected terminal: {other:?}"),
     }
 }
@@ -5908,6 +5911,147 @@ impl MessageCapture {
     }
 }
 
+/// The events `tracing` emitted on this thread while a [`CapturedEvents`]
+/// was installed, for a test that asserts an operator-facing log line.
+///
+/// Installed as the thread's default subscriber (`tracing::subscriber::
+/// set_default`), so it sees only what the installing thread emits — which is
+/// what a `#[tokio::test]` handler call on the default current-thread runtime
+/// runs on — and never another test's events. Written against `tracing`'s own
+/// `Subscriber` trait because the crate has no `tracing-subscriber`
+/// dependency to borrow a layer from.
+pub struct CapturedEvents {
+    events: Arc<Mutex<Vec<CapturedEvent>>>,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+/// One event [`CapturedEvents`] saw: its level and every field it carried,
+/// the format string's rendering included under `"message"`.
+#[derive(Debug, Clone)]
+pub struct CapturedEvent {
+    pub level: tracing::Level,
+    pub fields: std::collections::BTreeMap<String, String>,
+}
+
+impl CapturedEvents {
+    /// Start capturing; capture stops when the value is dropped.
+    pub fn install() -> Self {
+        // `tracing-core` caches each callsite's interest the first time the
+        // callsite is hit. While at most one dispatcher is registered it asks
+        // only the HITTING thread's default, so another test thread that hits
+        // a callsite first caches "never" for it — and this thread's
+        // recorder then never sees the event. A second dispatcher kept alive
+        // for the whole process makes every registration ask all of them;
+        // it answers "sometimes", which leaves the decision to each event's
+        // own thread.
+        static UNDECIDED: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        UNDECIDED.get_or_init(|| tracing::Dispatch::new(Undecided));
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(EventRecorder(Arc::clone(&events)));
+        Self {
+            events,
+            _guard: guard,
+        }
+    }
+
+    /// Every event captured so far, in emission order.
+    pub fn events(&self) -> Vec<CapturedEvent> {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The address of the native server started since [`Self::install`], or
+    /// `None` when it opened no port.
+    ///
+    /// The HTTP listener names it in its `listening` event
+    /// (`wafer-block-http-listener`), which it logs before the start returns,
+    /// with the port the system chose when it was given port 0. So a test
+    /// needs no free port to start a server on.
+    pub fn listening_address(&self) -> Option<std::net::SocketAddr> {
+        let mut listening = self.events();
+        listening.retain(|it| it.fields.get("event").map(String::as_str) == Some("listening"));
+        let address = listening.last()?.fields["addr"].parse();
+        Some(address.expect("the listener names a socket address"))
+    }
+}
+
+struct EventRecorder(Arc<Mutex<Vec<CapturedEvent>>>);
+
+/// Records nothing, and answers every callsite "sometimes" (see
+/// [`CapturedEvents::install`]).
+struct Undecided;
+
+impl tracing::Subscriber for Undecided {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        false
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, _: &tracing::Event<'_>) {}
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+impl tracing::Subscriber for EventRecorder {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields<'a>(&'a mut std::collections::BTreeMap<String, String>);
+        impl tracing::field::Visit for Fields<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0
+                    .insert(field.name().to_string(), format!("{value:?}"));
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+        }
+        let mut fields = std::collections::BTreeMap::new();
+        event.record(&mut Fields(&mut fields));
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(CapturedEvent {
+                level: *event.metadata().level(),
+                fields,
+            });
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 #[cfg(test)]
 mod tests {
     use wafer_block::db::ListOptions;
@@ -6700,138 +6844,4 @@ mod tests {
             .await
             .expect("the database it calls is called by the block, which owns the table");
     }
-}
-
-/// The events `tracing` emitted on this thread while a [`CapturedEvents`]
-/// was installed, for a test that asserts an operator-facing log line.
-///
-/// Installed as the thread's default subscriber (`tracing::subscriber::
-/// set_default`), so it sees only what the installing thread emits — which is
-/// what a `#[tokio::test]` handler call on the default current-thread runtime
-/// runs on — and never another test's events. Written against `tracing`'s own
-/// `Subscriber` trait because the crate has no `tracing-subscriber`
-/// dependency to borrow a layer from.
-#[cfg(test)]
-pub struct CapturedEvents {
-    events: Arc<Mutex<Vec<CapturedEvent>>>,
-    _guard: tracing::subscriber::DefaultGuard,
-}
-
-/// One event [`CapturedEvents`] saw: its level and every field it carried,
-/// the format string's rendering included under `"message"`.
-#[cfg(test)]
-#[derive(Debug, Clone)]
-pub struct CapturedEvent {
-    pub level: tracing::Level,
-    pub fields: std::collections::BTreeMap<String, String>,
-}
-
-#[cfg(test)]
-impl CapturedEvents {
-    /// Start capturing; capture stops when the value is dropped.
-    pub fn install() -> Self {
-        // `tracing-core` caches each callsite's interest the first time the
-        // callsite is hit. While at most one dispatcher is registered it asks
-        // only the HITTING thread's default, so another test thread that hits
-        // a callsite first caches "never" for it — and this thread's
-        // recorder then never sees the event. A second dispatcher kept alive
-        // for the whole process makes every registration ask all of them;
-        // it answers "sometimes", which leaves the decision to each event's
-        // own thread.
-        static UNDECIDED: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-        UNDECIDED.get_or_init(|| tracing::Dispatch::new(Undecided));
-
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let guard = tracing::subscriber::set_default(EventRecorder(Arc::clone(&events)));
-        Self {
-            events,
-            _guard: guard,
-        }
-    }
-
-    /// Every event captured so far, in emission order.
-    pub fn events(&self) -> Vec<CapturedEvent> {
-        self.events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-}
-
-#[cfg(test)]
-struct EventRecorder(Arc<Mutex<Vec<CapturedEvent>>>);
-
-/// Records nothing, and answers every callsite "sometimes" (see
-/// [`CapturedEvents::install`]).
-#[cfg(test)]
-struct Undecided;
-
-#[cfg(test)]
-impl tracing::Subscriber for Undecided {
-    fn register_callsite(
-        &self,
-        _: &'static tracing::Metadata<'static>,
-    ) -> tracing::subscriber::Interest {
-        tracing::subscriber::Interest::sometimes()
-    }
-
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        false
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, _: &tracing::Event<'_>) {}
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
-#[cfg(test)]
-impl tracing::Subscriber for EventRecorder {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        struct Fields<'a>(&'a mut std::collections::BTreeMap<String, String>);
-        impl tracing::field::Visit for Fields<'_> {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0
-                    .insert(field.name().to_string(), format!("{value:?}"));
-            }
-
-            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                self.0.insert(field.name().to_string(), value.to_string());
-            }
-        }
-        let mut fields = std::collections::BTreeMap::new();
-        event.record(&mut Fields(&mut fields));
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(CapturedEvent {
-                level: *event.metadata().level(),
-                fields,
-            });
-    }
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
 }

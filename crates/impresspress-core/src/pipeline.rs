@@ -11,8 +11,10 @@ use std::{
 use wafer_block::{http_codec, stream::StreamEvent};
 use wafer_core::clients::config as config_client;
 use wafer_run::{
-    context::Context, streams::output::TerminalNotResponse, AuthLevel, BlockEndpoint, BlockInfo,
-    ErrorCode, InputStream, Message, MetaEntry, OutputStream, WaferError,
+    context::Context,
+    streams::output::{BufferedResponse, TerminalNotResponse},
+    AuthLevel, BlockEndpoint, BlockInfo, ErrorCode, InputStream, Message, MetaEntry, OutputStream,
+    WaferError,
 };
 
 use crate::{
@@ -193,7 +195,7 @@ async fn refuse_unchecked_credential<B: Borrow<BlockInfo>>(
         NewRequestLog {
             method: http_method(msg),
             path: msg.path(),
-            status_code: i64::from(http_codec::resolve_error_status(&error)),
+            status_code: i64::from(http_codec::error_to_http_response(&error).status),
             error_message: &error.message,
             duration_ms: 0,
             client_ip: msg.remote_addr(),
@@ -538,7 +540,10 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
     let leading_meta = stream.take_leading_meta().await;
     let streams = http_codec::declares_streaming(&leading_meta);
     if streams && http_codec::has_stream_marker(&leading_meta) {
-        let status_code = i64::from(http_codec::resolve_status(&leading_meta, 200));
+        let status_code = sent_status(&Ok(BufferedResponse {
+            body: Vec::new(),
+            meta: leading_meta.clone(),
+        }));
         let duration_ms =
             i64::try_from(crate::util::now_millis().saturating_sub(start_ms)).unwrap_or(i64::MAX);
         write_request_log(
@@ -562,61 +567,27 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
         return stream;
     }
 
-    let (status_code, error_message, reply): (i64, String, OutputStream) =
-        match stream.collect_buffered().await {
-            Ok(buf) => {
-                let code = i64::from(http_codec::resolve_status(&buf.meta, 200));
-                (code, String::new(), replay_buffered(buf.body, buf.meta))
-            }
-            Err(TerminalNotResponse::Error(err)) => {
-                // The error's OWN code decides the logged status. This was
-                // hardcoded 500, so a `NotFound` was recorded as a server error.
-                //
-                // Only the audit row was wrong, never the response: every adapter
-                // renders an error through `http_codec::error_to_http_response`
-                // (native and Cloudflare via `collect_http_response`), which
-                // resolves the status with `resolve_error_status`, so the client
-                // is served the 404/403/401 the error means.
-                // The row simply disagreed with the response that was sent —
-                // which is what an audit row exists not to do, and what defeats
-                // `RequestLogPolicy::Errors`: it selects on `status_code`, so
-                // every attacker-minted junk URL would have counted as a 5xx and
-                // been kept. Same function as the adapters use, so the two cannot
-                // drift. See `an_unmatched_endpoint_is_logged_404_not_500`.
-                //
-                // An error carrying an explicit `META_RESP_STATUS` override can
-                // resolve below 400; the row's label follows the code, as on every
-                // arm. See `the_label_follows_the_resolved_status`.
-                let message = err.message.clone();
-                let code = i64::from(http_codec::resolve_error_status(&err));
-                (code, message, OutputStream::error(err))
-            }
-            Err(TerminalNotResponse::Drop { meta }) => (
-                204,
-                String::new(),
-                OutputStream::drop_request_with_meta(meta),
-            ),
-            Err(TerminalNotResponse::Continue(m)) => {
-                (200, String::new(), OutputStream::continue_with(m))
-            }
-            Err(TerminalNotResponse::Malformed) => (
-                500,
-                "stream ended without terminal event".to_string(),
-                OutputStream::error(WaferError {
-                    code: ErrorCode::Internal,
-                    message: "stream ended without terminal event".to_string(),
-                    meta: vec![],
-                }),
-            ),
-            Err(TerminalNotResponse::Halt(buf)) => {
-                let code = i64::from(http_codec::resolve_status(&buf.meta, 200));
-                (
-                    code,
-                    String::new(),
-                    OutputStream::from_buffered_response(buf),
-                )
-            }
-        };
+    let terminal = stream.collect_buffered().await;
+    let status_code = sent_status(&terminal);
+    let (error_message, reply): (String, OutputStream) = match terminal {
+        Ok(buf) => (String::new(), replay_buffered(buf.body, buf.meta)),
+        Err(TerminalNotResponse::Error(err)) => (err.message.clone(), OutputStream::error(err)),
+        Err(TerminalNotResponse::Drop { meta }) => {
+            (String::new(), OutputStream::drop_request_with_meta(meta))
+        }
+        Err(TerminalNotResponse::Continue(m)) => (String::new(), OutputStream::continue_with(m)),
+        Err(TerminalNotResponse::Malformed) => (
+            "stream ended without terminal event".to_string(),
+            OutputStream::error(WaferError {
+                code: ErrorCode::Internal,
+                message: "stream ended without terminal event".to_string(),
+                meta: vec![],
+            }),
+        ),
+        Err(TerminalNotResponse::Halt(buf)) => {
+            (String::new(), OutputStream::from_buffered_response(buf))
+        }
+    };
 
     // 4. Log the request (best-effort, don't block the response).
     // `now_millis()` reads wall clock — saturating_sub guards against clock
@@ -641,6 +612,33 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
     .await;
 
     reply
+}
+
+/// The status the client is sent for `terminal`, for its `request_logs` row.
+///
+/// It is the answer of the codec every adapter renders a response with, asked
+/// for a copy without the body: an error has the status its own code or
+/// `resp.status` gives it, and an answer that cannot be sent is the 500 it is
+/// sent as. [`RequestLogPolicy::Errors`] selects on this number. See
+/// `an_unmatched_endpoint_is_logged_404_not_500`,
+/// `the_label_follows_the_resolved_status` and
+/// `a_row_holds_the_status_that_was_sent`.
+fn sent_status(terminal: &Result<BufferedResponse, TerminalNotResponse>) -> i64 {
+    let head = |buf: &BufferedResponse| BufferedResponse {
+        body: Vec::new(),
+        meta: buf.meta.clone(),
+    };
+    let copy = match terminal {
+        Ok(buf) => Ok(head(buf)),
+        Err(TerminalNotResponse::Error(err)) => Err(TerminalNotResponse::Error(err.clone())),
+        Err(TerminalNotResponse::Drop { meta }) => {
+            Err(TerminalNotResponse::Drop { meta: meta.clone() })
+        }
+        Err(TerminalNotResponse::Continue(m)) => Err(TerminalNotResponse::Continue(m.clone())),
+        Err(TerminalNotResponse::Malformed) => Err(TerminalNotResponse::Malformed),
+        Err(TerminalNotResponse::Halt(buf)) => Err(TerminalNotResponse::Halt(head(buf))),
+    };
+    i64::from(http_codec::terminal_to_http_response(copy).status)
 }
 
 /// Whether a route's `{name}` path variable binds a capability rather than an
@@ -669,7 +667,7 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
 ///    admin opened, which is exactly what an audit row is for; the value it
 ///    holds is what [`crate::secret_tables`] keeps out of every read surface.
 ///
-/// So both are logged as they arrived.
+/// So both are logged.
 fn path_var_is_capability(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name == "token" || name.ends_with("_token")
@@ -690,27 +688,32 @@ fn binds_capability(segment: &str) -> bool {
     template_var(segment).is_some_and(|(name, _)| path_var_is_capability(name))
 }
 
-/// Every declared endpoint template that binds a capability path variable.
+/// Every declared endpoint template that binds a capability path variable, as
+/// a request path is written, so that the two compare segment by segment.
 ///
 /// Derived from the blocks' own `BlockInfo::endpoints` — the same declarations
 /// the router resolves access from — so a new route that puts a capability in
 /// its path is covered the day it is declared, with nothing to remember to add
 /// here. `exactly_one_declared_route_carries_a_capability_in_its_path` is
 /// where a reviewer is told that the set changed.
-fn capability_path_templates<B: Borrow<BlockInfo>>(block_infos: &[B]) -> Vec<&str> {
+fn capability_path_templates<B: Borrow<BlockInfo>>(block_infos: &[B]) -> Vec<Cow<'_, str>> {
     wafer_block::declarations(block_infos)
         .into_iter()
         .flat_map(|info| info.endpoints.iter())
         .map(|ep| ep.path.as_str())
         .filter(|template| template.split('/').any(binds_capability))
+        .map(endpoint_match::canonical_template)
         .collect()
 }
 
-/// A request path, route template or route prefix in the shape the request
-/// log compares: lowercased, with trailing slashes removed.
+/// A request path or route prefix in the shape the request log compares:
+/// lowercased, with trailing slashes removed.
 ///
-/// Both sides of a comparison take this shape ([`loosely_matches`]). A
-/// template may itself end in `/` (`/b/admin/`,
+/// The digits of an escape have one case, whatever the text's is, so the
+/// lowercased path is written as a request path again.
+///
+/// Both sides of a comparison take this shape, a route template in
+/// [`loosely_matches`]. A template may itself end in `/` (`/b/admin/`,
 /// `/b/storage/{bucket}/{prefix...}/`), and nothing stops a block declaring a
 /// literal segment with capitals in it; normalising the path alone would leave
 /// such a template unable to match even the request that names it exactly.
@@ -720,17 +723,16 @@ fn capability_path_templates<B: Borrow<BlockInfo>>(block_infos: &[B]) -> Vec<&st
 /// the point: the router's job is to decide what to serve, and this one's is
 /// to decide which rows are worth reading, so a near miss has to count.
 fn normalize_for_match(path: &str) -> String {
-    path.trim_end_matches('/').to_ascii_lowercase()
+    http_codec::canonical_path(&path.trim_end_matches('/').to_ascii_lowercase())
 }
 
 /// Whether a path already in [`normalize_for_match`] shape matches `template`
 /// once the template is put in that shape too.
 ///
-/// Every request the router matches to a template matches it here, with one
-/// exception: a path whose `{rest...}` value is nothing but slashes
-/// (`/b/x//`), which the trim leaves with no value to bind.
+/// Every request the router matches to a template matches it here.
 fn loosely_matches(template: &str, normalized_path: &str) -> bool {
-    endpoint_match::match_template(&normalize_for_match(template), normalized_path).is_some()
+    let template = template.trim_end_matches('/').to_ascii_lowercase();
+    endpoint_match::match_template(&template, normalized_path).is_some()
 }
 
 /// The non-empty segments of a route template.
@@ -747,8 +749,9 @@ fn capability_position(template_segments: &[&str]) -> Option<usize> {
 /// Whether a request segment spells a template segment: any text for a
 /// variable, the literal up to case and percent-encoding for a literal.
 fn spells(segment: &str, expected: &str) -> bool {
+    use crate::util::url_path_decode;
     template_var(expected).is_some()
-        || crate::util::url_path_decode(segment).eq_ignore_ascii_case(expected)
+        || url_path_decode(segment).eq_ignore_ascii_case(&url_path_decode(expected))
 }
 
 /// Stands in a stored path for whatever a request carried beyond the shape of
@@ -756,7 +759,7 @@ fn spells(segment: &str, expected: &str) -> bool {
 /// had more to it, which is what explains its 404, without echoing any of it.
 const REDACTED_REMAINDER: &str = "…";
 
-/// The non-empty segments of a request path, as the request spelled them.
+/// The non-empty segments of a request path, still escaped.
 ///
 /// An encoded separator (`%2F`) splits like a literal one, and empty segments
 /// are skipped, so neither `direct%2F<token>` nor `direct//<token>` can move a
@@ -861,12 +864,12 @@ fn redact_under_template(template: &str, request: &[&str]) -> Option<RedactedPat
 }
 
 /// Redact a request the ROUTER matches to `template`: each capability
-/// variable's value replaced by its `{name}`, every other segment as it
-/// arrived. `None` when the router does not match it, or `template` binds no
+/// variable's value replaced by its `{name}`, every other segment as it is in
+/// the path. `None` when the router does not match it, or `template` binds no
 /// capability.
 ///
-/// The match is [`endpoint_match::dispatch`]'s: the path as it is on the wire,
-/// and with a slash appended when it has none.
+/// The match is [`endpoint_match::dispatch`]'s: the path as it is, and with a
+/// slash appended when it has none.
 ///
 /// One value is not echoed: a variable's, when it holds text around an encoded
 /// separator (`photos%2F<token>`). There the router binds as one name what a
@@ -977,8 +980,8 @@ fn redact_capability_path_vars<B: Borrow<BlockInfo>>(
     capability_path_templates(block_infos)
         .into_iter()
         .filter_map(|template| {
-            redact_router_match(template, path)
-                .or_else(|| redact_under_template(template, &request))
+            redact_router_match(&template, path)
+                .or_else(|| redact_under_template(&template, &request))
         })
         .min_by(|a, b| (a.capability_at, &a.fit).cmp(&(b.capability_at, &b.fit)))
         .map(|redacted| redacted.path)
@@ -1060,7 +1063,7 @@ fn resembles_a_declared_route<B: Borrow<BlockInfo>>(
 ///     on is template text ([`redact_capability_path_vars`]).
 ///  2. **Resembling no declared route** ([`resembles_a_declared_route`]), it
 ///     is [`UNMATCHED_PATH_LABEL`].
-///  3. **Otherwise** it is the path as it arrived.
+///  3. **Otherwise** it is the path.
 ///
 /// Whatever rule 1 or 3 keeps of the request, each segment that carries a
 /// capability is replaced by [`capability::REDACTED`]: a share link that lost
@@ -3802,7 +3805,7 @@ mod secret_path_redaction_tests {
         let infos = real_block_infos();
         let mut found: Vec<String> = capability_path_templates(&infos)
             .into_iter()
-            .map(str::to_string)
+            .map(Cow::into_owned)
             .collect();
         found.sort();
         found.dedup();
@@ -3822,6 +3825,59 @@ mod secret_path_redaction_tests {
         assert!(!path_var_is_capability("id"));
         assert!(!path_var_is_capability("key"));
         assert!(!path_var_is_capability("tokenize"));
+    }
+
+    /// A template's author may write it in any spelling. The capability is
+    /// found where the request has it, in a request the router matches and in
+    /// one that nearly names the route.
+    #[test]
+    fn a_template_in_any_spelling_has_its_capability_redacted() {
+        for template in [
+            "/b/x/my files/{token}/été",
+            "/b/x/my%20files/{token}/%c3%a9t%C3%A9",
+            "/b/x//my files/{token}//été",
+            "/b/x/y/../my%20files/./{token}/été",
+        ] {
+            let infos = declaring(&[template]);
+            for (path, stored) in [
+                (
+                    "/b/x/my%20files/abc123/%C3%A9t%C3%A9",
+                    "/b/x/my%20files/{token}/%C3%A9t%C3%A9",
+                ),
+                (
+                    "/b/x/My%20Files/abc123/%C3%A9t%C3%A9",
+                    "/b/x/My%20Files/{token}/%C3%A9t%C3%A9",
+                ),
+                ("/b/x/my%20files/abc123/a.png", "/b/x/my%20files/{token}/…"),
+            ] {
+                assert_eq!(
+                    redact_capability_path_vars(path, &infos).as_deref(),
+                    Some(stored),
+                    "{path} on {template}"
+                );
+            }
+        }
+        // A template has no wildcard: `**` at its end is a segment as well.
+        assert_eq!(
+            redact_capability_path_vars("/b/x/abc123/%2A%2A", &declaring(&["/b/x/{token}/**"]))
+                .as_deref(),
+            Some("/b/x/{token}/%2A%2A")
+        );
+    }
+
+    /// A request that differs from a template in case, or in its last slash,
+    /// keeps its row under its own path, whatever spelling the template has.
+    #[test]
+    fn a_request_resembles_a_template_in_any_spelling() {
+        for template in ["/b/x/Été à/{id}", "/b/x/%c3%89t%C3%A9%20%C3%A0//{id}/"] {
+            let infos = declaring(&[template]);
+            for path in [
+                "/b/x/%C3%89t%C3%A9%20%C3%A0/7",
+                "/B/X/%C3%89t%C3%A9%20%C3%A0/7/",
+            ] {
+                assert_eq!(stored_path(path, &infos, &[]), path, "{path} on {template}");
+            }
+        }
     }
 
     /// Redaction replaces only the capability segment.
@@ -4162,7 +4218,7 @@ mod secret_path_redaction_tests {
     }
 
     /// Wherever a capability lands, its segment is replaced and the rest of the
-    /// path is kept; a path without one is stored as it arrived.
+    /// path is kept; a path without one is stored as it is.
     #[test]
     fn a_capability_is_replaced_wherever_it_lands() {
         const TOKEN: &str = "9f3c21aa77b4e5d10c86fe42ab915d370e6b28c4d1f7935a8b60e2479cad31f5";
@@ -4560,7 +4616,55 @@ mod request_log_policy_tests {
         }
     }
 
+    /// Names a status no response can have, in the kind of answer its path
+    /// ends in.
+    struct OddStatusBlock;
+
+    #[wafer_block::wafer_async_trait]
+    impl RunBlock for OddStatusBlock {
+        fn info(&self) -> BlockInfo {
+            BlockInfo::new("test/odd", "0.1.0", "test/probe@v1", "odd status probe")
+        }
+        async fn handle(&self, _c: &dyn Context, m: Message, _i: InputStream) -> OutputStream {
+            let status = |value: &str| MetaEntry {
+                key: wafer_run::META_RESP_STATUS.into(),
+                value: value.into(),
+            };
+            let body = b"ok".to_vec();
+            match m.path().rsplit('/').next().unwrap_or_default() {
+                "response" => OutputStream::respond_with_meta(body, vec![status("150")]),
+                "halt" => OutputStream::halt(body, vec![status("700")]),
+                "error" => OutputStream::error(WaferError {
+                    code: ErrorCode::NotFound,
+                    message: "gone".to_string(),
+                    meta: vec![status("700")],
+                }),
+                "drop" => OutputStream::drop_request_with_meta(vec![status("700")]),
+                "continue" => {
+                    let mut next = Message::new("next");
+                    next.set_meta(wafer_run::META_RESP_STATUS, "700");
+                    OutputStream::continue_with(next)
+                }
+                "stream" => OutputStream::from_producer(move |sink, _cancel| async move {
+                    let marker = MetaEntry {
+                        key: http_codec::META_RESP_STREAM.into(),
+                        value: http_codec::STREAM_MARKER_VALUE.into(),
+                    };
+                    let _ = sink.send_meta(marker).await;
+                    let _ = sink.send_meta(status("700")).await;
+                    let _ = sink.send_chunk(body).await;
+                    let _ = sink.complete(vec![]).await;
+                }),
+                other => panic!("no such kind of answer: {other}"),
+            }
+        }
+        async fn lifecycle(&self, _c: &dyn Context, _e: LifecycleEvent) -> Result<(), WaferError> {
+            Ok(())
+        }
+    }
+
     const OK_ROUTE: &str = "/x/ok";
+    const ODD_ROUTE: &str = "/x/odd/";
     const BOOM_ROUTE: &str = "/x/boom";
     const MOVED_ROUTE: &str = "/x/moved";
     const PAGE_500_ROUTE: &str = "/x/page500";
@@ -4573,6 +4677,7 @@ mod request_log_policy_tests {
             ExtraRoute::new(MOVED_ROUTE, "test/moved", RouteAccess::Public),
             ExtraRoute::new(PAGE_500_ROUTE, "test/page500", RouteAccess::Public),
             ExtraRoute::new(HALT_403_ROUTE, "test/halt403", RouteAccess::Public),
+            ExtraRoute::new(ODD_ROUTE, "test/odd", RouteAccess::Public),
         ]
     }
 
@@ -4588,6 +4693,7 @@ mod request_log_policy_tests {
         ctx.register_block("test/moved", Arc::new(RedirectingErrorBlock));
         ctx.register_block("test/page500", Arc::new(HtmlServerErrorBlock));
         ctx.register_block("test/halt403", Arc::new(HaltForbiddenBlock));
+        ctx.register_block("test/odd", Arc::new(OddStatusBlock));
         ctx
     }
 
@@ -4618,7 +4724,12 @@ mod request_log_policy_tests {
 
     /// [`drive`] with a caller-built request, for a test that needs headers.
     async fn drive_msg(ctx: &TestContext, msg: Message) {
-        let out = handle_request::<BlockInfo>(
+        let _ = answer(ctx, msg).await.collect_buffered().await;
+    }
+
+    /// What the pipeline hands the adapter for `msg`.
+    async fn answer(ctx: &TestContext, msg: Message) -> OutputStream {
+        handle_request::<BlockInfo>(
             ctx,
             msg,
             InputStream::empty(),
@@ -4629,8 +4740,7 @@ mod request_log_policy_tests {
             &[],
             &routes(),
         )
-        .await;
-        let _ = out.collect_buffered().await;
+        .await
     }
 
     /// An error's own code decides the logged status.
@@ -4675,6 +4785,27 @@ mod request_log_policy_tests {
             rows[0].status, "OK",
             "a sub-400 status must not be labelled ERROR",
         );
+    }
+
+    /// A row holds the status the client was sent, whatever kind of answer
+    /// the block gave. HTTP has no final status outside 200 to 599, so an
+    /// answer that names one is sent as a 500, and the row says 500.
+    #[tokio::test]
+    async fn a_row_holds_the_status_that_was_sent() {
+        for kind in ["response", "halt", "error", "drop", "continue", "stream"] {
+            let ctx = ctx_with(Some("all")).await;
+            reset_request_log_budget_for_test();
+            let out = answer(&ctx, anon_msg("retrieve", &format!("{ODD_ROUTE}{kind}"))).await;
+            let sent = match http_codec::open_response(out).await {
+                http_codec::OpenedResponse::Streamed(response) => response.status,
+                http_codec::OpenedResponse::Buffered(out) => {
+                    http_codec::collect_http_response(out).await.status
+                }
+            };
+            assert_eq!(sent, 500, "{kind}");
+            let recorded: Vec<i64> = logged(&ctx).await.into_iter().map(|row| row.1).collect();
+            assert_eq!(recorded, [500], "{kind}");
+        }
     }
 
     /// A row names the HTTP method the client sent, not the router's action:

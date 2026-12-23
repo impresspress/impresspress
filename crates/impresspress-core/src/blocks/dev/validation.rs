@@ -557,7 +557,8 @@ pub fn validate_static(
         ));
     }
     for endpoint in &info.endpoints {
-        if !endpoint.path.starts_with(&prefix) {
+        // As a request path is written: `/b/hello/../x` is `/b/x`.
+        if !crate::endpoint_match::canonical_template(&endpoint.path).starts_with(&prefix) {
             found.push(Diagnostic::error(
                 ENDPOINT_OUTSIDE_ROUTES,
                 format!(
@@ -1242,15 +1243,34 @@ mod tests {
         assert!(codes(&result).contains(&ROUTE_COLLISION), "{result:?}");
     }
 
+    /// Judged as a request path is written, so a dot segment that leads out of
+    /// the prefix is outside it, and escapes that spell the prefix are not.
     #[test]
     fn an_endpoint_outside_the_blocks_prefix_is_refused() {
-        let mut declared = info("site/hello");
-        declared.endpoints.push(
-            BlockEndpoint::post("/b/auth/api/reset-password")
-                .auth(AuthLevel::Public)
-                .summary("x"),
-        );
-        assert!(codes(&run("hello", &declared)).contains(&ENDPOINT_OUTSIDE_ROUTES));
+        let declaring = |path: &str| {
+            let mut declared = info("site/hello");
+            declared.endpoints.push(
+                BlockEndpoint::post(path)
+                    .auth(AuthLevel::Public)
+                    .summary("x"),
+            );
+            declared
+        };
+        for path in [
+            "/b/auth/api/reset-password",
+            "/b/hello/../auth/api/reset-password",
+            "/b/hello/%2e%2E/auth/api/reset-password",
+        ] {
+            let result = run("hello", &declaring(path));
+            assert!(
+                codes(&result).contains(&ENDPOINT_OUTSIDE_ROUTES),
+                "{path}: {result:?}"
+            );
+        }
+        for path in ["/b/hello/my files/{id}", "/b/%68ello/a"] {
+            let result = run("hello", &declaring(path));
+            assert!(result.is_ok(), "{path}: {result:?}");
+        }
     }
 
     #[test]

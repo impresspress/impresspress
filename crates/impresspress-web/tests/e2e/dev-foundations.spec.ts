@@ -327,6 +327,16 @@ test('the dev sandbox stages a guest, exports it, survives a restart and rolls b
   const hello = await page.evaluate(async () => (await fetch('/b/hello/')).text());
   expect(hello).toContain(GUEST_GREETING);
 
+  // The guest's 204 comes with a body, which that status does not have: the
+  // page gets the status, and the block goes on answering.
+  const empty = await page.evaluate(async () => {
+    const response = await fetch('/b/hello/empty');
+    return { status: response.status, body: await response.text() };
+  });
+  expect(empty).toEqual({ status: 204, body: '' });
+  const afterEmpty = await page.evaluate(async () => (await fetch('/b/hello/')).text());
+  expect(afterEmpty).toContain(GUEST_GREETING);
+
   const afterStage = await getJson(page, '/b/dev/api/status');
   // The only externally visible proof `rebuild` ran to completion.
   expect(afterStage.runtime_generation).toBe(status.runtime_generation + 1);
