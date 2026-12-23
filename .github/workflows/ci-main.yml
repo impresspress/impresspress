@@ -105,6 +105,7 @@ jobs:
     name: Cross-Compile (${{ matrix.name }})
     needs: build-wasm
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -159,7 +160,7 @@ jobs:
           path: crates/impresspress-web/pkg
 
       - name: Build
-        run: cargo build --locked -p impresspress --release --target ${{ matrix.target }}
+        run: cargo build --locked -p impresspress --profile release-native --target ${{ matrix.target }}
 
   coverage:
     name: Coverage

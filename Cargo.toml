@@ -150,6 +150,13 @@ panic = "abort"
 #     RUSTFLAGS through every CI/deploy job (`.cargo/config.toml` is already
 #     owned by the gitignored local wafer-run `[patch]` workflow).
 
+# The `impresspress` program (server and CLI): nobody downloads it on a page
+# load, so it is optimized for speed. `just build` and the release packages use
+# this profile; cargo puts its output in `target/release-native/`.
+[profile.release-native]
+inherits = "release"
+opt-level = 3
+
 [workspace.lints.clippy]
 redundant_clone = "warn"
 large_enum_variant = "warn"

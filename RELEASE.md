@@ -152,7 +152,7 @@ body with another one than 204, 205 or 304.
 
 **What changes.** `impresspress serve` needs nothing in the folder it starts in:
 it creates `data/`, with the database and the storage folder in it. With that,
-how a native server reads its settings and keeps its database:
+how a native server reads its settings, keeps its database and is built:
 
 - A setting that is there but empty (`IMPRESSPRESS_DB_PATH=` in a `.env` file)
   counts as not set, so it has its default. Before, most of them ended the
@@ -170,6 +170,9 @@ how a native server reads its settings and keeps its database:
   beside it, have mode `0600`: only the user the server runs as, and root, can
   open them. The next start gives an existing database this mode. On Windows
   they have the access rights of the folder they are in.
+- `just build` puts the program in `target/release-native/`. It is built with
+  the new profile `release-native`, for speed instead of size, and so are the
+  packages of a release.
 
 **Why.** A first start works in any folder, and a setting means the same
 wherever it is read. The server decides who may read the data, so everyone
@@ -182,6 +185,7 @@ reads it through the server.
 - writes `file:` before the path of the database,
 - has another program read the database file itself, such as a backup,
 - runs the server as another user than the one the database file belongs to,
+- starts `target/release/impresspress` after `just build`,
 - or calls `InfraConfig::from_env`, `collect_app_env_vars`,
   `ListenerEnv::from_vars` or `password_peppers_from_env`.
 
@@ -192,6 +196,8 @@ reads it through the server.
 - Run that program as the server's user or as root.
 - Give the files to the server's user: `chown <user> data/impresspress.db*`. A
   start that may not change their mode ends with an error that names the file.
+- Start `target/release-native/impresspress`. The one in `target/release/` is
+  from an earlier build.
 - `InfraConfig::from_env` takes the project's folder. The other three return a
   `Result`, and so does the reader that the last two take:
   `impresspress_native::env_value` is the one for the process environment.
@@ -4415,8 +4421,8 @@ Before tagging a release, verify:
 - [ ] No known critical bugs (check [open issues](../../issues))
 - [ ] Test the binary locally:
   ```bash
-  cargo build -p impresspress --release
-  ./target/release/impresspress
+  cargo build -p impresspress --profile release-native
+  ./target/release-native/impresspress
   ```
 - [ ] If this release changes config variables or CLI flags, update the docs
 - [ ] If this release ships a migration that repairs existing data or changes
