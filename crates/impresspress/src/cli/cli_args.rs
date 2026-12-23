@@ -91,8 +91,9 @@ pub enum DeployAction {
     /// Set the worker secrets the deploy funnel needs
     /// (`IMPRESSPRESS_DEPLOY_TOKEN` + the auth JWT secret) via
     /// `wrangler secret put`. Each value is taken from the same-named env var
-    /// if set, otherwise a fresh 32-byte hex token is generated. A site's
-    /// first `impresspress deploy` sets both itself; this sets them again.
+    /// if set (the JWT secret needs at least 32 bytes), otherwise a fresh
+    /// 32-byte hex token is generated. A site's first `impresspress deploy`
+    /// sets both itself; this sets them again.
     /// Requires a generated `wrangler.toml` (run `impresspress build --target
     /// cloudflare` first).
     Secret,

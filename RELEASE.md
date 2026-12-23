@@ -19,6 +19,90 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Workers: the token secret is required
+
+**What changes.** A Worker serves its site only when it has the secret
+`WAFER_RUN__AUTH__JWT_SECRET`, of at least 32 bytes. Without one it answers
+every request with a 503 that says the site is not configured yet
+(`Retry-After: 60`, never cached), before it asks D1 or KV; a cron run builds
+nothing; and each of them logs one line with the command that sets the secret.
+Three things answer as before: the assets under `/b/static/` that come straight
+from R2, the `/_deploy/` endpoints, which tell the deploy itself, and the 404
+of a `workers.dev` address that has not been allowed.
+
+The other targets check the same thing when they start, and both make a secret
+themselves when none is stored. A native server already refused to start on a
+stored secret that is too short; its error now names the key. A browser
+install has no operator to correct one, so its boot replaces it with a new one
+and logs a warning that everyone has to sign in again.
+
+The Variables page and `/b/admin/api/settings` store only a secret that the
+next start can use: fewer than 32 bytes are refused, and the answer says so.
+
+`impresspress serve --target cloudflare` gives the local Worker a new secret
+and a new deploy token for each session, and `impresspress deploy` sets both as
+Worker secrets, so no project has to write them down. `build`, `serve` and
+`deploy` refuse `WAFER_RUN__AUTH__JWT_SECRET` and `IMPRESSPRESS_DEPLOY_TOKEN`
+under `[vars]`, or any `[env.<name>.vars]`, in the project's wrangler
+overrides: a var is plain text in that file and in the Cloudflare dashboard.
+
+`impresspress deploy` and `impresspress deploy secret` still take both from the
+environment when they are exported there. A token secret of fewer than 32 bytes
+now stops them before they ask the account anything.
+
+**Why.** Sessions and form tokens all depend on the secret, so it is checked
+before a site serves, instead of by each part that uses it.
+
+**Who has to act.** Whoever
+
+- runs a Worker without a usable secret,
+- exports a shorter one for `impresspress deploy`,
+- has the secret or the deploy token under `[vars]` in the wrangler overrides,
+- or builds a runtime or checks tokens in code of their own.
+
+A site deployed with `impresspress deploy` has a secret: the deploy sets one on
+a Worker that has none and stops when the one it finds is too short.
+
+**What to do.**
+
+- For a Worker without a usable secret: `openssl rand -hex 32 | npx wrangler
+  secret put WAFER_RUN__AUTH__JWT_SECRET --name <worker_name>`. The site serves
+  as soon as the secret is set. Replacing a secret signs everyone out.
+- With a shorter one exported: unset it, or export one of at least 32 bytes.
+  When none is exported, `impresspress deploy` makes one only for a Worker that
+  has none; `impresspress deploy secret` always sets a new one.
+- With the secret or the deploy token under `[vars]`: remove it from the
+  wrangler overrides, and stop exporting that value, which the file's history
+  still holds. If the Worker is deployed with it, delete the variable in the
+  Cloudflare dashboard as well, right before the next `impresspress deploy`: no
+  secret can be added while a variable has its name. That deploy sets a new one
+  before it builds. A new token secret signs everyone out; a new deploy token is
+  printed once, to be exported for every later deploy.
+- In code, the secret is an `impresspress_core::crypto::JwtSecret`, whose `new`
+  refuses fewer than 32 bytes:
+  - `ImpresspressBuilder::jwt_secret` takes it, and `build` refuses a builder
+    without one. `jwt_secret_handle` is gone: a runtime that learns its secret
+    while it boots, as the browser's does, gets the cell to fill from
+    `jwt_secret_from_seeding`.
+  - The builder gives the secret to the router. The profile page, the bootstrap
+    page and the `auth@v1` service read it from the runtime's config, so it also
+    stays in the `RuntimeConfig`, set with `both`. Without it there, they answer
+    a 500.
+  - `impresspress_core::handle_request`, and `verify_access_token` and
+    `extract_auth_meta` of `impresspress_core::crypto`, take a `&JwtSecret`. A
+    block gets one with `JwtSecret::from_ctx(ctx)`.
+  - `new`, `with_extra_routes` and `with_extra_routes_arc` of
+    `ImpresspressRouterBlock` take an `Arc<OnceLock<JwtSecret>>`. While the cell
+    is empty the router answers every request with a 503.
+  - In `impresspress-cloudflare`, `make_crypto_service` and
+    `ImpresspressCryptoService::new` take a `&JwtSecret` and answer a `Result`.
+  - In `impresspress-browser`, `make_crypto_service` and
+    `BrowserCryptoService::set_jwt_secret` take a `&JwtSecret`, and
+    `BrowserCryptoService::new` takes nothing: until the secret is set, the
+    service signs and verifies no token.
+  - `token`, `hidden_field` and `verify` of `impresspress_core::csrf` answer a
+    `Result`: an error when the runtime has no usable secret.
+
 ### Files: a share link opens the file it was made for, and no other
 
 A share link named its file by bucket and key and stayed when the file was

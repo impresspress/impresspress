@@ -37,6 +37,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
+use impresspress_core::crypto::JwtSecret;
 use impresspress_password::{
     probe,
     protocol::{self, Operation},
@@ -46,46 +47,20 @@ use wafer_core::interfaces::crypto::service::{CryptoError, CryptoService};
 
 /// CryptoService backing the CF Worker runtime. See module docs for policy.
 pub struct ImpresspressCryptoService {
-    jwt_secret: String,
-    /// Lazily constructed once, on first use, instead of once per
-    /// sign/verify/sign_for/verify_for call — `Argon2JwtCryptoService::new`
-    /// re-clones `jwt_secret` and re-validates its length every time it's
-    /// called, which is pure overhead after the first (successful or
-    /// failed) construction. `OnceLock` degrades to a plain guarded cell on
-    /// wasm32 (single-threaded), so this is safe despite every
-    /// `CryptoService` method taking `&self`.
-    ///
-    /// The error side is stored pre-stringified (`String`, not
-    /// `CryptoError`) because `CryptoError` isn't `Clone`; a fresh
-    /// `CryptoError::Other` is rebuilt from the cached message on every
-    /// call after the first, so a missing/short secret still fails
-    /// consistently rather than only on the first call.
-    jwt_engine: std::sync::OnceLock<Result<Argon2JwtCryptoService, String>>,
+    /// Where tokens are signed and verified.
+    jwt: Argon2JwtCryptoService,
     /// Where passwords are hashed and verified.
     hasher: PasswordHasher,
 }
 
 impl ImpresspressCryptoService {
-    pub fn new(jwt_secret: String, hasher: PasswordHasher) -> Self {
-        Self {
-            jwt_secret,
-            jwt_engine: std::sync::OnceLock::new(),
+    /// Sign and verify tokens with `jwt_secret`; hash and verify passwords
+    /// through `hasher`.
+    pub fn new(jwt_secret: &JwtSecret, hasher: PasswordHasher) -> Result<Self, CryptoError> {
+        Ok(Self {
+            jwt: Argon2JwtCryptoService::new(jwt_secret.expose().to_string())?,
             hasher,
-        }
-    }
-
-    /// Borrow the shared JWT engine, constructing it on first use. Fails
-    /// when the secret is missing or shorter than `MIN_JWT_SECRET_LEN` —
-    /// surfaced per operation rather than at worker boot, because the
-    /// worker constructs this service before config is necessarily
-    /// complete and a broken-auth deployment beats a boot-looping one.
-    fn jwt(&self) -> Result<&Argon2JwtCryptoService, CryptoError> {
-        self.jwt_engine
-            .get_or_init(|| {
-                Argon2JwtCryptoService::new(self.jwt_secret.clone()).map_err(|e| e.to_string())
-            })
-            .as_ref()
-            .map_err(|msg| CryptoError::Other(msg.clone()))
+        })
     }
 }
 
@@ -124,7 +99,7 @@ impl CryptoService for ImpresspressCryptoService {
         claims: BTreeMap<String, serde_json::Value>,
         expiry: Duration,
     ) -> Result<String, CryptoError> {
-        self.jwt()?.sign_for(block_id, claims, expiry).await
+        self.jwt.sign_for(block_id, claims, expiry).await
     }
 
     async fn verify_for(
@@ -132,7 +107,7 @@ impl CryptoService for ImpresspressCryptoService {
         block_id: &str,
         token: &str,
     ) -> Result<BTreeMap<String, serde_json::Value>, CryptoError> {
-        self.jwt()?.verify_for(block_id, token).await
+        self.jwt.verify_for(block_id, token).await
     }
 
     async fn random_bytes(&self, n: usize) -> Result<Vec<u8>, CryptoError> {
@@ -256,10 +231,19 @@ impl HasherTransport for DurableObjectTransport {
 pub(crate) mod test_support {
     use std::{cell::RefCell, rc::Rc};
 
+    use impresspress_core::crypto::JwtSecret;
     use impresspress_password::{hasher, pepper::PasswordPeppers, protocol};
     use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 
     use super::{ImpresspressCryptoService, PasswordHasher};
+    use crate::environment::test_support::TEST_JWT_SECRET;
+
+    /// The Worker's crypto service over `hasher`.
+    pub(crate) fn service_over(hasher: PasswordHasher) -> ImpresspressCryptoService {
+        let secret =
+            JwtSecret::new(TEST_JWT_SECRET.to_string()).expect("the secret is long enough");
+        ImpresspressCryptoService::new(&secret, hasher).expect("the service builds")
+    }
 
     /// How the fake Durable Object answers a request body.
     pub(crate) type Answer = Rc<dyn Fn(&[u8]) -> (u16, String)>;
@@ -339,10 +323,7 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn service(&self, shards: u32) -> ImpresspressCryptoService {
-            ImpresspressCryptoService::new(
-                "test-secret-padded-to-32-bytes-or-more".to_string(),
-                PasswordHasher::from_env(&self.env, shards),
-            )
+            service_over(PasswordHasher::from_env(&self.env, shards))
         }
     }
 }
@@ -361,8 +342,8 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::{
-        test_support::{Answer, FakeHasher},
-        HasherTransport, ImpresspressCryptoService, PasswordHasher,
+        test_support::{service_over, Answer, FakeHasher},
+        HasherTransport, PasswordHasher,
     };
 
     /// A pepper key as `openssl rand -base64 32` prints one: 32 bytes of
@@ -587,13 +568,10 @@ mod tests {
         }
 
         // No binding at all: the same, and the Worker still builds the service.
-        let unbound = ImpresspressCryptoService::new(
-            "test-secret-padded-to-32-bytes-or-more".to_string(),
-            PasswordHasher::from_env(
-                &JsValue::from(js_sys::Object::new()).unchecked_into::<worker::Env>(),
-                4,
-            ),
-        );
+        let unbound = service_over(PasswordHasher::from_env(
+            &JsValue::from(js_sys::Object::new()).unchecked_into::<worker::Env>(),
+            4,
+        ));
         unavailable(unbound.hash("pw").await);
         unavailable(unbound.compare_hash(KAT_PASSWORD, STORED).await);
         assert!(
@@ -642,10 +620,7 @@ mod tests {
                 Err("Durable Object reset because its code was updated".into())
             }
         }
-        let svc = ImpresspressCryptoService::new(
-            String::new(),
-            PasswordHasher::with_transport(Rejecting, 1),
-        );
+        let svc = service_over(PasswordHasher::with_transport(Rejecting, 1));
         unavailable(svc.hash("pw").await);
         unavailable(svc.compare_hash("pw", KAT_BY_CLASS[0]).await);
     }
@@ -783,29 +758,6 @@ mod tests {
             assert!(result.is_err(), "{case}: {result:?}");
             assert_eq!(fake.shards.borrow().len(), 1, "{case}: the fake was asked");
         }
-    }
-
-    /// Password hashing does not depend on the JWT secret, and signing still
-    /// refuses an empty one.
-    #[wasm_bindgen_test]
-    async fn hashing_works_without_a_usable_jwt_secret() {
-        let fake = FakeHasher::running(PasswordPeppers::default());
-        let svc =
-            ImpresspressCryptoService::new(String::new(), PasswordHasher::from_env(&fake.env, 1));
-        let hash = svc.hash("pw").await.expect("hash without a JWT secret");
-        svc.compare_hash("pw", &hash)
-            .await
-            .expect("verify without a JWT secret");
-        assert!(
-            svc.sign_for(
-                "impresspress/auth",
-                std::collections::BTreeMap::new(),
-                std::time::Duration::from_secs(60)
-            )
-            .await
-            .is_err(),
-            "signing, unlike hashing, must still refuse an empty secret"
-        );
     }
 
     /// A constructor of a fake answer; see

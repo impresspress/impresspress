@@ -43,6 +43,10 @@ pub async fn profile_page(ctx: &dyn Context, msg: &Message) -> OutputStream {
     let display_name = row.display_name;
     let avatar_url = row.avatar_url.unwrap_or_default();
     let email = user.as_ref().map(|u| u.email.as_str()).unwrap_or("");
+    let csrf_field = match crate::csrf::hidden_field(ctx, msg) {
+        Ok(field) => field,
+        Err(e) => return crud::db_error_page(msg, e, "userportal profile: csrf token"),
+    };
 
     // One card: who the account is, then the one field it can change. The
     // name and the address are the user's own text, so either may be a word
@@ -74,7 +78,7 @@ pub async fn profile_page(ctx: &dyn Context, msg: &Message) -> OutputStream {
                     }
                 }
                 form action="/b/userportal/update-profile" method="post" {
-                    (crate::csrf::hidden_field(ctx, msg))
+                    (csrf_field)
 
                     div .form-group {
                         label .form-label for="display-name" { "Display name" }

@@ -1703,7 +1703,8 @@ mod tests {
                 "a browser must post sensitive=1 for a required key, since the \
                  checkbox is disabled and not serialized: {html}"
             );
-            fields.insert("value".to_string(), "rotated-secret".to_string());
+            let rotated = "a rotated secret of 32 bytes or more";
+            fields.insert("value".to_string(), rotated.to_string());
 
             let put = crate::blocks::admin::test_support::routed(admin_msg(
                 "update",
@@ -1722,7 +1723,7 @@ mod tests {
                 .expect("get")
                 .expect("row");
             assert_eq!(
-                row.value, "rotated-secret",
+                row.value, rotated,
                 "the admin's edit to {key} must land, not be dropped by the masking guard"
             );
             assert!(row.sensitive, "and the key stays masked");
@@ -1836,8 +1837,9 @@ mod tests {
         }
         // Through the real admin surface, which is what stamps the pin.
         let msg = admin_msg("update", "/admin/settings");
+        let value = "an admin's choice, long enough for a token secret";
         assert!(
-            ops::create_variable(&ctx, &msg, key, "AdminChoice", None, None, Some(false))
+            ops::create_variable(&ctx, &msg, key, value, None, None, Some(false))
                 .await
                 .is_ok(),
             "the fixture's admin create must land"

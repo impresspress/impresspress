@@ -1380,6 +1380,47 @@ mod tests {
         );
     }
 
+    /// A token secret the next start could not use is refused by the form's
+    /// own check, like any value its key's rule refuses: before the fields
+    /// ahead of it are written. No settings page offers this key today.
+    #[tokio::test]
+    async fn a_refused_token_secret_writes_nothing_at_all() {
+        use crate::blocks::auth::JWT_SECRET_KEY;
+
+        const SHORT: &str = "0123456789abcdef0123456789abcde";
+        assert_eq!(SHORT.len(), 31);
+        let mut ctx = TestContext::with_admin()
+            .await
+            .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
+        ctx.set_config(APP_NAME_KEY, "MyApp");
+        let allowed = [
+            var(APP_NAME_KEY, "App name", InputType::Text),
+            var(JWT_SECRET_KEY, "Token secret", InputType::Password),
+        ];
+
+        let out = run_save(
+            &ctx,
+            &allowed,
+            serde_json::json!({ APP_NAME_KEY: "Renamed", JWT_SECRET_KEY: SHORT }),
+        )
+        .await;
+        let answer = wafer_block::http_codec::collect_http_response(out).await;
+        let text = String::from_utf8(answer.body).expect("UTF-8 body");
+        assert_eq!(answer.status, 400, "{text}");
+        assert!(
+            text.contains(JWT_SECRET_KEY) && text.contains("at least 32 bytes"),
+            "{text}"
+        );
+        assert!(!text.contains(SHORT), "{text}");
+        assert_eq!(
+            config::get_default(&ctx, APP_NAME_KEY, "")
+                .await
+                .expect("config read"),
+            "MyApp",
+            "a refused save must not have written the fields before the refusal"
+        );
+    }
+
     /// A var the OPERATOR flagged must not half-apply the save either.
     ///
     /// The pre-pass reads sensitivity from the DECLARED `ConfigVar`; the writer

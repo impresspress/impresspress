@@ -348,6 +348,34 @@ struct VersionIdentities<'a> {
     prepared: Option<&'a PreparedModule>,
 }
 
+/// Refuse the project's wrangler overrides when they set a secret as a var
+/// ([`refuse_secrets_in_vars`]), as generating any config from them does. For a
+/// deploy, which has to know before it asks the account anything.
+pub fn check_overrides(cfg: &CloudflareConfig, repo_root: &Path) -> Result<()> {
+    with_overrides(cfg, repo_root, ConfigRole::Build).map(drop)
+}
+
+/// The main Worker's config for `role`: the base with the project's wrangler
+/// overrides merged over it, which may set no secret as a var
+/// ([`refuse_secrets_in_vars`]).
+fn with_overrides(
+    cfg: &CloudflareConfig,
+    repo_root: &Path,
+    role: ConfigRole,
+) -> Result<toml::Value> {
+    let mut value = base_toml(cfg, role);
+    if let Some(rel) = cfg.wrangler_overrides_path.as_ref() {
+        let abs = repo_root.join(rel);
+        let raw = std::fs::read_to_string(&abs)
+            .with_context(|| format!("read overrides {}", abs.display()))?;
+        let overrides: toml::Value =
+            toml::from_str(&raw).with_context(|| format!("parse overrides {}", abs.display()))?;
+        deep_merge(&mut value, overrides);
+    }
+    refuse_secrets_in_vars(&value, cfg)?;
+    Ok(value)
+}
+
 fn generate_named(
     cfg: &CloudflareConfig,
     repo_root: &Path,
@@ -361,21 +389,10 @@ fn generate_named(
         artifact,
         prepared,
     } = identities;
-    let mut value = base_toml(cfg, role);
+    let mut value = with_overrides(cfg, repo_root, role)?;
     // `main` names it, relative to this config; written with every config so
     // no config can name a module that is not there.
     stage_entry_module(out_dir)?;
-
-    if let Some(rel) = cfg.wrangler_overrides_path.as_ref() {
-        let abs = repo_root.join(rel);
-        let raw = std::fs::read_to_string(&abs)
-            .with_context(|| format!("read overrides {}", abs.display()))?;
-        let overrides: toml::Value =
-            toml::from_str(&raw).with_context(|| format!("parse overrides {}", abs.display()))?;
-        deep_merge(&mut value, overrides);
-    }
-
-    refuse_secrets_in_vars(&value, cfg)?;
 
     // The crypto service reaches the hasher through this exact binding name,
     // so a consumer override that replaced `[durable_objects]` (to bind its
@@ -667,7 +684,8 @@ in impresspress.toml.\n\n"
 }
 
 /// Refuse a config whose `[vars]`, or any `[env.<name>.vars]`, holds a
-/// password pepper setting or a bootstrap-admin credential.
+/// password pepper setting, a bootstrap-admin credential, the token secret or
+/// the deploy token.
 ///
 /// A value there is plain text — in this file, in the override file it came
 /// from (which a consumer repo commits) and in the Cloudflare dashboard.
@@ -680,11 +698,19 @@ in impresspress.toml.\n\n"
 ///   returns a `[vars]` entry of the same name as well) creates the first
 ///   admin from them, so the pair is an admin login and goes in as Worker
 ///   secrets.
+/// - The token secret, which signs every session, and the deploy token, which
+///   the `/_deploy/` endpoints ask for: `impresspress deploy` sets both as
+///   Worker secrets and `impresspress serve` makes both for each session, so no
+///   project has to write them down.
 ///
-/// The error names the var and where it goes, never the value.
+/// The error names the var, its table and what to do instead, never the value.
 fn refuse_secrets_in_vars(value: &toml::Value, cfg: &CloudflareConfig) -> Result<()> {
-    use impresspress_core::blocks::auth::config::{
-        BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY,
+    use impresspress_core::{
+        blocks::auth::{
+            config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
+            JWT_SECRET_KEY,
+        },
+        config_vars::DEPLOY_TOKEN_KEY,
     };
     use impresspress_password::pepper::{
         PASSWORD_PEPPER_KEY_VAR, PASSWORD_PEPPER_PREVIOUS_KEYS_VAR, PASSWORD_PEPPER_REQUIRED_VAR,
@@ -734,6 +760,20 @@ fn refuse_secrets_in_vars(value: &toml::Value, cfg: &CloudflareConfig) -> Result
                      text (in the file and in the Cloudflare dashboard), and together with its \
                      pair it is a login to the first admin account. Remove it and set it with \
                      `wrangler secret put {var} --name {worker_name}`.",
+                    worker_name = cfg.worker_name,
+                );
+            }
+        }
+        for var in [JWT_SECRET_KEY, DEPLOY_TOKEN_KEY] {
+            if vars.contains_key(var) {
+                anyhow::bail!(
+                    "{var} is set under {table} in the wrangler overrides, where it is plain \
+                     text (in the file and in the Cloudflare dashboard). Remove it: \
+                     `impresspress deploy` sets one as a Worker secret, and `impresspress serve` \
+                     makes a new one for each session. If the Worker {worker_name} is deployed \
+                     with it, delete the variable in the Cloudflare dashboard as well, right \
+                     before the next deploy: no secret can be added while a variable has its \
+                     name.",
                     worker_name = cfg.worker_name,
                 );
             }

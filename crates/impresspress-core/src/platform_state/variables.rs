@@ -27,6 +27,7 @@ use wafer_core::{
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
 use crate::{
+    crypto::JwtSecret,
     db_read::{self, Bound},
     util::RecordExt,
 };
@@ -1356,9 +1357,11 @@ fn check_env_export(key: &str, value: &str) -> Result<(), EnvRefusal> {
 /// Native's blocks resolve their declared keys from the variables table, then
 /// from these, so an export the seeder refused must not reach a block through
 /// this second route. Nothing is logged here: every key with a value rule is
-/// a declared key (`config_vars`' `every_value_rule_names_a_declared_key`
-/// holds that), and [`seed_and_load`] has already named a refused export of
-/// one at ERROR.
+/// a declared key, and [`seed_and_load`] has already named a refused export
+/// of one at ERROR. The token secret alone is not declared, so no block
+/// resolves it from these and an export of it configures nothing, refused or
+/// not (`config_vars`' `every_value_rule_but_the_token_secrets_names_a_declared_key`
+/// holds both).
 pub fn usable_env_exports(app_env: &HashMap<String, String>) -> HashMap<String, String> {
     app_env
         .iter()
@@ -1388,9 +1391,11 @@ pub(crate) fn log_refused_env_value(key: &str, value: &str, reason: &str) {
 
 /// JWT_SECRET is not declared as an `auto_generate: true` `ConfigVar` by the
 /// auth block (a wafer-run config-keys gap noted in the auth block module), so
-/// the auto-gen loop above never seeds it. Seed it here so the strict
-/// empty-secret boot check (native `impresspress_server::build_native_runtime`) can't trip on a fresh DB and
-/// the browser/CF crypto can pick up a real key. Idempotent.
+/// the auto-gen loop above never seeds it. Seed it here: no runtime starts
+/// without a usable secret ([`JwtSecret`]), and a fresh database has none.
+/// Idempotent: a stored one stays, usable or not. A native server stops on one
+/// it cannot use; a browser boot has replaced it before this runs
+/// ([`replace_unusable_jwt_secret`]).
 async fn seed_jwt_secret(db: &Arc<dyn DatabaseService>) {
     let key = crate::blocks::auth::JWT_SECRET_KEY;
     let secret = match random_hex_secret() {
@@ -1418,6 +1423,43 @@ async fn seed_jwt_secret(db: &Arc<dyn DatabaseService>) {
         Ok(false) => {}
         Err(e) => tracing::warn!(key = %key, error = %e, "failed to seed JWT secret"),
     }
+}
+
+/// Replace a stored token secret that is unusable ([`JwtSecret::new`] refuses
+/// it) by a new one, in its own row. A usable one stays, and a missing one is
+/// left to [`seed_and_load`], which generates it.
+///
+/// For a browser boot, before it seeds: nobody operates a browser install, so
+/// nobody could correct the value. A native server and a Worker have an
+/// operator, who gets [`crate::crypto::JwtSecretError`] instead.
+///
+/// No token signed with the old value is good afterwards, which the log says
+/// once.
+pub async fn replace_unusable_jwt_secret(db: &Arc<dyn DatabaseService>) -> Result<(), String> {
+    let key = crate::blocks::auth::JWT_SECRET_KEY;
+    let Some(stored) = find_by_key(db, key).await? else {
+        return Ok(());
+    };
+    let Err(unusable) = JwtSecret::new(stored.value.clone()) else {
+        return Ok(());
+    };
+    // `Some("")` as the owner: the new value is no admin's.
+    set_with_row(
+        db,
+        key,
+        &random_hex_secret()?,
+        "",
+        "",
+        Some(true),
+        Some(""),
+        Some(stored),
+    )
+    .await?;
+    tracing::warn!(
+        reason = %unusable,
+        "replaced the stored token secret by a new one: everyone has to sign in again"
+    );
+    Ok(())
 }
 
 /// Seed one row with an explicit `sensitive` column, bypassing
@@ -3035,6 +3077,91 @@ mod boot_tests {
                 .expect("row")
                 .value,
             "Bar"
+        );
+    }
+
+    /// A stored token secret that is too short, or empty, is replaced in its
+    /// own row, and the log says once what that means for everyone signed in.
+    /// The new value is the boot's, so the row no longer names an admin. It is
+    /// usable, so the next call leaves it alone.
+    #[tokio::test]
+    async fn an_unusable_jwt_secret_is_replaced_in_its_row() {
+        let key = crate::blocks::auth::JWT_SECRET_KEY;
+        for unusable in ["", "0123456789"] {
+            let db = migrated_db().await;
+            let before = NewVariable {
+                key: key.to_string(),
+                value: unusable.to_string(),
+                name: "Token secret".to_string(),
+                description: "as the admin described it".to_string(),
+                warning: "signs everyone out".to_string(),
+                sensitive: true,
+                updated_by: "admin_1".to_string(),
+                block: block_for_key(key),
+            }
+            .into_row();
+            db.create(TABLE, before.to_data())
+                .await
+                .expect("store the row");
+            let stored = || async {
+                find_by_key(&db, key)
+                    .await
+                    .expect("read the row")
+                    .expect("a row")
+            };
+
+            let captured = crate::test_support::CapturedEvents::install();
+            replace_unusable_jwt_secret(&db).await.expect("replace it");
+            let events = captured.events();
+            drop(captured);
+            let after = stored().await;
+            assert!(JwtSecret::new(after.value.clone()).is_ok(), "{unusable:?}");
+            assert_eq!(
+                after,
+                VariableRow {
+                    value: after.value.clone(),
+                    updated_by: String::new(),
+                    updated_at: after.updated_at.clone(),
+                    ..before
+                },
+                "{unusable:?}: the rest of the row stays"
+            );
+            let warnings: Vec<_> = events
+                .iter()
+                .filter(|event| event.level == tracing::Level::WARN)
+                .collect();
+            let [warning] = warnings.as_slice() else {
+                panic!("{unusable:?}: one warning, got {events:?}");
+            };
+            assert!(
+                warning.fields["message"].contains("sign in again"),
+                "{warning:?}"
+            );
+            let printed = format!("{events:?}");
+            assert!(!printed.contains(&after.value), "the value is not logged");
+            assert!(
+                unusable.is_empty() || !printed.contains(unusable),
+                "the value is not logged"
+            );
+
+            replace_unusable_jwt_secret(&db).await.expect("leave it");
+            assert_eq!(stored().await, after, "{unusable:?}: a usable one stays");
+        }
+    }
+
+    /// A missing token secret is not replaced but left to [`seed_and_load`],
+    /// which generates the first one.
+    #[tokio::test]
+    async fn a_missing_jwt_secret_is_left_to_the_seeding() {
+        let db = migrated_db().await;
+        replace_unusable_jwt_secret(&db)
+            .await
+            .expect("nothing to do");
+        assert_eq!(
+            find_by_key(&db, crate::blocks::auth::JWT_SECRET_KEY)
+                .await
+                .expect("read"),
+            None
         );
     }
 

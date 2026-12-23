@@ -617,12 +617,20 @@ pub(super) mod tests {
         }
     }
 
-    /// `builder` with the six services `build()` requires, over an in-memory
-    /// SQLite database, and the two paths a build with `native-embedding` or
-    /// `block-fastembed` asks for: the vector store's SQLite (in memory too)
-    /// and the embedder's model cache directory, which a build only records —
-    /// it is read when the block loads a model, which no test here does.
+    /// `builder` with what `build()` requires — the six services, over an
+    /// in-memory SQLite database, and the token secret — and the two paths a
+    /// build with `native-embedding` or `block-fastembed` asks for: the vector
+    /// store's SQLite (in memory too) and the embedder's model cache
+    /// directory, which a build only records — it is read when the block loads
+    /// a model, which no test here does.
     pub(in crate::builder) fn serviced(builder: ImpresspressBuilder) -> ImpresspressBuilder {
+        serviced_without_jwt_secret(builder.jwt_secret(crate::test_support::test_jwt_secret()))
+    }
+
+    /// [`serviced`], without the token secret.
+    pub(in crate::builder) fn serviced_without_jwt_secret(
+        builder: ImpresspressBuilder,
+    ) -> ImpresspressBuilder {
         let database: Arc<dyn wafer_core::interfaces::database::service::DatabaseService> =
             Arc::new(
                 wafer_block_sqlite::service::SQLiteDatabaseService::open_in_memory()
@@ -631,9 +639,9 @@ pub(super) mod tests {
         serviced_over(builder, database, false).0
     }
 
-    /// [`serviced`] over `database`, answering the config service the
-    /// runtime's boot publishes through. `run_migrations` puts the deploy
-    /// funnel's migration switch on both config surfaces.
+    /// The services and paths of [`serviced`] over `database`, answering the
+    /// config service the runtime's boot publishes through. `run_migrations`
+    /// puts the deploy funnel's migration switch on both config surfaces.
     fn serviced_over(
         builder: ImpresspressBuilder,
         database: Arc<dyn wafer_core::interfaces::database::service::DatabaseService>,
@@ -895,7 +903,9 @@ pub(super) mod tests {
         // The deploy funnel: migrate, seed, and seal the plan.
         let source_reads = Arc::default();
         let (source, config) = serviced_over(
-            ImpresspressBuilder::new().extra_block("example/counted", counted(&source_reads)),
+            ImpresspressBuilder::new()
+                .jwt_secret(crate::test_support::test_jwt_secret())
+                .extra_block("example/counted", counted(&source_reads)),
             database.clone(),
             true,
         );
@@ -930,7 +940,9 @@ pub(super) mod tests {
         let reads = Arc::default();
         let sweeps = crate::blocks::block_set_sweeps();
         let (target, config) = serviced_over(
-            ImpresspressBuilder::new().extra_block("example/counted", counted(&reads)),
+            ImpresspressBuilder::new()
+                .jwt_secret(crate::test_support::test_jwt_secret())
+                .extra_block("example/counted", counted(&reads)),
             database.clone(),
             false,
         );
@@ -1031,7 +1043,9 @@ pub(super) mod tests {
                     .expect("open in-memory sqlite"),
             );
         let (builder, _config) = serviced_over(
-            ImpresspressBuilder::new().extra_block("example/unversioned", Arc::new(Unversioned)),
+            ImpresspressBuilder::new()
+                .jwt_secret(crate::test_support::test_jwt_secret())
+                .extra_block("example/unversioned", Arc::new(Unversioned)),
             database.clone(),
             true,
         );

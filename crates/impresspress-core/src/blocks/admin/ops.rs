@@ -618,7 +618,8 @@ async fn bump_each(
 ///   takes the boot map's secret from the loaded vars, so this row IS the next
 ///   boot's signing key. Editing it is a real operator action — the row even
 ///   carries "Rotating this secret invalidates every issued session" — and
-///   refusing it here would delete a working capability;
+///   refusing it here would delete a working capability. Its value rule takes
+///   only a secret that boot can use ([`crate::crypto::JwtSecret`]);
 /// - on Cloudflare the secret is a worker binding (`PROTECTED_ENV_KEYS`,
 ///   consumed by `runtime_build`), and `builder::DeployBootHooks::seed_and_load` runs
 ///   only `seed_auto_generated`, which never covers this key. The row is
@@ -660,7 +661,9 @@ fn check_writable_key(key: &str) -> Result<(), String> {
 /// The value rule for every variable write on the admin surface. A declared
 /// variable is checked against its declaration, as the settings form checks it,
 /// so an `InputType::Url` variable gets the URL/SSRF rule whatever its key is
-/// called. A key no declaration names has only its spelling to go by.
+/// called. A key no declaration names has its spelling to go by, and its
+/// [`crate::config_vars::ConfigValueRule`] when it has one, as the token secret
+/// does.
 fn check_value(ctx: &dyn Context, key: &str, value: &str) -> Result<(), String> {
     match declared_vars(ctx).get(key) {
         Some(var) => validate_declared_config_value(var, value),
@@ -1166,7 +1169,7 @@ pub(super) async fn delete_variable(
 }
 
 /// Create a config variable, writing an audit-log row. Validates the value
-/// with [`check_value`] (SSRF for URL variables, bounded lifetimes).
+/// with [`check_value`].
 /// `key` must pass [`check_writable_key`]: well-formed and namespaced, and not
 /// a key the runtime owns. Every refusal is a [`VariableRefusal`] naming the
 /// field it is about.
@@ -1201,7 +1204,7 @@ pub(super) async fn create_variable(
         }
     }
 
-    // The per-key value rule (URL/SSRF, bounded lifetimes) on both surfaces.
+    // The per-key value rule on both surfaces.
     if let Err(e) = check_value(ctx, key, value) {
         return Err(VariableRefusal::value(format!(
             "Invalid value for {key}: {e}"
@@ -1285,8 +1288,7 @@ async fn stored_sensitive_flag(ctx: &dyn Context, key: &str) -> Result<i64, Outp
 /// says, which is what covers Password-typed declared vars; the exception is a
 /// SPENT provisioning credential, which [`is_clearable_provisioning_credential`]
 /// names and which must stay clearable because nothing can delete it either)
-/// and the [`check_value`] rule (SSRF for URL variables, bounded lifetimes) on
-/// both surfaces.
+/// and the [`check_value`] rule on both surfaces.
 ///
 /// Also refuses a value that is the mask a read path emitted rather than a
 /// value the caller means — see [`is_masked_submission`]. Both surfaces route
@@ -1391,7 +1393,7 @@ pub(super) async fn update_variable(
                 return Err(VariableRefusal::empty_sensitive(key, because));
             }
         }
-        // The per-key value rule (URL/SSRF, bounded lifetimes) on both surfaces.
+        // The per-key value rule on both surfaces.
         if let Err(e) = check_value(ctx, key, value) {
             return Err(VariableRefusal::Value {
                 message: format!("Invalid value for {key}: {e}"),
@@ -1693,7 +1695,8 @@ mod tests {
         let ctx = admin_ctx().await;
         let msg = admin_msg("create", "/admin/settings");
         let key = crate::blocks::auth::JWT_SECRET_KEY;
-        create_variable(&ctx, &msg, key, "s3cret", None, None, false)
+        let secret = "a signing secret of 32 bytes or more";
+        create_variable(&ctx, &msg, key, secret, None, None, false)
             .await
             .map_err(|_| "seed")
             .expect("seed the secret");

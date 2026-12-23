@@ -15,7 +15,7 @@
 
 use std::{path::Path, sync::Arc};
 
-use impresspress_core::builder::ImpresspressBuilder;
+use impresspress_core::{builder::ImpresspressBuilder, crypto::JwtSecret};
 use wafer_run::{
     context::Context, AuthLevel, Block, BlockEndpoint, BlockInfo, InputStream, LifecycleEvent,
     Message, OutputStream, WaferError,
@@ -174,14 +174,17 @@ async fn build_runtime_with_extra_blocks(
             },
         )
         .expect("install the config surfaces");
+    let jwt_secret = JwtSecret::new("webmcp-refusal-boot-logging-test-jwt-secret".to_string())
+        .expect("the secret is long enough");
     let mut builder = builder
         .crypto(
             impresspress_native::make_jwt_crypto_service(
-                "webmcp-refusal-boot-logging-test-jwt-secret".to_string(),
+                jwt_secret.expose().to_string(),
                 Default::default(),
             )
             .expect("jwt crypto service"),
         )
+        .jwt_secret(jwt_secret)
         .network(impresspress_native::make_fetch_network_service())
         .logger(impresspress_native::make_tracing_logger());
     for (name, block) in extras {

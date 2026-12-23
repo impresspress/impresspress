@@ -16,7 +16,10 @@
 
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-use impresspress_core::builder::{boot, BootHooks, GrantSource, InitPolicy, SeedError};
+use impresspress_core::{
+    builder::{boot, BootHooks, GrantSource, InitPolicy, SeedError},
+    crypto::JwtSecret,
+};
 use impresspress_native::InfraConfig;
 use impresspress_server::{build_native_runtime, AppHooks, NativeBootHooks};
 use wafer_core::interfaces::database::service::DatabaseService;
@@ -421,14 +424,17 @@ async fn serviced_builder(
             },
         )
         .expect("install the config surfaces");
+    let jwt_secret = JwtSecret::new("serviced-builder-test-jwt-secret-value".to_string())
+        .expect("the secret is long enough");
     builder
         .crypto(
             impresspress_native::make_jwt_crypto_service(
-                "serviced-builder-test-jwt-secret-value".to_string(),
+                jwt_secret.expose().to_string(),
                 Default::default(),
             )
             .expect("jwt crypto service"),
         )
+        .jwt_secret(jwt_secret)
         .network(impresspress_native::make_fetch_network_service())
         .logger(impresspress_native::make_tracing_logger())
 }
@@ -573,6 +579,47 @@ async fn the_native_build_fills_the_synchronous_config_surface() {
         Some("1"),
         "the native build must declare that it has a process environment: {:?}",
         snapshot.keys().collect::<Vec<_>>()
+    );
+}
+
+/// The server takes its token secret from the `variables` table and checks it
+/// before it builds anything: a stored value that is too short stops the
+/// start, and the error names the key and what it needs.
+#[tokio::test]
+async fn a_short_jwt_secret_stops_the_native_build() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("short_jwt_secret.sqlite3");
+    let storage_root = tmp.path().join("storage");
+    std::fs::create_dir_all(&storage_root).expect("create storage root");
+
+    // The first build seeds a secret; the row is then given a short one.
+    let (first, db) = build_runtime(&db_path, &storage_root).await;
+    drop(first);
+    impresspress_core::platform_state::variables::set(
+        &db,
+        impresspress_core::blocks::auth::JWT_SECRET_KEY,
+        "0123456789",
+        "JWT signing secret",
+        "",
+        None,
+    )
+    .await
+    .expect("store the short secret");
+
+    let Err(error) = build_native_runtime(
+        &infra_for(&db_path, &storage_root),
+        db,
+        &HashMap::new(),
+        Default::default(),
+        AppHooks::none(),
+    )
+    .await
+    else {
+        panic!("a server with a short token secret must not start");
+    };
+    assert_eq!(
+        error.to_string(),
+        "WAFER_RUN__AUTH__JWT_SECRET is missing or too short (10 bytes, need at least 32)"
     );
 }
 

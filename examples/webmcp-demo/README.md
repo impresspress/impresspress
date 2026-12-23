@@ -71,7 +71,8 @@ impresspress deploy --target cloudflare --release
 ```
 
 To choose the values instead, export `IMPRESSPRESS_DEPLOY_TOKEN` (and
-`WAFER_RUN__AUTH__JWT_SECRET`) before the first deploy; it sets those.
+`WAFER_RUN__AUTH__JWT_SECRET`, at least 32 bytes) before the first deploy; it
+sets those.
 
 ## The scheduled sweep is opt-in — two steps
 

@@ -8,10 +8,14 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use impresspress_core::crypto::JwtSecret;
 use wafer_core::interfaces::{
-    config::service::ConfigService, crypto::service::CryptoService,
-    database::service::DatabaseService, logger::service::LoggerService,
-    network::service::NetworkService, storage::service::StorageService,
+    config::service::ConfigService,
+    crypto::service::{CryptoError, CryptoService},
+    database::service::DatabaseService,
+    logger::service::LoggerService,
+    network::service::NetworkService,
+    storage::service::StorageService,
 };
 
 use crate::{
@@ -243,16 +247,12 @@ pub async fn release_asset_object_key(
 /// [`crypto_service`](crate::crypto_service)).
 ///
 /// `jwt_secret` is the HMAC master secret used to sign and verify JWTs.
-/// It must be at least `wafer_block_crypto::primitives::MIN_JWT_SECRET_LEN`
-/// bytes; a missing/short secret surfaces as an error on each sign/verify
-/// rather than failing worker boot.
 pub fn make_crypto_service(
-    jwt_secret: String,
+    jwt_secret: &JwtSecret,
     hasher: crypto_service::PasswordHasher,
-) -> Arc<dyn CryptoService> {
-    Arc::new(crypto_service::ImpresspressCryptoService::new(
-        jwt_secret, hasher,
-    ))
+) -> Result<Arc<dyn CryptoService>, CryptoError> {
+    let service = crypto_service::ImpresspressCryptoService::new(jwt_secret, hasher)?;
+    Ok(Arc::new(service))
 }
 
 /// Construct a [`NetworkService`] backed by the CF Worker global `fetch` API.

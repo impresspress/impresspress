@@ -17,7 +17,10 @@
 //!   funnel, the two request-path builds, the prepare closing sequence, and
 //!   the structural config and config source every hosted build uses.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
 use wafer_core::interfaces::{
     config::service::ConfigService, crypto::service::CryptoService,
@@ -28,7 +31,7 @@ use wafer_core::interfaces::{
 use wafer_run::Block;
 use wafer_sql_utils::Backend;
 
-use crate::{features::BlockSettings, ExtraRoute, RouteAccess};
+use crate::{crypto::JwtSecret, features::BlockSettings, ExtraRoute, RouteAccess};
 
 mod boot;
 mod config;
@@ -76,13 +79,11 @@ pub struct ImpresspressBuilder {
     network: Option<Arc<dyn NetworkService>>,
     logger: Option<Arc<dyn LoggerService>>,
     block_settings: Arc<std::sync::RwLock<BlockSettings>>,
-    /// JWT secret shared with the router behind a lock so builds that only
-    /// learn it *after* `build()` (browser/OPFS — the secret is auto-generated
-    /// into the variables table during boot) can populate it via
-    /// [`Self::jwt_secret_handle`]. Native/Cloudflare read it from config at
-    /// build time and never rotate. `build()` seeds it from
-    /// `WAFER_RUN__AUTH__JWT_SECRET`.
-    jwt_secret: Arc<std::sync::RwLock<String>>,
+    /// The token secret's cell, shared with the router. `build()` refuses a
+    /// builder without one. The cell is full from the start
+    /// ([`Self::jwt_secret`]) except on a target whose boot seeds the secret
+    /// ([`Self::jwt_secret_from_seeding`]).
+    jwt_secret: Option<Arc<OnceLock<JwtSecret>>>,
     block_configs: Vec<(String, serde_json::Value)>,
     /// Overrides applied after built-in flow registration. Needed when an
     /// application intentionally replaces a config that `register_site_main`
@@ -171,7 +172,7 @@ impl ImpresspressBuilder {
             block_settings: Arc::new(std::sync::RwLock::new(BlockSettings::from_map(
                 HashMap::new(),
             ))),
-            jwt_secret: Arc::new(std::sync::RwLock::new(String::new())),
+            jwt_secret: None,
             block_configs: Vec::new(),
             final_block_configs: Vec::new(),
             wrap_grants: Vec::new(),
@@ -271,18 +272,28 @@ impl ImpresspressBuilder {
         self.block_settings.clone()
     }
 
-    /// Return a shared handle to the runtime's JWT secret.
+    /// The deployment's token secret, which the router checks every
+    /// request's credential with. Required: `build()` refuses a builder that
+    /// has neither this nor [`Self::jwt_secret_from_seeding`].
     ///
-    /// Same rationale as [`Self::block_settings_handle`]: the browser/OPFS
-    /// build only learns `WAFER_RUN__AUTH__JWT_SECRET` after `init_block(admin)`
-    /// seeds it, so it grabs this handle before `build()` and writes the real
-    /// value through it once seeding runs. The router holds the same
-    /// `Arc<RwLock<String>>` and reads it per request, so verification always
-    /// uses the current secret — matching the crypto service, which is rotated
-    /// the same way in the same boot hook. Builds that have the secret in
-    /// config up-front never need to touch this.
-    pub fn jwt_secret_handle(&self) -> Arc<std::sync::RwLock<String>> {
-        self.jwt_secret.clone()
+    /// The crypto service signs with the same secret, and both config
+    /// surfaces publish it ([`RuntimeConfig`]) for the code that reads it
+    /// from a request's context ([`JwtSecret::from_ctx`]).
+    pub fn jwt_secret(mut self, secret: JwtSecret) -> Self {
+        self.jwt_secret = Some(Arc::new(OnceLock::from(secret)));
+        self
+    }
+
+    /// [`Self::jwt_secret`] for a target that has no secret to give yet: in
+    /// the browser it is a row that [`boot`] seeds, after `build()`.
+    ///
+    /// The seeding hook fills the returned cell, and until it does the router
+    /// answers every request `Unavailable`. The cell belongs to this
+    /// builder's runtime and takes one value.
+    pub fn jwt_secret_from_seeding(mut self) -> (Self, Arc<OnceLock<JwtSecret>>) {
+        let cell = Arc::new(OnceLock::new());
+        self.jwt_secret = Some(Arc::clone(&cell));
+        (self, cell)
     }
 
     pub fn extra_block(mut self, name: impl Into<String>, block: Arc<dyn Block>) -> Self {

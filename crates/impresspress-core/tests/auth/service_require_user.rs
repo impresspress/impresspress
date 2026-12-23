@@ -15,12 +15,13 @@ use impresspress_core::{
         migrations,
         repo::{pats, sessions, users},
         service::{hash_token, AuthServiceImpl},
+        AUTH_BLOCK_ID, JWT_SECRET_KEY,
     },
-    test_support::{seed_user, TestContext},
+    test_support::{access_token_signed_with, seed_user, TestContext},
 };
 use sha2::{Digest, Sha256};
 use wafer_core::interfaces::auth::service::{AuthError, AuthService};
-use wafer_run::{context::Context, Message};
+use wafer_run::{context::Context, ErrorCode, Message};
 
 use crate::common::{
     auth_fixture, sign_access_token_expired, MintAccessToken, TEST_ISSUER, TEST_MASTER_SECRET,
@@ -39,7 +40,7 @@ async fn seed_user_id(ctx: &dyn Context, email: &str) -> String {
 }
 
 async fn fixture() -> (Arc<TestContext>, Arc<dyn Context>) {
-    let raw = Arc::new(auth_fixture(impresspress_core::blocks::auth::AUTH_BLOCK_ID).await);
+    let raw = Arc::new(auth_fixture(AUTH_BLOCK_ID).await);
     let ctx: Arc<dyn Context> = raw.clone();
     migrations::apply(ctx.as_ref()).await.expect("migrations");
     (raw, ctx)
@@ -453,4 +454,36 @@ async fn require_user_rejects_a_token_whose_family_has_ended() {
         .await
         .expect_err("a token whose family has ended must not authenticate");
     assert!(matches!(err, AuthError::Unauthorized), "got {err:?}");
+}
+
+/// The service checks a token with the deployment's secret, and only with one
+/// of at least 32 bytes. Without it the caller gets a general `Internal`
+/// error, whichever token is presented. What is wrong with the secret is for
+/// the log (`blocks::auth::service`'s own tests).
+#[tokio::test]
+async fn require_user_answers_a_general_error_without_a_usable_jwt_secret() {
+    for configured in [None, Some("short")] {
+        let mut ctx = auth_fixture(AUTH_BLOCK_ID).await;
+        match configured {
+            None => ctx.unset_config(JWT_SECRET_KEY),
+            Some(value) => ctx.set_config(JWT_SECRET_KEY, value),
+        }
+        migrations::apply(&ctx).await.expect("migrations");
+        let uid = seed_user_id(&ctx, "unconfigured@example.com").await;
+        let token =
+            access_token_signed_with(&ctx, configured.unwrap_or_default(), &uid, &["admin"]).await;
+
+        let err = AuthServiceImpl
+            .require_user(&ctx, &msg_with_bearer(&token))
+            .await
+            .expect_err("no token is checked without a usable secret");
+        let AuthError::Backend(err) = err else {
+            panic!("{configured:?}: expected the configuration error, got {err:?}");
+        };
+        assert_eq!(err.code, ErrorCode::Internal, "{configured:?}: {err:?}");
+        assert_eq!(
+            err.message, "Authentication is unavailable",
+            "{configured:?}"
+        );
+    }
 }

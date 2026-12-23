@@ -5,7 +5,7 @@
 //! the CLI sends and how it reads the answers — Cloudflare's "no such
 //! Worker" error included — without a Cloudflare account. Then the whole
 //! first-create sequence runs through that same script: plan, create,
-//! secrets.
+//! secrets. A configuration the CLI refuses stops it before any of that.
 
 #![cfg(unix)]
 
@@ -22,6 +22,9 @@ use impresspress::cli::helpers::cloudflare::{
     },
     wrangler::{CloudflareConfig, D1Config, PasswordHasherConfig, R2Config},
 };
+
+/// The shortest token secret there is: 32 bytes.
+const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
 /// How wrangler 4 prints Cloudflare's answer for a Worker the account does
 /// not have (its `renderError`: message, then `[code: N]`).
@@ -205,6 +208,122 @@ fn a_first_deploy_creates_the_worker_and_the_next_one_needs_its_token() {
         calls(tmp.path()).split_off(5),
         [status.clone(), list.clone(), status, list],
         "a Worker that holds both secrets is given neither again"
+    );
+}
+
+/// Run the CLI's binary in a project that has been built and has these wrangler
+/// overrides, with `exports` in its environment. Returns whether it succeeded,
+/// what it said on stderr, and the commands it ran: the only `wrangler` and
+/// `cargo` it finds are the stand-in.
+fn run_cli(
+    overrides: &str,
+    arguments: &[&str],
+    exports: &[(&str, &str)],
+) -> (bool, String, Vec<String>) {
+    let project = tempfile::tempdir().unwrap();
+    let built = project.path().join("target/impresspress-cloudflare");
+    fs::create_dir_all(&built).unwrap();
+    for (file, text) in [
+        (
+            project.path().join("Cargo.toml"),
+            "[package]\nname = \"site\"\nversion = \"0.0.0\"\n",
+        ),
+        (
+            project.path().join("impresspress.toml"),
+            r#"[cloudflare]
+account_id = "acct"
+worker_name = "site"
+compatibility_date = "2026-05-01"
+wrangler_overrides_path = "wrangler.overrides.toml"
+
+[cloudflare.d1]
+binding = "DB"
+database_name = "site-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[cloudflare.r2]
+binding = "STORAGE"
+bucket_name = "site-assets"
+"#,
+        ),
+        (project.path().join("wrangler.overrides.toml"), overrides),
+        (built.join("wrangler.toml"), "name = \"site\"\n"),
+    ] {
+        fs::write(file, text).unwrap();
+    }
+    let programs = tempfile::tempdir().unwrap();
+    let stand_in = fake_wrangler(programs.path(), "exists");
+    fs::copy(&stand_in, programs.path().join("cargo")).unwrap();
+
+    let ran = std::process::Command::new(env!("CARGO_BIN_EXE_impresspress"))
+        .args(arguments)
+        .current_dir(project.path())
+        .env_clear()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", programs.path().display()),
+        )
+        .envs(exports.iter().copied())
+        .output()
+        .unwrap();
+    (
+        ran.status.success(),
+        String::from_utf8_lossy(&ran.stderr).into_owned(),
+        calls(programs.path()),
+    )
+}
+
+/// A secret that the wrangler overrides set under `[vars]` stops `deploy` and
+/// `serve` before they run anything: nothing is asked of the account or set on
+/// it, and nothing is built.
+#[test]
+fn a_secret_in_the_vars_stops_deploy_and_serve_before_they_run_anything() {
+    for name in ["WAFER_RUN__AUTH__JWT_SECRET", "IMPRESSPRESS_DEPLOY_TOKEN"] {
+        for command in ["deploy", "serve"] {
+            let (ok, said, commands) = run_cli(
+                &format!("[vars]\n{name} = \"{SECRET}\"\n"),
+                &[command, "--target", "cloudflare"],
+                &[],
+            );
+            assert!(!ok, "{command}: {said}");
+            assert_eq!(commands, [] as [&str; 0], "{command}: {said}");
+            assert!(
+                said.contains(&format!("{name} is set under [vars]")),
+                "{command}: {said}"
+            );
+            assert!(!said.contains(SECRET), "{command} echoed it: {said}");
+        }
+    }
+}
+
+/// An exported token secret is measured before `deploy` or `deploy secret`
+/// asks the account anything or sets anything on it. One of 32 bytes is what
+/// `deploy secret` sets.
+#[test]
+fn a_short_exported_token_secret_stops_both_deploy_commands_before_they_run_anything() {
+    const KEY: &str = "WAFER_RUN__AUTH__JWT_SECRET";
+    let deploy = ["deploy", "--target", "cloudflare"];
+    let deploy_secret = ["deploy", "--target", "cloudflare", "secret"];
+
+    let short = &SECRET[1..];
+    for command in [&deploy[..], &deploy_secret[..]] {
+        let (ok, said, commands) = run_cli("", command, &[(KEY, short)]);
+        assert!(!ok, "{command:?}: {said}");
+        assert_eq!(commands, [] as [&str; 0], "{command:?}: {said}");
+        assert!(
+            said.contains(&format!("{KEY} is missing or too short (31 bytes")),
+            "{command:?}: {said}"
+        );
+        assert!(!said.contains(short), "{command:?} echoed it: {said}");
+    }
+
+    let (ok, said, commands) = run_cli("", &deploy_secret, &[(KEY, SECRET)]);
+    assert!(ok, "{said}");
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert!(
+        commands[1].starts_with(&format!("secret put {KEY} "))
+            && commands[1].ends_with(&format!(" <- {SECRET}")),
+        "{commands:?}"
     );
 }
 

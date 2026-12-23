@@ -30,6 +30,9 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
+use impresspress_core::{
+    blocks::auth::JWT_SECRET_KEY, config_vars::DEPLOY_TOKEN_KEY, crypto::JwtSecret,
+};
 
 use super::wrangler::CloudflareConfig;
 
@@ -299,7 +302,7 @@ pub fn plan_main_worker(
     secrets: &[WorkerSecret],
     deploy_token: Option<String>,
 ) -> Result<MainWorkerPlan> {
-    let token_key = impresspress_core::config_vars::DEPLOY_TOKEN_KEY;
+    let token_key = DEPLOY_TOKEN_KEY;
     if !commands.worker_exists(placeholder_config)? {
         return Ok(MainWorkerPlan::Create);
     }
@@ -339,24 +342,36 @@ pub struct WorkerSecret {
 /// and the auth JWT secret — each from the same-named environment variable
 /// when `from_env` has a non-empty one, otherwise minted from 32 bytes of
 /// `random`.
+///
+/// An exported JWT secret that no Worker can use ([`JwtSecret::new`]) is an
+/// error. `impresspress deploy` and `impresspress deploy secret` resolve the
+/// secrets first, so it stops them before they ask the account anything.
 pub fn resolve_worker_secrets(
     from_env: impl Fn(&str) -> Option<String>,
     mut random: impl FnMut() -> Result<[u8; 32]>,
 ) -> Result<Vec<WorkerSecret>> {
-    [
-        impresspress_core::config_vars::DEPLOY_TOKEN_KEY,
-        impresspress_core::blocks::auth::JWT_SECRET_KEY,
-    ]
-    .into_iter()
-    .map(|name| {
-        let (value, generated) = super::deploy::resolve_secret(from_env(name), &random()?);
-        Ok(WorkerSecret {
-            name,
-            value,
-            generated,
+    [DEPLOY_TOKEN_KEY, JWT_SECRET_KEY]
+        .into_iter()
+        .map(|name| {
+            let (value, generated) = super::deploy::resolve_secret(from_env(name), &random()?);
+            if name == JWT_SECRET_KEY {
+                // A minted one has 64 characters: only an exported one can fail.
+                if let Err(unusable) = JwtSecret::new(value.clone()) {
+                    bail!(
+                        "{unusable}. It comes from the environment. Unset it, and `impresspress \
+                         deploy` makes one for a Worker that has none (`impresspress deploy \
+                         secret` always sets a new one, which signs everyone out), or export a \
+                         longer one."
+                    );
+                }
+            }
+            Ok(WorkerSecret {
+                name,
+                value,
+                generated,
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 /// Put `secrets` on `config`'s Worker, in order, reporting each as soon as
@@ -383,7 +398,7 @@ fn report_worker_secret(secret: &WorkerSecret) {
         return;
     }
     println!("-> generated and set worker secret {name}");
-    if name == impresspress_core::config_vars::DEPLOY_TOKEN_KEY {
+    if name == DEPLOY_TOKEN_KEY {
         println!(
             "   IMPORTANT: export this for future `impresspress deploy` runs:\n     \
              export {name}={}\n   \
@@ -408,7 +423,7 @@ pub fn create_main_worker(
     worker_name: &str,
     secrets: &[WorkerSecret],
 ) -> Result<String> {
-    let token_key = impresspress_core::config_vars::DEPLOY_TOKEN_KEY;
+    let token_key = DEPLOY_TOKEN_KEY;
     let deploy_token = secrets
         .iter()
         .find(|secret| secret.name == token_key)
@@ -742,5 +757,42 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// An exported token secret is one the Worker can use, or an error that
+    /// says where it comes from and what each command does without it. The
+    /// value is never repeated.
+    #[test]
+    fn an_exported_token_secret_needs_32_bytes() {
+        const SECRET: &str = "0123456789abcdef0123456789abcdef";
+        let resolve = |exported: &'static str| {
+            resolve_worker_secrets(
+                move |name| (name == JWT).then(|| exported.to_string()),
+                || Ok([0xab; 32]),
+            )
+        };
+
+        assert_eq!(
+            resolve(SECRET).unwrap()[1],
+            WorkerSecret {
+                name: JWT,
+                value: SECRET.into(),
+                generated: false,
+            }
+        );
+
+        let short = &SECRET[1..];
+        let err = resolve(short).unwrap_err().to_string();
+        for expected in [
+            JWT,
+            "31 bytes, need at least 32",
+            "comes from the environment",
+            "Unset it",
+            "`impresspress deploy` makes one for a Worker that has none",
+            "`impresspress deploy secret` always sets a new one",
+        ] {
+            assert!(err.contains(expected), "no {expected:?} in: {err}");
+        }
+        assert!(!err.contains(short), "the error echoed the value: {err}");
     }
 }

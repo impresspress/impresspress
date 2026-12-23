@@ -7,14 +7,87 @@
 //! the native runtime, impresspress-cloudflare, and impresspress-browser. Call them
 //! directly; this module no longer mirrors them.
 //!
-//! What remains here is genuinely impresspress-specific policy: verifying an
+//! What remains here is genuinely impresspress-specific policy: the token
+//! secret as a checked value ([`JwtSecret`]), and verifying an
 //! access token and extracting auth meta from a `Bearer` token in the HTTP
 //! pipeline — issuer check (SEC-038), login-family liveness (SEC-02),
 //! `auth_version` (P2c), role mapping, and derived-key-only verification
 //! (per-block HKDF from the auth-ui block id; the master-secret fallback was
 //! removed — F40).
 
-use wafer_block_crypto::primitives::{self, JwtExpPolicy};
+use wafer_block_crypto::primitives::{self, JwtExpPolicy, MIN_JWT_SECRET_LEN};
+
+use crate::blocks::auth::JWT_SECRET_KEY;
+
+// ---------------------------------------------------------------------------
+// The token secret
+// ---------------------------------------------------------------------------
+
+/// The deployment's token secret (`WAFER_RUN__AUTH__JWT_SECRET`), checked: a
+/// value of this type has at least [`MIN_JWT_SECRET_LEN`] bytes.
+///
+/// Every key that signs or checks a token is derived from it, so code that
+/// derives one works with a `JwtSecret` and has no missing or short case of
+/// its own. The value is made where a target reads its configuration: by the
+/// native server, by the Worker's environment, and by the browser's seeding
+/// hook. Code that has only a request's context reads it with
+/// [`Self::from_ctx`]. The library `impresspress-native` does not depend on
+/// this crate and gets the text from the server ([`Self::expose`]).
+///
+/// `Debug` does not print the value.
+#[derive(Clone)]
+pub struct JwtSecret(String);
+
+impl JwtSecret {
+    /// `secret`, when it has at least [`MIN_JWT_SECRET_LEN`] bytes.
+    pub fn new(secret: String) -> Result<Self, JwtSecretError> {
+        if secret.len() < MIN_JWT_SECRET_LEN {
+            return Err(JwtSecretError { len: secret.len() });
+        }
+        Ok(Self(secret))
+    }
+
+    /// [`Self::new`] on what a configuration holds for the key, which may be
+    /// nothing.
+    pub fn from_config_value(value: Option<&str>) -> Result<Self, JwtSecretError> {
+        match value {
+            Some(secret) => Self::new(secret.to_string()),
+            None => Err(JwtSecretError { len: 0 }),
+        }
+    }
+
+    /// The secret on the synchronous config surface of `ctx`. A runtime that
+    /// does not publish a usable one there is misconfigured: the error is
+    /// `Internal`, with [`JwtSecretError`]'s text. That text is for the log;
+    /// a caller answers its own general error.
+    pub fn from_ctx(ctx: &dyn wafer_run::context::Context) -> Result<Self, wafer_run::WaferError> {
+        Self::from_config_value(ctx.config_get(JWT_SECRET_KEY))
+            .map_err(|e| wafer_run::WaferError::new(wafer_run::ErrorCode::Internal, e.to_string()))
+    }
+
+    /// The secret's text, for the crypto services and the key derivations.
+    /// Never for a log line or an answer.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for JwtSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JwtSecret(..)")
+    }
+}
+
+/// Why a value is not a [`JwtSecret`]. The text names the key and the value's
+/// length, never the value, so it can be logged and shown to an operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{JWT_SECRET_KEY} is missing or too short ({len} bytes, need at least {MIN_JWT_SECRET_LEN})"
+)]
+pub struct JwtSecretError {
+    /// The value's length in bytes; 0 when there is none.
+    len: usize,
+}
 
 // ---------------------------------------------------------------------------
 // Auth meta extraction
@@ -145,7 +218,7 @@ pub struct AccessClaims {
 pub async fn verify_access_token(
     ctx: &dyn wafer_run::context::Context,
     token: &str,
-    jwt_secret: &str,
+    jwt_secret: &JwtSecret,
     expected_iss: &str,
 ) -> Result<Option<AccessClaims>, wafer_run::WaferError> {
     // Session tokens (access + refresh) are minted by the `impresspress/auth-ui`
@@ -155,7 +228,7 @@ pub async fn verify_access_token(
     // through `sign_for(caller_id, ...)`. So the verify key is HKDF-derived
     // from `AUTH_UI_BLOCK_ID`, not `AUTH_BLOCK_ID`.
     let derived_secret = primitives::derive_block_key(
-        jwt_secret.as_bytes(),
+        jwt_secret.expose().as_bytes(),
         crate::blocks::auth_ui::AUTH_UI_BLOCK_ID,
     );
     let Ok(claims) =
@@ -250,7 +323,7 @@ pub async fn verify_access_token(
 pub async fn extract_auth_meta(
     ctx: &dyn wafer_run::context::Context,
     auth_header: &str,
-    jwt_secret: &str,
+    jwt_secret: &JwtSecret,
     expected_iss: &str,
     msg: &mut wafer_run::Message,
 ) -> Result<(), wafer_run::WaferError> {
@@ -286,6 +359,72 @@ mod tests {
     use std::{collections::BTreeMap, time::Duration};
 
     use super::*;
+    use crate::test_support::{test_jwt_secret, TestContext};
+
+    // -- JwtSecret ---------------------------------------------------------
+
+    /// 32 bytes is the least a secret may have, counted in bytes and not in
+    /// characters. The refusal gives the length and never the value.
+    #[test]
+    fn jwt_secret_has_at_least_32_bytes() {
+        let short = "0123456789012345678901234567890";
+        assert_eq!(short.len(), 31);
+        let refused = JwtSecret::new(short.to_string()).expect_err("31 bytes are refused");
+        assert_eq!(
+            refused.to_string(),
+            "WAFER_RUN__AUTH__JWT_SECRET is missing or too short (31 bytes, need at least 32)"
+        );
+
+        let exact = "01234567890123456789012345678901";
+        assert_eq!(exact.len(), 32);
+        let secret = JwtSecret::new(exact.to_string()).expect("32 bytes are accepted");
+        assert_eq!(secret.expose(), exact);
+        assert!(JwtSecret::new("é".repeat(16)).is_ok(), "32 bytes");
+    }
+
+    /// A key the configuration does not hold is refused like an empty value.
+    #[test]
+    fn jwt_secret_from_a_config_value_refuses_a_missing_one() {
+        for value in [None, Some("")] {
+            let refused = JwtSecret::from_config_value(value).expect_err("no secret");
+            assert_eq!(
+                refused.to_string(),
+                "WAFER_RUN__AUTH__JWT_SECRET is missing or too short (0 bytes, need at least 32)",
+                "{value:?}"
+            );
+        }
+        let configured = "a-configured-secret-of-more-than-32-bytes";
+        assert_eq!(
+            JwtSecret::from_config_value(Some(configured))
+                .expect("long enough")
+                .expose(),
+            configured
+        );
+    }
+
+    #[test]
+    fn jwt_secret_debug_does_not_print_the_value() {
+        assert_eq!(format!("{:?}", test_jwt_secret()), "JwtSecret(..)");
+    }
+
+    /// Code with only a request's context gets the configured secret, or an
+    /// `Internal` error with the refusal's text.
+    #[tokio::test]
+    async fn jwt_secret_from_ctx_reads_the_config_surface() {
+        let mut ctx = TestContext::new().await;
+        assert_eq!(
+            JwtSecret::from_ctx(&ctx).expect("configured").expose(),
+            crate::test_support::TEST_JWT_SECRET
+        );
+
+        ctx.unset_config(JWT_SECRET_KEY);
+        let err = JwtSecret::from_ctx(&ctx).expect_err("not configured");
+        assert_eq!(err.code, wafer_run::ErrorCode::Internal);
+        assert_eq!(
+            err.message,
+            "WAFER_RUN__AUTH__JWT_SECRET is missing or too short (0 bytes, need at least 32)"
+        );
+    }
 
     // -- Consumer-side pinning tests --------------------------------------
     //
@@ -366,7 +505,7 @@ mod tests {
 
     async fn sign_access_jwt(
         ctx: &crate::test_support::TestContext,
-        secret: &str,
+        secret: &JwtSecret,
         sub: &str,
         ttl_secs: u64,
     ) -> String {
@@ -380,7 +519,7 @@ mod tests {
         // accepts now. `secret` is the master; derive the same key the verifier
         // will use.
         let derived = primitives::derive_block_key(
-            secret.as_bytes(),
+            secret.expose().as_bytes(),
             crate::blocks::auth_ui::AUTH_UI_BLOCK_ID,
         );
         primitives::jwt_sign(claims, Duration::from_secs(ttl_secs), derived.as_bytes())
@@ -396,7 +535,7 @@ mod tests {
         let ctx = crate::test_support::TestContext::with_auth()
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        let secret = "test-secret";
+        let secret = &test_jwt_secret();
         let token = sign_access_jwt(&ctx, secret, "user-a", 3600).await;
         let claims = verify_access_token(&ctx, &token, secret, "")
             .await
@@ -413,7 +552,7 @@ mod tests {
         let ctx = crate::test_support::TestContext::with_auth()
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        let secret = "test-secret";
+        let secret = &test_jwt_secret();
         let token = sign_access_jwt_with(&ctx, secret, |claims| {
             claims.insert("sub".to_string(), serde_json::json!("user-a"));
             claims.insert("auth_method".to_string(), serde_json::json!("oauth.github"));
@@ -438,9 +577,9 @@ mod tests {
         let ctx = crate::test_support::TestContext::with_auth()
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        let master = "test-secret";
+        let master = &test_jwt_secret();
         let derived = primitives::derive_block_key(
-            master.as_bytes(),
+            master.expose().as_bytes(),
             crate::blocks::auth_ui::AUTH_UI_BLOCK_ID,
         );
         let mut claims = BTreeMap::new();
@@ -459,7 +598,7 @@ mod tests {
         let ctx = crate::test_support::TestContext::with_auth()
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        let secret = "test-secret";
+        let secret = &test_jwt_secret();
         let token = sign_access_jwt_with(&ctx, secret, |claims| {
             claims.insert("sub".to_string(), serde_json::json!("user-a"));
             claims.insert("iss".to_string(), serde_json::json!("https://elsewhere"));
@@ -476,7 +615,7 @@ mod tests {
         let ctx = crate::test_support::TestContext::with_auth()
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        let secret = "test-secret";
+        let secret = &test_jwt_secret();
         let user = crate::test_support::seed_user("stale@example.com")
             .display_name("Stale")
             .insert(&ctx.fixture())
@@ -509,7 +648,7 @@ mod tests {
         let ctx = crate::test_support::TestContext::with_auth()
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        let secret = "test-secret";
+        let secret = &test_jwt_secret();
         let token = sign_access_jwt_with(&ctx, secret, |claims| {
             claims.insert("sub".to_string(), serde_json::json!("user-a"));
             claims.insert("family".to_string(), serde_json::json!("fam-42"));
@@ -536,9 +675,9 @@ mod tests {
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
         ctx.seed_auth_user("user-a").await;
-        let secret = "test-secret";
+        let secret = &test_jwt_secret();
         let derived = primitives::derive_block_key(
-            secret.as_bytes(),
+            secret.expose().as_bytes(),
             crate::blocks::auth_ui::AUTH_UI_BLOCK_ID,
         );
         let mut claims = BTreeMap::new();
@@ -562,7 +701,7 @@ mod tests {
         let ctx = crate::test_support::TestContext::with_auth()
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        let secret = "test-secret";
+        let secret = &test_jwt_secret();
         let token = sign_access_jwt_with(&ctx, secret, |claims| {
             claims.insert("sub".to_string(), serde_json::json!("user-a"));
             claims.insert("family".to_string(), serde_json::json!("fam-ended"));
@@ -589,7 +728,7 @@ mod tests {
         let ctx = crate::test_support::TestContext::with_auth()
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        let secret = "test-secret";
+        let secret = &test_jwt_secret();
         sign_access_jwt_with(&ctx, secret, |claims| {
             claims.insert("sub".to_string(), serde_json::json!("user-a"));
             claims.insert("family".to_string(), serde_json::json!("fam-of-a"));
@@ -597,7 +736,7 @@ mod tests {
         .await;
         ctx.seed_auth_user("user-b").await;
         let derived = primitives::derive_block_key(
-            secret.as_bytes(),
+            secret.expose().as_bytes(),
             crate::blocks::auth_ui::AUTH_UI_BLOCK_ID,
         );
         let mut claims = BTreeMap::new();
@@ -617,7 +756,7 @@ mod tests {
     /// case needs, a `family` of its own included.
     async fn sign_access_jwt_with(
         ctx: &crate::test_support::TestContext,
-        secret: &str,
+        secret: &JwtSecret,
         fill: impl FnOnce(&mut BTreeMap<String, serde_json::Value>),
     ) -> String {
         let mut claims = BTreeMap::new();
@@ -637,7 +776,7 @@ mod tests {
             .to_string();
         sign_in_family(ctx, &sub, &family).await;
         let derived = primitives::derive_block_key(
-            secret.as_bytes(),
+            secret.expose().as_bytes(),
             crate::blocks::auth_ui::AUTH_UI_BLOCK_ID,
         );
         primitives::jwt_sign(claims, Duration::from_secs(3600), derived.as_bytes())
@@ -650,9 +789,9 @@ mod tests {
         let ctx = crate::test_support::TestContext::with_auth()
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        let master = "test-secret";
+        let master = &test_jwt_secret();
         let derived = primitives::derive_block_key(
-            master.as_bytes(),
+            master.expose().as_bytes(),
             crate::blocks::auth_ui::AUTH_UI_BLOCK_ID,
         );
         let mut claims = BTreeMap::new();
@@ -676,9 +815,9 @@ mod tests {
         let ctx = crate::test_support::TestContext::with_auth()
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        let master = "test-secret";
+        let master = &test_jwt_secret();
         let derived = primitives::derive_block_key(
-            master.as_bytes(),
+            master.expose().as_bytes(),
             crate::blocks::auth_ui::AUTH_UI_BLOCK_ID,
         );
         let mut claims = BTreeMap::new();
@@ -701,12 +840,16 @@ mod tests {
         let ctx = crate::test_support::TestContext::with_auth()
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        let master = "test-secret";
+        let master = &test_jwt_secret();
         let mut claims = BTreeMap::new();
         claims.insert("sub".to_string(), serde_json::json!("user-a"));
         claims.insert("type".to_string(), serde_json::json!("access"));
-        let token =
-            primitives::jwt_sign(claims, Duration::from_secs(3600), master.as_bytes()).unwrap();
+        let token = primitives::jwt_sign(
+            claims,
+            Duration::from_secs(3600),
+            master.expose().as_bytes(),
+        )
+        .unwrap();
 
         let mut msg = Message::new("http.request");
         extract_auth_meta(&ctx, &format!("Bearer {token}"), master, "", &mut msg)
@@ -721,7 +864,7 @@ mod tests {
         let ctx = crate::test_support::TestContext::with_auth()
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        let secret = "test-secret";
+        let secret = &test_jwt_secret();
         let token = sign_access_jwt(&ctx, secret, "user-a", 3600).await;
         let mut msg = Message::new("http.request");
         extract_auth_meta(&ctx, &format!("Bearer {token}"), secret, "", &mut msg)
@@ -744,9 +887,9 @@ mod tests {
         let ctx = crate::test_support::TestContext::with_auth()
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        let master = "test-master-secret";
+        let master = &test_jwt_secret();
         let derived = primitives::derive_block_key(
-            master.as_bytes(),
+            master.expose().as_bytes(),
             crate::blocks::auth_ui::AUTH_UI_BLOCK_ID,
         );
 
@@ -777,7 +920,7 @@ mod tests {
     /// so tests can mint a token "as of" a specific version.
     async fn sign_access_jwt_with_version(
         ctx: &crate::test_support::TestContext,
-        secret: &str,
+        secret: &JwtSecret,
         sub: &str,
         auth_version: i64,
         ttl_secs: u64,
@@ -793,7 +936,7 @@ mod tests {
             serde_json::json!(auth_version),
         );
         let derived = primitives::derive_block_key(
-            secret.as_bytes(),
+            secret.expose().as_bytes(),
             crate::blocks::auth_ui::AUTH_UI_BLOCK_ID,
         );
         primitives::jwt_sign(claims, Duration::from_secs(ttl_secs), derived.as_bytes())
@@ -815,7 +958,7 @@ mod tests {
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
         let uid = seed_user(&ctx).await;
-        let secret = "test-secret";
+        let secret = &test_jwt_secret();
 
         // Minted "before" any bump — embeds the user's then-current
         // auth_version (0).
@@ -855,7 +998,7 @@ mod tests {
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
         let uid = seed_user(&ctx).await;
-        let secret = "test-secret";
+        let secret = &test_jwt_secret();
 
         crate::blocks::auth::bump_auth_version(&ctx.fixture(), &uid)
             .await
@@ -885,7 +1028,7 @@ mod tests {
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
         let uid = seed_user(&ctx).await;
-        let secret = "test-secret";
+        let secret = &test_jwt_secret();
 
         let token = sign_access_jwt(&ctx, secret, &uid, 3600).await;
         let mut msg = Message::new("http.request");
@@ -913,7 +1056,7 @@ mod tests {
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
         let uid = seed_user(&ctx).await;
-        let secret = "test-secret";
+        let secret = &test_jwt_secret();
         let token = sign_access_jwt_with_version(&ctx, secret, &uid, 0, 3600).await;
 
         // Same underlying in-memory DB (shallow `Clone`), but every call

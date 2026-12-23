@@ -420,7 +420,7 @@ async fn bootstrap_admin_insert_denial_is_403_not_500() {
     let msg = from_client(anon_msg("create", "/b/auth/api/bootstrap"));
     let form = format!(
         "token={raw}&email=admin@example.com&password={PASSWORD}&csrf_token={}",
-        crate::csrf::token(&ctx, &msg)
+        crate::csrf::token(&ctx, &msg).expect("the fixture has a token secret")
     );
     let ctx = BatchDenied {
         inner: ctx,

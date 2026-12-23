@@ -2590,7 +2590,7 @@ mod security_regression_tests {
         let form = format!(
             "token={token}&email={email}&password={FIXTURE_PASSWORD}&{}={}",
             crate::csrf::FIELD_NAME,
-            crate::csrf::token(&ctx, &msg)
+            crate::csrf::token(&ctx, &msg).expect("the fixture has a token secret")
         );
         let status = crate::test_support::output_status(
             crate::blocks::auth_ui::api::bootstrap::handle(

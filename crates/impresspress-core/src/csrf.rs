@@ -53,9 +53,9 @@
 
 use maud::{html, Markup};
 use wafer_block_crypto::primitives;
-use wafer_run::{context::Context, Message, OutputStream};
+use wafer_run::{context::Context, Message, OutputStream, WaferError};
 
-use crate::blocks::auth::repo::oauth_pkce::ConsumedPkceState;
+use crate::{blocks::auth::repo::oauth_pkce::ConsumedPkceState, crypto::JwtSecret};
 
 /// KDF context label for the CSRF signing key (see [`primitives::derive_block_key`]).
 /// Keeps the CSRF key cryptographically independent from the JWT verify key
@@ -301,14 +301,15 @@ fn normalize_authority(host_header: &str) -> Option<String> {
 /// survives restarts and multi-isolate deployments; rotating the master
 /// secret invalidates every outstanding token exactly like it invalidates
 /// every JWT.
-pub fn token(ctx: &dyn Context, msg: &Message) -> String {
-    let secret = ctx
-        .config_get(crate::blocks::auth::JWT_SECRET_KEY)
-        .unwrap_or("");
-    let key = primitives::derive_block_key(secret.as_bytes(), CSRF_KEY_LABEL);
+///
+/// `Err` when the runtime has no usable secret ([`JwtSecret::from_ctx`]):
+/// there is no token to compute then, and the caller answers a 500.
+pub fn token(ctx: &dyn Context, msg: &Message) -> Result<String, WaferError> {
+    let secret = JwtSecret::from_ctx(ctx)?;
+    let key = primitives::derive_block_key(secret.expose().as_bytes(), CSRF_KEY_LABEL);
     let subject = subject_for(msg);
     let mac = primitives::hmac_sha256(key.as_bytes(), subject.as_bytes());
-    crate::util::hex_encode(&mac)
+    Ok(crate::util::hex_encode(&mac))
 }
 
 fn subject_for(msg: &Message) -> &str {
@@ -322,22 +323,28 @@ fn subject_for(msg: &Message) -> &str {
 
 /// Hidden `<input>` carrying the current [`token`] value. Embed inside any
 /// plain SSR `<form>` this module protects; the corresponding POST handler
-/// validates it with [`verify`].
-pub fn hidden_field(ctx: &dyn Context, msg: &Message) -> Markup {
-    let value = token(ctx, msg);
-    html! { input type="hidden" name=(FIELD_NAME) value=(value); }
+/// validates it with [`verify`]. `Err` as [`token`].
+pub fn hidden_field(ctx: &dyn Context, msg: &Message) -> Result<Markup, WaferError> {
+    let value = token(ctx, msg)?;
+    Ok(html! { input type="hidden" name=(FIELD_NAME) value=(value); })
 }
 
 /// Validate a submitted token against the expected value for this request's
 /// identity. Constant-time compare — a timing side-channel would let an
 /// attacker recover the expected token byte-by-byte, defeating the whole
 /// point of the check.
-pub fn verify(ctx: &dyn Context, msg: &Message, submitted: &str) -> bool {
+///
+/// A form without a token is `Ok(false)`; a token that cannot be checked is
+/// `Err`, as [`token`], and is not a verdict on the form.
+pub fn verify(ctx: &dyn Context, msg: &Message, submitted: &str) -> Result<bool, WaferError> {
     if submitted.is_empty() {
-        return false;
+        return Ok(false);
     }
-    let expected = token(ctx, msg);
-    primitives::constant_time_eq(expected.as_bytes(), submitted.as_bytes())
+    let expected = token(ctx, msg)?;
+    Ok(primitives::constant_time_eq(
+        expected.as_bytes(),
+        submitted.as_bytes(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -549,49 +556,66 @@ mod tests {
 
     #[tokio::test]
     async fn token_roundtrips_for_authenticated_user() {
-        let mut ctx = TestContext::new().await;
-        ctx.set_config(crate::blocks::auth::JWT_SECRET_KEY, "test-master-secret");
+        let ctx = TestContext::new().await;
         let msg = auth_msg("create", "/b/userportal/update-profile", "user-1");
 
-        let tok = token(&ctx, &msg);
+        let tok = token(&ctx, &msg).unwrap();
         assert!(!tok.is_empty());
-        assert!(verify(&ctx, &msg, &tok));
+        assert!(verify(&ctx, &msg, &tok).unwrap());
     }
 
     #[tokio::test]
     async fn token_differs_per_user() {
-        let mut ctx = TestContext::new().await;
-        ctx.set_config(crate::blocks::auth::JWT_SECRET_KEY, "test-master-secret");
+        let ctx = TestContext::new().await;
         let msg_a = auth_msg("create", "/x", "user-a");
         let msg_b = auth_msg("create", "/x", "user-b");
-        assert_ne!(token(&ctx, &msg_a), token(&ctx, &msg_b));
+        assert_ne!(token(&ctx, &msg_a).unwrap(), token(&ctx, &msg_b).unwrap());
     }
 
     #[tokio::test]
     async fn anonymous_subject_produces_a_stable_token() {
-        let mut ctx = TestContext::new().await;
-        ctx.set_config(crate::blocks::auth::JWT_SECRET_KEY, "test-master-secret");
+        let ctx = TestContext::new().await;
         let msg1 = anon_msg("create", "/b/auth/api/bootstrap");
         let msg2 = anon_msg("create", "/b/auth/api/bootstrap");
-        assert_eq!(token(&ctx, &msg1), token(&ctx, &msg2));
+        assert_eq!(token(&ctx, &msg1).unwrap(), token(&ctx, &msg2).unwrap());
     }
 
     #[tokio::test]
     async fn verify_rejects_empty_or_wrong_token() {
-        let mut ctx = TestContext::new().await;
-        ctx.set_config(crate::blocks::auth::JWT_SECRET_KEY, "test-master-secret");
+        let ctx = TestContext::new().await;
         let msg = auth_msg("create", "/b/userportal/update-profile", "user-1");
-        assert!(!verify(&ctx, &msg, ""));
-        assert!(!verify(&ctx, &msg, "not-the-right-token"));
+        assert!(!verify(&ctx, &msg, "").unwrap());
+        assert!(!verify(&ctx, &msg, "not-the-right-token").unwrap());
+    }
+
+    /// The token is computed with the deployment's token secret, so a runtime
+    /// without one has no token to give out and none to compare with.
+    #[tokio::test]
+    async fn no_token_is_made_or_checked_without_a_jwt_secret() {
+        let mut ctx = TestContext::new().await;
+        ctx.unset_config(crate::blocks::auth::JWT_SECRET_KEY);
+        let msg = auth_msg("create", "/b/userportal/update-profile", "user-1");
+
+        for err in [
+            token(&ctx, &msg).expect_err("no token"),
+            hidden_field(&ctx, &msg).expect_err("no field"),
+            verify(&ctx, &msg, "some-token").expect_err("no verdict"),
+        ] {
+            assert_eq!(err.code, wafer_run::ErrorCode::Internal);
+            assert!(
+                err.message.contains(crate::blocks::auth::JWT_SECRET_KEY),
+                "{}",
+                err.message
+            );
+        }
     }
 
     #[tokio::test]
     async fn hidden_field_embeds_the_current_token() {
-        let mut ctx = TestContext::new().await;
-        ctx.set_config(crate::blocks::auth::JWT_SECRET_KEY, "test-master-secret");
+        let ctx = TestContext::new().await;
         let msg = auth_msg("retrieve", "/b/userportal/profile", "user-1");
-        let rendered = hidden_field(&ctx, &msg).into_string();
+        let rendered = hidden_field(&ctx, &msg).unwrap().into_string();
         assert!(rendered.contains(&format!(r#"name="{FIELD_NAME}""#)));
-        assert!(rendered.contains(&token(&ctx, &msg)));
+        assert!(rendered.contains(&token(&ctx, &msg).unwrap()));
     }
 }

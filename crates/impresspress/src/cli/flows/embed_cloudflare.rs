@@ -1,9 +1,10 @@
 //! Embed × Cloudflare flow: cross-compile a consumer crate to wasm32,
 //! generate wrangler.toml + stage assets, optionally deploy via wrangler.
 
-use std::path::Path;
+use std::{ffi::OsStr, path::Path};
 
 use anyhow::{bail, Result};
+use impresspress_core::{blocks::auth::JWT_SECRET_KEY, config_vars::DEPLOY_TOKEN_KEY};
 
 use crate::cli::helpers::{
     cloudflare::{
@@ -120,6 +121,14 @@ pub async fn serve(repo_root: &Path, release: bool, port: Option<u16>) -> Result
     build(repo_root, release).await?;
 
     let out_dir = repo_root.join("target/impresspress-cloudflare");
+    run_wrangler_dev(OsStr::new("wrangler"), &out_dir, port.unwrap_or(8787)).await
+}
+
+/// Run `wrangler dev` over the configs [`build`] wrote to `out_dir`, prepare
+/// the local database, and wait until it ends. The local Worker's deploy token
+/// and token secret are new for each run, given with a `--var` each. `program`
+/// is `wrangler`, or a stand-in for it in a test.
+async fn run_wrangler_dev(program: &OsStr, out_dir: &Path, local_port: u16) -> Result<()> {
     let wrangler_toml = out_dir.join("wrangler.toml");
     let hasher_toml = out_dir.join(wrangler::PASSWORD_HASHER_CONFIG_FILE);
 
@@ -127,13 +136,17 @@ pub async fn serve(repo_root: &Path, release: bool, port: Option<u16>) -> Result
     // /_deploy/init funnel a production deploy uses (migrations + seeds,
     // auto_generate vars included) against the local D1. `wrangler dev`
     // resolves `--var` bindings through `env.secret()`.
-    let mut buf = [0u8; 32];
-    getrandom::getrandom(&mut buf).map_err(|e| anyhow::anyhow!("getrandom: {e}"))?;
-    let dev_token = impresspress_core::util::hex_encode(&buf);
+    let dev_token = impresspress_core::util::hex_encode(&random_secret_bytes()?);
+    // An ephemeral token secret, without which the Worker answers every
+    // request with a 503. Every `serve` starts with an empty local database,
+    // so no sign-in outlives its session anyway. An exported one is not used:
+    // `deploy` reads the deployed Worker's from there, and a `--var` stands in
+    // the process table.
+    let token_secret = impresspress_core::util::hex_encode(&random_secret_bytes()?);
 
     // `wrangler dev` is a long-running child: spawn (not status) so we can
     // POST the init funnel once it is up, then wait for it.
-    let mut dev = tokio::process::Command::new("wrangler");
+    let mut dev = tokio::process::Command::new(program);
     // Both Workers in one session, the main one first (it serves the port):
     // the main Worker's Durable Object binding names the hasher's script,
     // which `wrangler dev` resolves to the second config.
@@ -141,15 +154,9 @@ pub async fn serve(repo_root: &Path, release: bool, port: Option<u16>) -> Result
         .arg(&wrangler_toml)
         .arg("--config")
         .arg(&hasher_toml);
-    let local_port = port.unwrap_or(8787);
     dev.args(["--port", &local_port.to_string()]);
-    dev.args([
-        "--var",
-        &format!(
-            "{}:{dev_token}",
-            impresspress_core::config_vars::DEPLOY_TOKEN_KEY
-        ),
-    ]);
+    dev.args(["--var", &format!("{DEPLOY_TOKEN_KEY}:{dev_token}")]);
+    dev.args(["--var", &format!("{JWT_SECRET_KEY}:{token_secret}")]);
     let mut child = dev.spawn()?;
 
     let local_url = format!("http://localhost:{local_port}");
@@ -269,7 +276,11 @@ pub async fn deploy(
     password_hasher_mode: PasswordHasherMode,
 ) -> Result<()> {
     let cfg = env::load(repo_root)?;
-    let token_key = impresspress_core::config_vars::DEPLOY_TOKEN_KEY;
+    let token_key = DEPLOY_TOKEN_KEY;
+
+    // Before anything on the account is asked for or changed: a secret that
+    // the overrides set as a var stands in the way of the one set below.
+    wrangler::check_overrides(&cfg, repo_root)?;
 
     // Before the build: does the main Worker exist yet? A site's first deploy
     // creates it (step 0a below); any later one needs the operator's deploy
@@ -614,12 +625,12 @@ pub async fn deploy(
 
 /// `impresspress deploy secret`: set the worker secrets the deploy funnel
 /// needs (`IMPRESSPRESS_DEPLOY_TOKEN` + the auth JWT secret) via `wrangler
-/// secret put`. Each value is taken from the same-named env var when set,
-/// otherwise a fresh 32-byte hex token is generated — for the JWT secret that
-/// signs every user out. `impresspress deploy` sets both itself when it
-/// creates a site's Worker; this is for setting them again. Requires the
-/// generated `wrangler.toml` (run `impresspress build --target cloudflare`
-/// first).
+/// secret put`. Each value is taken from the same-named env var when set
+/// (a JWT secret of fewer than 32 bytes is refused), otherwise a fresh 32-byte
+/// hex token is generated — for the JWT secret that signs every user out.
+/// `impresspress deploy` sets both itself when it creates a site's Worker;
+/// this is for setting them again. Requires the generated `wrangler.toml` (run
+/// `impresspress build --target cloudflare` first).
 pub async fn deploy_secret(repo_root: &Path) -> Result<()> {
     let out_dir = repo_root.join("target/impresspress-cloudflare");
     let wrangler_toml = out_dir.join("wrangler.toml");
@@ -687,5 +698,52 @@ mod tests {
             matches!(err, LocalInitError::ChildExited(_)),
             "expected LocalInitError::ChildExited, got: {err:?}"
         );
+    }
+
+    /// Every session's Worker gets a deploy token and a token secret it can
+    /// use, and no later session gets the same ones. A stand-in `wrangler`
+    /// records its arguments and ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn each_session_gets_a_new_deploy_token_and_token_secret() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir().expect("a folder");
+        let arguments = dir.path().join("arguments");
+        let stand_in = dir.path().join("wrangler");
+        fs::write(
+            &stand_in,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                arguments.display()
+            ),
+        )
+        .expect("write the stand-in");
+        fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).expect("make it run");
+
+        let mut sessions = Vec::new();
+        for _ in 0..2 {
+            // Port 1, where nothing listens: see
+            // `wait_and_run_local_init_detects_dead_child`.
+            run_wrangler_dev(stand_in.as_os_str(), dir.path(), 1)
+                .await
+                .expect("a session");
+            let given = fs::read_to_string(&arguments).expect("the arguments");
+            let given: Vec<&str> = given.lines().collect();
+            let vars: Vec<(String, String)> = given
+                .windows(2)
+                .filter(|pair| pair[0] == "--var")
+                .map(|pair| pair[1].split_once(':').expect("KEY:VALUE"))
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            let keys: Vec<&str> = vars.iter().map(|(key, _)| key.as_str()).collect();
+            assert_eq!(keys, [DEPLOY_TOKEN_KEY, JWT_SECRET_KEY]);
+            impresspress_core::crypto::JwtSecret::new(vars[1].1.clone())
+                .expect("a secret the Worker can use");
+            sessions.push(vars);
+        }
+        for (first, second) in sessions[0].iter().zip(&sessions[1]) {
+            assert_ne!(first.1, second.1, "{}", first.0);
+        }
     }
 }

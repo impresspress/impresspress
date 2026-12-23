@@ -129,8 +129,8 @@ pub struct BrowserServices {
     /// supply this at build time.
     config_source: Arc<impresspress_core::config_source::SharedConfigSource>,
     /// Held as the concrete type (not `Arc<dyn CryptoService>`) so
-    /// [`BrowserBootHooks`] can rotate the JWT secret through `set_jwt_secret`
-    /// after admin's migration seeds it.
+    /// [`BrowserBootHooks`] can give it the token secret through
+    /// `set_jwt_secret` once the boot has seeded it.
     crypto: Arc<crate::crypto::BrowserCryptoService>,
     llm: Arc<dyn LlmService>,
     image: Arc<dyn ImageService>,
@@ -152,13 +152,13 @@ impl BrowserServices {
         // key with an empty default fails init permanently.
         let config_source = Arc::new(impresspress_core::config_source::SharedConfigSource::new());
 
-        // JWT secret can't be loaded yet (the variables table doesn't exist
-        // until admin's migration runs). Construct the concrete
-        // `BrowserCryptoService` so we keep a typed handle for
-        // `set_jwt_secret` in the boot hook; the same allocation is what the
-        // builder receives as `Arc<dyn CryptoService>`, so the rotation is
-        // observed by every block through the service it already holds.
-        let crypto = Arc::new(crate::crypto::BrowserCryptoService::new(String::new()));
+        // The token secret can't be loaded yet (the variables table doesn't
+        // exist until admin's migration runs), so the service starts without
+        // one. Construct the concrete `BrowserCryptoService` so we keep a
+        // typed handle for `set_jwt_secret` in the boot hook; the same
+        // allocation is what the builder receives as `Arc<dyn CryptoService>`,
+        // so every block has the secret through the service it already holds.
+        let crypto = Arc::new(crate::crypto::BrowserCryptoService::new());
 
         let llm: Arc<dyn LlmService> = Arc::new(crate::llm::BrowserLlmService::new());
         let image: Arc<dyn ImageService> = Arc::new(crate::image::BrowserImageService::new());
@@ -304,11 +304,11 @@ impl BrowserServices {
         app_seed: Option<&dyn AppSeed>,
     ) -> Result<wafer_run::Wafer, JsValue> {
         let block_settings_handle = builder.block_settings_handle();
-        // The router verifies JWTs against this secret. It's empty at build
-        // time (the variables table doesn't exist yet), so grab the handle and
-        // rotate it to the seeded value in `seed_after_admin_init`, alongside
-        // the crypto service that signs with it.
-        let jwt_secret_handle = builder.jwt_secret_handle();
+        // The router checks tokens with this secret. There is none at build
+        // time (the variables table doesn't exist yet), so the builder hands
+        // out the cell, and `seed_after_admin_init` fills it with the seeded
+        // value, alongside the crypto service that signs with it.
+        let (builder, jwt_secret) = builder.jwt_secret_from_seeding();
 
         let mut wafer = builder
             .build()
@@ -320,7 +320,7 @@ impl BrowserServices {
             config_svc: self.config_svc.clone(),
             config_source: self.config_source.clone(),
             block_settings_handle,
-            jwt_secret_handle,
+            jwt_secret,
             crypto: self.crypto.clone(),
             page_engine_scripts: self.page_engine_scripts.clone(),
             app_seed,

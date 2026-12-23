@@ -39,6 +39,8 @@
 
 use std::collections::HashMap;
 
+use impresspress_core::crypto::{JwtSecret, JwtSecretError};
+
 use crate::request_services;
 
 /// Name emitted by the generated Wrangler `[version_metadata]` binding.
@@ -134,6 +136,15 @@ pub(crate) struct CfEnvironment {
     prepared_wafer_lock_identity_json: Option<String>,
     prepared_plan_hash: Option<String>,
     prepared_plan_module_sha256: Option<String>,
+}
+
+/// What an operator reads when this Worker has no usable token secret: what is
+/// wrong, and the command that sets one.
+pub(crate) fn jwt_secret_fix(error: &JwtSecretError) -> String {
+    format!(
+        "{error}; set it with: npx wrangler secret put {}",
+        impresspress_core::blocks::auth::JWT_SECRET_KEY
+    )
 }
 
 fn var(env: &worker::Env, name: &str) -> Option<String> {
@@ -398,11 +409,11 @@ impl CfEnvironment {
         self.deploy_token.as_deref()
     }
 
-    /// The JWT signing secret, empty when unbound — the same "empty default on
-    /// error" shape every reader of it used before, so a missing secret
-    /// surfaces per-operation from `crypto_service` rather than at Worker boot.
-    pub(crate) fn jwt_secret(&self) -> &str {
-        self.jwt_secret.as_deref().unwrap_or_default()
+    /// The token secret, checked. `Err` is a secret that is not bound or too
+    /// short to sign with; [`jwt_secret_fix`] is what an operator is told
+    /// about it.
+    pub(crate) fn jwt_secret(&self) -> Result<JwtSecret, JwtSecretError> {
+        JwtSecret::from_config_value(self.jwt_secret.as_deref())
     }
 
     /// The four vars that make up the release-asset routing contract, if any of
@@ -602,6 +613,9 @@ pub(crate) fn config_identity_hash(config: &HashMap<String, String>) -> String {
 pub(crate) mod test_support {
     use super::CfEnvironment;
 
+    /// A token secret a Worker accepts.
+    pub(crate) const TEST_JWT_SECRET: &str = "test-secret-padded-to-32-bytes-or-more";
+
     /// A [`CfEnvironment`] with every field unbound, for tests that set one
     /// field at a time. Not `Default`: production code must obtain one from
     /// [`CfEnvironment::capture`] and nowhere else.
@@ -792,7 +806,10 @@ mod tests {
     /// times on a cold `/_deploy/init`.
     fn every_key() -> Vec<(&'static str, &'static str)> {
         vec![
-            (impresspress_core::blocks::auth::JWT_SECRET_KEY, "jwt"),
+            (
+                impresspress_core::blocks::auth::JWT_SECRET_KEY,
+                TEST_JWT_SECRET,
+            ),
             (
                 impresspress_core::config_vars::CORS_ALLOWED_ORIGINS_KEY,
                 "https://example.test",
@@ -875,7 +892,10 @@ mod tests {
         // Every read landed in a field: capture is what makes the struct the
         // single source, so a key read and then dropped would be worse than not
         // reading it.
-        assert_eq!(captured.jwt_secret(), "jwt");
+        assert_eq!(
+            captured.jwt_secret().expect("a usable secret").expose(),
+            TEST_JWT_SECRET
+        );
         assert_eq!(captured.cf_log_level(), Some("debug"));
         assert_eq!(
             captured.asset_base_url().as_deref(),

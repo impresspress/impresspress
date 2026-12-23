@@ -28,7 +28,10 @@ use wafer_core::interfaces::auth::service::{
 use wafer_run::{context::Context, ErrorCode, Message, WaferError};
 
 use super::repo::{pats, users};
-use crate::blocks::crud::{classify_db_error, DbFailure};
+use crate::{
+    blocks::crud::{classify_db_error, DbFailure},
+    crypto::JwtSecret,
+};
 
 /// A failed lower-level call under an auth check, as the [`AuthError`] the
 /// caller gets.
@@ -178,10 +181,12 @@ enum Creds {
 /// request carries ([`presented_token`]). The `wafer_session` cookie this used
 /// to accept in a branch of its own was issued by nothing.
 ///
-/// The secret comes from `ctx.config_get` (the pattern `csrf.rs` uses) and
+/// The secret comes from [`JwtSecret::from_ctx`] (as in `csrf.rs`) and
 /// the issuer from `crypto::expected_issuer`, so this service applies exactly
 /// the deployment's own token policy — the same two values `pipeline.rs`
-/// passes to `extract_auth_meta`. `ctx` is the frame of the call being
+/// passes to `extract_auth_meta`. Without a usable secret no token can be
+/// checked: the log says what is wrong with it, and the caller gets
+/// [`backend_error`]'s general answer. `ctx` is the frame of the call being
 /// served, so `config_get` reads the caller's per-call config layer over the
 /// runtime's config: a flow step whose `config` sets the JWT secret key
 /// changes the secret this check verifies against. Flow config is
@@ -190,10 +195,8 @@ async fn extract_creds(ctx: &dyn Context, msg: &Message) -> Result<Creds, AuthEr
     let Some(bearer) = presented_token(msg) else {
         return Err(AuthError::Unauthorized);
     };
-    let secret = ctx
-        .config_get(super::JWT_SECRET_KEY)
-        .unwrap_or("")
-        .to_string();
+    let secret =
+        JwtSecret::from_ctx(ctx).map_err(|e| backend_error(e, "auth: read the token secret"))?;
     let expected_iss = crate::crypto::expected_issuer(ctx)
         .await
         .map_err(|e| backend_error(e, "auth: read the token issuer"))?;
@@ -557,7 +560,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::test_support::{access_token_for, TestContext, TEST_JWT_SECRET};
+    use crate::test_support::{access_token_for, TestContext};
 
     /// A `Message` presenting `token` the way the router presents the
     /// `auth_token` cookie: as an `Authorization: Bearer` header.
@@ -567,15 +570,13 @@ mod tests {
         msg
     }
 
-    /// `TestContext::with_admin` plus the JWT master secret in the config
-    /// snapshot: `extract_creds` reads it synchronously to verify the access
-    /// token the request carries.
-    async fn with_admin_and_jwt_secret() -> TestContext {
-        let mut ctx = TestContext::with_admin()
+    /// `TestContext::with_admin` in the auth block's frame. Its config
+    /// snapshot holds the token secret, which `extract_creds` reads
+    /// synchronously to verify the access token the request carries.
+    async fn with_admin_as_auth() -> TestContext {
+        TestContext::with_admin()
             .await
-            .running_as(crate::blocks::auth::AUTH_BLOCK_ID);
-        ctx.set_config(super::super::JWT_SECRET_KEY, TEST_JWT_SECRET);
-        ctx
+            .running_as(crate::blocks::auth::AUTH_BLOCK_ID)
     }
 
     /// `ctx` with the framework `wafer-run/auth` block over [`AuthServiceImpl`]
@@ -896,7 +897,7 @@ mod tests {
     async fn a_grant_alone_decides_require_role() {
         use crate::{blocks::auth::repo::users::InitialRole, platform_state::user_roles};
 
-        let ctx = Arc::new(with_admin_and_jwt_secret().await);
+        let ctx = Arc::new(with_admin_as_auth().await);
         let service = AuthServiceImpl;
         service
             .init(&*ctx)
@@ -944,7 +945,7 @@ mod tests {
         // in user_roles::TABLE must satisfy `require_role(Role::Admin)`.
         use crate::platform_state::user_roles;
 
-        let ctx = Arc::new(with_admin_and_jwt_secret().await);
+        let ctx = Arc::new(with_admin_as_auth().await);
         let service = AuthServiceImpl;
         service
             .init(&*ctx)
@@ -1018,7 +1019,7 @@ mod tests {
         const REFUSAL: &str =
             "WRAP: impresspress/probe may not read wafer_run__auth__personal_access_tokens";
 
-        let ctx = with_admin_and_jwt_secret().await;
+        let ctx = with_admin_as_auth().await;
         AuthServiceImpl
             .init(&ctx)
             .await
@@ -1061,7 +1062,7 @@ mod tests {
         const DETAIL: &str = "d1 unreachable while reading wafer_run__auth__personal_access_tokens";
 
         for (code, want_status) in [(ErrorCode::Unavailable, 503), (ErrorCode::Internal, 500)] {
-            let ctx = with_admin_and_jwt_secret().await;
+            let ctx = with_admin_as_auth().await;
             AuthServiceImpl
                 .init(&ctx)
                 .await
@@ -1096,7 +1097,7 @@ mod tests {
     /// caller as signed out for as long as the database was down.
     #[tokio::test]
     async fn a_failed_auth_version_read_reaches_the_caller_route_as_503() {
-        let ctx = with_admin_and_jwt_secret().await;
+        let ctx = with_admin_as_auth().await;
         AuthServiceImpl
             .init(&ctx)
             .await
@@ -1131,6 +1132,48 @@ mod tests {
         );
     }
 
+    /// Without a usable token secret no token can be checked. The caller route
+    /// answers a 500 that says no more than any other fault's, and the log says
+    /// what is wrong with the secret, once.
+    #[tokio::test]
+    async fn an_unusable_token_secret_is_logged_and_reaches_the_caller_route_as_500() {
+        use crate::{blocks::auth::JWT_SECRET_KEY, test_support::CapturedEvents};
+
+        for configured in [None, Some("0123456789")] {
+            let mut ctx = with_admin_as_auth().await;
+            match configured {
+                None => ctx.unset_config(JWT_SECRET_KEY),
+                Some(value) => ctx.set_config(JWT_SECRET_KEY, value),
+            }
+            let ctx = refused_under_auth(ctx);
+
+            let captured = CapturedEvents::install();
+            let (status, body) = require_user_response(&ctx, &bearer_msg("any token")).await;
+            let events = captured.events();
+            drop(captured);
+
+            assert_eq!(status, 500, "{configured:?}: {body}");
+            let json: serde_json::Value = serde_json::from_str(&body).expect("a JSON error body");
+            assert_eq!(
+                json["message"],
+                serde_json::json!("Authentication is unavailable"),
+                "{configured:?}: {body}"
+            );
+            let said: Vec<_> = events
+                .iter()
+                .filter(|event| event.level == tracing::Level::ERROR)
+                .filter_map(|event| event.fields.get("error"))
+                .filter(|error| error.contains(JWT_SECRET_KEY))
+                .collect();
+            assert_eq!(said.len(), 1, "{configured:?}: {events:?}");
+            assert!(
+                said[0].contains("need at least 32"),
+                "{configured:?}: {}",
+                said[0]
+            );
+        }
+    }
+
     /// A request that is cancelled or runs out of time while its credential
     /// is being checked keeps that fate: `Cancelled` (499) or
     /// `DeadlineExceeded` (504), with a message of impresspress's own —
@@ -1152,7 +1195,7 @@ mod tests {
             (ErrorCode::DeadlineExceeded, 504),
         ] {
             // PAT: the token lookup is the refused call.
-            let ctx = with_admin_and_jwt_secret().await;
+            let ctx = with_admin_as_auth().await;
             AuthServiceImpl
                 .init(&ctx)
                 .await
@@ -1169,7 +1212,7 @@ mod tests {
             assert!(!body.contains(DETAIL), "PAT, {code:?}: {body}");
 
             // Access JWT: the `auth_version` read is the refused call.
-            let ctx = with_admin_and_jwt_secret().await;
+            let ctx = with_admin_as_auth().await;
             AuthServiceImpl
                 .init(&ctx)
                 .await

@@ -538,7 +538,12 @@ mod tests {
             )]
             let router: Arc<dyn Block> = Arc::new(
                 impresspress_core::blocks::router::ImpresspressRouterBlock::with_extra_routes(
-                    Arc::new(std::sync::RwLock::new(String::new())),
+                    Arc::new(std::sync::OnceLock::from(
+                        impresspress_core::crypto::JwtSecret::new(
+                            "test-secret-padded-to-32-bytes-or-more".to_string(),
+                        )
+                        .expect("the secret is long enough"),
+                    )),
                     Arc::new(impresspress_core::features::AllEnabled),
                     infos,
                     vec![ExtraRoute::new("/b/a2test/", BLOCK, RouteAccess::Public)],

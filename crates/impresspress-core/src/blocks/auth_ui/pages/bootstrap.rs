@@ -34,6 +34,11 @@ pub async fn handle_get(ctx: &dyn Context, msg: &Message) -> OutputStream {
         }
     };
 
+    let csrf_field = match crate::csrf::hidden_field(ctx, msg) {
+        Ok(field) => field,
+        Err(e) => return crate::blocks::crud::db_error_page(msg, e, "page: csrf token"),
+    };
+
     // Optional convenience: if the holder shared a `?token=...` link, pre-fill
     // the field. The value is rendered as an attribute (maud HTML-escapes it).
     let prefill_token = msg.get_meta("req.query.token").to_string();
@@ -52,7 +57,7 @@ pub async fn handle_get(ctx: &dyn Context, msg: &Message) -> OutputStream {
                     }
 
                     form method="post" action="/b/auth/api/bootstrap" .login-form {
-                        (crate::csrf::hidden_field(ctx, msg))
+                        (csrf_field)
 
                         div .form-group {
                             label .form-label for="token" { "Bootstrap token" }

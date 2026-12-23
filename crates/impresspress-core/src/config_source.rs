@@ -106,7 +106,7 @@ impl ConfigSource for EnvConfigSource {
 /// This is the source that lets it. The runtime is built with an empty one;
 /// the post-admin-init boot hook fills it with the map it just seeded, in the
 /// same breath as it publishes into the `ConfigService`, the block-settings
-/// handle, the JWT-secret handle and the config snapshot. Every block whose
+/// handle, the router's token secret and the config snapshot. Every block whose
 /// `lifecycle(Init)` runs after that point — which is every block except
 /// admin itself — then resolves its declared keys exactly as it would on
 /// native.
