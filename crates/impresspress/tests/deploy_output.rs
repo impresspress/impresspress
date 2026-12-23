@@ -288,4 +288,6 @@ fn every_deploy_checks_the_release_profile_and_the_wasm_size() {
         ],
     );
     assert!(!said.contains("migrated"), "{said}");
+    // What `impresspress build` names as the next step is this deploy.
+    assert!(!said.contains("Next step"), "{said}");
 }

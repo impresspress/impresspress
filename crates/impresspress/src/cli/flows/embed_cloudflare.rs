@@ -17,7 +17,11 @@ use crate::cli::helpers::{
 };
 
 pub async fn build(repo_root: &Path) -> Result<()> {
-    build_artifacts(repo_root, PasswordHasherMode::Deploy).await
+    build_artifacts(repo_root, PasswordHasherMode::Deploy).await?;
+
+    println!();
+    println!("Next step: impresspress deploy --target cloudflare");
+    Ok(())
 }
 
 /// Build what a deploy uploads. Under [`PasswordHasherMode::Keep`] the
@@ -103,23 +107,20 @@ async fn build_artifacts(repo_root: &Path, password_hasher: PasswordHasherMode) 
             report.files_excluded.len(),
         );
     }
-
-    println!();
-    println!("Next step: impresspress deploy --target cloudflare");
     Ok(())
 }
 
 pub async fn serve(repo_root: &Path, port: Option<u16>) -> Result<()> {
-    build(repo_root).await?;
+    build_artifacts(repo_root, PasswordHasherMode::Deploy).await?;
 
     let out_dir = repo_root.join("target/impresspress-cloudflare");
     run_wrangler_dev(OsStr::new("wrangler"), &out_dir, port.unwrap_or(8787)).await
 }
 
-/// Run `wrangler dev` over the configs [`build`] wrote to `out_dir`, prepare
-/// the local database, and wait until it ends. The local Worker's deploy token
-/// and token secret are new for each run, given with a `--var` each. `program`
-/// is `wrangler`, or a stand-in for it in a test.
+/// Run `wrangler dev` over the configs [`build_artifacts`] wrote to `out_dir`,
+/// prepare the local database, and wait until it ends. The local Worker's
+/// deploy token and token secret are new for each run, given with a `--var`
+/// each. `program` is `wrangler`, or a stand-in for it in a test.
 async fn run_wrangler_dev(program: &OsStr, out_dir: &Path, local_port: u16) -> Result<()> {
     let wrangler_toml = out_dir.join("wrangler.toml");
     let hasher_toml = out_dir.join(wrangler::PASSWORD_HASHER_CONFIG_FILE);

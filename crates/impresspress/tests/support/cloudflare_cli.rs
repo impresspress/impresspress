@@ -179,8 +179,8 @@ mkdir -p build && cat '{dir}/worker.wasm' > build/index_bg.wasm
 
 /// Run the CLI's binary in a project that has been built and has these wrangler
 /// overrides, with `exports` in its environment. Returns whether it succeeded,
-/// what it said on stderr, and the commands it ran: the only programs it finds
-/// are the [`stand_ins`] in `programs`.
+/// what it said (on stdout, then on stderr), and the commands it ran: the only
+/// programs it finds are the [`stand_ins`] in `programs`.
 pub fn run_cli(
     programs: &Path,
     overrides: &str,
@@ -229,7 +229,7 @@ bucket_name = "site-assets"
         .unwrap();
     (
         ran.status.success(),
-        String::from_utf8_lossy(&ran.stderr).into_owned(),
+        String::from_utf8_lossy(&[ran.stdout, ran.stderr].concat()).into_owned(),
         calls(programs),
     )
 }
