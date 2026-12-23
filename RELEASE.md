@@ -442,11 +442,12 @@ in the settings can be corrected in the same place.
   it at each start.
 - Redeem the token at `/b/auth/bootstrap`, and sign in as that administrator for
   the calls that carried the token.
-- On a Worker, remove the settings if the site should have no administrator.
-- On a native server, choose before the first start of this version. Stop the
-  server, delete the stored values, and set the address and password you want, or
-  a token, in its environment; set none of them if the site should have no
-  administrator.
+- A Worker whose site should have no administrator: remove the settings.
+- A native server whose site has accounts but no administrator: choose one before
+  the first start of this version; a site that has its administrator has nothing
+  to delete. Stop the server, delete the stored values, and set the address and
+  password you want, or a token, in its environment. Set none of them if the site
+  should have no administrator.
 
   ```sql
   DELETE FROM impresspress__admin__variables
