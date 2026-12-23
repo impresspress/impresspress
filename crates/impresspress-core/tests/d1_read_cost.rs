@@ -107,6 +107,7 @@ use impresspress_core::{
         PREPARE_RUNTIME_PLAN_KEY,
     },
     config_source::{RetryMode, VariablesSnapshot},
+    crypto::JwtSecret,
     deferred::{self, DeferMode},
     features::BlockSettings,
     platform_state::{block_settings, user_roles, variables, wrap_grants},
@@ -344,6 +345,7 @@ async fn try_build(
             wafer_block_crypto::service::Argon2JwtCryptoService::new(JWT_SECRET.to_string())
                 .expect("a JWT crypto service"),
         ))
+        .jwt_secret(JwtSecret::new(JWT_SECRET.to_string()).expect("the secret is long enough"))
         .network(Arc::new(NoNetwork))
         .logger(Arc::new(wafer_core::service_blocks::logger::TracingLogger))
         .block_settings(settings)

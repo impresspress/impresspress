@@ -1020,12 +1020,8 @@ mod tests {
                     .await
                     .expect("the key check completes");
             } else {
-                let secret = wafer_run::context::Context::config_get(
-                    &router,
-                    crate::blocks::auth::JWT_SECRET_KEY,
-                )
-                .unwrap_or("")
-                .to_string();
+                let secret =
+                    crate::crypto::JwtSecret::from_ctx(&router).expect("the fixture's secret");
                 let iss = crate::crypto::expected_issuer(&router)
                     .await
                     .expect("read the issuer");

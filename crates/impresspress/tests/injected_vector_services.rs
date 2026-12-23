@@ -10,7 +10,10 @@
 
 use std::sync::Arc;
 
-use impresspress_core::builder::{fill_config_service, ImpresspressBuilder, RuntimeConfig};
+use impresspress_core::{
+    builder::{fill_config_service, ImpresspressBuilder, RuntimeConfig},
+    crypto::JwtSecret,
+};
 use wafer_core::interfaces::vector::service::{
     DescribeIndexResponse, EmbeddingService, MetadataFilter, Result as VectorResult, SearchMode,
     VectorEntry, VectorIndexConfig, VectorMatch, VectorService,
@@ -109,14 +112,17 @@ async fn builder(dir: &std::path::Path) -> ImpresspressBuilder {
             },
         )
         .expect("install the config surfaces");
+    let jwt_secret = JwtSecret::new("vector-services-test-jwt-secret-value".to_string())
+        .expect("the secret is long enough");
     builder
         .crypto(
             impresspress_native::make_jwt_crypto_service(
-                "vector-services-test-jwt-secret-value".to_string(),
+                jwt_secret.expose().to_string(),
                 Default::default(),
             )
             .expect("jwt crypto service"),
         )
+        .jwt_secret(jwt_secret)
         .network(impresspress_native::make_fetch_network_service())
         .logger(impresspress_native::make_tracing_logger())
 }

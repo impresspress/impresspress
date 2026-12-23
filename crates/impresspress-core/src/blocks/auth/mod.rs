@@ -40,10 +40,10 @@ use crate::util::hex_encode;
 
 pub const AUTH_BLOCK_ID: &str = "wafer-run/auth";
 
-/// Config key for the JWT signing secret used by the auth block.
-/// Owner: the `wafer-run/auth` block. Read by the ImpresspressRouter
-/// for token validation and by the Cloudflare adapter to seed the
-/// crypto service.
+/// Config key for the token secret, which every access token and form token
+/// is signed and checked with. Owner: the `wafer-run/auth` block. Whoever
+/// reads the value takes it as the checked [`crate::crypto::JwtSecret`]: each
+/// target when it starts, a request through `JwtSecret::from_ctx`.
 pub const JWT_SECRET_KEY: &str = "WAFER_RUN__AUTH__JWT_SECRET";
 
 use crate::platform_state::user_roles;

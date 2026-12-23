@@ -18,7 +18,10 @@
 use std::{collections::HashMap, error::Error, path::Path, sync::Arc};
 
 use anyhow::{anyhow, Context};
-use impresspress_core::builder::{self, ImpresspressBuilder};
+use impresspress_core::{
+    builder::{self, ImpresspressBuilder},
+    crypto::JwtSecret,
+};
 use impresspress_native::{
     collect_app_env_vars, init_tracing, load_dotenv, migration_lock::MigrationLock,
     register_http_listener, register_observability_hooks, serve_until_shutdown, InfraConfig,
@@ -308,25 +311,13 @@ pub async fn build_native_runtime(
         .map_err(|e| anyhow!("seed and load variables: {e}"))?;
     tracing::info!(vars = vars.len(), "variables loaded from database");
 
-    // 6. Extract JWT secret and feature config from variables. An empty
-    // JWT secret would silently fail-open every token verification; bail
-    // explicitly so the operator sees the misconfiguration at boot.
-    let jwt_secret = vars
-        .get(impresspress_core::blocks::auth::JWT_SECRET_KEY)
-        .cloned()
-        .ok_or_else(|| {
-            anyhow!(
-                "missing required variable `{}` — auto-generation should seed this; \
-                 the variables table is unreadable or corrupted",
-                impresspress_core::blocks::auth::JWT_SECRET_KEY
-            )
-        })?;
-    if jwt_secret.is_empty() {
-        return Err(anyhow!(
-            "variable `{}` is set but empty — refusing to boot with an empty JWT secret",
-            impresspress_core::blocks::auth::JWT_SECRET_KEY
-        ));
-    }
+    // 6. The token secret and the feature config, from the variables. The
+    // seeding above generates a secret when the table has none; a server that
+    // still has no usable one stops here, and its error names the key.
+    let jwt_secret = JwtSecret::from_config_value(
+        vars.get(impresspress_core::blocks::auth::JWT_SECRET_KEY)
+            .map(String::as_str),
+    )?;
     // A read error here is always a genuine operational failure (backend
     // outage/corruption) — `block_settings::load_and_seed` never fabricates
     // "every block enabled" out of one. Bail rather than boot with a
@@ -360,9 +351,10 @@ pub async fn build_native_runtime(
     let mut runtime_config = builder::RuntimeConfig::new();
     runtime_config
         // Exactly the three keys something must read SYNCHRONOUSLY, not a copy
-        // of the variables table. `builder::registration` reads all three
-        // during `build()`, before a runtime exists to await anything, and
-        // `csrf`/`auth::service` read the secret per request off the snapshot.
+        // of the variables table. `builder::registration` reads the CORS and
+        // CSP ones during `build()`, before a runtime exists to await anything,
+        // and `csrf`/`auth::service` read the secret per request off the
+        // snapshot.
         //
         // Copying the whole table here is what step 1 made redundant — and
         // worse than redundant: every admin-editable key sitting on a
@@ -373,7 +365,7 @@ pub async fn build_native_runtime(
         // the rest from the table.
         .both(
             impresspress_core::blocks::auth::JWT_SECRET_KEY,
-            jwt_secret.clone(),
+            jwt_secret.expose(),
         )
         .both(
             impresspress_core::config_vars::CORS_ALLOWED_ORIGINS_KEY,
@@ -446,8 +438,11 @@ pub async fn build_native_runtime(
     // The crypto service, with the password pepper `run()` read from the
     // process environment: the one place the pepper goes.
     tracing::info!("{}", password_pepper::describe(&password_peppers));
-    let crypto = impresspress_native::make_jwt_crypto_service(jwt_secret, password_peppers)
-        .context("construct crypto service")?;
+    let crypto = impresspress_native::make_jwt_crypto_service(
+        jwt_secret.expose().to_string(),
+        password_peppers,
+    )
+    .context("construct crypto service")?;
 
     let (with_config, ()) = runtime_config.install(
         ImpresspressBuilder::new()
@@ -477,6 +472,7 @@ pub async fn build_native_runtime(
     let builder = with_config
         .config_source(Arc::new(wafer_run::StaticConfigSource::new(block_config)))
         .crypto(crypto)
+        .jwt_secret(jwt_secret)
         .network(impresspress_native::make_fetch_network_service())
         .logger(impresspress_native::make_tracing_logger())
         .block_settings(features)

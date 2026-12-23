@@ -3053,18 +3053,45 @@ pub(crate) mod tests {
 
     /// A Worker `Env` with a `CONFIG_CACHE` KV namespace whose every call
     /// rejects (so the version probe reads as unavailable and nothing is
-    /// written) and no D1 binding, so a build gets past the probe and fails
-    /// at its first D1 handle — before any statement is sent.
-    pub(crate) fn env_whose_build_fails_at_d1() -> worker::Env {
+    /// written) and is counted ([`kv_calls`]). It has no D1 binding and no
+    /// token secret.
+    pub(crate) fn env_with_failing_kv() -> worker::Env {
         let env = js_sys::Function::new_no_args(
-            "const down = () => Promise.reject(new Error('kv unavailable in this test'));
-             return { CONFIG_CACHE: {
+            "const kv = { calls: 0 };
+             const down = () => {
+                 kv.calls += 1;
+                 return Promise.reject(new Error('kv unavailable in this test'));
+             };
+             return { CONFIG_CACHE: Object.assign(kv, {
                  get: down, getWithMetadata: down, put: down, list: down, delete: down,
-             } };",
+             }) };",
         )
         .call0(&wasm_bindgen::JsValue::NULL)
         .expect("the fake env builds");
         wasm_bindgen::JsCast::unchecked_into::<worker::Env>(env)
+    }
+
+    /// How many calls the namespace of an [`env_with_failing_kv`] has had.
+    pub(crate) fn kv_calls(env: &worker::Env) -> f64 {
+        js_sys::Reflect::get(env, &"CONFIG_CACHE".into())
+            .and_then(|kv| js_sys::Reflect::get(&kv, &"calls".into()))
+            .expect("read the namespace's count")
+            .as_f64()
+            .expect("the count is a number")
+    }
+
+    /// An [`env_with_failing_kv`] with a usable token secret, so a build gets
+    /// past the probe and fails at its first D1 handle — before any statement
+    /// is sent.
+    pub(crate) fn env_whose_build_fails_at_d1() -> worker::Env {
+        let env = env_with_failing_kv();
+        js_sys::Reflect::set(
+            &env,
+            &impresspress_core::blocks::auth::JWT_SECRET_KEY.into(),
+            &crate::environment::test_support::TEST_JWT_SECRET.into(),
+        )
+        .expect("bind the token secret");
+        env
     }
 
     /// **An attempt that assembles nothing is `build=gate`**: a cold dynamic

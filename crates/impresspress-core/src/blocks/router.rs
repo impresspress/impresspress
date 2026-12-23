@@ -6,14 +6,16 @@
 //! `wafer-run/infra`, but routing, feature gates, admin checks, and JWT validation
 //! are handled by the shared pipeline.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock};
 
 use wafer_run::{
     context::Context, Block, BlockInfo, InputStream, InstanceMode, LifecycleEvent, Message,
     OutputStream, WaferError,
 };
 
-use crate::{features::FeatureConfig, routing::ExtraRoute};
+use crate::{
+    crypto::JwtSecret, features::FeatureConfig, http::err_unavailable, routing::ExtraRoute,
+};
 
 /// The name the router block registers and reports under.
 pub const ROUTER_BLOCK_ID: &str = "impresspress/router";
@@ -21,16 +23,15 @@ pub const ROUTER_BLOCK_ID: &str = "impresspress/router";
 /// The impresspress router block — dispatches all API requests via the shared
 /// `crate::handle_request()` pipeline.
 pub struct ImpresspressRouterBlock {
-    /// JWT signing/verify secret behind a shared lock so it can be populated
-    /// *after* the runtime is built. The browser/OPFS build auto-generates
-    /// `WAFER_RUN__AUTH__JWT_SECRET` into the variables table only during boot
-    /// (after `build()`), so at build time this is empty and the real value is
-    /// written through [`ImpresspressBuilder::jwt_secret_handle`] once seeding
-    /// runs — the same shape as `block_settings`. Native/Cloudflare have the
-    /// secret in config at build time and never rotate it. Read per request so
-    /// the pipeline always verifies against the current value (matching the
-    /// crypto service, which is rotated the same way).
-    jwt_secret: Arc<RwLock<String>>,
+    /// The token secret every request's credential is checked with.
+    ///
+    /// Filled when the runtime is built, except in the browser: there the
+    /// secret is a row the boot seeds, so the cell is empty until the seeding
+    /// hook fills it ([`ImpresspressBuilder::jwt_secret_from_seeding`]).
+    /// While it is empty no request reaches the pipeline.
+    ///
+    /// [`ImpresspressBuilder::jwt_secret_from_seeding`]: crate::builder::ImpresspressBuilder::jwt_secret_from_seeding
+    jwt_secret: Arc<OnceLock<JwtSecret>>,
     features: Arc<dyn FeatureConfig>,
     /// BlockInfo for all registered impresspress blocks — used by the discovery
     /// endpoints (`/openapi.json`, `/.well-known/agent.json`). Populated from
@@ -45,7 +46,7 @@ pub struct ImpresspressRouterBlock {
 impl ImpresspressRouterBlock {
     /// Construct a router with no extra routes (backward-compatible).
     pub fn new(
-        jwt_secret: Arc<RwLock<String>>,
+        jwt_secret: Arc<OnceLock<JwtSecret>>,
         features: Arc<dyn FeatureConfig>,
         block_infos: impl Into<Arc<[Arc<BlockInfo>]>>,
     ) -> Self {
@@ -55,7 +56,7 @@ impl ImpresspressRouterBlock {
     /// Construct a router with project-registered extra routes appended after
     /// the built-in `ROUTES` table.
     pub fn with_extra_routes(
-        jwt_secret: Arc<RwLock<String>>,
+        jwt_secret: Arc<OnceLock<JwtSecret>>,
         features: Arc<dyn FeatureConfig>,
         block_infos: impl Into<Arc<[Arc<BlockInfo>]>>,
         extra_routes: Vec<ExtraRoute>,
@@ -70,7 +71,7 @@ impl ImpresspressRouterBlock {
     /// routes — so the builder shares one allocation of each rather than
     /// cloning them per block.
     pub fn with_extra_routes_arc(
-        jwt_secret: Arc<RwLock<String>>,
+        jwt_secret: Arc<OnceLock<JwtSecret>>,
         features: Arc<dyn FeatureConfig>,
         block_infos: impl Into<Arc<[Arc<BlockInfo>]>>,
         extra_routes: Arc<Vec<ExtraRoute>>,
@@ -106,6 +107,12 @@ impl Block for ImpresspressRouterBlock {
     }
 
     async fn handle(&self, ctx: &dyn Context, msg: Message, input: InputStream) -> OutputStream {
+        // Without the secret no credential can be checked, and answering as
+        // anonymous would tell a signed-in caller they are signed out.
+        let Some(jwt_secret) = self.jwt_secret.get() else {
+            return err_unavailable("The server is starting. Try again in a moment.");
+        };
+
         // Resolve auth token from Authorization header or auth_token cookie.
         // `cookie_authenticated` records WHICH source resolved it — this is
         // the one place in the pipeline that knows the difference, so it's
@@ -125,21 +132,12 @@ impl Block for ImpresspressRouterBlock {
             }
         };
 
-        // Read the current secret through the lock: the browser build rotates
-        // it after boot-time seeding (see the field doc), so a snapshot taken at
-        // construction would verify against the wrong key.
-        let jwt_secret = self
-            .jwt_secret
-            .read()
-            .expect("router jwt_secret RwLock poisoned")
-            .clone();
-
         crate::handle_request(
             ctx,
             msg,
             input,
             auth_value.as_deref(),
-            &jwt_secret,
+            jwt_secret,
             cookie_authenticated,
             self.features.as_ref(),
             &self.block_infos,

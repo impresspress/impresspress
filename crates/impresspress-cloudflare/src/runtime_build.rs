@@ -23,6 +23,7 @@ use impresspress_core::{
         PREPARE_RUNTIME_PLAN_KEY,
     },
     config_source::{RetryMode, VariablesSnapshot},
+    crypto::JwtSecret,
 };
 use wafer_core::interfaces::{
     config::service::ConfigService, database::service::DatabaseService,
@@ -444,11 +445,7 @@ where
     // 4. Construct remaining services.
     let bucket: Arc<dyn StorageService> = make_r2_storage_service(env, runner::R2_BINDING)
         .map_err(|e| format!("R2 binding {:?}: {e}", runner::R2_BINDING))?;
-    let jwt_secret = runtime_config
-        .service_get(impresspress_core::blocks::auth::JWT_SECRET_KEY)
-        .unwrap_or_default()
-        .to_string();
-    let crypto = request_crypto_service(env, jwt_secret, environment)?;
+    let crypto = request_crypto_service(env, environment)?;
     let network = make_fetch_network_service();
     let logger = console_logger(environment.cf_log_level());
 
@@ -494,6 +491,7 @@ where
             let builder = request_path_builder(
                 config_installed,
                 storage_proxy.clone(),
+                environment.jwt_secret()?,
                 block_settings,
                 variables_snapshot.clone(),
             );
@@ -615,7 +613,7 @@ pub(crate) fn warm_request_services(
         request_config_surfaces(environment, structural_snapshot, request_config);
 
     let config = make_config_service(config_map);
-    let crypto = request_crypto_service(env, environment.jwt_secret().to_string(), environment)?;
+    let crypto = request_crypto_service(env, environment)?;
     let network = make_fetch_network_service();
     let logger = console_logger(environment.cf_log_level());
     let config_source = request_config_source(db.clone(), overlay, variables_snapshot.clone());
@@ -632,35 +630,38 @@ pub(crate) fn warm_request_services(
     ))
 }
 
-/// The crypto service both fills build: `jwt_secret` for tokens, and the
-/// password-hasher binding, spread across the shard count this request's
-/// capture of the Worker's vars names.
+/// The crypto service both fills build, from this request's capture of the
+/// Worker's secrets and vars: the token secret, and the password-hasher
+/// binding, spread across the shard count the var names.
 ///
-/// A shard count that does not parse fails the build. A missing binding does
-/// not: each password operation fails instead (see
-/// [`crate::crypto_service::PasswordHasher`]), so the rest of the site serves.
+/// A token secret that cannot be used fails the build, and so does a shard
+/// count that does not parse. A missing binding does not: each password
+/// operation fails instead (see [`crate::crypto_service::PasswordHasher`]), so
+/// the rest of the site serves.
 fn request_crypto_service(
     env: &worker::Env,
-    jwt_secret: String,
     environment: &CfEnvironment,
-) -> Result<Arc<dyn wafer_core::interfaces::crypto::service::CryptoService>, String> {
-    Ok(make_crypto_service(
-        jwt_secret,
-        crate::crypto_service::PasswordHasher::from_env(env, environment.password_hasher_shards()?),
-    ))
+) -> Result<
+    Arc<dyn wafer_core::interfaces::crypto::service::CryptoService>,
+    Box<dyn std::error::Error>,
+> {
+    let hasher =
+        crate::crypto_service::PasswordHasher::from_env(env, environment.password_hasher_shards()?);
+    Ok(make_crypto_service(&environment.jwt_secret()?, hasher)?)
 }
 
 /// The settings every runtime this Worker builds takes, over the builder
 /// `install_config_surfaces` returned: the stateless request-scoped proxies
-/// an isolate-cached runtime may keep, the block settings and the variables
-/// snapshot — and `InitWait::Refuse`. A Worker may stop a request part-way,
-/// so no dispatch may run a block's `Init` (it would hold the slot's attempt
-/// lock for the runtime's life): only the boot initializes, and the request
-/// path's `Serving` boot refuses any other mode, so without it every route
-/// would answer 500.
+/// an isolate-cached runtime may keep, the token secret, the block settings
+/// and the variables snapshot — and `InitWait::Refuse`. A Worker may stop a
+/// request part-way, so no dispatch may run a block's `Init` (it would hold
+/// the slot's attempt lock for the runtime's life): only the boot initializes,
+/// and the request path's `Serving` boot refuses any other mode, so without it
+/// every route would answer 500.
 fn request_path_builder(
     builder: ImpresspressBuilder,
     storage_proxy: Arc<dyn StorageService>,
+    jwt_secret: JwtSecret,
     block_settings: impresspress_core::features::BlockSettings,
     variables_snapshot: Arc<VariablesSnapshot>,
 ) -> ImpresspressBuilder {
@@ -668,6 +669,7 @@ fn request_path_builder(
         .init_wait(wafer_run::InitWait::Refuse)
         .storage(storage_proxy)
         .crypto(request_services::crypto_proxy())
+        .jwt_secret(jwt_secret)
         .network(request_services::network_proxy())
         .logger(request_services::logger_proxy())
         .block_settings(block_settings)
@@ -725,7 +727,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        crypto_service::test_support::FakeHasher, environment::test_support::empty_environment,
+        crypto_service::test_support::FakeHasher,
+        environment::test_support::{empty_environment, TEST_JWT_SECRET},
     };
 
     /// The crypto service both fills build hashes through the password-hasher
@@ -734,9 +737,9 @@ mod tests {
     async fn the_request_crypto_service_hashes_through_the_hasher_binding() {
         let fake = FakeHasher::running(Default::default());
         let mut environment = empty_environment();
+        environment.set_jwt_secret_for_test(TEST_JWT_SECRET);
         environment.set_password_hasher_shards_for_test("2");
-        let crypto =
-            request_crypto_service(&fake.env, String::new(), &environment).expect("valid shards");
+        let crypto = request_crypto_service(&fake.env, &environment).expect("valid shards");
 
         let hash = crypto.hash("correct horse").await.expect("hash");
         assert!(
@@ -760,12 +763,14 @@ mod tests {
     fn a_malformed_shard_count_fails_the_crypto_service() {
         let fake = FakeHasher::running(Default::default());
         let mut environment = empty_environment();
+        environment.set_jwt_secret_for_test(TEST_JWT_SECRET);
         environment.set_password_hasher_shards_for_test("0");
-        let Err(err) = request_crypto_service(&fake.env, String::new(), &environment) else {
+        let Err(err) = request_crypto_service(&fake.env, &environment) else {
             panic!("a shard count of 0 must fail the build");
         };
         assert!(
-            err.contains(impresspress_password::protocol::SHARDS_VAR),
+            err.to_string()
+                .contains(impresspress_password::protocol::SHARDS_VAR),
             "{err}"
         );
     }
@@ -882,6 +887,7 @@ mod tests {
         let builder = request_path_builder(
             builder,
             request_services::storage_proxy(),
+            JwtSecret::new(TEST_JWT_SECRET.to_string()).expect("the secret is long enough"),
             impresspress_core::features::BlockSettings::default(),
             Arc::new(VariablesSnapshot::new(RetryMode::Rebuild)),
         );

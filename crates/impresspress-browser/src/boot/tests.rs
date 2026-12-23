@@ -2,26 +2,25 @@
 //! `wasm-pack test --node` (the in-memory OPFS of
 //! `database::test_support`): what [`super::BrowserServices::builder`]
 //! configures, that an [`AppSeed`] reaches the blocks still to initialize,
-//! that both holders of the JWT secret agree after a boot, and that a final
-//! override the consumer declares on the funnel's builder is the runtime
-//! [`super::BrowserServices::boot`] serves.
+//! that both holders of the token secret agree after a boot and that a boot
+//! without a usable one stops, and that a final override the consumer declares
+//! on the funnel's builder is the runtime [`super::BrowserServices::boot`]
+//! serves.
 
 use std::{
     cell::Cell,
-    collections::BTreeMap,
     rc::Rc,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
 };
 
 use wafer_block::{
     core_types::{LifecycleEvent, WaferError},
     http_codec,
 };
-use wafer_core::interfaces::{crypto::service::CryptoService, database::service::DatabaseService};
+use wafer_core::interfaces::database::service::DatabaseService;
 use wafer_run::{Block, BlockInfo, ConfigSource, Context, InputStream, Message, OutputStream};
 use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -114,42 +113,105 @@ async fn an_app_seed_reaches_the_blocks_still_to_initialize() {
     );
 }
 
+/// `msg` through `wafer`'s `site-main` flow: the status and the JSON body.
+async fn site_main(
+    wafer: &wafer_run::Wafer,
+    msg: Message,
+    body: Vec<u8>,
+) -> (u16, serde_json::Value) {
+    let out = wafer
+        .run("site-main", msg, InputStream::from_bytes(body))
+        .await;
+    let parts = http_codec::collect_http_response(out).await;
+    let json = serde_json::from_slice(&parts.body).unwrap_or_else(|e| {
+        panic!(
+            "status {}, not JSON ({e}): {}",
+            parts.status,
+            String::from_utf8_lossy(&parts.body)
+        )
+    });
+    (parts.status, json)
+}
+
 /// **The seed is optional.** A runtime with nothing of its own to seed boots,
-/// and still gets the shared seeding — the auto-generated JWT secret, rotated
-/// onto BOTH of its holders: the crypto service that signs tokens and the
-/// router's handle the pipeline verifies against. A token the first signs
-/// must verify under the second's secret; when only one of them was rotated,
-/// every authenticated request 403'd after a successful login.
+/// and still gets the shared seeding — the generated token secret, given to
+/// BOTH of its holders: the crypto service that signs tokens and the router
+/// that checks them. So the token a sign-up answers signs its holder in on the
+/// next request.
 #[wasm_bindgen_test]
 async fn a_runtime_without_an_app_seed_boots_with_the_shared_seeds() {
     crate::database::test_support::fresh_db().await;
     let services = BrowserServices::new(Vec::new()).expect("the browser services construct");
 
     let builder = services.builder().await.expect("a builder");
-    let router_secret = builder.jwt_secret_handle();
-    services
+    let wafer = services
         .boot(builder, None)
         .await
         .expect("the runtime boots");
 
     assert_eq!(resolved_for_a_declaring_block(&services).await, None);
-    let router_secret = router_secret.read().expect("jwt lock").clone();
+
+    let mut signup = Message::new("http.request");
+    signup.set_meta("req.action", "create");
+    signup.set_meta("req.resource", "/b/auth/api/signup");
+    signup.set_meta("http.header.content-type", "application/json");
+    let account = serde_json::json!({
+        "email": "someone@example.com",
+        "password": "correct horse battery staple",
+    });
+    let (status, signed_up) = site_main(&wafer, signup, account.to_string().into_bytes()).await;
+    assert_eq!(status, 201, "{signed_up}");
+    let token = signed_up["access_token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a sign-up answers a token: {signed_up}"));
+
+    let mut me = Message::new("http.request");
+    me.set_meta("req.action", "retrieve");
+    me.set_meta("req.resource", "/b/auth/api/me");
+    me.set_meta("http.header.authorization", format!("Bearer {token}"));
+    let (status, me) = site_main(&wafer, me, Vec::new()).await;
+    assert_eq!(status, 200, "{me}");
+    assert_eq!(me["user"]["email"], "someone@example.com", "{me}");
+}
+
+/// Stores a token secret that is too short, as an edit of the row leaves it.
+struct ShortSecretSeed;
+
+#[wafer_block::wafer_async_trait]
+impl AppSeed for ShortSecretSeed {
+    async fn seed(&self, db: &Arc<dyn DatabaseService>) -> Result<(), String> {
+        impresspress_core::platform_state::variables::set(
+            db,
+            impresspress_core::blocks::auth::JWT_SECRET_KEY,
+            "0123456789",
+            "JWT signing secret",
+            "",
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+/// **A boot without a usable token secret stops**, and its error names the
+/// key and what it needs, so nobody is handed a runtime that cannot sign
+/// anyone in.
+#[wasm_bindgen_test]
+async fn a_boot_without_a_usable_jwt_secret_stops() {
+    crate::database::test_support::fresh_db().await;
+    let services = BrowserServices::new(Vec::new()).expect("the browser services construct");
+    let builder = services.builder().await.expect("a builder");
+
+    let error = match services.boot(builder, Some(&ShortSecretSeed)).await {
+        Ok(_) => panic!("a boot without a usable token secret must stop"),
+        Err(e) => e.as_string().unwrap_or_default(),
+    };
     assert!(
-        !router_secret.is_empty(),
-        "the shared seeding generated the JWT secret and rotated the router's copy",
+        error.contains(
+            "WAFER_RUN__AUTH__JWT_SECRET is missing or too short (10 bytes, need at least 32)"
+        ),
+        "{error}"
     );
-    let mut claims = BTreeMap::new();
-    claims.insert("sub".to_string(), serde_json::json!("someone"));
-    let token = services
-        .crypto
-        .sign_for("wafer-run/auth", claims, Duration::from_secs(60))
-        .await
-        .expect("the crypto service signs");
-    let verified = crate::crypto::BrowserCryptoService::new(router_secret)
-        .verify_for("wafer-run/auth", &token)
-        .await
-        .expect("a token the crypto service signed verifies under the router's secret");
-    assert_eq!(verified.get("sub"), Some(&serde_json::json!("someone")));
 }
 
 /// The route the consumer declares ahead of the shipped table.

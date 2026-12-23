@@ -63,7 +63,7 @@ use wafer_run::{
     Block, BlockInfo, ErrorCode, InputStream, Message, OutputStream, ResourceGrant, WaferError,
 };
 
-use crate::routing::ExtraRoute;
+use crate::{crypto::JwtSecret, routing::ExtraRoute};
 
 /// `files` — a block's SQLite list, or the prefix of it a database at some
 /// point of the block's history had — applied to `db` through the real
@@ -361,14 +361,21 @@ impl TestContext {
         let mut ctx = Self {
             db_service: svc,
             database_block,
-            // The database dialect every production runtime carries (its
-            // builder publishes it with the database, `RuntimeConfig::install`):
-            // this fixture's database is SQLite, and a migrating `Init` without
-            // it fails as a misbuilt runtime would.
-            config: Arc::new(HashMap::from([(
-                crate::migration_helper::DATABASE_TYPE_KEY.to_string(),
-                "sqlite".to_string(),
-            )])),
+            // What every production runtime carries. The database dialect,
+            // which its builder publishes with the database
+            // (`RuntimeConfig::install`): this fixture's database is SQLite,
+            // and a migrating `Init` without it fails as a misbuilt runtime
+            // would. And the token secret, without which no request is served.
+            config: Arc::new(HashMap::from([
+                (
+                    crate::migration_helper::DATABASE_TYPE_KEY.to_string(),
+                    "sqlite".to_string(),
+                ),
+                (
+                    crate::blocks::auth::JWT_SECRET_KEY.to_string(),
+                    TEST_JWT_SECRET.to_string(),
+                ),
+            ])),
             config_store: false,
             variables_snapshot,
             blocks: Arc::new(Mutex::new(HashMap::new())),
@@ -423,7 +430,7 @@ impl TestContext {
 
     /// Remove a config entry from the snapshot (and the config block over
     /// it): for a test of what a runtime that lacks a key — the database
-    /// dialect every fixture starts with, say — does.
+    /// dialect or the token secret every fixture starts with, say — does.
     pub fn unset_config(&mut self, key: &str) {
         let mut map = (*self.config).clone();
         map.remove(key);
@@ -1360,9 +1367,9 @@ impl TestContext {
     /// the layer [`Self::dispatch_resolved`] drives.
     ///
     /// The router verifies against this fixture's
-    /// `WAFER_RUN__AUTH__JWT_SECRET`, as the builder hands it the booted
-    /// config's; [`Self::with_sign_in_added`] sets it to the secret the
-    /// registered crypto block signs with.
+    /// `WAFER_RUN__AUTH__JWT_SECRET`, which is [`TEST_JWT_SECRET`] unless the
+    /// test changed it. When that is no usable secret the router has none, as
+    /// in a browser runtime whose boot has not seeded it yet.
     pub async fn request(&self, msg: Message) -> OutputStream {
         self.request_with_input(msg, InputStream::empty()).await
     }
@@ -1378,13 +1385,11 @@ impl TestContext {
                 injected.key
             );
         }
-        let jwt_secret = self
-            .config
-            .get(crate::blocks::auth::JWT_SECRET_KEY)
-            .cloned()
+        let jwt_secret = JwtSecret::from_ctx(self)
+            .map(std::sync::OnceLock::from)
             .unwrap_or_default();
         let router = crate::blocks::router::ImpresspressRouterBlock::with_extra_routes(
-            Arc::new(std::sync::RwLock::new(jwt_secret)),
+            Arc::new(jwt_secret),
             Arc::new(crate::features::AllEnabled),
             self.block_infos.clone(),
             self.extra_routes.clone(),
@@ -1471,7 +1476,7 @@ impl TestContext {
                 Arc::new(real_crypto_service()),
             )),
         );
-        self.set_config(crate::blocks::auth::JWT_SECRET_KEY, CRYPTO_BLOCK_JWT_SECRET);
+        self.set_config(crate::blocks::auth::JWT_SECRET_KEY, TEST_JWT_SECRET);
         self.register_block(
             crate::blocks::auth_ui::AUTH_UI_BLOCK_ID,
             Arc::new(crate::blocks::auth_ui::AuthUiBlock::new()),
@@ -1571,9 +1576,9 @@ impl TestContext {
     /// is deliberate: a restart genuinely drops in-memory state, and merging
     /// would let a pre-restart value survive and make a
     /// `config_get`-after-restart assertion lie. The cost is that anything
-    /// [`Self::set_config`] put there is discarded — notably the
-    /// `TEST_JWT_SECRET` recipe below — so seed through the `variables` table
-    /// if a value must survive this call.
+    /// [`Self::set_config`] put there is discarded, and the token secret is
+    /// the seeded row's rather than [`TEST_JWT_SECRET`] — so seed through the
+    /// `variables` table if a value must survive this call.
     ///
     /// PRECONDITION: admin migrations have run, so the `variables` table
     /// exists — `seed_and_load` documents the same requirement.
@@ -4128,13 +4133,6 @@ impl Context for EcholessWriteContext {
     }
 }
 
-/// The JWT secret the registered `wafer-run/crypto` block signs with.
-///
-/// Distinct from [`TEST_JWT_SECRET`], which is what the hand-rolled
-/// [`access_token_for`] signs with; this one is long enough for
-/// `Argon2JwtCryptoService`'s minimum.
-const CRYPTO_BLOCK_JWT_SECRET: &str = "test-jwt-secret-padded-to-min-32-bytes-aaaa";
-
 impl TestContext {
     /// [`TestContext::with_auth`] plus a real `wafer-run/crypto` block, so
     /// handlers that mint or verify JWTs (login, signup, refresh) run end to
@@ -4239,7 +4237,7 @@ impl Block for RefusingDatabaseOp {
 }
 
 pub(crate) fn real_crypto_service() -> wafer_block_crypto::service::Argon2JwtCryptoService {
-    wafer_block_crypto::service::Argon2JwtCryptoService::new(CRYPTO_BLOCK_JWT_SECRET.to_string())
+    wafer_block_crypto::service::Argon2JwtCryptoService::new(TEST_JWT_SECRET.to_string())
         .expect("test secret is long enough")
 }
 
@@ -4339,10 +4337,8 @@ impl CryptoService for PinnedMintCrypto {
         expiry: std::time::Duration,
     ) -> Result<String, CryptoError> {
         let signed = self.inner.sign_for(block_id, claims, expiry).await?;
-        let derived = wafer_block_crypto::primitives::derive_block_key(
-            CRYPTO_BLOCK_JWT_SECRET.as_bytes(),
-            block_id,
-        );
+        let derived =
+            wafer_block_crypto::primitives::derive_block_key(TEST_JWT_SECRET.as_bytes(), block_id);
         self.pin(signed, derived.as_bytes())
     }
 
@@ -4995,8 +4991,14 @@ pub fn real_block_infos() -> Vec<BlockInfo> {
     infos
 }
 
-/// The JWT secret every `handle_request` test call passes.
-pub const TEST_JWT_SECRET: &str = "test-jwt-secret";
+/// The token secret every [`TestContext`] starts with. The registered
+/// `wafer-run/crypto` block signs with it, and so does [`access_token_for`].
+pub const TEST_JWT_SECRET: &str = "test-jwt-secret-padded-to-min-32-bytes-aaaa";
+
+/// [`TEST_JWT_SECRET`] as `pipeline::handle_request` and the builder take it.
+pub fn test_jwt_secret() -> JwtSecret {
+    JwtSecret::new(TEST_JWT_SECRET.to_string()).expect("the test secret is long enough")
+}
 
 /// Write the session row a real sign-in writes for `family`, owned by
 /// `user_id` (an account that must exist: the row references it).
@@ -5030,11 +5032,18 @@ pub async fn seed_login_family(ctx: &TestContext, user_id: &str, family: &str) {
 /// (and so `pipeline::handle_request`'s step 2 and `AuthServiceImpl`) accept
 /// it. Its `family` is a fresh one, given its session row through
 /// [`seed_login_family`], so `sub` must be an existing account.
-///
-/// A `TestContext` that must *verify* one of these needs
-/// `set_config(blocks::auth::JWT_SECRET_KEY, TEST_JWT_SECRET)` — the secret is
-/// read from the config snapshot, not passed in.
 pub async fn access_token_for(ctx: &TestContext, sub: &str, roles: &[&str]) -> String {
+    access_token_signed_with(ctx, TEST_JWT_SECRET, sub, roles).await
+}
+
+/// [`access_token_for`], signed with the block-derived key of `secret`
+/// instead: for a test that decides which secret its deployment holds.
+pub async fn access_token_signed_with(
+    ctx: &TestContext,
+    secret: &str,
+    sub: &str,
+    roles: &[&str],
+) -> String {
     use std::time::Duration;
 
     use wafer_block_crypto::primitives;
@@ -5042,10 +5051,8 @@ pub async fn access_token_for(ctx: &TestContext, sub: &str, roles: &[&str]) -> S
     let family = uuid::Uuid::now_v7().to_string();
     seed_login_family(ctx, sub, &family).await;
 
-    let derived = primitives::derive_block_key(
-        TEST_JWT_SECRET.as_bytes(),
-        crate::blocks::auth_ui::AUTH_UI_BLOCK_ID,
-    );
+    let derived =
+        primitives::derive_block_key(secret.as_bytes(), crate::blocks::auth_ui::AUTH_UI_BLOCK_ID);
     let mut claims = BTreeMap::new();
     claims.insert("sub".to_string(), serde_json::json!(sub));
     claims.insert("type".to_string(), serde_json::json!("access"));
@@ -5116,7 +5123,7 @@ pub async fn discovery_json_as(
         msg,
         InputStream::from_bytes(Vec::new()),
         None,
-        TEST_JWT_SECRET,
+        &test_jwt_secret(),
         false,
         &crate::features::AllEnabled,
         &real_block_infos(),

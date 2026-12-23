@@ -2,9 +2,15 @@
 //! once admin's migration has created the platform tables, plus the
 //! consumer's own [`AppSeed`].
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
-use impresspress_core::builder::{self, BootHooks};
+use impresspress_core::{
+    builder::{self, BootHooks},
+    crypto::JwtSecret,
+};
 use wafer_core::interfaces::{config::service::ConfigService, database::service::DatabaseService};
 
 /// An app's own seeds: the values this app writes into the variables table on
@@ -40,8 +46,8 @@ pub trait AppSeed {
 ///  - `block_settings_handle` — the same `Arc<RwLock<BlockSettings>>` the
 ///    router's `FeatureConfig` reads, so the write is visible to the
 ///    remaining blocks' `Init` and every later request.
-///  - `crypto` and `jwt_secret_handle` — both holders of the JWT secret,
-///    rotated to the seeded value.
+///  - `crypto` and `jwt_secret` — both holders of the token secret, given
+///    the seeded value.
 ///
 /// `db` is a fresh `BrowserDatabaseService` handle; the service is a stateless
 /// unit struct over global OPFS, so it points at the same database the wafer
@@ -52,7 +58,9 @@ pub(super) struct BrowserBootHooks<'a> {
     pub(super) config_source: Arc<impresspress_core::config_source::SharedConfigSource>,
     pub(super) block_settings_handle:
         Arc<std::sync::RwLock<impresspress_core::features::BlockSettings>>,
-    pub(super) jwt_secret_handle: Arc<std::sync::RwLock<String>>,
+    /// The cell of the router this boot's builder built
+    /// (`ImpresspressBuilder::jwt_secret_from_seeding`).
+    pub(super) jwt_secret: Arc<OnceLock<JwtSecret>>,
     pub(super) crypto: Arc<crate::crypto::BrowserCryptoService>,
     /// Comma-joined, published as
     /// `impresspress_core::ui::PAGE_ENGINE_SCRIPTS_CONFIG_KEY`.
@@ -111,6 +119,13 @@ impl BootHooks for BrowserBootHooks<'_> {
             )
             .into(),
         );
+        // Seeding generated the secret if there was none. Without a usable one
+        // nobody could sign in, so the boot stops and its error names the key.
+        let jwt_secret = JwtSecret::from_config_value(
+            vars.get(impresspress_core::blocks::auth::JWT_SECRET_KEY)
+                .map(String::as_str),
+        )
+        .map_err(|e| builder::SeedError::Fault(e.to_string()))?;
         let features = self.load_block_settings().await?;
 
         // The runtime resolves every block's DECLARED `ConfigVar`s through the
@@ -151,15 +166,13 @@ impl BootHooks for BrowserBootHooks<'_> {
             .both(
                 impresspress_core::ui::PAGE_ENGINE_SCRIPTS_CONFIG_KEY,
                 self.page_engine_scripts.clone(),
-            );
-        // `csrf` and `auth::service` read the secret per request off the
-        // synchronous snapshot; seeding just generated it if it was absent.
-        if let Some(secret) = vars.get(impresspress_core::blocks::auth::JWT_SECRET_KEY) {
-            published.both(
+            )
+            // `csrf` and `auth::service` read the secret per request off the
+            // synchronous snapshot.
+            .both(
                 impresspress_core::blocks::auth::JWT_SECRET_KEY,
-                secret.clone(),
+                jwt_secret.expose(),
             );
-        }
         published
             .republish(wafer, &self.config_svc)
             .map_err(|e| builder::SeedError::Fault(format!("publish the seeded config: {e}")))?;
@@ -168,18 +181,13 @@ impl BootHooks for BrowserBootHooks<'_> {
             .block_settings_handle
             .write()
             .expect("BlockSettings RwLock poisoned") = features;
-        if let Some(secret) = vars.get(impresspress_core::blocks::auth::JWT_SECRET_KEY) {
-            // Rotate BOTH holders of the secret to the seeded value: the crypto
-            // service that SIGNS tokens and the router lock the pipeline VERIFIES
-            // against. Rotating only the crypto service (the old bug) left the
-            // router verifying with the empty build-time secret, so every
-            // authenticated request 403'd after a successful login.
-            self.crypto.set_jwt_secret(secret.clone());
-            *self
-                .jwt_secret_handle
-                .write()
-                .expect("jwt_secret handle RwLock poisoned") = secret.clone();
-        }
+        // Both holders of the secret get the seeded value: the crypto service,
+        // which signs tokens for every runtime of this worker, and the cell of
+        // this runtime's router, which checks them.
+        self.crypto.set_jwt_secret(&jwt_secret);
+        self.jwt_secret
+            .set(jwt_secret)
+            .expect("each boot fills the cell of its own builder, once");
         Ok(())
     }
 }

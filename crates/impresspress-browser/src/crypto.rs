@@ -51,23 +51,25 @@
 //!
 //! [`Argon2JwtCryptoService::with_password_scheme`] would carry the choice
 //! above on the engine itself, which is what spec 2.7 asked for. It is not
-//! used, because [`Argon2JwtCryptoService::new`] refuses a JWT secret shorter
-//! than 32 bytes and this service is constructed with an **empty** one:
-//! `impresspress-web` cannot read `WAFER_RUN__AUTH__JWT_SECRET` until admin's
-//! `Init` has created the variables table, so it builds the service first and
-//! rotates the secret in `seed_after_admin_init` (see
-//! [`BrowserCryptoService::set_jwt_secret`]).
-//! Routing `hash` through the engine would make password hashing fail whenever
-//! that secret is absent or short — and the auth block's own `Init` hashes the
-//! bootstrap admin's password, so a missing secret would stop meaning "nobody
-//! can sign in" and start meaning "the first-run admin is never created".
+//! used, because the engine needs the token secret and this service starts
+//! **without** one: `impresspress-web` cannot read
+//! `WAFER_RUN__AUTH__JWT_SECRET` until admin's `Init` has created the
+//! variables table, so it builds the service first and the boot hook
+//! (`seed_after_admin_init`) gives it the secret (see
+//! [`BrowserCryptoService::set_jwt_secret`]). Hashing a password does not use
+//! the secret, so it does not wait for one.
 //! `hash`/`compare_hash` below call the same `primitives` entry points the
 //! engine calls, with the same scheme, so nothing about the hashes differs;
 //! only the coupling does. Pinned by
 //! `password_parity::hashing_works_before_the_jwt_secret_is_installed`.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
+use impresspress_core::crypto::JwtSecret;
 use wafer_block_crypto::{
     primitives::{self, PasswordPeppers, PasswordScheme, PBKDF2_SHA256_RECOMMENDED_ITERATIONS},
     service::Argon2JwtCryptoService,
@@ -80,15 +82,13 @@ const PASSWORD_SCHEME: PasswordScheme = PasswordScheme::Pbkdf2Sha256 {
     iterations: PBKDF2_SHA256_RECOMMENDED_ITERATIONS,
 };
 
+#[derive(Default)]
 pub struct BrowserCryptoService {
-    // Stored behind a lock so the secret can be rotated post-construction.
-    // `impresspress-web` builds the crypto service before it has loaded the
-    // persisted `WAFER_RUN__AUTH__JWT_SECRET` value (the variables table
-    // doesn't exist until admin's Init has run), so it constructs with an
-    // empty secret and calls [`Self::set_jwt_secret`] in the post-admin-Init
-    // phase. Native consumers that have the secret up-front can pass it to
-    // [`Self::new`] and never touch the setter.
-    jwt_secret: std::sync::RwLock<String>,
+    /// `None` until the first boot has seeded the secret into the variables
+    /// table and [`Self::set_jwt_secret`] has put it here. Behind a lock
+    /// because the service outlives a runtime: a rebuilt one gets this same
+    /// service, and its boot sets the secret again.
+    jwt_secret: RwLock<Option<JwtSecret>>,
 }
 
 // SAFETY: `BrowserCryptoService` only holds owned data behind a `RwLock`.
@@ -99,36 +99,32 @@ unsafe impl Send for BrowserCryptoService {}
 unsafe impl Sync for BrowserCryptoService {}
 
 impl BrowserCryptoService {
-    pub fn new(jwt_secret: String) -> Self {
-        Self {
-            jwt_secret: std::sync::RwLock::new(jwt_secret),
-        }
+    /// A service with no token secret yet: it hashes and compares passwords,
+    /// and signs and verifies nothing until [`Self::set_jwt_secret`].
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Rotate the JWT secret. Used by `impresspress-web`'s init flow to install
-    /// the persisted/auto-generated secret AFTER admin's Init has created
-    /// the variables table; see the doc on [`Self::jwt_secret`].
-    pub fn set_jwt_secret(&self, new_secret: String) {
+    /// Sign and verify with `secret` from now on. The boot hook calls this
+    /// with the seeded secret; see the doc on [`Self::jwt_secret`].
+    pub fn set_jwt_secret(&self, secret: &JwtSecret) {
         *self
             .jwt_secret
             .write()
-            .expect("BrowserCryptoService jwt_secret RwLock poisoned") = new_secret;
-    }
-
-    fn jwt_secret(&self) -> String {
-        self.jwt_secret
-            .read()
-            .expect("BrowserCryptoService jwt_secret RwLock poisoned")
-            .clone()
+            .expect("BrowserCryptoService jwt_secret RwLock poisoned") = Some(secret.clone());
     }
 
     /// Build the shared JWT engine from the current secret. Constructed per
-    /// call because the secret is rotatable (see [`Self::set_jwt_secret`]);
-    /// fails while the secret is still empty/short — a deployment that
-    /// signs tokens before installing a real secret must error, not mint
-    /// weakly-signed credentials.
+    /// call because the secret can be set again (see
+    /// [`Self::set_jwt_secret`]); fails while there is none.
     fn jwt(&self) -> Result<Argon2JwtCryptoService, CryptoError> {
-        Argon2JwtCryptoService::new(self.jwt_secret())
+        let secret = self
+            .jwt_secret
+            .read()
+            .expect("BrowserCryptoService jwt_secret RwLock poisoned")
+            .clone()
+            .ok_or_else(|| CryptoError::Other("the token secret is not seeded yet".to_string()))?;
+        Argon2JwtCryptoService::new(secret.expose().to_string())
     }
 }
 
@@ -181,14 +177,12 @@ impl CryptoService for BrowserCryptoService {
     }
 }
 
-/// Factory: returns an `Arc<dyn CryptoService>` seeded with `jwt_secret`.
-/// The secret is used for HMAC-based JWT signing. It is the caller's
-/// responsibility to source this secret (typically from an
-/// `WAFER_RUN__AUTH__JWT_SECRET` config var).
-pub fn make_crypto_service(
-    jwt_secret: String,
-) -> std::sync::Arc<dyn wafer_core::interfaces::crypto::service::CryptoService> {
-    std::sync::Arc::new(BrowserCryptoService::new(jwt_secret))
+/// Factory: an `Arc<dyn CryptoService>` that signs and verifies with
+/// `jwt_secret`, for a consumer that has it before it builds its runtime.
+pub fn make_crypto_service(jwt_secret: &JwtSecret) -> Arc<dyn CryptoService> {
+    let service = BrowserCryptoService::new();
+    service.set_jwt_secret(jwt_secret);
+    Arc::new(service)
 }
 
 // ─── Password-hash parity ────────────────────────────────────────────────────
@@ -199,13 +193,12 @@ mod password_parity {
     use wafer_core::interfaces::crypto::service::{CryptoError, CryptoService};
     use wasm_bindgen_test::wasm_bindgen_test;
 
-    use super::BrowserCryptoService;
+    use super::{make_crypto_service, BrowserCryptoService, JwtSecret};
 
-    /// 32 bytes, so `Argon2JwtCryptoService::new` accepts it.
-    const SECRET: &str = "test-secret-padded-to-32-bytes-or-more";
-
-    fn svc() -> BrowserCryptoService {
-        BrowserCryptoService::new(SECRET.to_string())
+    fn svc() -> std::sync::Arc<dyn CryptoService> {
+        let secret = JwtSecret::new("test-secret-padded-to-32-bytes-or-more".to_string())
+            .expect("the secret is long enough");
+        make_crypto_service(&secret)
     }
 
     /// Written by the hand-rolled PBKDF2 body this module used to carry, at
@@ -318,14 +311,12 @@ mod password_parity {
         }
     }
 
-    /// Password hashing must not depend on the JWT secret: the browser
-    /// constructs this service with an EMPTY secret and rotates it in
-    /// `seed_after_admin_init`, while the auth block's own `Init` hashes the
-    /// bootstrap admin's password. Coupling the two would make first-run
-    /// admin creation fail whenever the secret is absent or short.
+    /// Password hashing must not depend on the token secret: the browser
+    /// constructs this service before there is one and sets it in
+    /// `seed_after_admin_init`.
     #[wasm_bindgen_test]
     async fn hashing_works_before_the_jwt_secret_is_installed() {
-        let svc = BrowserCryptoService::new(String::new());
+        let svc = BrowserCryptoService::new();
         let hash = svc
             .hash(LEGACY_PASSWORD)
             .await
@@ -341,7 +332,7 @@ mod password_parity {
             )
             .await
             .is_err(),
-            "signing, unlike hashing, must still refuse an empty secret"
+            "signing, unlike hashing, needs the secret"
         );
     }
 }

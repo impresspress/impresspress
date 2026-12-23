@@ -20,10 +20,13 @@ use std::sync::Arc;
 use impresspress_core::{
     blocks::{
         admin::AdminBlock,
-        auth::repo::{users, users::InitialRole},
+        auth::{
+            repo::{users, users::InitialRole},
+            JWT_SECRET_KEY,
+        },
         userportal::UserPortalBlock,
     },
-    test_support::{anon_msg, api_key_header, Session, TestContext},
+    test_support::{access_token_signed_with, anon_msg, api_key_header, Session, TestContext},
 };
 use wafer_block::http_codec::{collect_http_response, HttpResponseParts};
 use wafer_run::{InputStream, Message};
@@ -416,6 +419,43 @@ async fn an_anonymous_page_request_is_sent_to_login() {
         );
         assert_eq!(header(&parts, "WWW-Authenticate"), None);
     }
+}
+
+/// `GET /b/admin/api/users` with a bearer token for a member that names the
+/// role `admin` and is signed with `secret`: the status and body.
+async fn admin_users_with_a_token_signed_with(ctx: &TestContext, secret: &str) -> (u16, String) {
+    let member = ctx
+        .seed_account("member@example.com", PASSWORD, InitialRole::User)
+        .await;
+    let token = access_token_signed_with(ctx, secret, &member, &["admin"]).await;
+    let mut msg = anon_msg("retrieve", "/b/admin/api/users");
+    msg.set_meta("http.header.authorization", format!("Bearer {token}"));
+    send(ctx, msg, "").await
+}
+
+/// The router checks a credential only once it holds the token secret.
+/// Until then every request is answered 503, whatever it carries.
+#[tokio::test]
+async fn requests_are_503_without_a_jwt_secret() {
+    let mut ctx = deployment().await;
+    ctx.unset_config(JWT_SECRET_KEY);
+
+    let (status, body) = admin_users_with_a_token_signed_with(&ctx, "").await;
+    assert_eq!(status, 503, "{body}");
+
+    let anonymous = respond(&ctx, anon_msg("retrieve", "/b/auth/api/me"), "").await;
+    assert_eq!(anonymous.status, 503);
+}
+
+/// A configured secret of fewer than 32 bytes is no secret: 503 as well, for
+/// a token signed with that same value too.
+#[tokio::test]
+async fn requests_are_503_with_a_jwt_secret_under_32_bytes() {
+    let mut ctx = deployment().await;
+    ctx.set_config(JWT_SECRET_KEY, "short");
+
+    let (status, body) = admin_users_with_a_token_signed_with(&ctx, "short").await;
+    assert_eq!(status, 503, "{body}");
 }
 
 /// `request` sends what the wire carries; a message whose caller a test

@@ -59,8 +59,10 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
         .get(crate::csrf::FIELD_NAME)
         .map(String::as_str)
         .unwrap_or("");
-    if !crate::csrf::verify(ctx, msg, submitted_csrf) {
-        return err_forbidden("invalid or missing csrf token");
+    match crate::csrf::verify(ctx, msg, submitted_csrf) {
+        Ok(true) => {}
+        Ok(false) => return err_forbidden("invalid or missing csrf token"),
+        Err(e) => return crud::db_error_internal(e, "bootstrap: csrf token check"),
     }
 
     let token = match form.get("token") {
@@ -214,7 +216,8 @@ mod tests {
     /// via `crate::csrf::hidden_field` for `msg`, computed the same way the
     /// handler validates it.
     fn csrf_field(ctx: &TestContext, msg: &Message) -> String {
-        format!("csrf_token={}", crate::csrf::token(ctx, msg))
+        let token = crate::csrf::token(ctx, msg).expect("the fixture has a token secret");
+        format!("csrf_token={token}")
     }
 
     #[tokio::test]
@@ -309,6 +312,45 @@ mod tests {
             "a form POST with a wrong csrf_token must be rejected"
         );
         assert!(bootstrap_tokens::is_valid(&ctx, &hash).await.unwrap());
+    }
+
+    /// The form token is computed with the deployment's token secret. While
+    /// none is configured the token a form carries cannot be checked: the
+    /// redemption is a 500 and spends nothing.
+    #[tokio::test]
+    async fn a_redemption_without_a_jwt_secret_is_a_500_and_spends_nothing() {
+        use wafer_block_crypto::primitives;
+
+        let mut ctx = ctx_with_crypto().await;
+        ctx.unset_config(crate::blocks::auth::JWT_SECRET_KEY);
+        let msg = bootstrap_msg();
+
+        let raw = "unconfigured-token";
+        let hash = hash_token(raw);
+        let expires = (chrono::Utc::now() + chrono::Duration::hours(24))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        bootstrap_tokens::insert_if_absent(&ctx, &hash, &expires)
+            .await
+            .unwrap();
+
+        let key = primitives::derive_block_key(b"", "impresspress/csrf");
+        let csrf_token =
+            crate::util::hex_encode(&primitives::hmac_sha256(key.as_bytes(), b"anonymous"));
+        let form = format!(
+            "token={raw}&email=admin@example.com&password=test1234&csrf_token={csrf_token}"
+        );
+        let out = handle(&ctx, &msg, InputStream::from_bytes(form.into_bytes())).await;
+
+        assert_eq!(crate::test_support::output_http_status(out).await, 500);
+        assert!(bootstrap_tokens::is_valid(&ctx, &hash).await.unwrap());
+        assert!(
+            users::find_by_email(&ctx, "admin@example.com")
+                .await
+                .unwrap()
+                .is_none(),
+            "no admin is created"
+        );
     }
 
     /// Redemption signs the holder in, so a cross-site page may not drive it

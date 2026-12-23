@@ -1388,9 +1388,9 @@ pub(crate) fn log_refused_env_value(key: &str, value: &str, reason: &str) {
 
 /// JWT_SECRET is not declared as an `auto_generate: true` `ConfigVar` by the
 /// auth block (a wafer-run config-keys gap noted in the auth block module), so
-/// the auto-gen loop above never seeds it. Seed it here so the strict
-/// empty-secret boot check (native `impresspress_server::build_native_runtime`) can't trip on a fresh DB and
-/// the browser/CF crypto can pick up a real key. Idempotent.
+/// the auto-gen loop above never seeds it. Seed it here: a native server and a
+/// browser boot refuse to start without a usable secret
+/// ([`crate::crypto::JwtSecret`]), and a fresh database has none. Idempotent.
 async fn seed_jwt_secret(db: &Arc<dyn DatabaseService>) {
     let key = crate::blocks::auth::JWT_SECRET_KEY;
     let secret = match random_hex_secret() {

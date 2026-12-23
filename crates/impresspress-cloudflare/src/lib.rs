@@ -460,6 +460,19 @@ where
         return serve_static_asset_from_r2(&env, key, content_type).await;
     }
 
+    // Without a usable token secret nobody can be signed in, so the site
+    // serves nothing: this answers before any backend is asked, and the log
+    // names the command that sets the secret. Nothing above uses the secret
+    // but `/_deploy/init` and `/_deploy/prepare`, which check it themselves
+    // and answer the operator who runs the deploy.
+    if let Err(error) = environment.jwt_secret() {
+        invocation_log::warn(&environment::jwt_secret_fix(&error));
+        return retry_later(
+            "This site is not configured yet. Its log says what is missing.",
+            60,
+        );
+    }
+
     let (env_ref, environment_ref, calls_ref) = (&env, &environment, &calls);
     let request_config = &request_config;
     let result = serve_and_register(
@@ -632,7 +645,15 @@ fn unavailable_response(cause: &str, retry_after_secs: u32) -> worker::Result<wo
     let reference = uuid::Uuid::new_v4();
     worker::console_log!("impresspress-cloudflare runtime unavailable [{reference}]: {cause}");
     worker::console_log!("{}", runtime_unavailable_line(retry_after_secs));
-    let mut response = worker::Response::error(unavailable_body(retry_after_secs, reference), 503)?;
+    retry_later(
+        unavailable_body(retry_after_secs, reference),
+        retry_after_secs,
+    )
+}
+
+/// A plain-text 503 that is never cached and says when to ask again.
+fn retry_later(body: impl Into<String>, retry_after_secs: u32) -> worker::Result<worker::Response> {
+    let mut response = worker::Response::error(body, 503)?;
     let headers = response.headers_mut();
     headers.set("Retry-After", &retry_after_secs.to_string())?;
     headers.set("Cache-Control", "no-store")?;
@@ -911,6 +932,13 @@ pub async fn run_scheduled_with_config<F, G>(
     // isolate cache for the next fetch, which does.
     impresspress_core::ui::assets::set_base_url_override(environment.asset_base_url());
     init_isolate();
+
+    // As in `route_request`: without a usable token secret nothing is built,
+    // and the log names the command that sets it.
+    if let Err(error) = environment.jwt_secret() {
+        invocation_log::warn(&environment::jwt_secret_fix(&error));
+        return;
+    }
 
     // WHY THERE IS NO `after_response` SCOPE HERE, unlike `run`.
     //
@@ -2534,11 +2562,11 @@ mod executor_trace_wiring_tests {
     }
 }
 
-/// Both Worker entries build their invocation's count through
-/// [`invocation_call_count`]: driven through `run_with_config` and
-/// `run_scheduled_with_config` themselves, each invocation reports its cost
-/// once when its D1 work ends, and a threshold that does not parse is a
-/// warning.
+/// Both Worker entries, driven through `run_with_config` and
+/// `run_scheduled_with_config` themselves. Each builds its invocation's count
+/// through [`invocation_call_count`]: the invocation reports its cost once
+/// when its D1 work ends, and a threshold that does not parse is a warning.
+/// And each asks for a usable token secret before any backend.
 #[cfg(test)]
 mod entry_wiring_tests {
     use wasm_bindgen::{JsCast, JsValue};
@@ -2548,23 +2576,39 @@ mod entry_wiring_tests {
 
     const THRESHOLD_INVALID: &str = "metric=d1_rows_log_threshold_invalid";
 
-    /// A fetch through `run_with_config`: an unauthorized `/_deploy/prepared`,
-    /// answered 404 before any binding is touched, with `vars` as the Env.
-    async fn fetch(vars: &[(&str, &str)]) -> invocation_log::Captured {
-        let env = js_sys::Object::new();
+    /// The Envs of a Worker without a usable token secret, as the vars that
+    /// are set on it: none is bound, or one of 31 bytes is.
+    const NO_USABLE_SECRET: [&[(&str, &str)]; 2] = [
+        &[],
+        &[(
+            impresspress_core::blocks::auth::JWT_SECRET_KEY,
+            "0123456789012345678901234567890",
+        )],
+    ];
+
+    fn set_vars(env: &worker::Env, vars: &[(&str, &str)]) {
         for (name, value) in vars {
-            js_sys::Reflect::set(&env, &(*name).into(), &(*value).into()).expect("set a var");
+            js_sys::Reflect::set(env, &(*name).into(), &(*value).into()).expect("set a var");
         }
-        let req =
-            worker::Request::new("https://example.test/_deploy/prepared", worker::Method::Get)
-                .expect("request");
+    }
+
+    /// `req` through `run_with_config` on a cold isolate, whose Env has `vars`
+    /// and a KV namespace that refuses every call: the response, what the
+    /// invocation logged and cost, and how many calls KV had.
+    async fn send(
+        req: worker::Request,
+        vars: &[(&str, &str)],
+    ) -> (worker::Response, invocation_log::Captured, f64) {
+        let env = runtime_cache::tests::env_with_failing_kv();
+        set_vars(&env, vars);
         let ctx = worker::Context::new(
             JsValue::from(js_sys::Object::new()).unchecked_into::<worker::worker_sys::Context>(),
         );
+        runtime_cache::tests::reset_isolate();
         invocation_log::capture();
         let response = run_with_config(
             req,
-            JsValue::from(env).unchecked_into::<worker::Env>(),
+            env.clone(),
             ctx,
             HashMap::new(),
             Ok::<ImpresspressBuilder, Box<dyn std::error::Error>>,
@@ -2572,19 +2616,32 @@ mod entry_wiring_tests {
         )
         .await
         .expect("a response");
-        assert_eq!(response.status_code(), 404, "the deploy endpoint answered");
-        invocation_log::take()
+        let captured = invocation_log::take();
+        runtime_cache::tests::reset_isolate();
+        (response, captured, runtime_cache::tests::kv_calls(&env))
     }
 
-    /// A cron through `run_scheduled_with_config`, on an Env whose build gets
-    /// past the KV probe and fails at its D1 binding: a cold dynamic attempt
-    /// that sent no statement and assembled nothing. `vars` are added to that
-    /// Env.
-    async fn cron(vars: &[(&str, &str)]) -> invocation_log::Captured {
-        let env = runtime_cache::tests::env_whose_build_fails_at_d1();
-        for (name, value) in vars {
-            js_sys::Reflect::set(&env, &(*name).into(), &(*value).into()).expect("set a var");
-        }
+    /// `GET path` through [`send`].
+    async fn fetch_at(
+        path: &str,
+        vars: &[(&str, &str)],
+    ) -> (worker::Response, invocation_log::Captured, f64) {
+        let url = format!("https://example.test{path}");
+        let req = worker::Request::new(&url, worker::Method::Get).expect("request");
+        send(req, vars).await
+    }
+
+    /// A fetch of an unauthorized `/_deploy/prepared`, answered 404 before any
+    /// binding is touched, with `vars` on the Env.
+    async fn fetch(vars: &[(&str, &str)]) -> invocation_log::Captured {
+        let (response, captured, _) = fetch_at("/_deploy/prepared", vars).await;
+        assert_eq!(response.status_code(), 404, "the deploy endpoint answered");
+        captured
+    }
+
+    /// A cron through `run_scheduled_with_config`, on `env` with `vars` added.
+    async fn cron(env: &worker::Env, vars: &[(&str, &str)]) -> invocation_log::Captured {
+        set_vars(env, vars);
         let event = js_sys::Object::new();
         js_sys::Reflect::set(&event, &"cron".into(), &"*/5 * * * *".into()).expect("cron");
         js_sys::Reflect::set(&event, &"scheduledTime".into(), &JsValue::from(0.0)).expect("time");
@@ -2611,7 +2668,7 @@ mod entry_wiring_tests {
         invocation_log::capture();
         run_scheduled_with_config(
             event,
-            env,
+            env.clone(),
             ctx,
             HashMap::new(),
             Ok::<ImpresspressBuilder, Box<dyn std::error::Error>>,
@@ -2652,11 +2709,13 @@ mod entry_wiring_tests {
     }
 
     /// The scheduled entry's invocation reports once too, and its cold
-    /// attempt — failed at its D1 binding, before any statement and before
-    /// anything was assembled — is a `build=gate` line.
+    /// attempt — past the KV probe and failed at its D1 binding, before any
+    /// statement and before anything was assembled — is a `build=gate` line.
     #[wasm_bindgen_test]
     async fn a_cron_that_attempts_a_build_logs_its_d1_cost_line_through_the_entry() {
-        let captured = cron(&[]).await;
+        let env = runtime_cache::tests::env_whose_build_fails_at_d1();
+        let captured = cron(&env, &[]).await;
+        assert_ne!(runtime_cache::tests::kv_calls(&env), 0.0, "it probed KV");
         let built = database::D1Cost {
             built: Some(database::BuildKind::Gate),
             ..database::D1Cost::default()
@@ -2676,7 +2735,8 @@ mod entry_wiring_tests {
     /// A threshold the scheduled entry cannot parse is a warning too.
     #[wasm_bindgen_test]
     async fn a_cron_warns_of_a_threshold_it_cannot_parse() {
-        let captured = cron(&[(environment::D1_ROWS_LOG_THRESHOLD_KEY, "-5")]).await;
+        let env = runtime_cache::tests::env_whose_build_fails_at_d1();
+        let captured = cron(&env, &[(environment::D1_ROWS_LOG_THRESHOLD_KEY, "-5")]).await;
         assert_eq!(captured.costs.len(), 1);
         assert!(
             captured
@@ -2686,6 +2746,86 @@ mod entry_wiring_tests {
             "{:?}",
             captured.lines
         );
+    }
+
+    /// The invocation did no D1 work, attempted no build, and logged one
+    /// warning: the command that sets the token secret, without the value that
+    /// is bound now.
+    fn assert_only_the_command_was_logged(captured: &invocation_log::Captured) {
+        assert_eq!(captured.costs, [database::D1Cost::default()]);
+        let [(level, line)] = &captured.lines[..] else {
+            panic!("{:?}", captured.lines);
+        };
+        assert_eq!(*level, "warn");
+        assert!(
+            line.contains("npx wrangler secret put WAFER_RUN__AUTH__JWT_SECRET"),
+            "{line}"
+        );
+        assert!(!line.contains("0123456789"), "{line}");
+    }
+
+    /// **A Worker without a usable token secret answers 503 before it asks any
+    /// backend**, on every route, and its log names the command that sets the
+    /// secret.
+    #[wasm_bindgen_test]
+    async fn a_worker_without_a_usable_secret_answers_503_before_any_backend() {
+        for vars in NO_USABLE_SECRET {
+            for path in ["/", "/health", "/b/auth/api/login"] {
+                let (mut response, captured, kv_calls) = fetch_at(path, vars).await;
+                assert_eq!(response.status_code(), 503, "{path}");
+                let header = |name| response.headers().get(name).expect("read the header");
+                assert_eq!(header("Cache-Control").as_deref(), Some("no-store"));
+                assert_eq!(header("Retry-After").as_deref(), Some("60"));
+                assert_eq!(
+                    response.text().await.expect("the body"),
+                    "This site is not configured yet. Its log says what is missing."
+                );
+                assert_eq!(kv_calls, 0.0, "{path} asked KV");
+                assert_only_the_command_was_logged(&captured);
+            }
+        }
+    }
+
+    /// **A cron without a usable token secret builds nothing** and logs the
+    /// same line.
+    #[wasm_bindgen_test]
+    async fn a_cron_without_a_usable_secret_builds_nothing() {
+        for vars in NO_USABLE_SECRET {
+            let env = runtime_cache::tests::env_with_failing_kv();
+            let captured = cron(&env, vars).await;
+            assert_eq!(runtime_cache::tests::kv_calls(&env), 0.0, "it asked KV");
+            assert_only_the_command_was_logged(&captured);
+        }
+    }
+
+    /// `/_deploy/init` is answered by its own guard, not by the site's 503:
+    /// whoever runs the deploy gets the text the log line has.
+    #[wasm_bindgen_test]
+    async fn deploy_init_without_a_usable_secret_answers_with_the_command() {
+        let headers = worker::Headers::new();
+        headers
+            .set("X-Deploy-Token", "deploy-token")
+            .expect("set the header");
+        let mut init = worker::RequestInit::new();
+        init.with_method(worker::Method::Post).with_headers(headers);
+        let req = worker::Request::new_with_init("https://example.test/_deploy/init", &init)
+            .expect("request");
+
+        let token = (
+            impresspress_core::config_vars::DEPLOY_TOKEN_KEY,
+            "deploy-token",
+        );
+        let (mut response, captured, kv_calls) = send(req, &[token]).await;
+
+        assert_eq!(response.status_code(), 500);
+        assert_eq!(
+            response.text().await.expect("the body"),
+            "WAFER_RUN__AUTH__JWT_SECRET is missing or too short (0 bytes, need at least 32); \
+             set it with: npx wrangler secret put WAFER_RUN__AUTH__JWT_SECRET"
+        );
+        assert_eq!(kv_calls, 0.0, "the guard comes before any backend");
+        assert_eq!(captured.costs, [database::D1Cost::default()]);
+        assert!(captured.lines.is_empty(), "{:?}", captured.lines);
     }
 }
 

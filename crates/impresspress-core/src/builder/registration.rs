@@ -166,21 +166,16 @@ impl ImpresspressBuilder {
         let logger = self
             .logger
             .ok_or_else(|| RuntimeError::Config("logger service required".into()))?;
+        // Sign-in needs the token secret as much as it needs the services:
+        // the router (step 10) checks every credential with it.
+        let jwt_secret = self.jwt_secret.ok_or_else(|| {
+            RuntimeError::Config(format!(
+                "{} required: give the token secret to ImpresspressBuilder::jwt_secret",
+                crate::blocks::auth::JWT_SECRET_KEY
+            ))
+        })?;
 
-        // 2. Seed the shared JWT secret from config before registering the
-        // config block. Native/Cloudflare have the value now, so the router
-        // reads it as-is. The browser build has no secret yet (auto-generated
-        // into the variables table during boot); it grabbed `jwt_secret_handle`
-        // before `build()` and rotates this same lock once seeding runs, so the
-        // router's per-request read then sees the real value.
-        *self
-            .jwt_secret
-            .write()
-            .expect("builder jwt_secret RwLock poisoned during build") = config
-            .get(crate::blocks::auth::JWT_SECRET_KEY)
-            .unwrap_or_default();
-
-        // Read the middleware config for the site-main flow now, before
+        // 2. Read the middleware config for the site-main flow now, before
         // `config` is moved into the config service block below. Used at step
         // 12 to configure the wafer-run/cors and security-headers steps.
         let cors_allowed_origins =
@@ -520,7 +515,7 @@ impl ImpresspressBuilder {
         crate::blocks::dev::tools::log_selection_refusals(&block_infos);
 
         let router = ImpresspressRouterBlock::with_extra_routes_arc(
-            self.jwt_secret.clone(),
+            jwt_secret,
             feature_config,
             Arc::clone(&block_infos),
             extra_routes.clone(),

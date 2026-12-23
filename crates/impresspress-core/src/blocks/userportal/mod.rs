@@ -302,14 +302,18 @@ async fn handle_update_profile(
         .get(crate::csrf::FIELD_NAME)
         .map(String::as_str)
         .unwrap_or("");
-    if !crate::csrf::verify(ctx, msg, submitted_csrf) {
-        return crate::ui::forbidden_response(
-            ctx,
-            msg,
-            "This form has expired. Reload the page and try again.",
-            crate::ui::SignedOutAction::SignIn,
-        )
-        .await;
+    match crate::csrf::verify(ctx, msg, submitted_csrf) {
+        Ok(true) => {}
+        Ok(false) => {
+            return crate::ui::forbidden_response(
+                ctx,
+                msg,
+                "This form has expired. Reload the page and try again.",
+                crate::ui::SignedOutAction::SignIn,
+            )
+            .await;
+        }
+        Err(e) => return crud::db_error_internal(e, "update profile: csrf token check"),
     }
 
     // A blank name is refused rather than written: nothing legitimately
@@ -368,7 +372,7 @@ mod update_profile_csrf_tests {
 
         let form = format!(
             "name=New+Name&csrf_token={}",
-            crate::csrf::token(&ctx, &msg)
+            crate::csrf::token(&ctx, &msg).unwrap()
         );
         let out =
             handle_update_profile(&ctx, &msg, InputStream::from_bytes(form.into_bytes())).await;
@@ -433,6 +437,26 @@ mod update_profile_csrf_tests {
         assert!(crate::test_support::output_is_error(out, "PermissionDenied").await);
     }
 
+    /// While no token secret is configured the form's token cannot be
+    /// checked: a 500, not the 403 of an expired form, and nothing is
+    /// written.
+    #[tokio::test]
+    async fn an_update_without_a_jwt_secret_is_a_500() {
+        let mut ctx = TestContext::with_userportal().await;
+        seed_user(&ctx, "user-1").await;
+        let msg = auth_msg("create", "/b/userportal/update-profile", "user-1");
+        let form = format!(
+            "name=New+Name&csrf_token={}",
+            crate::csrf::token(&ctx, &msg).unwrap()
+        );
+        ctx.unset_config(crate::blocks::auth::JWT_SECRET_KEY);
+
+        let out =
+            handle_update_profile(&ctx, &msg, InputStream::from_bytes(form.into_bytes())).await;
+        assert_eq!(crate::test_support::output_http_status(out).await, 500);
+        assert_eq!(profile_name(&ctx, "user-1").await, "Old Name");
+    }
+
     /// A blank name is refused, not written. The profile page pre-fills
     /// this field from the user's row; when that read failed the page
     /// rendered `value=""`, and the user's next Save posted it here, which
@@ -445,14 +469,17 @@ mod update_profile_csrf_tests {
         let msg = auth_msg("create", "/b/userportal/update-profile", "user-1");
 
         for blank in ["", "+++"] {
-            let form = format!("csrf_token={}&name={blank}", crate::csrf::token(&ctx, &msg));
+            let form = format!(
+                "csrf_token={}&name={blank}",
+                crate::csrf::token(&ctx, &msg).unwrap()
+            );
             let (status, _) = super::test_support::browser_request(&ctx, msg.clone(), &form).await;
             assert_eq!(status, 400, "name={blank:?} must be refused");
             assert_eq!(profile_name(&ctx, "user-1").await, "Old Name");
         }
 
         // A form with no `name` field at all is the same blank.
-        let form = format!("csrf_token={}", crate::csrf::token(&ctx, &msg));
+        let form = format!("csrf_token={}", crate::csrf::token(&ctx, &msg).unwrap());
         let (status, _) = super::test_support::browser_request(&ctx, msg.clone(), &form).await;
         assert_eq!(status, 400, "a missing name must be refused");
         assert_eq!(profile_name(&ctx, "user-1").await, "Old Name");
@@ -468,7 +495,7 @@ mod update_profile_csrf_tests {
 
         let form = format!(
             "csrf_token={}&name=+New+Name+",
-            crate::csrf::token(&ctx, &msg)
+            crate::csrf::token(&ctx, &msg).unwrap()
         );
         let (status, _) = super::test_support::browser_request(&ctx, msg, &form).await;
         assert_eq!(status, 303);
@@ -486,7 +513,7 @@ mod update_profile_csrf_tests {
 
         let form = format!(
             "name=New+Name&csrf_token={}",
-            crate::csrf::token(&ctx, &msg_b)
+            crate::csrf::token(&ctx, &msg_b).unwrap()
         );
         let out =
             handle_update_profile(&ctx, &msg_a, InputStream::from_bytes(form.into_bytes())).await;

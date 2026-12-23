@@ -20,7 +20,7 @@ use impresspress_core::{
 use wafer_core::interfaces::storage::service::StorageService;
 
 use crate::{
-    environment::{packaged_prepared_runtime_plan, CfEnvironment},
+    environment::{jwt_secret_fix, packaged_prepared_runtime_plan, CfEnvironment},
     kv_cached_db, request_services, runner,
     runtime_build::{
         boot_deploy_runtime, build_deploy_runtime, fresh_variables_snapshot, open_build_database,
@@ -67,31 +67,11 @@ where
         return worker::Response::error("unauthorized", 401);
     }
 
-    // Deploy-time JWT guard: fail fast with an actionable error when the
-    // JWT secret is missing or too short, rather than letting the funnel
-    // run and every downstream auth op start failing. Reads the same captured
-    // value `build_runtime` uses, which is empty when the secret is unbound.
-    //
-    // This is deliberately narrower than the request path: `crypto_service`'s
-    // `jwt()` surfaces a missing/short secret per-operation instead of at
-    // worker boot, because a broken-auth deployment beats a boot-looping
-    // one (see crypto_service.rs:34-38). That adjudication is unchanged
-    // here — this guard only runs inside the operator-driven `/_deploy/init`
-    // funnel (a production deploy or `impresspress serve --target cloudflare`),
-    // where the operator is watching and fail-fast is the native-parity
-    // point; it never runs on the request path.
-    let jwt_secret_len = environment.jwt_secret().len();
-    if jwt_secret_len < wafer_block_crypto::primitives::MIN_JWT_SECRET_LEN {
-        return worker::Response::error(
-            format!(
-                "{} is missing or too short ({jwt_secret_len} bytes, need at least {}); \
-                 set it with: wrangler secret put {}",
-                impresspress_core::blocks::auth::JWT_SECRET_KEY,
-                wafer_block_crypto::primitives::MIN_JWT_SECRET_LEN,
-                impresspress_core::blocks::auth::JWT_SECRET_KEY,
-            ),
-            500,
-        );
+    // No runtime is built without a usable token secret. The operator who runs
+    // the deploy gets the text the Worker's log has when a request or a cron
+    // meets the same state (`route_request`).
+    if let Err(error) = environment.jwt_secret() {
+        return worker::Response::error(jwt_secret_fix(&error), 500);
     }
 
     if prepare_plan {

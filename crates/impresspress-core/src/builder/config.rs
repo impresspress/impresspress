@@ -385,6 +385,23 @@ mod tests {
         assert!(!error.contains(DATABASE_TYPE_KEY), "{error}");
     }
 
+    /// The token secret is as required as the services: a builder that has
+    /// all of them and no secret is refused, and the error names the key.
+    #[test]
+    fn build_requires_the_jwt_secret() {
+        let builder = crate::builder::prepared::tests::serviced_without_jwt_secret(
+            ImpresspressBuilder::new(),
+        );
+        match builder.build() {
+            Err(RuntimeError::Config(message)) => assert!(
+                message.contains(crate::blocks::auth::JWT_SECRET_KEY),
+                "{message}"
+            ),
+            Err(other) => panic!("expected a config error, got {other}"),
+            Ok(_) => panic!("a builder with no token secret must not build"),
+        }
+    }
+
     /// `republish` is not a second writer of the dialect: it refuses the key
     /// and writes nothing, so the runtime's published value stands.
     #[tokio::test]
