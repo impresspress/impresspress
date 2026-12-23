@@ -519,11 +519,11 @@ Land it as its own small PR after PR #40 merges, with ruling 5.5's amendment
   `ssrf_revalidating_redirect_policy` — three different answers to the same
   question, one per platform, each because of what that platform's client
   exposes.
-- **Response-cap constant is now `impresspress_core::streaming::MAX_NETWORK_
-  RESPONSE_BYTES`.** Unlike the native `wafer_block_network::service::
-  DEFAULT_MAX_RESPONSE_BYTES` it is NOT operator-tunable
-  (`WAFER_RUN__NETWORK__MAX_RESPONSE_BYTES` is read only on native). If wasm
-  adapters ever gain config plumbing, this is a candidate to unify further.
+- **The browser's response cap is fixed**
+  (`impresspress_core::streaming::MAX_NETWORK_RESPONSE_BYTES`). Native and
+  Cloudflare take the `WAFER_RUN__NETWORK__*` limits through
+  `NetworkService::configure`, which `BrowserNetworkService` does not
+  implement. Once it does, the constant can go.
 - **`impresspress-cloudflare` has eight pre-existing clippy lints** under
   `--target wasm32-unknown-unknown --all-targets -- -D warnings`
   (`runtime_cache.rs:1809,1999,2000`, `boot_hooks.rs:403,404`,

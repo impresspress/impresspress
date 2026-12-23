@@ -1,8 +1,8 @@
 //! The Worker the Miniflare D1-outage harness (`scripts/miniflare-outage/`)
 //! deploys and drives.
 //!
-//! It is impresspress and nothing else, in one of two shapes picked by the
-//! [`SHAPE_VAR`] Worker var, so that one wasm build serves every scenario:
+//! It is impresspress and nothing else, in one of the shapes below, picked by
+//! the [`SHAPE_VAR`] Worker var, so that one wasm build serves every scenario:
 //!
 //! - **`wafer-site`** — shaped as the wafer.run site deploys on Cloudflare
 //!   (`site/src/lib.rs`, `register_post_build_for_site`): a content block
@@ -18,6 +18,9 @@
 //!   snapshot the runtime build takes. A consumer's block can (D1 outage plan
 //!   I2g: a block whose own `Init` makes D1 reset), and this one stands for it,
 //!   so the harness can fail that block's statement alone.
+//! - **`network-limits`** — impresspress with the network block's five limits
+//!   set, plus one block, [`LimitsProbe`], which fetches an upstream through
+//!   the network block and reports how much of the body reached it.
 //!
 //! The var is read here, before `run_with_config`, and is not part of the
 //! runtime's identity: a harness scenario deploys one shape for its whole
@@ -25,17 +28,25 @@
 
 #[cfg(feature = "target-cloudflare")]
 mod worker_entry {
-    use std::sync::Arc;
+    use std::{
+        collections::HashMap,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
 
     use impresspress_core::builder::ImpresspressBuilder;
+    use wafer_block::{codec, wire::network::Request, ServiceOp, StreamEvent};
     use wafer_core::{clients::database as db, interfaces::storage::service::StorageService};
     use wafer_run::{
         Block, BlockInfo, Context, ErrorCode, InputStream, LifecycleEvent, LifecycleType, Message,
-        MetaEntry, OutputStream, Wafer, WaferError, META_RESP_CONTENT_TYPE,
+        MetaEntry, OutputStream, ResourceGrant, ResourceType, Wafer, WaferError,
+        META_RESP_CONTENT_TYPE,
     };
 
-    /// The Worker var naming the shape: `wafer-site`, `wafer-site-init-reader`
-    /// or `impresspress-site`.
+    /// The Worker var naming the shape: `wafer-site`, `wafer-site-init-reader`,
+    /// `impresspress-site` or `network-limits`.
     pub const SHAPE_VAR: &str = "MINIFLARE_FIXTURE_SHAPE";
 
     /// The release folder the content block serves, as wafer-site's
@@ -163,6 +174,137 @@ mod worker_entry {
         Ok(())
     }
 
+    /// Fetches one upstream through the network block and reports what reached
+    /// it: `/limits/buffered/<case>` as a buffered request,
+    /// `/limits/streamed/<case>` as a streamed one. The answer is a 200 with
+    /// `{"ok":bool,"bytes":n,"error":string}`: whether the response body
+    /// arrived whole, how much of it arrived, and what ended it early.
+    struct LimitsProbe;
+
+    impl LimitsProbe {
+        const NAME: &'static str = "miniflare/limits-probe";
+
+        /// What the shape's deployment sets, as a site would.
+        const CONFIG: [(&'static str, &'static str); 5] = [
+            ("WAFER_RUN__NETWORK__MAX_RESPONSE_BYTES", "1000"),
+            ("WAFER_RUN__NETWORK__CONNECT_TIMEOUT_SECS", "1"),
+            ("WAFER_RUN__NETWORK__READ_TIMEOUT_SECS", "1"),
+            ("WAFER_RUN__NETWORK__REQUEST_TIMEOUT_SECS", "3"),
+            ("WAFER_RUN__NETWORK__STREAM_TIMEOUT_SECS", "3"),
+        ];
+
+        /// `op`, the network block's buffered or streaming request, for `url`:
+        /// how many bytes of the body arrived, and the error that ended it
+        /// early. Both answer alike: the response head as the first frame, the
+        /// body after it.
+        async fn fetch(ctx: &dyn Context, op: &str, url: String) -> (usize, Option<WaferError>) {
+            let request = codec::encode(&Request {
+                method: "GET".to_string(),
+                url,
+                headers: HashMap::new(),
+                body: None,
+            });
+            let request = match request {
+                Ok(request) => InputStream::from_bytes(request),
+                Err(error) => return (0, Some(error)),
+            };
+            let mut response = ctx
+                .call_block("wafer-run/network", Message::new(op), request)
+                .await;
+            // The head is read off the producer first, so that only the body
+            // is counted.
+            response.peek().await;
+            let received = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&received);
+            response.rewrite_produced(move |event| {
+                if let StreamEvent::Chunk(chunk) = &event {
+                    count.fetch_add(chunk.len(), Ordering::Relaxed);
+                }
+                Some(event)
+            });
+            let error = response.collect_buffered().await.err();
+            (received.load(Ordering::Relaxed), error.map(Into::into))
+        }
+    }
+
+    #[wafer_block::wafer_async_trait]
+    impl Block for LimitsProbe {
+        fn info(&self) -> BlockInfo {
+            BlockInfo::new(
+                Self::NAME,
+                "0.0.1",
+                "http-handler@v1",
+                "fetches an upstream",
+            )
+        }
+
+        async fn handle(
+            &self,
+            ctx: &dyn Context,
+            msg: Message,
+            _input: InputStream,
+        ) -> OutputStream {
+            let case = msg.path().strip_prefix("/limits/");
+            let (op, case) = match case.and_then(|case| case.split_once('/')) {
+                Some(("buffered", case)) => (ServiceOp::NETWORK_DO_REQUEST, case),
+                Some(("streamed", case)) => (ServiceOp::NETWORK_DO_REQUEST_STREAMING, case),
+                _ => return OutputStream::error(WaferError::new(ErrorCode::NotFound, "Not found")),
+            };
+            let (bytes, error) =
+                Self::fetch(ctx, op, format!("https://upstream.example/{case}")).await;
+            let report = serde_json::json!({
+                "ok": error.is_none(),
+                "bytes": bytes,
+                "error": error.map_or_else(String::new, |error| error.message),
+            });
+            OutputStream::respond_with_meta(
+                report.to_string().into_bytes(),
+                vec![MetaEntry {
+                    key: META_RESP_CONTENT_TYPE.to_string(),
+                    value: "application/json".to_string(),
+                }],
+            )
+        }
+
+        async fn lifecycle(
+            &self,
+            _ctx: &dyn Context,
+            _event: LifecycleEvent,
+        ) -> Result<(), WaferError> {
+            Ok(())
+        }
+    }
+
+    /// Add [`LimitsProbe`] and the network grant for its upstream, before
+    /// `build()`.
+    fn with_limits_probe(
+        builder: ImpresspressBuilder,
+    ) -> Result<ImpresspressBuilder, Box<dyn std::error::Error>> {
+        Ok(builder
+            .extra_block(LimitsProbe::NAME, Arc::new(LimitsProbe))
+            .wrap_grants(vec![ResourceGrant::read(
+                LimitsProbe::NAME,
+                "https://upstream.example/*",
+            )
+            .typed(ResourceType::Network)]))
+    }
+
+    /// Route `/limits/**` to [`LimitsProbe`], after `build()`.
+    fn route_limits_probe(
+        wafer: &mut Wafer,
+        _storage: Arc<dyn StorageService>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        wafer.add_block_config(
+            "wafer-run/router",
+            serde_json::json!({ "routes": [
+                { "path": "/b/**",      "block": "impresspress/router" },
+                { "path": "/health",    "block": "impresspress/router" },
+                { "path": "/limits/**", "block": LimitsProbe::NAME },
+            ] }),
+        );
+        Ok(())
+    }
+
     /// Cloudflare Worker `fetch` entrypoint: [`impresspress_cloudflare::run`]
     /// with this fixture's shape.
     #[worker::event(fetch)]
@@ -183,9 +325,21 @@ mod worker_entry {
             "impresspress-site" => {
                 impresspress_cloudflare::run(req, env, ctx, Ok, |_wafer, _storage| Ok(())).await
             }
+            "network-limits" => {
+                let config = LimitsProbe::CONFIG.map(|(k, v)| (k.to_string(), v.to_string()));
+                impresspress_cloudflare::run_with_config(
+                    req,
+                    env,
+                    ctx,
+                    config.into(),
+                    with_limits_probe,
+                    route_limits_probe,
+                )
+                .await
+            }
             other => Err(worker::Error::RustError(format!(
-                "{SHAPE_VAR} is {other:?}; expected \"wafer-site\", \"wafer-site-init-reader\" \
-                 or \"impresspress-site\""
+                "{SHAPE_VAR} is {other:?}; expected \"wafer-site\", \"wafer-site-init-reader\", \
+                 \"impresspress-site\" or \"network-limits\""
             ))),
         }
     }
