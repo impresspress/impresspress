@@ -711,20 +711,21 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn each_session_gets_a_new_deploy_token_and_token_secret() {
-        use std::{fs, os::unix::fs::PermissionsExt};
+        use std::{fs, os::unix::fs::symlink};
 
         let dir = tempfile::tempdir().expect("a folder");
         let arguments = dir.path().join("arguments");
         let stand_in = dir.path().join("wrangler");
-        fs::write(
-            &stand_in,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
-                arguments.display()
+        // Linked, not written: `program` in `tests/support/cloudflare_cli.rs`
+        // says why.
+        symlink(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/stand_ins/record-arguments"
             ),
+            &stand_in,
         )
-        .expect("write the stand-in");
-        fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).expect("make it run");
+        .expect("place the stand-in");
 
         let mut sessions = Vec::new();
         for _ in 0..2 {

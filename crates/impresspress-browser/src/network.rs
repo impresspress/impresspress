@@ -108,7 +108,7 @@ impl NetworkService for BrowserNetworkService {
     ///
     /// Response bytes are capped at
     /// [`MAX_NETWORK_RESPONSE_BYTES`](impresspress_core::streaming::MAX_NETWORK_RESPONSE_BYTES),
-    /// the cap shared with the Cloudflare adapter, and enforced on the JS side
+    /// the fixed cap only this adapter has, and enforced on the JS side
     /// because that is where the bytes are read — an advertised
     /// `Content-Length` over the cap is refused before the body is touched, and
     /// the running total is checked per chunk for a chunked response that

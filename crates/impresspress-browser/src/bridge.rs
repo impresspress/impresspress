@@ -169,7 +169,7 @@ extern "C" {
     /// running total is checked per chunk for a response that advertises
     /// nothing. Passed in rather than hardcoded on the JS side so
     /// `impresspress_core::streaming::MAX_NETWORK_RESPONSE_BYTES` stays the
-    /// single definition, shared with the Cloudflare adapter.
+    /// single definition.
     /// Returns a plain JS object
     /// `{ status, headers: [[name, value], ...], body: Uint8Array }` —
     /// NOT a JSON string, and headers are an array of PAIRS so a repeated
