@@ -47,7 +47,7 @@ use crate::{
     },
     http::{err_bad_request, err_forbidden},
     platform_state::{
-        user_roles,
+        user_roles::{self, RoleName},
         variables::{self, NewVariable, VariablePatch, VariableRow},
     },
     util::{validate_config_value, validate_declared_config_value, RecordExt},
@@ -277,8 +277,8 @@ pub(super) async fn role_name_taken(
     }
 }
 
-/// Create a role with the given name and optional description, writing an
-/// audit-log row. `description` / `permissions` default to empty.
+/// Create a role with the given name ([`RoleName`]) and optional description,
+/// writing an audit-log row. `description` / `permissions` default to empty.
 pub(super) async fn create_role(
     ctx: &dyn Context,
     msg: &Message,
@@ -286,9 +286,8 @@ pub(super) async fn create_role(
     description: Option<&str>,
     permissions: Option<Vec<String>>,
 ) -> Result<db::Record, OutputStream> {
-    if name.is_empty() {
-        return Err(err_bad_request("Role name is required"));
-    }
+    let name = RoleName::parse(name).map_err(|e| err_bad_request(&e))?;
+    let name = name.as_str();
     let admin_id = msg.user_id().to_string();
 
     let mut data = crate::util::json_map(serde_json::json!({

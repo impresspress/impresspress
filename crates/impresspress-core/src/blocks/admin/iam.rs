@@ -15,7 +15,7 @@ use crate::{
     blocks::{auth::bump_auth_version, crud},
     db_read::{self, Bound},
     http::{err_bad_request, err_conflict, err_forbidden, err_not_found, ok_json},
-    platform_state::user_roles::{self, Assigned},
+    platform_state::user_roles::{self, Assigned, RoleName},
     util::{json_map, RecordExt},
 };
 
@@ -104,6 +104,10 @@ pub(super) async fn handle_update_role(
         Ok(b) => b,
         Err(e) => return err_bad_request(&format!("Invalid body: {e}")),
     };
+    let name = match body.name.as_deref().map(RoleName::parse).transpose() {
+        Ok(name) => name,
+        Err(e) => return err_bad_request(&e),
+    };
 
     // Protect system roles from name changes (renaming "admin" would break
     // auth). The guard read must fail closed: success / not-found / infra
@@ -117,7 +121,7 @@ pub(super) async fn handle_update_role(
     };
 
     let is_system = existing.bool_field("is_system");
-    if is_system && body.name.is_some() {
+    if is_system && name.is_some() {
         return err_forbidden("Cannot rename system roles");
     }
 
@@ -126,15 +130,15 @@ pub(super) async fn handle_update_role(
     // that does not carry the grants with it leaves every assignment naming a
     // role that no longer exists, so the grant silently stops matching.
     let old_name = existing.str_field("name").to_string();
-    let rename_to = body
-        .name
-        .as_deref()
+    let rename_to = name
+        .as_ref()
+        .map(RoleName::as_str)
         .filter(|name| *name != old_name)
         .map(str::to_string);
 
     let mut data = HashMap::new();
-    if let Some(name) = body.name {
-        data.insert("name".to_string(), serde_json::Value::String(name));
+    if let Some(name) = &name {
+        data.insert("name".to_string(), serde_json::json!(name.as_str()));
     }
     if let Some(description) = body.description {
         data.insert(
@@ -1819,6 +1823,89 @@ mod tests {
             versions().await.expect("auth versions"),
             before,
             "a refused rename must not invalidate anyone's sessions"
+        );
+    }
+
+    /// Every stored role's name.
+    async fn role_names(ctx: &TestContext) -> Vec<String> {
+        let mut names: Vec<String> = db_read::list_every(ctx, ROLES_TABLE, Vec::new())
+            .await
+            .expect("list roles")
+            .iter()
+            .map(|role| role.str_field("name").to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// An account's roles travel as one list with commas between them, so a
+    /// role's name has none, and no spaces around it: a new role and a rename
+    /// alike.
+    #[tokio::test]
+    async fn a_role_name_has_no_comma_and_no_spaces_around_it() {
+        let ctx = TestContext::with_auth()
+            .await
+            .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
+        let create = |name: &'static str| {
+            let ctx = &ctx;
+            async move {
+                let out = handle_create_role(
+                    ctx,
+                    &admin_msg("create", "/b/admin/api/iam/roles"),
+                    body_input(serde_json::json!({ "name": name })),
+                )
+                .await;
+                wafer_block::http_codec::collect_http_response(out).await
+            }
+        };
+        let seeded = role_names(&ctx).await;
+
+        for refused in ["billing, admin", "", "   "] {
+            assert_eq!(create(refused).await.status, 400, "{refused:?}");
+        }
+        assert_eq!(role_names(&ctx).await, seeded, "nothing is stored");
+
+        let created = create(" editor ").await;
+        let role: serde_json::Value = serde_json::from_slice(&created.body).expect("JSON");
+        assert_eq!(role["name"], "editor", "{role}");
+        let id = role["id"].as_str().expect("the role's id").to_string();
+
+        ctx.seed_auth_user("u-1").await;
+        user_roles::assign(&ctx, "u-1", "editor", "")
+            .await
+            .expect("grant the role");
+        let rename = |name: &'static str| {
+            let (ctx, id) = (&ctx, &id);
+            async move {
+                let out = handle_update_role(
+                    ctx,
+                    &update_role_msg(id),
+                    body_input(serde_json::json!({ "name": name })),
+                )
+                .await;
+                let status = crate::test_support::output_http_status(out).await;
+                let role = db::get(ctx, ROLES_TABLE, id).await.expect("the role");
+                let grants = user_roles::list_for_user(ctx, "u-1").await.expect("grants");
+                (
+                    status,
+                    role.str_field("name").to_string(),
+                    grants
+                        .into_iter()
+                        .map(|grant| grant.role)
+                        .collect::<Vec<_>>(),
+                )
+            }
+        };
+        for refused in ["billing, admin", ""] {
+            assert_eq!(
+                rename(refused).await,
+                (400, "editor".to_string(), vec!["editor".to_string()]),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(
+            rename(" writer ").await,
+            (200, "writer".to_string(), vec!["writer".to_string()])
         );
     }
 

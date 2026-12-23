@@ -250,6 +250,9 @@ signup page does the same.
   The redemption that creates the administrator ends every other token.
 - **A token is redeemed and used for nothing else.** `require_role` of `auth@v1`
   takes the credentials of an account, and no bootstrap token.
+- **Role names.** `POST /b/admin/api/iam/roles` and
+  `PATCH /b/admin/api/iam/roles/{id}` drop the spaces around a name and refuse
+  an empty one, or one with a comma, with a 400.
 
 **Why.** Visitors may sign up before the administrator is set up, and a mistake
 in the settings can be corrected in the same place.

@@ -38,6 +38,35 @@ use crate::{
 
 pub const TABLE: &str = "impresspress__admin__user_roles";
 
+/// The name of a role: what a role definition stores and every grant of that
+/// role repeats. Without spaces around it, not empty, and without a comma.
+///
+/// A signed-in request carries its account's roles as one comma-separated
+/// list (`auth.user_roles`, which `util::is_admin` reads), so a comma there
+/// ends a name and is never part of one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleName(String);
+
+impl RoleName {
+    /// `raw` as a role name, or what is wrong with it. Spaces around it are
+    /// dropped.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err("Role name is required".to_string());
+        }
+        if name.contains(',') {
+            return Err("A role name cannot contain a comma".to_string());
+        }
+        Ok(Self(name.to_string()))
+    }
+
+    /// The name, as it is stored.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// One row of the user_roles table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserRoleRow {
@@ -456,6 +485,20 @@ mod tests {
         assert!(admin_exists(&ctx).await.expect("an admin"));
         remove(&ctx, &admin.id).await.expect("remove");
         assert!(!admin_exists(&ctx).await.expect("the admin is gone"));
+    }
+
+    #[test]
+    fn a_role_name_is_trimmed_not_empty_and_has_no_comma() {
+        for (raw, name) in [
+            ("editor", "editor"),
+            (" editor\t", "editor"),
+            ("Site editor", "Site editor"),
+        ] {
+            assert_eq!(RoleName::parse(raw).expect(raw).as_str(), name);
+        }
+        for raw in ["", "  ", ",", "billing,admin", "billing, admin", "admin,"] {
+            assert!(RoleName::parse(raw).is_err(), "{raw:?}");
+        }
     }
 
     /// The bulk lookup behind the admin user list buckets every requested
