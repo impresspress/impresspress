@@ -58,9 +58,11 @@
 //!
 //! Inside a [`crate::flush_scope`] — one request — the mutations share one
 //! flush instead: each records that the scope owes one, and the scope flushes
-//! once when the request's work is done, before its reply is returned. A
-//! flush exports the whole database, so it costs the same for one row as for
-//! nine, and a request that activates a generation makes about nine.
+//! once when the request's work is done, before its reply is returned. Work
+//! that needs its records on disk before it goes on asks for a flush of its
+//! own ([`crate::flush_scope::persist_now`]). A flush exports the whole
+//! database, so it costs the same for one row as for six, and a request that
+//! activates a generation makes about six mutations.
 //!
 //! The contract itself lives in [`with_flush_mapped`] and its precedence rules
 //! in [`resolve_flush_outcome`], because this is not the only writer to that
@@ -134,7 +136,8 @@ pub struct BrowserDatabaseService;
 /// The crate's ONE durability contract: run a mutating `op`, then flush the
 /// sql.js database to OPFS exactly once, whatever `op` returned — or, inside
 /// a [`crate::flush_scope`], record that the scope owes that flush, which it
-/// performs once at its own end.
+/// performs once at its own end, or sooner when it is asked to
+/// ([`crate::flush_scope::persist_now`]).
 ///
 /// [`BrowserDatabaseService::with_flush`] is this with `E = DatabaseError`;
 /// `vector::service` is the other caller, with `E = VectorError`. `map_flush`

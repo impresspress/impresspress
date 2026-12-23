@@ -9076,10 +9076,10 @@
         "properties": {
           "activation": {
             "additionalProperties": false,
-            "description": "The activation in progress, if any.",
+            "description": "The activation in progress, or one that failed and is still to be put\nback; null when there is neither.",
             "properties": {
               "detail": {
-                "description": "Human-readable detail for the progress panel.",
+                "description": "Human-readable detail for the progress panel: why it failed, for phase\n`failed`, and empty for every other.",
                 "type": "string"
               },
               "generation_id": {
@@ -9116,7 +9116,7 @@
                   },
                   {
                     "const": "failed",
-                    "description": "The activation was abandoned; the previous generation is still live.",
+                    "description": "The activation failed, and what it changed is not all put back yet:\nthe next publish or start tries again. The previous generation is\nstill the active one.",
                     "type": "string"
                   }
                 ]
@@ -9808,7 +9808,7 @@
                     },
                     {
                       "const": "failed",
-                      "description": "The activation was abandoned; the previous generation is still live.",
+                      "description": "The activation failed, and what it changed is not all put back yet:\nthe next publish or start tries again. The previous generation is\nstill the active one.",
                       "type": "string"
                     }
                   ]
@@ -10130,7 +10130,7 @@
                     },
                     {
                       "const": "failed",
-                      "description": "The activation was abandoned; the previous generation is still live.",
+                      "description": "The activation failed, and what it changed is not all put back yet:\nthe next publish or start tries again. The previous generation is\nstill the active one.",
                       "type": "string"
                     }
                   ]
@@ -10376,7 +10376,7 @@
                     },
                     {
                       "const": "failed",
-                      "description": "The activation was abandoned; the previous generation is still live.",
+                      "description": "The activation failed, and what it changed is not all put back yet:\nthe next publish or start tries again. The previous generation is\nstill the active one.",
                       "type": "string"
                     }
                   ]
@@ -11158,7 +11158,7 @@
                     },
                     {
                       "const": "failed",
-                      "description": "The activation was abandoned; the previous generation is still live.",
+                      "description": "The activation failed, and what it changed is not all put back yet:\nthe next publish or start tries again. The previous generation is\nstill the active one.",
                       "type": "string"
                     }
                   ]
@@ -11479,7 +11479,7 @@
                     },
                     {
                       "const": "failed",
-                      "description": "The activation was abandoned; the previous generation is still live.",
+                      "description": "The activation failed, and what it changed is not all put back yet:\nthe next publish or start tries again. The previous generation is\nstill the active one.",
                       "type": "string"
                     }
                   ]

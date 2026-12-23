@@ -40,9 +40,17 @@
 //! the same pair, forever.
 //!
 //! A colliding deletion therefore runs before the write it collides with. This
-//! is the *only* reordering, and it is safe on the reader argument above:
-//! those two paths are the same name, so the old file was already unreachable
-//! the moment the new one was meant to exist.
+//! is the *only* reordering of a publish, and it is safe on the reader argument
+//! above: those two paths are the same name, so the old file was already
+//! unreachable the moment the new one was meant to exist.
+//!
+//! The way back from a publish that failed ([`republish_site`]) makes every
+//! deletion first. What the attempt added may be what filled the disk, and is
+//! then the room that the files it replaced need. A reader of the live
+//! document misses nothing then: it names none of those files. But where the
+//! attempt had got as far as its own `index.html`, a reader can get that
+//! document without the files only the attempt had, until the live
+//! `index.html` is back, which is last here too.
 //!
 //! The backend must also drop a directory the deletions have emptied
 //! (`bridge.js::storageDelete` prunes upward), or the emptied `blog` would
@@ -98,7 +106,7 @@
 //! same path, same sha — and re-uploading the whole site on every keystroke
 //! would make a one-line edit cost as much as the site is big.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use wafer_core::clients::storage;
 use wafer_run::{context::Context, ErrorCode, WaferError};
@@ -131,6 +139,45 @@ pub async fn publish_site(
     prev: Option<&SiteManifest>,
     next: &SiteManifest,
 ) -> Result<Vec<String>, WaferError> {
+    let done = publish(ctx, prev, next, Way::On).await?;
+    Ok(done.touched)
+}
+
+/// Publish `live` again over a publish of `attempted` that failed, however
+/// far it had got. `attempted` is `None` when nothing says what that was.
+///
+/// As [`publish_site`], with two differences. Every deletion comes first; the
+/// module docs say why, and what a reader can get meanwhile. And a file whose
+/// content is no longer stored can never be put back, so it is logged and
+/// passed over: the folder keeps what it has at its path. Returns the paths
+/// of those files, spelled as [`publish_site`] spells its own.
+pub async fn republish_site(
+    ctx: &dyn Context,
+    attempted: Option<&SiteManifest>,
+    live: &SiteManifest,
+) -> Result<Vec<String>, WaferError> {
+    let done = publish(ctx, attempted, live, Way::Back).await?;
+    Ok(done.passed_over)
+}
+
+/// Which way a [`publish`] goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// To the next generation: [`publish_site`].
+    On,
+    /// To the one that is live: [`republish_site`].
+    Back,
+}
+
+/// The one publish behind [`publish_site`] and [`republish_site`]. On the way
+/// back every deletion comes before the first write, and not only the ones a
+/// write needs out of its way.
+async fn publish(
+    ctx: &dyn Context,
+    prev: Option<&SiteManifest>,
+    next: &SiteManifest,
+    way: Way,
+) -> Result<Done, WaferError> {
     let recorded = seed_info::llms(ctx).await?;
     let sandbox_llms = recorded.text.map(SandboxLlms::new);
     // What is in the folder: `prev`'s files, and the sandbox's `llms.txt` if
@@ -150,18 +197,18 @@ pub async fn publish_site(
     }
     let next_by_path = published_view(&next.files, sandbox_llms.as_ref());
 
-    let (colliding, rest): (Vec<&str>, Vec<&str>) = prev_by_path
+    let (first, rest): (Vec<&str>, Vec<&str>) = prev_by_path
         .keys()
         .filter(|path| !next_by_path.contains_key(*path))
         .copied()
-        .partition(|path| collides_with_any(path, &next_by_path));
+        .partition(|path| way == Way::Back || collides_with_any(path, &next_by_path));
 
-    let mut touched = Vec::new();
+    let mut done = Done::default();
 
     // 1. Deletions that stand in the way of a write below.
-    for path in &colliding {
+    for path in &first {
         remove(ctx, path).await?;
-        touched.push(path.to_string());
+        done.touched.push(path.to_string());
     }
 
     // 2. Every changed non-entrypoint file.
@@ -169,21 +216,19 @@ pub async fn publish_site(
         if *path == ENTRYPOINT || is_unchanged(&prev_by_path, path, *entry) {
             continue;
         }
-        write(ctx, *entry).await?;
-        touched.push(path.to_string());
+        done.write(ctx, *entry, way).await?;
     }
 
     // 3. The remaining files the new manifest no longer holds.
     for path in &rest {
         remove(ctx, path).await?;
-        touched.push(path.to_string());
+        done.touched.push(path.to_string());
     }
 
     // 4. The entrypoint, last.
     if let Some(entry) = next_by_path.get(ENTRYPOINT) {
         if !is_unchanged(&prev_by_path, ENTRYPOINT, *entry) {
-            write(ctx, *entry).await?;
-            touched.push(ENTRYPOINT.to_string());
+            done.write(ctx, *entry, way).await?;
         }
     }
 
@@ -195,7 +240,7 @@ pub async fn publish_site(
     if published_now != recorded.published_sha256.as_deref() {
         seed_info::set_llms_published(ctx, published_now).await?;
     }
-    Ok(touched)
+    Ok(done)
 }
 
 /// Put the sandbox's `llms.txt` where `recorded` and the active generation
@@ -313,6 +358,13 @@ impl Published<'_> {
             Self::Sandbox(llms) => &llms.entry,
         }
     }
+
+    async fn content(&self, ctx: &dyn Context) -> Result<Cow<'_, [u8]>, WaferError> {
+        match self {
+            Self::Site(entry) => blobs::get(ctx, &entry.sha256).await.map(Cow::Owned),
+            Self::Sandbox(llms) => Ok(Cow::Borrowed(&llms.bytes)),
+        }
+    }
 }
 
 /// What publishing `files` puts in the folder: the files themselves, plus the
@@ -338,25 +390,51 @@ fn published_view<'a>(
     view
 }
 
-/// Write one file into the published folder.
-async fn write(ctx: &dyn Context, file: Published<'_>) -> Result<(), WaferError> {
-    let entry = file.entry();
-    let stored;
-    let bytes = match file {
-        Published::Site(entry) => {
-            stored = blobs::get(ctx, &entry.sha256).await?;
-            &stored
-        }
-        Published::Sandbox(llms) => &llms.bytes,
-    };
-    storage::put(
-        ctx,
-        &site_folder(),
-        &entry.path,
-        bytes,
-        entry.content_type(),
-    )
-    .await
+/// What a [`publish`] has done so far.
+#[derive(Default)]
+struct Done {
+    /// Every path it wrote or removed, in the order it touched them.
+    touched: Vec<String>,
+    /// The paths it had no content for on the way back.
+    passed_over: Vec<String>,
+}
+
+impl Done {
+    /// Write one file into the published folder.
+    ///
+    /// Content that is not stored is an error on the way to a new generation,
+    /// and passed over on the way back ([`republish_site`]).
+    async fn write(
+        &mut self,
+        ctx: &dyn Context,
+        file: Published<'_>,
+        way: Way,
+    ) -> Result<(), WaferError> {
+        let entry = file.entry();
+        let content = match file.content(ctx).await {
+            Err(e) if way == Way::Back && e.code == ErrorCode::NotFound => {
+                tracing::error!(
+                    path = %entry.path,
+                    sha256 = %entry.sha256,
+                    "dev sandbox: the content of a file of the live site is no longer stored; \
+                     the published folder keeps what it has at its path",
+                );
+                self.passed_over.push(entry.path.clone());
+                return Ok(());
+            }
+            read => read?,
+        };
+        storage::put(
+            ctx,
+            &site_folder(),
+            &entry.path,
+            &content,
+            entry.content_type(),
+        )
+        .await?;
+        self.touched.push(entry.path.clone());
+        Ok(())
+    }
 }
 
 /// Remove one path from the published folder.
@@ -378,8 +456,13 @@ fn is_unchanged(prev: &BTreeMap<&str, &str>, path: &str, file: Published<'_>) ->
 
 #[cfg(test)]
 mod tests {
+    use wafer_block::ServiceOp;
+
     use super::*;
-    use crate::{blocks::dev::test_support::FakeControl, test_support::TestContext};
+    use crate::{
+        blocks::dev::test_support::FakeControl,
+        test_support::{FailingServiceOpContext, TestContext},
+    };
 
     /// Store `content` as a blob and describe it as a manifest entry.
     async fn entry(ctx: &TestContext, path: &str, content: &[u8]) -> FileEntry {
@@ -630,6 +713,60 @@ mod tests {
         publish_site(&ctx, Some(&prev), &SiteManifest::default())
             .await
             .expect("publish");
+    }
+
+    /// Content that is gone can never be put back, so the way back does
+    /// without it. That is all it does without: content that merely cannot be
+    /// read is still to be put back, and a new generation needs every file.
+    #[tokio::test]
+    async fn only_the_way_back_passes_over_content_that_is_gone() {
+        let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+        let attempted = SiteManifest {
+            files: vec![
+                entry(&ctx, "a.css", b"a1").await,
+                entry(&ctx, "index.html", b"v1").await,
+            ],
+        };
+        let live = SiteManifest {
+            files: vec![
+                entry(&ctx, "a.css", b"a2").await,
+                entry(&ctx, "index.html", b"v2").await,
+            ],
+        };
+        publish_site(&ctx, None, &attempted).await.expect("publish");
+
+        let silent = FailingServiceOpContext::failing_with(
+            ctx.clone(),
+            "wafer-run/storage",
+            vec![ServiceOp::STORAGE_GET],
+            WaferError::new(ErrorCode::Unavailable, "the store does not answer"),
+        );
+        let error = republish_site(&silent, Some(&attempted), &live)
+            .await
+            .expect_err("the content may well be there");
+        assert_eq!(error.code, ErrorCode::Unavailable);
+
+        blobs::delete(&ctx, &live.files[0].sha256)
+            .await
+            .expect("delete a blob");
+        let error = publish_site(&ctx, Some(&attempted), &live)
+            .await
+            .expect_err("a new generation is published whole");
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(
+            published(&ctx, "index.html").await.as_deref(),
+            Some(&b"v1"[..])
+        );
+
+        let passed_over = republish_site(&ctx, Some(&attempted), &live)
+            .await
+            .expect("republish");
+        assert_eq!(passed_over, ["a.css"]);
+        assert_eq!(published(&ctx, "a.css").await.as_deref(), Some(&b"a1"[..]));
+        assert_eq!(
+            published(&ctx, "index.html").await.as_deref(),
+            Some(&b"v2"[..])
+        );
     }
 
     // -- the sandbox's own llms.txt ------------------------------------------
