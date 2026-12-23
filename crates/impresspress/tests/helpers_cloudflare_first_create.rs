@@ -9,12 +9,12 @@
 
 #![cfg(unix)]
 
-use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-};
+#[path = "support/cloudflare_cli.rs"]
+mod cloudflare_cli;
 
+use std::fs;
+
+use cloudflare_cli::{calls, fake_wrangler, run_cli, stand_ins};
 use impresspress::cli::helpers::cloudflare::{
     first_create::{
         create_main_worker, generate_placeholder, plan_main_worker, resolve_worker_secrets,
@@ -25,73 +25,6 @@ use impresspress::cli::helpers::cloudflare::{
 
 /// The shortest token secret there is: 32 bytes.
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
-
-/// How wrangler 4 prints Cloudflare's answer for a Worker the account does
-/// not have (its `renderError`: message, then `[code: N]`).
-const NOT_FOUND_STDERR: &str = "✘ [ERROR] A request to the Cloudflare API \
-(/accounts/acct/workers/scripts/site/deployments) failed.\n\n  This Worker does not exist on \
-your account. [code: 10007]\n";
-
-/// A stand-in `wrangler` in `dir`. It appends each invocation's arguments,
-/// and for `secret put` the value it read on stdin, to `dir/calls`; the
-/// names it was given are what `secret list` answers. Its
-/// `deployments status` answer is read from `dir/status` each time: `exists`
-/// succeeds, `absent` fails with Cloudflare's 10007, anything else fails
-/// with an authentication error. `deploy` flips `dir/status` to `exists`.
-fn fake_wrangler(dir: &Path, status: &str) -> PathBuf {
-    fs::write(dir.join("status"), status).unwrap();
-    let script = dir.join("wrangler");
-    fs::write(
-        &script,
-        format!(
-            r#"#!/bin/sh
-dir='{dir}'
-case "$1 $2" in
-  "deployments status")
-    echo "$*" >> "$dir/calls"
-    case "$(cat "$dir/status")" in
-      exists) echo '{{"id":"d1"}}'; exit 0 ;;
-      absent) printf '%s' '{not_found}' >&2; exit 1 ;;
-      *) echo 'Not logged in.' >&2; exit 1 ;;
-    esac ;;
-  "secret put")
-    echo "$* <- $(cat)" >> "$dir/calls"
-    echo "$3" >> "$dir/secrets"
-    exit 0 ;;
-  "secret list")
-    echo "$*" >> "$dir/calls"
-    echo 'Fetching secrets...'
-    printf '['
-    sep=''
-    if [ -f "$dir/secrets" ]; then
-      while read -r name; do printf '%s{{"name":"%s","type":"secret_text"}}' "$sep" "$name"; sep=','; done < "$dir/secrets"
-    fi
-    echo ']'
-    exit 0 ;;
-  deploy*)
-    echo "$*" >> "$dir/calls"
-    echo exists > "$dir/status"
-    exit 0 ;;
-esac
-echo "unexpected: $*" >> "$dir/calls"
-exit 2
-"#,
-            dir = dir.display(),
-            not_found = NOT_FOUND_STDERR,
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    script
-}
-
-fn calls(dir: &Path) -> Vec<String> {
-    fs::read_to_string(dir.join("calls"))
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_string)
-        .collect()
-}
 
 fn sample_cfg() -> CloudflareConfig {
     CloudflareConfig {
@@ -211,68 +144,6 @@ fn a_first_deploy_creates_the_worker_and_the_next_one_needs_its_token() {
     );
 }
 
-/// Run the CLI's binary in a project that has been built and has these wrangler
-/// overrides, with `exports` in its environment. Returns whether it succeeded,
-/// what it said on stderr, and the commands it ran: the only `wrangler` and
-/// `cargo` it finds are the stand-in.
-fn run_cli(
-    overrides: &str,
-    arguments: &[&str],
-    exports: &[(&str, &str)],
-) -> (bool, String, Vec<String>) {
-    let project = tempfile::tempdir().unwrap();
-    let built = project.path().join("target/impresspress-cloudflare");
-    fs::create_dir_all(&built).unwrap();
-    for (file, text) in [
-        (
-            project.path().join("Cargo.toml"),
-            "[package]\nname = \"site\"\nversion = \"0.0.0\"\n",
-        ),
-        (
-            project.path().join("impresspress.toml"),
-            r#"[cloudflare]
-account_id = "acct"
-worker_name = "site"
-compatibility_date = "2026-05-01"
-wrangler_overrides_path = "wrangler.overrides.toml"
-
-[cloudflare.d1]
-binding = "DB"
-database_name = "site-db"
-database_id = "00000000-0000-0000-0000-000000000000"
-
-[cloudflare.r2]
-binding = "STORAGE"
-bucket_name = "site-assets"
-"#,
-        ),
-        (project.path().join("wrangler.overrides.toml"), overrides),
-        (built.join("wrangler.toml"), "name = \"site\"\n"),
-    ] {
-        fs::write(file, text).unwrap();
-    }
-    let programs = tempfile::tempdir().unwrap();
-    let stand_in = fake_wrangler(programs.path(), "exists");
-    fs::copy(&stand_in, programs.path().join("cargo")).unwrap();
-
-    let ran = std::process::Command::new(env!("CARGO_BIN_EXE_impresspress"))
-        .args(arguments)
-        .current_dir(project.path())
-        .env_clear()
-        .env(
-            "PATH",
-            format!("{}:/usr/bin:/bin", programs.path().display()),
-        )
-        .envs(exports.iter().copied())
-        .output()
-        .unwrap();
-    (
-        ran.status.success(),
-        String::from_utf8_lossy(&ran.stderr).into_owned(),
-        calls(programs.path()),
-    )
-}
-
 /// A secret that the wrangler overrides set under `[vars]` stops `deploy` and
 /// `serve` before they run anything: nothing is asked of the account or set on
 /// it, and nothing is built.
@@ -281,6 +152,7 @@ fn a_secret_in_the_vars_stops_deploy_and_serve_before_they_run_anything() {
     for name in ["WAFER_RUN__AUTH__JWT_SECRET", "IMPRESSPRESS_DEPLOY_TOKEN"] {
         for command in ["deploy", "serve"] {
             let (ok, said, commands) = run_cli(
+                stand_ins().path(),
                 &format!("[vars]\n{name} = \"{SECRET}\"\n"),
                 &[command, "--target", "cloudflare"],
                 &[],
@@ -307,7 +179,7 @@ fn a_short_exported_token_secret_stops_both_deploy_commands_before_they_run_anyt
 
     let short = &SECRET[1..];
     for command in [&deploy[..], &deploy_secret[..]] {
-        let (ok, said, commands) = run_cli("", command, &[(KEY, short)]);
+        let (ok, said, commands) = run_cli(stand_ins().path(), "", command, &[(KEY, short)]);
         assert!(!ok, "{command:?}: {said}");
         assert_eq!(commands, [] as [&str; 0], "{command:?}: {said}");
         assert!(
@@ -317,7 +189,7 @@ fn a_short_exported_token_secret_stops_both_deploy_commands_before_they_run_anyt
         assert!(!said.contains(short), "{command:?} echoed it: {said}");
     }
 
-    let (ok, said, commands) = run_cli("", &deploy_secret, &[(KEY, SECRET)]);
+    let (ok, said, commands) = run_cli(stand_ins().path(), "", &deploy_secret, &[(KEY, SECRET)]);
     assert!(ok, "{said}");
     assert_eq!(commands.len(), 2, "{commands:?}");
     assert!(

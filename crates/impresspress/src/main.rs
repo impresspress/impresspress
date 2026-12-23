@@ -64,14 +64,14 @@ async fn run() -> anyhow::Result<()> {
         }
         Command::Deploy {
             target,
-            release,
+            release: _,
             password_hasher,
             action,
         } => {
             let target = default_target(&ctx, target)?;
             match action {
                 Some(DeployAction::Secret) => dispatch_deploy_secret(&ctx, target).await,
-                None => dispatch_deploy(&ctx, target, release, password_hasher).await,
+                None => dispatch_deploy(&ctx, target, password_hasher).await,
             }
         }
     }
@@ -87,7 +87,7 @@ async fn dispatch_build(ctx: &ModeContext, target: Target, release: bool) -> any
         ),
         (Mode::Embed, Target::Native) => embed_native::build(repo_root, release).await,
         (Mode::Embed, Target::Web) => embed_web::build(repo_root, release).await,
-        (Mode::Embed, Target::Cloudflare) => embed_cloudflare::build(repo_root, release).await,
+        (Mode::Embed, Target::Cloudflare) => embed_cloudflare::build(repo_root).await,
     }
 }
 
@@ -106,22 +106,19 @@ async fn dispatch_serve(
         ),
         (Mode::Embed, Target::Native) => embed_native::serve(repo_root, release, port).await,
         (Mode::Embed, Target::Web) => embed_web::serve(repo_root, release, port).await,
-        (Mode::Embed, Target::Cloudflare) => {
-            embed_cloudflare::serve(repo_root, release, port).await
-        }
+        (Mode::Embed, Target::Cloudflare) => embed_cloudflare::serve(repo_root, port).await,
     }
 }
 
 async fn dispatch_deploy(
     ctx: &ModeContext,
     target: Target,
-    release: bool,
     password_hasher: PasswordHasherMode,
 ) -> anyhow::Result<()> {
     let repo_root = &ctx.cwd;
     match (detect_mode(ctx), target) {
         (Mode::Embed, Target::Cloudflare) => {
-            embed_cloudflare::deploy(repo_root, release, password_hasher).await
+            embed_cloudflare::deploy(repo_root, password_hasher).await
         }
         (Mode::Sealed, Target::Cloudflare) => anyhow::bail!(
             "--target cloudflare requires a Cargo package; sealed mode not yet implemented"

@@ -126,7 +126,7 @@ async fn candidate(fixture: &Path, state: &Path, version_id: &str) -> Result<()>
 
     // `impresspress build --target cloudflare`'s steps, in its order.
     wrangler::generate(&cfg, fixture, &out_dir)?;
-    cf_build::run(fixture, true).await?;
+    cf_build::run(fixture).await?;
     assets::stage(
         fixture,
         &out_dir,

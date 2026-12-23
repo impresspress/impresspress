@@ -2,78 +2,56 @@ use std::{collections::BTreeMap, path::Path};
 
 use anyhow::{bail, Context, Result};
 
-/// Render a template by substituting `__KEY__` tokens with values from `vars`.
-/// Fails if the rendered output still contains any `__…__` token, catching
-/// missed placeholders before they reach the browser.
+/// Render a template: each `__KEY__` token in it becomes the value `vars` has
+/// for `KEY`, and everything else is copied. A value is written as it is,
+/// whatever it contains: only the template is searched for tokens. Fails, and
+/// writes nothing, at a token `vars` has no value for, so a missed placeholder
+/// never reaches the browser.
 pub fn render_to_file(
     template_src: &Path,
     out: &Path,
     vars: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let body = std::fs::read_to_string(template_src)
+    let template = std::fs::read_to_string(template_src)
         .with_context(|| format!("reading template {}", template_src.display()))?;
-    let mut rendered = body;
-    for (key, value) in vars {
-        let token = format!("__{key}__");
-        rendered = rendered.replace(&token, value);
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template.as_str();
+    while let Some(start) = rest.find("__") {
+        let (text, candidate) = rest.split_at(start);
+        rendered.push_str(text);
+        if let Some((key, after)) = split_token(candidate) {
+            let Some(value) = vars.get(key) else {
+                bail!(
+                    "unresolved placeholder \"__{key}__\" in {}",
+                    template_src.display()
+                );
+            };
+            rendered.push_str(value);
+            rest = after;
+        } else {
+            // This underscore is text. The next one may start a token.
+            rendered.push('_');
+            rest = &candidate[1..];
+        }
     }
-    if let Some(stray) = find_unresolved_placeholder(&rendered) {
-        bail!(
-            "unresolved placeholder {:?} in {}",
-            stray,
-            template_src.display()
-        );
-    }
+    rendered.push_str(rest);
     std::fs::write(out, rendered).with_context(|| format!("writing {}", out.display()))?;
     Ok(())
 }
 
-fn find_unresolved_placeholder(body: &str) -> Option<String> {
-    // Look for __WORDCHARS__ — only flag tokens whose inner content is
-    // [A-Z0-9][A-Z0-9_]*[A-Z0-9] (or a single [A-Z0-9]) so we don't
-    // false-positive on arbitrary __ sequences in minified JS (e.g. __wbg__).
-    //
-    // Strategy: scan forward looking for `__`. When found, find the matching
-    // closing `__` by searching for the next occurrence of `__` that is
-    // preceded by a non-underscore. Then check that the inner span is entirely
-    // composed of [A-Z0-9_] with no lowercase letters.
-    let bytes = body.as_bytes();
-    let mut i = 0;
-    while i + 4 <= bytes.len() {
-        if bytes[i] == b'_' && bytes[i + 1] == b'_' {
-            let inner_start = i + 2;
-            // Find the next `__` that can serve as a closing delimiter.
-            // We scan from inner_start looking for `__`.
-            let mut k = inner_start;
-            let mut found_close = None;
-            while k + 2 <= bytes.len() {
-                if bytes[k] == b'_' && bytes[k + 1] == b'_' && k > inner_start {
-                    found_close = Some(k);
-                    break;
-                }
-                k += 1;
-            }
-            if let Some(close) = found_close {
-                let inner = &bytes[inner_start..close];
-                // Accept only if inner is non-empty and every byte is
-                // [A-Z0-9_] with no lowercase letters (rejects wbg_init etc.)
-                let is_placeholder = !inner.is_empty()
-                    && inner.iter().all(|&b| {
-                        b == b'_'
-                            || (b as char).is_ascii_uppercase()
-                            || (b as char).is_ascii_digit()
-                    });
-                if is_placeholder {
-                    return Some(String::from_utf8_lossy(&bytes[i..close + 2]).into_owned());
-                }
-                // Skip past the opening __ we already examined.
-                i += 2;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    None
+/// The key of the `__KEY__` token that `text` starts with, and what follows the
+/// token. `None` if `text` does not start with one.
+///
+/// A key is ASCII upper-case letters, digits and single underscores, the first
+/// of them a letter or a digit. So `__wbg_init__`, as minified JavaScript has
+/// it, is no token, and neither is a line of underscores.
+fn split_token(text: &str) -> Option<(&str, &str)> {
+    let (key, after) = text.strip_prefix("__")?.split_once("__")?;
+    let is_key = key.starts_with(|c: char| c != '_')
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    is_key.then_some((key, after))
 }
 
 #[cfg(test)]
@@ -122,5 +100,51 @@ mod tests {
         let out = tmp.path().join("out");
         write(&src, "function __wbg_init__() {}");
         render_to_file(&src, &out, &BTreeMap::new()).unwrap();
+    }
+
+    /// `template`, rendered with `vars`.
+    fn render(template: &str, vars: &[(&str, &str)]) -> Result<String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("in.tmpl");
+        let out = tmp.path().join("out");
+        write(&src, template);
+        let vars = vars
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        render_to_file(&src, &out, &vars)?;
+        Ok(std::fs::read_to_string(&out).unwrap())
+    }
+
+    #[test]
+    fn a_value_with_another_variables_token_is_written_as_it_is() {
+        let vars = [("APP_NAME", "my__SANDBOX__app"), ("SANDBOX", "none")];
+        assert_eq!(
+            render("__APP_NAME__ in __SANDBOX__", &vars).unwrap(),
+            "my__SANDBOX__app in none"
+        );
+    }
+
+    #[test]
+    fn a_value_with_an_unknown_token_is_written_as_it_is() {
+        let vars = [("APP_NAME", "MY__APP__1")];
+        assert_eq!(render("[__APP_NAME__]", &vars).unwrap(), "[MY__APP__1]");
+    }
+
+    #[test]
+    fn a_token_right_after_another_is_rendered() {
+        let vars = [("A", "a"), ("B", "b")];
+        assert_eq!(render("__A____B__", &vars).unwrap(), "ab");
+    }
+
+    #[test]
+    fn underscores_that_are_not_part_of_a_token_are_copied() {
+        for (template, expected) in [
+            ("___A___", "_a_"),
+            ("__wbg_init__A__", "__wbg_inita"),
+            ("// ________", "// ________"),
+        ] {
+            assert_eq!(render(template, &[("A", "a")]).unwrap(), expected);
+        }
     }
 }

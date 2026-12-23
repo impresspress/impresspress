@@ -137,7 +137,11 @@ pub struct ImpresspressConfig {
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "RawAppConfig")]
 pub struct AppConfig {
-    pub name: String,
+    /// `name = "…"`: what the build calls the app — the prefix of the console
+    /// lines its scripts write. One or more ASCII letters, digits, `-`, `_`
+    /// or `.`; refused when parsed otherwise — see
+    /// `impresspress_bundle::bundle::AppName`. Visitors see [`Self::title`].
+    pub name: impresspress_bundle::bundle::AppName,
     pub title: AppTitle,
     pub boot_redirect: String,
     /// `shell_path = "/…"`: the boot shell's own URL path — the path the
@@ -219,13 +223,15 @@ impl TryFrom<RawAppConfig> for AppConfig {
                 )
             }
         };
+        let name = impresspress_bundle::bundle::AppName::parse(&raw.name)
+            .map_err(|error| format!("[app] {error} (visitors see `title`, not `name`)"))?;
         let shell_path = match raw.shell_path {
             Some(path) => impresspress_bundle::bundle::ShellPath::parse(&path)
                 .map_err(|error| format!("[app] {error}"))?,
             None => impresspress_bundle::bundle::ShellPath::default(),
         };
         Ok(Self {
-            name: raw.name,
+            name,
             title,
             boot_redirect: raw.boot_redirect,
             shell_path,
@@ -411,7 +417,7 @@ title = "Impresspress"
 boot_redirect = "/b/system/"
 "#;
         let cfg = parse(input).unwrap();
-        assert_eq!(cfg.app.name, "impresspress-web");
+        assert_eq!(cfg.app.name.as_str(), "impresspress-web");
         assert_eq!(cfg.app.title, AppTitle::Inline("Impresspress".to_string()));
         assert_eq!(cfg.app.boot_redirect, "/b/system/");
         assert_eq!(cfg.assets.extra_bypass_prefix, Vec::<String>::new());
@@ -442,7 +448,7 @@ to = "gizza-app.js"
 out_dir = "dist"
 "#;
         let cfg = parse(input).unwrap();
-        assert_eq!(cfg.app.name, "gizza-ai");
+        assert_eq!(cfg.app.name.as_str(), "gizza-ai");
         assert_eq!(
             cfg.assets.extra_bypass_prefix,
             vec!["/gizza-app.js".to_string(), "/gizza.css".to_string()]
@@ -451,6 +457,31 @@ out_dir = "dist"
         assert_eq!(cfg.assets.overlay[0].from, "site/index.html");
         assert_eq!(cfg.assets.overlay[0].to, "index.html");
         assert_eq!(cfg.wasm.out_dir, "dist");
+    }
+
+    /// `[app] name` reaches the bundler as written; a name with a character
+    /// outside the set `AppName` allows, or an empty one, is refused when the
+    /// file is parsed, with an error that names the field and the value.
+    #[test]
+    fn the_app_name_is_checked_when_the_file_is_parsed() {
+        let app =
+            |name: &str| format!("[app]\nname = {name:?}\ntitle = \"X\"\nboot_redirect = \"/\"\n");
+        let tmp = tempfile::tempdir().unwrap();
+
+        for name in ["impresspress-web", "gizza_ai", "shop.example", "X2"] {
+            let cfg = parse(&app(name)).unwrap();
+            assert_eq!(cfg.app.name.as_str(), name);
+            let bundled = cfg.bundle_app(tmp.path()).unwrap().app_name;
+            assert_eq!(bundled.as_ref().map(|name| name.as_str()), Some(name));
+        }
+
+        for name in ["Joe's shop", "joe's", "my shop", "caf\u{e9}", ""] {
+            let msg = parse(&app(name)).unwrap_err().to_string();
+            assert!(
+                msg.contains(&format!("[app] name {name:?} ")),
+                "{name:?}: {msg}"
+            );
+        }
     }
 
     /// `[app] shell_path` defaults to `/` and reaches the bundler as
@@ -599,7 +630,7 @@ boot_redirect = "/"
         fs::create_dir_all(&nested).unwrap();
 
         let (cfg, repo_root) = find_and_load(&nested).unwrap().unwrap();
-        assert_eq!(cfg.app.name, "x");
+        assert_eq!(cfg.app.name.as_str(), "x");
         assert_eq!(
             repo_root.canonicalize().unwrap(),
             root.canonicalize().unwrap()

@@ -277,7 +277,9 @@ fn site_shell() -> SiteShell {
         dir.path(),
         dir.path(),
         impresspress_bundle::bundle::AppConfig {
-            app_name: Some(value("name")),
+            app_name: Some(
+                impresspress_bundle::bundle::AppName::parse(&value("name")).expect("an app name"),
+            ),
             app_title: Some(title.clone()),
             boot_redirect: Some(value("boot_redirect")),
             sandbox: impresspress_bundle::bundle::SandboxShell::Site,
