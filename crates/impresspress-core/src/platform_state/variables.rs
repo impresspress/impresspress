@@ -19,7 +19,10 @@
 use std::{collections::HashMap, sync::Arc};
 
 use serde_json::{json, Value};
-use wafer_block::db::{Filter, FilterOp, ListOptions, SortField};
+use wafer_block::{
+    db::{Filter, FilterOp, ListOptions, SortField},
+    wire::database::BatchWrite,
+};
 use wafer_core::{
     clients::database::{self as db, RecordData},
     interfaces::database::service::DatabaseService,
@@ -139,9 +142,9 @@ impl NewVariable {
     /// the `sensitive` flag is settled here rather than trusted from each
     /// caller.
     ///
-    /// One writer to this table does NOT come through here:
-    /// `blocks::dev::data_snapshot::import` upserts a bundle's own columns
-    /// straight through `db::upsert`. It applies the same rule itself
+    /// One writer to this table does NOT come through here: a seed bundle's
+    /// own columns are upserted in the batch that imports the bundle
+    /// (`blocks::dev::data_snapshot::import_writes`). It applies the same rule itself
     /// (`raise_imported_sensitive_flag`) rather than being routed here, because
     /// it is writing rows that already exist elsewhere rather than minting new
     /// ones — it must keep the bundle's `id` and timestamps, which this
@@ -2375,6 +2378,17 @@ pub async fn delete_by_key(ctx: &dyn Context, key: &str) -> Result<(), WaferErro
     crate::config_generation::note_config_write();
     Ok(())
 }
+
+/// [`delete_by_key`] as one write of a batch, for a row that is over at the
+/// moment something else is written. Whoever sends the batch also calls
+/// [`crate::config_generation::note_config_write`].
+pub fn delete_by_key_op(key: &str) -> BatchWrite {
+    BatchWrite::DeleteWhere {
+        collection: TABLE.to_string(),
+        filters: crate::util::to_wire_filters(&[key_filter(key)]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

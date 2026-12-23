@@ -317,6 +317,47 @@ write so far durable. A host whose writes are durable when they return answers
 `ActivationError::RollbackNotAdopted` is gone: a rollback that cannot update
 the workspace is an `ActivationError::Storage`.
 
+### Dev sandbox: a seed is imported whole, and a missed one is made up for
+
+**What changes.** The first load of a sandbox, or of an exported site, imports
+the bundle its origin serves under `/seed/`. All of the bundle is now fetched
+and checked before any of it is stored, so a load that cannot import it leaves
+nothing behind. Its accounts, products and settings are stored in one write
+with the site they belong to: a load that ends half way has brought all of
+them or none, and the next load goes on from there.
+
+A load that finds no bundle, or one it cannot fetch or has to refuse, is made
+up for by the next, for as long as nobody uses the site: once the workspace
+holds a file, or an account was created since the first load, nothing is
+imported over them. An import that an earlier version left half done is made
+up for as well. A seed that was imported and could not be started is not
+imported again.
+
+`IMPRESSPRESS__DEV__SEED_ERROR`, which `dev_status` reports as `seed_error`,
+says why the bundle is not on the site, and is gone as soon as it is. That now
+includes a manifest that could not be fetched, a site that is in use, and a
+seed that a later load could not start.
+
+A file whose name contains a space, `#`, `?` or `%` can be exported and
+imported like any other.
+
+**Why.** So that a visitor whose first load went wrong still gets the site,
+and a site that somebody works on keeps what they made.
+
+**Who has to act.** Only an embedder that uses `seed` or `data_snapshot` of
+`impresspress_core::blocks::dev` itself. A site has nothing to do; the column
+this adds comes with the first load of the new version.
+
+**What to do.** Implement `SeedFetch::try_get`, which answers `Ok(None)` for a
+file the host does not have. The address it is given is percent-encoded, so
+ask for it as it is. Call `seed::on_boot` on every start, before
+`activation::converge_on_boot`: it imports the seed and activates it. Who
+calls `seed::import` instead hands the `ActivationIntent` it returns to
+`activation::request`; the bundle's rows are in it (`ActivationIntent::Seed`
+has a field `rows`). `seed::is_fresh` is now `seed::readiness`.
+`data_snapshot::import` is now `data_snapshot::import_writes`, which returns
+the writes, for one `db::batch`, instead of making them.
+
 ### Files: opening and downloading a file from the browser
 
 `GET /b/storage/files/{bucket}/{key}` is the address of a file for a browser:

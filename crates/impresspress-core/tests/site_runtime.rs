@@ -5,13 +5,11 @@
 //! generation ledger, seed import with its `data.json`, activation and the
 //! published site — and none of the workspace: no `/b/dev` page, no JSON
 //! API, no export. These tests prove both halves of that sentence on the
-//! build itself. The seed path is driven the way the browser runtime drives
-//! it on a cold boot (`impresspress-web`'s `seed_on_boot`: `seed::is_fresh`,
-//! `seed::import`, then `activation::request` with the `Seed` intent), and
-//! the absence of the workspace is checked where a caller would meet it: the
-//! block's declaration, the published `/openapi.json`, the router, the
-//! block's own `handle`, and the seed import, which refuses a sandbox's seed
-//! by name.
+//! build itself. The seed path is `seed::on_boot`, which is what the browser
+//! runtime calls on every start, and the absence of the workspace is checked
+//! where a caller would meet it: the block's declaration, the published
+//! `/openapi.json`, the router, the block's own `handle`, and the seed
+//! import, which refuses a sandbox's seed by name.
 //!
 //! The gate is the point of the file, not a convenience: `cargo test
 //! --workspace` turns `block-dev` on for this crate (the `impresspress`
@@ -26,13 +24,10 @@ use std::sync::Arc;
 
 use impresspress_core::{
     blocks::dev::{
-        self,
-        activation::{self, ActivationIntent, Maintenance},
-        blobs,
+        self, blobs,
         control::{DynamicBlockSpec, DynamicRoute, RouteAccessKind},
         data_snapshot::{self, DataSnapshot},
-        repo::generations::GenerationCause,
-        seed::{self, SandboxSeed, SeedBlock, SeedManifest},
+        seed::{self, Readiness, SandboxSeed, SeedBlock, SeedManifest},
         test_support::{fake_bypass_rules, hello_info, seed_file, FakeControl, MapFetch},
         DevBlock,
     },
@@ -93,7 +88,8 @@ fn data_json() -> Vec<u8> {
 }
 
 /// A seed with one site file, one compiled block and a `data.json` — every
-/// kind of content an export carries — and the bundle that serves it.
+/// kind of content an export carries — and the bundle that serves it, its
+/// manifest included.
 fn seed_bundle() -> (SeedManifest, MapFetch) {
     let data = data_json();
     let manifest = SeedManifest {
@@ -108,6 +104,10 @@ fn seed_bundle() -> (SeedManifest, MapFetch) {
         sandbox: None,
     };
     let fetch = MapFetch::default()
+        .with(
+            seed::MANIFEST_URL,
+            &serde_json::to_vec(&manifest).expect("serialize the manifest"),
+        )
         .with(&seed::site_url("index.html"), INDEX)
         .with(&seed::artifact_url("hello"), ARTIFACT)
         .with(&seed::source_url("hello", "src/lib.rs"), LIB_RS)
@@ -140,9 +140,9 @@ impl CountingFetch {
 }
 
 impl seed::SeedFetch for CountingFetch {
-    fn get<'a>(&'a self, url: &'a str) -> seed::FetchFuture<'a> {
+    fn try_get<'a>(&'a self, _url: &'a str) -> seed::FetchFuture<'a, Option<Vec<u8>>> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async move { Err(format!("{url}: this bundle serves nothing")) })
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -156,30 +156,13 @@ impl seed::SeedFetch for CountingFetch {
 #[tokio::test]
 async fn a_seed_boots_into_a_live_site_with_its_block_and_data() {
     let (ctx, control) = fixture().await;
-    let (manifest, fetch) = seed_bundle();
-    assert!(seed::is_fresh(&ctx).await.expect("read the ledger"));
+    let (_manifest, fetch) = seed_bundle();
+    assert_eq!(seed::readiness(&ctx).await, Ok(Readiness::Fresh));
 
-    let generation = seed::import(
-        &ctx,
-        control.as_ref(),
-        &fake_bypass_rules(),
-        &manifest,
-        &fetch,
-    )
-    .await
-    .expect("import")
-    .expect("a fresh instance imports");
-    let outcome = activation::request(
-        &ctx,
-        &ctx.dev_shared(),
-        GenerationCause::Seed,
-        ActivationIntent::Seed {
-            manifest: generation,
-        },
-        Maintenance::Inline,
-    )
-    .await
-    .expect("activate the seed");
+    let outcome = seed::on_boot(&ctx, &ctx.dev_shared(), &fetch)
+        .await
+        .expect("boot")
+        .expect("a fresh instance is seeded");
 
     assert_eq!(outcome.generation.site_files, Some(1));
     assert_eq!(outcome.generation.blocks, Some(1));
@@ -202,7 +185,11 @@ async fn a_seed_boots_into_a_live_site_with_its_block_and_data() {
     );
     // And the instance is no longer fresh: the next boot converges instead of
     // importing again.
-    assert!(!seed::is_fresh(&ctx).await.expect("read the ledger"));
+    assert_eq!(seed::readiness(&ctx).await, Ok(Readiness::Seeded));
+    let again = seed::on_boot(&ctx, &ctx.dev_shared(), &fetch)
+        .await
+        .expect("boot again");
+    assert!(again.is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -326,7 +313,7 @@ async fn a_seed_with_a_sandbox_section_is_refused_naming_it() {
         .storage_get("wafer-run/web", "site", "index.html")
         .await
         .is_err());
-    assert!(seed::is_fresh(&ctx).await.expect("read the ledger"));
+    assert_eq!(seed::readiness(&ctx).await, Ok(Readiness::Fresh));
     // Recorded for the site's admin, as every refused import is.
     let rows = db::list_all(&ctx.fixture(), "impresspress__admin__variables", Vec::new())
         .await

@@ -1085,7 +1085,7 @@ pub(super) async fn release_each(
 /// Deliberately NOT gated on [`reject_runtime_owned_key`]. Creating or editing
 /// a runtime-owned row is refused because the runtime owns that value — but a
 /// row that already exists (a legacy write, or a seed bundle from before
-/// `dev::data_snapshot::import` learned to refuse them) is exactly what an
+/// `dev::data_snapshot::import_writes` learned to refuse them) is exactly what an
 /// operator needs to be able to remove. Refusing it here would leave the row
 /// permanent, which is the gap this function closes.
 pub(super) async fn delete_variable(
