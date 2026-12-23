@@ -2771,26 +2771,41 @@ mod integration_tests {
         }
     }
 
-    /// A browser sends a field called `dir\` as `name="dir\"`. The name of the
-    /// file comes behind it, and the file is stored as any other is.
+    /// A file is stored, under `?key=` or its own name, whatever stands in
+    /// front of that name in its part's header. A browser sends a field called
+    /// `dir\` as `name="dir\"`. The others are an empty parameter, one without
+    /// a value, and a field's name that no quote ends.
     #[tokio::test]
-    async fn a_field_name_may_end_in_a_backslash() {
+    async fn a_file_is_found_whatever_stands_in_front_of_its_name() {
         let ctx = ctx_with_storage().await;
         seed_bucket(&ctx, "assets", "alice").await;
-        let envelope = String::from_utf8(multipart_envelope("XX", "a.txt", b"bytes"))
-            .expect("text")
-            .replace(r#"name="file""#, r#"name="dir\""#);
 
-        for (query_key, key) in [("x.txt", "x.txt"), ("", "a.txt")] {
-            let msg = upload_msg("assets", query_key, "multipart/form-data; boundary=XX");
-            let body = InputStream::from_bytes(envelope.clone().into_bytes());
-            let out = handle_upload_object(&ctx, &msg, body).await;
+        for (at, field) in [
+            r#"name="dir\""#,
+            r#"name="file";"#,
+            r#"name="file"; x"#,
+            r#"name="file"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let own_name = format!("{at}.txt");
+            let given = format!("given-{at}.txt");
+            let envelope = String::from_utf8(multipart_envelope("XX", &own_name, b"bytes"))
+                .expect("text")
+                .replace(r#"name="file""#, field);
 
-            assert_eq!(output_json(out).await["key"], serde_json::json!(key));
-            let (stored, _) = stored_object(&ctx, "assets", key)
-                .await
-                .unwrap_or_else(|e| panic!("{key}: {e}"));
-            assert_eq!(stored, b"bytes", "{key}");
+            for (query_key, key) in [(given.as_str(), &given), ("", &own_name)] {
+                let msg = upload_msg("assets", query_key, "multipart/form-data; boundary=XX");
+                let body = InputStream::from_bytes(envelope.clone().into_bytes());
+                let out = handle_upload_object(&ctx, &msg, body).await;
+
+                assert_eq!(output_json(out).await["key"], serde_json::json!(key));
+                let (stored, _) = stored_object(&ctx, "assets", key)
+                    .await
+                    .unwrap_or_else(|e| panic!("{field}, {key}: {e}"));
+                assert_eq!(stored, b"bytes", "{field}, {key}");
+            }
         }
     }
 
