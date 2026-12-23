@@ -3,216 +3,247 @@
 //! Browsers upload files via `FormData`, which fetch/XHR send as a
 //! `multipart/form-data` body: the file bytes are wrapped in a boundary
 //! envelope with per-part headers. A handler that stores the raw request
-//! body therefore stores the *envelope*, not the file — [`extract_multipart_file`]
-//! pulls out the file part so upload handlers can store the actual content.
+//! body therefore stores the *envelope*, not the file. [`multipart_header`]
+//! says which of the two a request sent, and [`extract_multipart_file`] finds
+//! the file part so upload handlers can store the actual content.
 //!
-//! This is a deliberately small, dependency-free, synchronous parser over an
-//! already-buffered body (upload handlers buffer through a quota-capped
-//! collect anyway) — NOT a general streaming multipart implementation. It
-//! implements the subset of RFC 7578/2046 that real user agents produce:
-//! CRLF line endings, `--{boundary}` delimiters at line starts, and a
-//! closing `--{boundary}--` delimiter. Bodies that violate that framing
-//! (e.g. a truncated body with no closing delimiter) yield `None` rather
-//! than a guess, so callers can reject them as malformed.
+//! This is a deliberately small, synchronous parser over an already-buffered
+//! body (upload handlers buffer through a quota-capped collect anyway) — NOT
+//! a general streaming multipart implementation. It looks for the delimiters
+//! in one pass over the body, and the content it finds is a slice of the
+//! body, not a copy. It implements the subset of RFC 7578/2046 that real user
+//! agents produce: CRLF line endings, `--{boundary}` delimiters at line
+//! starts, and a closing `--{boundary}--` delimiter. Bodies that violate that
+//! framing (e.g. a truncated body with no closing delimiter) yield `None`
+//! rather than a guess, so callers can reject them as malformed.
 //!
 //! The counterpart request-body helpers for the other browser form encoding
 //! (`application/x-www-form-urlencoded`) live in [`crate::util::parse_form_body`].
 
-/// One file part extracted from a `multipart/form-data` body.
+use memchr::memmem;
+
+/// What separates the parts of a `multipart/form-data` body: 1 to 70 of the
+/// characters RFC 2046 §5.1.1 allows, the last of them not a space. A line
+/// break is not among them, so a delimiter never spans two lines.
+///
+/// [`multipart_header`] is the only way to get one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MultipartFile {
-    /// The part's body — the actual file bytes.
-    pub content: Vec<u8>,
-    /// `filename` parameter of the part's `Content-Disposition`, if present.
+pub struct Boundary(String);
+
+impl Boundary {
+    fn new(value: String) -> Option<Self> {
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(&b);
+        let usable =
+            (1..=70).contains(&value.len()) && value.bytes().all(allowed) && !value.ends_with(' ');
+        usable.then_some(Self(value))
+    }
+}
+
+/// What a request's `Content-Type` says about its body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MultipartHeader {
+    /// Any media type but `multipart/form-data`: the body is the content.
+    NotMultipart,
+    /// `multipart/form-data` without a usable boundary, so nothing can tell
+    /// its parts apart. Carries what is wrong, for the client.
+    Malformed(&'static str),
+    /// `multipart/form-data`, and what separates its parts.
+    Boundary(Boundary),
+}
+
+/// Read a request's `Content-Type`. The names in it are case-insensitive, and
+/// the boundary may be in quotes.
+pub fn multipart_header(content_type: &str) -> MultipartHeader {
+    let media_type = content_type.split(';').next().unwrap_or_default();
+    if !media_type
+        .trim()
+        .eq_ignore_ascii_case("multipart/form-data")
+    {
+        return MultipartHeader::NotMultipart;
+    }
+    let Some(value) = parameter(content_type, "boundary") else {
+        return MultipartHeader::Malformed(
+            "The Content-Type multipart/form-data has no readable boundary",
+        );
+    };
+    match Boundary::new(value) {
+        Some(boundary) => MultipartHeader::Boundary(boundary),
+        None => MultipartHeader::Malformed(
+            "The multipart boundary must be 1 to 70 letters, digits, spaces or any of \
+             '()+_,-./:=? and must not end in a space",
+        ),
+    }
+}
+
+/// The file part of a `multipart/form-data` body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultipartFile<'b> {
+    /// The part's body — the actual file bytes, as they stand in the request.
+    pub content: &'b [u8],
+    /// `filename` parameter of the part's `Content-Disposition`, if it has a
+    /// readable one.
     pub filename: Option<String>,
     /// The part's own `Content-Type` header, if present.
     pub content_type: Option<String>,
 }
 
-/// Extract the boundary parameter from a `multipart/form-data` content type.
+/// Find the file part of a buffered `multipart/form-data` body.
 ///
-/// Returns `None` when the mime type is not `multipart/form-data`, no
-/// (non-empty) `boundary=` parameter is present, or the boundary value
-/// contains a control character (CR, LF, or other ASCII control byte) —
-/// which is also the caller's "is this request multipart at all?" predicate.
-/// Handles quoted boundaries and case-insensitive mime/parameter names.
-///
-/// Control characters (notably a raw CR/LF) are illegal in a boundary per
-/// RFC 2046 §5.1.1's `bcharsnospace` grammar; rejecting them here — before
-/// the boundary is ever turned into a line-framing delimiter — keeps a
-/// malformed boundary from producing overlapping delimiter-line positions
-/// downstream in [`extract_multipart_file`].
-pub fn multipart_boundary(content_type: &str) -> Option<String> {
-    let mut parts = content_type.split(';');
-    let mime = parts.next()?.trim();
-    if !mime.eq_ignore_ascii_case("multipart/form-data") {
-        return None;
-    }
-    for param in parts {
-        let param = param.trim();
-        let Some((name, value)) = param.split_once('=') else {
-            continue;
+/// The file part is the first part whose `Content-Disposition` has a
+/// `filename` parameter, falling back to the first part named `file` (the
+/// field name the impresspress file browser uses) when no part declares a
+/// filename. Returns `None` when the framing is malformed or no file part
+/// exists.
+pub fn extract_multipart_file<'b>(
+    body: &'b [u8],
+    boundary: &Boundary,
+) -> Option<MultipartFile<'b>> {
+    // The line break in front of a delimiter belongs to it, not to the
+    // content before it, and tells it from the same characters further along
+    // a line (RFC 2046 §5.1.1). Only a delimiter that opens the body has none.
+    let opening = format!("--{}", boundary.0);
+    let delimiter = format!("\r\n{opening}");
+
+    // Where the part begins that the next delimiter ends.
+    let mut start = body
+        .starts_with(opening.as_bytes())
+        .then_some(opening.len());
+    let mut named_file = None;
+    for end in memmem::find_iter(body, &delimiter) {
+        let Some(start) = start.replace(end + delimiter.len()) else {
+            continue; // Before the first delimiter there is no part.
         };
-        if !name.trim().eq_ignore_ascii_case("boundary") {
+        let part = &body[start..end];
+        if part.starts_with(b"--") {
+            break; // The closing delimiter: only the epilogue comes after it.
+        }
+        let Some((name, file)) = read_part(part) else {
             continue;
-        }
-        let value = value.trim();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .unwrap_or(value);
-        if value.is_empty() {
-            continue;
-        }
-        if value.bytes().any(|b| b.is_ascii_control()) {
-            // A malformed boundary (e.g. containing a raw CRLF) — fail the
-            // whole parse closed rather than keep scanning for another
-            // `boundary=` parameter.
-            return None;
-        }
-        return Some(value.to_string());
-    }
-    None
-}
-
-/// Extract the file part from a buffered `multipart/form-data` body.
-///
-/// `content_type` is the request's `Content-Type` header (it carries the
-/// boundary). The file part is the first part whose `Content-Disposition`
-/// has a `filename` parameter, falling back to the first part named `file`
-/// (the field name the impresspress file browser uses) when no part declares a
-/// filename. Returns `None` when the content type is not multipart, the
-/// framing is malformed, or no file part exists.
-pub fn extract_multipart_file(body: &[u8], content_type: &str) -> Option<MultipartFile> {
-    let boundary = multipart_boundary(content_type)?;
-    let delimiter = format!("--{boundary}");
-    let delimiter = delimiter.as_bytes();
-
-    // Delimiter occurrences that start a line (position 0 or preceded by
-    // CRLF, per RFC 2046 §5.1.1 — a boundary-looking byte run *inside* part
-    // content does not start a line and must not split the part).
-    let mut positions = Vec::new();
-    let mut from = 0;
-    while let Some(pos) = find(body, delimiter, from) {
-        if pos == 0 || (pos >= 2 && &body[pos - 2..pos] == b"\r\n") {
-            positions.push(pos);
-        }
-        from = pos + 1;
-    }
-
-    // Each part spans two consecutive delimiters; the closing `--{boundary}--`
-    // is itself found by the scan above, so it terminates the last part.
-    let mut named_file_fallback: Option<MultipartFile> = None;
-    for pair in positions.windows(2) {
-        let (start, end) = (pair[0], pair[1]);
-        let after = start + delimiter.len();
-        if body[after..].starts_with(b"--") {
-            // Closing delimiter — nothing follows but the epilogue.
-            break;
-        }
-        // Skip optional transport padding (spaces/tabs), then require the
-        // CRLF that ends the delimiter line.
-        let mut cursor = after;
-        while cursor < end && (body[cursor] == b' ' || body[cursor] == b'\t') {
-            cursor += 1;
-        }
-        // `cursor` can exceed `end` when two line-start delimiter positions
-        // overlap (only reachable if a malformed boundary — e.g. one
-        // containing a raw CRLF — ever got this far); guard the slice so
-        // that can never index-panic even if `multipart_boundary`'s
-        // control-char rejection above is ever bypassed or loosened.
-        if cursor > end || !body[cursor..end].starts_with(b"\r\n") {
-            continue;
-        }
-        cursor += 2;
-        // Part content ends at the CRLF that precedes the next delimiter
-        // (guaranteed present — `end` qualified via the line-start check).
-        let Some(content_end) = end.checked_sub(2) else {
-            continue;
-        };
-        if cursor > content_end {
-            continue;
-        }
-        let part = &body[cursor..content_end];
-
-        // Split part headers from part content on the empty line.
-        let (headers_raw, content) = if let Some(rest) = part.strip_prefix(b"\r\n".as_slice()) {
-            // A (legal, if unusual) part with zero headers.
-            (&[] as &[u8], rest)
-        } else if let Some(headers_end) = find(part, b"\r\n\r\n", 0) {
-            (&part[..headers_end], &part[headers_end + 4..])
-        } else {
-            continue; // No header/content separator — malformed part.
-        };
-
-        let mut disposition = String::new();
-        let mut part_content_type: Option<String> = None;
-        for line in String::from_utf8_lossy(headers_raw).split("\r\n") {
-            let Some((name, value)) = line.split_once(':') else {
-                continue;
-            };
-            let value = value.trim();
-            if name.trim().eq_ignore_ascii_case("content-disposition") {
-                disposition = value.to_string();
-            } else if name.trim().eq_ignore_ascii_case("content-type") {
-                part_content_type = Some(value.to_string());
-            }
-        }
-
-        let filename = disposition_param(&disposition, "filename");
-        let field_name = disposition_param(&disposition, "name");
-        let file = MultipartFile {
-            content: content.to_vec(),
-            filename,
-            content_type: part_content_type,
         };
         if file.filename.is_some() {
             return Some(file);
         }
-        if named_file_fallback.is_none() && field_name.as_deref() == Some("file") {
-            named_file_fallback = Some(file);
+        if name.as_deref() == Some("file") {
+            named_file.get_or_insert(file);
         }
     }
-    named_file_fallback
+    named_file
 }
 
-/// Extract a (possibly quoted) parameter value from a `Content-Disposition`
-/// header value, e.g. `filename` from
-/// `form-data; name="file"; filename="index.html"`. Parameter-name matching
-/// is exact-but-case-insensitive, so `filename*` (RFC 5987 extended syntax)
-/// does not match `filename`.
-fn disposition_param(disposition: &str, param: &str) -> Option<String> {
-    for token in disposition.split(';') {
-        let Some((name, value)) = token.split_once('=') else {
-            continue;
-        };
-        if !name.trim().eq_ignore_ascii_case(param) {
-            continue;
-        }
-        let value = value.trim();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .unwrap_or(value);
-        return Some(value.to_string());
-    }
-    None
-}
-
-/// First occurrence of `needle` in `haystack` at or after `from`.
-fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || from > haystack.len() {
+/// Read a part — all that stands between two delimiters — with its field
+/// name. `None` when its delimiter's line does not end where it should, or no
+/// empty line ends its headers.
+fn read_part(part: &[u8]) -> Option<(Option<String>, MultipartFile<'_>)> {
+    let headers_end = memmem::find(part, b"\r\n\r\n")?;
+    let headers = String::from_utf8_lossy(&part[..headers_end]);
+    let mut lines = headers.split("\r\n");
+    // First comes what is left of the delimiter's line: padding at most.
+    if !lines.next()?.trim_matches([' ', '\t']).is_empty() {
         return None;
     }
-    haystack[from..]
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map(|pos| pos + from)
+
+    let mut disposition = "";
+    let mut content_type = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("content-disposition") {
+            disposition = value;
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = Some(value.trim().to_string());
+        }
+    }
+
+    let file = MultipartFile {
+        content: &part[headers_end + 4..],
+        filename: parameter(disposition, "filename"),
+        content_type,
+    };
+    Some((parameter(disposition, "name"), file))
+}
+
+/// The first parameter called `name`, whatever its case, of a header value
+/// such as `form-data; name="file"; filename="a;b.txt"`. `filename*`
+/// (RFC 5987) is another name than `filename`. A value that opens with a
+/// quote and does not end with one is not read.
+fn parameter(header: &str, name: &str) -> Option<String> {
+    let value = split_parameters(header).find_map(|parameter| {
+        let (found, value) = parameter.split_once('=')?;
+        found
+            .trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim())
+    })?;
+    match value.strip_prefix('"') {
+        Some(quoted) => quoted.strip_suffix('"').map(unescape),
+        None => Some(value.to_string()),
+    }
+}
+
+/// `header` split at every `;` that is not in quotes. Quotes open only behind
+/// a `=`, and one that [`unescape`] reads as text does not close them.
+fn split_parameters(header: &str) -> impl Iterator<Item = &str> {
+    let mut opens = false;
+    let mut quoted = false;
+    let mut escaped = false;
+    header.split(move |c| {
+        let splits = c == ';' && !quoted;
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = quoted,
+            '"' => quoted = opens && !quoted,
+            _ => {}
+        }
+        opens = c == '=' || (opens && c.is_whitespace());
+        splits
+    })
+}
+
+/// The text of a value in quotes: `\"` in it is a `"`, and `\\` a `\`.
+///
+/// Any other backslash belongs to the text, and so does `%22`. Browsers
+/// escape neither a backslash nor a percent sign, so `C:\dir\x.txt` and
+/// `a%22b.txt` may be what a file is called.
+fn unescape(quoted: &str) -> String {
+    let mut text = String::with_capacity(quoted.len());
+    let mut chars = quoted.chars().peekable();
+    while let Some(c) = chars.next() {
+        let escaped = match c {
+            '\\' => chars.next_if(|next| matches!(next, '"' | '\\')),
+            _ => None,
+        };
+        text.push(escaped.unwrap_or(c));
+    }
+    text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The boundary a `Content-Type` gives, if it is a usable one.
+    fn boundary_of(content_type: &str) -> Option<Boundary> {
+        match multipart_header(content_type) {
+            MultipartHeader::Boundary(boundary) => Some(boundary),
+            MultipartHeader::NotMultipart | MultipartHeader::Malformed(_) => None,
+        }
+    }
+
+    /// `content_type` is a form whose boundary cannot be used.
+    fn assert_malformed(content_type: &str) {
+        let header = multipart_header(content_type);
+        assert!(
+            matches!(header, MultipartHeader::Malformed(_)),
+            "{content_type:?}: {header:?}"
+        );
+    }
+
+    /// The file part of the request that sends `body` as `content_type`.
+    fn file_of<'b>(body: &'b [u8], content_type: &str) -> Option<MultipartFile<'b>> {
+        extract_multipart_file(body, &boundary_of(content_type)?)
+    }
 
     /// The exact envelope shape observed live (WebKit `FormData` upload of
     /// `index.html` through the file browser): the extracted content must be
@@ -235,7 +266,7 @@ mod tests {
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
         let content_type = format!("multipart/form-data; boundary={boundary}");
-        let file = extract_multipart_file(&body, &content_type).expect("file part");
+        let file = file_of(&body, &content_type).expect("file part");
         assert_eq!(
             file.content, file_bytes,
             "must be the file, not the envelope"
@@ -260,9 +291,8 @@ mod tests {
         body.extend_from_slice(file_bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-        let file =
-            extract_multipart_file(&body, &format!("multipart/form-data; boundary={boundary}"))
-                .expect("file part");
+        let file = file_of(&body, &format!("multipart/form-data; boundary={boundary}"))
+            .expect("file part");
         assert_eq!(file.content, file_bytes);
     }
 
@@ -286,8 +316,7 @@ mod tests {
         .as_bytes();
 
         let file =
-            extract_multipart_file(body, &format!("multipart/form-data; boundary={boundary}"))
-                .expect("file part");
+            file_of(body, &format!("multipart/form-data; boundary={boundary}")).expect("file part");
         assert_eq!(file.content, b"file content");
         assert_eq!(file.filename.as_deref(), Some("a.txt"));
     }
@@ -305,8 +334,7 @@ mod tests {
         )
         .as_bytes();
 
-        let file = extract_multipart_file(body, "multipart/form-data; boundary=B")
-            .expect("fallback file part");
+        let file = file_of(body, "multipart/form-data; boundary=B").expect("fallback file part");
         assert_eq!(file.content, b"content without filename");
         assert_eq!(file.filename, None);
         assert_eq!(file.content_type, None);
@@ -325,8 +353,7 @@ mod tests {
         )
         .as_bytes();
 
-        let file =
-            extract_multipart_file(body, "multipart/form-data; boundary=B").expect("file part");
+        let file = file_of(body, "multipart/form-data; boundary=B").expect("file part");
         assert_eq!(file.content_type, None);
         assert_eq!(file.filename.as_deref(), Some("x.bin"));
     }
@@ -343,8 +370,7 @@ mod tests {
         )
         .as_bytes();
 
-        let file =
-            extract_multipart_file(body, "multipart/form-data; boundary=B").expect("file part");
+        let file = file_of(body, "multipart/form-data; boundary=B").expect("file part");
         assert_eq!(file.content, b"");
     }
 
@@ -352,9 +378,9 @@ mod tests {
     #[test]
     fn rejects_non_multipart_and_malformed_bodies() {
         // Not multipart at all.
-        assert_eq!(extract_multipart_file(b"raw body", "text/plain"), None);
+        assert_eq!(file_of(b"raw body", "text/plain"), None);
         // Multipart mime but no boundary parameter.
-        assert_eq!(extract_multipart_file(b"x", "multipart/form-data"), None);
+        assert_eq!(file_of(b"x", "multipart/form-data"), None);
         // Truncated body: no closing delimiter, so the part has no end.
         let truncated = concat!(
             "--B\r\n",
@@ -363,10 +389,7 @@ mod tests {
             "content that never terminates",
         )
         .as_bytes();
-        assert_eq!(
-            extract_multipart_file(truncated, "multipart/form-data; boundary=B"),
-            None
-        );
+        assert_eq!(file_of(truncated, "multipart/form-data; boundary=B"), None);
         // No file part (text fields only).
         let no_file = concat!(
             "--B\r\n",
@@ -376,55 +399,68 @@ mod tests {
             "--B--\r\n",
         )
         .as_bytes();
-        assert_eq!(
-            extract_multipart_file(no_file, "multipart/form-data; boundary=B"),
-            None
-        );
+        assert_eq!(file_of(no_file, "multipart/form-data; boundary=B"), None);
+        // A part behind the closing delimiter is none of the body's.
+        let epilogue = [
+            no_file,
+            b"--B\r\nContent-Disposition: form-data; filename=\"a\"\r\n\r\nx\r\n--B--\r\n",
+        ]
+        .concat();
+        assert_eq!(file_of(&epilogue, "multipart/form-data; boundary=B"), None);
     }
 
     #[test]
     fn boundary_parsing_handles_quotes_case_and_extra_params() {
         assert_eq!(
-            multipart_boundary("multipart/form-data; boundary=abc"),
-            Some("abc".to_string())
+            boundary_of("multipart/form-data; boundary=abc"),
+            Some(Boundary("abc".to_string()))
         );
         assert_eq!(
-            multipart_boundary("multipart/form-data; boundary=\"quoted-b\""),
-            Some("quoted-b".to_string())
+            boundary_of("multipart/form-data; boundary=\"quoted-b\""),
+            Some(Boundary("quoted-b".to_string()))
         );
         assert_eq!(
-            multipart_boundary("Multipart/Form-Data; charset=utf-8; Boundary=xyz"),
-            Some("xyz".to_string())
+            boundary_of("Multipart/Form-Data; charset=utf-8; Boundary=xyz"),
+            Some(Boundary("xyz".to_string()))
         );
-        assert_eq!(multipart_boundary("multipart/form-data"), None);
-        assert_eq!(multipart_boundary("multipart/form-data; boundary="), None);
-        assert_eq!(multipart_boundary("application/json"), None);
+        assert_malformed("multipart/form-data");
+        assert_malformed("multipart/form-data; boundary=");
         assert_eq!(
-            multipart_boundary("multipart/mixed; boundary=abc"),
-            None,
+            multipart_header("application/json"),
+            MultipartHeader::NotMultipart
+        );
+        assert_eq!(
+            multipart_header("multipart/mixed; boundary=abc"),
+            MultipartHeader::NotMultipart,
             "only form-data bodies are form uploads"
         );
     }
 
-    /// Regression: a boundary containing a raw CRLF must not panic.
-    ///
-    /// Before the fix, `boundary="\r\n--"` produced overlapping delimiter-line
-    /// positions (the same CRLF run satisfies the line-start check for two
-    /// consecutive `positions` entries), so `end - start < delimiter.len()`
-    /// and `cursor` (`= start + delimiter.len()`) exceeded `end`, panicking
-    /// the `body[cursor..end]` slice with "slice index starts at 6 but ends
-    /// at 4". This is not reachable via HTTP (header values forbid raw
-    /// CR/LF at the axum and Cloudflare transports), but `extract_multipart_file`
-    /// is `pub` and must be self-contained-safe against untrusted input.
+    /// RFC 2046 §5.1.1: `boundary := 0*69<bchars> bcharsnospace`.
     #[test]
-    fn crlf_containing_boundary_does_not_panic_and_returns_none() {
-        let content_type = "multipart/form-data; boundary=\"\r\n--\"";
-        let body = b"--\r\n--\r\n--\r\n";
+    fn a_boundary_is_1_to_70_of_the_allowed_characters() {
+        let longest = "b".repeat(70);
+        for value in ["b", "'()+_,-./:=?", " b b", longest.as_str()] {
+            assert_eq!(
+                boundary_of(&format!("multipart/form-data; boundary=\"{value}\"")),
+                Some(Boundary(value.to_string()))
+            );
+        }
+        let too_long = "b".repeat(71);
+        for value in ["", "b ", "*****", "b\u{fc}", r#"b\"b"#, too_long.as_str()] {
+            assert_malformed(&format!("multipart/form-data; boundary=\"{value}\""));
+        }
+        // Quotes that hold only a part of the value.
+        assert_malformed("multipart/form-data; boundary=\"abc");
+        assert_malformed("multipart/form-data; boundary=\"abc\"def");
+    }
 
-        // The malformed boundary is rejected up front...
-        assert_eq!(multipart_boundary(content_type), None);
-        // ...so the parse as a whole fails closed instead of panicking.
-        assert_eq!(extract_multipart_file(body, content_type), None);
+    /// A boundary holds no line break, so no two delimiters of a body can
+    /// overlap. Header values cannot carry one over HTTP either, but
+    /// `multipart_header` is `pub` and does not count on that.
+    #[test]
+    fn a_boundary_with_a_line_break_is_refused() {
+        assert_malformed("multipart/form-data; boundary=\"\r\n--\"");
     }
 
     /// Any ASCII control byte in the boundary (not just CR/LF) is rejected —
@@ -432,36 +468,74 @@ mod tests {
     /// characters in a boundary at all.
     #[test]
     fn boundary_with_other_control_chars_is_rejected() {
-        assert_eq!(
-            multipart_boundary("multipart/form-data; boundary=\"a\tb\""),
-            None,
-            "tab is a control character"
-        );
-        assert_eq!(
-            multipart_boundary("multipart/form-data; boundary=\"a\u{0007}b\""),
-            None,
-            "BEL is a control character"
-        );
-        assert_eq!(
-            multipart_boundary("multipart/form-data; boundary=\"a\u{007f}b\""),
-            None,
-            "DEL is a control character"
-        );
+        for control in ['\t', '\u{0007}', '\u{007f}'] {
+            assert_malformed(&format!("multipart/form-data; boundary=\"a{control}b\""));
+        }
     }
 
     /// `filename*` (RFC 5987) must not be confused with `filename`.
     #[test]
     fn extended_filename_star_param_does_not_match_filename() {
         assert_eq!(
-            disposition_param("form-data; name=\"f\"; filename*=utf-8''x", "filename"),
+            parameter("form-data; name=\"f\"; filename*=utf-8''x", "filename"),
             None
         );
         assert_eq!(
-            disposition_param(
+            parameter(
                 "form-data; name=\"f\"; filename=\"plain.txt\"; filename*=utf-8''x",
                 "filename"
             ),
             Some("plain.txt".to_string())
         );
+    }
+
+    /// Quotes hold a whole file name, in the ways clients write one.
+    #[test]
+    fn a_file_name_in_quotes_is_read_whole() {
+        for (sent, name) in [
+            (r#""a;b.txt""#, Some("a;b.txt")),
+            (r#""a\"b;c.txt""#, Some(r#"a"b;c.txt"#)),
+            // A backslash in front of anything else is one of the name's own.
+            (r#""C:\dir\x.txt""#, Some(r"C:\dir\x.txt")),
+            (r#""C:\\dir\\x.txt""#, Some(r"C:\dir\x.txt")),
+            (r#""dir\""#, Some(r"dir\")),
+            // A browser's `"`, or a name with `%22` in it: they look the same.
+            (r#""a%22b.txt""#, Some("a%22b.txt")),
+            // Some clients do not escape a quote.
+            (r#""a"b.txt""#, Some(r#"a"b.txt"#)),
+            (r#""a"b.txt"; size=1"#, Some(r#"a"b.txt"#)),
+            // Without quotes around it, a name ends at the first `;`.
+            ("a.txt", Some("a.txt")),
+            (r#"a"b.txt ; size="1""#, Some(r#"a"b.txt"#)),
+            // Where this one ends cannot be told.
+            (r#""a"b;c.txt""#, None),
+        ] {
+            let body = format!(
+                "--B\r\n\
+                 Content-Disposition: form-data; name=\"file\"; filename={sent}\r\n\
+                 \r\n\
+                 x\r\n\
+                 --B--\r\n"
+            );
+            let file = file_of(body.as_bytes(), "multipart/form-data; boundary=B")
+                .expect("the part named `file`");
+            assert_eq!(file.filename.as_deref(), name, "{sent}");
+        }
+    }
+
+    /// Only `--{boundary}` at the start of a line ends a part. Whatever comes
+    /// close to it is content, however often it is there.
+    #[test]
+    fn a_large_file_of_near_boundaries_comes_back_byte_for_byte() {
+        let near = b"\r\n--XyZ12\r\n--XyZ12 3\r\n-XyZ123\r\n --XyZ123\n--XyZ123\r--XyZ123\r\n--xyz123\r\n\r\n";
+        let content: Vec<u8> = near.iter().copied().cycle().take(1024 * 1024).collect();
+        // A preamble, and padding behind the boundary, are legal around it.
+        let mut body = b"preamble\r\n--XyZ123 \t\r\n".to_vec();
+        body.extend_from_slice(b"Content-Disposition: form-data; filename=\"near.bin\"\r\n\r\n");
+        body.extend_from_slice(&content);
+        body.extend_from_slice(b"\r\n--XyZ123--\r\n");
+
+        let file = file_of(&body, "multipart/form-data; boundary=XyZ123").expect("file part");
+        assert!(file.content == content, "the content came back changed");
     }
 }

@@ -179,6 +179,25 @@ refused with a 400. An object already stored under a key that ends in `/` is
 still read and deleted through the API. One with an empty folder name can only
 be deleted: storage refuses to read such a path.
 
+### Files: the boundary of a multipart upload, and names in quotes
+
+An upload sent as `multipart/form-data` needs a boundary in its `Content-Type`
+that RFC 2046 allows: 1 to 70 letters, digits, spaces or any of
+`'()+_,-./:=?`, with no space at the end. Without one,
+`POST /b/storage/api/buckets/{name}/objects` answers a 400 that says so.
+Browsers, `curl -F` and the usual HTTP libraries write such a boundary
+themselves. A client that writes its own `Content-Type` has to name the
+boundary its body uses, and may have to choose another: `*****`, for one, is
+not allowed.
+
+When such an upload has no `?key=`, the file's name in the body is its key.
+Quotes now hold that name together: `filename="a;b.txt"` is stored as
+`a;b.txt`. Between them, `\"` stands for `"` and `\\` for `\`.
+
+**Embedders (Rust):** in `impresspress_core::multipart`, `multipart_header`
+takes the place of `multipart_boundary`, and `extract_multipart_file` takes the
+boundary it answers instead of the header.
+
 ### Sign-in: a return address that is a download
 
 Signing in from a download link saves the file, and the browser stays on the

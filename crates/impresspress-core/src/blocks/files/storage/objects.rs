@@ -25,6 +25,7 @@ use crate::{
         },
     },
     http::{err_bad_request, err_conflict, err_not_found, err_unavailable, ok_json},
+    multipart::{extract_multipart_file, multipart_header, MultipartHeader},
 };
 
 /// Why [`collect_with_cap`] produced no body.
@@ -206,14 +207,20 @@ pub(in crate::blocks::files) async fn handle_upload_object(
         Err(response) => return response,
     };
 
+    // A `multipart/form-data` body is a boundary envelope AROUND the file, so
+    // without a usable boundary there is no telling what to store.
     let request_content_type = msg.get_meta("req.content_type").to_string();
-    let is_multipart = crate::multipart::multipart_boundary(&request_content_type).is_some();
+    let boundary = match multipart_header(&request_content_type) {
+        MultipartHeader::NotMultipart => None,
+        MultipartHeader::Boundary(boundary) => Some(boundary),
+        MultipartHeader::Malformed(reason) => return err_bad_request(reason),
+    };
 
     let query_key = msg.query("key").to_string();
     // For raw-body uploads the key can only come from the URL, so its absence
     // is fatal before buffering anything. Multipart bodies carry a fallback
     // (the file part's filename), so that check happens after parsing below.
-    if query_key.is_empty() && !is_multipart {
+    if query_key.is_empty() && boundary.is_none() {
         return err_bad_request("Missing object key (pass as ?key=filename)");
     }
     if !query_key.is_empty() {
@@ -263,15 +270,12 @@ pub(in crate::blocks::files) async fn handle_upload_object(
     };
 
     // Browser uploads (`FormData` + fetch) arrive as `multipart/form-data`:
-    // the body is a boundary envelope AROUND the file, not the file itself.
-    // Extract the file part and store ITS bytes/content type/size — storing
-    // the raw body would corrupt the object (the pre-fix behavior). Raw-body
-    // uploads (programmatic clients POSTing the bytes directly) keep the
-    // body as the content.
-    let (content, key, content_type) = if is_multipart {
-        let Some(file) =
-            crate::multipart::extract_multipart_file(&body_bytes, &request_content_type)
-        else {
+    // find the file part in the envelope and store ITS bytes/content
+    // type/size. Raw-body uploads (programmatic clients POSTing the bytes
+    // directly) keep the body as the content. Either way the content is
+    // borrowed from the body, not a second copy of it.
+    let (content, key, content_type) = if let Some(boundary) = &boundary {
+        let Some(file) = extract_multipart_file(&body_bytes, boundary) else {
             return err_bad_request("Multipart body contains no file part");
         };
         let key = if query_key.is_empty() {
@@ -300,7 +304,7 @@ pub(in crate::blocks::files) async fn handle_upload_object(
         } else {
             request_content_type
         };
-        (body_bytes, query_key, content_type)
+        (body_bytes.as_slice(), query_key, content_type)
     };
 
     // Claim the key BEFORE uploading, within the user's caps: the
@@ -364,7 +368,7 @@ pub(in crate::blocks::files) async fn handle_upload_object(
     // that loses the key to another (its reservation outlived its TTL) and
     // stores its bytes late must land them where no row points, not over the
     // bytes of the upload that took the key over.
-    match store::put(ctx, bucket, &reservation.blob_key, &content, &content_type).await {
+    match store::put(ctx, bucket, &reservation.blob_key, content, &content_type).await {
         Ok(()) => {
             // The row is what charges quota and what the object listings read,
             // so an upload that cannot be recorded is not an upload, and is
@@ -2657,6 +2661,131 @@ mod integration_tests {
             .await
             .expect("stored object");
         assert_eq!(stored, file_bytes);
+    }
+
+    /// The text of an upload's answer, which has to be a 400.
+    async fn refusal(out: OutputStream) -> String {
+        let parts = wafer_block::http_codec::collect_http_response(out).await;
+        let body = String::from_utf8(parts.body).expect("utf-8");
+        assert_eq!(parts.status, 400, "{body}");
+        body
+    }
+
+    /// The boundary is what tells the file from the envelope around it, so a
+    /// `multipart/form-data` request that gives no usable one is refused with
+    /// the reason, its body unread. A usable one has at most 70 characters.
+    #[tokio::test]
+    async fn a_multipart_upload_needs_a_usable_boundary() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let ctx = ctx_with_storage().await;
+        seed_bucket(&ctx, "assets", "alice").await;
+
+        // Each body is framed the way its header says, as far as it says it.
+        let longest = "b".repeat(70);
+        let too_long = "b".repeat(71);
+        for (parameter, boundary) in [
+            (String::new(), "XX"),
+            ("; boundary=".to_string(), "XX"),
+            ("; boundary=\"X\tX\"".to_string(), "X\tX"),
+            (format!("; boundary={too_long}"), too_long.as_str()),
+        ] {
+            let read = Arc::new(AtomicBool::new(false));
+            let body = {
+                let read = read.clone();
+                let envelope = multipart_envelope(boundary, "a.txt", b"bytes");
+                InputStream::from_stream(futures::stream::once(async move {
+                    read.store(true, Ordering::SeqCst);
+                    Ok(envelope)
+                }))
+            };
+            let msg = upload_msg(
+                "assets",
+                "a.txt",
+                &format!("multipart/form-data{parameter}"),
+            );
+
+            let reason = refusal(handle_upload_object(&ctx, &msg, body).await).await;
+
+            assert!(reason.contains("boundary"), "{parameter:?}: {reason}");
+            assert!(!read.load(Ordering::SeqCst), "{parameter:?}: body read");
+            let rows = repo::objects::list_all(&ctx).await.expect("rows");
+            assert!(rows.is_empty(), "{parameter:?}: nothing is stored");
+        }
+
+        let msg = upload_msg(
+            "assets",
+            "a.txt",
+            &format!("multipart/form-data; boundary={longest}"),
+        );
+        let envelope = multipart_envelope(&longest, "a.txt", b"bytes");
+        let out = handle_upload_object(&ctx, &msg, InputStream::from_bytes(envelope)).await;
+        assert_eq!(output_json(out).await["uploaded"], serde_json::json!(true));
+        let (stored, _) = stored_object(&ctx, "assets", "a.txt")
+            .await
+            .expect("stored object");
+        assert_eq!(stored, b"bytes");
+    }
+
+    /// Without `?key=` a file is stored under the name its part gives it, and
+    /// quotes around that name hold all of it: a `;` is part of it, and `\"`
+    /// is a quote in it. An empty file is stored as an empty file.
+    #[tokio::test]
+    async fn a_multipart_upload_without_a_key_keeps_the_whole_name_of_its_file() {
+        let ctx = ctx_with_storage().await;
+        seed_bucket(&ctx, "assets", "alice").await;
+        let msg = upload_msg("assets", "", "multipart/form-data; boundary=XX");
+
+        for (filename, key, bytes) in [
+            ("a;b.txt", "a;b.txt", b"bytes".as_slice()),
+            (r#"a\"b;c.txt"#, r#"a"b;c.txt"#, b"bytes"),
+            ("folder; one/a.txt", "folder; one/a.txt", b"bytes"),
+            ("empty.txt", "empty.txt", b""),
+        ] {
+            let envelope = multipart_envelope("XX", filename, bytes);
+            let out = handle_upload_object(&ctx, &msg, InputStream::from_bytes(envelope)).await;
+
+            assert_eq!(output_json(out).await["key"], serde_json::json!(key));
+            let (stored, info) = stored_object(&ctx, "assets", key)
+                .await
+                .unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert_eq!(stored, bytes, "{key}");
+            assert_eq!(info.content_type, "text/html", "{key}");
+            let row = repo::objects::find_by_bucket_key(&ctx, "assets", key)
+                .await
+                .expect("lookup")
+                .expect(key);
+            assert_eq!(row.size, bytes.len() as i64, "{key}");
+        }
+    }
+
+    /// The name a file part gives is held to the rule every new key is, all
+    /// of it: what the rule refuses is refused behind a `;` in the quotes too.
+    #[tokio::test]
+    async fn a_file_name_in_quotes_is_held_to_the_rule_for_a_new_key() {
+        let ctx = ctx_with_storage().await;
+        seed_bucket(&ctx, "assets", "alice").await;
+        let msg = upload_msg("assets", "", "multipart/form-data; boundary=XX");
+
+        for (filename, reason) in [
+            ("", "Missing object key (pass as ?key=filename)"),
+            ("a;b//c.txt", "A file needs a name."),
+            ("a;b/", "A file needs a name."),
+            ("a;/../b.txt", "Invalid object key"),
+            ("a;b\0.txt", "Invalid object key"),
+            (r"a;C:\\b.txt", "Invalid object key"),
+        ] {
+            let envelope = multipart_envelope("XX", filename, b"bytes");
+            let out = handle_upload_object(&ctx, &msg, InputStream::from_bytes(envelope)).await;
+
+            let answer = refusal(out).await;
+            assert!(answer.contains(reason), "{filename:?}: {answer}");
+        }
+        let rows = repo::objects::list_all(&ctx).await.expect("rows");
+        assert!(rows.is_empty(), "nothing is stored");
     }
 
     /// The upload message for `uploader`. `admin_1` carries the admin role,

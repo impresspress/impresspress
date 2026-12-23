@@ -283,10 +283,10 @@ const ROUTES: &[EndpointRoute<Route>] = &[
     .tags(&["storage"]),
     // No input schema: `handle_upload_object` accepts either a raw body
     // (programmatic clients) or a `multipart/form-data` envelope (browser
-    // `FormData` uploads) — see `crate::multipart` and the `is_multipart`
-    // branch in `storage/objects.rs`. Neither shape is a JSON body, so there
-    // is no `T` to derive a request schema from; a JSON Schema here would
-    // misdescribe what the endpoint accepts.
+    // `FormData` uploads); `crate::multipart::multipart_header` tells which.
+    // Neither shape is a JSON body, so there is no `T` to derive a request
+    // schema from; a JSON Schema here would misdescribe what the endpoint
+    // accepts.
     EndpointRoute::authenticated(
         HttpMethod::Post,
         "/b/storage/api/buckets/{name}/objects",
