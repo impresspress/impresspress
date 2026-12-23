@@ -132,8 +132,8 @@ async fn handled_over(
     .await
 }
 
-/// Wait for a storage read to park on `hold`. Bounded as the park itself is,
-/// so a read that never comes is a failure and not a hang.
+/// Wait for a call to park on `hold`. Bounded as the park itself is, so a
+/// call that never comes is a failure and not a hang.
 async fn once_parked(hold: &HeldGet) {
     for _ in 0..100_000 {
         if hold.was_reached() {
@@ -141,7 +141,19 @@ async fn once_parked(hold: &HeldGet) {
         }
         tokio::task::yield_now().await;
     }
-    panic!("no read parked, so there is nothing to interleave with");
+    panic!("no call parked, so there is nothing to interleave with");
+}
+
+/// Let `request` get as far as it can while something else stands still, and
+/// see that it waits there.
+async fn still_waits<T>(request: &mut (impl std::future::Future<Output = T> + Unpin)) {
+    for _ in 0..100 {
+        assert!(
+            futures::poll!(&mut *request).is_pending(),
+            "the request finished without waiting"
+        );
+        tokio::task::yield_now().await;
+    }
 }
 
 /// Poll `request` until `reached` says it has got where the test wants it, and
@@ -1193,16 +1205,46 @@ async fn an_edit_that_arrives_while_a_rollback_is_undone_is_kept() {
         once_parked(&undoing).await;
 
         let mut edit = Box::pin(write_file(&ctx, "site/new.txt", "new", None));
-        for _ in 0..100 {
-            // As far as it can get while the rollback stands still.
-            assert!(futures::poll!(&mut edit).is_pending());
-            tokio::task::yield_now().await;
-        }
+        still_waits(&mut edit).await;
         undoing.release();
         let edited = edit.await;
         assert!(!undoing.budget_expired());
         edited
     });
+    assert_eq!(refusal(refused).await.0, 500);
+    assert_eq!(edited["generation"]["status"], "active", "{edited}");
+    assert_eq!(
+        served_all(&ctx, &["index.html", "new.txt"]).await,
+        ["v2", "new"]
+    );
+    assert_eq!(
+        workspace_site(&ctx).await,
+        [("index.html", sha_of("v2")), ("new.txt", sha_of("new"))]
+            .map(|(path, sha)| (path.to_string(), sha))
+    );
+}
+
+/// So does one that arrives while the rollback is being committed. That can
+/// still fail, and the workspace then goes back to what it was before the
+/// rollback, without anything that was saved to it in between.
+#[tokio::test]
+async fn an_edit_that_arrives_while_a_rollback_is_committed_is_kept() {
+    let ctx = TestContext::with_dev(FakeControl::new()).await;
+    let g1 = write_file(&ctx, "site/index.html", "v1", None).await;
+    let id1 = g1["generation"]["id"].as_str().expect("id").to_string();
+    write_file(&ctx, "site/index.html", "v2", Some(&sha_of("v1"))).await;
+
+    let (ctx, commit) = ctx.hold_next_database_batch(generations::TABLE);
+    let rollback_path = format!("/b/dev/api/generations/{id1}/rollback");
+    let (refused, edited) = tokio::join!(dev_post(&ctx, &rollback_path, json!({})), async {
+        once_parked(&commit).await;
+        let mut edit = Box::pin(write_file(&ctx, "site/new.txt", "new", None));
+        still_waits(&mut edit).await;
+        delete_the_row_in_flight(&ctx).await;
+        commit.release();
+        edit.await
+    });
+    assert!(!commit.budget_expired());
     assert_eq!(refusal(refused).await.0, 500);
     assert_eq!(edited["generation"]["status"], "active", "{edited}");
     assert_eq!(
@@ -1863,10 +1905,7 @@ async fn an_edit_that_waits_for_an_undo_that_fails_is_kept() {
         ctx.fail_next_storage_put_to("wafer-run/web", "site", "a.css", "disk is full");
         ctx.fail_next_storage_put_to("impresspress/dev", "", "workspace.json", "disk is full");
         let mut edit = Box::pin(write_file(&ctx, "site/new.txt", "new", None));
-        for _ in 0..100 {
-            assert!(futures::poll!(&mut edit).is_pending());
-            tokio::task::yield_now().await;
-        }
+        still_waits(&mut edit).await;
         undoing.release();
         edit.await
     });
@@ -1880,6 +1919,43 @@ async fn an_edit_that_waits_for_an_undo_that_fails_is_kept() {
     let contents = ["a2", "b2", "v2", "new"];
     assert_eq!(served_all(&ctx, &paths).await, contents);
     assert_eq!(workspace_site(&ctx).await, as_site(paths, contents));
+}
+
+/// An edit that arrives while the failure is being recorded waits for that
+/// too: only then does the journal say that the rollback is over, and that its
+/// site is still in the workspace. The edit takes it out and is made to the
+/// site that is live.
+#[tokio::test]
+async fn an_edit_that_waits_for_a_failure_to_be_recorded_builds_on_the_live_site() {
+    let ctx = TestContext::with_dev(FakeControl::new()).await;
+    let target = publish(&ctx, TARGET, None).await;
+    publish(&ctx, LIVE, Some(TARGET)).await;
+    // The commit fails before it gets this far, so what is held is the record
+    // of that failure.
+    let (ctx, record) = ctx.hold_next_database_batch(generations::TABLE);
+    let commit_fails = commit_fails(&ctx);
+
+    // Room for the site and the workspace, and then for nothing they replaced.
+    ctx.fill_storage_after(SITE.len() + 1, "disk is full");
+    let (refused, edited) = tokio::join!(roll_back(&ctx, &commit_fails, &target), async {
+        once_parked(&record).await;
+        assert_eq!(workspace_site(&ctx).await, as_site(SITE, TARGET));
+        ctx.free_storage();
+        let v2 = sha_of("v2");
+        let mut edit = Box::pin(write_file(&ctx, "site/index.html", "v3", Some(&v2)));
+        still_waits(&mut edit).await;
+        record.release();
+        edit.await
+    });
+    assert!(!record.budget_expired());
+    let (status, message) = refusal(refused).await;
+    assert_eq!(status, 500, "{message}");
+    assert!(message.contains("restoring the workspace"), "{message}");
+
+    assert_eq!(edited["generation"]["status"], "active", "{edited}");
+    let contents = ["a2", "b2", "v3"];
+    assert_eq!(served_all(&ctx, &SITE).await, contents);
+    assert_eq!(workspace_site(&ctx).await, as_site(SITE, contents));
 }
 
 /// A failure the ledger could not record leaves the journal naming the
