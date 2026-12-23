@@ -4843,12 +4843,11 @@ pub async fn output_status(out: OutputStream) -> u16 {
 /// meta. The mapping is `wafer_block::http_codec`'s, the same one the real
 /// adapters use, so this reports the status the caller would actually see.
 pub async fn output_http_status(out: OutputStream) -> u16 {
-    match out.collect_buffered().await {
-        Ok(buf) => wafer_block::http_codec::resolve_status(&buf.meta, 200),
-        Err(TerminalNotResponse::Halt(buf)) => {
-            wafer_block::http_codec::resolve_status(&buf.meta, 200)
+    let terminal = out.collect_buffered().await;
+    match &terminal {
+        Ok(_) | Err(TerminalNotResponse::Halt(_) | TerminalNotResponse::Error(_)) => {
+            wafer_block::http_codec::terminal_to_http_response(terminal).status
         }
-        Err(TerminalNotResponse::Error(e)) => wafer_block::http_codec::resolve_error_status(&e),
         Err(other) => panic!("unexpected terminal: {other:?}"),
     }
 }

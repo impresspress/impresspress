@@ -440,6 +440,27 @@ mod response_tests {
         assert_eq!(body["error"], "Internal");
     }
 
+    /// A status outside 200 to 599, which no `Response` can be built with, is
+    /// answered with the codec's 500.
+    #[wasm_bindgen_test]
+    async fn a_status_no_response_can_have_is_a_500() {
+        for status in ["150", "700"] {
+            let stream = OutputStream::respond_with_meta(
+                b"not sent".to_vec(),
+                vec![MetaEntry {
+                    key: "resp.status".to_string(),
+                    value: status.to_string(),
+                }],
+            );
+
+            let resp = output_to_response(stream)
+                .await
+                .unwrap_or_else(|e| panic!("answer a status of {status}: {e:?}"));
+
+            assert_eq!(resp.status_code(), 500, "for a status of {status}");
+        }
+    }
+
     /// A streamed body is aborted, not ended, when it fails part-way: by
     /// then the status is committed, so the aborted body is the only signal
     /// that the bytes are not whole. Two ways a body fails: an `Error`

@@ -11,8 +11,10 @@ use std::{
 use wafer_block::{http_codec, stream::StreamEvent};
 use wafer_core::clients::config as config_client;
 use wafer_run::{
-    context::Context, streams::output::TerminalNotResponse, AuthLevel, BlockEndpoint, BlockInfo,
-    ErrorCode, InputStream, Message, MetaEntry, OutputStream, WaferError,
+    context::Context,
+    streams::output::{BufferedResponse, TerminalNotResponse},
+    AuthLevel, BlockEndpoint, BlockInfo, ErrorCode, InputStream, Message, MetaEntry, OutputStream,
+    WaferError,
 };
 
 use crate::{
@@ -193,7 +195,7 @@ async fn refuse_unchecked_credential<B: Borrow<BlockInfo>>(
         NewRequestLog {
             method: http_method(msg),
             path: msg.path(),
-            status_code: i64::from(http_codec::resolve_error_status(&error)),
+            status_code: i64::from(http_codec::error_to_http_response(&error).status),
             error_message: &error.message,
             duration_ms: 0,
             client_ip: msg.remote_addr(),
@@ -538,7 +540,10 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
     let leading_meta = stream.take_leading_meta().await;
     let streams = http_codec::declares_streaming(&leading_meta);
     if streams && http_codec::has_stream_marker(&leading_meta) {
-        let status_code = i64::from(http_codec::resolve_status(&leading_meta, 200));
+        let status_code = sent_status(&Ok(BufferedResponse {
+            body: Vec::new(),
+            meta: leading_meta.clone(),
+        }));
         let duration_ms =
             i64::try_from(crate::util::now_millis().saturating_sub(start_ms)).unwrap_or(i64::MAX);
         write_request_log(
@@ -562,61 +567,27 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
         return stream;
     }
 
-    let (status_code, error_message, reply): (i64, String, OutputStream) =
-        match stream.collect_buffered().await {
-            Ok(buf) => {
-                let code = i64::from(http_codec::resolve_status(&buf.meta, 200));
-                (code, String::new(), replay_buffered(buf.body, buf.meta))
-            }
-            Err(TerminalNotResponse::Error(err)) => {
-                // The error's OWN code decides the logged status. This was
-                // hardcoded 500, so a `NotFound` was recorded as a server error.
-                //
-                // Only the audit row was wrong, never the response: every adapter
-                // renders an error through `http_codec::error_to_http_response`
-                // (native and Cloudflare via `collect_http_response`), which
-                // resolves the status with `resolve_error_status`, so the client
-                // is served the 404/403/401 the error means.
-                // The row simply disagreed with the response that was sent —
-                // which is what an audit row exists not to do, and what defeats
-                // `RequestLogPolicy::Errors`: it selects on `status_code`, so
-                // every attacker-minted junk URL would have counted as a 5xx and
-                // been kept. Same function as the adapters use, so the two cannot
-                // drift. See `an_unmatched_endpoint_is_logged_404_not_500`.
-                //
-                // An error carrying an explicit `META_RESP_STATUS` override can
-                // resolve below 400; the row's label follows the code, as on every
-                // arm. See `the_label_follows_the_resolved_status`.
-                let message = err.message.clone();
-                let code = i64::from(http_codec::resolve_error_status(&err));
-                (code, message, OutputStream::error(err))
-            }
-            Err(TerminalNotResponse::Drop { meta }) => (
-                204,
-                String::new(),
-                OutputStream::drop_request_with_meta(meta),
-            ),
-            Err(TerminalNotResponse::Continue(m)) => {
-                (200, String::new(), OutputStream::continue_with(m))
-            }
-            Err(TerminalNotResponse::Malformed) => (
-                500,
-                "stream ended without terminal event".to_string(),
-                OutputStream::error(WaferError {
-                    code: ErrorCode::Internal,
-                    message: "stream ended without terminal event".to_string(),
-                    meta: vec![],
-                }),
-            ),
-            Err(TerminalNotResponse::Halt(buf)) => {
-                let code = i64::from(http_codec::resolve_status(&buf.meta, 200));
-                (
-                    code,
-                    String::new(),
-                    OutputStream::from_buffered_response(buf),
-                )
-            }
-        };
+    let terminal = stream.collect_buffered().await;
+    let status_code = sent_status(&terminal);
+    let (error_message, reply): (String, OutputStream) = match terminal {
+        Ok(buf) => (String::new(), replay_buffered(buf.body, buf.meta)),
+        Err(TerminalNotResponse::Error(err)) => (err.message.clone(), OutputStream::error(err)),
+        Err(TerminalNotResponse::Drop { meta }) => {
+            (String::new(), OutputStream::drop_request_with_meta(meta))
+        }
+        Err(TerminalNotResponse::Continue(m)) => (String::new(), OutputStream::continue_with(m)),
+        Err(TerminalNotResponse::Malformed) => (
+            "stream ended without terminal event".to_string(),
+            OutputStream::error(WaferError {
+                code: ErrorCode::Internal,
+                message: "stream ended without terminal event".to_string(),
+                meta: vec![],
+            }),
+        ),
+        Err(TerminalNotResponse::Halt(buf)) => {
+            (String::new(), OutputStream::from_buffered_response(buf))
+        }
+    };
 
     // 4. Log the request (best-effort, don't block the response).
     // `now_millis()` reads wall clock — saturating_sub guards against clock
@@ -641,6 +612,33 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
     .await;
 
     reply
+}
+
+/// The status the client is sent for `terminal`, for its `request_logs` row.
+///
+/// It is the answer of the codec every adapter renders a response with, asked
+/// for a copy without the body: an error has the status its own code or
+/// `resp.status` gives it, and an answer that cannot be sent is the 500 it is
+/// sent as. [`RequestLogPolicy::Errors`] selects on this number. See
+/// `an_unmatched_endpoint_is_logged_404_not_500`,
+/// `the_label_follows_the_resolved_status` and
+/// `a_row_holds_the_status_that_was_sent`.
+fn sent_status(terminal: &Result<BufferedResponse, TerminalNotResponse>) -> i64 {
+    let head = |buf: &BufferedResponse| BufferedResponse {
+        body: Vec::new(),
+        meta: buf.meta.clone(),
+    };
+    let copy = match terminal {
+        Ok(buf) => Ok(head(buf)),
+        Err(TerminalNotResponse::Error(err)) => Err(TerminalNotResponse::Error(err.clone())),
+        Err(TerminalNotResponse::Drop { meta }) => {
+            Err(TerminalNotResponse::Drop { meta: meta.clone() })
+        }
+        Err(TerminalNotResponse::Continue(m)) => Err(TerminalNotResponse::Continue(m.clone())),
+        Err(TerminalNotResponse::Malformed) => Err(TerminalNotResponse::Malformed),
+        Err(TerminalNotResponse::Halt(buf)) => Err(TerminalNotResponse::Halt(head(buf))),
+    };
+    i64::from(http_codec::terminal_to_http_response(copy).status)
 }
 
 /// Whether a route's `{name}` path variable binds a capability rather than an
@@ -4612,7 +4610,55 @@ mod request_log_policy_tests {
         }
     }
 
+    /// Names a status no response can have, in the kind of answer its path
+    /// ends in.
+    struct OddStatusBlock;
+
+    #[wafer_block::wafer_async_trait]
+    impl RunBlock for OddStatusBlock {
+        fn info(&self) -> BlockInfo {
+            BlockInfo::new("test/odd", "0.1.0", "test/probe@v1", "odd status probe")
+        }
+        async fn handle(&self, _c: &dyn Context, m: Message, _i: InputStream) -> OutputStream {
+            let status = |value: &str| MetaEntry {
+                key: wafer_run::META_RESP_STATUS.into(),
+                value: value.into(),
+            };
+            let body = b"ok".to_vec();
+            match m.path().rsplit('/').next().unwrap_or_default() {
+                "response" => OutputStream::respond_with_meta(body, vec![status("150")]),
+                "halt" => OutputStream::halt(body, vec![status("700")]),
+                "error" => OutputStream::error(WaferError {
+                    code: ErrorCode::NotFound,
+                    message: "gone".to_string(),
+                    meta: vec![status("700")],
+                }),
+                "drop" => OutputStream::drop_request_with_meta(vec![status("700")]),
+                "continue" => {
+                    let mut next = Message::new("next");
+                    next.set_meta(wafer_run::META_RESP_STATUS, "700");
+                    OutputStream::continue_with(next)
+                }
+                "stream" => OutputStream::from_producer(move |sink, _cancel| async move {
+                    let marker = MetaEntry {
+                        key: http_codec::META_RESP_STREAM.into(),
+                        value: http_codec::STREAM_MARKER_VALUE.into(),
+                    };
+                    let _ = sink.send_meta(marker).await;
+                    let _ = sink.send_meta(status("700")).await;
+                    let _ = sink.send_chunk(body).await;
+                    let _ = sink.complete(vec![]).await;
+                }),
+                other => panic!("no such kind of answer: {other}"),
+            }
+        }
+        async fn lifecycle(&self, _c: &dyn Context, _e: LifecycleEvent) -> Result<(), WaferError> {
+            Ok(())
+        }
+    }
+
     const OK_ROUTE: &str = "/x/ok";
+    const ODD_ROUTE: &str = "/x/odd/";
     const BOOM_ROUTE: &str = "/x/boom";
     const MOVED_ROUTE: &str = "/x/moved";
     const PAGE_500_ROUTE: &str = "/x/page500";
@@ -4625,6 +4671,7 @@ mod request_log_policy_tests {
             ExtraRoute::new(MOVED_ROUTE, "test/moved", RouteAccess::Public),
             ExtraRoute::new(PAGE_500_ROUTE, "test/page500", RouteAccess::Public),
             ExtraRoute::new(HALT_403_ROUTE, "test/halt403", RouteAccess::Public),
+            ExtraRoute::new(ODD_ROUTE, "test/odd", RouteAccess::Public),
         ]
     }
 
@@ -4640,6 +4687,7 @@ mod request_log_policy_tests {
         ctx.register_block("test/moved", Arc::new(RedirectingErrorBlock));
         ctx.register_block("test/page500", Arc::new(HtmlServerErrorBlock));
         ctx.register_block("test/halt403", Arc::new(HaltForbiddenBlock));
+        ctx.register_block("test/odd", Arc::new(OddStatusBlock));
         ctx
     }
 
@@ -4670,7 +4718,12 @@ mod request_log_policy_tests {
 
     /// [`drive`] with a caller-built request, for a test that needs headers.
     async fn drive_msg(ctx: &TestContext, msg: Message) {
-        let out = handle_request::<BlockInfo>(
+        let _ = answer(ctx, msg).await.collect_buffered().await;
+    }
+
+    /// What the pipeline hands the adapter for `msg`.
+    async fn answer(ctx: &TestContext, msg: Message) -> OutputStream {
+        handle_request::<BlockInfo>(
             ctx,
             msg,
             InputStream::empty(),
@@ -4681,8 +4734,7 @@ mod request_log_policy_tests {
             &[],
             &routes(),
         )
-        .await;
-        let _ = out.collect_buffered().await;
+        .await
     }
 
     /// An error's own code decides the logged status.
@@ -4727,6 +4779,27 @@ mod request_log_policy_tests {
             rows[0].status, "OK",
             "a sub-400 status must not be labelled ERROR",
         );
+    }
+
+    /// A row holds the status the client was sent, whatever kind of answer
+    /// the block gave. HTTP has no final status outside 200 to 599, so an
+    /// answer that names one is sent as a 500, and the row says 500.
+    #[tokio::test]
+    async fn a_row_holds_the_status_that_was_sent() {
+        for kind in ["response", "halt", "error", "drop", "continue", "stream"] {
+            let ctx = ctx_with(Some("all")).await;
+            reset_request_log_budget_for_test();
+            let out = answer(&ctx, anon_msg("retrieve", &format!("{ODD_ROUTE}{kind}"))).await;
+            let sent = match http_codec::open_response(out).await {
+                http_codec::OpenedResponse::Streamed(response) => response.status,
+                http_codec::OpenedResponse::Buffered(out) => {
+                    http_codec::collect_http_response(out).await.status
+                }
+            };
+            assert_eq!(sent, 500, "{kind}");
+            let recorded: Vec<i64> = logged(&ctx).await.into_iter().map(|row| row.1).collect();
+            assert_eq!(recorded, [500], "{kind}");
+        }
     }
 
     /// A row names the HTTP method the client sent, not the router's action:
