@@ -280,6 +280,43 @@ migration cannot be undone, and an older release run against the migrated
 database makes links that open nothing once it is upgraded again. A link the
 migration deletes has to be created again.
 
+### Dev sandbox: a publish is recorded before its first file
+
+**What changes.** The sandbox's journal names the generation being published,
+and is saved, before the first file of the site is written. A service worker
+that stops after that finishes the publish on its next start, for a rollback
+the workspace's files included. Each publish saves the browser database one
+more time.
+
+A publish that fails puts back what it had changed, and its generation is
+`failed` with the reason. That goes for a rollback whose workspace cannot be
+updated too: it answers 500, the site and the workspace stay as they were, and
+it can be sent again. When something cannot be put back, because the disk is
+full for example, `dev_status` goes on showing the publish, with phase
+`failed` and the reason. The next edit of the site, the next publish or the
+next start puts it back first, and nothing new is published until that has
+worked. Only a file whose content is no longer stored is not waited for: it
+stays as it is, and the failed generation names it.
+
+In the browser, a request that fails answers with its own error, also when the
+database cannot be saved at its end. One that succeeded still answers 500
+then, `dev_status` included. The journal on the disk goes on saying
+`publishing` for a publish that fails meanwhile, so a start finishes it.
+
+**Why.** So that a publish is always either finished or undone, and its answer
+says what happened.
+
+**Who has to act.** Only an embedder with its own `RuntimeControl`
+(`impresspress_core::blocks::dev::control`), which must implement a new
+method, or one that matches on `ActivationError`. A site has nothing to do.
+
+**What to do.** Implement `RuntimeControl::persist`: make every database
+write so far durable. A host whose writes are durable when they return answers
+`Ok(())`; one built on `impresspress-browser` calls
+`impresspress_browser::flush_scope::persist_now()`.
+`ActivationError::RollbackNotAdopted` is gone: a rollback that cannot update
+the workspace is an `ActivationError::Storage`.
+
 ### Files: opening and downloading a file from the browser
 
 `GET /b/storage/files/{bucket}/{key}` is the address of a file for a browser:

@@ -198,6 +198,15 @@ pub struct FakeControl {
     /// Set by [`Self::fail_next_restore`]: the message the next
     /// `restore_previous` refuses with, consumed by that call.
     fail_restore: Mutex<Option<String>>,
+    /// Bumped by every `persist` as it is called, refusals included.
+    persists: AtomicU64,
+    /// Set by [`Self::gate_next_persist`]: the next `persist` parks on this
+    /// until the test's sender fires, as [`Self::gate_rebuild`] holds a
+    /// `rebuild`.
+    gate_persist: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+    /// Set by [`Self::fail_next_persist`]: the message the next `persist`
+    /// refuses with, consumed by that call.
+    fail_persist: Mutex<Option<String>>,
     /// Bumped by every successful `rebuild`; what `runtime_generation`
     /// reports.
     #[cfg(feature = "block-dev")]
@@ -227,6 +236,9 @@ impl FakeControl {
             retained: Mutex::new(None),
             restores: AtomicU64::new(0),
             fail_restore: Mutex::new(None),
+            persists: AtomicU64::new(0),
+            gate_persist: Mutex::new(None),
+            fail_persist: Mutex::new(None),
             #[cfg(feature = "block-dev")]
             generation: AtomicU64::new(0),
             #[cfg(feature = "block-dev")]
@@ -323,6 +335,27 @@ impl FakeControl {
         *self.gate_rebuild.lock().expect("gate_rebuild mutex") = Some(rx);
         tx
     }
+
+    /// How many times `persist` has been called, a call still held by
+    /// [`Self::gate_next_persist`] included — which is how a test knows the
+    /// activation has got there.
+    pub fn persists(&self) -> u64 {
+        self.persists.load(Ordering::SeqCst)
+    }
+
+    /// Hold the next `persist` open until the returned sender fires (or is
+    /// dropped), so a test can observe — or end — an activation whose journal
+    /// is written and not yet durable.
+    pub fn gate_next_persist(&self) -> futures::channel::oneshot::Sender<()> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        *self.gate_persist.lock().expect("gate_persist mutex") = Some(rx);
+        tx
+    }
+
+    /// Make the next `persist` refuse with `message`.
+    pub fn fail_next_persist(&self, message: &str) {
+        *self.fail_persist.lock().expect("fail_persist mutex") = Some(message.to_string());
+    }
 }
 
 #[wafer_block::wafer_async_trait]
@@ -387,6 +420,19 @@ impl RuntimeControl for FakeControl {
         *self.live.lock().expect("live mutex") = previous;
         self.restores.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    async fn persist(&self) -> Result<(), String> {
+        self.persists.fetch_add(1, Ordering::SeqCst);
+        let gate = self.gate_persist.lock().expect("gate_persist mutex").take();
+        if let Some(gate) = gate {
+            // As in `rebuild`: a dropped sender releases the gate too.
+            let _ = gate.await;
+        }
+        match self.fail_persist.lock().expect("fail_persist mutex").take() {
+            Some(message) => Err(message),
+            None => Ok(()),
+        }
     }
 }
 

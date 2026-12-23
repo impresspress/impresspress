@@ -10,7 +10,7 @@ use wafer_run::{context::Context, OutputStream, WaferError};
 use super::{
     contracts::{ActivationView, ActiveBlockView, StatusResponse},
     gc, generation, no_store, no_store_db_error_internal,
-    repo::{self, seed_info},
+    repo::{self, runtime_state::ActivationPhase, seed_info},
     seed, DevShared, WAFER_GUEST_VERSION,
 };
 
@@ -30,13 +30,17 @@ async fn build(ctx: &dyn Context, shared: &DevShared) -> Result<StatusResponse, 
     // record — it is a projection of the generation that is live.
     let active = generation::active_from(ctx, &state).await?;
 
-    let activation = state
-        .desired_generation_id
-        .map(|generation_id| ActivationView {
+    let activation = match state.desired_generation_id {
+        Some(generation_id) => Some(ActivationView {
+            detail: match state.activation_phase {
+                ActivationPhase::Failed => why_it_failed(ctx, &generation_id).await?,
+                _ => String::new(),
+            },
             generation_id,
             phase: state.activation_phase,
-            detail: String::new(),
-        });
+        }),
+        None => None,
+    };
 
     Ok(StatusResponse {
         active_generation: active
@@ -68,4 +72,14 @@ async fn build(ctx: &dyn Context, shared: &DevShared) -> Result<StatusResponse, 
         // the `template` column so the poll never drags the guide along.
         template: seed_info::template(ctx).await?,
     })
+}
+
+/// Why generation `id` did not go live, as the ledger has it; empty when it
+/// does not say.
+async fn why_it_failed(ctx: &dyn Context, id: &str) -> Result<String, WaferError> {
+    Ok(repo::generations::lookup(ctx, id)
+        .await?
+        .and_then(Result::ok)
+        .and_then(|row| row.failure_message)
+        .unwrap_or_default())
 }

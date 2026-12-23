@@ -19,6 +19,10 @@
 //!   name one and boot convergence re-runs it (design §7.3), so deleting one
 //!   turns an interrupted activation into an unrecoverable one.
 //!
+//! A `Failed` row that the journal still names, because what it changed is not
+//! all put back, needs no rule of its own: nothing is staged before that is
+//! done, so it is the most recent row there is.
+//!
 //! The second and third are [`GenerationStatus::survives_retention`], which
 //! owns that half of the definition so it cannot be restated differently here
 //! and in the query that deletes.

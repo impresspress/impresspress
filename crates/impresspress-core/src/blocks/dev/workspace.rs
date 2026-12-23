@@ -166,7 +166,7 @@ impl Workspace {
     /// still reference it (see [`super::blobs`]).
     ///
     /// Workspace only (`block-dev`: the files API, and a rollback's
-    /// `activation::adopt_site`), and compiled for this
+    /// `activation::replace_site`), and compiled for this
     /// crate's unit tests.
     #[cfg(any(test, feature = "block-dev"))]
     pub fn remove(&mut self, path: &str) -> Option<FileEntry> {

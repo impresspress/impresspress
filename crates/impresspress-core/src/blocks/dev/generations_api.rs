@@ -12,9 +12,10 @@
 //! The workspace follows, because it has to. The workspace — not the ledger —
 //! is what the next site write builds its manifest from, so a rollback that
 //! republished the old site and left the workspace holding the new one would
-//! be silently undone by the very next keystroke. That adoption happens inside
-//! the activation queue, under the same lease as the publish
-//! (`activation::activate`), so no site write can dequeue between the two.
+//! be silently undone by the very next keystroke. That adoption is a step of
+//! the activation, before its commit (`activation::Run::adopt_site`): no site
+//! write can dequeue between it and the publish, and a rollback whose
+//! workspace cannot be updated does not go live.
 
 use std::sync::Arc;
 
@@ -192,9 +193,9 @@ pub async fn handle_rollback(
     // ran would compose its own set from a snapshot the rollback has already
     // replaced, and would put the rolled-back block straight back.
     //
-    // The workspace adoption is *not* here: it happens inside the queue, as
-    // part of applying the `Rollback` intent, so that it and the publish land
-    // under one lease. See `activation::activate`.
+    // The workspace adoption is *not* here: it is a step of the activation,
+    // so that it and the publish are committed together or undone together.
+    // See `activation::Run::adopt_site`.
     let _compiling = shared.workspace.compile.lock().await;
     let outcome = match activation::request(
         ctx,
