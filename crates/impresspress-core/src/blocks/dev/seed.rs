@@ -80,21 +80,25 @@
 //! still parses the section, so it can refuse such a seed by name
 //! (`SANDBOX_SEED_REFUSAL`) rather than with serde's "unknown field".
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use wafer_run::context::Context;
 
 #[cfg(feature = "block-dev")]
 use super::repo::seed_info;
 use super::{
+    activation::{self, ActivationIntent, ActivationOutcome, Maintenance},
     artifacts, blobs,
     bypass::BypassRules,
     control::{DynamicBlockSpec, RuntimeControl},
     data_snapshot,
     generation::{GenerationManifest, SiteManifest},
     paths,
-    repo::{self, runtime_state},
+    repo::{self, generations::GenerationCause, runtime_state},
     validation,
     workspace::{self, Workspace},
+    DevShared,
 };
 // audit-allow: the dev block grants itself this table — `dev::wrap_grants()` maps every `TABLE_ALLOWLIST` entry to `read_write(BLOCK_NAME, table)`, which the runtime honours from its flat grant list; the audit attributes grants to the declaring file's block and so cannot see it
 use crate::platform_state::variables::{self, VariablePatch};
@@ -201,13 +205,13 @@ pub struct SeedManifest {
     pub sandbox: Option<SandboxSeed>,
 }
 
-/// A future produced by [`SeedFetch::get`].
+/// A future produced by a [`SeedFetch`].
 ///
 /// `LocalBoxFuture`, not `BoxFuture`: the browser's `fetch` resolves through a
 /// `JsFuture`, which is not `Send`, and the sandbox is single-threaded on
 /// every target it runs on. A `Send` bound here would be a bound the only real
 /// implementation cannot satisfy.
-pub type FetchFuture<'a> = futures::future::LocalBoxFuture<'a, Result<Vec<u8>, String>>;
+pub type FetchFuture<'a, T = Vec<u8>> = futures::future::LocalBoxFuture<'a, Result<T, String>>;
 
 /// How the importer reads one file of the seed bundle.
 ///
@@ -219,13 +223,26 @@ pub type FetchFuture<'a> = futures::future::LocalBoxFuture<'a, Result<Vec<u8>, S
 /// both the service worker's `fetch` wrapper and the host tests' in-memory map
 /// are.
 pub trait SeedFetch {
-    /// Fetch `url` (an absolute path under [`ROOT`]).
+    /// Fetch `url` (an absolute path under [`ROOT`]), or `None` when the host
+    /// has no such file.
     ///
-    /// A file the bundle's manifest names but does not carry is an `Err`: the
-    /// manifest is the contract, and a partially-shipped bundle must not
-    /// import as a partial site. Only the *manifest itself* is allowed to be
-    /// absent, and that is the caller's probe, not this call.
-    fn get<'a>(&'a self, url: &'a str) -> FetchFuture<'a>;
+    /// Only the manifest is allowed to be absent, because that is how an
+    /// origin says it has no seed ([`on_boot`]). Every other file is asked for
+    /// with [`Self::get`].
+    fn try_get<'a>(&'a self, url: &'a str) -> FetchFuture<'a, Option<Vec<u8>>>;
+
+    /// Fetch a file the bundle's manifest names.
+    ///
+    /// One the bundle does not carry is an `Err`: the manifest is the
+    /// contract, and a partially-shipped bundle must not import as a partial
+    /// site.
+    fn get<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
+        Box::pin(async move {
+            self.try_get(url)
+                .await?
+                .ok_or_else(|| format!("{url}: the seed manifest names it, but it is not served"))
+        })
+    }
 }
 
 /// URL of one site file.
@@ -349,6 +366,82 @@ pub async fn is_fresh(ctx: &dyn Context) -> Result<bool, String> {
         .await
         .map_err(|e| e.message)?;
     Ok(recent.is_empty())
+}
+
+/// Put the origin's seed on this instance, when there is one and nothing was
+/// ever published here: import it and activate it as generation 0.
+///
+/// Runs on every start, before `activation::converge_on_boot`. `Ok(None)` is
+/// the ordinary answer: this instance was seeded before, or its origin serves
+/// no seed.
+///
+/// An `Err` is for the caller to report. The same text is recorded in
+/// [`SEED_ERROR_KEY`] when it is about the bundle or its activation.
+pub async fn on_boot(
+    ctx: &dyn Context,
+    shared: &Arc<DevShared>,
+    fetch: &dyn SeedFetch,
+) -> Result<Option<ActivationOutcome>, String> {
+    // Freshness first: an instance that has been used has no business
+    // fetching a bundle it will refuse to import.
+    if !is_fresh(ctx).await? {
+        return Ok(None);
+    }
+    let Some(bytes) = fetch.try_get(MANIFEST_URL).await? else {
+        return Ok(None);
+    };
+    // A body that is not a seed manifest is "no seed", not a failure. A
+    // static host that answers every unknown path with the SPA's `index.html`
+    // is the common case, and on such a host the *absence* of a bundle looks
+    // exactly like this. Said at info: worth seeing when a seed was expected,
+    // and not a fault when one was not.
+    let manifest: SeedManifest = match serde_json::from_slice(&bytes) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            tracing::info!(
+                error = %e,
+                "dev sandbox: {MANIFEST_URL} did not parse as a seed manifest; booting with no \
+                 seed",
+            );
+            return Ok(None);
+        }
+    };
+    let Some(generation) = import(
+        ctx,
+        shared.control.as_ref(),
+        &shared.bypass,
+        &manifest,
+        fetch,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    // A seed that imported but could not be activated leaves exactly the
+    // symptom the import path records — an empty site — and leaves it
+    // permanently: the failed generation is in the ledger, so `is_fresh` is
+    // false on every later boot and nothing retries. So this failure is
+    // recorded beside the importer's own.
+    match activation::request(
+        ctx,
+        shared,
+        GenerationCause::Seed,
+        ActivationIntent::Seed {
+            manifest: generation,
+        },
+        // Boot runs outside any request: there is no reply to defer the
+        // cleanup behind, and a task deferred here would be dropped.
+        Maintenance::Inline,
+    )
+    .await
+    {
+        Ok(outcome) => Ok(Some(outcome)),
+        Err(e) => {
+            let message = format!("the seed imported but could not be activated: {e}");
+            record_failure(ctx, &message).await;
+            Err(message)
+        }
+    }
 }
 
 /// Import `manifest` into a fresh instance and return the generation 0 the
@@ -1030,12 +1123,12 @@ const SEED_ERROR_DESCRIPTION: &str =
 /// refused" into "the seed was refused AND the ledger is broken" would replace
 /// the diagnosis with a worse one.
 ///
-/// Public for the one other failure with the same symptom and the same
-/// permanence: the boot caller activates the generation [`import`] hands back,
+/// Used for the one other failure with the same symptom and the same
+/// permanence too: [`on_boot`] activates the generation [`import`] hands back,
 /// and a seed that imported but would not activate leaves an equally empty
 /// site that no later boot retries (the failed generation is in the ledger, so
 /// `is_fresh` is false from then on).
-pub async fn record_failure(ctx: &dyn Context, message: &str) {
+async fn record_failure(ctx: &dyn Context, message: &str) {
     // `key` is the table's `UNIQUE` column and `upsert_by_key` is the one
     // write path every platform shares (the Cloudflare row cache refuses the
     // atomic upsert on this table); a boot that fails twice updates one row.

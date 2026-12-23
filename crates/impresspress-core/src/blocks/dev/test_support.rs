@@ -486,13 +486,8 @@ impl MapFetch {
 }
 
 impl SeedFetch for MapFetch {
-    fn get<'a>(&'a self, url: &'a str) -> seed::FetchFuture<'a> {
-        Box::pin(async move {
-            self.files
-                .get(url)
-                .cloned()
-                .ok_or_else(|| format!("{url}: not in the bundle"))
-        })
+    fn try_get<'a>(&'a self, url: &'a str) -> seed::FetchFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async move { Ok(self.files.get(url).cloned()) })
     }
 }
 

@@ -1651,14 +1651,8 @@ struct ArchiveFetch {
 }
 
 impl seed::SeedFetch for ArchiveFetch {
-    fn get<'a>(&'a self, url: &'a str) -> seed::FetchFuture<'a> {
-        Box::pin(async move {
-            let path = url.trim_start_matches('/');
-            self.archive
-                .get(path)
-                .cloned()
-                .ok_or_else(|| format!("{url}: not in the archive"))
-        })
+    fn try_get<'a>(&'a self, url: &'a str) -> seed::FetchFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async move { Ok(self.archive.get(url.trim_start_matches('/')).cloned()) })
     }
 }
 
