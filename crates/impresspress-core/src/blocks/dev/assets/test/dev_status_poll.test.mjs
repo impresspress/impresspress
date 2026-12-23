@@ -1,7 +1,8 @@
 // Run with: node --test crates/impresspress-core/src/blocks/dev/assets/test/dev_status_poll.test.mjs
 //
-// The status poll's in-flight guard. See `harness.mjs` for how the tail is
-// loaded without adding a test hook to the shipped file.
+// The status poll: its in-flight guard, and what the panel makes of a publish
+// that failed. See `harness.mjs` for how the tail is loaded without adding a
+// test hook to the shipped file.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { instantiate } from './harness.mjs';
@@ -102,4 +103,38 @@ test('a refused status request clears the guard, so polling recovers', async () 
 
   releaseCall();
   await pending;
+});
+
+// A publish that failed stays in the status for as long as what it changed is
+// not all put back (`ActivationView`, phase `failed`). The panel says so, and
+// says why once.
+test('a failed publish is on the ladder until it is put back, with its reason in the log', async () => {
+  const detail =
+    'publishing the site failed: disk is full; restoring the previous site failed: disk is full; ' +
+    'the next publish or start tries again';
+  let activation = { generation_id: 'gen_9', phase: 'failed', detail };
+  const { handle, elements, fireInterval } = instantiate({
+    status: () => ({ active_generation: { id: 'gen_8' }, runtime_generation: 0, activation })
+  });
+  // Polling only runs while a mutating call is outstanding.
+  handle.withProgress(() => new Promise(() => {}))();
+  const poll = async () => {
+    fireInterval();
+    await flush();
+  };
+  const phase = () => elements.get('dev-progress-steps').getAttribute('data-phase');
+  const log = () => elements.get('dev-log').textContent;
+
+  await poll();
+  await poll();
+  assert.equal(phase(), 'failed');
+  assert.match(log(), /activation: failed \(gen_9\)/);
+  assert.match(log(), /live generation: gen_8/);
+  assert.equal(log().split(detail).length - 1, 1, 'the reason is logged once, not per poll');
+
+  activation = null;
+  await poll();
+  assert.equal(phase(), 'idle');
+  assert.match(log(), /activation: idle/);
+  handle.abort.abort();
 });

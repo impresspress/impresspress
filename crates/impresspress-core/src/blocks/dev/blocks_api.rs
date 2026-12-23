@@ -309,8 +309,10 @@ async fn stage(
     // Accepted either way: the guest passed every rule and the probe, which is
     // what `Valid` states. Whether the *activation* landed is the generation
     // ledger's business — and it is also what the artifact's reachability now
-    // rests on, since a refused activation still leaves a `failed` generation
-    // naming it until that row ages out.
+    // rests on, since an activation that failed still leaves a `failed`
+    // generation naming it until that row ages out. (One that was refused
+    // before it was staged leaves none, and the next collection takes the
+    // artifact.)
     repo::builds::set_status(ctx, &build.id, BuildStatus::Valid, None, None).await?;
 
     let outcome = match activated {

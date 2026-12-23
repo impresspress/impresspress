@@ -190,9 +190,10 @@ pub async fn collect_interleaved(
     //
     // Deadlock-free: nothing below takes another lock while holding it, and
     // when this runs under the activation queue (inline, at boot) the reason
-    // `activation::adopt_site` documents holds — `files.rs` releases the lock
-    // before it asks for an activation, so nothing holding it is ever
-    // waiting on that queue. After a reply it runs under no queue lease.
+    // `activation::workspace_site` documents holds — `files.rs` releases the
+    // lock before it asks for an activation, so nothing holding it is ever
+    // waiting on that queue, and the activation this follows has released
+    // its own. After a reply it runs under no queue lease.
     let serialized = shared.workspace_manifest.lock().await;
     let blob_objects = list_all(ctx, blobs::FOLDER).await?;
 
