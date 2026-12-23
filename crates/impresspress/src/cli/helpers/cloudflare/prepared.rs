@@ -26,7 +26,8 @@ pub const PREPARED_TEXT_GLOB: &str = "**/*.prepared.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TwoStageState {
-    Built,
+    /// The checks before the build, and the build.
+    Started,
     /// The password-hasher Worker is in place: deployed by this deploy, or
     /// kept at a recorded version (`--password-hasher keep`). Before any
     /// version of the main Worker is uploaded: every version — the candidate
@@ -43,19 +44,28 @@ enum TwoStageState {
     /// (`password_hasher::check_pepper_placement`).
     PepperPlacementChecked,
     CandidateUploaded,
+    /// Everything the new version reads from R2 is there. Next is the prepare
+    /// request, the first step that changes the database the live version
+    /// uses.
     AssetsVerified,
     Prepared,
     FinalUploaded,
     FinalVerified,
+    /// The final version is live. What is left are the settings that no
+    /// version carries, the cron schedule among them.
+    Promoted,
 }
 
 /// Small fail-closed ordering guard shared by the production flow and tests.
 /// It does not perform I/O; every transition is recorded only after its
-/// corresponding operation succeeds.
+/// corresponding operation succeeds. So it also knows how far a deploy got
+/// that stopped, and [`Self::explain`] says so.
 #[derive(Debug)]
 pub struct TwoStageDeploymentGate {
     state: TwoStageState,
     candidate_version: Option<String>,
+    /// The version this deploy promotes, once it is uploaded.
+    final_version: Option<String>,
     wasm_sha256: Option<String>,
     /// The hasher version a `--password-hasher keep` deploy left in place.
     kept_password_hasher: Option<String>,
@@ -64,8 +74,9 @@ pub struct TwoStageDeploymentGate {
 impl TwoStageDeploymentGate {
     pub fn new() -> Self {
         Self {
-            state: TwoStageState::Built,
+            state: TwoStageState::Started,
             candidate_version: None,
+            final_version: None,
             wasm_sha256: None,
             kept_password_hasher: None,
         }
@@ -73,7 +84,7 @@ impl TwoStageDeploymentGate {
 
     pub fn password_hasher_deployed(&mut self) -> Result<()> {
         self.advance(
-            TwoStageState::Built,
+            TwoStageState::Started,
             TwoStageState::PasswordHasherReady,
             "password-hasher deploy",
         )
@@ -82,7 +93,7 @@ impl TwoStageDeploymentGate {
     /// The alternative to [`Self::password_hasher_deployed`]: the deployed
     /// hasher was kept, at `version_id`.
     pub fn password_hasher_kept(&mut self, version_id: &str) -> Result<()> {
-        self.expect(TwoStageState::Built, "password-hasher keep")?;
+        self.expect(TwoStageState::Started, "password-hasher keep")?;
         if version_id.trim().is_empty() {
             bail!("a kept password-hasher Worker needs the version it was kept at");
         }
@@ -144,6 +155,7 @@ impl TwoStageDeploymentGate {
         if self.wasm_sha256.as_deref() != Some(wasm_sha256) {
             bail!("final upload does not use the candidate's exact Wasm digest");
         }
+        self.final_version = Some(version.to_string());
         self.state = TwoStageState::FinalUploaded;
         Ok(())
     }
@@ -158,6 +170,61 @@ impl TwoStageDeploymentGate {
 
     pub fn authorize_promotion(&self) -> Result<()> {
         self.expect(TwoStageState::FinalVerified, "promotion")
+    }
+
+    /// `version`, the one that was verified, is live.
+    pub fn promoted(&mut self, version: &str) -> Result<()> {
+        self.expect(TwoStageState::FinalVerified, "promotion")?;
+        if self.final_version.as_deref() != Some(version) {
+            bail!("promoted Worker version {version}, which is not the verified one");
+        }
+        self.state = TwoStageState::Promoted;
+        Ok(())
+    }
+
+    /// `error`, which stopped the deploy, with what the deploy had done by
+    /// then in front of it: whether the database is migrated, which version is
+    /// live, and how to go on. Before the prepare request nothing is migrated
+    /// or promoted, and the error is returned as it is.
+    ///
+    /// The previous version of a site's first deploy is the placeholder that
+    /// deploy created (`first_create`).
+    pub fn explain(&self, error: anyhow::Error) -> anyhow::Error {
+        let version = self.final_version.as_deref().unwrap_or("(not uploaded)");
+        let done = match self.state {
+            TwoStageState::Started
+            | TwoStageState::PasswordHasherReady
+            | TwoStageState::MainWorkerReady
+            | TwoStageState::PepperPlacementChecked
+            | TwoStageState::CandidateUploaded => return error,
+            TwoStageState::AssetsVerified => {
+                "the previous version is still live, but the database may already be migrated for \
+                 this release. Fix this and run the deploy again"
+                    .to_string()
+            }
+            // The prepare request also moved the config generation: an
+            // isolate of the live version finds its packaged plan out of date
+            // and builds its runtime from the database instead.
+            TwoStageState::Prepared | TwoStageState::FinalUploaded => {
+                "the database is already migrated for this release; the previous version is still \
+                 live, and may start more slowly until a deploy completes. Fix this and run the \
+                 deploy again"
+                    .to_string()
+            }
+            // `wrangler versions deploy` creates the deployment first, and can
+            // still fail on the settings it applies after that.
+            TwoStageState::FinalVerified => format!(
+                "the database is already migrated for this release, and either version {version} \
+                 or the previous version is live: wrangler did not confirm the promotion. Fix this \
+                 and run the deploy again"
+            ),
+            TwoStageState::Promoted => format!(
+                "version {version} is live; only the cron schedule was not applied, and with it \
+                 any routes or domains that the wrangler overrides set. Fix this and run the \
+                 command again, or the whole deploy"
+            ),
+        };
+        error.context(done)
     }
 
     fn advance(
@@ -458,7 +525,7 @@ pub fn parse_verify_response(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use impresspress_core::{
         builder::{BlockInitOutcome, StepOutcome},
         PreparedReleaseAssets, PreparedRuntimeStructure, PREPARED_RUNTIME_PLAN_SCHEMA_VERSION,
@@ -466,7 +533,8 @@ mod tests {
 
     use super::*;
 
-    fn plan() -> PreparedRuntimePlan {
+    /// A small plan that can be deployed.
+    pub(crate) fn plan() -> PreparedRuntimePlan {
         PreparedRuntimePlan::new_with_config_generation(
             "example",
             format!("sha256:{}", "a".repeat(64)),
@@ -849,12 +917,85 @@ mod tests {
         assert!(gate.final_uploaded("final-1", "wasm-b").is_err());
         gate.final_uploaded("final-1", "wasm-a").unwrap();
         assert!(gate.authorize_promotion().is_err());
+        assert!(gate.promoted("final-1").is_err());
         gate.final_verified().unwrap();
         gate.authorize_promotion().unwrap();
+        assert!(
+            gate.promoted("candidate-1").is_err(),
+            "only the verified version is promoted"
+        );
+        gate.promoted("final-1").unwrap();
+        assert!(gate.authorize_promotion().is_err());
         assert_eq!(gate.kept_password_hasher(), None);
     }
 
-    /// `--password-hasher keep` is the other way out of `Built`: it records
+    /// Each step the gate records decides what an error after it is explained
+    /// with. The error itself stays the last thing said.
+    #[test]
+    fn the_gate_explains_an_error_by_how_far_the_deploy_got() {
+        let explained = |gate: &TwoStageDeploymentGate| {
+            format!("{:#}", gate.explain(anyhow::anyhow!("no answer")))
+        };
+        let mut gate = TwoStageDeploymentGate::new();
+        assert_eq!(explained(&gate), "no answer");
+        gate.password_hasher_deployed().unwrap();
+        assert_eq!(explained(&gate), "no answer");
+        gate.main_worker_ready().unwrap();
+        assert_eq!(explained(&gate), "no answer");
+        gate.pepper_placement_checked().unwrap();
+        assert_eq!(explained(&gate), "no answer");
+        gate.candidate_uploaded("candidate-1", "wasm-a").unwrap();
+        assert_eq!(explained(&gate), "no answer");
+
+        let assert_says = |gate: &TwoStageDeploymentGate, parts: &[&str]| {
+            let said = explained(gate);
+            for part in parts {
+                assert!(said.contains(part), "{part:?} missing from: {said}");
+            }
+            assert!(said.ends_with(": no answer"), "{said}");
+        };
+        gate.assets_verified().unwrap();
+        assert_says(
+            &gate,
+            &[
+                "the previous version is still live",
+                "the database may already be migrated",
+                "run the deploy again",
+            ],
+        );
+        let migrated = "the database is already migrated for this release";
+        gate.prepared().unwrap();
+        let prepared = explained(&gate);
+        assert_says(
+            &gate,
+            &[
+                migrated,
+                "the previous version is still live",
+                "run the deploy again",
+            ],
+        );
+        gate.final_uploaded("final-1", "wasm-a").unwrap();
+        assert_eq!(explained(&gate), prepared);
+        gate.final_verified().unwrap();
+        assert_says(
+            &gate,
+            &[
+                migrated,
+                "either version final-1 or the previous version is live",
+                "run the deploy again",
+            ],
+        );
+        gate.promoted("final-1").unwrap();
+        assert_says(
+            &gate,
+            &[
+                "version final-1 is live",
+                "only the cron schedule was not applied",
+            ],
+        );
+    }
+
+    /// `--password-hasher keep` is the other way out of `Started`: it records
     /// the version kept, and the rest of the order is unchanged.
     #[test]
     fn two_stage_gate_accepts_a_kept_password_hasher_in_place_of_a_deploy() {

@@ -142,8 +142,6 @@ pub static IMPRESSPRESS_WEB_SNIPPETS: &[(&str, &[u8])] = &[
     // A file ADDED to or REMOVED from the tree changes the directory itself,
     // which the per-file lines above cannot notice.
     println!("cargo:rerun-if-changed={}", snippets_root.display());
-    // Allow override during developer iteration via env.
-    println!("cargo:rerun-if-env-changed=IMPRESSPRESS_WEB_WASM_OVERRIDE_FOR_BUILD");
 }
 
 /// Collect every file under `dir` as `(path relative to `root`, absolute path)`.
