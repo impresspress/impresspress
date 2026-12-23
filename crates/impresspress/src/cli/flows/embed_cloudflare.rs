@@ -604,8 +604,8 @@ async fn run_deploy(
     //    `wrangler versions deploy` applies them — they are not part of a
     //    Worker version — so the `[triggers] crons` schedule reaches the live
     //    Worker only here. After promotion, deliberately: the schedule points
-    //    at whatever code is serving, and until this line runs that is still
-    //    the previous version.
+    //    at whatever code is serving, and before the promotion that is the
+    //    previous version.
     cf_deploy::wrangler_triggers_deploy(&triggers_toml)?;
     println!(
         "-> applied worker-level settings ({})",
