@@ -7,16 +7,17 @@
 
 #[cfg(feature = "otel")]
 use anyhow::Context;
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use tracing_subscriber::{fmt, EnvFilter};
 
 /// Install a `tracing` subscriber for the running process.
 ///
 /// # Errors
 ///
-/// Returns an error if the optional OTLP exporter (enabled via the `otel`
-/// feature + `OTEL_EXPORTER_OTLP_ENDPOINT`) fails to construct. Plain
-/// text/JSON subscriber initialisation is infallible.
+/// Returns an error if the process already has a subscriber or a `log`
+/// logger, for example because the app that calls `impresspress_server::run`
+/// has installed its own; or if the optional OTLP exporter (enabled via the
+/// `otel` feature + `OTEL_EXPORTER_OTLP_ENDPOINT`) fails to construct.
 pub fn init_tracing(log_format: &str) -> Result<()> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,wafer=debug,impresspress=debug"));
@@ -29,21 +30,21 @@ pub fn init_tracing(log_format: &str) -> Result<()> {
         }
     }
 
-    if log_format == "json" {
+    let installed = if log_format == "json" {
         fmt()
             .json()
             .with_env_filter(filter)
             .with_target(true)
             .with_thread_ids(false)
-            .init();
+            .try_init()
     } else {
         fmt()
             .with_env_filter(filter)
             .with_target(true)
             .with_thread_ids(false)
-            .init();
-    }
-    Ok(())
+            .try_init()
+    };
+    installed.map_err(|e| anyhow!(e))
 }
 
 #[cfg(feature = "otel")]
@@ -77,8 +78,25 @@ fn init_tracing_with_otel(log_format: &str, filter: EnvFilter) -> Result<()> {
         .with(filter)
         .with(fmt_layer)
         .with(otel_layer)
-        .init();
+        .try_init()?;
 
     tracing::info!("OpenTelemetry tracing enabled");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::init_tracing;
+
+    /// An app that has installed its own subscriber gets an error it can act
+    /// on, for either format.
+    #[test]
+    fn a_second_subscriber_is_an_error() {
+        // Fails when there is one already, which serves as well.
+        let _ =
+            tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default());
+        for format in ["text", "json"] {
+            assert!(init_tracing(format).is_err(), "{format}");
+        }
+    }
 }
