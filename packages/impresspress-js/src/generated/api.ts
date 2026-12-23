@@ -3301,12 +3301,12 @@ export interface paths {
                              */
                             runtime_generation: number;
                             /**
-                             * @description Why this instance's seed import was refused, if it was.
+                             * @description Why the seed its origin serves is not live on this instance, if it is not.
                              *
-                             *     `null` on every healthy instance — including one that never had a
-                             *     seed bundle to import. A sandbox whose seed was refused boots with an
-                             *     empty site and no other sign of it, so this is where the cause is
-                             *     read. An admin sees the same text on `/b/admin/settings/variables`.
+                             *     Null once the seed is live, and where the origin serves none. A sandbox
+                             *     whose seed was refused boots with an empty site and no other sign of
+                             *     it, so this is where the cause is read. The next load tries a missed or
+                             *     refused import again, until the sandbox is in use.
                              */
                             seed_error: string | null;
                             /** @description What the sandbox's content stores hold right now. */

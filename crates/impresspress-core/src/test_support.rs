@@ -1941,8 +1941,8 @@ impl TestContext {
         self.wrap_database_service(|inner| Arc::new(FailingReadsDb { inner, fail_get }))
     }
 
-    /// Park the first `create` into `table` from here on, and hand back the
-    /// handle that releases it.
+    /// Park the first write that creates a row in `table` from here on, alone
+    /// or in a `batch`, and hand back the handle that releases it.
     ///
     /// The database counterpart of [`Self::hold_next_storage_get`], with the
     /// same bounded park ([`HeldGet`] — named for the storage seam it was
@@ -1954,12 +1954,14 @@ impl TestContext {
         self.hold_next_database_write(HeldWrite::Create, table)
     }
 
-    /// Park the first `batch` with a write to `table` from here on, before any
-    /// of it is written, and hand back the handle that releases it.
+    /// Park the first `batch` from here on that changes rows already in
+    /// `table`, before any of it is written, and hand back the handle that
+    /// releases it.
     ///
-    /// [`Self::hold_next_database_create`] for several rows that change
-    /// together, as the ledger and the journal do when an activation is
-    /// committed or fails.
+    /// [`Self::hold_next_database_create`] for rows that change together, as
+    /// the ledger and the journal do when an activation is committed or fails.
+    /// The batch that stages one creates its row in the ledger, and is that
+    /// function's.
     pub fn hold_next_database_batch(self, table: &str) -> (Self, Arc<HeldGet>) {
         self.hold_next_database_write(HeldWrite::Batch, table)
     }
@@ -2094,9 +2096,14 @@ wafer_core::forward_database_service! {
             Vec<wafer_core::interfaces::database::service::WriteOutcome>,
             wafer_core::interfaces::database::service::DatabaseError,
         > {
-            let writes_table = ops.iter().any(|op| op.collection() == self.table);
-            self.park_if(self.write == HeldWrite::Batch && writes_table)
-                .await;
+            let awaited = ops.iter().any(|op| {
+                let creates = matches!(
+                    op,
+                    wafer_core::interfaces::database::service::WriteOp::Create { .. }
+                );
+                op.collection() == self.table && creates == (self.write == HeldWrite::Create)
+            });
+            self.park_if(awaited).await;
             self.inner.batch(ops).await
         }
     }
@@ -3281,6 +3288,9 @@ pub struct FailingDbOpContext {
     /// How many matching calls to fail after those, shared the same way.
     /// `usize::MAX` is every one; see [`FailingDbOpContext::once`].
     failures_left: Arc<std::sync::atomic::AtomicUsize>,
+    /// Whether a failed call is made all the same; see
+    /// [`FailingDbOpContext::although_applied`].
+    applied: bool,
 }
 
 /// Request-body shape shared by every `wafer-run/database` wire request:
@@ -3349,7 +3359,17 @@ impl FailingDbOpContext {
             error,
             passes_before_failing: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             failures_left: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+            applied: false,
         }
+    }
+
+    /// Make a failed call all the same, and answer the error instead of what
+    /// it answered: a write that is in the database although its caller is
+    /// told that it failed. That is what a write is in the browser when the
+    /// export that should save it fails.
+    pub fn although_applied(mut self) -> Self {
+        self.applied = true;
+        self
     }
 
     /// Fail one matching call and let every later one through: a write that
@@ -3412,18 +3432,25 @@ impl Context for FailingDbOpContext {
                 Err(e) => return OutputStream::error(e),
             };
             let collections = named_collections(&msg, &bytes);
-            if self
-                .failing
-                .iter()
-                .any(|(op, table)| *op == msg.action() && collections.iter().any(|c| c == table))
-                && !self.let_one_pass()
-            {
+            let fails =
+                self.failing.iter().any(|(op, table)| {
+                    *op == msg.action() && collections.iter().any(|c| c == table)
+                }) && !self.let_one_pass();
+            if fails && !self.applied {
                 return OutputStream::error(self.error.clone());
             }
-            return self
+            let answer = self
                 .inner
                 .call_block(name, msg, InputStream::from_bytes(bytes))
                 .await;
+            if !fails {
+                return answer;
+            }
+            // Read to its end, because a call is over only then.
+            return match answer.collect_buffered().await {
+                Ok(_) => OutputStream::error(self.error.clone()),
+                Err(refused) => OutputStream::error(refused.into()),
+            };
         }
         self.inner.call_block(name, msg, input).await
     }

@@ -6,6 +6,10 @@
 //! converge on restart: a non-empty `desired_generation_id` is a recovery
 //! journal, not a leftover. It is empty only when nothing is owed: the last
 //! activation went live, or everything it changed is put back.
+//!
+//! The same row says when a start first looked for a seed
+//! ([`first_seed_check`]). That is not part of the journal: no activation
+//! reads or writes it.
 
 use std::collections::HashMap;
 
@@ -25,6 +29,9 @@ pub const TABLE: &str = "impresspress__dev__runtime_state";
 /// field-scoped client helpers rather than `db::get`/`db::update`.
 const SINGLETON_COLUMN: &str = "singleton_id";
 const SINGLETON_ID: i64 = 1;
+
+/// The column [`first_seed_check`] reads and [`mark_first_seed_check`] writes.
+const FIRST_SEED_CHECK_COLUMN: &str = "first_seed_check_at";
 
 /// Where an activation has got to.
 ///
@@ -175,6 +182,40 @@ pub fn write_op(state: &RuntimeState) -> BatchWrite {
     }
 }
 
+/// When a start of this instance first looked for a seed to import
+/// (`super::super::seed::on_boot`), in the format of an account's
+/// `created_at`. `None` before the first start that has looked, which is also
+/// what an instance older than the column answers.
+pub async fn first_seed_check(ctx: &dyn Context) -> Result<Option<String>, WaferError> {
+    let record = db::get_by_field(
+        ctx,
+        TABLE,
+        SINGLETON_COLUMN,
+        serde_json::json!(SINGLETON_ID),
+    )
+    .await?;
+    Ok(record.opt_str_field(FIRST_SEED_CHECK_COLUMN))
+}
+
+/// Record `now` as that moment, unless one is recorded: it is the *first*
+/// look, and a later start does not move it.
+///
+/// Asked for first, and not left to the filter alone, because in the browser
+/// every write exports the whole database, one that changes no row included.
+pub async fn mark_first_seed_check(ctx: &dyn Context, now: &str) -> Result<(), WaferError> {
+    if first_seed_check(ctx).await?.is_some() {
+        return Ok(());
+    }
+    let not_marked = Filter {
+        field: FIRST_SEED_CHECK_COLUMN.to_string(),
+        operator: FilterOp::IsNull,
+        value: serde_json::Value::Null,
+    };
+    let mut data = HashMap::new();
+    data.insert(FIRST_SEED_CHECK_COLUMN.to_string(), serde_json::json!(now));
+    db::update_by_filters(ctx, TABLE, vec![the_row(), not_marked], data).await
+}
+
 /// The filter that addresses the one row (see [`SINGLETON_COLUMN`]).
 fn the_row() -> Filter {
     Filter {
@@ -184,7 +225,8 @@ fn the_row() -> Filter {
     }
 }
 
-/// Every column but the key, as `state` has them.
+/// The journal's columns as `state` has them: every column but the key and
+/// [`FIRST_SEED_CHECK_COLUMN`], which so keeps its value.
 fn columns(state: &RuntimeState) -> HashMap<String, serde_json::Value> {
     crate::util::json_map(serde_json::json!({
         "active_generation_id": state.active_generation_id,
@@ -258,6 +300,43 @@ mod tests {
         };
         write(&ctx, &cleared).await.expect("write");
         assert_eq!(read(&ctx).await.expect("read"), cleared);
+    }
+
+    /// The first look is recorded once, and the journal's own writes, alone
+    /// and in a batch, leave it as it is.
+    #[tokio::test]
+    async fn the_first_seed_check_is_marked_once_and_survives_the_journal() {
+        const FIRST: &str = "2026-01-01T00:00:00Z";
+        let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+        assert_eq!(first_seed_check(&ctx).await.expect("read"), None);
+
+        mark_first_seed_check(&ctx, FIRST).await.expect("mark");
+        mark_first_seed_check(&ctx, "2026-01-02T00:00:00Z")
+            .await
+            .expect("mark again");
+        assert_eq!(
+            first_seed_check(&ctx).await.expect("read").as_deref(),
+            Some(FIRST)
+        );
+        assert_eq!(
+            read(&ctx).await.expect("read"),
+            RuntimeState::default(),
+            "the mark is not part of the journal"
+        );
+
+        let state = RuntimeState {
+            desired_generation_id: Some("gen-1".to_string()),
+            activation_phase: ActivationPhase::Validating,
+            ..RuntimeState::default()
+        };
+        write(&ctx, &state).await.expect("write");
+        db::batch(&ctx, vec![write_op(&state.at_rest())])
+            .await
+            .expect("write in a batch");
+        assert_eq!(
+            first_seed_check(&ctx).await.expect("read").as_deref(),
+            Some(FIRST)
+        );
     }
 
     #[test]

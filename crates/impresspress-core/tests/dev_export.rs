@@ -31,8 +31,7 @@ use std::{collections::HashMap, io::Read as _};
 
 use impresspress_core::{
     blocks::dev::{
-        activation::{self, ActivationIntent},
-        blobs,
+        activation, blobs,
         contracts::ExportManifest,
         data_snapshot::DataSnapshot,
         export, generation,
@@ -53,6 +52,7 @@ use impresspress_core::{
         admin_msg, anon_msg, output_body, output_http_header, output_http_status, output_json,
         TestContext,
     },
+    util::url_path_decode,
 };
 use serde_json::json;
 use wafer_core::clients::database as db;
@@ -1603,7 +1603,7 @@ async fn an_exported_seed_imports_into_a_fresh_instance() {
         .await
         .with_dev_added_and_shell(b_control.clone(), std::sync::Arc::new(FakeShell::new()))
         .await;
-    let generation = seed::import(
+    let intent = seed::import(
         &b,
         b_control.as_ref(),
         &fake_bypass_rules(),
@@ -1617,9 +1617,7 @@ async fn an_exported_seed_imports_into_a_fresh_instance() {
         &b,
         &b.dev_shared(),
         GenerationCause::Seed,
-        ActivationIntent::Seed {
-            manifest: generation,
-        },
+        intent,
         activation::Maintenance::Inline,
     )
     .await
@@ -1644,20 +1642,78 @@ async fn an_exported_seed_imports_into_a_fresh_instance() {
     assert_eq!(products[0].data["slug"], json!("custom-print"));
 }
 
-/// A [`seed::SeedFetch`] over the archive's own entries, keyed the way the
-/// importer asks for them.
+/// A file name is not an address. `#`, `?` and `%` mean something in one, so a
+/// page named with them has to be asked for by its encoded name, and comes
+/// back whole.
+#[tokio::test]
+async fn file_names_survive_an_export_and_an_import() {
+    let files: [(&str, &[u8]); 4] = [
+        ("site/c#.html", b"<h1>C#</h1>"),
+        ("site/a b.html", b"<h1>a b</h1>"),
+        ("site/100%.html", b"<h1>100%</h1>"),
+        ("blocks/hello/notes #1.md", b"# Notes\n"),
+    ];
+    let a = shop_instance(&FakeControl::new()).await;
+    for (path, content) in files {
+        let write = dev_post(
+            &a,
+            "/b/dev/api/files/write",
+            json!({
+                "path": path,
+                "content": std::str::from_utf8(content).expect("text"),
+                "expected_sha256": null,
+            }),
+        )
+        .await;
+        assert_eq!(output_http_status(write).await, 200, "{path}");
+    }
+    let archive = entries(
+        output_body(
+            a.dispatch_resolved(admin_msg("retrieve", "/b/dev/api/export"))
+                .await,
+        )
+        .await,
+    );
+
+    let b_control = FakeControl::new();
+    b_control.set_validated_info(hello_info("site/hello"));
+    let b = TestContext::with_products()
+        .await
+        .with_auth_added()
+        .await
+        .with_dev_added(b_control)
+        .await;
+    seed::on_boot(&b, &b.dev_shared(), &ArchiveFetch { archive })
+        .await
+        .expect("import")
+        .expect("a fresh instance imports");
+    let ws = workspace::load(&b).await.expect("workspace");
+    for (path, content) in files {
+        let entry = ws
+            .files
+            .get(path)
+            .unwrap_or_else(|| panic!("{path} did not arrive"));
+        assert_eq!(
+            blobs::get(&b, &entry.sha256).await.expect("its content"),
+            content,
+            "{path}"
+        );
+    }
+}
+
+/// A [`seed::SeedFetch`] over the archive's own entries, served the way they
+/// are on the web: a browser sends an address up to its `#`, and a file
+/// server reads the path up to the `?` and decodes it once.
 struct ArchiveFetch {
     archive: HashMap<String, Vec<u8>>,
 }
 
 impl seed::SeedFetch for ArchiveFetch {
-    fn get<'a>(&'a self, url: &'a str) -> seed::FetchFuture<'a> {
+    fn try_get<'a>(&'a self, url: &'a str) -> seed::FetchFuture<'a, Option<Vec<u8>>> {
         Box::pin(async move {
-            let path = url.trim_start_matches('/');
-            self.archive
-                .get(path)
-                .cloned()
-                .ok_or_else(|| format!("{url}: not in the archive"))
+            let path = url.split(['#', '?']).next().unwrap_or_default();
+            let name = url_path_decode(path.trim_start_matches('/'));
+            Ok(self.archive.get(&name).cloned())
         })
     }
 }
@@ -1760,8 +1816,6 @@ async fn a_data_snapshot_over_the_import_limit_is_refused_at_export_and_one_at_i
         )
         .await,
     );
-    let manifest: SeedManifest =
-        serde_json::from_slice(&archive["seed/manifest.json"]).expect("a seed manifest");
     let b_control = FakeControl::new();
     b_control.set_validated_info(hello_info("site/hello"));
     let b = TestContext::with_products()
@@ -1770,16 +1824,10 @@ async fn a_data_snapshot_over_the_import_limit_is_refused_at_export_and_one_at_i
         .await
         .with_dev_added_and_shell(b_control.clone(), std::sync::Arc::new(FakeShell::new()))
         .await;
-    seed::import(
-        &b,
-        b_control.as_ref(),
-        &fake_bypass_rules(),
-        &manifest,
-        &ArchiveFetch { archive },
-    )
-    .await
-    .expect("a bundle at the limit imports")
-    .expect("a fresh instance imports");
+    seed::on_boot(&b, &b.dev_shared(), &ArchiveFetch { archive })
+        .await
+        .expect("a bundle at the limit imports")
+        .expect("a fresh instance imports");
     let notes = variables::get_by_key(&b, NOTES_KEY)
         .await
         .expect("read")
@@ -2114,7 +2162,7 @@ async fn a_sites_own_llms_txt_is_exported_and_served_by_the_imported_instance() 
         .await
         .with_dev_added_and_shell(b_control.clone(), std::sync::Arc::new(FakeShell::new()))
         .await;
-    let generation = seed::import(
+    let intent = seed::import(
         &b,
         b_control.as_ref(),
         &fake_bypass_rules(),
@@ -2128,9 +2176,7 @@ async fn a_sites_own_llms_txt_is_exported_and_served_by_the_imported_instance() 
         &b,
         &b.dev_shared(),
         GenerationCause::Seed,
-        ActivationIntent::Seed {
-            manifest: generation,
-        },
+        intent,
         activation::Maintenance::Inline,
     )
     .await
@@ -2310,7 +2356,7 @@ async fn a_sandbox_that_stored_old_types_serves_exports_and_imports_the_tables()
         .await
         .with_dev_added_and_shell(b_control.clone(), std::sync::Arc::new(FakeShell::new()))
         .await;
-    let generation = seed::import(
+    let intent = seed::import(
         &b,
         b_control.as_ref(),
         &fake_bypass_rules(),
@@ -2324,9 +2370,7 @@ async fn a_sandbox_that_stored_old_types_serves_exports_and_imports_the_tables()
         &b,
         &b.dev_shared(),
         GenerationCause::Seed,
-        ActivationIntent::Seed {
-            manifest: generation,
-        },
+        intent,
         activation::Maintenance::Inline,
     )
     .await

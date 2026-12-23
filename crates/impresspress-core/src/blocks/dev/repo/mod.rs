@@ -5,18 +5,20 @@
 //! `wafer_core::clients::database` client, so the schema stays swappable
 //! between SQLite/D1 and Postgres.
 //!
-//! What is here rather than in one of them is what spans two: the end of an
-//! activation, which changes the ledger and the journal together
-//! ([`commit_activation`], [`abandon_activation`]).
+//! What is here rather than in one of them is what spans two: the beginning
+//! and the end of an activation, which change the ledger and the journal
+//! together ([`stage_activation`], [`commit_activation`],
+//! [`abandon_activation`]).
 
-use wafer_block::wire::database::BatchWriteResult;
+use wafer_block::wire::database::{BatchWrite, BatchWriteResult};
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
 use self::{
-    generations::GenerationStatus,
+    generations::{GenerationRow, GenerationStatus, NewGeneration},
     runtime_state::{ActivationPhase, RuntimeState},
 };
+use crate::config_generation;
 
 pub mod builds;
 pub mod generations;
@@ -42,9 +44,61 @@ pub(crate) fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+/// Stage a generation: append `new` to the ledger as `Staged`, name it in the
+/// journal as the one being activated, and write `rows`, which belong to it.
+/// Returns the generation's row as stored.
+///
+/// One batch, so no generation is in the ledger that the journal does not name,
+/// which no start would finish, and none of `rows` is there without its
+/// generation. A process that ends before this has written nothing of it; after
+/// it, the next start finds all it needs to go on.
+///
+/// `state` is the journal as the activation found it, at rest. `rows` are what
+/// a seed brings with its generation, and none for every other activation
+/// (`super::activation::ActivationIntent`).
+pub async fn stage_activation(
+    ctx: &dyn Context,
+    new: &NewGeneration,
+    state: &RuntimeState,
+    rows: Vec<BatchWrite>,
+) -> Result<GenerationRow, WaferError> {
+    let row = generations::staged(new);
+    let mut writes = rows;
+    writes.push(generations::insert_op(&row));
+    writes.push(runtime_state::write_op(&RuntimeState {
+        desired_generation_id: Some(row.id.clone()),
+        activation_phase: ActivationPhase::Validating,
+        ..state.clone()
+    }));
+    send(ctx, writes).await?;
+    Ok(row)
+}
+
+/// Send `writes` as one batch, and say so when one of them is to a variable.
+///
+/// Whoever reads the variables keeps what it read until it is told that they
+/// were written, and in the browser nobody but the writer says so
+/// (`crate::config_generation`). It is said after an error as well: the batch
+/// may be applied all the same ([`abandon_activation`]).
+async fn send(
+    ctx: &dyn Context,
+    writes: Vec<BatchWrite>,
+) -> Result<Vec<BatchWriteResult>, WaferError> {
+    let configures = writes
+        .iter()
+        .any(|write| config_generation::writes_invalidate_config_snapshot(write.collection()));
+    let sent = db::batch(ctx, writes).await;
+    if configures {
+        config_generation::note_config_write();
+    }
+    sent
+}
+
 /// Make generation `id` the live one: its row is `Active` as of `now`, the row
 /// it replaces is `Superseded`, and the journal names it as active with
-/// nothing in flight.
+/// nothing in flight. `also` is what else changes when it goes live: for a
+/// seed, what was recorded about it is deleted, and nothing for every other
+/// generation.
 ///
 /// One batch, so the ledger and the journal never disagree about what is
 /// live: a reader, or the next start, finds all of it or none of it.
@@ -63,6 +117,7 @@ pub async fn commit_activation(
     superseded: Option<&str>,
     state: &RuntimeState,
     now: &str,
+    also: Vec<BatchWrite>,
 ) -> Result<(), WaferError> {
     let mut writes = vec![generations::set_status_op(
         id,
@@ -83,7 +138,8 @@ pub async fn commit_activation(
         generation: state.generation.saturating_add(1),
         ..state.at_rest()
     }));
-    match db::batch(ctx, writes).await?.first() {
+    writes.extend(also);
+    match send(ctx, writes).await?.first() {
         Some(BatchWriteResult::Updated(Some(_))) => Ok(()),
         _ => Err(WaferError::new(
             ErrorCode::NotFound,
@@ -141,7 +197,7 @@ pub async fn abandon_activation(
         state.at_rest()
     };
     writes.push(runtime_state::write_op(&journal));
-    db::batch(ctx, writes).await.map(drop)
+    send(ctx, writes).await.map(drop)
 }
 
 /// A JSON-encoded `TEXT` column, returned as **canonical** JSON (sorted keys,
@@ -233,11 +289,11 @@ mod tests {
 
     use wafer_core::clients::database::Record;
 
-    use super::{
-        generations::{GenerationCause, GenerationRow, NewGeneration},
-        *,
+    use super::{generations::GenerationCause, *};
+    use crate::{
+        blocks::dev::{activation::ActivationError, seed, test_support::FakeControl},
+        test_support::TestContext,
     };
-    use crate::{blocks::dev::test_support::FakeControl, test_support::TestContext};
 
     fn record(value: serde_json::Value) -> Record {
         let mut data = HashMap::new();
@@ -280,20 +336,33 @@ mod tests {
 
     const NOW: &str = "2026-12-23T00:00:00+00:00";
 
+    fn generation(id: &str) -> NewGeneration {
+        NewGeneration {
+            id: id.to_string(),
+            parent_id: None,
+            cause: GenerationCause::SiteWrite,
+            site_manifest_json: r#"{"files":[]}"#.to_string(),
+            block_manifest_json: "[]".to_string(),
+            manifest_sha256: "aa".to_string(),
+        }
+    }
+
+    fn build() -> builds::NewBuild {
+        builds::NewBuild {
+            block_name: "site/hello".to_string(),
+            source_manifest_sha256: String::new(),
+            artifact_sha256: "bb".to_string(),
+            block_info_json: "{}".to_string(),
+            diagnostics_json: "[]".to_string(),
+            compiler_version: "seed-bundle".to_string(),
+            artifact_bytes: 1,
+        }
+    }
+
     async fn insert(ctx: &TestContext, id: &str) {
-        generations::insert(
-            ctx,
-            &NewGeneration {
-                id: id.to_string(),
-                parent_id: None,
-                cause: GenerationCause::SiteWrite,
-                site_manifest_json: r#"{"files":[]}"#.to_string(),
-                block_manifest_json: "[]".to_string(),
-                manifest_sha256: "aa".to_string(),
-            },
-        )
-        .await
-        .expect("insert a generation");
+        generations::insert(ctx, &generation(id))
+            .await
+            .expect("insert a generation");
     }
 
     async fn row(ctx: &TestContext, id: &str) -> GenerationRow {
@@ -312,7 +381,8 @@ mod tests {
             activation_phase: ActivationPhase::Idle,
             generation: 0,
         };
-        commit_activation(ctx, "serving", None, &found, "2026-12-22T00:00:00+00:00")
+        let since = "2026-12-22T00:00:00+00:00";
+        commit_activation(ctx, "serving", None, &found, since, Vec::new())
             .await
             .expect("commit the serving generation");
         let found = runtime_state::read(ctx).await.expect("read the journal");
@@ -329,6 +399,78 @@ mod tests {
         found
     }
 
+    /// The generation, the journal that names it and the rows that came with
+    /// it, in one batch. What the journal says of the generation that is
+    /// serving stays, and so does what a reader of the variables keeps: none
+    /// was written.
+    #[tokio::test]
+    async fn staging_is_one_write() {
+        let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+        insert(&ctx, "serving").await;
+        let at_rest = RuntimeState::default();
+        commit_activation(&ctx, "serving", None, &at_rest, NOW, Vec::new())
+            .await
+            .expect("commit the serving generation");
+        let found = runtime_state::read(&ctx).await.expect("read the journal");
+        let (ctx, log) = ctx.record_writes();
+        let noted = config_generation::writes_noted_on_this_thread();
+
+        let staged = stage_activation(
+            &ctx,
+            &generation("next"),
+            &found,
+            vec![builds::insert_valid_op(&build())],
+        )
+        .await
+        .expect("stage");
+
+        assert_eq!(log.lock().expect("write log").batch_ops, [3]);
+        assert_eq!(config_generation::writes_noted_on_this_thread(), noted);
+        assert_eq!(staged.status, GenerationStatus::Staged);
+        assert_eq!(row(&ctx, "next").await, staged);
+        assert_eq!(
+            runtime_state::read(&ctx).await.expect("read the journal"),
+            RuntimeState {
+                desired_generation_id: Some("next".to_string()),
+                activation_phase: ActivationPhase::Validating,
+                ..found
+            }
+        );
+        let stored = builds::list_recent(&ctx, 5).await.expect("read the builds");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].status, builds::BuildStatus::Valid);
+    }
+
+    /// A row the database refuses takes the generation with it.
+    #[tokio::test]
+    async fn a_refused_row_stages_nothing() {
+        let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+        let found = runtime_state::read(&ctx).await.expect("read the journal");
+        let twice = builds::insert_valid_op(&build());
+
+        stage_activation(
+            &ctx,
+            &generation("next"),
+            &found,
+            vec![twice.clone(), twice],
+        )
+        .await
+        .expect_err("one id cannot be there twice");
+
+        assert!(generations::list_recent(&ctx, 1)
+            .await
+            .expect("read the ledger")
+            .is_empty());
+        assert!(builds::list_recent(&ctx, 1)
+            .await
+            .expect("read the builds")
+            .is_empty());
+        assert_eq!(
+            runtime_state::read(&ctx).await.expect("read the journal"),
+            found
+        );
+    }
+
     /// The new row, the one it replaces and the journal change in one batch.
     #[tokio::test]
     async fn a_commit_is_one_write() {
@@ -336,7 +478,7 @@ mod tests {
         let found = publishing(&ctx).await;
         let (ctx, log) = ctx.record_writes();
 
-        commit_activation(&ctx, "next", Some("serving"), &found, NOW)
+        commit_activation(&ctx, "next", Some("serving"), &found, NOW, Vec::new())
             .await
             .expect("commit");
 
@@ -359,12 +501,35 @@ mod tests {
         );
     }
 
+    /// What else changes when it goes live is in that batch too, and whoever
+    /// keeps the variables is told when one of them was written.
+    #[tokio::test]
+    async fn a_commit_takes_what_ends_with_it_into_its_write() {
+        let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+        let found = publishing(&ctx).await;
+        let reason = ActivationError::Runtime("the block does not start".to_string());
+        seed::record_not_started(&ctx, &reason).await;
+        assert!(seed::last_failure(&ctx).await.expect("read").is_some());
+        let (ctx, log) = ctx.record_writes();
+        let noted = config_generation::writes_noted_on_this_thread();
+
+        let over = vec![seed::clear_failure_op()];
+        commit_activation(&ctx, "next", Some("serving"), &found, NOW, over)
+            .await
+            .expect("commit");
+
+        assert_eq!(log.lock().expect("write log").batch_ops, [4]);
+        assert_eq!(config_generation::writes_noted_on_this_thread(), noted + 1);
+        assert_eq!(row(&ctx, "next").await.status, GenerationStatus::Active);
+        assert_eq!(seed::last_failure(&ctx).await.expect("read"), None);
+    }
+
     /// A generation does not replace itself.
     #[tokio::test]
     async fn committing_the_serving_generation_again_leaves_it_active() {
         let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
         let found = publishing(&ctx).await;
-        commit_activation(&ctx, "serving", Some("serving"), &found, NOW)
+        commit_activation(&ctx, "serving", Some("serving"), &found, NOW, Vec::new())
             .await
             .expect("commit");
         assert_eq!(row(&ctx, "serving").await.status, GenerationStatus::Active);
@@ -380,7 +545,7 @@ mod tests {
             .await
             .expect("delete the row");
 
-        let refused = commit_activation(&ctx, "next", Some("serving"), &found, NOW)
+        let refused = commit_activation(&ctx, "next", Some("serving"), &found, NOW, Vec::new())
             .await
             .expect_err("there is no row to make live");
         assert!(refused.message.contains("next"), "{}", refused.message);

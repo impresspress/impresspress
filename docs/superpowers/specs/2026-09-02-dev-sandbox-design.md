@@ -1390,6 +1390,36 @@ and read together with this list.
     publish that fails meanwhile, and a start finishes it instead of undoing
     it.
 
+28. **§10.2 / amendments 9, 13 and 17 — a seed is imported whole, and a
+    missed one is made up for (2026-12-24).** Every start looks for a seed
+    until one is in the ledger, not only the first (`seed::on_boot`). It is
+    imported while the instance is nobody's (`seed::readiness`): nothing was
+    ever staged; the workspace holds no file, or only those an import stored
+    and nobody has changed since (`untouched_import` in `workspace.json`); and
+    no account was created since the first look for a seed
+    (`first_seed_check_at` in `runtime_state`), because the snapshot replaces
+    every account. What an earlier version imported and did not stage has no
+    mark. But every change under `site/` has always been published at once, so
+    site files without a generation are an import's, and the first look marks
+    them.
+
+    Why a seed is not live is recorded in `IMPRESSPRESS__DEV__SEED_ERROR`, for
+    a manifest that could not be fetched and for an instance in use as well.
+    Whichever start finds the reason records it, one that cannot finish what
+    an earlier start staged included, and the commit that takes the seed live
+    deletes it.
+
+    The whole bundle is fetched and checked before anything is written. Then
+    the blobs, the artifacts and the marked workspace are stored. The rows —
+    the snapshot's, a `Valid` build for each block, the sandbox's — are part
+    of step 1 of §7.3, and that step is now one write for every activation
+    (`repo::stage_activation`): the new generation's row, the journal that
+    names it, and the rows that come with it. So amendment 17's "not atomic"
+    and amendment 13's crash between the insert and the first journal write
+    are both gone. A start that ends before that write is made up for by the
+    next one; what a start staged and did not finish, the convergence of the
+    next one does.
+
 ## 21. Definition of done
 
 - `browser-devtools` is off by default and absent from a normal bundle; the

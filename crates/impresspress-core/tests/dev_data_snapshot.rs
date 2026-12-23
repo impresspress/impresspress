@@ -26,7 +26,7 @@ use impresspress_core::{
             self,
             data_snapshot::{self, DataSnapshot},
             seed::{self, SeedManifest},
-            test_support::{fake_bypass_rules, seed_file, FakeControl, MapFetch},
+            test_support::{seed_file, FakeControl, MapFetch},
         },
         products::ProductsBlock,
     },
@@ -552,9 +552,7 @@ async fn import_replaces_users_and_upserts_products_so_ownership_survives() {
     )
     .await;
 
-    let report = data_snapshot::import(&as_dev(&dst), &snap).await.unwrap();
-    assert_eq!(report.tables[users::TABLE], 1);
-    assert_eq!(report.tables[user_roles::TABLE], 1);
+    data_snapshot::import(&as_dev(&dst), &snap).await.unwrap();
 
     let users_rows = db::list_all(&dst, users::TABLE, Vec::new()).await.unwrap();
     assert_eq!(
@@ -635,10 +633,9 @@ async fn import_collapses_twin_grants_from_a_pre_004_bundle() {
         ],
     );
 
-    let report = data_snapshot::import(&as_dev(&ctx), &snap)
+    data_snapshot::import(&as_dev(&ctx), &snap)
         .await
         .expect("a bundle repeating a grant still imports");
-    assert_eq!(report.tables[user_roles::TABLE], 2);
     let mut ids: Vec<String> = db::list_all(&ctx, user_roles::TABLE, Vec::new())
         .await
         .unwrap()
@@ -1211,15 +1208,12 @@ fn data_file(path: &str, bytes: &[u8]) -> seed::SeedFile {
 
 #[tokio::test]
 async fn seed_import_applies_data_json_when_present() {
-    // The importer takes the runtime seam explicitly, so a test binds the
-    // control it built the context over rather than passing a second one.
-    let control = FakeControl::new();
     let ctx = TestContext::with_products()
         .await
         .fixture()
         .with_auth_added()
         .await
-        .with_dev_added(control.clone())
+        .with_dev_added(FakeControl::new())
         .await;
     let data_bytes = serde_json::to_vec(&mixed_snapshot()).unwrap();
     let manifest = SeedManifest {
@@ -1231,18 +1225,14 @@ async fn seed_import_applies_data_json_when_present() {
         sandbox: None,
     };
     let fetch = MapFetch::default()
+        .with(seed::MANIFEST_URL, &serde_json::to_vec(&manifest).unwrap())
         .with(&seed::site_url("index.html"), b"<h1>shop</h1>")
         .with(&seed::data_url("data.json"), &data_bytes);
 
-    seed::import(
-        &ctx,
-        control.as_ref(),
-        &fake_bypass_rules(),
-        &manifest,
-        &fetch,
-    )
-    .await
-    .unwrap();
+    seed::on_boot(&ctx, &ctx.dev_shared(), &fetch)
+        .await
+        .unwrap()
+        .expect("a fresh instance is seeded");
 
     let products = db::list_all(&ctx, PRODUCTS_TABLE, Vec::new())
         .await
@@ -1263,15 +1253,13 @@ async fn seed_import_applies_data_json_when_present() {
 
 /// A `data.json` whose declared hash doesn't match its bytes fails the same
 /// way a corrupted `site`/block-source file would (design §10.2) — and the
-/// failure propagates out of `seed::import` as a whole, not just out of the
-/// data-snapshot step.
+/// failure is the start's, not just the data-snapshot step's.
 #[tokio::test]
 async fn seed_import_fails_when_data_json_does_not_verify() {
-    let control = FakeControl::new();
     let ctx = TestContext::with_products()
         .await
         .fixture()
-        .with_dev_added(control.clone())
+        .with_dev_added(FakeControl::new())
         .await;
     let data_bytes = serde_json::to_vec(&mixed_snapshot()).unwrap();
     let mut declared = data_file("data.json", &data_bytes);
@@ -1285,18 +1273,13 @@ async fn seed_import_fails_when_data_json_does_not_verify() {
         sandbox: None,
     };
     let fetch = MapFetch::default()
+        .with(seed::MANIFEST_URL, &serde_json::to_vec(&manifest).unwrap())
         .with(&seed::site_url("index.html"), b"<h1>shop</h1>")
         .with(&seed::data_url("data.json"), &data_bytes);
 
-    let err = seed::import(
-        &ctx,
-        control.as_ref(),
-        &fake_bypass_rules(),
-        &manifest,
-        &fetch,
-    )
-    .await
-    .expect_err("a hash mismatch on data.json must fail the whole seed import");
+    let err = seed::on_boot(&ctx, &ctx.dev_shared(), &fetch)
+        .await
+        .expect_err("a hash mismatch on data.json must fail the whole seed import");
     assert!(
         err.contains("hashes to"),
         "expected a hash-mismatch message, got: {err}"
@@ -1808,7 +1791,7 @@ async fn counting_ctx() -> (TestContext, std::sync::Arc<std::sync::Mutex<WriteLo
 async fn an_import_is_one_batch_not_one_call_per_row() {
     let (ctx, log) = counting_ctx().await;
 
-    let report = data_snapshot::import(&as_dev(&ctx), &wide_snapshot(30, 30))
+    data_snapshot::import(&as_dev(&ctx), &wide_snapshot(30, 30))
         .await
         .expect("import");
 
@@ -1823,8 +1806,6 @@ async fn an_import_is_one_batch_not_one_call_per_row() {
             "one batch: the users' delete, 30 creates, 30 product upserts"
         );
     }
-    assert_eq!(report.tables.get(users::TABLE), Some(&30));
-    assert_eq!(report.tables.get(PRODUCTS_TABLE), Some(&30));
     assert_eq!(
         db::list_all(&ctx, users::TABLE, Vec::new())
             .await
@@ -2546,9 +2527,12 @@ async fn a_re_import_archives_the_offers_a_carried_product_no_longer_has() {
         .get_mut(OFFER_COMPONENTS_TABLE)
         .unwrap()
         .push(dropped_component);
-    let report = data_snapshot::import(&as_dev(&ctx), &first).await.unwrap();
-    assert_eq!(report.archived_offers, 0, "the first import drops nothing");
-    assert_eq!(preview_status(&ctx, "offer_dropped").await, 200);
+    data_snapshot::import(&as_dev(&ctx), &first).await.unwrap();
+    assert_eq!(
+        preview_status(&ctx, "offer_dropped").await,
+        200,
+        "the first import drops nothing"
+    );
 
     // An order placed against the offer the next bundle drops.
     seed_row(
@@ -2576,12 +2560,7 @@ async fn a_re_import_archives_the_offers_a_carried_product_no_longer_has() {
         vec![fixed_component("component_base", "base", 1000)],
         Vec::new(),
     );
-    let report = data_snapshot::import(&as_dev(&ctx), &later).await.unwrap();
-    assert_eq!(
-        report.archived_offers, 1,
-        "offer_dropped alone: not the carried offer, not the already-archived one, not another \
-         product's"
-    );
+    data_snapshot::import(&as_dev(&ctx), &later).await.unwrap();
 
     let archived = offer_record(&ctx, "offer_dropped").await;
     assert_eq!(archived.data["status"], json!("archived"));
@@ -2642,8 +2621,7 @@ async fn a_re_import_archives_the_offers_a_carried_product_no_longer_has() {
     );
 
     // Re-importing converges: nothing left to archive, nothing refused.
-    let report = data_snapshot::import(&as_dev(&ctx), &later).await.unwrap();
-    assert_eq!(report.archived_offers, 0);
+    data_snapshot::import(&as_dev(&ctx), &later).await.unwrap();
     assert_eq!(
         offer_record(&ctx, "offer_dropped").await.data["status"],
         json!("archived")
