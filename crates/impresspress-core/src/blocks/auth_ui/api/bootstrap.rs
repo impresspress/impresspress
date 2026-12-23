@@ -606,6 +606,39 @@ mod tests {
         assert_eq!(token_rows(&ctx).await.len(), 1, "the token is back");
     }
 
+    /// A token whose time is up between the first look at it and the take is
+    /// refused like an unknown one. The redemption took the other token all
+    /// the same: that one is back, and makes the administrator.
+    ///
+    /// Names `users::TABLE` only to aim the moment: the lookup of the address
+    /// is the last thing the redemption reads before it takes the tokens.
+    #[tokio::test]
+    async fn a_token_that_ends_during_its_redemption_leaves_the_other() {
+        let ctx = site_on_disk().await;
+        let csrf = csrf_field(&ctx, &bootstrap_msg());
+        let (ending, hash) = install_token(&ctx, "ending").await;
+        let (other, _) = install_token(&ctx, "other").await;
+        let ended = LiveToken {
+            token_hash: hex_encode(&hash),
+            expires_at: in_hours(-1),
+        };
+        let time_is_up = {
+            let ctx = ctx.clone();
+            async move { bootstrap_tokens::put_back(&ctx, &[ended]).await.unwrap() }
+        };
+        let meanwhile =
+            AfterDbOpContext::new(ctx.clone(), "database.list", users::TABLE, time_is_up);
+
+        let (status, body) = redeem(&meanwhile, &csrf, &ending, "a@x.test").await;
+        assert!(meanwhile.fired());
+        assert_eq!(status, 401, "{body}");
+        assert_eq!(roles_of(&ctx, "a@x.test").await, None);
+
+        let (status, body) = redeem(&ctx, &csrf, &other, "b@x.test").await;
+        assert_eq!(status, 302, "{body}");
+        assert_eq!(roles_of(&ctx, "b@x.test").await.unwrap(), ["admin"]);
+    }
+
     /// When the second look for an administrator fails, nobody is created and
     /// the tokens are back as they were.
     #[tokio::test]
