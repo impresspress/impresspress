@@ -2,16 +2,19 @@
 //!
 //! An export is not just files and blocks: a shop has rows — products,
 //! offers, the owner's own account. `export` reads an explicit table
-//! allowlist into a [`DataSnapshot`]; [`import`] applies it back through the
-//! typed database client. The two halves sit in different builds: `export`,
+//! allowlist into a [`DataSnapshot`]; [`import_writes`] turns one back into
+//! typed database writes. The two halves sit in different builds: `export`,
 //! with `OWNED_TABLES` and `variable_is_exportable`, is the workspace's
-//! (`block-dev`); [`import`] — what a seed's `data.json` goes through on a
-//! cold boot — is the runtime's (`site-runtime`). **No SQL text is generated
-//! or executed anywhere in this module** — the import is one `db::batch` of
-//! typed writes, exactly as
-//! amendment 9 requires and as
-//! `CLAUDE.md`'s "no raw SQL in block code" rule already demands of every
-//! other block.
+//! (`block-dev`); [`import_writes`] — what a seed's `data.json` goes through
+//! on a cold boot — is the runtime's (`site-runtime`). **No SQL text is
+//! generated or executed anywhere in this module**, exactly as amendment 9
+//! requires and as `CLAUDE.md`'s "no raw SQL in block code" rule already
+//! demands of every other block.
+//!
+//! Nor is anything written here. A seed's rows are stored in the one batch
+//! that stages the generation the seed becomes
+//! ([`super::repo::stage_activation`]), so an instance has all of them and
+//! that generation, or neither.
 //!
 //! # The allowlist is closed, not additive
 //!
@@ -20,9 +23,9 @@
 //! table that lands in neither is a decision nobody made, and
 //! `every_declared_table_of_the_three_blocks_has_an_export_decision`
 //! (`tests/dev_data_snapshot.rs`) fails the build the moment that happens.
-//! [`import`] enforces the same closure from the other direction: a snapshot
-//! naming a table outside [`TABLE_ALLOWLIST`] is refused rather than applied,
-//! so a hand-edited bundle (or one produced by a build with a wider
+//! [`import_writes`] enforces the same closure from the other direction: a
+//! snapshot naming a table outside [`TABLE_ALLOWLIST`] is refused rather than
+//! applied, so a hand-edited bundle (or one produced by a build with a wider
 //! allowlist) cannot smuggle a write into a table this build never decided
 //! to trust.
 //!
@@ -49,7 +52,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wafer_block::{
     db::{Filter, FilterOp},
-    wire::database::{BatchWrite, BatchWriteResult, OnConflict, UpsertRequest},
+    wire::database::{BatchWrite, OnConflict, UpsertRequest},
 };
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, ErrorCode, WaferError};
@@ -113,7 +116,7 @@ pub const SCHEMA_VERSION: u32 = 2;
 /// keyed by table name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DataSnapshot {
-    /// Must equal [`SCHEMA_VERSION`] for [`import`] to accept it.
+    /// Must equal [`SCHEMA_VERSION`] for [`import_writes`] to accept it.
     pub schema_version: u32,
     /// `BTreeMap`, not `HashMap`: table order is incidental to what an
     /// export means, so sorting it is free reproducibility — two exports of
@@ -128,13 +131,13 @@ pub struct DataSnapshot {
 /// identifies it, and two instances never mint the same one.
 pub const BY_ID: &[&str] = &["id"];
 
-/// Ids bound to one statement of [`import`] — a `DeleteWhere` that clears a
+/// Ids bound to one statement of an import — a `DeleteWhere` that clears a
 /// [`Mode::OwnedSet`] table, a read of a carried product's offers, an update
 /// that archives offers: under D1's cap of 100 bound parameters per
 /// statement, with room for the statement's other filters.
 const IDS_PER_STATEMENT: usize = 50;
 
-/// How [`import`] applies one allowlisted table's rows.
+/// How an import applies one allowlisted table's rows ([`import_writes`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// Upsert each row, with the named columns as the conflict target.
@@ -174,7 +177,7 @@ pub enum Mode {
     /// The table's rows are a SET owned by a row of another table — an
     /// offer's variables, an offer's priced components — and every writer of
     /// the owner replaces that set whole (`variables::replace_for_offer`,
-    /// `offer_components::replace_for_offer`). [`import`] does the same: for
+    /// `offer_components::replace_for_offer`). An import does the same: for
     /// every owner id the snapshot carries (a row of `owner`, or a non-empty
     /// `owner_column` on one of this table's rows), the destination's rows
     /// for that owner are deleted, and then the snapshot's rows are upserted
@@ -196,7 +199,7 @@ pub enum Mode {
     },
 }
 
-/// Every table this build exports, and how [`import`] applies its rows.
+/// Every table this build exports, and how [`import_writes`] applies its rows.
 ///
 /// See the module docs for why this list — together with `TABLE_EXCLUDED`
 /// — is a closed set, and for the one exception ([`local_credentials`])
@@ -216,7 +219,7 @@ pub const TABLE_ALLOWLIST: &[(&str, Mode)] = &[
     (GROUP_TEMPLATES_TABLE, Mode::Upsert(BY_ID)),
     (PRODUCT_TEMPLATES_TABLE, Mode::Upsert(BY_ID)),
     (PRODUCT_VERSIONS_TABLE, Mode::Upsert(BY_ID)),
-    // Upserted by id, and also a set each product owns: [`import`] archives
+    // Upserted by id, and also a set each product owns: an import archives
     // the destination's offers of a product the snapshot carries that the
     // snapshot does not — see [`archive_dropped_offers`] for why archived and
     // not deleted.
@@ -400,8 +403,8 @@ pub fn variable_is_exportable(row: &serde_json::Map<String, Value>) -> bool {
     if crate::util::is_sensitive_key(key, 0) {
         return false;
     }
-    // Exactly the set [`import`] refuses, stated independently of the prefix
-    // rule below it. The two exist for different reasons — the prefix rule is
+    // Exactly the set [`import_writes`] refuses, stated independently of the
+    // prefix rule below it. The two exist for different reasons — that rule is
     // about instance-specificity and also holds back block-scoped
     // `IMPRESSPRESS__{BLOCK}__*` — so if it were ever narrowed to let that
     // config travel, the infrastructure half would silently stop being
@@ -414,8 +417,8 @@ pub fn variable_is_exportable(row: &serde_json::Map<String, Value>) -> bool {
     // `_SECRET`/`_KEY` suffix, so it clears `is_sensitive_key` too.
     //
     // A row stored under a malformed key before the key rule existed stays
-    // home too: [`import`] refuses it, and an export its own importer rejects
-    // would be a bundle nobody can load.
+    // home too: [`import_writes`] refuses it, and an export its own importer
+    // rejects would be a bundle nobody can load.
     !crate::config_vars::is_instance_owned_key(key)
         && !key.starts_with("IMPRESSPRESS_")
         && crate::config_vars::check_variable_key(key).is_ok()
@@ -840,48 +843,37 @@ fn reset_provider_linkage(table: &str, row: &mut serde_json::Map<String, Value>)
     }
 }
 
-/// What one [`import`] wrote.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ImportReport {
-    /// Rows written per table, keyed by table name — only tables `snapshot`
-    /// actually carried rows for appear here, so a table the export decided
-    /// to include but that happened to be empty is present with `0`, and a
-    /// table the snapshot never mentions at all is simply absent.
-    pub tables: BTreeMap<String, usize>,
-    /// Offers this destination held for a product the snapshot carries, that
-    /// the snapshot does not carry, and that the import archived (see
-    /// [`archive_dropped_offers`]) — the rows the batch's archive writes
-    /// changed, not the rows `snapshot` carried, so it is absent from
-    /// [`Self::tables`].
-    pub archived_offers: u64,
-}
-
-/// [`Mode::Replace`] tables, in the explicit dependency order [`import`]
-/// applies them in: `local_credentials.user_id` and `user_roles.user_id` are
-/// meaningful only once the row they name in `users` exists.
+/// [`Mode::Replace`] tables, in the explicit dependency order
+/// [`import_writes`] returns their rows in: `local_credentials.user_id` and
+/// `user_roles.user_id` are meaningful only once the row they name in `users`
+/// exists.
 ///
 /// A fixed list rather than the snapshot's own (incidental, alphabetical)
 /// `BTreeMap` order — `"impresspress__admin__user_roles"` sorts before
 /// `"wafer_run__auth__users"`, which is exactly backwards.
 const REPLACE_ORDER: &[&str] = &[users::TABLE, local_credentials::TABLE, user_roles::TABLE];
 
-/// Apply `snapshot`'s rows through typed database writes.
+/// Check `snapshot` and return the writes that import its rows, in the order
+/// they are made. Nothing is written here, so a snapshot that is refused has
+/// changed nothing.
+///
+/// The writes belong in ONE `db::batch`, so one transaction: all of them or
+/// none, and one OPFS flush in the browser. A seed's go into the batch that
+/// stages the generation it becomes (`super::repo::stage_activation`).
 ///
 /// Every table `snapshot.tables` names must be on [`TABLE_ALLOWLIST`] — see
 /// the module docs for why a name outside it is refused (`InvalidArgument`)
 /// rather than silently skipped or written anyway.
 ///
-/// The whole import is ONE `db::batch`, so one transaction: all of its
-/// writes or none, and one OPFS flush in the browser. Each `Replace` table is
-/// a filtered delete of every row (`BatchWrite::DeleteWhere` with no filters)
-/// followed by a `Create` per snapshot row, in [`REPLACE_ORDER`]; then, for
-/// each [`Mode::OwnedSet`] table, a `DeleteWhere` of the rows of every owner
-/// the snapshot carries; then the archive of every offer a carried product no
-/// longer has ([`archive_dropped_offers`]); then every `Upsert` and
-/// `OwnedSet` row. A write that
-/// fails (a duplicate key, a
-/// bad row) rolls all of it back, so a failed import leaves the users, their
-/// credentials and every other table as they were.
+/// Each `Replace` table is a filtered delete of every row
+/// (`BatchWrite::DeleteWhere` with no filters) followed by a `Create` per
+/// snapshot row, in [`REPLACE_ORDER`]; then, for each [`Mode::OwnedSet`]
+/// table, a `DeleteWhere` of the rows of every owner the snapshot carries;
+/// then the archive of every offer a carried product no longer has
+/// ([`archive_dropped_offers`]); then every `Upsert` and `OwnedSet` row. A
+/// write that fails (a duplicate key, a bad row) rolls all of it back, so a
+/// failed import leaves the users, their credentials and every other table as
+/// they were.
 ///
 /// The batch is one database call whatever its size: SQLite and PostgreSQL
 /// run it as one transaction, and Cloudflare D1 as one `db.batch()`, which
@@ -898,10 +890,10 @@ const REPLACE_ORDER: &[&str] = &[users::TABLE, local_credentials::TABLE, user_ro
 /// `tests/dev_data_snapshot.rs`'s
 /// `import_replaces_users_and_upserts_products_so_ownership_survives` test
 /// re-imports and asserts no duplication.
-pub async fn import(
+pub async fn import_writes(
     ctx: &dyn Context,
     snapshot: &DataSnapshot,
-) -> Result<ImportReport, WaferError> {
+) -> Result<Vec<BatchWrite>, WaferError> {
     if snapshot.schema_version != SCHEMA_VERSION {
         return Err(WaferError::new(
             ErrorCode::InvalidArgument,
@@ -990,7 +982,6 @@ pub async fn import(
         validate_imported_variables(rows)?;
     }
 
-    let mut report = ImportReport::default();
     let mut writes = Vec::new();
     // `Replace` tables first, in `REPLACE_ORDER` — not the snapshot's own
     // alphabetical order. `Upsert` and `OwnedSet` tables carry no such
@@ -1015,7 +1006,6 @@ pub async fn import(
             collection: table.to_string(),
             filters: Vec::new(),
         });
-        report.tables.insert(table.to_string(), rows.len());
         for row in rows {
             writes.push(BatchWrite::Create {
                 collection: table.to_string(),
@@ -1059,9 +1049,7 @@ pub async fn import(
             });
         }
     }
-    let archive_writes = writes.len()..;
     writes.extend(archive_dropped_offers(ctx, snapshot).await?);
-    let archive_writes = archive_writes.start..writes.len();
     for (table, rows) in &snapshot.tables {
         if REPLACE_ORDER.contains(&table.as_str()) {
             continue; // already queued above, in dependency order
@@ -1090,29 +1078,17 @@ pub async fn import(
         for row in rows {
             writes.push(upsert_op(table, conflict, row)?);
         }
-        report.tables.insert(table.clone(), rows.len());
     }
-    if !writes.is_empty() {
-        // Results come back one per write, in order. The report counts the
-        // snapshot's rows, which is what was written, so only the archive
-        // writes' results are read: how many offers they actually changed.
-        let results = db::batch(ctx, writes).await?;
-        for result in &results[archive_writes] {
-            let BatchWriteResult::UpdatedWhere { rows_affected } = result else {
-                return Err(WaferError::new(
-                    ErrorCode::Internal,
-                    format!("an offer archive write answered {result:?}, not a filtered update"),
-                ));
-            };
-            report.archived_offers += u64::try_from(*rows_affected).map_err(|_| {
-                WaferError::new(
-                    ErrorCode::Internal,
-                    format!("an offer archive write reported {rows_affected} rows"),
-                )
-            })?;
-        }
-    }
-    Ok(report)
+    Ok(writes)
+}
+
+/// [`import_writes`], sent in a batch of their own: what a test imports a
+/// snapshot with. Compiled for tests only, because a seed's rows are never
+/// written without the generation they come with.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn import(ctx: &dyn Context, snapshot: &DataSnapshot) -> Result<(), WaferError> {
+    let writes = import_writes(ctx, snapshot).await?;
+    db::batch(ctx, writes).await.map(drop)
 }
 
 /// The writes that archive every offer the destination holds for a product
@@ -1382,8 +1358,8 @@ mod replace_order_tests {
     /// entries form have to agree, in both directions: a table in
     /// `REPLACE_ORDER` that `TABLE_ALLOWLIST` doesn't mark `Replace` is
     /// meaningless (nothing would ever route it through the `Replace` loop
-    /// in `import` in the first place), and a `Replace` table missing from
-    /// `REPLACE_ORDER` is worse — `import`'s loop below only ever applies
+    /// in `import_writes` in the first place), and a `Replace` table missing
+    /// from `REPLACE_ORDER` is worse — its loop below only ever applies
     /// `Mode::Upsert` to a table outside `REPLACE_ORDER`, so a forgotten
     /// entry would silently *upsert* a table meant to be replaced instead of
     /// erroring anywhere.

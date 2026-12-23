@@ -139,9 +139,9 @@ impl NewVariable {
     /// the `sensitive` flag is settled here rather than trusted from each
     /// caller.
     ///
-    /// One writer to this table does NOT come through here:
-    /// `blocks::dev::data_snapshot::import` upserts a bundle's own columns
-    /// straight through `db::upsert`. It applies the same rule itself
+    /// One writer to this table does NOT come through here: a seed bundle's
+    /// own columns are upserted in the batch that imports the bundle
+    /// (`blocks::dev::data_snapshot::import_writes`). It applies the same rule itself
     /// (`raise_imported_sensitive_flag`) rather than being routed here, because
     /// it is writing rows that already exist elsewhere rather than minting new
     /// ones — it must keep the bundle's `id` and timestamps, which this

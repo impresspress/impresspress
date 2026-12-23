@@ -27,7 +27,7 @@ use impresspress_core::{
         self, blobs,
         control::{DynamicBlockSpec, DynamicRoute, RouteAccessKind},
         data_snapshot::{self, DataSnapshot},
-        seed::{self, SandboxSeed, SeedBlock, SeedManifest},
+        seed::{self, Readiness, SandboxSeed, SeedBlock, SeedManifest},
         test_support::{fake_bypass_rules, hello_info, seed_file, FakeControl, MapFetch},
         DevBlock,
     },
@@ -157,7 +157,7 @@ impl seed::SeedFetch for CountingFetch {
 async fn a_seed_boots_into_a_live_site_with_its_block_and_data() {
     let (ctx, control) = fixture().await;
     let (_manifest, fetch) = seed_bundle();
-    assert!(seed::is_fresh(&ctx).await.expect("read the ledger"));
+    assert_eq!(seed::readiness(&ctx).await, Ok(Readiness::Fresh));
 
     let outcome = seed::on_boot(&ctx, &ctx.dev_shared(), &fetch)
         .await
@@ -185,7 +185,7 @@ async fn a_seed_boots_into_a_live_site_with_its_block_and_data() {
     );
     // And the instance is no longer fresh: the next boot converges instead of
     // importing again.
-    assert!(!seed::is_fresh(&ctx).await.expect("read the ledger"));
+    assert_eq!(seed::readiness(&ctx).await, Ok(Readiness::Seeded));
     let again = seed::on_boot(&ctx, &ctx.dev_shared(), &fetch)
         .await
         .expect("boot again");
@@ -313,7 +313,7 @@ async fn a_seed_with_a_sandbox_section_is_refused_naming_it() {
         .storage_get("wafer-run/web", "site", "index.html")
         .await
         .is_err());
-    assert!(seed::is_fresh(&ctx).await.expect("read the ledger"));
+    assert_eq!(seed::readiness(&ctx).await, Ok(Readiness::Fresh));
     // Recorded for the site's admin, as every refused import is.
     let rows = db::list_all(&ctx.fixture(), "impresspress__admin__variables", Vec::new())
         .await

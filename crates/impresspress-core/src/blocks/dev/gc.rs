@@ -272,8 +272,10 @@ pub async fn collect_interleaved(
 /// them: [`workspace::Workspace`]'s blob counters are charged by the file
 /// writes that store blobs and reset from the store's own listing by every
 /// [`collect`], and the builds table has a row per stored artifact because
-/// staging writes the row before the bytes and [`collect`] deletes the row
-/// with them.
+/// staging writes the row before the bytes, a seed's rows are stored with its
+/// generation, and [`collect`] deletes the row with them. (An import that was
+/// cut short before its generation leaves artifacts without a row, until the
+/// next import names them or the next [`collect`] deletes them.)
 ///
 /// The manifest read is under `DevShared::workspace_manifest`, like every other read of
 /// it (`super::files`' header): this is the *poll* the page runs three times a

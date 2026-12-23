@@ -471,7 +471,7 @@ impl WorkspaceControl for FakeControl {
 /// the browser's `fetch` wrapper (`impresspress-web`'s `SwFetch`) satisfies,
 /// driveable here without a browser. Shared by `tests/dev_seed.rs` and
 /// `tests/dev_data_snapshot.rs` rather than defined twice.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct MapFetch {
     files: BTreeMap<String, Vec<u8>>,
 }

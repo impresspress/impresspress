@@ -9339,7 +9339,7 @@
             "type": "integer"
           },
           "seed_error": {
-            "description": "Why this instance's seed import was refused, if it was.\n\n`null` on every healthy instance — including one that never had a\nseed bundle to import. A sandbox whose seed was refused boots with an\nempty site and no other sign of it, so this is where the cause is\nread. An admin sees the same text on `/b/admin/settings/variables`.",
+            "description": "Why the seed its origin serves is not live on this instance, if it is not.\n\nNull once the seed is live, and where the origin serves none. A sandbox\nwhose seed was refused boots with an empty site and no other sign of\nit, so this is where the cause is read. The next load tries again,\nuntil the sandbox is in use.",
             "type": [
               "string",
               "null"

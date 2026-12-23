@@ -134,6 +134,17 @@ pub struct Workspace {
     /// How many blobs those bytes are spread over.
     #[serde(default)]
     pub blob_count: u32,
+    /// The files are a seed's, as its import stored them: nobody has added,
+    /// replaced or removed one since.
+    ///
+    /// The import sets it in the one save it makes, and [`Self::insert`] and
+    /// [`Self::remove`] clear it. It tells a start that finds files but no
+    /// generation whose they are: an import that ended before its generation
+    /// was staged left them, and the next one may replace them
+    /// (`super::seed::readiness`). Absent reads as `false`: they are
+    /// somebody's work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untouched_import: bool,
 }
 
 impl Workspace {
@@ -141,7 +152,10 @@ impl Workspace {
     ///
     /// The single writer of `files`, which is what keeps the map key and
     /// [`FileEntry::path`] from drifting apart.
+    ///
+    /// Clears [`Self::untouched_import`].
     pub fn insert(&mut self, path: &str, sha256: String, size: u64) -> FileEntry {
+        self.untouched_import = false;
         let entry = FileEntry {
             path: path.to_string(),
             sha256,
@@ -165,11 +179,14 @@ impl Workspace {
     /// The blob it named is deliberately left alone — an older generation may
     /// still reference it (see [`super::blobs`]).
     ///
+    /// Clears [`Self::untouched_import`].
+    ///
     /// Workspace only (`block-dev`: the files API, and a rollback's
     /// `activation::replace_site`), and compiled for this
     /// crate's unit tests.
     #[cfg(any(test, feature = "block-dev"))]
     pub fn remove(&mut self, path: &str) -> Option<FileEntry> {
+        self.untouched_import = false;
         self.files.remove(path)
     }
 
@@ -195,11 +212,13 @@ impl Workspace {
         self.files.values().any(|entry| entry.sha256 == sha)
     }
 
-    /// Charge the workspace for a blob of `bytes` that was just written.
+    /// Charge the workspace for one blob of `bytes`.
     ///
-    /// Call this only when the store actually grew — a deduplicated write
-    /// ([`super::blobs::Stored::Deduplicated`]) stored nothing and must not be
-    /// charged, or two paths holding one asset would count it twice.
+    /// Once per content, however many paths hold it. A write that found its
+    /// blob stored already ([`super::blobs::Stored::Deduplicated`]) is not
+    /// charged for it. A seed import is, for every content its bundle
+    /// declares: the workspace it saves replaces the one before, counters
+    /// included.
     pub fn record_blob_stored(&mut self, bytes: u64) {
         self.blob_bytes = self.blob_bytes.saturating_add(bytes);
         self.blob_count = self.blob_count.saturating_add(1);
@@ -503,6 +522,31 @@ mod tests {
         assert_eq!(ws.files.len(), 1);
         assert_eq!(ws.blob_bytes, 0);
         assert_eq!(ws.blob_count, 0);
+    }
+
+    /// The mark an import leaves lasts until the first change to a file, is
+    /// written only while it is set, and is absent from every manifest an
+    /// earlier build wrote.
+    #[test]
+    fn the_first_change_to_a_file_ends_an_untouched_import() {
+        let mut imported = Workspace::default();
+        imported.insert("site/a.css", "a".to_string(), 2);
+        assert!(!imported.untouched_import);
+        let unmarked = serde_json::to_string(&imported).expect("serialize");
+        assert!(!unmarked.contains("untouched_import"), "{unmarked}");
+
+        imported.untouched_import = true;
+        let stored = serde_json::to_string(&imported).expect("serialize");
+        let read: Workspace = serde_json::from_str(&stored).expect("deserialize");
+        assert_eq!(read, imported);
+
+        let mut edited = read.clone();
+        edited.insert("site/a.css", "b".to_string(), 2);
+        assert!(!edited.untouched_import);
+
+        let mut deleted = read;
+        deleted.remove("site/a.css");
+        assert!(!deleted.untouched_import);
     }
 
     /// The two totals answer different questions, and the quota uses the

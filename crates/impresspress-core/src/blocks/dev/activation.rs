@@ -32,9 +32,12 @@
 //!
 //! An activation changes things that cannot change together: the runtime, the
 //! published folder, the workspace (a rollback replaces its site) and the
-//! ledger with its journal. `Run` changes them in one order. It checks the
-//! content, rebuilds the runtime if the block set is new, journals that the
-//! generation is being published and makes that durable
+//! ledger with its journal. It begins with one write
+//! ([`repo::stage_activation`]): the generation is in the ledger, the journal
+//! names it, and the rows a seed brings with it are in their tables, or none
+//! of it is. `Run` changes the rest in one order. It checks the content,
+//! rebuilds the runtime if the block set is new, journals that the generation
+//! is being published and makes that durable
 //! ([`super::control::RuntimeControl::persist`]), writes the site's files,
 //! gives a rollback's site to the workspace, and commits. Whatever stops it
 //! on the way, something finishes the job:
@@ -88,6 +91,7 @@ use std::{
 
 use futures::{channel::oneshot, lock::MutexGuard};
 use serde::{Deserialize, Serialize};
+use wafer_block::wire::database::BatchWrite;
 use wafer_run::{context::Context, WaferError};
 #[cfg(feature = "block-dev")]
 use wafer_run::{ErrorCode, OutputStream};
@@ -299,6 +303,7 @@ pub(super) async fn schedule_maintenance(
 /// three are what the workspace's handlers ask for, and they are compiled
 /// only with those handlers (`SiteOnly` from a file write, `BlockSet` from a
 /// compile or a block removal, `Rollback` from the generations API).
+#[derive(Debug)]
 pub enum ActivationIntent {
     /// Publish the workspace's `site/` half, keeping whatever block set is
     /// live. Never rebuilds the runtime (design §7.2) — the block half is
@@ -334,13 +339,17 @@ pub enum ActivationIntent {
         /// The generation whose contents are being republished.
         target: GenerationManifest,
     },
-    /// Generation 0, imported from the seed bundle on cold boot.
+    /// Generation 0, imported from the seed bundle at a start.
     ///
-    /// Carries a whole manifest because there is no workspace and no active
-    /// generation to resolve anything against yet.
+    /// Carries its manifest whole: the bundle names its site and its blocks
+    /// itself, and there is no active generation to take either from.
     Seed {
         /// The manifest the seed bundle describes.
         manifest: GenerationManifest,
+        /// The rows the bundle brings, which are stored together with the
+        /// generation ([`repo::stage_activation`]) and nowhere before. An
+        /// intent that is dropped or superseded takes them with it.
+        rows: Vec<BatchWrite>,
     },
 }
 
@@ -370,24 +379,25 @@ impl ActivationIntent {
 }
 
 /// Resolve `intent` into the manifest to stage, against the state that is
-/// current now.
+/// current now, and the rows to store with it: a seed's, and none for any
+/// other intent.
 ///
 /// `held` is the caller's `DevShared::workspace_manifest` guard, which it
 /// keeps until the manifest's staged row is inserted — see
 /// [`workspace_site`].
 ///
 /// Workspace only: a build without `block-dev` has only
-/// [`ActivationIntent::Seed`], which carries its manifest whole.
+/// [`ActivationIntent::Seed`], which carries both whole.
 #[cfg(feature = "block-dev")]
 async fn compose(
     ctx: &dyn Context,
     held: &WorkspaceGuard<'_>,
     intent: ActivationIntent,
     previous: Option<&(GenerationRow, GenerationManifest)>,
-) -> Result<GenerationManifest, ActivationError> {
+) -> Result<(GenerationManifest, Vec<BatchWrite>), ActivationError> {
     let active_blocks =
         || previous.map_or_else(Vec::new, |(_row, manifest)| manifest.blocks.clone());
-    Ok(match intent {
+    let manifest = match intent {
         ActivationIntent::SiteOnly => {
             GenerationManifest::staged(workspace_site(ctx, held).await?, active_blocks())
         }
@@ -401,8 +411,9 @@ async fn compose(
         ActivationIntent::Rollback { target } => {
             GenerationManifest::staged(target.site, target.blocks)
         }
-        ActivationIntent::Seed { manifest } => manifest,
-    })
+        ActivationIntent::Seed { manifest, rows } => return Ok((manifest, rows)),
+    };
+    Ok((manifest, Vec::new()))
 }
 
 /// The workspace's `site/` half as a site manifest, read from storage.
@@ -450,7 +461,7 @@ async fn compose(
 ///
 /// 1. **Nothing enters the queue holding this lock.** Every caller of
 ///    [`request`] — `files::publish_if_site`, `blocks_api`'s stage and remove,
-///    `generations_api`'s rollback, and the browser host's seed import — holds
+///    `generations_api`'s rollback, and the seed import of a start — holds
 ///    no `DevShared::workspace_manifest` guard when it calls. `files.rs` closes its
 ///    guard's scope before it publishes; the three block-set callers hold
 ///    `Workspace::compile` instead; the seed importer holds neither. So no
@@ -466,7 +477,7 @@ async fn compose(
 ///    `workspace`, so `compile → workspace` is the only order that exists.
 /// 4. **No holder waits for anything but storage and the database.** This
 ///    guard spans `settle`, `workspace::load` and
-///    `repo::generations::insert`; an edit's spans `settle` and its save; a
+///    `repo::stage_activation`; an edit's spans `settle` and its save; a
 ///    rollback's the save of the manifest and the commit, and a failed run's
 ///    what it takes to undo it; the collector's its listing, its roots and
 ///    its deletes. None of them takes another lock, asks for an activation
@@ -704,7 +715,7 @@ async fn activate(
     intent: ActivationIntent,
     maintenance: Maintenance,
 ) -> Result<ActivationOutcome, ActivationError> {
-    // Held from the settling through the staged row's insert, for every
+    // Held from the settling until the generation is staged, for every
     // intent. The workspace's intents read the workspace under it and need
     // it held until the row exists: see `workspace_site`. A seed carries its
     // manifest whole and reads nothing under it.
@@ -715,9 +726,9 @@ async fn activate(
     let previous = load_previous(ctx, &state).await?;
     let state = settle(ctx, &composing, &state, previous.as_ref()).await?;
     #[cfg(feature = "block-dev")]
-    let mut manifest = compose(ctx, &composing, intent, previous.as_ref()).await?;
+    let (mut manifest, rows) = compose(ctx, &composing, intent, previous.as_ref()).await?;
     #[cfg(not(feature = "block-dev"))]
-    let ActivationIntent::Seed { mut manifest } = intent;
+    let ActivationIntent::Seed { mut manifest, rows } = intent;
 
     // The id is minted here, not by the repo, because the manifest has to
     // carry it before it is hashed (design §11.3) — and the parent is
@@ -726,7 +737,7 @@ async fn activate(
     let id = repo::new_id();
     manifest.identify(id.clone(), state.active_generation_id.clone());
 
-    let row = repo::generations::insert(
+    let row = repo::stage_activation(
         ctx,
         &NewGeneration {
             id,
@@ -738,6 +749,8 @@ async fn activate(
                 .map_err(storage_error)?,
             manifest_sha256: generation::manifest_sha256(&manifest).map_err(storage_error)?,
         },
+        &state,
+        rows,
     )
     .await
     .map_err(storage_error)?;
@@ -950,8 +963,12 @@ impl<'a> Run<'a> {
 
         // --- Validate -----------------------------------------------------
         // Every blob the manifest names except those `present_site` vouches
-        // for, and every artifact.
-        self.journal(ActivationPhase::Validating).await?;
+        // for, and every artifact. The journal of a generation that has just
+        // been staged says so already (`repo::stage_activation`); that of one
+        // an earlier run staged says how far that run had got.
+        if self.staged.resumes() {
+            self.journal(ActivationPhase::Validating).await?;
+        }
         self.set_status(GenerationStatus::Validating).await?;
         let missing = missing_content(self.ctx, manifest, present_site).await?;
         if !missing.is_empty() {
@@ -1492,11 +1509,12 @@ async fn load_previous(
 ///
 /// * **Artifacts** are answered by the builds ledger
 ///   ([`repo::builds::artifact_index`]) with no storage call at all. Every
-///   stored artifact has a row — staging inserts the row before it stores the
-///   bytes, the seed importer records one for each artifact it stores, and the
-///   collector deletes the rows with the bytes — so the index is the store's
-///   own table of contents. One ledger read replaces a probe per block, and a
-///   block's artifact is up to [`super::validation::MAX_ARTIFACT_BYTES`]. The
+///   stored artifact a manifest can name has a row — staging inserts the row
+///   before it stores the bytes, a seed brings one for each of its artifacts
+///   with its generation, and the collector deletes the rows with the bytes —
+///   so the index is the store's table of contents. One ledger read replaces a
+///   probe per block, and a block's artifact is up to
+///   [`super::validation::MAX_ARTIFACT_BYTES`]. The
 ///   one way the two can disagree is a collection that deleted an artifact
 ///   and then failed to drop its rows. Until the next collection drops them
 ///   (`gc`'s stale-row pass), this answers "stored" for that artifact: a
@@ -1969,6 +1987,7 @@ mod tests {
     fn seed() -> ActivationIntent {
         ActivationIntent::Seed {
             manifest: GenerationManifest::staged(SiteManifest::default(), Vec::new()),
+            rows: Vec::new(),
         }
     }
 

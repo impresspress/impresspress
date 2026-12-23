@@ -646,8 +646,9 @@ pub fn attach(factory: RuntimeFactory, options: SandboxOptions) -> (Rc<RuntimeFa
 ///
 /// In order:
 ///
-/// 1. **Seed**, when this instance has never published anything. A bundle with
-///    no `/seed/manifest.json` is the ordinary case and not an error.
+/// 1. **Seed** ([`seed::on_boot`]), when nothing was ever staged here and
+///    nobody uses this instance. An origin with no `/seed/manifest.json` is
+///    the ordinary case and not an error.
 /// 2. **Converge** on whatever the activation journal says was in flight, and
 ///    learn the block set the active generation declares.
 /// 3. **Rebuild**, unless the runtime already carries exactly that block set,
@@ -682,8 +683,8 @@ pub fn attach(factory: RuntimeFactory, options: SandboxOptions) -> (Rc<RuntimeFa
 /// boots with nothing dynamic still serves the page, the ledger and the
 /// diagnostics that say why. An exported site that refuses to boot would
 /// show its visitors nothing and its admin nothing either; one that boots
-/// still serves its admin, where a refused seed is recorded as
-/// `IMPRESSPRESS__DEV__SEED_ERROR` on `/b/admin/settings/variables`.
+/// still serves its admin, who can read why in the variable
+/// `IMPRESSPRESS__DEV__SEED_ERROR`.
 ///
 /// [`Site`]: impresspress_core::sandbox_mode::SandboxMode::Site
 /// [`Workspace`]: impresspress_core::sandbox_mode::SandboxMode::Workspace
@@ -734,15 +735,15 @@ pub async fn install(sandbox: &Sandbox) {
         // failure's visibility on an EXPORTED bundle's first boot — the site
         // is empty, there is no `/b/dev` to ask, and a visitor sees a blank
         // page — so the line says where the same message is recorded for the
-        // site's own admin, and that the instance stays in this state until
-        // it is thrown away.
+        // site's own admin, and what makes the next load different.
         Err(e) => web_sys::console::error_1(
             &format!(
-                "impresspress: the seed bundle at {} was not imported: {e}\nThis site will \
-                 stay empty. The same message is recorded as {} on \
-                 /b/admin/settings/variables. Fix the bundle under /seed/, then load the site \
-                 in a fresh browser profile (or clear this site's data) to retry — an instance \
-                 only ever seeds once.",
+                "impresspress: the seed bundle at {} is not live on this site: {e}\nThe site is \
+                 empty. The same message is recorded as the variable {}. An import that was \
+                 missed or refused is tried again on the next load, until this site is used: \
+                 fix the bundle under /seed/ and load the site again. A seed that was imported \
+                 and could not be started is not tried again; for that, load the site in a \
+                 fresh browser profile (or clear this site's data).",
                 seed::MANIFEST_URL,
                 seed::SEED_ERROR_KEY,
             )

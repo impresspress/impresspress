@@ -341,6 +341,40 @@ pub async fn any_exists(ctx: &dyn Context) -> Result<bool, WaferError> {
     Ok(!page.records.is_empty())
 }
 
+/// Whether an account, live or not, was created after `since`: one row read,
+/// as [`any_exists`] is.
+///
+/// `since` is in the format of the column ([`super::now_iso`]), which counts
+/// whole seconds, so an account made within the second of `since` is not
+/// after it.
+///
+/// Without the table the answer is no. The sandbox's seed import asks this in
+/// a runtime that may not carry the auth block, and there are no accounts in
+/// one that does not.
+pub async fn any_created_after(ctx: &dyn Context, since: &str) -> Result<bool, WaferError> {
+    let failed = |e| db_failed("users any_created_after", e);
+    if !db::table_exists(ctx, TABLE).await.map_err(failed)? {
+        return Ok(false);
+    }
+    let page = db::list(
+        ctx,
+        TABLE,
+        &ListOptions {
+            filters: vec![Filter {
+                field: "created_at".into(),
+                operator: FilterOp::GreaterThan,
+                value: json!(since),
+            }],
+            limit: Some(1),
+            skip_count: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(failed)?;
+    Ok(!page.records.is_empty())
+}
+
 /// The number of rows in `wafer_run__auth__users`: a `COUNT(*)` that reads
 /// every account. Nothing on a boot or request path asks it — "is there an
 /// account" is [`any_exists`]; tests count accounts with it.
@@ -1141,6 +1175,18 @@ mod lifecycle_and_listing_tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    /// Strictly after: an account made in the same second is not counted.
+    #[tokio::test]
+    async fn any_created_after_compares_with_the_stamp_an_account_gets() {
+        let ctx = ctx().await;
+        let an_hour_ago = super::super::iso(chrono::Utc::now() - chrono::Duration::hours(1));
+        assert!(!any_created_after(&ctx, &an_hour_ago).await.unwrap());
+
+        let row = seed(&ctx, "late@example.com").await;
+        assert!(any_created_after(&ctx, &an_hour_ago).await.unwrap());
+        assert!(!any_created_after(&ctx, &row.created_at).await.unwrap());
     }
 
     #[tokio::test]

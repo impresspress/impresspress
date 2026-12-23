@@ -698,9 +698,10 @@ pub fn validate_spec(
     // below — the format check, the route-prefix check, the collision check —
     // and be refused only by `wafer_run::runtime::validate_block_name` inside
     // the rebuild, long after the seed importer has written its blobs, its
-    // artifacts and a generation row. `seed::is_fresh` is false from that row
-    // onwards, so the instance can never seed again and the operator is left
-    // with an opaque rebuild failure instead of this diagnostic.
+    // artifacts and a generation row. The instance is
+    // `seed::Readiness::Seeded` from that row onwards, so it can never seed
+    // again and the operator is left with an opaque rebuild failure instead
+    // of this diagnostic.
     let Some(name) = spec.name.strip_prefix(BLOCK_NAMESPACE) else {
         return Err(vec![Diagnostic::error(
             NAME_MISMATCH,

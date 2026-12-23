@@ -241,10 +241,10 @@ pub struct NewGeneration {
     pub manifest_sha256: String,
 }
 
-/// Append a generation in [`GenerationStatus::Staged`], returning the stored
-/// row (so the caller has the minted id without re-reading).
-pub async fn insert(ctx: &dyn Context, new: &NewGeneration) -> Result<GenerationRow, WaferError> {
-    let row = GenerationRow {
+/// `new` as the ledger's next row, in [`GenerationStatus::Staged`] and stamped
+/// now. Not stored yet: [`insert_op`] is the write that does.
+pub fn staged(new: &NewGeneration) -> GenerationRow {
+    GenerationRow {
         id: new.id.clone(),
         parent_id: new.parent_id.clone(),
         status: GenerationStatus::Staged,
@@ -255,27 +255,45 @@ pub async fn insert(ctx: &dyn Context, new: &NewGeneration) -> Result<Generation
         created_at: super::now(),
         activated_at: None,
         failure_message: None,
-    };
+    }
+}
 
-    db::create(
-        ctx,
-        TABLE,
-        crate::util::json_map(serde_json::json!({
-            "id": row.id,
-            "parent_id": row.parent_id,
-            "status": row.status.as_str(),
-            "cause": row.cause.as_str(),
-            "site_manifest_json": row.site_manifest_json,
-            "block_manifest_json": row.block_manifest_json,
-            "manifest_sha256": row.manifest_sha256,
-            "created_at": row.created_at,
-            "activated_at": row.activated_at,
-            "failure_message": row.failure_message,
-        })),
-    )
-    .await?;
+/// Append `row`, as one write of the batch that stages it
+/// (`super::stage_activation`): a generation is in the ledger from the moment
+/// the journal names it, and not before.
+pub fn insert_op(row: &GenerationRow) -> BatchWrite {
+    BatchWrite::Create {
+        collection: TABLE.to_string(),
+        data: columns(row),
+    }
+}
 
+/// Append a generation in [`GenerationStatus::Staged`] on its own, returning
+/// the stored row (so the caller has the minted id without re-reading).
+///
+/// Compiled for tests, which put rows in the ledger that no journal names: an
+/// activation stages through `super::stage_activation`.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn insert(ctx: &dyn Context, new: &NewGeneration) -> Result<GenerationRow, WaferError> {
+    let row = staged(new);
+    db::create(ctx, TABLE, columns(&row)).await?;
     Ok(row)
+}
+
+/// Every column of `row`, as an insert writes it.
+fn columns(row: &GenerationRow) -> HashMap<String, serde_json::Value> {
+    crate::util::json_map(serde_json::json!({
+        "id": row.id,
+        "parent_id": row.parent_id,
+        "status": row.status.as_str(),
+        "cause": row.cause.as_str(),
+        "site_manifest_json": row.site_manifest_json,
+        "block_manifest_json": row.block_manifest_json,
+        "manifest_sha256": row.manifest_sha256,
+        "created_at": row.created_at,
+        "activated_at": row.activated_at,
+        "failure_message": row.failure_message,
+    }))
 }
 
 /// Read one generation by id.

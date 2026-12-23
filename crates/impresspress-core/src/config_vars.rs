@@ -837,7 +837,7 @@ pub fn is_internal_key(key: &str) -> bool {
 /// `admin::ops::reject_runtime_owned_key` (the admin write path),
 /// `blocks::config`'s `served_only_from_boot_map` (the read path, which
 /// answers these from the boot map whatever the table holds),
-/// `dev::data_snapshot::import` (the seed-bundle write path), and
+/// `dev::data_snapshot::import_writes` (the seed-bundle write path), and
 /// `platform_state::variables::seed_and_load` (the process-environment write
 /// path).
 ///

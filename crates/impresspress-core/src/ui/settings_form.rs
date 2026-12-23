@@ -591,7 +591,7 @@ pub async fn save_settings(
     // field: it CLEARS). Such a row has four writers, not one — the JSON API,
     // the admin Variables edit modal (`ops::update_variable` deliberately does
     // not drop a typed mask), env seeding through `insert_if_absent`, and
-    // `dev::data_snapshot::import`.
+    // a seed bundle's rows (`dev::data_snapshot::import_writes`).
     //
     // "Already stored" is read through `current_values`, which is the exact
     // call `load_values` makes for `render_field` — so the question asked here

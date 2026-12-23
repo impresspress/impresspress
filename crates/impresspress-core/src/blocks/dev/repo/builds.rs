@@ -5,9 +5,12 @@
 //! the reported `BlockInfo` and the compiler diagnostics, so a refusal can be
 //! explained after the fact without re-running the toolchain.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use wafer_block::db::{Filter, FilterOp, ListOptions, SortField};
+use wafer_block::{
+    db::{Filter, FilterOp, ListOptions, SortField},
+    wire::database::BatchWrite,
+};
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
@@ -137,7 +140,27 @@ pub struct NewBuild {
 
 /// Append a build in [`BuildStatus::Staged`], returning the stored row.
 pub async fn insert(ctx: &dyn Context, new: &NewBuild) -> Result<BuildRow, WaferError> {
-    let row = BuildRow {
+    let row = row(new, BuildStatus::Staged);
+    db::create(ctx, TABLE, columns(&row)).await?;
+    Ok(row)
+}
+
+/// Append the build of a block a seed brings, as one write of the batch that
+/// stages the seed's generation (`super::stage_activation`).
+///
+/// [`BuildStatus::Valid`] from the start: no compile is behind it that could
+/// still fail, and the generation beside it names the artifact, so the row
+/// does not have to protect it ([`BuildStatus::is_in_flight`]).
+pub fn insert_valid_op(new: &NewBuild) -> BatchWrite {
+    BatchWrite::Create {
+        collection: TABLE.to_string(),
+        data: columns(&row(new, BuildStatus::Valid)),
+    }
+}
+
+/// `new` as a row in `status`, with a fresh id and stamped now.
+fn row(new: &NewBuild, status: BuildStatus) -> BuildRow {
+    BuildRow {
         id: super::new_id(),
         block_name: new.block_name.clone(),
         source_manifest_sha256: new.source_manifest_sha256.clone(),
@@ -146,29 +169,25 @@ pub async fn insert(ctx: &dyn Context, new: &NewBuild) -> Result<BuildRow, Wafer
         diagnostics_json: new.diagnostics_json.clone(),
         compiler_version: new.compiler_version.clone(),
         artifact_bytes: new.artifact_bytes,
-        status: BuildStatus::Staged,
+        status,
         created_at: super::now(),
-    };
+    }
+}
 
-    db::create(
-        ctx,
-        TABLE,
-        crate::util::json_map(serde_json::json!({
-            "id": row.id,
-            "block_name": row.block_name,
-            "source_manifest_sha256": row.source_manifest_sha256,
-            "artifact_sha256": row.artifact_sha256,
-            "block_info_json": row.block_info_json,
-            "diagnostics_json": row.diagnostics_json,
-            "compiler_version": row.compiler_version,
-            "artifact_bytes": row.artifact_bytes,
-            "status": row.status.as_str(),
-            "created_at": row.created_at,
-        })),
-    )
-    .await?;
-
-    Ok(row)
+/// Every column of `row`, as an insert writes it.
+fn columns(row: &BuildRow) -> HashMap<String, serde_json::Value> {
+    crate::util::json_map(serde_json::json!({
+        "id": row.id,
+        "block_name": row.block_name,
+        "source_manifest_sha256": row.source_manifest_sha256,
+        "artifact_sha256": row.artifact_sha256,
+        "block_info_json": row.block_info_json,
+        "diagnostics_json": row.diagnostics_json,
+        "compiler_version": row.compiler_version,
+        "artifact_bytes": row.artifact_bytes,
+        "status": row.status.as_str(),
+        "created_at": row.created_at,
+    }))
 }
 
 /// Read one build by id.
