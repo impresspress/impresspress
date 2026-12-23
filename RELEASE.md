@@ -19,6 +19,123 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Native: a server that cannot open its port ends with the reason; wafer-run #507
+
+**What changes.** A native server opens its port as the last step of its start.
+When it cannot, or when a block's `Start` fails, the program ends with exit
+status 1, and its error output names each block and why:
+
+```
+start the server's blocks: 1 block(s) failed to start:
+  - block `wafer-run/http-listener`: Unavailable: cannot listen on 127.0.0.1:8090: Address already in use (os error 98)
+```
+
+Before, it went on without a listener. The `listening` line in the log comes
+once the port is open and holds the address that is open: for port 0 the port
+the system chose, for a host name the address it stands for.
+
+**Why.** Whatever watches the server, such as systemd or Docker, sees that it is
+not running.
+
+**Who has to act.** Whoever
+
+- starts a server on an address that something else may hold at that moment, or
+  that the machine may not have yet,
+- has a WASM block of their own under `blocks/`, or adds a block through
+  `AppHooks`, whose `Start` returns an error, traps or runs out of fuel,
+- or boots a native runtime in Rust without `start_native`.
+
+The blocks impresspress ships do nothing at `Start`, and a Worker or a browser
+site never sends it.
+
+**What to do.**
+
+- Set `IMPRESSPRESS_LISTEN` or `--port` to an address that is free, and let the
+  service manager start a server that ended again (`Restart=on-failure` in a
+  systemd unit, `--restart on-failure` with Docker).
+- Let `Start` fail only when the block is of no use without what it did not get.
+- In code, `Wafer::run_start_lifecycle()` returns a `Result`: on an error call
+  `shutdown()`, and do not go on to `bind_all()`. `listen` of
+  `wafer-run/http-listener` has no default any more, so set it.
+
+### Native: stored files belong to the server's user; wafer-run #504
+
+**What changes.** On Linux and macOS a native server with local storage writes
+every file with mode `0600` and creates every folder with mode `0700`, the
+storage folder (`IMPRESSPRESS_STORAGE_ROOT`) included. Only the user it runs as,
+and root, can open them. A folder that is already there keeps its mode, and a
+stored file keeps its own until it is written again. Storage on S3 does not
+change.
+
+**Why.** The server decides who may read a file, so everyone reads it through
+the server.
+
+**Who has to act.** Whoever has another program read or write the storage
+folder itself: a web server, a backup, a job that copies a site into it.
+
+**What to do.** Run that program as the server's user or as root, or let it use
+the server's own addresses. `chmod -R u=rwX,go= <storage folder>` gives what is
+already there the same modes.
+
+### Paths: every way to write an address leads to the same page; wafer-run #503
+
+**What changes.** A request path is put into one spelling before anything reads
+it: only what an address cannot hold as it is stays escaped, empty parts are
+merged, and `.` and `..` are resolved. `/b/storage/my%20files/`,
+`//b/storage/my%20files/` and `/b/%73torage/my%20files/` are one page.
+
+- A site's file is served under its own name, whatever is in it:
+  `My Photo.png` at `/My%20Photo.png`, `café.html` at `/caf%C3%A9.html`.
+- The paths a project writes itself work with or without escapes: the prefixes
+  given to `add_route` and `add_refined_route`, and the endpoints a block
+  declares. `/x/my files/` and `/x/my%20files/` are the same.
+- In a block written with `wafer_guest`, `request.param("name")` is decoded:
+  `café`, not `caf%C3%A9`. `request.path` stays escaped.
+- An object key that has an empty part, or a part that is `.` (`a//b.txt`), is
+  asked for with its slashes escaped:
+  `/b/storage/api/buckets/{bucket}/objects/a%2F%2Fb.txt`. The Files pages and
+  `@impresspress/sdk` do so. A new file's key can have neither.
+
+**Why.** Links, routes, the request log and the blocks all name the same thing
+by the same text.
+
+**Who has to act.** Whoever
+
+- has a site file whose name itself holds an escape, such as `a%20b.png`,
+- builds the addresses of such object keys in a client of their own,
+- decodes `request.param(..)` in a block written with `wafer_guest`,
+- or has a block or a host in Rust that compares the path, takes data out of
+  it, or writes `req.resource`.
+
+**What to do.**
+
+- That file is now asked for as `/a%2520b.png`. Renamed to `a b.png`, it keeps
+  its address `/a%20b.png`.
+- Encode a key part by part, and one with an empty part, a `.` or a `..` as a
+  whole, its slashes as `%2F`.
+- Remove that decoding when the block is next compiled. A block that is already
+  compiled works as before.
+- `msg.path()`, `req.resource` and `http.path` hold the one spelling, and
+  `http.raw_path` the path as it was received: read a URL inside the path, or
+  a signature over it, from there. Put a path of your own through
+  `wafer_block::http_codec::canonical_path` before you compare it or write it to
+  a message, and a route template through `wafer_block::canonical_pattern`.
+
+### Blocks: a response has a status from 200 to 599; wafer-run #501
+
+**What changes.** Any other status, from a block in the server or from a WASM
+guest, is sent as a 500 on every target, and the request log's row says 500 too.
+A 204, 205 or 304 is sent without a body and without a `Content-Type`.
+
+**Why.** Those are the responses a browser and a Worker can give, so every
+target now answers alike.
+
+**Who has to act.** Whoever wrote a block that answers with another status, or
+that sends a body with one of those three.
+
+**What to do.** Answer with a status from 200 to 599, and an answer that has a
+body with another one than 204, 205 or 304.
+
 ### Workers: the token secret is required
 
 **What changes.** A Worker serves its site only when it has the secret
