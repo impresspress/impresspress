@@ -63,10 +63,13 @@ in the environment (`.env`) as well.
 
 ```sh
 cargo test --workspace --exclude impresspress-web --exclude impresspress-cloudflare
-cargo test -p impresspress-cloudflare --target wasm32-unknown-unknown --lib   # needs wasm-bindgen-test-runner
-cargo test -p impresspress-password --features durable-object --target wasm32-unknown-unknown --lib
-NODE_OPTIONS=--import\ ./js/test/node-hooks.mjs scripts/wasm-pack-locked.sh crates/impresspress-browser test --node
+scripts/wasm-tests-finished.sh cargo test -p impresspress-cloudflare --target wasm32-unknown-unknown --lib   # needs wasm-bindgen-test-runner
+scripts/wasm-tests-finished.sh cargo test -p impresspress-password --features durable-object --target wasm32-unknown-unknown --lib
+NODE_OPTIONS=--import\ ./js/test/node-hooks.mjs scripts/wasm-tests-finished.sh scripts/wasm-pack-locked.sh crates/impresspress-browser test --node
 ```
+
+`wasm-tests-finished.sh` passes only when the tests ran to the end, which the
+exit status of a wasm test run does not say.
 
 The browser suite needs that `NODE_OPTIONS` import, which CI sets as a job
 env. `crates/impresspress-browser/js/bridge.js` carries a top-level
