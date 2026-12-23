@@ -8,9 +8,6 @@
 //! installs the row and every later one finds it and leaves it as it is,
 //! expiry included.
 //!
-//! A token that is too short is not installed: the server leaves it out of what
-//! it reads from the environment, and starts.
-//!
 //! Each boot is the runtime the server binary builds and boots
 //! (`build_native_runtime` + `boot_native`) over a freshly opened database
 //! service, as a restarted process opens it, with the token in its
@@ -167,16 +164,6 @@ async fn two_runtimes_installing_the_token_at_once_boot_on_sqlite() {
 async fn a_restart_with_the_token_still_configured_boots_on_sqlite() {
     let tmp = tempfile::tempdir().expect("tempdir");
     a_restart_keeps_the_first_boot_s_token(&sqlite_infra(&tmp)).await;
-}
-
-/// A server whose environment has a token that is too short starts without it:
-/// nothing is installed that anyone could redeem.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_token_that_is_too_short_is_left_out_on_sqlite() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let infra = sqlite_infra(&tmp);
-    boot(&infra, Some(&bootstrap_token("short")[1..])).await;
-    assert!(token_rows(&infra).await.is_empty());
 }
 
 /// A fresh PostgreSQL database named `name` on the server

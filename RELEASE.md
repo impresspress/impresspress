@@ -275,12 +275,11 @@ signup page does the same.
   belongs to an account already, that account keeps its role, the site starts,
   and the log says to choose another address.
 - **A token has at least 32 characters.** `/b/admin/api/settings` refuses a
-  shorter one, and no start installs one. A native server that finds a shorter
-  one in its environment starts without it, and its log names the setting.
-- **Settings that create nobody** are an email without a password or a token, and
-  a shorter token that is stored or that a Worker passes on. They stop the start
-  or the deploy of a site without any account. A site that has accounts but no
-  administrator starts, and its log says which setting to correct.
+  shorter one, and no start installs one.
+- **Settings that create nobody**, an email without a password or a token, or a
+  shorter token, stop the start or the deploy of a site without any account. A
+  site that has accounts but no administrator starts, and its log says which
+  setting to correct.
 - **Redeeming a token** at `/b/auth/bootstrap` answers a 409 when the site has an
   administrator or the address has an account. A redemption that creates nobody
   leaves every token as it was. The one that creates the administrator ends every

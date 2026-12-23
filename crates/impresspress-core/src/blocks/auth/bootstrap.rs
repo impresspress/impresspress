@@ -18,10 +18,10 @@
 //!    sign-in grants a role from it, or a token its rule refuses
 //!    ([`check_bootstrap_admin_token`]). `Init` fails on a site without any
 //!    account and says which keys to set. A site that has accounts starts,
-//!    and logs the same text as an error. Such a token gets here when it is
-//!    stored or forwarded; one in a native server's environment does not,
-//!    because the boot seeders log a value its rule refuses and leave it out
-//!    ([`crate::config_vars::ConfigValueRule`]).
+//!    and logs the same text as an error. Such a token gets here from the
+//!    environment, a native process's own or what a Worker forwards, or from
+//!    a row an earlier version stored: the settings API and the boot seeders
+//!    write none ([`crate::config_vars::ConfigValueRule`]).
 //! 4. Nothing set, or a password without an email — log and do nothing;
 //!    leaves the operator to provision with a token.
 //!
@@ -495,8 +495,8 @@ mod tests {
         }
     }
 
-    /// A Worker's variables pass no route that checks them, so `Init` asks the
-    /// setting's own rule.
+    /// A value from the environment reaches `Init` past the routes that check
+    /// what they store, so `Init` asks the setting's own rule.
     #[tokio::test]
     async fn a_token_that_is_too_short_is_not_installed() {
         let short = &bootstrap_token("short")[1..];
