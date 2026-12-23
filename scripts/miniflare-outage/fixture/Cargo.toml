@@ -11,7 +11,7 @@ publish = false
 # `impresspress_cloudflare::run_with_config`), built by the harness through the
 # CLI's own build and packaging code (`crates/impresspress/examples/
 # miniflare_deploy.rs`). wasm32-only, so not a default member (see the root
-# manifest). One build serves both shapes; the `MINIFLARE_FIXTURE_SHAPE` Worker
+# manifest). One build serves every shape; the `MINIFLARE_FIXTURE_SHAPE` Worker
 # var picks one (`src/lib.rs`).
 [lib]
 crate-type = ["cdylib", "rlib"]

@@ -1951,12 +1951,27 @@ impl TestContext {
     /// workspace read and the insert of the staged row composed from it has
     /// only a database write at its end.
     pub fn hold_next_database_create(self, table: &str) -> (Self, Arc<HeldGet>) {
+        self.hold_next_database_write(HeldWrite::Create, table)
+    }
+
+    /// Park the first `batch` with a write to `table` from here on, before any
+    /// of it is written, and hand back the handle that releases it.
+    ///
+    /// [`Self::hold_next_database_create`] for several rows that change
+    /// together, as the ledger and the journal do when an activation is
+    /// committed or fails.
+    pub fn hold_next_database_batch(self, table: &str) -> (Self, Arc<HeldGet>) {
+        self.hold_next_database_write(HeldWrite::Batch, table)
+    }
+
+    fn hold_next_database_write(self, write: HeldWrite, table: &str) -> (Self, Arc<HeldGet>) {
         let hold = Arc::new(HeldGet::default());
         let parked = hold.clone();
         let table = table.to_string();
         let ctx = self.wrap_database_service(move |inner| {
-            Arc::new(HoldingCreateDb {
+            Arc::new(HoldingDb {
                 inner,
+                write,
                 table,
                 hold: Mutex::new(Some(parked)),
             })
@@ -1981,24 +1996,48 @@ impl TestContext {
     }
 }
 
-/// The decorator behind [`TestContext::hold_next_database_create`]: parks the
-/// first `create` into `table` on `hold`, then forwards it and every other
-/// call to `inner` unchanged.
-struct HoldingCreateDb {
+/// Which call a [`HoldingDb`] parks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldWrite {
+    /// [`TestContext::hold_next_database_create`].
+    Create,
+    /// [`TestContext::hold_next_database_batch`].
+    Batch,
+}
+
+/// The decorator behind [`TestContext::hold_next_database_create`] and
+/// [`TestContext::hold_next_database_batch`]: parks the first `write` to
+/// `table` on `hold`, then forwards it and every other call to `inner`
+/// unchanged.
+struct HoldingDb {
     inner: Arc<dyn wafer_core::interfaces::database::service::DatabaseService>,
+    write: HeldWrite,
     table: String,
-    /// Taken by the `create` it parks: one-shot.
+    /// Taken by the call it parks: one-shot.
     hold: Mutex<Option<Arc<HeldGet>>>,
 }
 
-impl HoldingCreateDb {
+impl HoldingDb {
     fn inner_service(&self) -> &dyn wafer_core::interfaces::database::service::DatabaseService {
         self.inner.as_ref()
+    }
+
+    /// Park the caller on the hold if its call is the one that is `awaited`,
+    /// and none before it was.
+    async fn park_if(&self, awaited: bool) {
+        let hold = if awaited {
+            self.hold.lock().expect("hold").take()
+        } else {
+            None
+        };
+        if let Some(hold) = hold {
+            hold.park().await;
+        }
     }
 }
 
 wafer_core::forward_database_service! {
-    impl DatabaseService for HoldingCreateDb {
+    impl DatabaseService for HoldingDb {
         forward_to inner_service();
 
         ops {
@@ -2021,7 +2060,7 @@ wafer_core::forward_database_service! {
             increment_field_where: forward,
             upsert: forward,
             aggregate: forward,
-            batch: forward,
+            batch: custom,
             insert_guarded: forward,
             update_guarded: forward,
             ensure_schema_table: forward,
@@ -2043,15 +2082,22 @@ wafer_core::forward_database_service! {
             wafer_core::interfaces::database::service::Record,
             wafer_core::interfaces::database::service::DatabaseError,
         > {
-            let hold = if collection == self.table {
-                self.hold.lock().expect("hold").take()
-            } else {
-                None
-            };
-            if let Some(hold) = hold {
-                hold.park().await;
-            }
+            self.park_if(self.write == HeldWrite::Create && collection == self.table)
+                .await;
             self.inner.create(collection, data).await
+        }
+
+        async fn batch(
+            &self,
+            ops: Vec<wafer_core::interfaces::database::service::WriteOp>,
+        ) -> Result<
+            Vec<wafer_core::interfaces::database::service::WriteOutcome>,
+            wafer_core::interfaces::database::service::DatabaseError,
+        > {
+            let writes_table = ops.iter().any(|op| op.collection() == self.table);
+            self.park_if(self.write == HeldWrite::Batch && writes_table)
+                .await;
+            self.inner.batch(ops).await
         }
     }
 }

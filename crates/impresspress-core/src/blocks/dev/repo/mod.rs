@@ -93,8 +93,7 @@ pub async fn commit_activation(
 }
 
 /// Record that generation `id` did not go live: its row is `Failed` with
-/// `message` (with the one it has when that is `None`), and the generation
-/// that was serving is `Active`.
+/// `message`, and the generation that was serving is `Active`.
 ///
 /// `owed` says whether something the activation changed is still to be put
 /// back. If so the journal goes on naming `id`, in phase
@@ -113,14 +112,14 @@ pub async fn commit_activation(
 pub async fn abandon_activation(
     ctx: &dyn Context,
     id: &str,
-    message: Option<&str>,
+    message: &str,
     owed: bool,
     state: &RuntimeState,
 ) -> Result<(), WaferError> {
     let mut writes = vec![generations::set_status_op(
         id,
         GenerationStatus::Failed,
-        message,
+        Some(message),
         None,
     )];
     let serving = state.active_generation_id.as_deref();
@@ -386,7 +385,7 @@ mod tests {
             .expect_err("there is no row to make live");
         assert!(refused.message.contains("next"), "{}", refused.message);
 
-        abandon_activation(&ctx, "next", Some("it is gone"), false, &found)
+        abandon_activation(&ctx, "next", "it is gone", false, &found)
             .await
             .expect("abandon");
         assert_eq!(row(&ctx, "serving").await.status, GenerationStatus::Active);
@@ -404,7 +403,7 @@ mod tests {
         let found = publishing(&ctx).await;
         let (ctx, log) = ctx.record_writes();
 
-        abandon_activation(&ctx, "next", Some("disk is full"), false, &found)
+        abandon_activation(&ctx, "next", "disk is full", false, &found)
             .await
             .expect("abandon");
 
@@ -421,13 +420,13 @@ mod tests {
     }
 
     /// While something is still to be put back, the journal goes on naming
-    /// the generation; once it is, the row keeps the reason it had.
+    /// the generation. The row says what the caller has to say each time.
     #[tokio::test]
     async fn the_journal_names_a_failed_generation_until_nothing_is_owed() {
         let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
         let found = publishing(&ctx).await;
 
-        abandon_activation(&ctx, "next", Some("disk is full"), true, &found)
+        abandon_activation(&ctx, "next", "disk is full", true, &found)
             .await
             .expect("abandon");
         let owed = runtime_state::read(&ctx).await.expect("read the journal");
@@ -440,7 +439,7 @@ mod tests {
             }
         );
 
-        abandon_activation(&ctx, "next", None, false, &owed)
+        abandon_activation(&ctx, "next", "disk is full; undone", false, &owed)
             .await
             .expect("settle");
         assert_eq!(
@@ -449,7 +448,10 @@ mod tests {
         );
         let next = row(&ctx, "next").await;
         assert_eq!(next.status, GenerationStatus::Failed);
-        assert_eq!(next.failure_message.as_deref(), Some("disk is full"));
+        assert_eq!(
+            next.failure_message.as_deref(),
+            Some("disk is full; undone")
+        );
         assert_eq!(row(&ctx, "serving").await.status, GenerationStatus::Active);
     }
 

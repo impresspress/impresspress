@@ -1271,8 +1271,8 @@ export async function readCookieHeader() {
  * @param {string} headersJson - JSON object of header key/value pairs
  * @param {Uint8Array|null} body
  * @param {number} maxResponseBytes - response-body ceiling, from
- *   `impresspress_core::streaming::MAX_NETWORK_RESPONSE_BYTES` (the cap the
- *   Cloudflare adapter enforces too). Enforced here rather than in Rust
+ *   `impresspress_core::streaming::MAX_NETWORK_RESPONSE_BYTES` (the fixed cap
+ *   only this adapter has). Enforced here rather than in Rust
  *   because this is where the bytes are read: an advertised `Content-Length`
  *   over the cap is refused before the body is touched, and the running total
  *   is checked per chunk for a chunked response that advertises nothing.

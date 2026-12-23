@@ -255,9 +255,11 @@ pub fn make_crypto_service(
     Ok(Arc::new(service))
 }
 
-/// Construct a [`NetworkService`] backed by the CF Worker global `fetch` API.
+/// Construct a [`NetworkService`] backed by the CF Worker global `fetch` API,
+/// one for each runtime: the runtime's network block configures the limits on
+/// it (see [`WorkerFetchService`](network_service::WorkerFetchService)).
 pub fn make_fetch_network_service() -> Arc<dyn NetworkService> {
-    Arc::new(network_service::WorkerFetchService)
+    Arc::new(network_service::WorkerFetchService::default())
 }
 
 /// Construct a [`LoggerService`] that writes to `worker::console_log`.
