@@ -58,7 +58,8 @@ impl JwtSecret {
 
     /// The secret on the synchronous config surface of `ctx`. A runtime that
     /// does not publish a usable one there is misconfigured: the error is
-    /// `Internal`, with [`JwtSecretError`]'s text.
+    /// `Internal`, with [`JwtSecretError`]'s text. That text is for the log;
+    /// a caller answers its own general error.
     pub fn from_ctx(ctx: &dyn wafer_run::context::Context) -> Result<Self, wafer_run::WaferError> {
         Self::from_config_value(ctx.config_get(JWT_SECRET_KEY))
             .map_err(|e| wafer_run::WaferError::new(wafer_run::ErrorCode::Internal, e.to_string()))

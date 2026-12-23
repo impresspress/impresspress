@@ -1128,15 +1128,19 @@ mod csp_rule_tests {
     /// named: the native seeder only sees declared keys, and
     /// `variables::usable_env_exports` drops a refused export without logging
     /// on the strength of that.
+    ///
+    /// The token secret is the one exception. No `ConfigVar` declares it, so
+    /// no block resolves it from the environment and an export of it
+    /// configures nothing, whatever its length: there is no refusal to name.
+    /// Its rule is for the surfaces that store a value.
     #[test]
-    fn every_value_rule_names_a_declared_key() {
-        for rule in super::config_value_rules() {
-            assert!(
-                super::is_declared_key(rule.key),
-                "{} has a value rule but no declaring ConfigVar",
-                rule.key
-            );
-        }
+    fn every_value_rule_but_the_token_secrets_names_a_declared_key() {
+        let undeclared: Vec<&str> = super::config_value_rules()
+            .iter()
+            .map(|rule| rule.key)
+            .filter(|key| !super::is_declared_key(key))
+            .collect();
+        assert_eq!(undeclared, [crate::blocks::auth::JWT_SECRET_KEY]);
     }
 
     /// The shipped default is a policy the security-headers merge takes whole.

@@ -1,9 +1,12 @@
 //! Embed × Cloudflare flow: cross-compile a consumer crate to wasm32,
 //! generate wrangler.toml + stage assets, optionally deploy via wrangler.
 
-use std::path::Path;
+use std::{ffi::OsStr, path::Path};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+use impresspress_core::{
+    blocks::auth::JWT_SECRET_KEY, config_vars::DEPLOY_TOKEN_KEY, crypto::JwtSecret,
+};
 
 use crate::cli::helpers::{
     cloudflare::{
@@ -120,20 +123,26 @@ pub async fn serve(repo_root: &Path, release: bool, port: Option<u16>) -> Result
     build(repo_root, release).await?;
 
     let out_dir = repo_root.join("target/impresspress-cloudflare");
+    run_wrangler_dev(OsStr::new("wrangler"), &out_dir, port.unwrap_or(8787)).await
+}
+
+/// Run `wrangler dev` over the configs [`build`] wrote to `out_dir`, prepare
+/// the local database, and wait until it ends. `program` is `wrangler`, or a
+/// stand-in for it in a test.
+async fn run_wrangler_dev(program: &OsStr, out_dir: &Path, local_port: u16) -> Result<()> {
     let wrangler_toml = out_dir.join("wrangler.toml");
     let hasher_toml = out_dir.join(wrangler::PASSWORD_HASHER_CONFIG_FILE);
+    let token_secret = session_token_secret(&wrangler_toml)?;
 
     // Ephemeral deploy token for this serve session: lets us drive the same
     // /_deploy/init funnel a production deploy uses (migrations + seeds,
     // auto_generate vars included) against the local D1. `wrangler dev`
     // resolves `--var` bindings through `env.secret()`.
-    let mut buf = [0u8; 32];
-    getrandom::getrandom(&mut buf).map_err(|e| anyhow::anyhow!("getrandom: {e}"))?;
-    let dev_token = impresspress_core::util::hex_encode(&buf);
+    let dev_token = impresspress_core::util::hex_encode(&random_secret_bytes()?);
 
     // `wrangler dev` is a long-running child: spawn (not status) so we can
     // POST the init funnel once it is up, then wait for it.
-    let mut dev = tokio::process::Command::new("wrangler");
+    let mut dev = tokio::process::Command::new(program);
     // Both Workers in one session, the main one first (it serves the port):
     // the main Worker's Durable Object binding names the hasher's script,
     // which `wrangler dev` resolves to the second config.
@@ -141,15 +150,11 @@ pub async fn serve(repo_root: &Path, release: bool, port: Option<u16>) -> Result
         .arg(&wrangler_toml)
         .arg("--config")
         .arg(&hasher_toml);
-    let local_port = port.unwrap_or(8787);
     dev.args(["--port", &local_port.to_string()]);
-    dev.args([
-        "--var",
-        &format!(
-            "{}:{dev_token}",
-            impresspress_core::config_vars::DEPLOY_TOKEN_KEY
-        ),
-    ]);
+    dev.args(["--var", &format!("{DEPLOY_TOKEN_KEY}:{dev_token}")]);
+    if let Some(secret) = token_secret {
+        dev.args(["--var", &format!("{JWT_SECRET_KEY}:{secret}")]);
+    }
     let mut child = dev.spawn()?;
 
     let local_url = format!("http://localhost:{local_port}");
@@ -184,6 +189,34 @@ pub async fn serve(repo_root: &Path, release: bool, port: Option<u16>) -> Result
         bail!("wrangler dev failed (exit {:?})", status.code());
     }
     Ok(())
+}
+
+/// The token secret `serve` gives the local Worker with a `--var`: a new one
+/// for each session, like the deploy token. Every `serve` starts with an empty
+/// local database, so no sign-in outlives its session in any case. An exported
+/// one is not used: `deploy` reads the deployed Worker's from there, and a
+/// `--var` stands in the process table.
+///
+/// `None` for a project that sets one of its own, under `[vars]` in its
+/// wrangler overrides and so in `wrangler_toml`: `wrangler dev` prefers a
+/// `--var`, which would replace it. One the Worker cannot use is an error here;
+/// the Worker would answer every request with a 503.
+fn session_token_secret(wrangler_toml: &Path) -> Result<Option<String>> {
+    let raw = std::fs::read_to_string(wrangler_toml)
+        .with_context(|| format!("read {}", wrangler_toml.display()))?;
+    let config: toml::Value =
+        toml::from_str(&raw).with_context(|| format!("parse {}", wrangler_toml.display()))?;
+    let Some(own) = config.get("vars").and_then(|vars| vars.get(JWT_SECRET_KEY)) else {
+        let new = impresspress_core::util::hex_encode(&random_secret_bytes()?);
+        return Ok(Some(new));
+    };
+    if let Err(unusable) = JwtSecret::new(own.as_str().unwrap_or_default().to_string()) {
+        bail!(
+            "{unusable}. It is set under [vars] in the wrangler overrides: remove it there and \
+             each `serve` makes a new one, or make it longer."
+        );
+    }
+    Ok(None)
 }
 
 /// Shared "you can trigger deploy-init yourself" hint text, used by both
@@ -269,7 +302,7 @@ pub async fn deploy(
     password_hasher_mode: PasswordHasherMode,
 ) -> Result<()> {
     let cfg = env::load(repo_root)?;
-    let token_key = impresspress_core::config_vars::DEPLOY_TOKEN_KEY;
+    let token_key = DEPLOY_TOKEN_KEY;
 
     // Before the build: does the main Worker exist yet? A site's first deploy
     // creates it (step 0a below); any later one needs the operator's deploy
@@ -687,5 +720,121 @@ mod tests {
             matches!(err, LocalInitError::ChildExited(_)),
             "expected LocalInitError::ChildExited, got: {err:?}"
         );
+    }
+
+    /// The secrets `serve` hands the local Worker, seen by a stand-in
+    /// `wrangler` that records its arguments and ends.
+    #[cfg(unix)]
+    mod local_worker_secrets {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        use super::*;
+
+        const PROJECT: &str = r#"
+[cloudflare]
+account_id = "acct"
+worker_name = "site"
+compatibility_date = "2026-05-01"
+wrangler_overrides_path = "wrangler.overrides.toml"
+
+[cloudflare.d1]
+binding = "DB"
+database_name = "site-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[cloudflare.r2]
+binding = "STORAGE"
+bucket_name = "site-assets"
+"#;
+
+        /// One `serve` session after its build, for a project with these
+        /// wrangler overrides: each `--var` it gave `wrangler dev`, in order.
+        async fn session(overrides: &str) -> Result<Vec<(String, String)>> {
+            let project = tempfile::tempdir()?;
+            let root = project.path();
+            fs::write(root.join("impresspress.toml"), PROJECT)?;
+            fs::write(root.join("wrangler.overrides.toml"), overrides)?;
+            let out_dir = root.join("target/impresspress-cloudflare");
+            fs::create_dir_all(&out_dir)?;
+            wrangler::generate(&env::load(root)?, root, &out_dir)?;
+
+            let arguments = root.join("arguments");
+            let stand_in = root.join("wrangler");
+            fs::write(
+                &stand_in,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                    arguments.display()
+                ),
+            )?;
+            fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
+            // Port 1, where nothing listens: see
+            // `wait_and_run_local_init_detects_dead_child`.
+            let ran = run_wrangler_dev(stand_in.as_os_str(), &out_dir, 1).await;
+            assert_eq!(
+                arguments.exists(),
+                ran.is_ok(),
+                "a refused session starts no wrangler"
+            );
+            ran?;
+
+            let arguments = fs::read_to_string(&arguments)?;
+            let arguments: Vec<&str> = arguments.lines().collect();
+            Ok(arguments
+                .windows(2)
+                .filter(|pair| pair[0] == "--var")
+                .map(|pair| pair[1].split_once(':').expect("KEY:VALUE"))
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect())
+        }
+
+        fn keys(vars: &[(String, String)]) -> Vec<&str> {
+            vars.iter().map(|(key, _)| key.as_str()).collect()
+        }
+
+        /// A session's Worker gets a deploy token and a token secret it can
+        /// use, and no later session gets the same ones.
+        #[tokio::test]
+        async fn each_session_gets_a_new_deploy_token_and_token_secret() {
+            let first = session("").await.expect("a session");
+            let second = session("").await.expect("another session");
+
+            for vars in [&first, &second] {
+                assert_eq!(keys(vars), [DEPLOY_TOKEN_KEY, JWT_SECRET_KEY]);
+                JwtSecret::new(vars[1].1.clone()).expect("a secret the Worker can use");
+            }
+            for (first, second) in first.iter().zip(&second) {
+                assert_ne!(first.1, second.1, "{}", first.0);
+            }
+        }
+
+        /// A project that sets a token secret in its wrangler overrides keeps
+        /// it. `wrangler dev` puts a `--var` before `[vars]`, so none is passed.
+        #[tokio::test]
+        async fn a_token_secret_in_the_projects_overrides_is_kept() {
+            let vars = session(&format!(
+                "[vars]\n{JWT_SECRET_KEY} = \"0123456789abcdef0123456789abcdef\"\n"
+            ))
+            .await
+            .expect("a session");
+
+            assert_eq!(keys(&vars), [DEPLOY_TOKEN_KEY]);
+        }
+
+        /// One of fewer than 32 bytes stops `serve`, with an error that says
+        /// where it is set and does not repeat it.
+        #[tokio::test]
+        async fn a_shorter_token_secret_in_the_projects_overrides_stops_serve() {
+            let short = "0123456789abcdef0123456789abcde";
+            let err = session(&format!("[vars]\n{JWT_SECRET_KEY} = \"{short}\"\n"))
+                .await
+                .expect_err("31 bytes");
+
+            let text = format!("{err:#}");
+            for expected in [JWT_SECRET_KEY, "31 bytes", "[vars]", "wrangler overrides"] {
+                assert!(text.contains(expected), "no {expected:?} in {text}");
+            }
+            assert!(!text.contains(short), "{text}");
+        }
     }
 }

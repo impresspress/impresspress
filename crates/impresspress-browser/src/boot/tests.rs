@@ -3,9 +3,9 @@
 //! `database::test_support`): what [`super::BrowserServices::builder`]
 //! configures, that an [`AppSeed`] reaches the blocks still to initialize,
 //! that both holders of the token secret agree after a boot and that a boot
-//! without a usable one stops, and that a final override the consumer declares
-//! on the funnel's builder is the runtime [`super::BrowserServices::boot`]
-//! serves.
+//! replaces a stored one it cannot use, and that a final override the consumer
+//! declares on the funnel's builder is the runtime
+//! [`super::BrowserServices::boot`] serves.
 
 use std::{
     cell::Cell,
@@ -22,6 +22,7 @@ use wafer_block::{
 };
 use wafer_core::interfaces::database::service::DatabaseService;
 use wafer_run::{Block, BlockInfo, ConfigSource, Context, InputStream, Message, OutputStream};
+use wasm_bindgen::JsValue;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 use super::{infrastructure_config, AppSeed, BrowserServices};
@@ -133,6 +134,33 @@ async fn site_main(
     (parts.status, json)
 }
 
+const EMAIL: &str = "someone@example.com";
+const PASSWORD: &str = "correct horse battery staple";
+
+/// The access token `path` (sign-up or sign-in) answers for the test account.
+async fn token_from(wafer: &wafer_run::Wafer, path: &str, expected: u16) -> String {
+    let mut msg = Message::new("http.request");
+    msg.set_meta("req.action", "create");
+    msg.set_meta("req.resource", path);
+    msg.set_meta("http.header.content-type", "application/json");
+    let account = serde_json::json!({ "email": EMAIL, "password": PASSWORD });
+    let (status, answer) = site_main(wafer, msg, account.to_string().into_bytes()).await;
+    assert_eq!(status, expected, "{path}: {answer}");
+    answer["access_token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{path} answers a token: {answer}"))
+        .to_string()
+}
+
+/// `GET /b/auth/api/me` with `token`: the status and the JSON body.
+async fn me(wafer: &wafer_run::Wafer, token: &str) -> (u16, serde_json::Value) {
+    let mut msg = Message::new("http.request");
+    msg.set_meta("req.action", "retrieve");
+    msg.set_meta("req.resource", "/b/auth/api/me");
+    msg.set_meta("http.header.authorization", format!("Bearer {token}"));
+    site_main(wafer, msg, Vec::new()).await
+}
+
 /// **The seed is optional.** A runtime with nothing of its own to seed boots,
 /// and still gets the shared seeding — the generated token secret, given to
 /// BOTH of its holders: the crypto service that signs tokens and the router
@@ -151,67 +179,105 @@ async fn a_runtime_without_an_app_seed_boots_with_the_shared_seeds() {
 
     assert_eq!(resolved_for_a_declaring_block(&services).await, None);
 
-    let mut signup = Message::new("http.request");
-    signup.set_meta("req.action", "create");
-    signup.set_meta("req.resource", "/b/auth/api/signup");
-    signup.set_meta("http.header.content-type", "application/json");
-    let account = serde_json::json!({
-        "email": "someone@example.com",
-        "password": "correct horse battery staple",
-    });
-    let (status, signed_up) = site_main(&wafer, signup, account.to_string().into_bytes()).await;
-    assert_eq!(status, 201, "{signed_up}");
-    let token = signed_up["access_token"]
-        .as_str()
-        .unwrap_or_else(|| panic!("a sign-up answers a token: {signed_up}"));
-
-    let mut me = Message::new("http.request");
-    me.set_meta("req.action", "retrieve");
-    me.set_meta("req.resource", "/b/auth/api/me");
-    me.set_meta("http.header.authorization", format!("Bearer {token}"));
-    let (status, me) = site_main(&wafer, me, Vec::new()).await;
+    let token = token_from(&wafer, "/b/auth/api/signup", 201).await;
+    let (status, me) = me(&wafer, &token).await;
     assert_eq!(status, 200, "{me}");
-    assert_eq!(me["user"]["email"], "someone@example.com", "{me}");
+    assert_eq!(me["user"]["email"], EMAIL, "{me}");
 }
 
-/// Stores a token secret that is too short, as an edit of the row leaves it.
-struct ShortSecretSeed;
+/// The lines `console.warn` is given while this lives. They still reach the
+/// console.
+struct ConsoleWarnings {
+    console: JsValue,
+    warn: JsValue,
+    lines: js_sys::Array,
+}
 
-#[wafer_block::wafer_async_trait]
-impl AppSeed for ShortSecretSeed {
-    async fn seed(&self, db: &Arc<dyn DatabaseService>) -> Result<(), String> {
-        impresspress_core::platform_state::variables::set(
-            db,
-            impresspress_core::blocks::auth::JWT_SECRET_KEY,
-            "0123456789",
-            "JWT signing secret",
-            "",
-            None,
+impl ConsoleWarnings {
+    fn record() -> Self {
+        let console = js_sys::Reflect::get(&js_sys::global(), &"console".into()).expect("console");
+        let warn = js_sys::Reflect::get(&console, &"warn".into()).expect("console.warn");
+        let lines = js_sys::Array::new();
+        let recorder = js_sys::Function::new_with_args(
+            "lines, console, warn",
+            "return (...line) => { lines.push(line.join(' ')); warn.apply(console, line); };",
         )
-        .await
-        .map(|_| ())
+        .call3(&JsValue::NULL, &lines, &console, &warn)
+        .expect("a recorder");
+        js_sys::Reflect::set(&console, &"warn".into(), &recorder).expect("record console.warn");
+        Self {
+            console,
+            warn,
+            lines,
+        }
+    }
+
+    /// The recorded lines that contain `text`.
+    fn containing(&self, text: &str) -> Vec<String> {
+        self.lines
+            .iter()
+            .filter_map(|line| line.as_string())
+            .filter(|line| line.contains(text))
+            .collect()
     }
 }
 
-/// **A boot without a usable token secret stops**, and its error names the
-/// key and what it needs, so nobody is handed a runtime that cannot sign
-/// anyone in.
-#[wasm_bindgen_test]
-async fn a_boot_without_a_usable_jwt_secret_stops() {
-    crate::database::test_support::fresh_db().await;
-    let services = BrowserServices::new(Vec::new()).expect("the browser services construct");
-    let builder = services.builder().await.expect("a builder");
+impl Drop for ConsoleWarnings {
+    fn drop(&mut self) {
+        js_sys::Reflect::set(&self.console, &"warn".into(), &self.warn)
+            .expect("put console.warn back");
+    }
+}
 
-    let error = match services.boot(builder, Some(&ShortSecretSeed)).await {
-        Ok(_) => panic!("a boot without a usable token secret must stop"),
-        Err(e) => e.as_string().unwrap_or_default(),
-    };
+/// **A boot over a stored token secret that is too short starts, with a new
+/// one.** Nobody operates a browser install, so nobody could correct the
+/// value: the boot replaces it and says once, on the console, that everyone
+/// has to sign in again. Every other row stays, the accounts among them, and
+/// the next boot keeps the new secret.
+#[wasm_bindgen_test]
+async fn a_boot_over_a_short_token_secret_replaces_it_and_keeps_every_other_row() {
+    use impresspress_core::{blocks::auth::JWT_SECRET_KEY, platform_state::variables};
+
+    const ASKS_TO_SIGN_IN: &str = "sign in again";
+    let db: Arc<dyn DatabaseService> = Arc::new(crate::database::test_support::fresh_db().await);
+    // As `prepare_worker` does for a service worker: `tracing` reaches the
+    // console.
+    let _ = crate::init_console_tracing();
+    let all_variables = || async { variables::load_all(&db).await.expect("the variables load") };
+
+    let first = runtime_over_this_database().await;
+    let old_token = token_from(&first, "/b/auth/api/signup", 201).await;
+    drop(first);
+    variables::set(&db, JWT_SECRET_KEY, "0123456789", "", "", None)
+        .await
+        .expect("store a short secret");
+    let mut before = all_variables().await;
+
+    let console = ConsoleWarnings::record();
+    let second = runtime_over_this_database().await;
+    let said = console.containing(ASKS_TO_SIGN_IN);
+    drop(console);
+    assert_eq!(said.len(), 1, "one warning: {said:?}");
+    let mut after = all_variables().await;
+    let secret = after.remove(JWT_SECRET_KEY).expect("a stored secret");
     assert!(
-        error.contains(
-            "WAFER_RUN__AUTH__JWT_SECRET is missing or too short (10 bytes, need at least 32)"
-        ),
-        "{error}"
+        impresspress_core::crypto::JwtSecret::new(secret.clone()).is_ok(),
+        "the new secret is long enough"
     );
+    before.remove(JWT_SECRET_KEY);
+    assert_eq!(after, before, "every other variable stays");
+    let (status, answer) = me(&second, &old_token).await;
+    assert_eq!(status, 401, "the old secret's tokens are over: {answer}");
+    let token = token_from(&second, "/b/auth/api/login", 200).await;
+    drop(second);
+
+    let console = ConsoleWarnings::record();
+    let third = runtime_over_this_database().await;
+    assert_eq!(console.containing(ASKS_TO_SIGN_IN), Vec::<String>::new());
+    drop(console);
+    assert_eq!(all_variables().await.get(JWT_SECRET_KEY), Some(&secret));
+    let (status, answer) = me(&third, &token).await;
+    assert_eq!(status, 200, "a token of the boot before is good: {answer}");
 }
 
 /// The route the consumer declares ahead of the shipped table.
@@ -303,6 +369,12 @@ async fn a_final_router_override_declared_on_the_builder_takes_effect() {
 /// [`BrowserServices::boot`] on a fresh database.
 async fn booted_runtime() -> wafer_run::Wafer {
     crate::database::test_support::fresh_db().await;
+    runtime_over_this_database().await
+}
+
+/// A runtime booted over the database as it is, on services of its own: what
+/// the next service worker of an install does.
+async fn runtime_over_this_database() -> wafer_run::Wafer {
     let services = BrowserServices::new(Vec::new()).expect("the browser services construct");
     let builder = services.builder().await.expect("a builder");
     services

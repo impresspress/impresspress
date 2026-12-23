@@ -14,8 +14,11 @@
 
 use std::collections::HashMap;
 
+use wafer_block_crypto::primitives::MIN_JWT_SECRET_LEN;
 use wafer_core::clients::config as config_client;
 use wafer_run::{context::Context, ConfigVar, InputType};
+
+use crate::crypto::JwtSecret;
 
 /// `WAFER_RUN_SHARED__AUTH__SESSION_LIFETIME_DAYS` — how many days a login
 /// stays valid before the user has to sign in again.
@@ -212,13 +215,28 @@ pub fn parse_session_lifetime_days(raw: &str) -> Result<u32, String> {
     }
 }
 
+/// The token secret's rule: a stored value is one the next start can use, as
+/// [`JwtSecret::new`] decides. The text gives the shortest length and never
+/// the value.
+fn check_jwt_secret(value: &str) -> Result<(), String> {
+    JwtSecret::new(value.to_string())
+        .map(drop)
+        .map_err(|_| format!("must be at least {MIN_JWT_SECRET_LEN} bytes long"))
+}
+
 /// The value rules the auth block's readers apply
 /// ([`crate::config_vars::ConfigValueRule`]).
 pub fn config_value_rules() -> Vec<crate::config_vars::ConfigValueRule> {
-    vec![crate::config_vars::ConfigValueRule {
-        key: SESSION_LIFETIME_DAYS_KEY,
-        check: |value| parse_session_lifetime_days(value).map(drop),
-    }]
+    vec![
+        crate::config_vars::ConfigValueRule {
+            key: SESSION_LIFETIME_DAYS_KEY,
+            check: |value| parse_session_lifetime_days(value).map(drop),
+        },
+        crate::config_vars::ConfigValueRule {
+            key: super::JWT_SECRET_KEY,
+            check: check_jwt_secret,
+        },
+    ]
 }
 
 /// Runtime view of the auth block's config.

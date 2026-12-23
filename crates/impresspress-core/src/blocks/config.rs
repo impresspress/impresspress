@@ -1304,6 +1304,44 @@ mod boot_owned_key_tests {
             .expect("an in-range lifetime is stored");
     }
 
+    /// `CONFIG_SET` takes no token secret, long enough or not: the boot map
+    /// holds the one this runtime signs with, and a row must not change it
+    /// under a running process. An admin stores one for the next start through
+    /// the variables API, which takes 32 bytes or more
+    /// (`admin::settings`' tests).
+    #[tokio::test]
+    async fn config_set_refuses_a_token_secret_of_any_length() {
+        let key = crate::blocks::auth::JWT_SECRET_KEY;
+        let ctx = booted_with(&[]).await;
+        let stored = variables::get_by_key(&ctx.fixture(), key)
+            .await
+            .expect("read the row")
+            .expect("the boot generated a secret");
+
+        for value in [
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef",
+        ] {
+            let refused = wafer_core::clients::config::set(&ctx, key, value)
+                .await
+                .expect_err("CONFIG_SET takes no token secret");
+            assert_eq!(refused.code, ErrorCode::InvalidArgument, "{refused:?}");
+            assert!(
+                refused.message.contains(key) && !refused.message.contains(value),
+                "{}",
+                refused.message
+            );
+            assert_eq!(
+                variables::get_by_key(&ctx.fixture(), key)
+                    .await
+                    .expect("read back")
+                    .as_ref(),
+                Some(&stored),
+                "a refused write leaves the row as it is"
+            );
+        }
+    }
+
     /// `CONFIG_SET` refuses the mask, like every other write surface.
     ///
     /// This is the FOURTH writer into the `variables` table — any block can

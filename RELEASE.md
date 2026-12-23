@@ -33,7 +33,15 @@ of a `workers.dev` address that has not been allowed.
 The other targets check the same thing when they start, and both make a secret
 themselves when none is stored. A native server already refused to start on a
 stored secret that is too short; its error now names the key. A browser
-install now stops its boot with the same error.
+install has no operator to correct one, so its boot replaces it with a new one
+and logs a warning that everyone has to sign in again.
+
+The Variables page and `/b/admin/api/settings` store only a secret that the
+next start can use: fewer than 32 bytes are refused, and the answer says so.
+
+`impresspress serve --target cloudflare` gives the local Worker a new secret
+for each session, as it does with the deploy token. One that the project's
+wrangler overrides set under `[vars]` is used instead, and needs 32 bytes too.
 
 **Why.** Sessions and form tokens all depend on the secret, so it is checked
 before a site serves, instead of by each part that uses it.

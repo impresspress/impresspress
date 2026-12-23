@@ -185,8 +185,8 @@ enum Creds {
 /// the issuer from `crypto::expected_issuer`, so this service applies exactly
 /// the deployment's own token policy — the same two values `pipeline.rs`
 /// passes to `extract_auth_meta`. Without a usable secret no token can be
-/// checked: the answer is `AuthError::Backend` with the `Internal` error that
-/// names the key. `ctx` is the frame of the call being
+/// checked: the log says what is wrong with it, and the caller gets
+/// [`backend_error`]'s general answer. `ctx` is the frame of the call being
 /// served, so `config_get` reads the caller's per-call config layer over the
 /// runtime's config: a flow step whose `config` sets the JWT secret key
 /// changes the secret this check verifies against. Flow config is
@@ -195,7 +195,8 @@ async fn extract_creds(ctx: &dyn Context, msg: &Message) -> Result<Creds, AuthEr
     let Some(bearer) = presented_token(msg) else {
         return Err(AuthError::Unauthorized);
     };
-    let secret = JwtSecret::from_ctx(ctx).map_err(AuthError::Backend)?;
+    let secret =
+        JwtSecret::from_ctx(ctx).map_err(|e| backend_error(e, "auth: read the token secret"))?;
     let expected_iss = crate::crypto::expected_issuer(ctx)
         .await
         .map_err(|e| backend_error(e, "auth: read the token issuer"))?;
@@ -1129,6 +1130,48 @@ mod tests {
             !body.contains("simulated database outage"),
             "the fault's own text must not reach the body: {body}"
         );
+    }
+
+    /// Without a usable token secret no token can be checked. The caller route
+    /// answers a 500 that says no more than any other fault's, and the log says
+    /// what is wrong with the secret, once.
+    #[tokio::test]
+    async fn an_unusable_token_secret_is_logged_and_reaches_the_caller_route_as_500() {
+        use crate::{blocks::auth::JWT_SECRET_KEY, test_support::CapturedEvents};
+
+        for configured in [None, Some("0123456789")] {
+            let mut ctx = with_admin_as_auth().await;
+            match configured {
+                None => ctx.unset_config(JWT_SECRET_KEY),
+                Some(value) => ctx.set_config(JWT_SECRET_KEY, value),
+            }
+            let ctx = refused_under_auth(ctx);
+
+            let captured = CapturedEvents::install();
+            let (status, body) = require_user_response(&ctx, &bearer_msg("any token")).await;
+            let events = captured.events();
+            drop(captured);
+
+            assert_eq!(status, 500, "{configured:?}: {body}");
+            let json: serde_json::Value = serde_json::from_str(&body).expect("a JSON error body");
+            assert_eq!(
+                json["message"],
+                serde_json::json!("Authentication is unavailable"),
+                "{configured:?}: {body}"
+            );
+            let said: Vec<_> = events
+                .iter()
+                .filter(|event| event.level == tracing::Level::ERROR)
+                .filter_map(|event| event.fields.get("error"))
+                .filter(|error| error.contains(JWT_SECRET_KEY))
+                .collect();
+            assert_eq!(said.len(), 1, "{configured:?}: {events:?}");
+            assert!(
+                said[0].contains("need at least 32"),
+                "{configured:?}: {}",
+                said[0]
+            );
+        }
     }
 
     /// A request that is cancelled or runs out of time while its credential

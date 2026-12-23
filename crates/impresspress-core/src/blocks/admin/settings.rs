@@ -1592,6 +1592,89 @@ mod tests {
         assert_eq!(status, 200, "an in-range lifetime is accepted");
     }
 
+    /// Every request that stores a variable takes a token secret the next
+    /// start can use, and no shorter one. 31 bytes answer a 400 that names the
+    /// key and the shortest length but not the value, and leave the table as
+    /// it was; 32 bytes are stored.
+    ///
+    /// Through the admin block's own dispatch: the JSON API's create and
+    /// update, then the create and edit forms of the Variables page.
+    #[tokio::test]
+    async fn every_variable_writer_takes_a_token_secret_of_32_bytes_and_no_shorter_one() {
+        use wafer_block::http_codec::collect_http_response;
+
+        use crate::{
+            blocks::{
+                admin::{AdminBlock, ADMIN_BLOCK_ID},
+                auth::JWT_SECRET_KEY,
+            },
+            test_support::admin_msg,
+        };
+
+        const STORED: &str = "the secret this deployment runs with";
+        const SHORT: &str = "0123456789abcdef0123456789abcde";
+        const ENOUGH: &str = "0123456789abcdef0123456789abcdef";
+        assert_eq!((SHORT.len(), ENOUGH.len()), (31, 32));
+
+        let json_api = "/b/admin/api/settings";
+        let forms = "/b/admin/variables";
+        type Body = fn(&str) -> String;
+        let writers: [(&str, String, Body); 4] = [
+            ("create", json_api.to_string(), |value| {
+                serde_json::json!({ "key": JWT_SECRET_KEY, "value": value }).to_string()
+            }),
+            ("update", format!("{json_api}/{JWT_SECRET_KEY}"), |value| {
+                serde_json::json!({ "value": value }).to_string()
+            }),
+            ("create", forms.to_string(), |value| {
+                format!("key={JWT_SECRET_KEY}&value={value}")
+            }),
+            ("update", format!("{forms}/{JWT_SECRET_KEY}"), |value| {
+                format!("value={value}")
+            }),
+        ];
+        for (action, path, body) in writers {
+            let ctx = TestContext::with_admin().await.running_as(ADMIN_BLOCK_ID);
+            let before = (action == "update").then(|| STORED.to_string());
+            if let Some(stored) = &before {
+                seed_var(&ctx, JWT_SECRET_KEY, stored, true).await;
+            }
+            let send = |value: &str| {
+                let input = InputStream::from_bytes(body(value).into_bytes());
+                let msg = admin_msg(action, &path);
+                let ctx = &ctx;
+                async move {
+                    let block = AdminBlock::new();
+                    let out = wafer_run::Block::handle(&block, ctx, msg, input).await;
+                    let answer = collect_http_response(out).await;
+                    let text = String::from_utf8(answer.body).expect("UTF-8 body");
+                    (answer.status, text)
+                }
+            };
+
+            let (status, text) = send(SHORT).await;
+            assert_eq!(status, 400, "{action} {path}: {text}");
+            assert!(
+                text.contains(JWT_SECRET_KEY) && text.contains("at least 32 bytes"),
+                "{action} {path}: {text}"
+            );
+            assert!(!text.contains(SHORT), "{action} {path}: {text}");
+            assert_eq!(
+                stored_value(&ctx, JWT_SECRET_KEY).await,
+                before,
+                "{action} {path}: a refused value changes nothing"
+            );
+
+            let (status, text) = send(ENOUGH).await;
+            assert_eq!(status, 200, "{action} {path}: {text}");
+            assert_eq!(
+                stored_value(&ctx, JWT_SECRET_KEY).await.as_deref(),
+                Some(ENOUGH),
+                "{action} {path}"
+            );
+        }
+    }
+
     /// The remedy the refusal names has to exist: a `PATCH` that leaves `value`
     /// out changes only the fields it carries.
     ///

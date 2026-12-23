@@ -10,6 +10,7 @@ use std::{
 use impresspress_core::{
     builder::{self, BootHooks},
     crypto::JwtSecret,
+    platform_state::variables,
 };
 use wafer_core::interfaces::{config::service::ConfigService, database::service::DatabaseService};
 
@@ -35,8 +36,9 @@ pub trait AppSeed {
 /// [`super::BrowserServices::boot`].
 ///
 /// After `init_block(admin)` has created the variables / block_settings
-/// tables, this runs the consumer's [`AppSeed`] (if any), auto-generates the
-/// declared secrets (the JWT secret among them), loads the variables back and
+/// tables, this runs the consumer's [`AppSeed`] (if any), replaces a stored
+/// token secret that is unusable, auto-generates the declared secrets (a
+/// missing token secret among them), loads the variables back and
 /// hash-gate-seeds the block settings (#222), then publishes the loaded state
 /// into the services the wafer already holds:
 ///  - `config_source` — the `SharedConfigSource` the runtime resolves every
@@ -73,11 +75,15 @@ impl BrowserBootHooks<'_> {
     /// secrets (incl. the auth JWT secret) and load the full set back — the
     /// core path every target runs, over `BrowserDatabaseService`. There are
     /// no process env vars in the browser, hence `&[]`.
+    ///
+    /// A stored token secret that is unusable is replaced in between. That is
+    /// this target's alone: on the others an operator corrects it.
     async fn seed_and_load_variables(&self) -> Result<HashMap<String, String>, String> {
         if let Some(seed) = self.app_seed {
             seed.seed(&self.db).await?;
         }
-        impresspress_core::platform_state::variables::seed_and_load(&self.db, &[]).await
+        variables::replace_unusable_jwt_secret(&self.db).await?;
+        variables::seed_and_load(&self.db, &[]).await
     }
 
     /// Load + hash-gate-seed block settings, the exact #222 gate Cloudflare
@@ -119,8 +125,9 @@ impl BootHooks for BrowserBootHooks<'_> {
             )
             .into(),
         );
-        // Seeding generated the secret if there was none. Without a usable one
-        // nobody could sign in, so the boot stops and its error names the key.
+        // Seeding left a usable secret, unless it could not generate or store
+        // one. Nobody could sign in then, so the boot stops and its error
+        // names the key.
         let jwt_secret = JwtSecret::from_config_value(
             vars.get(impresspress_core::blocks::auth::JWT_SECRET_KEY)
                 .map(String::as_str),

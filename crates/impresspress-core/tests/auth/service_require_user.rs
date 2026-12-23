@@ -457,10 +457,11 @@ async fn require_user_rejects_a_token_whose_family_has_ended() {
 }
 
 /// The service checks a token with the deployment's secret, and only with one
-/// of at least 32 bytes. Without it the answer is an `Internal` error that
-/// names the key, whichever token is presented.
+/// of at least 32 bytes. Without it the caller gets a general `Internal`
+/// error, whichever token is presented. What is wrong with the secret is for
+/// the log (`blocks::auth::service`'s own tests).
 #[tokio::test]
-async fn require_user_names_the_key_without_a_usable_jwt_secret() {
+async fn require_user_answers_a_general_error_without_a_usable_jwt_secret() {
     for configured in [None, Some("short")] {
         let mut ctx = auth_fixture(AUTH_BLOCK_ID).await;
         match configured {
@@ -480,10 +481,9 @@ async fn require_user_names_the_key_without_a_usable_jwt_secret() {
             panic!("{configured:?}: expected the configuration error, got {err:?}");
         };
         assert_eq!(err.code, ErrorCode::Internal, "{configured:?}: {err:?}");
-        assert!(
-            err.message.contains(JWT_SECRET_KEY),
-            "{configured:?}: {}",
-            err.message
+        assert_eq!(
+            err.message, "Authentication is unavailable",
+            "{configured:?}"
         );
     }
 }
