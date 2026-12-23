@@ -20,11 +20,13 @@ IMPRESSPRESS_LISTEN=127.0.0.1:8090 \
 ./target/debug/impresspress serve --target native
 ```
 
-Open <http://127.0.0.1:8090/b/auth/login> and sign in with `admin@example.com` and `admin123`. Local data is stored under `data/` by default.
+Open <http://127.0.0.1:8090/b/auth/login> and sign in with `admin@example.com` and `admin123`.
+
+The folder you start from is the project, and it can be new and empty: the server creates `data/` in it, with the database `data/impresspress.db` and the stored files in `data/storage/`. `IMPRESSPRESS_DB_PATH` and `IMPRESSPRESS_STORAGE_ROOT` put them somewhere else; a relative path starts at the project's folder. On Linux and macOS only the user the server runs as can open the database and the files it stores.
 
 The email and password are read only on the first start, while there are no accounts: they create the admin, and are ignored after that. Set the email without the password (or a `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN`) and that first start refuses to run.
 
-The same variables can live in a `.env` file in the directory you start from (or the file `IMPRESSPRESS_ENV_FILE` names); a variable already exported wins. `serve --port` replaces the port of `IMPRESSPRESS_LISTEN` and keeps its host.
+The same variables can live in a `.env` file in the directory you start from (or the file `IMPRESSPRESS_ENV_FILE` names); a variable already exported wins. An empty one (`IMPRESSPRESS_LISTEN=`) counts as not set and has its default, here `0.0.0.0:8090`. `serve --port` replaces the port of `IMPRESSPRESS_LISTEN` and keeps its host.
 
 Every start applies the database's pending block migrations before the server takes a request, and refuses to start if a block fails to initialize or if the `.env` file cannot be read or has a line it cannot parse (quote a value that contains spaces: `KEY="two words"`). Before 1.0 an upgrade may require wiping `data/`; a change to auth's migrations signs every user out.
 

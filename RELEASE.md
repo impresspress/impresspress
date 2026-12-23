@@ -53,7 +53,8 @@ site never sends it.
 - Set `IMPRESSPRESS_LISTEN` or `--port` to an address that is free, and let the
   service manager start a server that ended again (`Restart=on-failure` in a
   systemd unit, `--restart on-failure` with Docker).
-- `listen (host:port) is required` means that `IMPRESSPRESS_LISTEN` is empty.
+- An empty `IMPRESSPRESS_LISTEN` counts as not set: the address is the default
+  one, `0.0.0.0:8090`.
 - Let `Start` fail only when the block is of no use without what it did not get.
 - In code, `Wafer::run_start_lifecycle()` returns a `Result`: on an error call
   `shutdown()`, and do not go on to `bind_all()`. `listen` of
@@ -146,6 +147,54 @@ that sends a body with one of those three.
 
 **What to do.** Answer with a status from 200 to 599, and an answer that has a
 body with another one than 204, 205 or 304.
+
+### Native: an empty folder starts a server, and an empty setting has its default
+
+**What changes.** `impresspress serve` needs nothing in the folder it starts in:
+it creates `data/`, with the database and the storage folder in it. With that,
+how a native server reads its settings and keeps its database:
+
+- A setting that is there but empty (`IMPRESSPRESS_DB_PATH=` in a `.env` file)
+  counts as not set, so it has its default. Before, most of them ended the
+  start.
+- A setting whose value is not UTF-8 text ends the start with an error that
+  names the setting and does not show the value. What other programs keep in
+  the environment does not matter.
+- `IMPRESSPRESS_DB_PATH` is a plain path: one that starts with `file:` or `:` is
+  refused. A server never worked with a database in memory (`:memory:`).
+- A relative `IMPRESSPRESS_DB_PATH`, `IMPRESSPRESS_STORAGE_ROOT` or
+  `IMPRESSPRESS_MODEL_CACHE_DIR` starts at the project's folder, and so do their
+  defaults under `data/`. For `impresspress serve` that is the folder it is
+  started in: its data stays where it is.
+- On Linux and macOS the database, and the `-wal` and `-shm` files SQLite keeps
+  beside it, have mode `0600`: only the user the server runs as, and root, can
+  open them. The next start gives an existing database this mode. On Windows
+  they have the access rights of the folder they are in.
+
+**Why.** A first start works in any folder, and a setting means the same
+wherever it is read. The server decides who may read the data, so everyone
+reads it through the server.
+
+**Who has to act.** Whoever
+
+- has an app in Rust that gives `impresspress_server::run` another folder than
+  the one the app is started in,
+- writes `file:` before the path of the database,
+- has another program read the database file itself, such as a backup,
+- runs the server as another user than the one the database file belongs to,
+- or calls `InfraConfig::from_env`, `collect_app_env_vars`,
+  `ListenerEnv::from_vars` or `password_peppers_from_env`.
+
+**What to do.**
+
+- Move `data/` into the folder the app gives to `run`, or set absolute paths.
+- Leave `file:` out: `IMPRESSPRESS_DB_PATH=/srv/site/site.db`.
+- Run that program as the server's user or as root.
+- Give the files to the server's user: `chown <user> data/impresspress.db*`. A
+  start that may not change their mode ends with an error that names the file.
+- `InfraConfig::from_env` takes the project's folder. The other three return a
+  `Result`, and so does the reader that the last two take:
+  `impresspress_native::env_value` is the one for the process environment.
 
 ### Workers: the token secret is required
 

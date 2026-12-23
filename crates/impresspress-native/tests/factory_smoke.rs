@@ -47,7 +47,7 @@ fn logger_factory_returns_service() {
 
 #[test]
 fn infra_config_reads_defaults_when_env_unset() {
-    let _cfg = impresspress_native::InfraConfig::from_env();
+    let _cfg = impresspress_native::InfraConfig::from_env(std::path::Path::new("."));
 }
 
 // The env-filter logic is tested as a unit test against the pure

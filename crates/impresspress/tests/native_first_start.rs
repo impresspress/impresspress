@@ -15,7 +15,7 @@ use std::{
 
 use tokio::process::Child;
 
-/// How long a server may take to answer.
+/// How long a server may take to answer, or to end.
 const PATIENCE: Duration = Duration::from_secs(120);
 
 /// A port nothing listens on right now.
@@ -71,6 +71,25 @@ impl Project {
         let mut settings = settings.to_vec();
         settings.push(("IMPRESSPRESS_LISTEN", &listen));
         healthy(self.serve(&settings), port).await
+    }
+
+    /// Start a server with `settings`, which it refuses: what it prints before
+    /// it ends.
+    async fn refused(&self, settings: &[(&str, &OsStr)]) -> String {
+        let mut settings = settings.to_vec();
+        settings.push(("IMPRESSPRESS_LISTEN", OsStr::new("127.0.0.1:0")));
+        let ended = self.serve(&settings).stdout(Stdio::piped()).output();
+        let ended = tokio::time::timeout(PATIENCE, ended)
+            .await
+            .expect("the server started with a setting it must refuse")
+            .expect("run the server");
+        let printed = format!(
+            "{}{}",
+            String::from_utf8_lossy(&ended.stdout),
+            String::from_utf8_lossy(&ended.stderr)
+        );
+        assert_eq!(ended.status.code(), Some(1), "{printed}");
+        printed
     }
 }
 
@@ -149,4 +168,89 @@ async fn an_absolute_database_path_is_used_as_it_is() {
         .await;
     assert!(database.is_file());
     assert!(!project.path("data/impresspress.db").exists());
+}
+
+/// `NAME=` in an env file or a shell sets nothing: a server that is given
+/// every setting, and all of them empty, has the defaults.
+#[tokio::test]
+async fn an_empty_setting_is_unset() {
+    let project = Project::new();
+    let settings = [
+        "IMPRESSPRESS_ENV_FILE",
+        "IMPRESSPRESS_LOG_FORMAT",
+        "IMPRESSPRESS_REQUEST_LOG",
+        "IMPRESSPRESS_DB_TYPE",
+        "IMPRESSPRESS_DB_PATH",
+        "IMPRESSPRESS_DB_URL",
+        "IMPRESSPRESS_STORAGE_TYPE",
+        "IMPRESSPRESS_STORAGE_ROOT",
+        "IMPRESSPRESS_MODEL_CACHE_DIR",
+        "IMPRESSPRESS_TRUSTED_PROXIES",
+        "IMPRESSPRESS_HEADER_READ_TIMEOUT_SECS",
+        "IMPRESSPRESS_BODY_READ_TIMEOUT_SECS",
+        "IMPRESSPRESS_MAX_CONNECTIONS",
+        "IMPRESSPRESS_WRITE_TIMEOUT_SECS",
+        "IMPRESSPRESS_SHUTDOWN_GRACE_SECS",
+        "IMPRESSPRESS_PASSWORD_PEPPER_KEY",
+        "IMPRESSPRESS_PASSWORD_PEPPER_PREVIOUS_KEYS",
+        "IMPRESSPRESS_PASSWORD_PEPPER_REQUIRED",
+    ]
+    .map(|setting| (setting, OsStr::new("")));
+    let _server = project.started(&settings).await;
+    assert!(project.path("data/impresspress.db").is_file());
+    assert!(project.path("data/storage").is_dir());
+}
+
+/// The address too: an empty one is the default address, whose port `--port`
+/// replaces.
+#[tokio::test]
+async fn an_empty_listen_address_is_the_default_one() {
+    let project = Project::new();
+    let port = free_port();
+    let mut program = project.serve(&[("IMPRESSPRESS_LISTEN", OsStr::new(""))]);
+    program.args(["--port", &port.to_string()]);
+    healthy(program, port).await;
+}
+
+/// A value that is not text, with a part that is.
+#[cfg(unix)]
+fn not_text() -> &'static OsStr {
+    use std::os::unix::ffi::OsStrExt;
+
+    OsStr::from_bytes(b"\xff\xfehidden-part")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn another_programs_variable_does_not_matter() {
+    let project = Project::new();
+    let _server = project.started(&[("LEGACY_PASSWORD", not_text())]).await;
+}
+
+/// The server's own setting is named, and its value is not shown: it can be a
+/// secret. That holds for a setting of the server and for one of the site.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_setting_that_is_not_text_is_named() {
+    for key in [
+        "IMPRESSPRESS_PASSWORD_PEPPER_KEY",
+        "WAFER_RUN_SHARED__SITE_NAME",
+    ] {
+        let printed = Project::new().refused(&[(key, not_text())]).await;
+        assert!(printed.contains(key), "{printed}");
+        assert!(!printed.contains("hidden-part"), "{printed}");
+    }
+}
+
+/// Every connection of the server would have such a database to itself, so
+/// none would see what another wrote.
+#[tokio::test]
+async fn an_in_memory_database_is_refused() {
+    for path in [":memory:", "file:x?mode=memory"] {
+        let printed = Project::new()
+            .refused(&[("IMPRESSPRESS_DB_PATH", OsStr::new(path))])
+            .await;
+        assert!(printed.contains("IMPRESSPRESS_DB_PATH"), "{printed}");
+        assert!(printed.contains(path), "{printed}");
+    }
 }
