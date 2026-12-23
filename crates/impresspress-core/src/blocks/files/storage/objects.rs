@@ -987,17 +987,26 @@ mod integration_tests {
     }
 
     /// An object that already has such a key is still read and deleted through
-    /// the API, by the address the route table binds. Storage itself refuses a
-    /// path with an empty segment in it, so `a//b.txt` can only be a row whose
-    /// bytes are out of reach: it can be deleted.
+    /// the API. A request path has its empty segments merged, so the key's
+    /// slashes are escaped in the address. Storage itself refuses a path with an
+    /// empty segment in it, so `a//b.txt` can only be a row whose bytes are out
+    /// of reach: it can be deleted.
     #[tokio::test]
     async fn a_stored_object_with_a_nameless_key_is_read_and_deleted() {
         use crate::blocks::files::test_support::routed;
         let ctx = ctx_with_storage().await;
         seed_bucket(&ctx, "assets", "alice").await;
-        let request = |action, key: &str| {
+        let request = |method, key: &str| {
             let path = format!("/b/storage/api/buckets/assets/objects/{key}");
-            routed(auth_msg(action, &path, "alice"))
+            let mut msg = wafer_block::http_codec::build_http_message::<_, &str, &str>(
+                method,
+                &path,
+                "",
+                "",
+                [],
+            );
+            msg.set_meta("auth.user_id", "alice");
+            routed(msg)
         };
         // As the upload handler stored it: under the reservation's blob key.
         let quota = crate::blocks::files::quota::get_user_quota(&ctx, "alice")
@@ -1022,10 +1031,12 @@ mod integration_tests {
             .expect("record the object");
         seed_object_row(&ctx, "assets", "a//b.txt", "alice", 3).await;
 
-        let read = handle_get_object(&ctx, &request("retrieve", "nested/")).await;
-        assert_eq!(download_body(read).await, b"OLD");
-        for key in ["nested/", "a//b.txt"] {
-            let out = handle_delete_object(&ctx, &request("delete", key)).await;
+        for address in ["nested/", "nested%2F"] {
+            let read = handle_get_object(&ctx, &request("GET", address)).await;
+            assert_eq!(download_body(read).await, b"OLD", "{address}");
+        }
+        for address in ["nested%2F", "a%2F%2Fb.txt"] {
+            let out = handle_delete_object(&ctx, &request("DELETE", address)).await;
             assert_eq!(output_json(out).await["deleted"], serde_json::json!(true));
         }
         let rows = repo::objects::list_all(&ctx).await.expect("rows");
@@ -3299,12 +3310,11 @@ mod integration_tests {
         assert_eq!(notes["total_count"], serde_json::json!(3));
     }
 
-    /// **Fails on the pre-fix tree.** The listing's `prefix` is a literal,
-    /// case-sensitive key prefix on every backend: object keys are
-    /// case-sensitive (`a/B.txt` and `a/b.txt` are different objects), and
-    /// `%`, `_`, `*`, `?` and `[` match only themselves. It used to be a
-    /// LIKE, which ignores ASCII case on SQLite and D1. PostgreSQL runs the
-    /// same operator through wafer-run's shared conformance suite.
+    /// The listing's `prefix` is a literal, case-sensitive key prefix on every
+    /// backend: object keys are case-sensitive (`a/B.txt` and `a/b.txt` are
+    /// different objects), and `%`, `_`, `*`, `?` and `[` match only
+    /// themselves. PostgreSQL runs the same operator through wafer-run's
+    /// shared conformance suite.
     #[tokio::test]
     async fn the_object_listing_prefix_is_literal_and_case_sensitive() {
         let ctx = ctx_with_storage().await;

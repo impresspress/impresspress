@@ -19,9 +19,10 @@ use worker::{FixedLengthStream, Headers, Request, Response, ResponseBuilder, Res
 
 /// Convert a Cloudflare Worker Request into a WAFER `(Message, InputStream)`.
 ///
-/// The path is passed through exactly as received. Nothing rewrites it: the
-/// `/api` prefix this adapter used to strip was never honoured by the
-/// site-main flow's router (which matches `/b/**`, `/health`, `/openapi.json`,
+/// The path is passed on as received, for the codec to write into the message
+/// in its one spelling. No part of it is stripped: the `/api` prefix this
+/// adapter used to strip was never honoured by the site-main flow's router
+/// (which matches `/b/**`, `/health`, `/openapi.json`,
 /// `/.well-known/agent.json`, `/` and falls the rest through to
 /// `wafer-run/web`), so stripping here quietly re-pointed paths only this
 /// transport could serve.
@@ -350,14 +351,14 @@ mod request_tests {
     /// fallback was re-pointed at the API on this transport alone — and
     /// `/apiary` lost its first four bytes, becoming `ary`.
     #[wasm_bindgen_test]
-    async fn the_path_reaches_the_message_exactly_as_sent() {
+    async fn no_part_of_the_path_is_stripped() {
         for path in ["/api/b/storage", "/api/api/x", "/apiary/hives", "/api"] {
             let req = post_with_body(&format!("https://example.test{path}"), 0);
             let (msg, _) = convert(&req).await;
             assert_eq!(
                 msg.get_meta(META_REQ_RESOURCE),
                 path,
-                "the adapter must not rewrite paths",
+                "the adapter must not strip a prefix",
             );
         }
     }
@@ -437,6 +438,27 @@ mod response_tests {
         let body: serde_json::Value =
             serde_json::from_str(&resp.text().await.expect("read body")).expect("a JSON body");
         assert_eq!(body["error"], "Internal");
+    }
+
+    /// A status outside 200 to 599, which no `Response` can be built with, is
+    /// answered with the codec's 500.
+    #[wasm_bindgen_test]
+    async fn a_status_no_response_can_have_is_a_500() {
+        for status in ["150", "700"] {
+            let stream = OutputStream::respond_with_meta(
+                b"not sent".to_vec(),
+                vec![MetaEntry {
+                    key: "resp.status".to_string(),
+                    value: status.to_string(),
+                }],
+            );
+
+            let resp = output_to_response(stream)
+                .await
+                .unwrap_or_else(|e| panic!("answer a status of {status}: {e:?}"));
+
+            assert_eq!(resp.status_code(), 500, "for a status of {status}");
+        }
     }
 
     /// A streamed body is aborted, not ended, when it fails part-way: by

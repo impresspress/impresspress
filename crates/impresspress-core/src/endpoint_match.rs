@@ -15,22 +15,25 @@
 //!
 //! ## Percent-encoding
 //!
-//! Every adapter hands this module the path **as it appeared on the wire**,
-//! still percent-encoded: axum's `Uri::path`, `url::Url::path` on Cloudflare,
-//! and `Url.pathname` in the Service Worker all preserve the escapes. That is
-//! what makes an id containing `/` addressable at all — `%2F` is one segment
-//! to the matcher, whereas a decoded `/` would split the route.
+//! A request path arrives percent-encoded and in one spelling, whichever way
+//! the client wrote it: every adapter builds its message with
+//! `wafer_block::http_codec::build_http_message`, which puts the path through
+//! `canonical_path`. The escapes that are left are what make an id containing
+//! `/` addressable at all — `%2F` is one segment to the matcher, whereas a
+//! decoded `/` would split the route.
 //!
-//! Matching therefore happens on the encoded path (templates are literal ASCII
-//! and need no decoding), and [`dispatch`] decodes each bound variable before
-//! it lands in `req.param.*`, so a handler reads the value the caller encoded
-//! rather than the escape sequence. Without that decode the encoding a page
-//! must apply when it builds a URL has no inverse, and the round trip silently
-//! misses the record it names.
+//! Matching therefore happens on the encoded path, and a template, which its
+//! author may write in any spelling (`/b/x/my files` or `/b/x/my%20files`), is
+//! taken in the path's (`canonical_template`). [`dispatch`] decodes each bound
+//! variable before it lands in `req.param.*`, so a handler reads the value the
+//! caller encoded rather than the escape sequence. Without that decode the
+//! encoding a page must apply when it builds a URL has no inverse, and the
+//! round trip silently misses the record it names.
 //!
 //! ## Template syntax
 //!
-//! - A literal segment matches itself exactly.
+//! - A literal segment matches itself exactly. There is no wildcard: `*` is a
+//!   character like any other.
 //! - `{name}` matches exactly one path segment and binds it to `req.param.name`.
 //! - `{name...}` (trailing, "rest") matches one or more remaining segments
 //!   (joined by `/`) and binds the whole remainder to `req.param.name`.
@@ -55,6 +58,9 @@
 //! needs to be shared with another wafer-run consumer it should be proposed as
 //! a fresh `wafer_block` module rather than resurrecting the old `Router`.
 
+use std::borrow::Cow;
+
+use wafer_block::canonical_pattern;
 use wafer_run::{AuthLevel, BlockEndpoint, HttpMethod, Message};
 
 /// Map an [`HttpMethod`] to the canonical wire action string impresspress routes on
@@ -68,6 +74,30 @@ pub fn action_for_method(method: HttpMethod) -> &'static str {
         HttpMethod::Patch => "update",
         HttpMethod::Delete => "delete",
     }
+}
+
+/// `template` in the one spelling request paths have
+/// ([`wafer_block::canonical_pattern`]), so that the two compare as text. A
+/// `/**` at the end is the wildcard of a pattern; a template has none, so
+/// there it is text.
+///
+/// Nearly every template is written that way. The router goes through all of
+/// a block's for one request, and the request log through all of a site's, so
+/// one that holds nothing that could change is taken as it is.
+pub(crate) fn canonical_template(template: &str) -> Cow<'_, str> {
+    let plain = |segment: &str| {
+        (segment.starts_with('{') && segment.ends_with('}'))
+            || segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    };
+    if !template.contains("//") && template.split('/').all(plain) {
+        return Cow::Borrowed(template);
+    }
+    Cow::Owned(match template.strip_suffix("/**") {
+        Some(folder) => canonical_pattern(&format!("{folder}/%2A%2A")),
+        None => canonical_pattern(template),
+    })
 }
 
 /// Match `path` against `template`, returning the bound `{name}` path variables
@@ -84,6 +114,7 @@ pub fn action_for_method(method: HttpMethod) -> &'static str {
 /// that hand a variable to a handler percent-decode it first; [`dispatch`]
 /// does that for every route it binds.
 pub fn match_template<'p>(template: &str, path: &'p str) -> Option<Vec<(String, &'p str)>> {
+    let template = canonical_template(template);
     let t_segs: Vec<&str> = template.split('/').collect();
     let p_segs: Vec<&str> = path.split('/').collect();
     let mut params: Vec<(String, &'p str)> = Vec::new();
@@ -209,7 +240,7 @@ pub fn response_schema_of<T: schemars::JsonSchema>() -> serde_json::Value {
 pub struct EndpointRoute<H> {
     /// HTTP method this route answers (mapped to a wire action internally).
     pub method: HttpMethod,
-    /// Path template (`/b/x/{id}`, `/b/x/{rest...}`, …) as it appears on the wire.
+    /// Path template (`/b/x/{id}`, `/b/x/{rest...}`, …); see the module docs.
     pub template: &'static str,
     /// Block-defined handler discriminator returned to `handle()`.
     pub handler: H,
@@ -673,6 +704,70 @@ mod tests {
     fn trailing_slash_significant() {
         assert!(match_template("/b/x/", "/b/x").is_none());
         assert!(match_template("/b/x/", "/b/x/").is_some());
+    }
+
+    /// A template's author may write it with or without escapes, in either
+    /// case of hex digit, and with an empty or a dot segment. A request path
+    /// has one spelling, and the template is taken in that one.
+    #[test]
+    fn a_template_matches_in_any_spelling() {
+        for template in [
+            "/b/x/my files/{id}",
+            "/b/x/my%20files/{id}",
+            "/b/x/%6dy%20files/{id}",
+            "/b/x//my files/{id}",
+            "/b/./x/y/../my%20files/{id}",
+            "/b/x/y/%2e%2E/my%20files/{id}",
+        ] {
+            let m = match_template(template, "/b/x/my%20files/7")
+                .unwrap_or_else(|| panic!("{template} matches"));
+            assert_eq!(names(&m), vec![("id".to_string(), "7".to_string())]);
+            // One more level of escaping is another name.
+            assert!(match_template(template, "/b/x/my%2520files/7").is_none());
+        }
+        for (template, path) in [
+            ("/b/x/%40me", "/b/x/@me"),
+            ("/b/x/caf%c3%a9", "/b/x/caf%C3%A9"),
+            ("/b/x/100%", "/b/x/100%25"),
+            ("/b/x/*", "/b/x/%2A"),
+            ("/b/x/a%2fb", "/b/x/a%2Fb"),
+            ("/b/x/v{n}", "/b/x/v%7Bn%7D"),
+            ("/b/x//", "/b/x/"),
+        ] {
+            assert_eq!(match_template(template, path), Some(vec![]), "{template}");
+        }
+        assert_eq!(
+            match_template("/b/x//{rest...}/", "/b/x/a%2Fb/c/"),
+            Some(vec![("rest".to_string(), "a%2Fb/c")])
+        );
+        // An escaped `/` belongs to its segment, on either side.
+        assert!(match_template("/b/x/a/b", "/b/x/a%2Fb").is_none());
+        assert!(match_template("/b/x/a%2Fb", "/b/x/a/b").is_none());
+        // A placeholder is braces around a whole segment, not their escapes.
+        assert!(match_template("/b/x/%7Bid%7D", "/b/x/7").is_none());
+    }
+
+    /// A `/**` at the end of a route pattern is a wildcard. A template has
+    /// none: there it is a segment like any other, after a placeholder too.
+    #[test]
+    fn a_template_that_ends_in_two_stars_is_that_text() {
+        use wafer_run::BlockEndpoint;
+        for (template, sent, params) in [
+            ("/b/x/**", "/b/x/**", vec![]),
+            ("/b/x/a/**", "/b/x/a/**", vec![]),
+            ("/b/x/{id}/**", "/b/x/7/**", vec![("id".to_string(), "7")]),
+        ] {
+            let path = wafer_block::http_codec::canonical_path(sent);
+            assert_eq!(match_template(template, &path), Some(params), "{template}");
+            let endpoints = [BlockEndpoint::get(template).auth(AuthLevel::Admin)];
+            assert_eq!(
+                endpoint_auth(&endpoints, "retrieve", &path),
+                Some(AuthLevel::Admin),
+                "{template}"
+            );
+        }
+        assert!(match_template("/b/x/{id}/**", "/b/x/7/a").is_none());
+        assert!(match_template("/b/x/{id}/**", "/b/x/7").is_none());
     }
 
     #[test]

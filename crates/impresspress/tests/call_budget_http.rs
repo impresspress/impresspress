@@ -162,7 +162,10 @@ async fn a_signup_with_no_call_left_is_a_429_that_writes_nothing() {
     .await
     .expect("seal");
     assert!(report.ok, "boot must succeed: {report:?}");
-    wafer.run_start_lifecycle().await;
+    wafer
+        .run_start_lifecycle()
+        .await
+        .expect("every block starts");
     let wafer = wafer.bind_all();
 
     let rows = || async {

@@ -132,8 +132,7 @@ pub struct AdminUserListQuery {
     #[serde(default = "default_user_page_size")]
     pub page_size: u32,
     // `users::list_active_page` filters `email` OR `id` with
-    // `FilterOp::ContainsIgnoreCase` (wafer-sql-utils renders
-    // `LOWER(col) LIKE LOWER(?) ESCAPE '\'` with the text LIKE-escaped).
+    // `FilterOp::ContainsIgnoreCase`, which searches for the text as it is.
     /// Substring filter: keeps the accounts whose email address or user id
     /// contains this text, ignoring the case of ASCII letters. Characters are
     /// literal: `%`, `_` and `\` match only themselves.
@@ -435,8 +434,7 @@ pub struct AdminAuditLogListQuery {
     /// Exact-match filter on the action name.
     pub action: Option<String>,
     // `logs::handle_list` filters `resource` with
-    // `FilterOp::ContainsIgnoreCase` (wafer-sql-utils renders
-    // `LOWER(col) LIKE LOWER(?) ESCAPE '\'` with the text LIKE-escaped).
+    // `FilterOp::ContainsIgnoreCase`, which searches for the text as it is.
     /// Substring filter: keeps the entries whose affected resource contains
     /// this text, ignoring the case of ASCII letters. Characters are literal:
     /// `%`, `_` and `\` match only themselves.

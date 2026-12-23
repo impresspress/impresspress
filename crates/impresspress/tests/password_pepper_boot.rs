@@ -145,7 +145,10 @@ async fn start(
     .await
     .expect("seal");
     assert!(report.ok, "boot must succeed: {report:?}");
-    wafer.run_start_lifecycle().await;
+    wafer
+        .run_start_lifecycle()
+        .await
+        .expect("every block starts");
     (wafer.bind_all(), database)
 }
 
