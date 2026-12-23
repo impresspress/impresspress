@@ -44,6 +44,7 @@ for (const scenario of selected) {
     candidate,
     stateRoot,
     vars: scenario.vars,
+    outbound: scenario.outbound,
   });
   const started = Date.now();
   try {

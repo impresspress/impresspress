@@ -246,9 +246,10 @@ fn wait_tick_ms(tick: u32) -> u64 {
 
 pub(crate) struct ReadyRuntime {
     pub wafer: wafer_run::Wafer,
-    // Deliberately no D1/KV/R2/network/config handles here. The Wafer's six
-    // service blocks contain stateless request-scoped proxies; concrete
-    // services are selected by `request_services::scope` for each dispatch.
+    // Deliberately no D1/KV/R2/config handles here. The Wafer's service blocks
+    // contain stateless request-scoped proxies (the network block a service
+    // without any handle); concrete services are selected by
+    // `request_services::scope` for each dispatch.
     /// The runtime's read of the `variables` table — data and memo, no
     /// handle. Every warm request's config source reads through it
     /// (`runtime_build::warm_request_services`), as the runtime's config block

@@ -51,17 +51,17 @@
 // concrete type built as `Arc` purely to coerce into one. `Rc` is not an
 // option there: `Rc<T> as Arc<dyn Trait>` does not compile (checked, E0605).
 //
-// The VALUE TYPE is not always the API's. Of the eleven sites only three are
-// production wiring (`runtime_build` x2, `services` x1); the other eight sit
-// in `#[cfg(test)]`. Seven of those eight build a double this crate defines —
-// `RecordingDb`, `RecordingKv`, `CountingDb`, `MockKv`, `ProbeMockKv` — and
-// the eighth wraps the production `KvCachedD1DatabaseService` in a fixture.
-// Their `Arc` is forced all the same, by the same coercion: a test double has
-// to satisfy the very `Arc<dyn DatabaseService>` / `Arc<dyn KvBackend>`
-// parameter the production path passes.
+// The VALUE TYPE is not always the API's. Production wiring builds four of
+// them: the database, crypto and network service (`services`), and the
+// variables snapshot (`runtime_build`), which impresspress-core takes as an
+// `Arc` itself. Every other site sits in `#[cfg(test)]` and builds a double
+// (`RecordingDb`, `MockKv`, …) or one of those four in a fixture. Their `Arc`
+// is forced all the same, by the same coercion: a test double has to satisfy
+// the very `Arc<dyn DatabaseService>` / `Arc<dyn KvBackend>` parameter the
+// production path passes.
 //
-// On a single-threaded target none of the eleven is making a cross-thread
-// claim to be wrong about.
+// On a single-threaded target none of them is making a cross-thread claim to
+// be wrong about.
 //
 // Scoped to wasm32 even though this crate is wasm-only, because that is the
 // actual precondition: were it ever built for a native target, the same bounds
@@ -1145,12 +1145,12 @@ type BoxedTask = std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>;
 ///
 /// Work the handlers deferred ([`impresspress_core::deferred`]) is handed to
 /// `defer` — `ctx.wait_until` — each task wrapped in this request's service
-/// scope: the bindings its database, crypto and network calls reach are
-/// request-scoped here, and outside a scope they are refused. It is handed
-/// over whether or not the dispatch succeeded, so a failed conversion does
-/// not drop a mail a handler already queued. A task another interleaved
-/// request queued may be drained here instead; it then runs on this
-/// request's bindings, which are the same deployment's.
+/// scope: the bindings its database and crypto calls reach are request-scoped
+/// here, and outside a scope they are refused. It is handed over whether or
+/// not the dispatch succeeded, so a failed conversion does not drop a mail a
+/// handler already queued. A task another interleaved request queued may be
+/// drained here instead; it then runs on this request's bindings, which are
+/// the same deployment's.
 async fn dispatch(
     wafer: &wafer_run::Wafer,
     req: worker::Request,

@@ -161,9 +161,10 @@ function moduleRule(rule) {
 
 /**
  * The fixture Worker's Miniflare options for the generated wrangler config at
- * `configPath`, as `versionId`, with `vars` added.
+ * `configPath`, as `versionId`, with `vars` added. `outbound` answers what the
+ * Worker fetches; without one, a fetch goes to the network.
  */
-function miniflareWorker(configPath, versionId, vars) {
+function miniflareWorker(configPath, versionId, vars, outbound) {
   const config = parseToml(readFileSync(configPath, "utf8"));
   const unknown = Object.keys(config).filter((k) => !HANDLED_KEYS.has(k) && !IGNORED_KEYS.has(k));
   if (unknown.length > 0) {
@@ -207,6 +208,7 @@ function miniflareWorker(configPath, versionId, vars) {
       r2Buckets: Object.fromEntries(
         (config.r2_buckets ?? []).map((b) => [b.binding, b.bucket_name]),
       ),
+      outboundService: outbound,
     },
     databaseId: d1[0].database_id,
     kvNamespaceId: kv[0].id,
@@ -253,12 +255,13 @@ export class Answer {
  * `stateRoot/<name>`), deployed through the candidate and the final version.
  */
 export class Deployment {
-  constructor({ name, shape, candidate, stateRoot, vars = {} }) {
+  constructor({ name, shape, candidate, stateRoot, vars = {}, outbound }) {
     this.name = name;
     this.shape = shape;
     this.candidate = candidate;
     this.dir = join(stateRoot, name);
     this.vars = { ...harnessVars(shape), ...vars };
+    this.outbound = outbound;
     this.logs = [];
     this.mf = null;
     this.stage = null;
@@ -287,6 +290,7 @@ export class Deployment {
       this.configFor(stage),
       VERSION_IDS[stage],
       { ...this.vars, ...vars },
+      this.outbound,
     );
     this.stage = stage;
     this.startVars = vars;
