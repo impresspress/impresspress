@@ -194,10 +194,10 @@ pub const RESET_TOKEN_COLUMNS: &str = "017_reset_token_columns";
 ///   D1 does not say which statement failed, so there the operator reads the
 ///   message rather than a statement. `IF EXISTS` would record 018 as `ran`
 ///   over a schema the ledger does not describe.
-/// - **005 and 010 stay as shipped.** A shipped file is immutable: the ledger
-///   pins each file's content hash, so 005 still creates the table and 010
-///   still adds its `id`, `created_at` and `updated_at` columns before 018
-///   drops it on a fresh install.
+/// - **005 and 010 stay as shipped.** The ledger pins each file's content
+///   hash, so 005 still creates the table and 010 still adds its `id`,
+///   `created_at` and `updated_at` columns before 018 drops it on a fresh
+///   install.
 /// - **The `suppers_ai__auth__jwt_blocklist` residue** on databases that
 ///   crossed from a state before the `wafer_run__` rename is not 018's
 ///   concern: no supported state's migrations create it, and the crossing

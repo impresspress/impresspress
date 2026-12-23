@@ -19,6 +19,23 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Cloudflare: an update goes through with API keys and shared files
+
+**What changes.** Auth's migration `015_api_key_expiry_canonical` and files'
+`006_share_object_id` run on Cloudflare D1 whatever the database holds. Until
+now an update stopped at 015 when an API key had an expiry, and at 006 when a
+file was shared. This version goes on from there. Both do the same to every row
+as before, in statements that D1 takes.
+
+**Who has to act.** Nobody. A database that already ran them, on any target,
+keeps them as they are and runs neither again.
+
+**Rollback.** An earlier build refuses a database in which this version ran one
+of the two ("was applied with content hash …"): a native server does not start,
+a Cloudflare deploy through `impresspress deploy` stops, a browser bundle stops
+without erasing. `wrangler rollback`, or promoting an older version, serves,
+because the request path never plans migrations.
+
 ### Native: a server that cannot open its port ends with the reason; wafer-run #507
 
 **What changes.** A native server opens its port as the last step of its start.
@@ -1847,12 +1864,13 @@ moment they can change.
 
 **Never edit a shipped migration's statements.** A build whose copy of an
 applied file has a different hash refuses, naming the block, the file and
-both hashes. Put the change in a new file. `migration-content-hashes.txt` in
-`impresspress-core` records every shipped file's hash, and a test fails at
-PR time when one moves. Comment lines are not hashed, but a database from
-before this release is matched by the hash of its files' whole text, so a
-comment edit needs the history table regenerated (below) and its diff
-reviewed.
+both hashes. Put the change in a new file. Only a file that a supported
+database cannot run changes itself, as `migration_helper::earlier_texts` in
+`impresspress-core` says. That crate's `migration-content-hashes.txt` records
+every shipped file's hash, and a test fails at PR time when one moves. Comment
+lines are not hashed, but a database from before this release is matched by the
+hash of its files' whole text, so a comment edit needs the history table
+regenerated (below) and its diff reviewed.
 
 **Upgrading a database from before this release.** Each block's first
 migrating run after the upgrade decides from what the block recorded:
