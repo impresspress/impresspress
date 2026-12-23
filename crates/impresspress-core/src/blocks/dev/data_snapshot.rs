@@ -174,8 +174,11 @@ pub enum Mode {
     /// Delete every row in the destination table, then insert the exported
     /// rows, in the import's one transaction. Reserved for the tables whose *set* must match the
     /// snapshot exactly: a fresh instance's own bootstrap admin (and its
-    /// role assignment, and its local credentials) must be gone once someone
-    /// else's account is imported, not merged alongside it.
+    /// role assignment, and its local credentials) is gone once a snapshot
+    /// brings an administrator, not merged alongside it. A snapshot that
+    /// brings accounts and no administrator removes it too, and the next
+    /// `Init` makes it again, as on every site that has none
+    /// (`auth::bootstrap`).
     Replace,
     /// The table's rows are a SET owned by a row of another table — an
     /// offer's variables, an offer's priced components — and every writer of
