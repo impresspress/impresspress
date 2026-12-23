@@ -28,6 +28,28 @@
 //! with, once for the other five — rather than six times, and no caller is
 //! told its write landed before it did.
 //!
+//! # One order, and one way back
+//!
+//! An activation changes things that cannot change together: the runtime, the
+//! published folder, the workspace (a rollback replaces its site) and the
+//! ledger with its journal. `Run` changes them in one order. It checks the
+//! content, rebuilds the runtime if the block set is new, journals that the
+//! generation is being published and makes that durable
+//! ([`super::control::RuntimeControl::persist`]), writes the site's files,
+//! gives a rollback's site to the workspace, and commits. Whatever stops it
+//! on the way, something finishes the job:
+//!
+//! * A step that **fails** ends in `Run::abandon`, the only way out before
+//!   the commit. It puts back what had changed, marks the generation `Failed`
+//!   and leaves the journal at rest.
+//! * A **process that ends** leaves things as they were at that moment. No
+//!   site file is written before the journal is durable, so the next start
+//!   reads there which generation was being published, and finishes it
+//!   ([`converge_on_boot`]).
+//!
+//! The commit is one write ([`repo::commit_activation`]), and nothing that
+//! follows it fails the activation: the generation is live.
+//!
 //! # Why it lives on `DevShared`
 //!
 //! The browser runtime is rebuilt (and the dev block re-instantiated) by the
@@ -104,14 +126,13 @@ pub struct ProgressStep {
     pub detail: String,
 }
 
-/// Why an activation did not happen — or, for `Self::RollbackNotAdopted`
-/// (`block-dev`), why one that did happen did not finish.
+/// Why an activation did not happen.
 ///
-/// Four kinds, because they mean four different things to the caller: the
+/// Three kinds, because they mean three different things to the caller: the
 /// request described a state that cannot be built (fix the request), the host
-/// could not build it (retry or roll back), persistence failed (retry), or a
-/// rollback went live and left the workspace behind (retry the rollback). A
-/// build without `block-dev` has no rollback, so it has the first three.
+/// could not build it (retry or roll back), or persistence failed (retry).
+/// Whichever it is, what was live before is live again; where something could
+/// not be put back, the message says so after the failure itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivationError {
     /// The manifest referenced content that is not stored. Reported as `422`:
@@ -120,20 +141,9 @@ pub enum ActivationError {
     /// [`super::control::RuntimeControl`] refused to build or swap the
     /// runtime. `500`.
     Runtime(String),
-    /// The ledger, the journal or the object store failed. `500`.
+    /// The ledger, the journal, the workspace or the object store failed.
+    /// `500`.
     Storage(String),
-    /// A rollback committed — the generation carrying the target's contents
-    /// is live and journalled — and replacing the workspace's `site/` half
-    /// with the target's then failed. `500`, because the request did not
-    /// finish; but the message says the rollback is live, because telling
-    /// the caller it failed would send them after a rollback that happened.
-    #[cfg(feature = "block-dev")]
-    RollbackNotAdopted {
-        /// The generation that went live.
-        generation_id: String,
-        /// Why the workspace could not be updated.
-        message: String,
-    },
 }
 
 impl ActivationError {
@@ -142,8 +152,18 @@ impl ActivationError {
         match self {
             Self::Validation(_) => 422,
             Self::Runtime(_) | Self::Storage(_) => 500,
-            #[cfg(feature = "block-dev")]
-            Self::RollbackNotAdopted { .. } => 500,
+        }
+    }
+
+    /// Add `note` to what this error says. The kind, and with it the status,
+    /// stays that of the failure it started as.
+    fn add(&mut self, note: String) {
+        match self {
+            Self::Validation(reasons) => reasons.push(note),
+            Self::Runtime(message) | Self::Storage(message) => {
+                message.push_str("; ");
+                message.push_str(&note);
+            }
         }
     }
 
@@ -166,9 +186,7 @@ impl ActivationError {
     pub fn into_response(self) -> OutputStream {
         let code = match self {
             Self::Validation(_) => ErrorCode::InvalidArgument,
-            Self::Runtime(_) | Self::Storage(_) | Self::RollbackNotAdopted { .. } => {
-                ErrorCode::Internal
-            }
+            Self::Runtime(_) | Self::Storage(_) => ErrorCode::Internal,
         };
         super::no_store_error_status(code, self.status(), &self.to_string())
     }
@@ -186,23 +204,6 @@ impl std::fmt::Display for ActivationError {
             }
             Self::Runtime(message) => write!(f, "the runtime could not be rebuilt: {message}"),
             Self::Storage(message) => write!(f, "the activation could not be stored: {message}"),
-            // Says what IS true before what is not, and what to do about it.
-            // The retry repairs because it is an ordinary rollback: staged
-            // against a live generation with the same manifests,
-            // `activate_staged` rebuilds nothing and publishes nothing, and
-            // `adopt_site` then runs again.
-            #[cfg(feature = "block-dev")]
-            Self::RollbackNotAdopted {
-                generation_id,
-                message,
-            } => write!(
-                f,
-                "the rollback is live — generation {generation_id} is serving the rolled-back \
-                 site and blocks — but the workspace's site/ files could not be updated to \
-                 match it: {message}. Until they are, the next site write publishes the \
-                 pre-rollback site again. Retrying the same rollback repairs the workspace: it \
-                 stages the same contents, which are already live, and updates the files."
-            ),
         }
     }
 }
@@ -428,8 +429,9 @@ async fn compose(
 ///
 /// # Deadlock
 ///
-/// Stated here rather than by analogy to the other holders, because this is
-/// the only acquisition that happens *inside* the activation queue.
+/// Stated here rather than by analogy to the other holders, because this one
+/// and a rollback's (`Run::adopt_site`) are the acquisitions an activation
+/// makes *inside* the queue.
 ///
 /// 1. **Nothing enters the queue holding this lock.** Every caller of
 ///    [`request`] — `files::publish_if_site`, `blocks_api`'s stage and remove,
@@ -438,19 +440,21 @@ async fn compose(
 ///    guard's scope before it publishes; the three block-set callers hold
 ///    `Workspace::compile` instead; the seed importer holds neither. So no
 ///    task can be waiting on this queue while holding the mutex this takes.
-/// 2. **It does not nest with [`adopt_site`].** Both acquisitions live in
-///    [`activate`], but they are sequential, not nested: this guard is
-///    dropped once the staged row is inserted, and `adopt_site` runs only
-///    after `activate_staged` has finished.
+/// 2. **It does not nest with the rollback's.** One activation makes both,
+///    one after the other: this guard is dropped once the staged row is
+///    inserted, before `activate_staged` starts the run that may take the
+///    next. That one is dropped with the run, before the maintenance an
+///    inline activation runs takes the lock a third time.
 /// 3. **The one lock ordering in the block still has no reverse edge.**
 ///    `compile` is taken above this (`blocks_api`, `generations_api`) and this
 ///    lock is taken below it; nothing anywhere takes `compile` while holding
 ///    `workspace`, so `compile → workspace` is the only order that exists.
-/// 4. **The guard spans one object read and one database insert.**
-///    `workspace::load` and `repo::generations::insert`; no other lock is
-///    taken inside it, and there is no activation request and no runtime
-///    rebuild. The collector, the only other holder that reads the ledger,
-///    takes this lock first and nothing else while holding it.
+/// 4. **No holder waits for anything but storage and the database.** This
+///    guard spans `workspace::load` and `repo::generations::insert`; a
+///    rollback's spans the save of the manifest and the commit, or what it
+///    takes to undo them; the collector's its listing, its roots and its
+///    deletes. None of them takes another lock, asks for an activation or
+///    builds a runtime inside it.
 #[cfg(feature = "block-dev")]
 async fn workspace_site(
     ctx: &dyn Context,
@@ -642,10 +646,10 @@ pub async fn request(
     maintenance: Maintenance,
 ) -> Result<ActivationOutcome, ActivationError> {
     match shared.activation.admit(cause, intent) {
-        // A dropped sender means the driver went away without releasing the
-        // lease — which [`QueueLease::drop`] makes impossible — so this arm is
-        // the belt to that braces: a defined error either way, never a panic
-        // and never a silent hang.
+        // A driver that goes away fails the waiters still queued
+        // ([`QueueLease::drop`]). The ones whose activation it was running at
+        // that moment had left the queue with it, so their senders are simply
+        // dropped; this gives those the same answer.
         Admission::Wait(rx) => rx
             .await
             .unwrap_or_else(|_| Err(ActivationError::Runtime(ABANDONED.to_string()))),
@@ -680,19 +684,6 @@ async fn activate(
     intent: ActivationIntent,
     maintenance: Maintenance,
 ) -> Result<ActivationOutcome, ActivationError> {
-    // A rollback replaces the workspace's `site/` half as well as publishing
-    // it, and the two have to happen under the same queue lease. The workspace
-    // — not the ledger — is what the next site write composes its manifest
-    // from, so a rollback that published an old site and left the workspace
-    // holding the new one is undone by the very next keystroke. Doing it
-    // outside the queue is not enough: a site write that dequeued in the gap
-    // would republish the pre-rollback site from the workspace the rollback
-    // had not rewritten yet, and the published folder and the workspace would
-    // then disagree with nothing left to reconcile them.
-    //
-    // Read here rather than after `compose`, which consumes the intent.
-    #[cfg(feature = "block-dev")]
-    let adopts_site = matches!(intent, ActivationIntent::Rollback { .. });
     let state = repo::runtime_state::read(ctx)
         .await
         .map_err(storage_error)?;
@@ -750,101 +741,52 @@ async fn activate(
         | GenerationCause::BlockRemove => previous.as_ref().map(|(_, active)| &active.site),
         GenerationCause::Rollback | GenerationCause::Seed => None,
     };
-    let outcome = activate_staged(
+    activate_staged(
         ctx,
         shared,
         Staged {
             row: &row,
             manifest: &manifest,
             previous: previous.as_ref(),
+            state: &state,
         },
         present_site,
-        &state,
         maintenance,
     )
-    .await?;
-    // Only on success: a rollback that never went live must not leave the
-    // workspace pointing at content the published site does not have. The
-    // reverse order would rewrite the workspace on every refused rollback —
-    // including the ordinary case of a target whose blobs have been collected.
-    //
-    // Which means a failure here arrives after the commit, with the rollback
-    // already serving — so it is reported as exactly that, never as a
-    // rollback that did not happen.
-    #[cfg(feature = "block-dev")]
-    if adopts_site {
-        adopt_site(ctx, shared, &manifest.site).await.map_err(|e| {
-            ActivationError::RollbackNotAdopted {
-                generation_id: row.id.clone(),
-                message: e.message,
-            }
-        })?;
-    }
-    Ok(outcome)
-}
-
-/// Replace the workspace's `site/` half with `site`, leaving `blocks/` alone.
-///
-/// The blob counters are untouched on purpose: every entry here names content
-/// the store already holds (a generation cannot reference a blob that was
-/// never written), so nothing has been stored and nothing has been reclaimed.
-/// Charging for it would make a rollback look like a fresh upload of the whole
-/// site and eat the workspace's quota for content it already paid for.
-#[cfg(feature = "block-dev")]
-async fn adopt_site(
-    ctx: &dyn Context,
-    shared: &super::DevShared,
-    site: &SiteManifest,
-) -> Result<(), WaferError> {
-    // Under the same lock every file mutation takes: this is a
-    // read-modify-write of the whole manifest, and a concurrent write that
-    // loaded before it and saved after it would resurrect the site half this
-    // is replacing.
-    //
-    // Deadlock-free because the lock is *only* ever held around a
-    // read-modify-write of `workspace.json`: `files.rs` drops it before it
-    // asks for an activation, so nothing holding it is ever waiting on this
-    // queue. The other acquisition inside the queue — `activate`'s, around
-    // `compose` and the staged row's insert — is sequential with this one
-    // rather than nested: it is dropped after the insert, and this runs after
-    // `activate_staged`. `workspace_site` carries the full argument.
-    let _serialized = shared.workspace_manifest.lock().await;
-    let mut ws = workspace::load(ctx).await?;
-    let stale: Vec<String> = ws
-        .files
-        .keys()
-        .filter(|path| path.starts_with(workspace::SITE_PREFIX))
-        .cloned()
-        .collect();
-    for path in stale {
-        ws.remove(&path);
-    }
-    for entry in &site.files {
-        // Through `Workspace::insert` — the only writer of `files` — so the
-        // map key and `FileEntry::path` cannot drift apart.
-        ws.insert(
-            &format!("{}{}", workspace::SITE_PREFIX, entry.path),
-            entry.sha256.clone(),
-            entry.size,
-        );
-    }
-    workspace::save(ctx, &ws).await
+    .await
 }
 
 /// A generation row that has been staged, with what it would succeed.
 ///
-/// The three always travel together: [`activate_staged`] validates and
-/// publishes `manifest`, records the outcome on `row`, and restores
-/// `previous` if publishing fails. Both callers build the triple from the same
-/// two reads (`activate` after staging, [`converge_on_boot`] from the journal).
+/// The four always travel together: a [`Run`] validates and publishes
+/// `manifest`, records the outcome on `row` and in the journal, and puts
+/// `previous` back if it does not commit. [`activate`] builds them after
+/// staging, [`converge_on_boot`] from the journal.
+#[derive(Clone, Copy)]
 struct Staged<'a> {
     row: &'a GenerationRow,
     manifest: &'a GenerationManifest,
     /// The active generation this one succeeds, `None` for the first ever.
     previous: Option<&'a (GenerationRow, GenerationManifest)>,
+    /// The journal as it was before this activation wrote to it.
+    state: &'a RuntimeState,
 }
 
-/// Drive an already-staged generation to live.
+impl Staged<'_> {
+    /// Whether an earlier run got as far as the journal and did not finish.
+    /// What it was publishing may be in the folder, and a rollback's site in
+    /// the workspace, however little of it this run gets to.
+    ///
+    /// So it is at boot, which finishes the generation the journal names.
+    /// Otherwise the journal is at rest when an activation begins, unless the
+    /// one before it could not be recorded as failed.
+    fn resumes(&self) -> bool {
+        self.state.desired_generation_id.is_some()
+    }
+}
+
+/// Drive an already-staged generation to live, or put back what the attempt
+/// changed.
 ///
 /// Split from [`activate`] because boot recovery converges on a row that
 /// already exists: re-staging it would mint a second id for one desired state
@@ -857,61 +799,11 @@ async fn activate_staged(
     shared: &Arc<super::DevShared>,
     staged: Staged<'_>,
     present_site: Option<&SiteManifest>,
-    state: &RuntimeState,
     maintenance: Maintenance,
 ) -> Result<ActivationOutcome, ActivationError> {
-    let Staged {
-        row,
-        manifest,
-        previous,
-    } = staged;
-    let id = row.id.as_str();
-    let previous_manifest = previous.map(|(_, manifest)| manifest);
+    let Staged { row, manifest, .. } = staged;
     let mut progress = Progress::start();
-
-    // --- Validate ---------------------------------------------------------
-    // Every blob the manifest names except those `present_site` vouches for,
-    // and every artifact.
-    journal(ctx, state, Some(id), ActivationPhase::Validating).await?;
-    set_status(ctx, id, GenerationStatus::Validating, None, None).await?;
-    let missing = missing_content(ctx, manifest, present_site).await?;
-    if !missing.is_empty() {
-        let error = ActivationError::Validation(missing);
-        abandon(ctx, id, state, &error.to_string()).await?;
-        return Err(error);
-    }
-    progress.record(
-        ActivationPhase::Validating,
-        format!(
-            "{} site files, {} blocks",
-            manifest.site.files.len(),
-            manifest.blocks.len()
-        ),
-    );
-
-    // --- Rebuild the runtime, if the block set changed ---------------------
-    // `Activating` covers both remaining phases (design §7.2): from here on
-    // the runtime swap and the site publish are what a reader of the ledger is
-    // watching, and the journal's phase says which of the two is running.
-    set_status(ctx, id, GenerationStatus::Activating, None, None).await?;
-    let rebuilt = generation::block_set_changed(previous_manifest, manifest);
-    if rebuilt {
-        journal(ctx, state, Some(id), ActivationPhase::BuildingRuntime).await?;
-        if let Err(message) = shared.control.rebuild(&manifest.blocks).await {
-            let error = ActivationError::Runtime(message);
-            abandon(ctx, id, state, &error.to_string()).await?;
-            return Err(error);
-        }
-        progress.record(
-            ActivationPhase::BuildingRuntime,
-            format!("{} blocks", manifest.blocks.len()),
-        );
-    }
-
-    // --- Publish the site -------------------------------------------------
-    journal(ctx, state, Some(id), ActivationPhase::Publishing).await?;
-    let diff = generation::diff(previous_manifest, manifest);
-    // Read only by the workspace's announcement below.
+    // `published` is read only by the workspace's announcement below.
     #[cfg_attr(
         not(feature = "block-dev"),
         expect(
@@ -919,57 +811,15 @@ async fn activate_staged(
             reason = "only the block-dev announcement reads which paths the publish touched"
         )
     )]
-    let published =
-        match publish_site(ctx, previous_manifest.map(|m| &m.site), &manifest.site).await {
-            Ok(published) => published,
-            Err(e) => {
-                let error = ActivationError::Storage(
-                    restore(ctx, shared, manifest, previous, rebuilt, e).await,
-                );
-                abandon(ctx, id, state, &error.to_string()).await?;
-                return Err(error);
-            }
-        };
-    progress.record(
-        ActivationPhase::Publishing,
-        format!(
-            "{} written, {} removed",
-            diff.added_paths.len() + diff.changed_paths.len(),
-            diff.removed_paths.len()
-        ),
-    );
-
-    // --- Commit -----------------------------------------------------------
-    let now = repo::now();
-    set_status(ctx, id, GenerationStatus::Active, None, Some(&now)).await?;
-    if let Some((previous_row, _)) = previous.filter(|(row, _)| row.id != id) {
-        // Exactly one generation is `Active` at a time: the column is the
-        // row's own lifecycle, and the row that was serving has stopped.
-        //
-        // The `id` guard is for boot convergence: a journal whose `desired`
-        // and `active` name the same generation (a hand-edited row, or a
-        // future writer) would otherwise have this supersede the generation it
-        // has just activated, leaving nothing live.
-        set_status(
-            ctx,
-            &previous_row.id,
-            GenerationStatus::Superseded,
-            None,
-            None,
-        )
-        .await?;
-    }
-    repo::runtime_state::write(
-        ctx,
-        &RuntimeState {
-            active_generation_id: Some(row.id.clone()),
-            desired_generation_id: None,
-            activation_phase: ActivationPhase::Idle,
-            generation: state.generation.saturating_add(1),
-        },
-    )
-    .await
-    .map_err(storage_error)?;
+    let (activated_at, published) = {
+        // In a block of its own, because a rollback's run holds the
+        // workspace's lock, and maintenance below takes it.
+        let mut run = Run::new(ctx, shared, staged);
+        match run.go_live(present_site, &mut progress).await {
+            Ok(committed) => committed,
+            Err(error) => return Err(run.abandon(error).await),
+        }
+    };
     // Committed: the generation's ledger row and journal are written and say
     // it is live, so every open page may now be told (design §2.6); the
     // reply follows the announcement. Maintenance is scheduled after the
@@ -998,14 +848,365 @@ async fn activate_staged(
 
     // Re-read rather than patch the local row: the summary the caller is
     // handed must be what the ledger holds, not what this function believes
-    // it wrote.
+    // it wrote. The one exception is a ledger that does not answer. The
+    // generation is live all the same, so the caller is told that, from the
+    // row and what the commit wrote to it.
     let activated = repo::generations::get(ctx, &row.id)
         .await
-        .map_err(storage_error)?;
+        .unwrap_or_else(|e| {
+            tracing::error!(
+                generation_id = %row.id,
+                error = %e.message,
+                "dev sandbox: a generation that has just gone live could not be read back",
+            );
+            GenerationRow {
+                status: GenerationStatus::Active,
+                activated_at: Some(activated_at),
+                ..row.clone()
+            }
+        });
     Ok(ActivationOutcome {
         generation: generation::summarize(&activated, Some(manifest)),
         progress: progress.steps,
     })
+}
+
+/// One attempt at bringing a staged generation live, and what it has changed
+/// so far, which is what [`Self::abandon`] puts back.
+struct Run<'a> {
+    ctx: &'a dyn Context,
+    shared: &'a super::DevShared,
+    staged: Staged<'a>,
+    /// The runtime was rebuilt; the control retains the one it replaced.
+    rebuilt: bool,
+    /// The published folder may hold some of this generation's files.
+    publishing: bool,
+    /// Set when a rollback reaches the workspace: the lock, held until the
+    /// rollback is committed or undone, and the manifest to put back.
+    #[cfg(feature = "block-dev")]
+    replaced: Option<(WorkspaceGuard<'a>, workspace::Workspace)>,
+}
+
+impl<'a> Run<'a> {
+    fn new(ctx: &'a dyn Context, shared: &'a super::DevShared, staged: Staged<'a>) -> Self {
+        Self {
+            ctx,
+            shared,
+            staged,
+            rebuilt: false,
+            publishing: false,
+            #[cfg(feature = "block-dev")]
+            replaced: None,
+        }
+    }
+
+    /// Take every step up to and including the commit, in the order the
+    /// module doc gives. Returns when the generation went live and the site
+    /// paths the publish wrote or removed.
+    ///
+    /// On an `Err` the caller owes [`Self::abandon`], whichever step it came
+    /// from. That is what makes a `?` anywhere in here safe.
+    async fn go_live(
+        &mut self,
+        present_site: Option<&SiteManifest>,
+        progress: &mut Progress,
+    ) -> Result<(String, Vec<String>), ActivationError> {
+        let Staged {
+            row,
+            manifest,
+            previous,
+            state,
+        } = self.staged;
+        let previous_manifest = previous.map(|(_, manifest)| manifest);
+
+        // --- Validate -----------------------------------------------------
+        // Every blob the manifest names except those `present_site` vouches
+        // for, and every artifact.
+        self.journal(ActivationPhase::Validating).await?;
+        self.set_status(GenerationStatus::Validating).await?;
+        let missing = missing_content(self.ctx, manifest, present_site).await?;
+        if !missing.is_empty() {
+            return Err(ActivationError::Validation(missing));
+        }
+        progress.record(
+            ActivationPhase::Validating,
+            format!(
+                "{} site files, {} blocks",
+                manifest.site.files.len(),
+                manifest.blocks.len()
+            ),
+        );
+
+        // --- Rebuild the runtime, if the block set changed -----------------
+        // `Activating` covers both remaining phases (design §7.2): from here
+        // on the runtime swap and the site publish are what a reader of the
+        // ledger is watching, and the journal's phase says which of the two
+        // is running.
+        self.set_status(GenerationStatus::Activating).await?;
+        if generation::block_set_changed(previous_manifest, manifest) {
+            self.journal(ActivationPhase::BuildingRuntime).await?;
+            self.shared
+                .control
+                .rebuild(&manifest.blocks)
+                .await
+                .map_err(ActivationError::Runtime)?;
+            self.rebuilt = true;
+            progress.record(
+                ActivationPhase::BuildingRuntime,
+                format!("{} blocks", manifest.blocks.len()),
+            );
+        }
+
+        // --- Journal, then publish the site --------------------------------
+        // The site's files are durable one by one as they are written, so
+        // what says which generation they belong to has to be durable first.
+        self.journal(ActivationPhase::Publishing).await?;
+        self.shared.control.persist().await.map_err(|e| {
+            ActivationError::Storage(format!("saving the activation journal failed: {e}"))
+        })?;
+        self.publishing = true;
+        let diff = generation::diff(previous_manifest, manifest);
+        let published = publish_site(
+            self.ctx,
+            previous_manifest.map(|manifest| &manifest.site),
+            &manifest.site,
+        )
+        .await
+        .map_err(|e| {
+            ActivationError::Storage(format!("publishing the site failed: {}", e.message))
+        })?;
+        progress.record(
+            ActivationPhase::Publishing,
+            format!(
+                "{} written, {} removed",
+                diff.added_paths.len() + diff.changed_paths.len(),
+                diff.removed_paths.len()
+            ),
+        );
+
+        // --- Adopt a rollback's site into the workspace --------------------
+        // Asked of the row and not of the intent, which boot does not have.
+        #[cfg(feature = "block-dev")]
+        if row.cause == GenerationCause::Rollback {
+            self.adopt_site().await.map_err(|e| {
+                ActivationError::Storage(format!("updating the workspace failed: {}", e.message))
+            })?;
+        }
+
+        // --- Commit --------------------------------------------------------
+        let now = repo::now();
+        repo::commit_activation(
+            self.ctx,
+            &row.id,
+            previous.map(|(row, _)| row.id.as_str()),
+            state,
+            &now,
+        )
+        .await
+        .map_err(storage_error)?;
+        Ok((now, published))
+    }
+
+    /// The one way out of a run that has not committed: put back what it
+    /// changed, and record that the generation is not live and why.
+    ///
+    /// Returns `error`, the first failure, for the caller. What could not be
+    /// put back is logged and added to its text, so the caller and the
+    /// generation's `failure_message` both name it.
+    ///
+    /// The runtime goes back first (design §7.3: a failure after the swap
+    /// restores the previous `Rc`), through
+    /// [`super::control::RuntimeControl::restore_previous`] and not a second
+    /// `rebuild(previous_blocks)`: §7.3 says the *retained* runtime goes
+    /// back, and a rebuild is a different runtime that happens to carry the
+    /// same block set. It also re-seals and re-runs every built-in block's
+    /// `Init` on a path that is already failing, and can fail again on its
+    /// own account.
+    async fn abandon(self, mut error: ActivationError) -> ActivationError {
+        let Self {
+            ctx,
+            shared,
+            staged,
+            rebuilt,
+            publishing,
+            #[cfg(feature = "block-dev")]
+            replaced,
+        } = self;
+        let Staged {
+            row,
+            manifest,
+            previous,
+            state,
+        } = staged;
+        let mut also_failed = |what: &str, why: &str| {
+            tracing::error!(
+                generation_id = %row.id,
+                error = %why,
+                "dev sandbox: after a failed activation, {what} also failed",
+            );
+            error.add(format!("{what} also failed: {why}"));
+        };
+
+        if rebuilt {
+            if let Err(e) = shared.control.restore_previous().await {
+                also_failed("restoring the previous runtime", &e);
+            }
+        }
+
+        let nothing = SiteManifest::default();
+        let serving = match previous {
+            Some((_, live)) if publishing || staged.resumes() => Some(&live.site),
+            // Nothing was live before this run, so what it published goes.
+            None if publishing => Some(&nothing),
+            // Either no run has touched the folder, or an earlier one has and
+            // nothing readable says what it held before: see
+            // `active_or_clear`.
+            _ => None,
+        };
+        if let Some(site) = serving {
+            // With the attempted manifest as the "before", which is what
+            // removes the files only that one has.
+            if let Err(e) = publish_site(ctx, Some(&manifest.site), site).await {
+                also_failed("restoring the previous site", &e.message);
+            }
+        }
+
+        #[cfg(feature = "block-dev")]
+        if row.cause == GenerationCause::Rollback {
+            if let Err(e) = restore_workspace(ctx, shared, staged, replaced).await {
+                also_failed("restoring the workspace", &e.message);
+            }
+        }
+
+        if let Err(e) = repo::abandon_activation(ctx, &row.id, &error.to_string(), state).await {
+            tracing::error!(
+                generation_id = %row.id,
+                error = %e.message,
+                "dev sandbox: could not record that an activation failed; the next start \
+                 settles it",
+            );
+        }
+        error
+    }
+
+    /// Journal the phase this run is entering, leaving the active generation
+    /// untouched.
+    async fn journal(&self, phase: ActivationPhase) -> Result<(), ActivationError> {
+        let Staged { row, state, .. } = self.staged;
+        repo::runtime_state::write(
+            self.ctx,
+            &RuntimeState {
+                active_generation_id: state.active_generation_id.clone(),
+                desired_generation_id: Some(row.id.clone()),
+                activation_phase: phase,
+                generation: state.generation,
+            },
+        )
+        .await
+        .map_err(storage_error)
+    }
+
+    /// Record how far the generation has got on its own row.
+    async fn set_status(&self, status: GenerationStatus) -> Result<(), ActivationError> {
+        repo::generations::set_status(self.ctx, &self.staged.row.id, status, None, None)
+            .await
+            .map_err(storage_error)
+    }
+
+    /// Replace the workspace's `site/` half with this rollback's site.
+    ///
+    /// Part of the activation, and before the commit, because the workspace —
+    /// not the ledger — is what the next site write composes its manifest
+    /// from. A rollback that went live and left the workspace holding the
+    /// site it replaced would be undone by the very next keystroke.
+    ///
+    /// The lock taken here is held until the run ends. Every file mutation is
+    /// a read-modify-write of the whole manifest under the same lock, so none
+    /// of them can build on the adopted site before the rollback is live, or
+    /// be lost when the manifest kept here goes back. It cannot deadlock with
+    /// the queue this runs under: `workspace_site` carries the argument.
+    #[cfg(feature = "block-dev")]
+    async fn adopt_site(&mut self) -> Result<(), WaferError> {
+        let (held, before) = keep_workspace(self.ctx, self.shared, self.staged).await?;
+        let mut adopted = before.clone();
+        replace_site(&mut adopted, &self.staged.manifest.site);
+        // Before the save: one that fails may have written the manifest.
+        self.replaced = Some((held, before));
+        workspace::save(self.ctx, &adopted).await
+    }
+}
+
+/// Take the workspace's lock for a rollback, with the manifest to put back if
+/// the rollback does not go live.
+///
+/// That is the manifest as it is now, unless an earlier run of the same
+/// rollback has already put the rollback's site in it
+/// ([`Staged::resumes`]). What it held before ended with that run, so the
+/// site that is live takes its place: the two are the same whenever every
+/// edit has been published.
+#[cfg(feature = "block-dev")]
+async fn keep_workspace<'a>(
+    ctx: &dyn Context,
+    shared: &'a super::DevShared,
+    staged: Staged<'_>,
+) -> Result<(WorkspaceGuard<'a>, workspace::Workspace), WaferError> {
+    let held = shared.workspace_manifest.lock().await;
+    let mut before = workspace::load(ctx).await?;
+    if let Some((_, live)) = staged.previous.filter(|_| staged.resumes()) {
+        let mut adopted = before.clone();
+        replace_site(&mut adopted, &staged.manifest.site);
+        if adopted == before {
+            replace_site(&mut before, &live.site);
+        }
+    }
+    Ok((held, before))
+}
+
+/// Undo a rollback's `Run::adopt_site`: `replaced` is what it left on the
+/// run, `None` when the run did not get that far.
+#[cfg(feature = "block-dev")]
+async fn restore_workspace(
+    ctx: &dyn Context,
+    shared: &super::DevShared,
+    staged: Staged<'_>,
+    replaced: Option<(WorkspaceGuard<'_>, workspace::Workspace)>,
+) -> Result<(), WaferError> {
+    let (_held, before) = match replaced {
+        Some(replaced) => replaced,
+        // The run this one picked up may have got there.
+        None if staged.resumes() => keep_workspace(ctx, shared, staged).await?,
+        None => return Ok(()),
+    };
+    workspace::save(ctx, &before).await
+}
+
+/// Replace the `site/` half of `ws` with `site`, leaving `blocks/` alone.
+///
+/// The blob counters are untouched on purpose: every entry here names content
+/// the store already holds (a generation cannot reference a blob that was
+/// never written), so nothing has been stored and nothing has been reclaimed.
+/// Charging for it would make a rollback look like a fresh upload of the whole
+/// site and eat the workspace's quota for content it already paid for.
+#[cfg(feature = "block-dev")]
+fn replace_site(ws: &mut workspace::Workspace, site: &SiteManifest) {
+    let stale: Vec<String> = ws
+        .files
+        .keys()
+        .filter(|path| path.starts_with(workspace::SITE_PREFIX))
+        .cloned()
+        .collect();
+    for path in stale {
+        ws.remove(&path);
+    }
+    for entry in &site.files {
+        // Through `Workspace::insert` — the only writer of `files` — so the
+        // map key and `FileEntry::path` cannot drift apart.
+        ws.insert(
+            &format!("{}{}", workspace::SITE_PREFIX, entry.path),
+            entry.sha256.clone(),
+            entry.size,
+        );
+    }
 }
 
 /// Retire the generations that have fallen out of the retention window, and
@@ -1062,106 +1263,6 @@ pub(super) async fn maintain(ctx: &dyn Context, shared: &super::DevShared) {
              next activation",
         ),
     }
-}
-
-/// Put the site back the way it was after a failed publish, and describe what
-/// happened.
-///
-/// The rebuilt runtime is rolled back first (design §7.3: a failure after the
-/// swap restores the previous `Rc`), then the previous site files are
-/// republished with the half-published manifest as the "before" — that is what
-/// removes files the failed publish had already added.
-///
-/// The runtime half is [`RuntimeControl::restore_previous`], not a second
-/// `rebuild(previous_blocks)`: §7.3 says the *retained* runtime goes back, and
-/// a rebuild is a different runtime that happens to carry the same block set.
-/// It also re-seals and re-runs every built-in block's `Init` on a path that
-/// is already failing, and can fail again on its own account.
-async fn restore(
-    ctx: &dyn Context,
-    shared: &super::DevShared,
-    attempted: &GenerationManifest,
-    previous: Option<&(GenerationRow, GenerationManifest)>,
-    rebuilt: bool,
-    failure: WaferError,
-) -> String {
-    let mut message = format!("publishing the site failed: {}", failure.message);
-    let previous_manifest = previous.map(|(_, manifest)| manifest);
-    if rebuilt {
-        if let Err(e) = shared.control.restore_previous().await {
-            message.push_str(&format!(
-                "; restoring the previous runtime also failed: {e}"
-            ));
-        }
-    }
-    let restored = match previous_manifest {
-        Some(manifest) => publish_site(ctx, Some(&attempted.site), &manifest.site).await,
-        None => publish_site(ctx, Some(&attempted.site), &Default::default()).await,
-    };
-    if let Err(e) = restored {
-        message.push_str(&format!(
-            "; restoring the previous site also failed: {}",
-            e.message
-        ));
-    }
-    message
-}
-
-/// Mark a generation `Failed` and put the journal back at rest with the
-/// previous generation still live.
-async fn abandon(
-    ctx: &dyn Context,
-    id: &str,
-    state: &RuntimeState,
-    message: &str,
-) -> Result<(), ActivationError> {
-    set_status(ctx, id, GenerationStatus::Failed, Some(message), None).await?;
-    // `Idle`, not `Failed`: the journal answers "is a recovery owed?", and a
-    // generation that has been abandoned owes none. Why it failed is on the
-    // row, which keeps it.
-    repo::runtime_state::write(
-        ctx,
-        &RuntimeState {
-            active_generation_id: state.active_generation_id.clone(),
-            desired_generation_id: None,
-            activation_phase: ActivationPhase::Idle,
-            generation: state.generation,
-        },
-    )
-    .await
-    .map_err(storage_error)
-}
-
-/// Journal an in-flight phase, leaving the active generation untouched.
-async fn journal(
-    ctx: &dyn Context,
-    state: &RuntimeState,
-    desired: Option<&str>,
-    phase: ActivationPhase,
-) -> Result<(), ActivationError> {
-    repo::runtime_state::write(
-        ctx,
-        &RuntimeState {
-            active_generation_id: state.active_generation_id.clone(),
-            desired_generation_id: desired.map(str::to_string),
-            activation_phase: phase,
-            generation: state.generation,
-        },
-    )
-    .await
-    .map_err(storage_error)
-}
-
-async fn set_status(
-    ctx: &dyn Context,
-    id: &str,
-    status: GenerationStatus,
-    failure: Option<&str>,
-    activated_at: Option<&str>,
-) -> Result<(), ActivationError> {
-    repo::generations::set_status(ctx, id, status, failure, activated_at)
-        .await
-        .map_err(storage_error)
 }
 
 /// The generation the journal says is live, with its manifest.
@@ -1257,9 +1358,12 @@ async fn missing_content(
 /// A non-empty `desired_generation_id` on start is a recovery journal, not a
 /// leftover (design §7.3): the process died somewhere between "I decided to
 /// activate this" and "it is live". Converging re-runs the same steps on the
-/// same staged row. If that fails, the previously active generation's site is
-/// restored and the journal cleared, so the sandbox always boots serving
-/// something coherent.
+/// same staged row, for a rollback the workspace's site included. If that
+/// fails, the run puts back what was live before it like any other
+/// (`Run::abandon`), what the earlier process had already published among it,
+/// and the reason is logged and kept on the generation. A generation that
+/// cannot even be loaded is marked as such, best effort, and its journal
+/// entry cleared. So the sandbox boots serving something coherent.
 ///
 /// The return value is what the caller cannot get anywhere else: the block set
 /// the active generation declares. The runtime is the host's to build (Task
@@ -1282,16 +1386,6 @@ pub async fn converge_on_boot(
         {
             Journalled::Loaded(loaded) => {
                 let (row, manifest) = *loaded;
-                // A failed convergence is not a failed boot, and the failure
-                // is not discarded: `activate_staged` has already written it
-                // to the generation's `failure_message` and put the journal
-                // back at rest, so it is readable at
-                // `GET /b/dev/api/generations/{id}`. What it cannot do is
-                // guarantee the published folder matches the generation that
-                // is live again — the interrupted publish may have written
-                // half of the desired one — so republish that from the
-                // manifest authoritative for it, treating the abandoned
-                // manifest as what is currently out there.
                 // No site is vouched for, by the same policy as a rollback
                 // or a seed (see `activate`): boot convergence is rare, so it
                 // deliberately probes every blob the generation names rather
@@ -1299,22 +1393,28 @@ pub async fn converge_on_boot(
                 // reason; it does not invalidate the active generation's
                 // blobs. Inline: boot has no request to defer to (see
                 // `Maintenance`).
-                if activate_staged(
+                let converged = activate_staged(
                     ctx,
                     shared,
                     Staged {
                         row: &row,
                         manifest: &manifest,
                         previous: previous.as_ref(),
+                        state: &state,
                     },
                     None,
-                    &state,
                     Maintenance::Inline,
                 )
-                .await
-                .is_err()
-                {
-                    restore_active_site(ctx, Some(&manifest.site), previous.as_ref()).await?;
+                .await;
+                // Not a failed boot: what was live before is live again, and
+                // the reason can be read on the generation too
+                // (`GET /b/dev/api/generations/{id}`).
+                if let Err(e) = converged {
+                    tracing::error!(
+                        generation_id = %row.id,
+                        error = %e,
+                        "dev sandbox: could not finish the activation the journal names",
+                    );
                 }
             }
             // The journal names a generation that cannot be loaded: the row
@@ -1333,8 +1433,8 @@ pub async fn converge_on_boot(
                     "dev sandbox: the activation journal names a generation that cannot be \
                      loaded; restoring the active generation",
                 );
-                abandon_dangling(ctx, &desired).await?;
-                restore_active_site(ctx, None, previous.as_ref()).await?;
+                abandon_dangling(ctx, &desired).await;
+                restore_active_site(ctx, previous.as_ref()).await?;
                 clear_journal(ctx, &state).await?;
             }
         }
@@ -1525,7 +1625,7 @@ async fn active_or_clear(
                 "dev sandbox: the activation journal names an active generation that cannot be \
                  loaded; clearing it and booting with nothing dynamic",
             );
-            abandon_dangling(ctx, &id).await?;
+            abandon_dangling(ctx, &id).await;
             let cleared = RuntimeState {
                 active_generation_id: None,
                 ..state.clone()
@@ -1538,25 +1638,23 @@ async fn active_or_clear(
     }
 }
 
-/// Republish the active generation's site after a convergence that did not
-/// happen.
+/// Republish the active generation's site when the journal names a generation
+/// that cannot be loaded.
 ///
-/// `published` is what the interrupted run is believed to have left in the
-/// folder, when that is known — passing it is what removes files the failed
-/// publish had already added. It is `None` when the desired manifest could not
-/// be read at all, and then the restore can only write the active generation's
-/// own files back; anything the interrupted run added beyond them stays until
-/// the next publish that knows about it. That is a stale extra object, not a
-/// wrong `index.html`, because the entrypoint is always rewritten last.
+/// What the interrupted run was publishing is not known then, so this can only
+/// write the active generation's own files back; anything that run added
+/// beyond them stays until the next publish that knows about it. That is a
+/// stale extra object, not a wrong `index.html`, because the entrypoint is
+/// always rewritten last. (A generation that loads is put back by its own run,
+/// which knows its files: `Run::abandon`.)
 async fn restore_active_site(
     ctx: &dyn Context,
-    published: Option<&SiteManifest>,
     previous: Option<&(GenerationRow, GenerationManifest)>,
 ) -> Result<(), String> {
     let Some((_, manifest)) = previous else {
         return Ok(());
     };
-    publish_site(ctx, published, &manifest.site)
+    publish_site(ctx, None, &manifest.site)
         .await
         .map(drop)
         .map_err(|e| e.message)
@@ -1607,24 +1705,31 @@ async fn load_journalled(ctx: &dyn Context, id: &str) -> Result<Journalled, Wafe
 /// here.
 const UNREADABLE_AT_BOOT: &str = "abandoned at boot: its stored manifest could not be read back";
 
-/// Record that a generation the journal pointed at could not be converged on.
+/// Record on its row that a generation the journal pointed at could not be
+/// loaded.
 ///
 /// Best effort by design: the row may not exist at all (that is one of the two
-/// ways loading it fails), and a journal that cannot be cleaned up must not
-/// stop the instance from booting.
-async fn abandon_dangling(ctx: &dyn Context, id: &str) -> Result<(), String> {
-    match repo::generations::get(ctx, id).await {
-        Ok(_) => repo::generations::set_status(
-            ctx,
-            id,
-            GenerationStatus::Failed,
-            Some(UNREADABLE_AT_BOOT),
-            None,
-        )
-        .await
-        .map_err(|e| e.message),
+/// ways loading it fails), and one that cannot be marked must not stop the
+/// instance from booting.
+async fn abandon_dangling(ctx: &dyn Context, id: &str) {
+    if repo::generations::get(ctx, id).await.is_err() {
         // Nothing to mark: the journal outlived the row.
-        Err(_) => Ok(()),
+        return;
+    }
+    if let Err(e) = repo::generations::set_status(
+        ctx,
+        id,
+        GenerationStatus::Failed,
+        Some(UNREADABLE_AT_BOOT),
+        None,
+    )
+    .await
+    {
+        tracing::error!(
+            generation_id = %id,
+            error = %e.message,
+            "dev sandbox: could not mark a generation that cannot be loaded as failed",
+        );
     }
 }
 
@@ -1680,13 +1785,7 @@ impl Progress {
 mod tests {
     use super::*;
     #[cfg(feature = "block-dev")]
-    use crate::{
-        blocks::dev::{
-            test_support::FakeControl,
-            workspace::{FileEntry, Workspace},
-        },
-        test_support::TestContext,
-    };
+    use crate::blocks::dev::workspace::{FileEntry, Workspace};
 
     /// The intent every build has, for the tests about the queue itself.
     fn seed() -> ActivationIntent {
@@ -1713,9 +1812,8 @@ mod tests {
     /// `blocks/` alone — a rollback is a site+block republish, not a workspace
     /// wipe.
     #[cfg(feature = "block-dev")]
-    #[tokio::test]
-    async fn adopting_a_site_replaces_only_the_site_half() {
-        let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+    #[test]
+    fn adopting_a_site_replaces_only_the_site_half() {
         let mut ws = Workspace::default();
         ws.insert("site/index.html", "new".to_string(), 4);
         ws.insert("site/added-later.css", "css".to_string(), 4);
@@ -1723,25 +1821,14 @@ mod tests {
         ws.record_blob_stored(4);
         ws.record_blob_stored(4);
         ws.record_blob_stored(4);
-        workspace::save(&ctx, &ws).await.expect("save");
 
-        adopt_site(
-            &ctx,
-            &super::super::DevShared::new(
-                FakeControl::new(),
-                super::super::test_support::fake_bypass_rules(),
-                Some(std::sync::Arc::new(
-                    super::super::test_support::FakeShell::new(),
-                )),
-            ),
+        let mut after = ws.clone();
+        replace_site(
+            &mut after,
             &SiteManifest {
                 files: vec![entry("index.html", "old")],
             },
-        )
-        .await
-        .expect("adopt");
-
-        let after = workspace::load(&ctx).await.expect("load");
+        );
         assert_eq!(
             after.files.keys().collect::<Vec<_>>(),
             vec!["blocks/hello/src/lib.rs", "site/index.html"],

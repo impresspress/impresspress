@@ -603,8 +603,12 @@ pub struct DevShared {
     ///
     /// An **async** mutex, because the critical section spans storage calls;
     /// a `std::sync::Mutex` cannot be held across an `await` at all. It guards
-    /// the manifest only: it is released before the activation the mutation
-    /// requests, so ordinary editing never waits behind a publish.
+    /// the manifest only: a mutation releases it before the activation it
+    /// requests, so ordinary editing does not wait behind a publish. The one
+    /// holder that keeps it past the save is a rollback, which replaces the
+    /// manifest's site before it commits: until the commit, or until it has
+    /// put back what it changed (`activation::Run`), an edit would be made to
+    /// a site that may not go live.
     ///
     /// In every build, not only with the workspace: the store is the runtime
     /// half's (the seed import writes it and the collector reads it), and an

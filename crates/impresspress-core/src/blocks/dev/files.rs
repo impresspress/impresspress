@@ -49,7 +49,8 @@
 //! ~3 Hz status poll), `activation::workspace_site` and `export::assemble`,
 //! alongside the six mutators ([`handle_write`], [`handle_write_batch`],
 //! [`handle_delete`], `scaffold::handle_create`, `gc::collect_interleaved` and
-//! `activation::adopt_site`). `workspace_site` is the one that matters most
+//! a rollback's `activation::Run::adopt_site`, whose lock also covers what
+//! undoes it). `workspace_site` is the one that matters most
 //! and was the last to get it: [`handle_write`] and [`handle_delete`] release
 //! the guard before they publish, and `workspace_site` is what reads the
 //! manifest back inside the activation that publish asked for — so it backs
@@ -88,12 +89,11 @@
 //! request is outstanding, so the pass costs one waiter rather than one per
 //! tick.
 //!
-//! The deadlock rule is unchanged and the readers keep it: the lock is only
-//! ever held around `workspace.json` access, never across an
-//! `activation::request`, so nothing holding it waits on the queue that takes
-//! it in `activation::adopt_site` and in `activation::workspace_site` — the
-//! latter carries the full argument, being the only acquisition that happens
-//! inside the queue.
+//! The deadlock rule is unchanged and the readers keep it: the lock is never
+//! held across an `activation::request`, so nothing holding it waits on the
+//! queue, inside which an activation takes it: `activation::workspace_site`
+//! for every one, `activation::Run::adopt_site` for a rollback. The former
+//! carries the full argument.
 //!
 //! # Refusal shapes
 //!

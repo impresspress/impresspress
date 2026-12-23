@@ -152,6 +152,30 @@ migration cannot be undone, and an older release run against the migrated
 database makes links that open nothing once it is upgraded again. A link the
 migration deletes has to be created again.
 
+### Dev sandbox: a publish is recorded before its first file
+
+**What changes.** The sandbox's journal names the generation being published,
+and is saved, before the first file of the site is written. A service worker
+that stops after that finishes the publish on its next start, for a rollback
+the workspace's files included. A publish that fails puts back what it had
+changed, and its generation is `failed` with the reason. That goes for a
+rollback whose workspace cannot be updated too: it answers 500, the site and
+the workspace stay as they were, and it can be sent again. Each publish saves
+the browser database one more time.
+
+**Why.** So that a publish is always either finished or undone.
+
+**Who has to act.** Only an embedder with its own `RuntimeControl`
+(`impresspress_core::blocks::dev::control`), which must implement a new
+method, or one that matches on `ActivationError`. A site has nothing to do.
+
+**What to do.** Implement `RuntimeControl::persist`: make every database
+write so far durable. A host whose writes are durable when they return answers
+`Ok(())`; one built on `impresspress-browser` calls
+`impresspress_browser::flush_scope::persist_now()`.
+`ActivationError::RollbackNotAdopted` is gone: a rollback that cannot update
+the workspace is an `ActivationError::Storage`.
+
 ### Files: opening and downloading a file from the browser
 
 `GET /b/storage/files/{bucket}/{key}` is the address of a file for a browser:

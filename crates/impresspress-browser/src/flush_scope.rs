@@ -1,9 +1,9 @@
-//! One flush per request.
+//! One flush per request, at its end.
 //!
 //! The browser database persists by exporting the whole sql.js database to
-//! OPFS (`bridge.js` `dbFlush`), which costs the same whether one row or nine
-//! changed. A request that activates a generation makes about nine
-//! mutations; this scope lets them share one export. The request path
+//! OPFS (`bridge.js` `dbFlush`), which costs the same whether one row or six
+//! changed. A request that activates a generation makes about six
+//! mutations; this scope lets them share an export. The request path
 //! ([`crate::runtime::dispatch_request`]) opens it around a request with
 //! [`run`], and again around the work the request leaves for after its
 //! reply; `database::with_flush_mapped` asks
@@ -12,6 +12,12 @@
 //! future has finished — BEFORE it hands the future's output back, so a
 //! reply built from that output still means the change is durable. Outside
 //! every scope nothing changes: each logical mutation flushes itself.
+//!
+//! Not all of a request's work can wait for its end. Stored files are durable
+//! as they are written, so an activation, whose journal says what they are
+//! part of, has the journal exported before it writes the first of them:
+//! [`persist_now`] exports what has changed so far, and the scope's own
+//! export carries the rest.
 //!
 //! ## The epoch rule
 //!
@@ -65,7 +71,8 @@
 //!
 //! A scope opened while another is current joins it: the inner [`run`]
 //! marks the outer flag and leaves the flush to the outer one, so an
-//! activation inside a write inside a request is one scope and one export.
+//! activation inside a write inside a request is one scope, with one export
+//! at its end.
 
 use std::{
     cell::{Cell, RefCell},
@@ -233,9 +240,9 @@ impl<F: Future> Future for Scoped<F> {
 }
 
 /// Run `future` as one flush scope, then flush the database once if anything
-/// inside it mutated, or if any mutation completed so far is not yet
-/// exported (the epoch rule in the module doc); returns the future's output
-/// and that flush's result.
+/// inside it mutated (since its last [`persist_now`], if it called that), or
+/// if any mutation completed so far is not yet exported (the epoch rule in
+/// the module doc); returns the future's output and that flush's result.
 ///
 /// The flush result is the request's durability verdict: an `Err` means a
 /// mutation the output may report as done is in memory only, and the caller
@@ -261,6 +268,29 @@ pub async fn run<F: Future>(future: F) -> (F::Output, Result<(), String>) {
     (output, flush)
 }
 
+/// Write every mutation completed so far to OPFS now, rather than at the end
+/// of the scope: for work that must know its records are on disk before it
+/// goes on to change something that is durable at once, such as a stored
+/// file.
+///
+/// Exports when a completed mutation is in no written export yet, and does
+/// nothing otherwise. A scope that has done this owes its own end no further
+/// export unless something mutates after the call; after an `Err` the
+/// mutations are still unexported, so the scope's end tries again.
+pub async fn persist_now() -> Result<(), String> {
+    // The scope owes nothing more for what this export is to hold. If it
+    // fails, or a mutation ends too late to be in it, the epoch says so at
+    // the scope's end.
+    if let Some(owed) = current() {
+        owed.set(false);
+    }
+    if unexported_mutations() {
+        flush_covering_now().await
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -275,7 +305,7 @@ mod tests {
 
     use super::*;
     use crate::database::{
-        test_support::{fresh_db, opfs_writes},
+        test_support::{fail_next_opfs_write, fresh_db, opfs_writes},
         BrowserDatabaseService,
     };
 
@@ -380,6 +410,70 @@ mod tests {
 
         crate::db_init().await.expect("reopen from OPFS");
         assert_eq!(row_count(&db).await, 2);
+    }
+
+    /// [`persist_now`] writes what the scope has changed at the moment it is
+    /// called, once: neither a second call nor the scope's own end, with
+    /// nothing changed in between, writes it again.
+    #[wasm_bindgen_test]
+    async fn persist_now_exports_at_once_and_only_once() {
+        let db = fresh().await;
+        let before = opfs_writes();
+        let ((), flush) = run(async {
+            mutate(&db, "journal").await;
+            assert_eq!(opfs_writes(), before, "the scope holds the export back");
+            persist_now().await.expect("persist");
+            assert_eq!(opfs_writes() - before, 1, "written when asked");
+            persist_now().await.expect("persist again");
+            assert_eq!(opfs_writes() - before, 1, "nothing new to write");
+        })
+        .await;
+        flush.expect("the scope's flush");
+        assert_eq!(opfs_writes() - before, 1, "nor at the scope's end");
+
+        crate::db_init().await.expect("reopen from OPFS");
+        assert_eq!(row_count(&db).await, 1, "that export holds the row");
+    }
+
+    /// What a scope changes after [`persist_now`] is exported at its end, as
+    /// it always is.
+    #[wasm_bindgen_test]
+    async fn a_mutation_after_persist_now_is_exported_at_the_scopes_end() {
+        let db = fresh().await;
+        let before = opfs_writes();
+        let ((), flush) = run(async {
+            mutate(&db, "journal").await;
+            persist_now().await.expect("persist");
+            mutate(&db, "commit").await;
+            assert_eq!(opfs_writes() - before, 1, "held back again");
+        })
+        .await;
+        flush.expect("the scope's flush");
+        assert_eq!(opfs_writes() - before, 2);
+
+        crate::db_init().await.expect("reopen from OPFS");
+        assert_eq!(row_count(&db).await, 2, "both rows are on disk");
+    }
+
+    /// An export that fails is the caller's to know about, and it leaves the
+    /// mutations unexported, so the scope's end writes them.
+    #[wasm_bindgen_test]
+    async fn persist_now_reports_an_export_that_failed() {
+        let db = fresh().await;
+        let before = opfs_writes();
+        let ((), flush) = run(async {
+            mutate(&db, "journal").await;
+            fail_next_opfs_write();
+            let error = persist_now().await.expect_err("the export fails");
+            assert!(error.contains("quota exceeded"), "{error}");
+            assert_eq!(opfs_writes(), before);
+        })
+        .await;
+        flush.expect("the scope's end tries again");
+        assert_eq!(opfs_writes() - before, 1);
+
+        crate::db_init().await.expect("reopen from OPFS");
+        assert_eq!(row_count(&db).await, 1, "the row is on disk");
     }
 
     /// **A coalesced waiter.** Scope A mutates and wakes scope B, which

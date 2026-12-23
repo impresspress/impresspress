@@ -23,16 +23,18 @@ use impresspress_core::{
             test_support::{
                 dev_get, dev_post, dev_status, dev_with_accounts, signed_in_as, FakeControl,
             },
-            workspace::FileEntry,
+            workspace::{self, FileEntry},
             WAFER_GUEST_VERSION,
         },
     },
     test_support::{
-        admin_msg, anon_msg, output_http_header, output_http_status, output_json, TestContext,
+        admin_msg, anon_msg, output_http_header, output_http_status, output_json,
+        FailingDbOpContext, FailingServiceOpContext, HeldGet, TestContext,
     },
 };
 use serde_json::json;
-use wafer_run::streams::output::TerminalNotResponse;
+use wafer_block::ServiceOp;
+use wafer_run::{context::Context, streams::output::TerminalNotResponse, ErrorCode, WaferError};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -61,10 +63,101 @@ async fn served(ctx: &TestContext, key: &str) -> Option<Vec<u8>> {
     ctx.storage_get("wafer-run/web", "site", key).await.ok()
 }
 
+/// [`served`] for several files, as text, naming the ones that are not there.
+async fn served_all(ctx: &TestContext, paths: &[&str]) -> Vec<String> {
+    let mut contents = Vec::new();
+    for path in paths {
+        let content = served(ctx, path).await;
+        contents.push(content.map_or_else(
+            || format!("no {path}"),
+            |bytes| String::from_utf8(bytes).expect("utf-8"),
+        ));
+    }
+    contents
+}
+
+/// The workspace's site, as path and content hash: what the next site write
+/// composes its generation from.
+async fn workspace_site(ctx: &TestContext) -> Vec<(String, String)> {
+    let ws = workspace::load(ctx).await.expect("read workspace.json");
+    workspace::site_manifest(&ws)
+        .into_iter()
+        .map(|entry| (entry.path, entry.sha256))
+        .collect()
+}
+
 /// The sha256 of `content`, as the files API reports it — the value a write
 /// passes back as `expected_sha256`.
 fn sha_of(content: &str) -> String {
     blobs::sha256_hex(content.as_bytes())
+}
+
+/// What `POST /b/dev/api/files/read` answers for `path`: the workspace's copy.
+async fn read_file(ctx: &TestContext, path: &str) -> serde_json::Value {
+    output_json(dev_post(ctx, "/b/dev/api/files/read", json!({"path": path})).await).await
+}
+
+/// The status and the `message` of a refused request.
+async fn refusal(out: wafer_run::OutputStream) -> (u16, String) {
+    let refused = wafer_block::http_codec::collect_http_response(out).await;
+    let body: serde_json::Value = serde_json::from_slice(&refused.body).expect("json refusal");
+    let message = body["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a refusal carries a message: {body}"))
+        .to_string();
+    (refused.status, message)
+}
+
+/// The dev block's own handler for `msg`, over `over` instead of the
+/// fixture's context: how a request meets a call that is refused or fails
+/// underneath it.
+async fn handled_over(
+    ctx: &TestContext,
+    over: &dyn Context,
+    msg: wafer_run::Message,
+    body: serde_json::Value,
+) -> wafer_run::OutputStream {
+    let dev = ctx
+        .blocks
+        .lock()
+        .expect("blocks mutex")
+        .get(impresspress_core::blocks::dev::BLOCK_NAME)
+        .cloned()
+        .expect("the fixture registers the dev block");
+    dev.handle(
+        over,
+        msg,
+        wafer_run::InputStream::from_bytes(serde_json::to_vec(&body).expect("encode body")),
+    )
+    .await
+}
+
+/// Wait for a storage read to park on `hold`. Bounded as the park itself is,
+/// so a read that never comes is a failure and not a hang.
+async fn once_parked(hold: &HeldGet) {
+    for _ in 0..100_000 {
+        if hold.was_reached() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("no read parked, so there is nothing to interleave with");
+}
+
+/// Poll `request` until `reached` says it has got where the test wants it, and
+/// leave it suspended there. Dropped after that, it is a process that ended at
+/// that point.
+async fn drive_until<T>(
+    request: &mut (impl std::future::Future<Output = T> + Unpin),
+    reached: impl Fn() -> bool,
+) {
+    while !reached() {
+        assert!(
+            futures::poll!(&mut *request).is_pending(),
+            "the request finished without stopping there"
+        );
+        tokio::task::yield_now().await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -547,83 +640,58 @@ async fn rollback_republishes_an_earlier_generation_as_a_new_one() {
     assert_eq!(read["sha256"], json!(sha1));
 }
 
-/// A rollback commits and only then adopts its site into the workspace, so an
-/// adoption that fails arrives with the rollback already serving. Reported as
-/// a plain failure, the caller would go after a rollback that happened; the
-/// refusal has to say it is live and what repairs the workspace — and the
-/// repair it names has to work.
+/// A rollback replaces the workspace's site before it goes live, so a
+/// workspace that cannot be saved is a rollback that did not happen: the
+/// site, the workspace and the ledger all say what they said before, and the
+/// same rollback can be sent again.
 #[tokio::test]
-async fn a_rollback_whose_workspace_update_fails_says_it_is_live_and_a_retry_repairs_it() {
+async fn a_rollback_whose_workspace_update_fails_changes_nothing() {
     let control = FakeControl::new();
     let ctx = TestContext::with_dev(control.clone()).await;
 
     let g1 = write_file(&ctx, "site/index.html", "v1", None).await;
     let id1 = g1["generation"]["id"].as_str().expect("id").to_string();
-    write_file(&ctx, "site/index.html", "v2", Some(&sha_of("v1"))).await;
+    let g2 = write_file(&ctx, "site/index.html", "v2", Some(&sha_of("v1"))).await;
 
     // The publish goes through; the save of `workspace.json` that adopts the
     // rolled-back site does not.
     ctx.fail_next_storage_put_to("impresspress/dev", "", "workspace.json", "disk is full");
     let rollback_path = format!("/b/dev/api/generations/{id1}/rollback");
-    let refused = wafer_block::http_codec::collect_http_response(
-        dev_post(&ctx, &rollback_path, json!({})).await,
-    )
-    .await;
-    assert_eq!(refused.status, 500);
-    let body: serde_json::Value = serde_json::from_slice(&refused.body).expect("json refusal");
-    let message = body["message"].as_str().expect("message");
-    assert!(message.contains("the rollback is live"), "{message}");
+    let (status, message) = refusal(dev_post(&ctx, &rollback_path, json!({})).await).await;
+    assert_eq!(status, 500, "{message}");
     assert!(message.contains("disk is full"), "{message}");
-    assert!(
-        message.contains("Retrying the same rollback repairs the workspace"),
-        "{message}"
-    );
 
-    // Which is true: the rolled-back site is what is served, and a
-    // generation carrying it is the active one.
+    // What was live is live, in the folder, in the workspace and in the
+    // ledger, and the generation that did not make it says why.
     assert_eq!(
         served(&ctx, "index.html").await.as_deref(),
-        Some(&b"v1"[..])
+        Some(&b"v2"[..])
+    );
+    assert_eq!(
+        read_file(&ctx, "site/index.html").await["content"],
+        "v2",
+        "the workspace still holds the site that is live"
     );
     let status = dev_status(&ctx).await;
-    let live = status["active_generation"]["id"]
-        .as_str()
-        .expect("an active generation")
-        .to_string();
-    assert!(
-        message.contains(&live),
-        "the message names {live}: {message}"
-    );
-    // And the workspace was left behind, still holding what the rollback
-    // replaced.
-    let read = output_json(
-        dev_post(
-            &ctx,
-            "/b/dev/api/files/read",
-            json!({"path": "site/index.html"}),
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(read["content"], "v2");
+    assert_eq!(status["active_generation"]["id"], g2["generation"]["id"]);
+    assert_eq!(status["active_generation"]["status"], "active");
+    assert_eq!(status["activation"], serde_json::Value::Null);
+    let newest = &list_generations(&ctx, Some(1)).await["generations"][0];
+    assert_eq!(newest["cause"], "rollback");
+    assert_eq!(newest["status"], "failed");
+    assert_eq!(newest["failure_message"], json!(message));
+    // Nothing went live, so no page was told anything did.
+    assert_eq!(control.announcements().len(), 2);
 
-    // The retry the message prescribes.
+    // The same rollback again, with nothing in its way.
     let retried = output_json(dev_post(&ctx, &rollback_path, json!({})).await).await;
     assert_eq!(retried["generation"]["cause"], "rollback", "{retried}");
-    let read = output_json(
-        dev_post(
-            &ctx,
-            "/b/dev/api/files/read",
-            json!({"path": "site/index.html"}),
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(read["content"], "v1", "the retry adopted the site");
+    assert_eq!(retried["generation"]["status"], "active", "{retried}");
     assert_eq!(
         served(&ctx, "index.html").await.as_deref(),
         Some(&b"v1"[..])
     );
+    assert_eq!(read_file(&ctx, "site/index.html").await["content"], "v1");
 }
 
 /// A rollback rewrites the workspace as well as publishing, and both have to
@@ -872,6 +940,323 @@ async fn a_failed_generation_publishes_why_it_failed() {
 }
 
 // ---------------------------------------------------------------------------
+// The journal first, then the site
+// ---------------------------------------------------------------------------
+
+/// The journal names a generation, and is saved, before the first of its
+/// files is written. So a process that ends any time after that — here at the
+/// earliest moment, with the save still under way — leaves a journal its next
+/// start finishes from.
+#[tokio::test]
+async fn nothing_is_published_before_the_journal_is_saved() {
+    let control = FakeControl::new();
+    let ctx = TestContext::with_dev(control.clone()).await;
+    write_file(&ctx, "site/index.html", "v1", None).await;
+
+    let saves = control.persists();
+    let _held = control.gate_next_persist();
+    let v1 = sha_of("v1");
+    let mut write = Box::pin(write_file(&ctx, "site/index.html", "v2", Some(&v1)));
+    drive_until(&mut write, || control.persists() > saves).await;
+
+    // The journal says what is being published, and none of it is yet.
+    let status = dev_status(&ctx).await;
+    assert_eq!(status["activation"]["phase"], "publishing", "{status}");
+    let publishing = status["activation"]["generation_id"].clone();
+    assert!(publishing.is_string(), "{status}");
+    assert_eq!(
+        served(&ctx, "index.html").await.as_deref(),
+        Some(&b"v1"[..])
+    );
+
+    // The process ends here, and the next one starts.
+    drop(write);
+    activation::converge_on_boot(&ctx, &ctx.dev_shared())
+        .await
+        .expect("converge");
+    assert_eq!(
+        served(&ctx, "index.html").await.as_deref(),
+        Some(&b"v2"[..])
+    );
+    let status = dev_status(&ctx).await;
+    assert_eq!(status["active_generation"]["id"], publishing);
+    assert_eq!(status["activation"], serde_json::Value::Null);
+}
+
+/// A journal that cannot be saved stops the publish before it starts: the
+/// request is refused with the reason, and no file of the site is touched.
+#[tokio::test]
+async fn a_publish_whose_journal_cannot_be_saved_changes_nothing() {
+    let control = FakeControl::new();
+    let ctx = TestContext::with_dev(control.clone()).await;
+    let g1 = write_file(&ctx, "site/index.html", "v1", None).await;
+
+    control.fail_next_persist("disk is full");
+    let before = ctx.storage_ops().len();
+    let (status, message) = refusal(
+        dev_post(
+            &ctx,
+            "/b/dev/api/files/write",
+            json!({
+                "path": "site/index.html",
+                "content": "v2",
+                "expected_sha256": sha_of("v1"),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, 500, "{message}");
+    assert!(message.contains("disk is full"), "{message}");
+
+    let ops = ctx.storage_ops()[before..].to_vec();
+    assert!(
+        !ops.iter().any(|op| op.contains("wafer-run/web/site")),
+        "the published site is not written to: {ops:#?}"
+    );
+    assert_eq!(
+        served(&ctx, "index.html").await.as_deref(),
+        Some(&b"v1"[..])
+    );
+    let status = dev_status(&ctx).await;
+    assert_eq!(status["active_generation"]["id"], g1["generation"]["id"]);
+    assert_eq!(status["activation"], serde_json::Value::Null);
+    let newest = &list_generations(&ctx, Some(1)).await["generations"][0];
+    assert_eq!(newest["status"], "failed");
+    assert_eq!(newest["failure_message"], json!(message));
+}
+
+/// The same for a generation with a new block: by then its runtime is built
+/// and swapped in, so the one that was serving goes back.
+#[tokio::test]
+async fn a_new_block_whose_journal_cannot_be_saved_is_not_left_running() {
+    let control = FakeControl::new();
+    let ctx = TestContext::with_dev(control.clone()).await;
+    let intent = compile_of(&ctx, &["hello"]).await;
+
+    control.fail_next_persist("disk is full");
+    let err = activation::request(
+        &ctx,
+        &ctx.dev_shared(),
+        GenerationCause::BlockCompile,
+        intent,
+        activation::Maintenance::Inline,
+    )
+    .await
+    .expect_err("a journal that cannot be saved must fail the activation");
+    assert!(err.to_string().contains("disk is full"), "{err}");
+
+    assert_eq!(control.rebuilds().len(), 1);
+    assert_eq!(control.restores(), 1, "the retained runtime went back");
+    assert_eq!(control.live_blocks(), None);
+    assert_eq!(
+        dev_status(&ctx).await["activation"],
+        serde_json::Value::Null
+    );
+}
+
+/// A store that does not answer while a rollback is being checked says
+/// nothing about the content the rollback names, so it is an error rather
+/// than a refusal of the request — and it ends the activation like any other:
+/// the generation is `failed` with the reason and nothing is in flight.
+#[tokio::test]
+async fn an_error_while_checking_a_rollback_leaves_nothing_in_flight() {
+    let ctx = TestContext::with_dev(FakeControl::new()).await;
+    let g1 = write_file(&ctx, "site/index.html", "v1", None).await;
+    let id1 = g1["generation"]["id"].as_str().expect("id").to_string();
+    let g2 = write_file(&ctx, "site/index.html", "v2", Some(&sha_of("v1"))).await;
+
+    // Activation opens every blob a rollback names (`blobs::exists`) with a
+    // streaming read; nothing else on this path makes one.
+    let unanswered = FailingServiceOpContext::failing_with(
+        ctx.clone(),
+        "wafer-run/storage",
+        vec![ServiceOp::STORAGE_GET_STREAMING],
+        WaferError::new(ErrorCode::Internal, "the store did not answer"),
+    );
+    let (status, message) = refusal(
+        handled_over(
+            &ctx,
+            &unanswered,
+            admin_msg("create", &format!("/b/dev/api/generations/{id1}/rollback")),
+            json!({}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, 500, "{message}");
+    assert!(message.contains("the store did not answer"), "{message}");
+
+    let newest = &list_generations(&ctx, Some(1)).await["generations"][0];
+    assert_eq!(newest["cause"], "rollback");
+    assert_eq!(newest["status"], "failed");
+    assert_eq!(newest["failure_message"], json!(message));
+    let status = dev_status(&ctx).await;
+    assert_eq!(status["activation"], serde_json::Value::Null);
+    assert_eq!(status["active_generation"]["id"], g2["generation"]["id"]);
+    assert_eq!(
+        served(&ctx, "index.html").await.as_deref(),
+        Some(&b"v2"[..])
+    );
+}
+
+/// Take away the ledger row of the generation that is being published. The
+/// activation does everything it would have done, except that its commit
+/// fails.
+async fn delete_the_row_in_flight(ctx: &TestContext) {
+    let journal = runtime_state::read(ctx).await.expect("read journal");
+    let publishing = journal
+        .desired_generation_id
+        .expect("an activation is going on");
+    generations::delete_many(ctx, &[publishing])
+        .await
+        .expect("delete the row");
+}
+
+/// The commit is the last thing that can fail, after the runtime, the site
+/// and the workspace have all changed, so this is the failure that has the
+/// most to put back.
+#[tokio::test]
+async fn a_rollback_whose_commit_fails_puts_back_everything_it_changed() {
+    let control = FakeControl::new();
+    let ctx = TestContext::with_dev(control.clone()).await;
+
+    // The target has no block; what is live has one, and another page.
+    let g1 = write_file(&ctx, "site/index.html", "v1", None).await;
+    let id1 = g1["generation"]["id"].as_str().expect("id").to_string();
+    activation::request(
+        &ctx,
+        &ctx.dev_shared(),
+        GenerationCause::BlockCompile,
+        compile_of(&ctx, &["hello"]).await,
+        activation::Maintenance::Inline,
+    )
+    .await
+    .expect("the block activates");
+    let live = write_file(&ctx, "site/index.html", "v2", Some(&sha_of("v1"))).await;
+    let live = live["generation"]["id"].as_str().expect("id").to_string();
+
+    let publishing = ctx.hold_next_storage_get("impresspress/dev", "blobs", &sha_of("v1"));
+    let rollback_path = format!("/b/dev/api/generations/{id1}/rollback");
+    let (refused, ()) = tokio::join!(dev_post(&ctx, &rollback_path, json!({})), async {
+        once_parked(&publishing).await;
+        delete_the_row_in_flight(&ctx).await;
+        publishing.release();
+    });
+    assert!(!publishing.budget_expired());
+    let (status, message) = refusal(refused).await;
+    assert_eq!(status, 500, "{message}");
+
+    // The runtime, the site and the workspace are what they were.
+    assert_eq!(control.restores(), 1, "the retained runtime went back");
+    let running: Vec<String> = control
+        .live_blocks()
+        .expect("a block set is live")
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    assert_eq!(running, vec!["site/hello".to_string()]);
+    assert_eq!(
+        served(&ctx, "index.html").await.as_deref(),
+        Some(&b"v2"[..])
+    );
+    assert_eq!(read_file(&ctx, "site/index.html").await["content"], "v2");
+
+    // And so is the ledger.
+    let status = dev_status(&ctx).await;
+    assert_eq!(status["active_generation"]["id"], json!(live));
+    assert_eq!(status["activation"], serde_json::Value::Null);
+    assert_eq!(
+        status_of_generation(&ctx, &live).await.as_deref(),
+        Some("active")
+    );
+}
+
+/// From the moment a rollback replaces the workspace's site until it is
+/// through or undone, an edit that arrives waits. It is then made to what the
+/// rollback leaves, and it is kept.
+#[tokio::test]
+async fn an_edit_that_arrives_while_a_rollback_is_undone_is_kept() {
+    let ctx = TestContext::with_dev(FakeControl::new()).await;
+    let g1 = write_file(&ctx, "site/index.html", "v1", None).await;
+    let id1 = g1["generation"]["id"].as_str().expect("id").to_string();
+    write_file(&ctx, "site/index.html", "v2", Some(&sha_of("v1"))).await;
+
+    let publishing = ctx.hold_next_storage_get("impresspress/dev", "blobs", &sha_of("v1"));
+    let rollback_path = format!("/b/dev/api/generations/{id1}/rollback");
+    let (refused, edited) = tokio::join!(dev_post(&ctx, &rollback_path, json!({})), async {
+        once_parked(&publishing).await;
+        delete_the_row_in_flight(&ctx).await;
+        // The next stop: the commit has failed and the site is going back.
+        let undoing = ctx.hold_next_storage_get("impresspress/dev", "blobs", &sha_of("v2"));
+        publishing.release();
+        once_parked(&undoing).await;
+
+        let mut edit = Box::pin(write_file(&ctx, "site/new.txt", "new", None));
+        for _ in 0..100 {
+            // As far as it can get while the rollback stands still.
+            assert!(futures::poll!(&mut edit).is_pending());
+            tokio::task::yield_now().await;
+        }
+        undoing.release();
+        let edited = edit.await;
+        assert!(!undoing.budget_expired());
+        edited
+    });
+    assert_eq!(refusal(refused).await.0, 500);
+    assert_eq!(edited["generation"]["status"], "active", "{edited}");
+    assert_eq!(
+        served_all(&ctx, &["index.html", "new.txt"]).await,
+        ["v2", "new"]
+    );
+    assert_eq!(
+        workspace_site(&ctx).await,
+        [("index.html", sha_of("v2")), ("new.txt", sha_of("new"))]
+            .map(|(path, sha)| (path.to_string(), sha))
+    );
+}
+
+/// Once the commit is through the generation is live, and that is what the
+/// caller is told, also when its row cannot be read back for the answer.
+#[tokio::test]
+async fn a_generation_whose_row_cannot_be_read_back_is_still_reported_live() {
+    let ctx = TestContext::with_dev(FakeControl::new()).await;
+    write_file(&ctx, "site/index.html", "v1", None).await;
+
+    // The write reads the active generation when it starts and its own when
+    // it is done.
+    let unreadable = FailingDbOpContext::new(
+        ctx.clone(),
+        vec![(ServiceOp::DATABASE_GET, generations::TABLE)],
+    )
+    .after_passing(1);
+    let written = output_json(
+        handled_over(
+            &ctx,
+            &unreadable,
+            admin_msg("create", "/b/dev/api/files/write"),
+            json!({
+                "path": "site/index.html",
+                "content": "v2",
+                "expected_sha256": sha_of("v1"),
+            }),
+        )
+        .await,
+    )
+    .await;
+    let reported = &written["generation"];
+    assert_eq!(reported["status"], "active", "{written}");
+
+    // Word for word what the ledger holds.
+    assert_eq!(
+        *reported,
+        dev_status(&ctx).await["active_generation"],
+        "{written}"
+    );
+    assert!(reported["activated_at"].is_string(), "{written}");
+}
+
+// ---------------------------------------------------------------------------
 // Boot recovery
 // ---------------------------------------------------------------------------
 
@@ -1009,6 +1394,141 @@ async fn a_failed_convergence_restores_the_previous_generation() {
     let detail =
         output_json(dev_get(&ctx, &format!("/b/dev/api/generations/{staged}")).await).await;
     assert_eq!(detail["summary"]["status"], "failed");
+}
+
+/// With nothing live to put back, a boot that cannot finish what the journal
+/// names leaves the published files as it found them: nothing it can read
+/// says what else should be there.
+#[tokio::test]
+async fn a_failed_convergence_with_nothing_live_leaves_the_published_site_alone() {
+    let ctx = TestContext::with_dev(FakeControl::new()).await;
+    write_file(&ctx, "site/index.html", "v1", None).await;
+    let staged = insert_staged_generation(&ctx, "v2").await;
+    let state = runtime_state::read(&ctx).await.expect("read journal");
+    runtime_state::write(
+        &ctx,
+        &RuntimeState {
+            active_generation_id: None,
+            desired_generation_id: Some(staged.clone()),
+            activation_phase: ActivationPhase::Publishing,
+            ..state
+        },
+    )
+    .await
+    .expect("journal");
+    blobs::delete(&ctx, &sha_of("v2")).await.expect("delete");
+
+    let blocks = activation::converge_on_boot(&ctx, &ctx.dev_shared())
+        .await
+        .expect("a failed convergence is not a failed boot");
+    assert!(blocks.is_empty(), "{blocks:?}");
+    assert_eq!(
+        served(&ctx, "index.html").await.as_deref(),
+        Some(&b"v1"[..])
+    );
+    assert_eq!(
+        status_of_generation(&ctx, &staged).await.as_deref(),
+        Some("failed")
+    );
+    assert_eq!(
+        dev_status(&ctx).await["activation"],
+        serde_json::Value::Null
+    );
+}
+
+/// Publish `v1` with `a{}`, then `v2` with `b{}`, and roll back to the first
+/// up to the moment its stylesheet is published and its `index.html`, which
+/// is always last, is not. There the process ends: the request is dropped.
+///
+/// Returns the generation that was live, and still is.
+async fn stop_a_rollback_half_way(ctx: &TestContext) -> String {
+    write_file(ctx, "site/index.html", "v1", None).await;
+    let target = write_file(ctx, "site/style.css", "a{}", None).await;
+    let target = target["generation"]["id"].as_str().expect("id").to_string();
+    write_file(ctx, "site/index.html", "v2", Some(&sha_of("v1"))).await;
+    let live = write_file(ctx, "site/style.css", "b{}", Some(&sha_of("a{}"))).await;
+
+    let hold = ctx.hold_next_storage_get("impresspress/dev", "blobs", &sha_of("v1"));
+    let rollback_path = format!("/b/dev/api/generations/{target}/rollback");
+    let mut rollback = Box::pin(dev_post(ctx, &rollback_path, json!({})));
+    drive_until(&mut rollback, || hold.was_reached()).await;
+    drop(rollback);
+    assert_eq!(
+        served_all(ctx, &["index.html", "style.css"]).await,
+        ["v2", "a{}"]
+    );
+    live["generation"]["id"].as_str().expect("id").to_string()
+}
+
+/// A rollback that ends half way is finished by the next start, the workspace
+/// included. So the next edit builds on the site that was rolled back to
+/// instead of bringing the replaced one back.
+#[tokio::test]
+async fn a_rollback_stopped_half_way_is_finished_at_boot() {
+    let ctx = TestContext::with_dev(FakeControl::new()).await;
+    stop_a_rollback_half_way(&ctx).await;
+
+    activation::converge_on_boot(&ctx, &ctx.dev_shared())
+        .await
+        .expect("converge");
+
+    // The next edit is to a file neither generation has.
+    let edited = write_file(&ctx, "site/new.txt", "new", None).await;
+    assert_eq!(edited["generation"]["status"], "active", "{edited}");
+    assert_eq!(
+        served_all(&ctx, &["index.html", "new.txt", "style.css"]).await,
+        ["v1", "new", "a{}"]
+    );
+    assert_eq!(
+        workspace_site(&ctx).await,
+        [
+            ("index.html", sha_of("v1")),
+            ("new.txt", sha_of("new")),
+            ("style.css", sha_of("a{}")),
+        ]
+        .map(|(path, sha)| (path.to_string(), sha))
+    );
+}
+
+/// A rollback the next start cannot finish is undone there instead: the
+/// folder the ended process left half published, and the workspace, whether
+/// or not it had got as far as replacing that.
+#[tokio::test]
+async fn a_rollback_boot_cannot_finish_is_undone() {
+    for adopted in [false, true] {
+        let ctx = TestContext::with_dev(FakeControl::new()).await;
+        let live = stop_a_rollback_half_way(&ctx).await;
+        if adopted {
+            // The save the rollback was about to make when it ended.
+            let mut ws = workspace::load(&ctx).await.expect("read workspace.json");
+            ws.insert("site/index.html", sha_of("v1"), 2);
+            ws.insert("site/style.css", sha_of("a{}"), 3);
+            workspace::save(&ctx, &ws)
+                .await
+                .expect("save workspace.json");
+        }
+
+        // Content the rollback needs is gone when the next process starts.
+        blobs::delete(&ctx, &sha_of("v1")).await.expect("delete");
+        activation::converge_on_boot(&ctx, &ctx.dev_shared())
+            .await
+            .expect("a rollback that cannot be finished is not a failed boot");
+
+        let status = dev_status(&ctx).await;
+        assert_eq!(status["active_generation"]["id"], json!(live));
+        assert_eq!(status["activation"], serde_json::Value::Null);
+        assert_eq!(
+            served_all(&ctx, &["index.html", "style.css"]).await,
+            ["v2", "b{}"],
+            "the published site, adopted: {adopted}"
+        );
+        assert_eq!(
+            workspace_site(&ctx).await,
+            [("index.html", sha_of("v2")), ("style.css", sha_of("b{}"))]
+                .map(|(path, sha)| (path.to_string(), sha)),
+            "the workspace's site, adopted: {adopted}"
+        );
+    }
 }
 
 /// Nothing in flight: convergence is a read that reports the block set the
@@ -1619,19 +2139,7 @@ async fn as_ungranted_block(
     msg: wafer_run::Message,
     body: serde_json::Value,
 ) -> wafer_run::OutputStream {
-    let dev = ctx
-        .blocks
-        .lock()
-        .expect("blocks mutex")
-        .get(impresspress_core::blocks::dev::BLOCK_NAME)
-        .cloned()
-        .expect("the fixture registers the dev block");
-    dev.handle(
-        &ctx.clone().running_as("test/ungranted"),
-        msg,
-        wafer_run::InputStream::from_bytes(serde_json::to_vec(&body).expect("encode body")),
-    )
-    .await
+    handled_over(ctx, &ctx.clone().running_as("test/ungranted"), msg, body).await
 }
 
 /// The three ledger reads the two tests below refuse.
@@ -2050,6 +2558,61 @@ async fn boot_clears_a_journal_that_names_an_unreadable_generation() {
         };
         assert_eq!(output_http_status(out).await, 409, "{path}");
     }
+}
+
+/// Saying so on the row is a courtesy to whoever reads the ledger later. A
+/// row that cannot be marked does not keep the instance from serving what is
+/// live.
+#[tokio::test]
+async fn a_boot_with_a_broken_journal_entry_still_serves() {
+    let ctx = TestContext::with_dev(FakeControl::new()).await;
+    let live = activation::request(
+        &ctx,
+        &ctx.dev_shared(),
+        GenerationCause::BlockCompile,
+        compile_of(&ctx, &["hello"]).await,
+        activation::Maintenance::Inline,
+    )
+    .await
+    .expect("activate a generation with a block");
+
+    let corrupt = repo::new_id();
+    generations::insert(
+        &ctx,
+        &NewGeneration {
+            id: corrupt.clone(),
+            parent_id: Some(live.generation.id.clone()),
+            cause: GenerationCause::BlockCompile,
+            site_manifest_json: r#"{"files":[]}"#.to_string(),
+            // Written by a build this one cannot read.
+            block_manifest_json: "not-json-at-all".to_string(),
+            manifest_sha256: "cc".to_string(),
+        },
+    )
+    .await
+    .expect("stage a corrupt generation");
+    journal_desired(&ctx, &corrupt).await;
+
+    let unmarkable = FailingDbOpContext::new(
+        ctx.clone(),
+        vec![
+            (ServiceOp::DATABASE_UPDATE, generations::TABLE),
+            (ServiceOp::DATABASE_BATCH, generations::TABLE),
+        ],
+    );
+    let blocks = activation::converge_on_boot(&unmarkable, &ctx.dev_shared())
+        .await
+        .expect("a row that cannot be marked must not fail the boot");
+    let names: Vec<&str> = blocks.iter().map(|spec| spec.name.as_str()).collect();
+    assert_eq!(names, ["site/hello"]);
+
+    let state = runtime_state::read(&ctx).await.expect("read journal");
+    assert_eq!(state.desired_generation_id, None);
+    assert_eq!(state.activation_phase, ActivationPhase::Idle);
+    assert_eq!(
+        state.active_generation_id.as_deref(),
+        Some(live.generation.id.as_str())
+    );
 }
 
 /// What a generation the journal named but boot could not read is closed

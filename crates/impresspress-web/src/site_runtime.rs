@@ -186,11 +186,12 @@ pub struct BrowserRuntimeControl {
     ///
     /// Read by [`install`] to decide whether the runtime already carries the
     /// block set the ledger says is active. A count of rebuilds (the
-    /// workspace's `generation` counter) could not answer that:
-    /// `activation::restore` folds a failed `restore_previous` into a message
-    /// and returns, so a runtime can be left carrying the block set of a
-    /// generation the ledger has just marked `Failed` — with the count bumped
-    /// by the rebuild that *did* succeed on the way in.
+    /// workspace's `generation` counter) could not answer that: an activation
+    /// that is being undone (`activation::Run::abandon`) adds a failed
+    /// `restore_previous` to its message and goes on, so a runtime can be left
+    /// carrying the block set of a generation the ledger has just marked
+    /// `Failed` — with the count bumped by the rebuild that *did* succeed on
+    /// the way in.
     last_built: RefCell<Option<Vec<DynamicBlockSpec>>>,
     /// The runtime the last successful [`RuntimeControl::rebuild`] swapped
     /// out, and the block set it was serving — design §7.3 step 4's "retaining
@@ -390,6 +391,12 @@ impl RuntimeControl for BrowserRuntimeControl {
         #[cfg(feature = "browser-devtools")]
         self.generation.set(self.generation.get().saturating_add(1));
         Ok(())
+    }
+
+    /// The database is in memory until it is exported, which a request does
+    /// once, at its end. This is that export, now.
+    async fn persist(&self) -> Result<(), String> {
+        impresspress_browser::flush_scope::persist_now().await
     }
 }
 
@@ -665,13 +672,14 @@ pub fn attach(factory: RuntimeFactory, options: SandboxOptions) -> (Rc<RuntimeFa
 /// their own — activating a seed that carries blocks, or converging on an
 /// interrupted activation — and rebuilding a second, identical runtime
 /// (migrations, block init and all) on the one boot that can least afford it
-/// is worth avoiding. But "some rebuild happened" is not the same claim:
-/// `activation::restore` folds a failed `rebuild(previous)` into a message and
-/// carries on, so a runtime can be left carrying the block set of a generation
-/// the ledger has just marked `Failed` while a count of rebuilds would record
-/// the rebuild that *did* succeed on the way in. Comparing the sets is what makes this
-/// step corrective rather than merely idempotent — including the case where
-/// the ledger says nothing is active and the runtime is holding a block.
+/// is worth avoiding. But "some rebuild happened" is not the same claim: an
+/// activation that is being undone adds a failed `restore_previous` to its
+/// message and goes on, so a runtime can be left carrying the block set of a
+/// generation the ledger has just marked `Failed` while a count of rebuilds
+/// would record the rebuild that *did* succeed on the way in. Comparing the
+/// sets is what makes this step corrective rather than merely idempotent —
+/// including the case where the ledger says nothing is active and the runtime
+/// is holding a block.
 ///
 /// Between 2 and 3, in a `browser-devtools` build only, a sandbox whose seed
 /// was imported before the bundle carried an `llms.txt` fetches and

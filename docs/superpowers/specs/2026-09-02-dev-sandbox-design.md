@@ -1352,6 +1352,22 @@ and read together with this list.
     server, which answers the root with `index.html` and has no other route
     to the shell.
 
+27. **§7.3 / amendment 13 — one order, one way back (2026-12-23).** Between
+    steps 4 and 5 the journal, by then at `Publishing`, is made durable:
+    `RuntimeControl` gains `persist`, which in the browser exports the
+    database there and then (`flush_scope::persist_now`) instead of at the
+    end of the request, so each activation costs one more export. The site's
+    files are durable as they are written, so from the first of them on, a
+    start finds a journal that says what was being published. After step 5 a
+    rollback puts its site into the workspace, under the workspace's lock,
+    which it keeps until step 6 is through or the activation is undone; a
+    rollback finished at boot does the same. Step 6 is one write: the new
+    row `Active`, the one it replaces `Superseded`, the journal at rest.
+    Every failure before that takes one way out: the retained runtime, the
+    site and the workspace go back, the row is `Failed` with the reason, and
+    the journal is at rest. Boot takes the same way for a generation it
+    cannot finish. Nothing after step 6 fails the call.
+
 ## 21. Definition of done
 
 - `browser-devtools` is off by default and absent from a normal bundle; the

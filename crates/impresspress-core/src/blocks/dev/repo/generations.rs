@@ -9,6 +9,8 @@
 //! stored before the type became a function of the path
 //! (`super::super::stored_types`). Every path, hash and size is kept.
 
+use std::collections::HashMap;
+
 use wafer_block::{
     db::{Filter, FilterOp, FilterTree, ListOptions, SortField},
     wire::database::BatchWrite,
@@ -35,10 +37,10 @@ pub enum GenerationStatus {
     /// Currently serving.
     Active,
     // Every writer stores the reason in the row's `failure_message`, which
-    // `GenerationSummary` publishes: `activation::abandon` (validation or
-    // activation failed), `retire_abandoned` (in flight when the process
-    // ended) and `abandon_dangling` (the journalled generation could not be
-    // loaded).
+    // `GenerationSummary` publishes: `super::abandon_activation` (validation
+    // or activation failed), `activation::retire_abandoned` (in flight when
+    // the process ended) and `activation::abandon_dangling` (the journalled
+    // generation could not be loaded).
     /// Abandoned: its validation or activation failed, the sandbox stopped
     /// before its activation finished, or on the next start its stored
     /// manifest could not be read back. `failure_message` says which.
@@ -308,6 +310,34 @@ pub async fn set_status(
     failure: Option<&str>,
     activated_at: Option<&str>,
 ) -> Result<(), WaferError> {
+    let data = status_columns(status, failure, activated_at);
+    db::update(ctx, TABLE, id, data).await?;
+    Ok(())
+}
+
+/// [`set_status`] as one write of a batch, for a status that changes together
+/// with another row (`super::commit_activation`, `super::abandon_activation`).
+/// An id no row has is not an error there: the batch answers `Updated(None)`
+/// for it.
+pub fn set_status_op(
+    id: &str,
+    status: GenerationStatus,
+    failure: Option<&str>,
+    activated_at: Option<&str>,
+) -> BatchWrite {
+    BatchWrite::Update {
+        collection: TABLE.to_string(),
+        id: id.to_string(),
+        data: status_columns(status, failure, activated_at),
+    }
+}
+
+/// The columns a status change writes.
+fn status_columns(
+    status: GenerationStatus,
+    failure: Option<&str>,
+    activated_at: Option<&str>,
+) -> HashMap<String, serde_json::Value> {
     let mut data = crate::util::json_map(serde_json::json!({
         "status": status.as_str(),
     }));
@@ -317,8 +347,7 @@ pub async fn set_status(
     if let Some(activated_at) = activated_at {
         data.insert("activated_at".into(), serde_json::json!(activated_at));
     }
-    db::update(ctx, TABLE, id, data).await?;
-    Ok(())
+    data
 }
 
 /// The `limit` newest generations, newest first.

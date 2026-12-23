@@ -105,7 +105,9 @@ pub fn restore_wafer(previous: Rc<wafer_run::Wafer>) {
 /// ## Durability and the work after the reply
 ///
 /// The request runs as one [`flush_scope`](crate::flush_scope): its
-/// mutations share one database export, and by the epoch rule
+/// mutations share one database export at its end, apart from what it asked
+/// to have written sooner
+/// ([`persist_now`](crate::flush_scope::persist_now)), and by the epoch rule
 /// (`flush_scope`'s module doc) this function does not return until every
 /// mutation completed before the request's end, whichever request made it,
 /// is in an export that has been written — so a response that reports a

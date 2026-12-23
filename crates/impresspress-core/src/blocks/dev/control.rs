@@ -12,12 +12,13 @@
 //!
 //! [`RuntimeControl`] is what a site needs to boot, converge and run its
 //! blocks: read a guest's report ([`RuntimeControl::inspect`]), rebuild,
-//! and restore. `WorkspaceControl` (`block-dev` only) adds what only the
-//! workspace's staging path and its page use — the dry-run `probe`, the
-//! runtime counter the status endpoint reports, and the announcement the
-//! page listens for. A build without `block-dev` has neither those methods
-//! nor the `ShellSource` the export reads, so no host can implement them
-//! there and no runtime module can call them.
+//! restore, and make the activation's journal durable
+//! ([`RuntimeControl::persist`]). `WorkspaceControl` (`block-dev` only) adds
+//! what only the workspace's staging path and its page use — the dry-run
+//! `probe`, the runtime counter the status endpoint reports, and the
+//! announcement the page listens for. A build without `block-dev` has neither
+//! those methods nor the `ShellSource` the export reads, so no host can
+//! implement them there and no runtime module can call them.
 //!
 //! # Validation is three steps, in this order
 //!
@@ -310,6 +311,23 @@ pub trait RuntimeControl: wafer_run::MaybeSend + wafer_run::MaybeSync {
     /// caller's failure report to say so; the runtime is then whatever the
     /// rebuild left live.
     async fn restore_previous(&self) -> Result<(), String>;
+
+    /// Make every write so far durable.
+    ///
+    /// An activation calls this once, when its journal names the generation
+    /// it is about to publish and before it writes the first site file. Site
+    /// files are durable as they are written, so the journal has to be
+    /// durable first: then, wherever the process stops, the next start knows
+    /// what was being published and finishes it.
+    ///
+    /// A host whose database writes are durable by the time they return
+    /// answers `Ok(())`. A host that holds them back until a request ends
+    /// writes them out here. `Err` fails the activation with nothing
+    /// published.
+    ///
+    /// Without a default body on purpose: which of the two a host is, only
+    /// the host knows.
+    async fn persist(&self) -> Result<(), String>;
 }
 
 /// The workspace's half of the host: what only the staging path, the status
