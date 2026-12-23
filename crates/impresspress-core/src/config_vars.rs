@@ -967,38 +967,40 @@ pub fn is_instance_owned_key(key: &str) -> bool {
 ///
 /// **Exactly one key: the bootstrap admin password.** The distinction is not
 /// about who reads these values but about which branch inside
-/// `auth::bootstrap::run` populates `wafer_run__auth__users`, because that
-/// table is the early-return that makes a value spent. `run` is called from
+/// `auth::bootstrap::run` creates an administrator, because having one is the
+/// early-return that makes a value spent
+/// (`platform_state::user_roles::admin_exists`). `run` is called from
 /// `AuthServiceImpl::init` on every provisioning build, on an `Init` whose
 /// auth migrations ran (no recorded migration state, even on Cloudflare's
 /// request path), and on every build while an email and a password, or a
-/// token, is configured (`auth::bootstrap::should_run`); on an empty table it
-/// has four branches:
+/// token, is configured (`auth::bootstrap::should_run`); on a site without an
+/// administrator it has four branches:
 ///
 /// 1. email + password → `bootstrap_with_email_password` inserts a `users` row
-///    (with its address proof) and a `local_credentials` row. From the next
-///    boot on, `run` returns early and never reads the password again: it
-///    survives as an argon2 hash, and the plaintext row is a spent copy no
-///    login consults. Clearable.
+///    (with its address proof), its `admin` grant and a `local_credentials`
+///    row. From the next boot on, `run` returns early and never reads the
+///    password again: it survives as an argon2 hash, and the plaintext row is
+///    a spent copy no login consults. Clearable.
 /// 2. token only → `bootstrap_with_token` installs the token's
 ///    `bootstrap_tokens` row and **creates no user at all**. The row is
 ///    installed once: every later boot finds it and leaves it as it is
-///    (`bootstrap_tokens::insert_if_absent`), expiry included. `users` stays
-///    empty until someone redeems the token, so until then the stored value
-///    is a LIVE credential, not a spent copy.
-/// 3. email alone → refused: `Init` fails, and nothing is written.
+///    (`bootstrap_tokens::insert_if_absent`), expiry included. The site has no
+///    administrator until someone redeems the token, so until then the stored
+///    value is a LIVE credential, not a spent copy.
+/// 3. a value that creates nobody (an email alone, a token its rule refuses)
+///    → reported, and nothing is written: `Init` fails on a site without any
+///    account and logs an error on one that has some.
 /// 4. neither → nothing.
 ///
 /// So `BOOTSTRAP_ADMIN_TOKEN` is deliberately NOT here. This predicate
-/// answers from the key alone, and only a token that has been redeemed into an
-/// admin user is spent; nothing in the key or its row says whether it has.
-/// `admin::ops::is_clearable_provisioning_credential` answers that by asking
-/// whether an account exists, on the one surface with a `Context` to ask
-/// through.
+/// answers from the key alone, and only a token of a site that has an
+/// administrator is spent; nothing in the key or its row says whether it has.
+/// `admin::ops::is_clearable_provisioning_credential` answers that with
+/// `admin_exists`, on the one surface with a `Context` to ask through.
 ///
 /// `BOOTSTRAP_ADMIN_EMAIL` is not here either, though it is spent in the same
-/// way as the password: `run` reads it only on that first boot (and refuses
-/// it alone there), and no sign-in reads it — signup, login, refresh and OAuth
+/// way as the password: `run` reads it only while the site has no
+/// administrator, and no sign-in reads it — signup, login, refresh and OAuth
 /// grant no role from it. It needs no exemption because it is not a
 /// credential: it is stored unflagged (unless an admin marks the row sensitive
 /// by hand, and can unmark it again), so the sensitive-empty guard this

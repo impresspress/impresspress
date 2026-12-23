@@ -16,7 +16,12 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use impresspress_core::{
     blocks::{
-        auth::repo::users,
+        auth::{
+            config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
+            repo::{local_credentials, users},
+            service::AuthServiceImpl,
+            AUTH_BLOCK_ID,
+        },
         dev::{
             activation::{self, ActivationIntent},
             artifacts, blobs,
@@ -31,10 +36,14 @@ use impresspress_core::{
             validation, workspace, DevShared,
         },
     },
+    platform_state::user_roles,
     test_support::{anon_msg, output_http_status, FailingDbOpContext, TestContext},
 };
 use wafer_block::{Allowlist, BlockCapabilities, ServiceOp};
-use wafer_core::clients::{config, database as db, storage};
+use wafer_core::{
+    clients::{config, database as db, storage},
+    interfaces::auth::service::AuthService as _,
+};
 use wafer_run::{AuthLevel, BlockEndpoint, BlockInfo};
 
 // ---------------------------------------------------------------------------
@@ -1780,6 +1789,153 @@ async fn an_account_made_after_the_first_attempt_is_kept() {
     ctx.sign_in(EMAIL, PASSWORD).await;
     let recorded = recorded_seed_error(&ctx).await.expect("the reason");
     assert!(recorded.contains("in use"), "{recorded}");
+}
+
+/// The administrator an instance makes for itself while it has none, as a
+/// browser build configures one.
+const STARTER: (&str, &str) = ("starter@example.com", "the-starter-password");
+/// The one account of the shop [`shop_with_an_owner`] exports.
+const OWNER: (&str, &str) = ("owner@shop.example", "the-owners-own-password");
+
+/// A bundle whose `data.json` is the export of a shop with one account,
+/// [`OWNER`], that has `role`.
+async fn shop_with_an_owner(role: users::InitialRole) -> MapFetch {
+    let (shop, _control) = shop_fixture().await;
+    let shop = shop.with_sign_in_added();
+    shop.seed_account(OWNER.0, OWNER.1, role).await;
+    let data = data_snapshot::export(&shop).await.expect("export the shop");
+    let (manifest, files) = with_data(&serde_json::to_vec(&data).expect("serialize"));
+    served(&manifest, files)
+}
+
+/// A new instance with a shop's tables, that can sign people in and has
+/// [`STARTER`] configured. It has not started yet.
+async fn new_instance() -> TestContext {
+    let (ctx, _control) = shop_fixture().await;
+    let mut ctx = ctx.with_sign_in_added();
+    ctx.set_config(BOOTSTRAP_ADMIN_EMAIL_KEY, STARTER.0);
+    ctx.set_config(BOOTSTRAP_ADMIN_PASSWORD_KEY, STARTER.1);
+    ctx
+}
+
+/// Auth's `Init`, which makes the first administrator.
+async fn init_auth(ctx: &TestContext) {
+    AuthServiceImpl
+        .init(&ctx.clone().running_as(AUTH_BLOCK_ID))
+        .await
+        .expect("auth's Init");
+}
+
+/// What a start does about accounts, in its order: auth's `Init`, then the
+/// look for a seed.
+async fn start(ctx: &TestContext, origin: &MapFetch) {
+    init_auth(ctx).await;
+    seed::on_boot(ctx, &ctx.dev_shared(), origin)
+        .await
+        .expect("the start goes on");
+}
+
+/// An account with one role, as [`accounts`] lists it.
+fn account(email: &str, role: &str) -> (String, Vec<String>) {
+    (email.to_string(), vec![role.to_string()])
+}
+
+/// Every account with its roles, in the order of the addresses.
+async fn accounts(ctx: &TestContext) -> Vec<(String, Vec<String>)> {
+    let grants = db::list_all(ctx, user_roles::TABLE, Vec::new())
+        .await
+        .expect("list the grants");
+    let mut accounts: Vec<(String, Vec<String>)> = db::list_all(ctx, users::TABLE, Vec::new())
+        .await
+        .expect("list the accounts")
+        .iter()
+        .map(|account| {
+            let text = |row: &db::Record, column: &str| {
+                row.data[column].as_str().unwrap_or_default().to_string()
+            };
+            let roles = grants
+                .iter()
+                .filter(|grant| text(grant, "user_id") == account.id)
+                .map(|grant| text(grant, "role"))
+                .collect();
+            (text(account, "email"), roles)
+        })
+        .collect();
+    accounts.sort();
+    accounts
+}
+
+/// Every row that says who can sign in and as what.
+async fn account_rows(ctx: &TestContext) -> Vec<serde_json::Value> {
+    let mut rows = Vec::new();
+    for table in [users::TABLE, local_credentials::TABLE, user_roles::TABLE] {
+        let mut found: Vec<_> = db::list_all(ctx, table, Vec::new())
+            .await
+            .expect("list the rows")
+            .into_iter()
+            .map(|row| serde_json::json!({ "table": table, "id": row.id, "data": row.data }))
+            .collect();
+        found.sort_by_key(|row| row["id"].to_string());
+        rows.append(&mut found);
+    }
+    rows
+}
+
+/// What the login route answers to `email` with `password`.
+async fn login(ctx: &TestContext, email: &str, password: &str) -> u16 {
+    let mut login = anon_msg("create", "/b/auth/api/login");
+    login.set_meta(wafer_block::meta::META_REQ_CLIENT_IP, "203.0.113.50");
+    let body = serde_json::json!({ "email": email, "password": password });
+    output_http_status(ctx.request_json(login, &body).await).await
+}
+
+/// A bundle's accounts replace the starter administrator. One that brings an
+/// administrator replaces it for good: no later start makes it again, and
+/// its password signs nobody in.
+#[tokio::test]
+async fn an_administrator_in_the_bundle_is_the_only_one() {
+    let origin = shop_with_an_owner(users::InitialRole::Admin).await;
+    let ctx = new_instance().await;
+    init_auth(&ctx).await;
+    assert_eq!(accounts(&ctx).await, [account(STARTER.0, "admin")]);
+
+    start(&ctx, &origin).await;
+    let imported = account_rows(&ctx).await;
+    for _ in 0..2 {
+        start(&ctx, &origin).await;
+    }
+
+    assert_eq!(accounts(&ctx).await, [account(OWNER.0, "admin")]);
+    assert_eq!(account_rows(&ctx).await, imported, "the further starts");
+    for email in [STARTER.0, OWNER.0] {
+        assert_eq!(login(&ctx, email, STARTER.1).await, 401, "{email}");
+    }
+    assert_eq!(login(&ctx, OWNER.0, OWNER.1).await, 200);
+}
+
+/// A bundle can bring accounts and no administrator. The instance makes its
+/// own then, at its next `Init`, beside the accounts it was given: whoever
+/// has the instance in front of them can manage it.
+#[tokio::test]
+async fn an_instance_whose_bundle_has_no_administrator_makes_its_own() {
+    let origin = shop_with_an_owner(users::InitialRole::User).await;
+    let ctx = new_instance().await;
+
+    start(&ctx, &origin).await;
+    assert_eq!(accounts(&ctx).await, [account(OWNER.0, "user")]);
+
+    start(&ctx, &origin).await;
+    let made = account_rows(&ctx).await;
+    assert_eq!(
+        accounts(&ctx).await,
+        [account(OWNER.0, "user"), account(STARTER.0, "admin")]
+    );
+
+    start(&ctx, &origin).await;
+    assert_eq!(account_rows(&ctx).await, made, "a further start");
+    for (email, password) in [STARTER, OWNER] {
+        assert_eq!(login(&ctx, email, password).await, 200, "{email}");
+    }
 }
 
 /// An account is stamped in whole seconds, and a test signs up within the

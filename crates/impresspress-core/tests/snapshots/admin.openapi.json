@@ -264,7 +264,7 @@
                     ]
                   },
                   "name": {
-                    "description": "Unique role name. This is the value stored in `user_roles.role` and\nchecked by the auth layer.",
+                    "description": "Unique role name, stored in `user_roles.role` and checked by the auth\nlayer. The spaces around it are dropped; an empty name, or one with a\ncomma, is refused with a 400.",
                     "type": "string"
                   },
                   "permissions": {
@@ -411,7 +411,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "description": "`PATCH /b/admin/api/iam/roles/{id}` request body. Every field is optional\nand only the ones present are applied. `name` is refused on a system role:\nrenaming `admin` would break auth.",
+                "description": "`PATCH /b/admin/api/iam/roles/{id}` request body. Every field is optional\nand only the ones present are applied. `name` follows the rules of a new\nrole's name, and is refused on a system role: renaming `admin` would break\nauth.",
                 "properties": {
                   "description": {
                     "type": [

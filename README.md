@@ -22,7 +22,7 @@ IMPRESSPRESS_LISTEN=127.0.0.1:8090 \
 
 Open <http://127.0.0.1:8090/b/auth/login> and sign in with `admin@example.com` and `admin123`. Local data is stored under `data/` by default.
 
-The email and password are read only on the first start, while there are no accounts: they create the admin, and are ignored after that. Set the email without the password (or a `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN`) and that first start refuses to run.
+The email and password are read while the site has no administrator: a start creates the admin from them, always as a new account, and ignores them once there is one. Instead of the two you can set `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN` to a random value of at least 32 characters and redeem it at `/b/auth/bootstrap` within 24 hours, choosing the email and password there. With only the email set, a site without any account refuses to start.
 
 The same variables can live in a `.env` file in the directory you start from (or the file `IMPRESSPRESS_ENV_FILE` names); a variable already exported wins. `serve --port` replaces the port of `IMPRESSPRESS_LISTEN` and keeps its host.
 

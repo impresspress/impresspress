@@ -448,6 +448,79 @@ login page. After three seconds the page now says that the visitor is signed in
 and offers "Continue", to where a sign-in without a return address goes. The
 signup page does the same.
 
+### First administrator: set up while the site has none
+
+**What changes.**
+
+- **An administrator ends the setup, not the first account.** The settings for
+  the first administrator, `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL` with
+  `..._PASSWORD`, or `..._TOKEN`, are read while the site has no administrator,
+  however many visitors have signed up by then. Once there is one they are
+  ignored, as before.
+- **The administrator is always a new account.** When the configured address
+  belongs to an account already, that account keeps its role, the site starts,
+  and the log says to choose another address.
+- **A token has at least 32 characters.** `/b/admin/api/settings` refuses a
+  shorter one, and no start installs one.
+- **Settings that create nobody**, an email without a password or a token, or a
+  shorter token, stop the start or the deploy of a site without any account. A
+  site that has accounts but no administrator starts, and its log says which
+  setting to correct.
+- **Redeeming a token** at `/b/auth/bootstrap` answers a 409 when the site has an
+  administrator or the address has an account. A redemption that creates nobody
+  leaves every token as it was. The one that creates the administrator ends every
+  other token.
+- **A token is redeemed and used for nothing else.** `require_role` of `auth@v1`
+  takes the credentials of an account, and no bootstrap token.
+- **Role names.** `POST /b/admin/api/iam/roles` and
+  `PATCH /b/admin/api/iam/roles/{id}` drop the spaces around a name and refuse
+  an empty one, or one with a comma, with a 400. A role that already has a comma
+  in its name keeps it, and each part between the commas counts as a role of its
+  own: rename it with `PATCH /b/admin/api/iam/roles/{id}`.
+
+**Why.** Visitors may sign up before the administrator is set up, and a mistake
+in the settings can be corrected in the same place.
+
+**Who has to act.**
+
+- A site that has no administrator yet and is set up with a shorter token.
+- Whoever sends the token as a bearer credential (`Authorization: Bearer`).
+- A site that has accounts, no administrator, and one of these settings: its next
+  start or deploy creates the administrator, or installs the token. On a native
+  server the values an earlier start stored count too, also when they are no
+  longer in its environment.
+- A project that has the token under `[vars]` in its wrangler overrides: a build
+  or a deploy refuses it there, as it does the email and the password.
+
+**What to do.**
+
+- Set a longer token, such as the output of `openssl rand -hex 32`, and start
+  the server or deploy again. A site that has its administrator needs no token:
+  remove a shorter one from the environment of a native server, whose log names
+  it at each start.
+- Redeem the token at `/b/auth/bootstrap`, and sign in as that administrator for
+  the calls that carried the token.
+- A Worker whose site should have no administrator: remove the settings.
+- A native server whose site has accounts but no administrator: choose one before
+  the first start of this version; a site that has its administrator has nothing
+  to delete. Stop the server, delete the stored values, and set the address and
+  password you want, or a token, in its environment. Set none of them if the site
+  should have no administrator.
+
+  ```sql
+  DELETE FROM impresspress__admin__variables
+   WHERE key IN ('WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL',
+                 'WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD',
+                 'WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN');
+  ```
+
+  The environment alone does not always decide. An address and a password there
+  replace stored ones, and a token replaces a stored token, but a stored address
+  and password come before any token, and the upgrade boot of "Config: your
+  `.env` applies again, and one boot decides the ties" keeps every stored value.
+- Take the token out of `[vars]` and set it with `wrangler secret put
+  WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN --name <worker>`.
+
 ### Pages: which addresses answer JSON to a browser
 
 An address is the API's when it starts `/b/{block}/api/` or

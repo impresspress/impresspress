@@ -47,7 +47,7 @@ use crate::{
     },
     http::{err_bad_request, err_forbidden},
     platform_state::{
-        user_roles,
+        user_roles::{self, RoleName},
         variables::{self, NewVariable, VariablePatch, VariableRow},
     },
     util::{validate_config_value, validate_declared_config_value, RecordExt},
@@ -277,8 +277,8 @@ pub(super) async fn role_name_taken(
     }
 }
 
-/// Create a role with the given name and optional description, writing an
-/// audit-log row. `description` / `permissions` default to empty.
+/// Create a role with the given name ([`RoleName`]) and optional description,
+/// writing an audit-log row. `description` / `permissions` default to empty.
 pub(super) async fn create_role(
     ctx: &dyn Context,
     msg: &Message,
@@ -286,9 +286,8 @@ pub(super) async fn create_role(
     description: Option<&str>,
     permissions: Option<Vec<String>>,
 ) -> Result<db::Record, OutputStream> {
-    if name.is_empty() {
-        return Err(err_bad_request("Role name is required"));
-    }
+    let name = RoleName::parse(name).map_err(|e| err_bad_request(&e))?;
+    let name = name.as_str();
     let admin_id = msg.user_id().to_string();
 
     let mut data = crate::util::json_map(serde_json::json!({
@@ -825,23 +824,24 @@ impl VariableRefusal {
 /// so may be cleared through the admin surface.
 ///
 /// The bootstrap password is spent the moment provisioning succeeds:
-/// `auth::bootstrap::run` early-returns once `wafer_run__auth__users` is
-/// non-empty, and the password survives as an argon2 hash in
-/// `local_credentials`, so the stored plaintext is a dead copy.
+/// `auth::bootstrap::run` early-returns once the site has an administrator,
+/// and the password survives as an argon2 hash in `local_credentials`, so the
+/// stored plaintext is a dead copy.
 ///
 /// The bootstrap TOKEN is the case the static
 /// [`crate::config_vars::is_provisioning_only_key`] cannot answer, and the same
 /// trap the password exemption exists to avoid was still set for it. Its
 /// branch of `bootstrap::run` creates NO user: the first boot that reads the
 /// plaintext installs its 24h `bootstrap_tokens` row, and every later boot
-/// while `users` is empty finds that row and leaves it alone. Until the token
-/// is redeemed it is the deployment's one admin path, so it is not spent, and
-/// the rule against clearing a secret holds for it. Once an admin user exists
-/// the token is redeemed and inert, and `into_row` flags it while
+/// finds that row and leaves it alone. While the site has no administrator the
+/// token is the deployment's one admin path, so it is not spent, and the rule
+/// against clearing a secret holds for it. Once an administrator exists no
+/// redemption accepts the token any more, and `into_row` flags it while
 /// `delete_variable` and `key_is_deletable` both refuse a declared
 /// `WAFER_RUN_SHARED__*` row — so without this it could never be cleared or
-/// deleted by any route. "Has the token been redeemed" is a checkable
-/// condition, not an unknowable one, so it is checked.
+/// deleted by any route. "Does the site have an administrator" is a checkable
+/// condition, not an unknowable one, so it is checked, with the question
+/// `run` and the redemption ask ([`user_roles::admin_exists`]).
 ///
 /// A read failure answers `false`: not knowing whether the token is still live
 /// keeps the guard on, which costs an operator one refused clear rather than a
@@ -850,9 +850,9 @@ impl VariableRefusal {
 /// The token is handled HERE rather than widened into
 /// `is_provisioning_only_key` because that predicate is also consulted by
 /// `blocks::config`'s `CONFIG_SET`, which runs over the raw `DatabaseService`
-/// with no `Context` to read `users` through. Widening it there would have
-/// exempted an UNREDEEMED token on a surface that cannot check — the narrower
-/// static rule keeps that path refusing, which is the safe answer.
+/// with no `Context` to read `user_roles` through. Widening it there would
+/// have exempted an UNREDEEMED token on a surface that cannot check — the
+/// narrower static rule keeps that path refusing, which is the safe answer.
 async fn is_clearable_provisioning_credential(ctx: &dyn Context, key: &str) -> bool {
     if crate::config_vars::is_provisioning_only_key(key) {
         return true;
@@ -860,11 +860,7 @@ async fn is_clearable_provisioning_credential(ctx: &dyn Context, key: &str) -> b
     if key != crate::blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_KEY {
         return false;
     }
-    // Redeemed exactly when an admin user exists.
-    matches!(
-        crate::blocks::auth::repo::users::any_exists(ctx).await,
-        Ok(true)
-    )
+    matches!(user_roles::admin_exists(ctx).await, Ok(true))
 }
 
 /// Hand a config key back to the process environment: release its pin so the
@@ -1350,13 +1346,13 @@ pub(super) async fn update_variable(
         // plaintext admin password it no longer needs and cannot remove by any
         // route. The guard's own reasoning — clearing it "would break auth" —
         // does not reach these: `auth::bootstrap::run` is their only reader and
-        // early-returns once the `users` table is non-empty, by which point the
-        // password is an argon2 hash in `local_credentials` and the token a
-        // sha256 in `bootstrap_tokens`. Clearing it before provisioning is
-        // equally safe: bootstrap then creates no admin — it logs `"no
-        // bootstrap admin configured"`, or, with the email still set, fails
-        // `Init` naming the missing password — and the value is re-settable,
-        // so neither is a lockout.
+        // early-returns once the site has an administrator, by which point the
+        // password is an argon2 hash in `local_credentials` and no redemption
+        // accepts the token. Clearing the password before provisioning is
+        // equally safe: bootstrap then creates no admin and says so — in the
+        // log, or, with the email still set on a site without any account, by
+        // failing `Init` — and the value is re-settable, so neither is a
+        // lockout.
         //
         // NOTE the deliberate difference from the mask: an EMPTY value is a
         // refusal here but means "leave the stored value alone" on the two
@@ -1511,7 +1507,7 @@ mod tests {
     // --- End-to-end regression tests for the security drifts this module
     // closes. They run the ops functions against the real DatabaseBlock (via
     // TestContext) so they exercise the same statements both surfaces now share.
-    use crate::test_support::{admin_msg, TestContext};
+    use crate::test_support::{admin_msg, bootstrap_token, TestContext};
 
     /// Assert an ops call succeeded. `OutputStream` (the `Err` arm) isn't
     /// `Debug`, so `.expect()` can't be used directly.
@@ -2678,44 +2674,45 @@ mod tests {
         .is_ok()
     }
 
-    /// The token exemption turns on whether the token has been REDEEMED.
+    /// The bootstrap token may be cleared once the site has an administrator.
     ///
-    /// Unredeemed (`users` empty) it is a live credential: its
+    /// Until then it is a live credential, whoever else has an account: its
     /// `bootstrap_tokens` row is the deployment's one admin path, so the rule
-    /// against clearing a secret holds for it. Redeemed, it is inert —
-    /// and since `into_row` now flags it and `delete_variable` refuses a
-    /// declared `WAFER_RUN_SHARED__*` row, refusing the clear too would leave
-    /// a plaintext credential removable by no route at all, which is the exact
-    /// trap the password exemption exists to avoid.
+    /// against clearing a secret holds for it. Afterwards nothing reads it,
+    /// and since `into_row` flags it and `delete_variable` refuses a declared
+    /// `WAFER_RUN_SHARED__*` row, a refused clear would leave a plaintext
+    /// credential removable by no route at all, which is the exact trap the
+    /// password exemption exists to avoid.
     #[tokio::test]
-    async fn the_bootstrap_token_is_clearable_only_once_it_has_been_redeemed() {
+    async fn the_bootstrap_token_is_clearable_once_there_is_an_administrator() {
         use crate::blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_KEY as KEY;
 
-        // Unredeemed: no users yet.
         let ctx = TestContext::with_admin()
             .await
             .with_auth_added()
             .await
             .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
         let msg = admin_msg("update", "/admin/settings");
-        expect_ok(create_variable(&ctx, &msg, KEY, "tok", None, None, true).await);
+        let token = bootstrap_token("stored");
+        expect_ok(create_variable(&ctx, &msg, KEY, &token, None, None, true).await);
         assert!(
             !try_clear_token(&ctx, &msg).await,
-            "an unredeemed token is live; clearing it would be a lockout"
+            "a new site's token is live; clearing it would be a lockout"
         );
 
-        // Redeemed: an admin user exists.
-        let ctx = TestContext::with_admin()
-            .await
-            .with_auth_added()
-            .await
-            .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
+        ctx.seed_auth_user("user_1").await;
+        assert!(
+            !try_clear_token(&ctx, &msg).await,
+            "an ordinary account changes nothing about that"
+        );
+
         ctx.seed_auth_user("admin_1").await;
-        let msg = admin_msg("update", "/admin/settings");
-        expect_ok(create_variable(&ctx, &msg, KEY, "tok", None, None, true).await);
+        crate::platform_state::user_roles::assign(&ctx, "admin_1", "admin", "")
+            .await
+            .expect("make admin_1 an administrator");
         assert!(
             try_clear_token(&ctx, &msg).await,
-            "a redeemed token is inert and must be removable"
+            "with an administrator the token is spent and must be removable"
         );
     }
 
@@ -2790,13 +2787,13 @@ mod tests {
 
     /// The bootstrap TOKEN must stay unclearable, unlike the password.
     ///
-    /// The difference is which branch of `auth::bootstrap::run` populates
-    /// `wafer_run__auth__users`: the email+password branch inserts a user, so
-    /// from the next boot `run` early-returns and the password is spent. The
-    /// token branch installs only a `bootstrap_tokens` row and creates NO
-    /// user, so `users` stays empty and the stored token stays a live
-    /// credential until someone redeems it. Until then it is not spent, and
-    /// the rule against clearing a secret holds for it.
+    /// The difference is which branch of `auth::bootstrap::run` creates the
+    /// administrator: the email+password branch does, so from the next boot
+    /// `run` early-returns and the password is spent. The token branch
+    /// installs only a `bootstrap_tokens` row and creates NO account, so the
+    /// stored token stays a live credential until someone redeems it. Until
+    /// then it is not spent, and the rule against clearing a secret holds for
+    /// it.
     #[tokio::test]
     async fn the_bootstrap_token_cannot_be_cleared_but_the_password_can() {
         use crate::blocks::auth::config::{
@@ -2828,7 +2825,7 @@ mod tests {
                 &ctx,
                 &msg,
                 BOOTSTRAP_ADMIN_TOKEN_KEY,
-                "tok",
+                &bootstrap_token("stored"),
                 None,
                 None,
                 true,

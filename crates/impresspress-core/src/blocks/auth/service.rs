@@ -6,10 +6,9 @@
 //! [`crate::crypto::verify_access_token`] accepts resolves to its `sub`. Any
 //! other token is looked up as a personal access token in
 //! `wafer_run__auth__personal_access_tokens` (whose `last_used_at` is bumped),
-//! and a request carrying neither is unauthenticated.
-//!
-//! `require_role(Admin)` additionally honours an unexpired bootstrap token
-//! presented as a Bearer, which is how the first admin is created.
+//! and a request carrying neither is unauthenticated. A bootstrap token is not
+//! a credential here: it is redeemed for the first administrator's account
+//! (`auth_ui::api::bootstrap`), and that account signs in like every other.
 //!
 //! The session table holds no credential a request presents. A row there is a
 //! login family (B12): a device on the userportal list, and the liveness every
@@ -482,24 +481,6 @@ impl AuthService for AuthServiceImpl {
         msg: &Message,
         role: Role,
     ) -> Result<UserId, AuthError> {
-        // Bootstrap-token fast path: if the caller presents a Bearer token
-        // that matches an unexpired row in `bootstrap_tokens`, grant Admin.
-        // Bootstrap tokens are not tied to a user — use a sentinel id.
-        // Admin-gated handlers read `role`, not id, at this stage (user-id
-        // coupling lands in Plan A2 when bootstrap consumption creates the
-        // first real admin user).
-        if matches!(role, Role::Admin) {
-            if let Some(bearer) = bearer_from(msg) {
-                let h = hash_token(&bearer);
-                let valid = super::repo::bootstrap_tokens::is_valid(ctx, &h)
-                    .await
-                    .map_err(|e| backend_error(e, "auth: bootstrap token lookup"))?;
-                if valid {
-                    return Ok(UserId("bootstrap".to_string()));
-                }
-            }
-        }
-
         let uid = self.require_user(ctx, msg).await?;
         // Admin is determined by the account's `user_roles` grants, the one
         // representation of a role, read through the same `get_user_roles`
@@ -560,7 +541,10 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::test_support::{access_token_for, TestContext};
+    use crate::{
+        platform_state::user_roles,
+        test_support::{access_token_for, TestContext},
+    };
 
     /// A `Message` presenting `token` the way the router presents the
     /// `auth_token` cookie: as an `Authorization: Bearer` header.
@@ -639,7 +623,7 @@ mod tests {
     #[tokio::test]
     async fn init_is_idempotent() {
         // Running init twice must be safe — migrations track applied
-        // versions and bootstrap short-circuits when users already exist.
+        // versions and bootstrap does nothing without a configured credential.
         // Admin pre-applied for the same reason as above.
         let ctx = Arc::new(
             TestContext::with_admin()
@@ -710,47 +694,48 @@ mod tests {
         ctx
     }
 
-    /// The `users` reads the bootstrap could send, refused.
-    fn refusing_users_reads(ctx: &TestContext) -> crate::test_support::FailingDbOpContext {
+    /// The read the bootstrap starts with, refused: whether there is an
+    /// administrator. An `Init` that runs the bootstrap fails on it.
+    ///
+    /// Names `user_roles::TABLE` only to aim the fault injector.
+    fn refusing_the_bootstrap_read(ctx: &TestContext) -> crate::test_support::FailingDbOpContext {
         crate::test_support::FailingDbOpContext::new(
             ctx.clone(),
             vec![
-                ("database.list", users::TABLE),
-                ("database.count", users::TABLE),
+                ("database.list", user_roles::TABLE),
+                ("database.count", user_roles::TABLE),
             ],
         )
     }
 
-    /// A settled cold isolate with no bootstrap key reads nothing from
-    /// `users`: the bootstrap is provisioning, not every-build work. The
-    /// refused reads would fail `Init` if sent.
-    ///
-    /// Names `users::TABLE` only to aim the fault injector.
+    /// A settled cold isolate with no bootstrap key does not ask whether there
+    /// is an administrator: the bootstrap is provisioning, not every-build
+    /// work. The refused read would fail `Init` if sent.
     #[tokio::test]
-    async fn a_settled_request_path_init_without_a_bootstrap_key_reads_no_users() {
+    async fn a_settled_request_path_init_without_a_bootstrap_key_runs_no_bootstrap() {
         let ctx = settled_request_path_ctx().await;
         AuthServiceImpl
-            .init(&refusing_users_reads(&ctx))
+            .init(&refusing_the_bootstrap_read(&ctx))
             .await
-            .expect("no users read, so nothing to refuse");
+            .expect("nothing is asked, so nothing is refused");
     }
 
     /// The same build on a provisioning build, or with auth's schema fresh,
     /// does run the bootstrap: the refused read fails `Init`. Each case also
-    /// boots with the reads allowed, so the only thing that fails it is the
-    /// `users` read (the error itself is masked, as every backend fault is).
+    /// boots with the read allowed, so the only thing that fails it is that
+    /// read (the error itself is masked, as every backend fault is).
     #[tokio::test]
     async fn a_provisioning_or_freshly_migrated_init_runs_the_bootstrap() {
         let mut provisioning = settled_request_path_ctx().await;
         provisioning.set_config(crate::migration_helper::RUN_MIGRATIONS_KEY, "1");
         AuthServiceImpl
-            .init(&refusing_users_reads(&provisioning))
+            .init(&refusing_the_bootstrap_read(&provisioning))
             .await
-            .expect_err("a provisioning build asks whether an account exists");
+            .expect_err("a provisioning build asks whether there is an administrator");
         AuthServiceImpl
             .init(&provisioning)
             .await
-            .expect("with the users read allowed, the same Init succeeds");
+            .expect("with the read allowed, the same Init succeeds");
 
         let fresh = || async {
             TestContext::with_admin()
@@ -760,7 +745,7 @@ mod tests {
         let refused = fresh().await;
         assert!(!crate::migration_helper::is_provisioning_build(&refused));
         AuthServiceImpl
-            .init(&refusing_users_reads(&refused))
+            .init(&refusing_the_bootstrap_read(&refused))
             .await
             .expect_err(
                 "an Init that applied auth's schema asks too, even off a provisioning build",
@@ -768,24 +753,35 @@ mod tests {
         AuthServiceImpl
             .init(&fresh().await)
             .await
-            .expect("with the users read allowed, the same Init succeeds");
+            .expect("with the read allowed, the same Init succeeds");
     }
 
     /// An email left configured after the bootstrap is not a credential that
-    /// can create an admin, so a settled cold isolate reads no `users` for it
-    /// (and neither for a password alone).
+    /// can create an admin, so a settled cold isolate asks nothing because of
+    /// it. Neither for a password alone, nor for a token that is too short.
     #[tokio::test]
-    async fn a_leftover_bootstrap_email_costs_a_cold_isolate_no_users_read() {
-        for key in [
-            crate::blocks::auth::config::BOOTSTRAP_ADMIN_EMAIL_KEY,
-            crate::blocks::auth::config::BOOTSTRAP_ADMIN_PASSWORD_KEY,
+    async fn a_value_that_creates_nobody_runs_no_bootstrap_on_a_cold_isolate() {
+        let short = &crate::test_support::bootstrap_token("short")[1..];
+        for (key, value) in [
+            (
+                crate::blocks::auth::config::BOOTSTRAP_ADMIN_EMAIL_KEY,
+                "left-over@example.com",
+            ),
+            (
+                crate::blocks::auth::config::BOOTSTRAP_ADMIN_PASSWORD_KEY,
+                "left-over",
+            ),
+            (
+                crate::blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_KEY,
+                short,
+            ),
         ] {
             let mut ctx = settled_request_path_ctx().await;
-            ctx.set_config(key, "left-over@example.com");
+            ctx.set_config(key, value);
             AuthServiceImpl
-                .init(&refusing_users_reads(&ctx))
+                .init(&refusing_the_bootstrap_read(&ctx))
                 .await
-                .unwrap_or_else(|e| panic!("{key} alone sends no users read: {e:?}"));
+                .unwrap_or_else(|e| panic!("{key} alone sends no read: {e:?}"));
         }
     }
 
@@ -795,14 +791,14 @@ mod tests {
     #[tokio::test]
     async fn a_bound_bootstrap_credential_bootstraps_on_a_request_path_build() {
         let mut ctx = settled_request_path_ctx().await;
-        let token = "a-bootstrap-token-forwarded-after-deploy";
+        let token = crate::test_support::bootstrap_token("forwarded-after-deploy");
         ctx.set_config(
             crate::blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_KEY,
-            token,
+            &token,
         );
         AuthServiceImpl.init(&ctx).await.expect("init");
         assert!(
-            super::super::repo::bootstrap_tokens::is_valid(&ctx, &hash_token(token))
+            super::super::repo::bootstrap_tokens::is_valid(&ctx, &hash_token(&token))
                 .await
                 .expect("read"),
             "the bound credential installed its token"

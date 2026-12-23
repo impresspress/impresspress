@@ -1,32 +1,34 @@
 //! A native restart with a bootstrap token still configured boots.
 //!
-//! `auth::bootstrap::run` runs at every auth `Init` while no account exists,
-//! and every boot runs `Init`. Until 2026-10 each one inserted the token's
-//! `bootstrap_tokens` row again; its `token_hash` is UNIQUE, so the second
-//! boot of a deployment provisioned by token failed auth's `Init` and refused
-//! to start until someone redeemed the token. Now the first boot installs the
-//! row and every later one finds it and leaves it as it is, expiry included.
+//! Every boot runs auth's `Init`, which installs the token while the site has
+//! no administrator (`auth::bootstrap::run`). Until 2026-10 each one inserted
+//! the token's `bootstrap_tokens` row again; its `token_hash` is UNIQUE, so the
+//! second boot of a deployment provisioned by token failed auth's `Init` and
+//! refused to start until someone redeemed the token. Now the first boot
+//! installs the row and every later one finds it and leaves it as it is,
+//! expiry included.
 //!
 //! Each boot is the runtime the server binary builds and boots
 //! (`build_native_runtime` + `boot_native`) over a freshly opened database
 //! service, as a restarted process opens it, with the token in its
 //! environment.
 //!
-//! The SQLite test runs everywhere. The PostgreSQL one needs a server, so it
+//! The SQLite tests run everywhere. The PostgreSQL one needs a server, so it
 //! is `#[ignore]`d; CI's `test-postgres` job runs it with
 //! `IMPRESSPRESS_TEST_POSTGRES_URL` naming a database it may create others
 //! from.
 
 use std::collections::HashMap;
 
-use impresspress_core::blocks::auth::{
-    config::BOOTSTRAP_ADMIN_TOKEN_KEY, repo::bootstrap_tokens, service::hash_token,
+use impresspress_core::{
+    blocks::auth::{
+        config::BOOTSTRAP_ADMIN_TOKEN_KEY, repo::bootstrap_tokens, service::hash_token,
+    },
+    test_support::bootstrap_token,
 };
 use impresspress_native::{InfraConfig, ListenerEnv};
 use impresspress_server::{boot_native, build_native_runtime, AppHooks};
 use wafer_block::db::ListOptions;
-
-const TOKEN: &str = "a bootstrap token for the restart test";
 
 fn infra(
     db_type: wafer_sql_utils::Backend,
@@ -104,17 +106,18 @@ async fn token_rows(infra: &InfraConfig) -> Vec<(String, String)> {
 /// The first boot installs the token; two restarts leave its one row exactly
 /// as the first boot wrote it.
 async fn a_restart_keeps_the_first_boot_s_token(infra: &InfraConfig) {
-    boot(infra, Some(TOKEN)).await;
+    let token = bootstrap_token("restart");
+    boot(infra, Some(&token)).await;
     let first = token_rows(infra).await;
     assert_eq!(first.len(), 1, "the first boot installs the token");
     assert_eq!(
         first[0].0,
-        impresspress_core::util::hex_encode(&hash_token(TOKEN)),
+        impresspress_core::util::hex_encode(&hash_token(&token)),
         "the row is the configured token's"
     );
 
-    boot(infra, Some(TOKEN)).await;
-    boot(infra, Some(TOKEN)).await;
+    boot(infra, Some(&token)).await;
+    boot(infra, Some(&token)).await;
     assert_eq!(
         token_rows(infra).await,
         first,
@@ -133,7 +136,8 @@ async fn two_runtimes_installing_at_once_leave_one_row(infra: &InfraConfig) {
     boot(infra, None).await;
     assert!(token_rows(infra).await.is_empty());
 
-    tokio::join!(boot(infra, Some(TOKEN)), boot(infra, Some(TOKEN)));
+    let token = bootstrap_token("at-once");
+    tokio::join!(boot(infra, Some(&token)), boot(infra, Some(&token)));
     assert_eq!(token_rows(infra).await.len(), 1);
 }
 
