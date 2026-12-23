@@ -53,6 +53,7 @@ site never sends it.
 - Set `IMPRESSPRESS_LISTEN` or `--port` to an address that is free, and let the
   service manager start a server that ended again (`Restart=on-failure` in a
   systemd unit, `--restart on-failure` with Docker).
+- `listen (host:port) is required` means that `IMPRESSPRESS_LISTEN` is empty.
 - Let `Start` fail only when the block is of no use without what it did not get.
 - In code, `Wafer::run_start_lifecycle()` returns a `Result`: on an error call
   `shutdown()`, and do not go on to `bind_all()`. `listen` of
@@ -88,7 +89,9 @@ merged, and `.` and `..` are resolved. `/b/storage/my%20files/`,
   `My Photo.png` at `/My%20Photo.png`, `café.html` at `/caf%C3%A9.html`.
 - The paths a project writes itself work with or without escapes: the prefixes
   given to `add_route` and `add_refined_route`, and the endpoints a block
-  declares. `/x/my files/` and `/x/my%20files/` are the same.
+  declares. `/x/my files/` and `/x/my%20files/` are the same. Two endpoints that
+  differ only in that way are one route declared twice, which ends the start
+  with an error that names both.
 - In a block written with `wafer_guest`, `request.param("name")` is decoded:
   `café`, not `caf%C3%A9`. `request.path` stays escaped.
 - An object key that has an empty part, or a part that is `.` (`a//b.txt`), is
@@ -102,10 +105,11 @@ by the same text.
 **Who has to act.** Whoever
 
 - has a site file whose name itself holds an escape, such as `a%20b.png`,
-- builds the addresses of such object keys in a client of their own,
+- has objects with such keys, and asks for them with `@impresspress/sdk` or with
+  a client of their own,
 - has a block written with `wafer_guest` that decodes `request.param(..)`, or
-  whose paths or parameters hold more than letters, digits, `-`, `.`, `_` and
-  `~`,
+  whose paths or parameters hold a `//`, or more than letters, digits, `-`, `.`,
+  `_` and `~`,
 - or has a block or a host in Rust that compares the path, takes data out of
   it, or writes `req.resource`.
 
@@ -113,13 +117,15 @@ by the same text.
 
 - That file is now asked for as `/a%2520b.png`. Renamed to `a b.png`, it keeps
   its address `/a%20b.png`.
-- Encode a key part by part, and one with an empty part, a `.` or a `..` as a
-  whole, its slashes as `%2F`.
+- Update `@impresspress/sdk` together with the server: an older one sends
+  `…/objects/a//b.txt` as it is, and so reads, or deletes, the object `a/b.txt`.
+  A client of your own encodes a key part by part, and one with an empty part, a
+  `.` or a `..` as a whole, its slashes as `%2F`.
 - Remove that decoding when the block is next compiled. A compiled block has to
   be built again, with the new `wafer_guest`, only if a path it declares, or a
   parameter it does not decode, contains a `*`, `[`, `]`, `^` or `|`, a `%` that
   starts no escape, an escape that this spelling writes otherwise (`%40` is `@`,
-  `%c3` is `%C3`), or a `//`, which the path then has to write as `/`.
+  `%c3` is `%C3`), or a `//`.
 - `msg.path()`, `req.resource` and `http.path` hold the one spelling, and
   `http.raw_path` the path as it was received: read a URL inside the path, or
   a signature over it, from there. Put a path of your own through
