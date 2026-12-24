@@ -92,6 +92,13 @@ pub fn restore_wafer(previous: Rc<wafer_run::Wafer>) {
     RUNTIME.with(|r| *r.borrow_mut() = Some(previous));
 }
 
+/// Drop the stored runtime. For tests, which start more than once in the
+/// thread a worker starts once in.
+#[cfg(any(test, feature = "test-support"))]
+pub fn forget_wafer() {
+    RUNTIME.with(|r| *r.borrow_mut() = None);
+}
+
 /// Convert a browser `Request` into a WAFER `Message`, dispatch through
 /// the currently active `Wafer`'s `site-main` flow, and return a browser
 /// `Response` together with a promise for the work the request left to run
@@ -365,13 +372,9 @@ mod tests {
         wafer_run::Wafer::new(cfg).expect("wafer")
     }
 
-    fn reset() {
-        RUNTIME.with(|r| *r.borrow_mut() = None);
-    }
-
     #[wasm_bindgen_test]
     fn first_store_succeeds_and_second_cold_store_fails() {
-        reset();
+        forget_wafer();
         assert!(!is_initialized());
         store_wafer(empty_wafer()).expect("first store");
         assert!(is_initialized());
@@ -383,7 +386,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn replace_returns_the_previous_runtime_and_keeps_it_alive() {
-        reset();
+        forget_wafer();
         store_wafer(empty_wafer()).unwrap();
         let held = current_wafer().expect("current");
         let previous = replace_wafer(empty_wafer()).expect("replace");
@@ -402,7 +405,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn replace_before_store_is_an_error() {
-        reset();
+        forget_wafer();
         assert!(replace_wafer(empty_wafer()).is_err());
     }
 
@@ -638,7 +641,7 @@ export function refuseResponses(count) {
                 policy.to_string(),
             )]));
             wafer.seal().await.expect("seal");
-            reset();
+            forget_wafer();
             store_wafer(wafer).expect("store");
             db
         }

@@ -925,17 +925,18 @@ pub fn make_database_service() -> std::sync::Arc<dyn DatabaseService> {
     std::sync::Arc::new(BrowserDatabaseService)
 }
 
-/// The sql.js-on-Node fixtures every live database test shares — this
-/// crate's, and those of a crate built on it (`impresspress-web`'s boot
-/// tests), which turns on the `test-support` feature for its test build only:
-/// an in-memory OPFS, a count of the writes made to it, and a fresh database
-/// on it.
+/// The browser-on-Node fixtures every live test shares — this crate's, and
+/// those of a crate built on it (`impresspress-web`'s boot tests), which turns
+/// on the `test-support` feature for its test build only: an in-memory OPFS,
+/// counts of what is read from it and written to it, and a fresh database on
+/// it.
 ///
 /// Under `wasm-pack test --node`, `js/test/node-hooks.mjs` points bridge.js's
 /// `/vendor/sql-wasm-esm.js` import at the vendored sql.js build, and
 /// [`install_memory_opfs`](test_support::install_memory_opfs) stands in for
-/// the OPFS directory `dbInit` reads and `dbFlush` writes. Never compiled
-/// into a shipped bundle: nothing but a dev-dependency enables the feature.
+/// the one OPFS directory a browser has, which holds the database file and the
+/// storage service's files alike. Never compiled into a shipped bundle:
+/// nothing but a dev-dependency enables the feature.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     use wasm_bindgen::prelude::wasm_bindgen;
@@ -943,53 +944,92 @@ pub mod test_support {
     use super::BrowserDatabaseService;
 
     #[wasm_bindgen(inline_js = r#"
+let reads = 0;
 let writes = 0;
 let failNextWrite = false;
 let failNextRead = null;
+export function opfsReads() { return reads; }
 export function opfsWrites() { return writes; }
 export function failNextOpfsWrite() { failNextWrite = true; }
-export function failNextOpfsRead(name) { failNextRead = name; }
-export function installMemoryOpfs() {
-    const files = new Map();
-    writes = 0;
-    failNextWrite = false;
-    failNextRead = null;
-    const handle = (name) => ({
+export function failNextOpfsRead(file, error) { failNextRead = { file, error }; }
+function noEntry(name) {
+    return new DOMException(`no such entry: ${name}`, 'NotFoundError');
+}
+function makeFile(name) {
+    let bytes = new Uint8Array(0);
+    return {
+        kind: 'file',
         async getFile() {
-            if (failNextRead !== null) {
-                const failure = failNextRead;
+            if (failNextRead?.file === name) {
+                const { error } = failNextRead;
                 failNextRead = null;
-                throw new DOMException('the file could not be read', failure);
+                throw new DOMException('the file could not be read', error);
             }
-            const data = files.get(name);
-            return { async arrayBuffer() { return data.slice().buffer; } };
+            reads += 1;
+            return new Blob([bytes]);
         },
         async createWritable() {
-            let data = new Uint8Array(0);
+            const parts = [];
             return {
-                async write(chunk) { data = chunk; },
+                async write(chunk) {
+                    const { byteLength, buffer } = chunk;
+                    if (buffer && buffer.byteLength !== byteLength) {
+                        throw new TypeError(`write() got a view: ${byteLength} of ${buffer.byteLength} bytes`);
+                    }
+                    await null;
+                    parts.push(typeof chunk === 'string'
+                        ? new TextEncoder().encode(chunk)
+                        : new Uint8Array(chunk));
+                },
                 async close() {
                     if (failNextWrite) {
                         failNextWrite = false;
                         throw new DOMException('quota exceeded', 'QuotaExceededError');
                     }
-                    files.set(name, data);
+                    const out = new Uint8Array(parts.reduce((n, p) => n + p.byteLength, 0));
+                    let at = 0;
+                    for (const p of parts) { out.set(p, at); at += p.byteLength; }
+                    bytes = out;
                     writes += 1;
                 },
+                async abort() {},
             };
         },
-    });
-    const root = {
-        async getFileHandle(name, options) {
-            if (!files.has(name)) {
-                if (!(options && options.create)) {
-                    throw new DOMException('no such file', 'NotFoundError');
-                }
-                files.set(name, new Uint8Array(0));
-            }
-            return handle(name);
-        },
     };
+}
+function makeDirectory() {
+    const entries = new Map();
+    const open = (kind, make) => async (name, { create = false } = {}) => {
+        if (!entries.has(name)) {
+            if (!create) throw noEntry(name);
+            entries.set(name, make(name));
+        }
+        const entry = entries.get(name);
+        if (entry.kind !== kind) throw new DOMException(name, 'TypeMismatchError');
+        return entry;
+    };
+    return {
+        kind: 'directory',
+        getDirectoryHandle: open('directory', makeDirectory),
+        getFileHandle: open('file', makeFile),
+        async removeEntry(name, { recursive = false } = {}) {
+            const entry = entries.get(name);
+            if (!entry) throw noEntry(name);
+            if (entry.kind === 'directory' && !recursive && !entry.isEmpty()) {
+                throw new DOMException(name, 'InvalidModificationError');
+            }
+            entries.delete(name);
+        },
+        isEmpty() { return entries.size === 0; },
+        async *entries() { yield* entries; },
+    };
+}
+export function installMemoryOpfs() {
+    reads = 0;
+    writes = 0;
+    failNextWrite = false;
+    failNextRead = null;
+    const root = makeDirectory();
     Object.defineProperty(globalThis.navigator, 'storage', {
         configurable: true,
         value: { async getDirectory() { return root; } },
@@ -997,13 +1037,16 @@ export function installMemoryOpfs() {
 }
 "#)]
     extern "C" {
-        /// An in-memory OPFS: `navigator.storage.getDirectory()` answering
-        /// the file-handle calls bridge.js makes, starting empty.
         #[wasm_bindgen(js_name = installMemoryOpfs)]
-        pub fn install_memory_opfs();
+        fn install_opfs();
 
-        /// How many times a file was written to the OPFS installed last —
-        /// one per `dbFlush`.
+        /// How many files were read from the OPFS installed last. An object
+        /// of the storage service is two: itself and its metadata sidecar.
+        #[wasm_bindgen(js_name = opfsReads)]
+        pub fn opfs_reads() -> u32;
+
+        /// How many files were written to the OPFS installed last: one per
+        /// `dbFlush`, two per object, as for [`opfs_reads`].
         #[wasm_bindgen(js_name = opfsWrites)]
         pub fn opfs_writes() -> u32;
 
@@ -1013,13 +1056,30 @@ export function installMemoryOpfs() {
         #[wasm_bindgen(js_name = failNextOpfsWrite)]
         pub fn fail_next_opfs_write();
 
-        /// Make the next `getFile()` on the OPFS installed last reject with a
-        /// `DOMException` of this `name` (`"NotReadableError"`, say) — a file
-        /// that exists and could not be read this time — leaving the file as
-        /// it is. One-shot.
+        /// Make the next read of a file named `file`, in whichever directory
+        /// of the OPFS installed last, reject with a `DOMException` named
+        /// `error` (`"NotReadableError"`, say) — a file that exists and could
+        /// not be read this time — leaving the file as it is and the read
+        /// uncounted. One-shot.
         #[wasm_bindgen(js_name = failNextOpfsRead)]
-        pub fn fail_next_opfs_read(name: &str);
+        pub fn fail_next_opfs_read(file: &str, error: &str);
     }
+
+    /// An in-memory OPFS, starting empty: `navigator.storage.getDirectory()`
+    /// answers the calls bridge.js makes. Nothing is left in the storage
+    /// service's read cache, which would answer for the files of the one
+    /// before.
+    ///
+    /// `write()` takes an array only with its buffer to itself, the one kind
+    /// that every browser stores as it is (`crate::bridge` says why), and reads
+    /// it only after it has returned, as browsers do.
+    pub fn install_memory_opfs() {
+        install_opfs();
+        crate::storage::forget_cache();
+    }
+
+    /// The name of the database's file (`DB_FILENAME` in `js/bridge.js`).
+    pub const DB_FILE: &str = "impresspress.db";
 
     /// A fresh in-memory OPFS and a fresh, empty sql.js database on it. A
     /// fixture has to declare the columns its writes name, as everywhere.
@@ -1729,7 +1789,7 @@ mod sql_js_transactions {
 
     use super::{
         bridge_control, in_transaction,
-        test_support::{fail_next_opfs_read, fresh_db, opfs_writes},
+        test_support::{fail_next_opfs_read, fresh_db, opfs_writes, DB_FILE},
         BrowserDatabaseService,
     };
 
@@ -2053,7 +2113,7 @@ mod sql_js_transactions {
         svc.create(TABLE, row("kept")).await.expect("insert");
         let writes = opfs_writes();
 
-        fail_next_opfs_read("NotReadableError");
+        fail_next_opfs_read(DB_FILE, "NotReadableError");
         let err = crate::db_init()
             .await
             .expect_err("an unreadable file fails the open");
