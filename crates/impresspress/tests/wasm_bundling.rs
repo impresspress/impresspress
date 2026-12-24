@@ -30,3 +30,38 @@ fn bundled_wasm_declares_no_sandbox() {
         Ok(impresspress_bundle::bundle::SandboxShell::None)
     );
 }
+
+/// The baked wasm is WebAssembly 2.0 and nothing newer: what every browser in
+/// "Browser requirements" (`docs/dev-sandbox.md`) can compile. rustc writes no
+/// more than that; `wasm-opt` writes whatever its switches in
+/// `crates/impresspress-web/Cargo.toml` allow. If this fails, one of the two
+/// has begun to use something newer, and the browsers without it no longer
+/// start any app this CLI bundles.
+#[test]
+fn bundled_wasm_is_webassembly_2() {
+    if let Err(newer) = wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::WASM2)
+        .validate_all(impresspress::IMPRESSPRESS_WEB_WASM)
+    {
+        panic!("the bundled wasm is not WebAssembly 2.0: {newer}");
+    }
+}
+
+/// Every runtime that wasm-pack builds is optimised with the switches of
+/// `crates/impresspress-web/Cargo.toml`, which says why these. A manifest
+/// cannot take them from another one, so each has the list.
+#[test]
+fn every_runtime_is_optimised_with_the_same_switches() {
+    let switches = |manifest: &str| {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let text = std::fs::read_to_string(format!("{root}/{manifest}")).expect(manifest);
+        let manifest: toml::Table = text.parse().expect(manifest);
+        manifest["package"]["metadata"]["wasm-pack"]["profile"]["release"]["wasm-opt"].clone()
+    };
+    let web = switches("crates/impresspress-web/Cargo.toml");
+    for other in [
+        "crates/impresspress-browser/Cargo.toml",
+        "examples/minimal-browser/Cargo.toml",
+    ] {
+        assert_eq!(switches(other), web, "{other}");
+    }
+}

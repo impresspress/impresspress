@@ -9,6 +9,15 @@ use std::process::Command;
 use tempfile::tempdir;
 
 fn run_dry(args: &[&str], cwd: &std::path::Path) -> (String, std::process::ExitStatus) {
+    let (out, _, status) = run_dry_with_errors(args, cwd);
+    (out, status)
+}
+
+/// What the program printed to stdout and to stderr.
+fn run_dry_with_errors(
+    args: &[&str],
+    cwd: &std::path::Path,
+) -> (String, String, std::process::ExitStatus) {
     let exe = env!("CARGO_BIN_EXE_impresspress");
     let out = Command::new(exe)
         .args(args)
@@ -18,6 +27,7 @@ fn run_dry(args: &[&str], cwd: &std::path::Path) -> (String, std::process::ExitS
         .unwrap();
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
         out.status,
     )
 }
@@ -36,6 +46,29 @@ fn sealed_native_build_dry_run() {
         out.contains("ready: run"),
         "expected ready line in stdout, got:\n{out}"
     );
+}
+
+/// A project's own blocks are built, and this program does not run them: it
+/// says so in one line, with what does. A project without any reads nothing.
+#[test]
+fn sealed_native_build_says_what_runs_a_projects_blocks() {
+    let tmp = tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+    let said = || {
+        let (_, errors, status) = run_dry_with_errors(&["build", "--target", "native"], tmp.path());
+        assert!(status.success(), "{errors}");
+        errors
+    };
+    assert_eq!(said(), "");
+
+    let block = tmp.path().join("blocks/foo");
+    std::fs::create_dir_all(&block).unwrap();
+    std::fs::write(block.join("Cargo.toml"), "").unwrap();
+    let errors = said();
+    assert_eq!(errors.lines().count(), 1, "{errors}");
+    for part in ["does not run", "impresspress-server", "`wasm`"] {
+        assert!(errors.contains(part), "{errors}");
+    }
 }
 
 #[test]

@@ -1219,6 +1219,10 @@ impl DatabaseService for D1DatabaseService {
 /// Convert a serde_json::Value param to a JsValue for D1 binding. Arrays and
 /// objects bind as JSON text (D1 stores JSON columns as TEXT), matching the
 /// `coerce_param` policy on the browser backend.
+///
+/// Every number binds as floating point, the only kind JavaScript has, and D1
+/// takes a boolean as the number 1 or 0. A number column stores a whole one as
+/// a whole number, exact up to 2^53; a text column stores `7` as `7.0`.
 fn json_value_to_js(val: &serde_json::Value) -> JsValue {
     match val {
         serde_json::Value::Null => JsValue::NULL,
@@ -1439,7 +1443,8 @@ fn schema_mutation_unsupported(method: &str, target: &str) -> DatabaseError {
 // (the R2/D1 services hold `!Send` JsFutures), so `cargo test
 // -p impresspress-cloudflare` errors before reaching any test module. The
 // `wasm_bindgen_test`s below run under Node in CI's `cloudflare-wasm-test` job;
-// end-to-end validation of the live D1 path comes from a real CF deploy.
+// the shared conformance suite runs through this adapter on Miniflare's local
+// D1 in the `miniflare-outage` job (see `conformance.rs`).
 
 #[cfg(test)]
 mod tests {
@@ -1456,10 +1461,8 @@ mod tests {
     /// text stays the string that was written, however much it looks like
     /// JSON — a title of `[1]` is a title, not an array.
     ///
-    /// The end-to-end pin is
-    /// `wafer_core::interfaces::database::conformance::run_conformance`,
-    /// which this crate can only *typecheck* (see `conformance.rs`: a live run
-    /// needs a workerd D1 binding CI does not have).
+    /// The end-to-end pin is wafer-run's shared suite, which the Miniflare
+    /// harness runs through this adapter (see `conformance.rs`).
     #[wasm_bindgen_test]
     fn a_json_column_decodes_back_and_a_text_column_stays_text() {
         let record = record_from_columns(
@@ -1529,8 +1532,8 @@ mod tests {
     /// `unchecked_into` only re-types the `JsValue`; it calls nothing on it.
     /// The tests that use it read only the adapter's schema cache, which is
     /// plain Rust state, so the `undefined` handle is never dereferenced.
-    /// Constructing a *usable* one needs a workerd D1 binding, which neither
-    /// this runner nor CI has — see the module note above and `conformance.rs`.
+    /// Constructing a *usable* one needs a workerd D1 binding, which this
+    /// runner does not have — see the module note above and `conformance.rs`.
     fn never_queried_handle() -> D1Database {
         wasm_bindgen::JsCast::unchecked_into::<D1Database>(JsValue::undefined())
     }

@@ -381,6 +381,66 @@ fn csp(compiles: bool) -> String {
     crate::IMPRESSPRESS_CSP.to_string()
 }
 
+#[cfg(all(test, target_arch = "wasm32"))]
+mod limit_tests {
+    use std::sync::Arc;
+
+    use impresspress_browser::database::test_support::fresh_db;
+    use impresspress_core::{blocks::rate_limit::RateLimit, platform_state::variables};
+    use wafer_block::http_codec::collect_http_response;
+    use wafer_core::interfaces::database::service::DatabaseService;
+    use wafer_run::{InputStream, Message};
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::*;
+
+    /// Here a limit is counted in the database, by the block that has it. With
+    /// a limit of one, the second request is refused.
+    #[wasm_bindgen_test]
+    async fn a_request_over_a_limit_is_answered_429() {
+        let db: Arc<dyn DatabaseService> = Arc::new(fresh_db().await);
+        let services = BrowserServices::new(Vec::new()).expect("the browser services construct");
+        let wafer = RuntimeFactory::new(services)
+            .build(&[])
+            .await
+            .expect("the runtime boots");
+        for (key, limit) in [
+            (RateLimit::override_key("signal").as_str(), "1/3600"),
+            ("IMPRESSPRESS__EMAIL__RATE_LIMIT_PER_RECIPIENT_MAX", "1"),
+        ] {
+            variables::set(&db, key, limit, "", "", None)
+                .await
+                .expect("the limit is stored");
+        }
+
+        let signal = || async {
+            let mut msg = Message::new("http.request");
+            msg.set_meta("req.action", "retrieve");
+            msg.set_meta("req.resource", "/b/signal/config");
+            let out = wafer.run("site-main", msg, InputStream::empty()).await;
+            collect_http_response(out).await.status
+        };
+        let mail = || async {
+            let body = serde_json::json!({
+                "to": "someone@example.com",
+                "subject": "Hello",
+                "html": "Hello",
+            });
+            let out = wafer
+                .run_block(
+                    "impresspress/email",
+                    Message::new("email.send"),
+                    InputStream::from_bytes(body.to_string().into_bytes()),
+                )
+                .await;
+            collect_http_response(out).await.status
+        };
+        let signal = [signal().await, signal().await];
+        let mail = [mail().await, mail().await];
+        assert_eq!((signal, mail), ([200, 429], [200, 429]), "(signal, mail)");
+    }
+}
+
 /// The headers of a workspace, on two runtimes booted as the worker boots
 /// them. Run with `--features browser-devtools`, in Node.
 #[cfg(all(test, target_arch = "wasm32", feature = "browser-devtools"))]

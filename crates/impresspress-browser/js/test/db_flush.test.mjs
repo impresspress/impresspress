@@ -12,7 +12,9 @@
 // so the file on disk is always the newest export.
 //
 // The OPFS here is in memory, like `database.rs`'s wasm `test_support`, with
-// one addition: a `close()` can be held open until the test lets it finish.
+// two additions: a `close()` can be held open until the test lets it finish,
+// and `write()` stores the whole buffer behind the array it is given, as
+// WebKit does.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { dbInit, dbExecRaw, dbFlush, dbQueryRaw } from '../bridge.js';
@@ -43,7 +45,7 @@ function installMemoryOpfs() {
             const held = holdNextClose;
             holdNextClose = false;
             return {
-                async write(chunk) { data = chunk; },
+                async write(chunk) { data = new Uint8Array(chunk.buffer.slice(0)); },
                 async close() {
                     if (held) {
                         await new Promise((release) => {
@@ -163,4 +165,12 @@ test('a query answers its columns in SELECT order', () => {
         columns: [],
         values: [],
     });
+});
+
+// The export has to be an array with its buffer to itself: `write()` above
+// stores the whole buffer.
+test('the database file holds the database and nothing else', async () => {
+    const [[pages]] = dbQueryRaw('PRAGMA page_count', []).values;
+    const [[pageSize]] = dbQueryRaw('PRAGMA page_size', []).values;
+    assert.equal(files.get(DB_FILENAME).byteLength, pages * pageSize);
 });

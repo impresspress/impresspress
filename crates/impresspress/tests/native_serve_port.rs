@@ -9,6 +9,7 @@
 use std::{net::TcpListener, time::Duration};
 
 use impresspress::cli::flows::{embed_native, sealed_native};
+use impresspress_core::test_support::SERVER_PATIENCE;
 
 /// A port nothing listens on right now.
 fn free_port() -> u16 {
@@ -49,7 +50,7 @@ async fn sealed_native_serves_on_the_port_flag_keeping_the_env_host() {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     };
-    let status = tokio::time::timeout(Duration::from_secs(120), async {
+    let status = tokio::time::timeout(SERVER_PATIENCE, async {
         tokio::select! {
             served = sealed_native::serve(root, false, Some(flag_port)) => {
                 panic!("the server stopped before answering on --port: {served:?}")
@@ -94,7 +95,7 @@ async fn a_file_with_a_space_in_its_name_is_served() {
 
     let client = reqwest::Client::new();
     let base = format!("http://127.0.0.1:{port}");
-    tokio::time::timeout(Duration::from_secs(120), async {
+    tokio::time::timeout(SERVER_PATIENCE, async {
         loop {
             if let Some(status) = server.try_wait().expect("ask for the server's status") {
                 panic!("the server stopped before answering: {status}");

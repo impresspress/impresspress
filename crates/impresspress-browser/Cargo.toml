@@ -114,7 +114,7 @@ impresspress-core = { path = "../impresspress-core", default-features = false, f
 # feature is declared for the test build rather than the shipped one.
 web-sys = { version = "0.3", features = ["RequestInit"] }
 # Enable the shared, backend-agnostic `DatabaseService` conformance suite
-# (`wafer_core::interfaces::database::conformance::run_conformance`) for the
+# (`wafer_core::interfaces::database::conformance`) for the
 # `sql_js_conformance` tests of `database.rs`. Same crate as the normal
 # `wafer-core` dependency above; this dev-only entry just turns on the
 # `conformance` feature for this crate's wasm32 test build (off in production).
@@ -123,8 +123,18 @@ wafer-core = { workspace = true, features = ["conformance"] }
 [lints]
 workspace = true
 
+# The switches of `crates/impresspress-web/Cargo.toml`, which says why.
 [package.metadata.wasm-pack.profile.release]
-wasm-opt = ["-Oz", "--all-features"]
+wasm-opt = [
+    "-Oz",
+    "--enable-bulk-memory",
+    "--enable-multivalue",
+    "--enable-mutable-globals",
+    "--enable-nontrapping-float-to-int",
+    "--enable-reference-types",
+    "--enable-sign-ext",
+    "--enable-simd",
+]
 
 [package.metadata.wasm-pack.profile.dev]
 wasm-opt = false

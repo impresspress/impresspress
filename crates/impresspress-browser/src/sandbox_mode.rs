@@ -91,8 +91,8 @@ pub fn compiled_sandbox_mode() -> String {
 /// * wasm-bindgen's walrus rewrite keeps sections it does not know as raw
 ///   bytes (it removes only its own `__wasm_bindgen_unstable`);
 /// * wasm-opt carries unknown custom sections through, and the arguments
-///   every runtime here is optimised with (`-Oz --all-features`) do not ask
-///   it to strip any.
+///   every runtime here is optimised with (`-Oz` and the WebAssembly features
+///   it may use) do not ask it to strip any.
 ///
 /// CI checks the result on real bundles of all three modes, release and
 /// `--dev` (`scripts/check-bundle-runtime.mjs`), and on the release build

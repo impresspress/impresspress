@@ -15,7 +15,9 @@ use wafer_run::{context::Context, OutputStream, WaferError};
 /// Separate from wafer-core's per-IP rate limiter which runs as middleware.
 /// On native, uses in-memory counters (Mutex<HashMap>).
 /// On wasm32 (Cloudflare Workers), uses D1-backed counters via the
-/// `wafer_run__auth__rate_limits` collection.
+/// `wafer_run__auth__rate_limits` collection. The block that has the limit
+/// writes them itself, so it needs `wafer-run/database` in its `requires` and a
+/// grant on that table in `auth_grants`.
 pub struct UserRateLimiter {
     #[cfg(not(target_arch = "wasm32"))]
     buckets: Mutex<HashMap<String, RateBucket>>,
@@ -564,9 +566,84 @@ pub async fn apply_route_limit(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use wafer_run::{context::Context, InputStream, Message, OutputStream};
 
     use super::*;
+    use crate::{
+        blocks::auth::repo::rate_limits,
+        test_support::{
+            source_scan::{code_before_comment, production_rust_sources},
+            TestContext,
+        },
+    };
+
+    /// The blocks that count against a limit: each one whose production code
+    /// names the limiter or the counter table's increment.
+    fn blocks_that_count() -> BTreeSet<String> {
+        // Where the two are defined.
+        const DEFINITIONS: [&str; 2] = ["blocks/rate_limit.rs", "blocks/auth/repo/rate_limits.rs"];
+        let infos = crate::blocks::all_block_infos();
+        production_rust_sources()
+            .iter()
+            .filter(|file| !DEFINITIONS.contains(&file.rel.as_str()))
+            .filter(|file| {
+                file.text.lines().map(code_before_comment).any(|code| {
+                    code.contains("UserRateLimiter") || code.contains("windowed_increment")
+                })
+            })
+            .map(|file| {
+                // `blocks/auth_ui/api/mod.rs` belongs to `impresspress/auth-ui`,
+                // `blocks/email.rs` to `impresspress/email`.
+                let module = file.rel.strip_prefix("blocks/").unwrap_or(&file.rel);
+                let module = module.split(['/', '.']).next().unwrap_or_default();
+                let id = format!("impresspress/{}", module.replace('_', "-"));
+                assert!(
+                    infos.iter().any(|info| info.name == id),
+                    "{} counts against a limit, and there is no block {id}",
+                    file.rel
+                );
+                id
+            })
+            .collect()
+    }
+
+    /// Counts as each block with a limit, through the runtime's own two gates:
+    /// the block's `requires` and the grants (see [`UserRateLimiter`]).
+    #[tokio::test]
+    async fn every_block_with_a_limit_can_count_in_the_shared_table() {
+        let blocks = blocks_that_count();
+        // A lower bound: another spelling in the sources must not empty it.
+        for name in [
+            "auth-ui", "contact", "email", "files", "products", "signal", "tickets",
+        ] {
+            assert!(
+                blocks.contains(&format!("impresspress/{name}")),
+                "{name} is not among the blocks found: {blocks:?}"
+            );
+        }
+
+        let ctx = TestContext::with_auth().await;
+        let mut refused = Vec::new();
+        for block in &blocks {
+            let own = ctx.clone().running_as(block);
+            for expected in 1..=2 {
+                match rate_limits::windowed_increment(&own, block, block, 100, 0).await {
+                    Ok(count) => assert_eq!(count, expected, "{block}"),
+                    Err(e) => {
+                        refused.push(format!("{block}: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            refused.is_empty(),
+            "these blocks cannot count:\n{}",
+            refused.join("\n")
+        );
+    }
 
     #[derive(Clone)]
     struct TestCtx;
@@ -1039,37 +1116,11 @@ mod tests {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Cross-adapter backend conformance (scope note)
-// ---------------------------------------------------------------------------
-//
-// The originally proposed Task 3 also called for a cross-adapter conformance
-// suite exercising `D1DatabaseService` / `KvCachedD1DatabaseService` (in
-// `impresspress-cloudflare`) and `BrowserDatabaseService` (in
-// `impresspress-browser`) directly, e.g. over a mock KV / sqlite `inner`.
-// That harness is not buildable: `impresspress-cloudflare` depends
-// unconditionally on the `worker` and `wasm-bindgen` crates (not
-// `target_arch`-gated in `Cargo.toml`), and `cargo check -p
-// impresspress-cloudflare` fails to even *compile* on a native host target
-// (`D1Database`/`R2`/`JsFuture` types are `!Send`, tripping the `async_trait`
-// `Send` bound the non-wasm32 cfg arm requires). `kv_cached_db.rs` documents
-// this directly: "this crate is wasm32-only and excluded from `cargo test
-// --workspace`". `impresspress-browser` is the same shape (wasm-bindgen web
-// bindings). Standing up a wasm-bindgen-test runner or a mock Worker KV was
-// explicitly out of scope for this task.
-//
-// Method *presence* conformance for all three adapters is instead enforced by
-// the compiler: PR 2a made `upsert`/`aggregate` required (non-defaulted)
-// `DatabaseService` trait methods, so `D1DatabaseService`,
-// `KvCachedD1DatabaseService`, and `BrowserDatabaseService` would not compile
-// at all without the forwarders Task 2 added — the workspace build is the
-// presence conformance check, re-run on every `cargo check`/`cargo test`.
-// The SQL *correctness* of the shared `DbExec::upsert`/`aggregate`/
-// `update_where_count` defaults those forwarders call into is covered by
-// wafer-run's own test suite. What remained testable on a native host was the
-// decision logic in `decide_rate_limit` above, which `rate_limit_counts_when_
-// upsert_succeeds` now covers for the success path (mirroring the existing
-// `rate_limit_decision_is_explicit_when_upsert_fails` for the failure path).
+// On wasm32 the counter is the database's windowed upsert, and the tests above
+// cover what the limiter makes of its answer. The upsert itself is checked on
+// every backend by wafer-run's shared database suite: on SQLite and PostgreSQL
+// in wafer-run, on sql.js by `impresspress-browser`'s `sql_js_conformance`, and
+// on D1 by the `d1-conformance` scenario of `scripts/miniflare-outage`.
 
 #[cfg(test)]
 mod rate_limited_response_tests {

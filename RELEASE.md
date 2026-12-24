@@ -19,6 +19,35 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Browser: a stored file holds the bytes it was given
+
+**What changes.** An app that runs in the browser keeps its files there: what
+its visitors upload, the pages of a site, the files of a development sandbox.
+Such a file now holds exactly the bytes it was given, in every browser, on this
+visit and on the next, also when the app needed more memory while it stored it.
+
+**Who has to act.** Whoever has such an app with visitors in Safari. A file that
+an earlier version stored there has other content than it was given. It opens as
+unreadable text or as a broken picture, it is far larger than it should be, and
+it can hold other data of the app from that browser. This version does not put
+it right. The database is not affected: accounts, settings and messages are
+there.
+
+**What to do.** Tell those visitors to delete such files, to pass none of them
+on, and to upload the originals again. A file stored again is right from then
+on. In another browser, only a file that is empty has to be uploaded again.
+
+**A development sandbox** keeps the pages of its site in such files, and they
+cannot be stored again over the old ones. Do not download a site that was made
+in Safari with an earlier version, and do not put it online. Clear the website's
+data in Safari's settings instead. The app then starts as on a first visit: the
+pages it came with are there, and what was in its database is gone. Somebody who
+used Safari to open a site that was made with a sandbox does the same.
+
+In another browser, a page of a sandbox can be empty. Save it again with a change
+in it, because saving it as it was writes nothing, or clear the website's data
+there, too.
+
 ### Site address: mailed links, checkout and provider sign-in need it
 
 **What changes.** A site mails no links, starts no checkout that returns to it
@@ -127,6 +156,17 @@ says where the site is, and what needs it says when it is missing.
   context as well and returns a `Result`.
   `verify_access_token` compares every issuer it is given, an empty one too.
 
+### Browser: an app starts in Chrome and Edge from version 96
+
+**What changes.** The runtime of an app in the browser is WebAssembly 2.0. A
+release build starts in Chrome and Edge from version 96; until now it took 119.
+Firefox 147 and Safari 26 stay the oldest of theirs, for other reasons
+("Browser requirements" in `docs/dev-sandbox.md`).
+
+**Who has to act.** Nobody. Whoever builds a browser runtime of their own and
+gives `wasm-opt` the switch `--all-features`, as `examples/minimal-browser` did,
+gets the same from the list of switches that is there now.
+
 ### Contact form: a new block and table
 
 **What changes.** Every site has a contact form under `/b/contact/`, and a table
@@ -165,6 +205,19 @@ of its own.
 - Switch the block `impresspress/contact` off. The script and the page with the
   form are then not found, so take the two lines out of the pages that hold
   them.
+
+### Rate limits: mail and signalling count in the database
+
+**What changes.** On Cloudflare and in a browser site, mail and signalling
+(`/b/signal/`) keep to their limits as on a native server: by default 10 mails
+an hour to one address and 100 an hour from one block
+(`IMPRESSPRESS__EMAIL__RATE_LIMIT_*`), and 180 signalling requests a minute from
+one client (`WAFER_RUN_SHARED__RATE_LIMIT_SIGNAL`). A mail over its limit is not
+sent, and the log says so. Each mail is counted twice and each signalling
+request once. On D1 a count is two rows written, and four the first time.
+
+**Who has to act.** Nobody. A site that sends more mail than that raises the
+limits, or sets them to 0 to have none.
 
 ### Cloudflare: an update goes through with API keys and shared files
 
@@ -377,6 +430,43 @@ reads it through the server.
   `Result`, and so does the reader that the last two take. For the process
   environment that is `impresspress_native::env_value`, and for
   `password_peppers_from_env` it is `env_text`, which keeps an empty value.
+
+### Native: a start says what to open, and the log is quiet
+
+**What changes.** A native server logs `info` lines and above. The `debug` lines
+of impresspress and wafer-run, nearly all of what a start printed, are there
+when `RUST_LOG` asks for them. The last line of a start is the address to open:
+
+```
+INFO impresspress_server: open http://localhost:8090
+```
+
+It is in the JSON log too, and in the log of an app that embeds
+`impresspress_server::run`. For port 0 there is no such line, and the log's
+`listening` line has the port that the system chose. Besides that:
+
+- A site without an administrator says at every start how to get one: which
+  setting takes the token, the page where it is entered, and for how long. After
+  that time it asks for another token.
+- `impresspress serve` no longer prints "ready: run `impresspress serve`".
+  `impresspress build` does.
+- When a project has blocks under `blocks/`, `impresspress build` and `serve`
+  for the native target say that this program does not run them, and what does.
+- In a project folder whose path is not UTF-8 text, one error names the three
+  settings that have to be absolute paths.
+
+**Why.** Whoever starts a server for the first time reads what to do next.
+
+**Who has to act.** Whoever
+
+- reads the `debug` lines of a server,
+- or has set an empty `RUST_LOG=` to keep the log short. Empty counts as not
+  set, like the path and listen settings.
+
+**What to do.**
+
+- Set `RUST_LOG=info,wafer=debug,impresspress=debug` for the log as it was.
+- Set `RUST_LOG=error` for the errors alone, or `RUST_LOG=off` for no log.
 
 ### Workers: the token secret is required
 
