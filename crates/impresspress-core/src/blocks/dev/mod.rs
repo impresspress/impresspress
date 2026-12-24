@@ -57,6 +57,7 @@ pub mod data_snapshot;
 pub mod gc;
 pub mod generation;
 pub mod migrations;
+pub mod offer;
 pub mod paths;
 pub mod publisher;
 pub mod repo;
@@ -115,6 +116,7 @@ pub use self::{
         DynamicBlockSpec, DynamicRoute, RouteAccessKind, RuntimeControl, ValidationFailure,
         ValidationStage,
     },
+    offer::Offer,
 };
 #[cfg(feature = "block-dev")]
 use crate::{
@@ -219,7 +221,8 @@ pub enum Route {
 }
 
 /// The block's HTTP surface: what `handle()` dispatches on and what the
-/// workspace `info()` generates its endpoints from. A build without
+/// workspace `info()` generates its endpoints from, each leaving out the rows
+/// the sandbox does not offer (`Offer::serves`). A build without
 /// `block-dev` has no such table, and its [`DevBlock`] declares none of it.
 /// Every row but one is `Admin` (design §13); the router is the sole gate, so the declaration is
 /// what pins that tier where the router can enforce it. The exception is the
@@ -361,11 +364,14 @@ pub const ROUTES: &[EndpointRoute<Route>] = &[
     .path_params(request_schema_of::<contracts::BlockPathParams>)
     .output(response_schema_of::<contracts::ActivationResponse>),
     EndpointRoute::admin(HttpMethod::Get, "/b/dev/api/reference", Route::ApiReference)
-        .summary("The backend-block authoring reference")
+        .summary("The authoring guides")
         .description(
-            "The guide for writing a block: the wafer_guest crate's API, the database / \
-             storage / config services, the namespace and capability rules, the limits, \
-             the diagnostic codes, and both templates in full.",
+            "What to read before writing. Where backend blocks can be written: the \
+             wafer_guest crate's API, the database / storage / config services, the \
+             namespace and capability rules, the limits, the diagnostic codes, and both \
+             templates in full. Where only a site's pages are kept: which files, how much \
+             of them, and what a page may load. With either, the guide of the site the \
+             sandbox started with.",
         )
         .output(response_schema_of::<contracts::ReferenceResponse>),
     EndpointRoute::admin(HttpMethod::Get, "/b/dev/api/guest", Route::ApiGuest)
@@ -413,12 +419,13 @@ pub const ROUTES: &[EndpointRoute<Route>] = &[
     // because the declaration is what pins its `Admin` tier where the router
     // can enforce it.
     EndpointRoute::admin(HttpMethod::Get, "/b/dev/api/export", Route::ApiExport)
-        .summary("Export the site as a runnable static bundle")
+        .summary("Export the site as a zip")
         .description(
-            "A zip of the site runtime's shell (the deployment's export shell: no \
-             workspace compiled in), the site files, every compiled block and its source, \
-             and a data snapshot — servable from any static host and re-importable as a \
-             seed.",
+            "Where backend blocks can be written, a runnable static bundle: the site \
+             runtime's shell (the deployment's export shell: no workspace compiled in), the \
+             site files, every compiled block and its source, and a data snapshot — \
+             servable from any static host and re-importable as a seed. Where only a \
+             site's pages are kept, those files at their own paths and a README.txt.",
         ),
 ];
 
@@ -650,12 +657,19 @@ pub struct Workspace {
     /// status endpoint's runtime counter, and the announcement the `/b/dev`
     /// page listens for. The same host object as [`DevShared::control`].
     pub control: Arc<dyn WorkspaceControl>,
+    /// What this sandbox offers: everything a workspace has, or a site's
+    /// pages alone ([`Offer`]).
+    ///
+    /// Fixed at construction for the reason [`DevShared::bypass`] is: the
+    /// worker in front of this runtime was rendered for it.
+    pub offer: Offer,
     /// The export shell this deployment carries — the site runtime's own
     /// bundle, which [`export`] copies into the bundle it hands the user — or
     /// `None` when its service worker handed `initialize()` none (a
-    /// deployment built without `[sandbox] export_shell`). [`export`] refuses
-    /// then, naming the missing shell: it never ships the sandbox's own
-    /// shell, whose wasm carries the whole workspace.
+    /// deployment built without `[sandbox] export_shell`). An export that has
+    /// to run ([`Offer::compiles`]) refuses then, naming the missing shell: it
+    /// never ships the sandbox's own shell, whose wasm carries the whole
+    /// workspace.
     ///
     /// Beside `control` rather than inside it because the two answer
     /// different questions — one builds a runtime, the other reads files the
@@ -711,7 +725,8 @@ impl DevShared {
     /// twice: as itself for the workspace's calls and, upcast, as the
     /// [`RuntimeControl`] every activation uses. `export_shell` is the
     /// export shell the export reads, if the deployment carries one
-    /// ([`Workspace::export_shell`]).
+    /// ([`Workspace::export_shell`]), and `offer` is what the workspace
+    /// offers ([`Workspace::offer`]).
     ///
     /// The `Arc` is not `Send`/`Sync` on wasm32, for the reason the site
     /// build's constructor gives.
@@ -720,6 +735,7 @@ impl DevShared {
         control: Arc<dyn WorkspaceControl>,
         bypass: BypassRules,
         export_shell: Option<Arc<dyn ShellSource>>,
+        offer: Offer,
     ) -> Arc<Self> {
         Arc::new(Self {
             control: control.clone(),
@@ -729,6 +745,7 @@ impl DevShared {
             maintenance: futures::lock::Mutex::new(()),
             workspace: Workspace {
                 control,
+                offer,
                 export_shell,
                 compile: futures::lock::Mutex::new(()),
             },
@@ -738,8 +755,8 @@ impl DevShared {
 
 /// The browser development sandbox's block (`impresspress/dev`).
 ///
-/// Its `info()` and `lifecycle()` read no shared state, so only the
-/// workspace's dispatch holds any: a build without `block-dev` has no field.
+/// Only the workspace reads the shared state (to dispatch, and to declare
+/// and check what it offers), so a build without `block-dev` has no field.
 /// Each build has one form, and it is the form that build's runtime
 /// registers — a `block-dev` build always routes `/b/dev`
 /// ([`WORKSPACE_ROUTES`]), and a build without it never does.
@@ -805,10 +822,15 @@ impl Block for DevBlock {
         // The half that depends on a route existing, which only the
         // workspace build has. A build without `block-dev` has no route table
         // to declare it from, and an exported site none of it.
+        // It declares what it answers: a row the sandbox does not offer would
+        // be a 404 in `/openapi.json`.
         #[cfg(feature = "block-dev")]
-        let base = base
-            .endpoints(endpoint_match::declare(ROUTES))
-            .admin_url(ROUTE_PREFIX);
+        let base = {
+            let offer = self.shared.workspace.offer;
+            let served = ROUTES.iter().filter(|row| offer.serves(row.handler));
+            base.endpoints(endpoint_match::declare(served))
+                .admin_url(ROUTE_PREFIX)
+        };
         base
     }
 
@@ -820,15 +842,17 @@ impl Block for DevBlock {
         input: InputStream,
     ) -> OutputStream {
         let shared = &self.shared;
-        let Some(route) = endpoint_match::dispatch(&mut msg, ROUTES) else {
+        let route = endpoint_match::dispatch(&mut msg, ROUTES)
+            .filter(|route| shared.workspace.offer.serves(*route));
+        let Some(route) = route else {
             return no_store_error(wafer_run::ErrorCode::NotFound, "endpoint not found");
         };
         // Every route but `Enter` is `RouteAccess::Admin` at the router;
         // handlers do not re-check the caller's role.
         match route {
-            Route::Page => page::handle(ctx, &msg).await,
+            Route::Page => page::handle(ctx, shared, &msg).await,
             Route::Enter => enter::handle(ctx).await,
-            Route::PageScript => page::handle_script(&msg),
+            Route::PageScript => page::handle_script(shared, &msg),
             Route::PageStylesheet => page::handle_stylesheet(&msg),
             Route::PageCompilerAdapter => page::handle_compiler_adapter(&msg),
             Route::ApiStatus => status::handle(ctx, shared).await,
@@ -845,9 +869,9 @@ impl Block for DevBlock {
             Route::ApiBuildStage => blocks_api::handle_stage(ctx, shared, input).await,
             Route::ApiBlockCreate => scaffold::handle_create(ctx, shared, input).await,
             Route::ApiBlockRemove => blocks_api::handle_remove(ctx, shared, &msg).await,
-            Route::ApiReference => scaffold::handle_reference(ctx).await,
+            Route::ApiReference => scaffold::handle_reference(ctx, shared).await,
             Route::ApiGuest => scaffold::handle_guest(ctx).await,
-            Route::ApiToolsJson => tools::handle(ctx).await,
+            Route::ApiToolsJson => tools::handle(ctx, shared).await,
             Route::ApiExportManifest => export::handle_manifest(ctx, shared).await,
             Route::ApiExport => export::handle_export(ctx, shared).await,
         }
@@ -865,9 +889,15 @@ impl Block for DevBlock {
     }
 
     async fn lifecycle(&self, ctx: &dyn Context, event: LifecycleEvent) -> Result<(), WaferError> {
-        crate::migration_helper::lifecycle_init(ctx, &event, &migrations::MIGRATIONS)
-            .await
-            .map(drop)
+        let started =
+            crate::migration_helper::lifecycle_init(ctx, &event, &migrations::MIGRATIONS).await?;
+        #[cfg(feature = "block-dev")]
+        if started.is_some() {
+            tools::log_selection_refusals(self.shared.workspace.offer, ctx.registered_blocks());
+        }
+        #[cfg(not(feature = "block-dev"))]
+        let _ = started;
+        Ok(())
     }
 }
 
@@ -1067,19 +1097,22 @@ mod tests {
     fn info_endpoints_come_from_the_table() {
         use wafer_run::Block as _;
 
-        let declared = DevBlock::new(DevShared::new(
-            test_support::FakeControl::new(),
-            test_support::fake_bypass_rules(),
-            Some(std::sync::Arc::new(test_support::FakeShell::new())),
-        ))
-        .info()
-        .endpoints;
-        assert_eq!(declared.len(), ROUTES.len());
-        for (ep, row) in declared.iter().zip(ROUTES) {
-            assert_eq!(ep.method, row.method, "{}", row.template);
-            assert_eq!(ep.path, row.template);
-            assert_eq!(ep.auth, row.auth, "{}", row.template);
-            assert_eq!(ep.summary, row.summary, "{}", row.template);
+        for offer in Offer::ALL {
+            let control = test_support::FakeControl::new();
+            let declared = DevBlock::new(test_support::fake_shared(control, offer))
+                .info()
+                .endpoints;
+            let rows: Vec<_> = ROUTES
+                .iter()
+                .filter(|row| offer.serves(row.handler))
+                .collect();
+            assert_eq!(declared.len(), rows.len(), "{offer:?}");
+            for (ep, row) in declared.iter().zip(rows) {
+                assert_eq!(ep.method, row.method, "{}", row.template);
+                assert_eq!(ep.path, row.template);
+                assert_eq!(ep.auth, row.auth, "{}", row.template);
+                assert_eq!(ep.summary, row.summary, "{}", row.template);
+            }
         }
     }
 

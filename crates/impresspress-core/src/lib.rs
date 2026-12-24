@@ -80,6 +80,7 @@ pub mod metrics;
 pub mod migration_helper;
 pub mod migration_history;
 pub mod multipart;
+pub mod pages_site;
 pub mod pipeline;
 pub mod platform_state;
 pub mod prepared_plan;

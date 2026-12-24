@@ -1420,6 +1420,36 @@ and read together with this list.
     next one; what a start staged and did not finish, the convergence of the
     next one does.
 
+29. **§9 / §10.1 / §12 / amendments 14 and 23 — a bundle says what its
+    workspace offers (2026-12-24).** `[sandbox] offer` is `everything`, the
+    default, or `pages`: the pages, styles, pictures, fonts and documents of
+    a site, and no blocks, no compiler and no shop's tools. Unlike the mode
+    it is compiled into nothing, so the worker hands it over
+    (`initialize({ offer })`), and one that hands over none offers
+    everything. A runtime that does not know the word rejects `initialize()`
+    with an error named `OfferUnknown` before it opens the database, which
+    the worker reports as its stage `build`.
+
+    `blocks::dev::Offer` is the one place that knows the difference.
+    Whatever keeps, serves, lists or describes something asks it: a write,
+    the routes `info()` declares and `handle()` answers, `tools.json` (which
+    now also names the page's own tools, under `page_tools`), the status,
+    the guide and the export. What a site of pages is made of, and how much
+    of it there may be, is `pages_site`, which every build compiles. The
+    import of the bundle's own seed asks neither: it keeps to the
+    workspace's limits, and a site that came too large can be made smaller.
+
+    **Where nothing compiles, nothing is isolated.** Amendment 14's pair of
+    headers and the policy's `worker-src` are there for the compiler, so with
+    `pages` neither the runtime nor `/b/dev` sends them, nor the worker for
+    the files it leaves to the static host. The preview keeps its
+    `frame-ancestors` and `frame-src`.
+
+    **An export of pages is those files**, at their own paths, and a
+    `README.txt`: it has no runtime. So amendment 23's export shell is
+    mandatory for a workspace that offers everything, and refused for one
+    that offers pages.
+
 ## 21. Definition of done
 
 - `browser-devtools` is off by default and absent from a normal bundle; the

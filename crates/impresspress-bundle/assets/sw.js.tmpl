@@ -15,26 +15,42 @@ import init, { compiled_sandbox_mode, initialize, handle_request } from '__WASM_
 // ONE constant, read by BOTH places the mode decides something: the check,
 // before `initialize()` is called, that the runtime binary was compiled as
 // this mode (`compiled_sandbox_mode()`; a mismatch stops the worker at
-// `STAGE_BUILD`), and the isolation-header passthrough in the fetch handler,
-// which only a workspace takes. The runtime is not told the mode: it is the
-// build's. `impresspress build` holds the two to the same one before it
-// writes this file — it reads the runtime wasm's `impresspress.sandbox_mode`
-// section and refuses a mismatch — and the check here catches a bundle put
-// together some other way. A shipped `sw.js` states the fact once. Nothing
-// rewrites it after the build: the development sandbox's export ships the
-// export shell (`EXPORT_SHELL` below), a bundle BUILT with
-// `[sandbox] mode = "site"`, byte for byte.
+// `STAGE_BUILD`), and `ISOLATED` below, which only a workspace can be. The
+// runtime is not told the mode: it is the build's. `impresspress build` holds
+// the two to the same one before it writes this file — it reads the runtime
+// wasm's `impresspress.sandbox_mode` section and refuses a mismatch — and the
+// check here catches a bundle put together some other way. A shipped `sw.js`
+// states the fact once. Nothing rewrites it after the build: the development
+// sandbox's export ships the export shell (`EXPORT_SHELL` below), a bundle
+// BUILT with `[sandbox] mode = "site"`, byte for byte.
 const SANDBOX = '__SANDBOX__';
+
+// What a workspace offers — 'everything', or 'pages' for the pages of a site
+// and nothing else — rendered from `[sandbox] offer` (`impresspress-bundle`'s
+// `SandboxOffer`, `SANDBOX_OFFER` var); a bundle with no workspace says
+// 'everything' and nothing reads it. Unlike the mode this is the bundle's to
+// say and not the build's: the runtime binary is the same for both, so it is
+// told, in `initialize()`. One it does not know stops the worker at
+// `STAGE_BUILD`.
+const SANDBOX_OFFER = '__SANDBOX_OFFER__';
+
+// Whether this bundle's pages are cross-origin isolated. The in-browser
+// compiler needs that and nothing else here does, so a workspace that offers
+// everything is and no other bundle. The runtime decides the same for what it
+// serves, from the same two facts (`runtime_factory.rs` in impresspress-web,
+// and the workspace page); the fetch handler asks this for the files it
+// leaves to the static host.
+const ISOLATED = SANDBOX === 'workspace' && SANDBOX_OFFER === 'everything';
 
 // Where this deployment carries its export shell — a complete bundle built
 // as a site, which the workspace's export ships as the exported site's
 // runtime shell — or null when it carries none: `impresspress-bundle`'s
 // `EXPORT_SHELL_ROOT` when the bundle was built with `[sandbox] export_shell`
-// (a workspace only), rendered from that one constant. Handed to the runtime
-// in `initialize()`, where only a workspace looks at it; a workspace handed
-// null refuses to export. Not on the bypass list: the shell's files are for
-// the export to read with this worker's own `fetch` — which the fetch
-// handler below never sees — not for a page to load.
+// (a workspace that offers everything), rendered from that one constant.
+// Handed to the runtime in `initialize()`, where only such a workspace looks
+// at it: handed null, it refuses to export. Not on the bypass list: the
+// shell's files are for the export to read with this worker's own `fetch` —
+// which the fetch handler below never sees — not for a page to load.
 const EXPORT_SHELL = __EXPORT_SHELL__;
 
 // The requests the fetch handler below leaves to the network, as data:
@@ -178,12 +194,14 @@ let poisonId = '';
 // failure, a module the browser cannot compile. Says nothing about the data
 // this browser stores for the app.
 const STAGE_LOAD = 'load';
-// The runtime binary was compiled for another sandbox mode than this worker
-// was built for (`SANDBOX` against `compiled_sandbox_mode()`): a bundle
-// assembled from the wrong runtime some other way than by `impresspress
-// build`, which refuses to. Found before `initialize()` is called, so
-// before anything has opened the database: a defect of the build, never of
-// the data this browser stores for the app, and no recovery erases for it.
+// The runtime binary is not one this worker was built for. It was compiled
+// for another sandbox mode (`SANDBOX` against `compiled_sandbox_mode()`): a
+// bundle assembled from the wrong runtime some other way than by
+// `impresspress build`, which refuses to. Or it does not know the word for
+// what this bundle offers (`SANDBOX_OFFER`): `initialize()` rejects with an
+// error named `OfferUnknown`. Either is found before anything has opened the
+// database: a defect of the build, never of the data this browser stores for
+// the app, and no recovery erases for it.
 const STAGE_BUILD = 'build';
 // The runtime's `initialize()` could not read the database this browser
 // stores for the app: sql.js would not load, OPFS was unavailable, or the
@@ -377,17 +395,19 @@ async function ensureInitialized() {
         console.log('[__APP_NAME__] Initializing runtime...');
         await eraseSettled();
         try {
-            await initialize({ exportShell: EXPORT_SHELL, bypass: BYPASS_RULES, pageEngines: PAGE_ENGINES });
+            await initialize({ exportShell: EXPORT_SHELL, bypass: BYPASS_RULES, pageEngines: PAGE_ENGINES, offer: SANDBOX_OFFER });
         } catch (e) {
-            // Decided on the error's `name`, which `dbInit` and the migration
-            // runner set, never on its message: see `STAGE_OPEN` and
-            // `STAGE_MIGRATION`.
+            // Decided on the error's `name`, which `dbInit`, the migration
+            // runner and `initialize()` itself set, never on its message: see
+            // `STAGE_OPEN`, `STAGE_MIGRATION` and `STAGE_BUILD`.
             const stage =
                 e && e.name === 'DatabaseUnreadable'
                     ? STAGE_OPEN
                     : e && e.name === 'MigrationRefused'
                       ? STAGE_MIGRATION
-                      : STAGE_INITIALIZE;
+                      : e && e.name === 'OfferUnknown'
+                        ? STAGE_BUILD
+                        : STAGE_INITIALIZE;
             await selfDestruct(`runtime initialize() failed: ${e}`, stage, true);
             throw e;
         }
@@ -632,11 +652,11 @@ self.addEventListener('fetch', (event) => {
         // ------------------------------------------------------------------
         // Bypassed — the network answers this, not the wasm runtime.
         //
-        // In a 'none' or 'site' bundle that is the whole story: return, and
+        // In every bundle but one kind that is the whole story: return, and
         // the browser performs the fetch it would have performed with no
         // service worker at all.
         //
-        // In a 'workspace' bundle it is not, and the reason is a rule that
+        // In a workspace that compiles (`ISOLATED`) it is not, for a rule that
         // is easy to miss. A document with a `Cross-Origin-Embedder-Policy`
         // inherits that policy to every dedicated worker it starts, and the
         // browser REFUSES to start one whose own script response does not
@@ -659,12 +679,12 @@ self.addEventListener('fetch', (event) => {
         // the coi-serviceworker pattern, applied to the requests this worker
         // otherwise waves through.
         //
-        // Hence: a workspace bundle answers the bypassed request itself, with
-        // the network's own response plus the cross-origin-isolation pair. The
+        // Hence: such a bundle answers the bypassed request itself, with the
+        // network's own response plus the cross-origin-isolation pair. The
         // pair matches what the runtime already sends on everything it serves
-        // in a workspace (the security-headers block's
-        // `cross_origin_isolation`), so this makes the static files CONSISTENT
-        // with the rest of the origin rather than special.
+        // there (the security-headers block's `cross_origin_isolation`), so
+        // this makes the static files CONSISTENT with the rest of the origin
+        // rather than special.
         //
         // `credentialless` rather than `require-corp`: a site an agent built
         // in this sandbox can still show a cross-origin image that carries no
@@ -684,16 +704,15 @@ self.addEventListener('fetch', (event) => {
         // from inside the worker being replaced is how an update check gets a
         // stale script.
         //
-        // The condition below reads `SANDBOX`, the single build-time
-        // constant declared at the top of this file (the same one the
-        // runtime binary is checked against before `initialize()`), so the difference between the workspace
-        // and every other bundle is visible in ONE line of the shipped file
-        // rather than decided by the runtime — and a 'site' or 'none' bundle
-        // keeps the plain early return it always had: only the workspace runs
-        // the compiler that needs isolation, and a site wants its pages free
-        // to embed a third-party iframe.
+        // The condition below reads `ISOLATED`, made at the top of this file
+        // of the two constants the bundler renders, so the difference between
+        // such a workspace and every other bundle is visible in the first
+        // lines of the shipped file rather than decided by the runtime — and
+        // a 'site' or 'none' bundle, and a workspace that offers pages only,
+        // keep the plain early return: nothing in them compiles, and a site
+        // wants its pages free to embed a third-party iframe.
         // ------------------------------------------------------------------
-        if (SANDBOX === 'workspace' && url.pathname !== '/sw.js') {
+        if (ISOLATED && url.pathname !== '/sw.js') {
             event.respondWith(passthrough(event.request));
         }
         return;

@@ -41,7 +41,7 @@ use impresspress_core::blocks::dev::{
         DynamicBlockSpec, GenerationAnnouncement, ShellSource, ValidationFailure, ValidationStage,
         WorkspaceControl,
     },
-    seed, BypassRules, DevShared,
+    seed, BypassRules, DevShared, Offer,
 };
 use wafer_run::{
     context::Context, ErrorCode, InputStream, LifecycleEvent, LifecycleType, Message, OutputStream,
@@ -54,22 +54,23 @@ use crate::site_runtime::{describe_js, load_guest, BrowserRuntimeControl, SwFetc
 
 /// The `DevShared` of a `browser-devtools` build: `control` as both the
 /// `RuntimeControl` every activation uses and the `WorkspaceControl` the
-/// workspace asks, the bypass rules, and a [`BrowserShellSource`] rooted at
+/// workspace asks, the bypass rules, a [`BrowserShellSource`] rooted at
 /// `export_shell` as the shell the export copies — or none, when the worker
-/// handed `initialize()` no export shell, which the export refuses. Called
-/// by `site_runtime::attach`, which owns the order it happens in (see its
-/// doc and the module header there).
+/// handed `initialize()` no export shell — and what the workspace offers.
+/// Called by `site_runtime::attach`, which owns the order it happens in (see
+/// its doc and the module header there).
 pub(crate) fn shared(
     control: Arc<BrowserRuntimeControl>,
     bypass: BypassRules,
     export_shell: Option<String>,
+    offer: Offer,
 ) -> Arc<DevShared> {
     // `ShellSource` is `MaybeSend + MaybeSync`, unbounded on wasm32, for the
     // same reason `RuntimeControl` is — this implementation resolves through a
     // `JsFuture`.
     let export_shell =
         export_shell.map(|root| Arc::new(BrowserShellSource { root }) as Arc<dyn ShellSource>);
-    DevShared::new(control, bypass, export_shell)
+    DevShared::new(control, bypass, export_shell, offer)
 }
 
 /// The boot step `site_runtime::install` runs between convergence and the

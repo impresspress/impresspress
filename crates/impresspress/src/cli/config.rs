@@ -55,31 +55,47 @@ pub struct Config {
 /// before anything has opened the database, so the recovery erases nothing
 /// — and its cause says to rebuild the bundle.
 ///
-/// `export_shell = "<dir>"` (a workspace only) names a finished bundle built
-/// as a site — `[sandbox] mode = "site"`, around a `browser-site-runtime`
-/// wasm — for the sandbox's export to ship instead of the sandbox's own shell.
-/// The directory is read relative to the one holding `impresspress.toml`,
-/// like an overlay's `from`, and the web flows copy it to
-/// `impresspress_bundle::bundle::EXPORT_SHELL_ROOT` after the bundler has
+/// `offer` (a workspace only) is what the workspace offers whoever works in
+/// it (`impresspress_bundle::bundle::SandboxOffer`, whose words it takes):
+///
+/// * `offer = "everything"` — the default: files of any kind, backend blocks
+///   and the compiler that builds them, and an export that runs on its own;
+/// * `offer = "pages"` — a site's pages, styles, pictures, fonts and
+///   documents and nothing else. Its download is those files.
+///
+/// Unlike the mode this is not compiled into anything: the wasm package is
+/// the same for both, and the service worker hands the word to
+/// `initialize()`.
+///
+/// `export_shell = "<dir>"` (a workspace that offers everything) names a
+/// finished bundle built as a site — `[sandbox] mode = "site"`, around a
+/// `browser-site-runtime` wasm — for the sandbox's export to ship instead of
+/// the sandbox's own shell. The directory is read relative to the one holding
+/// `impresspress.toml`, like an overlay's `from`, and the web flows copy it
+/// to `impresspress_bundle::bundle::EXPORT_SHELL_ROOT` after the bundler has
 /// listed the sandbox's own files (`helpers::overlays::apply_export_shell`),
-/// so none of its files is listed as the sandbox's. It is the two-way rule
-/// of a workspace: a workspace without one does not parse — its export would
-/// have no site runtime to ship, and refuses rather than ship the sandbox's
-/// own — and neither does any other mode with one, since nothing else would
-/// read it.
+/// so none of its files is listed as the sandbox's.
+///
+/// Such a workspace needs one and nothing else may have one, so the table
+/// does not parse otherwise. Without it the export would have no site runtime
+/// to ship, and refuses rather than ship the sandbox's own; anywhere else —
+/// another mode, or a workspace that offers pages — nothing would read it.
 #[derive(Debug, Deserialize, Default)]
 #[serde(try_from = "RawSandboxConfig")]
 pub struct SandboxConfig {
     pub mode: impresspress_bundle::bundle::SandboxShell,
+    pub offer: impresspress_bundle::bundle::SandboxOffer,
     pub export_shell: Option<String>,
 }
 
-/// `[sandbox]` as it is written, before the mode and the export shell are
-/// checked against each other.
+/// `[sandbox]` as it is written, before its settings are checked against
+/// each other.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSandboxConfig {
     mode: impresspress_bundle::bundle::SandboxShell,
+    #[serde(default)]
+    offer: Option<impresspress_bundle::bundle::SandboxOffer>,
     #[serde(default)]
     export_shell: Option<String>,
 }
@@ -87,29 +103,51 @@ struct RawSandboxConfig {
 impl TryFrom<RawSandboxConfig> for SandboxConfig {
     type Error = String;
 
+    /// Each refusal names the setting that is wrong and what to write
+    /// instead.
     fn try_from(raw: RawSandboxConfig) -> Result<Self, Self::Error> {
-        use impresspress_bundle::bundle::SandboxShell;
-        match (raw.mode, &raw.export_shell) {
-            (SandboxShell::Workspace, None) => {
+        use impresspress_bundle::bundle::{SandboxOffer, SandboxShell};
+
+        if raw.mode != SandboxShell::Workspace {
+            let mode = raw.mode.as_str();
+            if raw.offer.is_some() {
+                return Err(format!(
+                    "[sandbox] offer says what a workspace offers, but mode is \"{mode}\"; set \
+                     mode = \"workspace\" or remove offer"
+                ));
+            }
+            if raw.export_shell.is_some() {
+                return Err(format!(
+                    "[sandbox] export_shell is for a workspace's export to ship, but mode is \
+                     \"{mode}\"; set mode = \"workspace\" or remove export_shell"
+                ));
+            }
+        }
+        let offer = raw.offer.unwrap_or_default();
+        match (raw.mode, offer, &raw.export_shell) {
+            (SandboxShell::Workspace, SandboxOffer::Everything, None) => {
                 return Err(
                     "[sandbox] mode = \"workspace\" needs export_shell: the directory of the \
                      bundle built as a site (mode = \"site\", around a browser-site-runtime \
                      wasm) that the workspace's export ships; examples/dev-sandbox/build.sh \
-                     builds one"
+                     builds one. A workspace that keeps a site's pages and nothing else ships \
+                     none: offer = \"pages\""
                         .to_string(),
                 );
             }
-            (mode, Some(_)) if mode != SandboxShell::Workspace => {
-                return Err(format!(
-                    "[sandbox] export_shell is for a workspace's export to ship, but mode is \
-                     \"{}\"; set mode = \"workspace\" or remove export_shell",
-                    mode.as_str()
-                ));
+            (SandboxShell::Workspace, SandboxOffer::Pages, Some(_)) => {
+                return Err(
+                    "[sandbox] export_shell is for an export that runs on its own, but offer is \
+                     \"pages\", whose download is the site's own files; remove export_shell or \
+                     set offer = \"everything\""
+                        .to_string(),
+                );
             }
             _ => {}
         }
         Ok(Self {
             mode: raw.mode,
+            offer,
             export_shell: raw.export_shell,
         })
     }
@@ -327,6 +365,7 @@ impl Config {
             extra_bypass_exact: self.assets.extra_bypass_exact.clone(),
             opfs_wipe_on_recovery: self.assets.opfs_wipe_on_recovery,
             sandbox: self.sandbox.mode,
+            offer: self.sandbox.offer,
             export_shell: self.sandbox.export_shell.is_some(),
             boot_notice_html,
         })
@@ -766,6 +805,78 @@ boot_redirect = "/"
                 err.contains("export_shell") && err.contains(&format!("\"{mode}\"")),
                 "{mode}: {err}"
             );
+        }
+    }
+
+    /// `offer = "pages"` is a workspace's, and one without an export shell:
+    /// what such a sandbox downloads is the site's own files, so there is no
+    /// runnable site for a shell to be of. Every other combination is refused,
+    /// and each refusal names the setting that is wrong.
+    #[test]
+    fn pages_is_a_workspace_without_an_export_shell() {
+        use impresspress_bundle::bundle::{SandboxOffer, SandboxShell};
+
+        let sandbox =
+            |lines: &str| parse(&format!("{APP}\n[sandbox]\n{lines}")).map_err(|e| e.to_string());
+
+        let cfg = sandbox("mode = \"workspace\"\noffer = \"pages\"\n").unwrap();
+        assert_eq!(cfg.sandbox.mode, SandboxShell::Workspace);
+        assert_eq!(cfg.sandbox.offer, SandboxOffer::Pages);
+        assert_eq!(cfg.sandbox.export_shell, None);
+        // What the bundler is handed is the same value, not a reading of it.
+        let app = cfg.bundle_app(Path::new(".")).unwrap();
+        assert_eq!(app.offer, SandboxOffer::Pages);
+        assert!(!app.export_shell);
+
+        let shell = "export_shell = \"export-shell/dist\"\n";
+        for (lines, wrong) in [
+            // Only a workspace offers anything.
+            (
+                "mode = \"none\"\noffer = \"pages\"\n".to_string(),
+                "\"none\"",
+            ),
+            (
+                "mode = \"site\"\noffer = \"everything\"\n".to_string(),
+                "\"site\"",
+            ),
+            // Pages have nothing to ship a shell with…
+            (
+                format!("mode = \"workspace\"\noffer = \"pages\"\n{shell}"),
+                "export_shell",
+            ),
+            // …and everything else needs one.
+            (
+                "mode = \"workspace\"\noffer = \"everything\"\n".to_string(),
+                "export_shell",
+            ),
+        ] {
+            let err = sandbox(&lines).unwrap_err();
+            assert!(err.contains("offer"), "{lines}: {err}");
+            assert!(err.contains(wrong), "{lines}: {err}");
+        }
+
+        // A word nobody knows is refused with the ones there are.
+        let err = sandbox("mode = \"workspace\"\noffer = \"shop\"\n").unwrap_err();
+        for word in ["shop", "everything", "pages"] {
+            assert!(err.contains(word), "{word}: {err}");
+        }
+    }
+
+    /// A workspace that does not say what it offers offers everything.
+    #[test]
+    fn no_offer_is_everything() {
+        use impresspress_bundle::bundle::SandboxOffer;
+
+        let workspace = "mode = \"workspace\"\nexport_shell = \"export-shell/dist\"\n";
+        for lines in [
+            workspace.to_string(),
+            format!("{workspace}offer = \"everything\"\n"),
+        ] {
+            let cfg = parse(&format!("{APP}\n[sandbox]\n{lines}")).unwrap();
+            assert_eq!(cfg.sandbox.offer, SandboxOffer::Everything, "{lines}");
+            let app = cfg.bundle_app(Path::new(".")).unwrap();
+            assert_eq!(app.offer, SandboxOffer::Everything, "{lines}");
+            assert!(app.export_shell, "{lines}");
         }
     }
 

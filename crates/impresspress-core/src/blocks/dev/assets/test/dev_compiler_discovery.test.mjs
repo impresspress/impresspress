@@ -87,6 +87,28 @@ test('a 404 leaves the button disabled with a reason on it', async () => {
   assert.equal(elements.get('dev-compiler-version').textContent, '');
 });
 
+// A sandbox that compiles no blocks serves the script without the adapter
+// (`assets.rs`), and its bundle has no toolchain. The host need not answer the
+// question with a 404 either: at an address the worker does not leave to the
+// host, the site's own page does, with a 200.
+test('a page without the adapter asks the host for no toolchain', async () => {
+  const { handle, elements, fetchCalls } = instantiate({
+    compiler: null,
+    compilerManifest: MANIFEST,
+    workspace: ONE_BLOCK
+  });
+  await settle();
+
+  assert.deepEqual(
+    fetchCalls.map(([u]) => String(u)).filter((url) => url.startsWith('/__impresspress_dev/')),
+    []
+  );
+  assert.equal(handle.compilerManifest, null);
+  assert.equal(elements.get('dev-compile').disabled, true);
+  assert.equal(elements.get('dev-compile').title, 'No compiler in this build');
+  assert.doesNotMatch(elements.get('dev-log').textContent, /compiler|error/);
+});
+
 test('the version line is the manifest, formatted — not a hardcoded string', () => {
   const { handle } = instantiate();
   // A second, differently-sized toolchain: a `describeCompiler` that ignored
