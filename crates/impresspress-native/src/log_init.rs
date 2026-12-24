@@ -13,7 +13,8 @@ use tracing_subscriber::{fmt, EnvFilter};
 use crate::env_value;
 
 /// Install a `tracing` subscriber for the running process. `RUST_LOG` says
-/// what is logged; unset, or when it cannot be parsed, a default does.
+/// what is logged; unset, or when it cannot be parsed, that is `info` and
+/// above.
 ///
 /// # Errors
 ///
@@ -25,7 +26,7 @@ use crate::env_value;
 pub fn init_tracing(log_format: &str) -> Result<()> {
     let filter = env_value(EnvFilter::DEFAULT_ENV)?
         .and_then(|directives| EnvFilter::try_new(directives).ok())
-        .unwrap_or_else(|| EnvFilter::new("info,wafer=debug,impresspress=debug"));
+        .unwrap_or_else(|| EnvFilter::new("info"));
 
     #[cfg(feature = "otel")]
     {

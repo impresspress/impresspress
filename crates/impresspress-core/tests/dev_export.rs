@@ -34,7 +34,7 @@ use impresspress_core::{
         activation, blobs,
         contracts::ExportManifest,
         data_snapshot::DataSnapshot,
-        export, generation,
+        export, generation, paths,
         repo::{
             generations::{self, GenerationCause},
             seed_info::{self, SeedInfo},
@@ -45,7 +45,7 @@ use impresspress_core::{
             dev_get, dev_post, fake_bypass_rules, fake_site_bypass_rules, hello_info, FakeControl,
             FakeShell, FAKE_SHELL_ROOT,
         },
-        workspace, BypassRules, DevShared, WAFER_GUEST_VERSION,
+        workspace, BypassRules, DevShared, Offer, WAFER_GUEST_VERSION,
     },
     platform_state::variables,
     test_support::{
@@ -957,7 +957,12 @@ async fn a_prefix_only_the_sandbox_bypasses_is_not_an_exported_rule() {
         json!({"path": "site/__impresspress_dev/compiler/notes.txt", "content": "x", "expected_sha256": null}),
     )
     .await;
-    let current = DevShared::new(FakeControl::new(), fake_bypass_rules(), Some(shell));
+    let current = DevShared::new(
+        FakeControl::new(),
+        fake_bypass_rules(),
+        Some(shell),
+        Offer::Everything,
+    );
     assert!(current
         .bypass
         .refuse_shadowed("site/__impresspress_dev/compiler/notes.txt")
@@ -1048,8 +1053,15 @@ async fn the_exported_sw_is_the_export_shells_a_site_with_no_workspace() {
     assert_eq!(sw.matches("const EXPORT_SHELL = null;").count(), 1, "{sw}");
     assert!(!sw.contains("/__impresspress_dev/"), "{sw}");
     assert!(sw.contains("url.pathname.startsWith('/seed/')"), "{sw}");
+    // What a sandbox may offer is not a site's to say: there it is the
+    // default, in the one constant `initialize()` is handed.
+    assert_eq!(
+        sw.matches("const SANDBOX_OFFER = 'everything';").count(),
+        1,
+        "{sw}"
+    );
     assert!(
-        sw.contains("await initialize({ exportShell: EXPORT_SHELL, bypass: BYPASS_RULES, pageEngines: PAGE_ENGINES });"),
+        sw.contains("await initialize({ exportShell: EXPORT_SHELL, bypass: BYPASS_RULES, pageEngines: PAGE_ENGINES, offer: SANDBOX_OFFER });"),
         "{sw}"
     );
     let listing: impresspress_core::blocks::dev::ShellListing =
@@ -1607,6 +1619,7 @@ async fn an_exported_seed_imports_into_a_fresh_instance() {
         &b,
         b_control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &fetch,
     )
@@ -2174,6 +2187,7 @@ async fn a_sites_own_llms_txt_is_exported_and_served_by_the_imported_instance() 
         &b,
         b_control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &fetch,
     )
@@ -2368,6 +2382,7 @@ async fn a_sandbox_that_stored_old_types_serves_exports_and_imports_the_tables()
         &b,
         b_control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &fetch,
     )

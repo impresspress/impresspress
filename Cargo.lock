@@ -2513,6 +2513,7 @@ dependencies = [
  "wafer-core",
  "wafer-run",
  "wafer-sql-utils",
+ "wasmparser 0.228.0",
 ]
 
 [[package]]

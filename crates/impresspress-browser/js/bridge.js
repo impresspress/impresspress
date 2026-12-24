@@ -225,6 +225,8 @@ let _flushTail = Promise.resolve();
  */
 async function exportToOpfs() {
     if (!_db) return;
+    // A copy with its buffer to itself, as every write to a file needs
+    // (`src/bridge.rs` says why).
     const data = _db.export();
     // `export()` reopened the connection; set the new one up before anything
     // can run on it.
@@ -362,7 +364,7 @@ async function getKeyParent(folderHandle, dirs, create) {
  * Write file + metadata to OPFS.
  * @param {string} folder
  * @param {string} key
- * @param {Uint8Array} data
+ * @param {Uint8Array} data - with its buffer to itself (`src/bridge.rs` says why)
  * @param {string} contentType
  */
 export async function storagePut(folder, key, data, contentType) {
@@ -1572,7 +1574,7 @@ export async function storagePutStreamStart(folder, key) {
  * that reports success.
  *
  * @param {string} id
- * @param {Uint8Array} chunk
+ * @param {Uint8Array} chunk - with its buffer to itself, as `storagePut`'s data
  */
 export async function storagePutStreamChunk(id, chunk) {
     const entry = _fileWriters.get(id);

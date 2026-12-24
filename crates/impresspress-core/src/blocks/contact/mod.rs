@@ -162,7 +162,7 @@ async fn post(
     msg: &Message,
     input: InputStream,
 ) -> OutputStream {
-    let (typed, taken) = match service::read(msg, input).await {
+    let (typed, taken) = match service::read(ctx, msg, input).await {
         Ok(typed) => {
             let taken = service::take(limiter, ctx, msg, &typed).await;
             (typed, taken)
@@ -196,10 +196,7 @@ mod tests {
     use wafer_run::Block as _;
 
     use super::*;
-    use crate::{
-        blocks::auth::repo::rate_limits,
-        test_support::{anon_msg, output_http_status, RendezvousDbOpContext, TestContext},
-    };
+    use crate::test_support::{anon_msg, output_http_status, RendezvousDbOpContext, TestContext};
 
     fn post_msg() -> Message {
         let mut msg = anon_msg("create", "/b/contact/api/messages");
@@ -225,19 +222,5 @@ mod tests {
         assert_eq!(tokio::join!(send(), send()), (201, 201));
         let stored = db::count(&ctx, service::TABLE, &[]).await;
         assert_eq!(stored.expect("count the messages"), 1);
-    }
-
-    /// On Cloudflare and in the browser the limits are counted in the auth
-    /// block's table, in this block's name. Without the grant every count is
-    /// refused, and a limit nobody can count lets everything through.
-    #[tokio::test]
-    async fn the_limits_can_be_counted_in_the_database() {
-        let ctx = TestContext::with_contact().await;
-        for expected in 1..=2 {
-            let count = rate_limits::windowed_increment(&ctx, "id", "site:contact_site", 100, 0)
-                .await
-                .expect("the block may count in the shared table");
-            assert_eq!(count, expected);
-        }
     }
 }

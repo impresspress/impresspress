@@ -17,7 +17,7 @@
 
 use wafer_block_crypto::primitives::{self, JwtExpPolicy, MIN_JWT_SECRET_LEN};
 
-use crate::blocks::auth::JWT_SECRET_KEY;
+use crate::{blocks::auth::JWT_SECRET_KEY, site_address::SiteAddress};
 
 // ---------------------------------------------------------------------------
 // The token secret
@@ -107,23 +107,24 @@ pub const META_AUTH_FAMILY: &str = "auth.family";
 /// from a token [`verify_access_token`] accepted, like [`META_AUTH_FAMILY`].
 pub const META_AUTH_VERSION: &str = "auth.version";
 
+/// The issuer of a site without a usable address.
+pub const ISSUER_WITHOUT_ADDRESS: &str = "impresspress";
+
 /// [SEC-038] The canonical JWT `iss` value for this deployment: the issuer
 /// every token it mints carries, and the one [`verify_access_token`] is
 /// handed to reject any other.
 ///
-/// `WAFER_RUN_SHARED__FRONTEND_URL` doubles as the issuer: it's the only
-/// per-deployment URL admins reliably set, and treating it as the issuer
-/// means a token minted in dev (`http://localhost:5173`) won't validate
-/// against a production secret if one leaks between environments.
+/// It is the site's address as configured ([`crate::site_address`]), so a
+/// token minted for a site at another address won't validate here even when
+/// both share a secret. It does not depend on the request: a loopback address
+/// counts here for every visitor.
 pub async fn expected_issuer(
     ctx: &dyn wafer_run::context::Context,
 ) -> Result<String, wafer_run::WaferError> {
-    wafer_core::clients::config::get_default(
-        ctx,
-        crate::config_vars::FRONTEND_URL_KEY,
-        "http://localhost:5173",
-    )
-    .await
+    Ok(match crate::site_address::configured(ctx).await? {
+        SiteAddress::Set(origin) => origin.as_str().to_string(),
+        SiteAddress::Unset | SiteAddress::Invalid(_) => ISSUER_WITHOUT_ADDRESS.to_string(),
+    })
 }
 
 /// The claims of a verified access token, in the shape both consumers need.
@@ -176,10 +177,8 @@ pub struct AccessClaims {
 ///    — is rejected. A denylist would silently accept a future token type
 ///    minted with the same key.
 /// 3. [SEC-038] `iss` equals `expected_iss` (the deployment's canonical
-///    issuer, `WAFER_RUN_SHARED__FRONTEND_URL`), so a leaked dev/staging
-///    secret cannot authenticate against production. An empty `expected_iss`
-///    disables the check — defensive, for a misconfigured deployment that
-///    would otherwise silently 401 every request.
+///    issuer, [`expected_issuer`]), so a leaked dev/staging secret cannot
+///    authenticate against production.
 /// 4. [SEC-02] The token's login family is live: its `family` claim names a
 ///    session row of the `sub` account that has not expired
 ///    (`blocks::auth::repo::sessions::is_live`). That row is the family's
@@ -242,11 +241,8 @@ pub async fn verify_access_token(
         return Ok(None);
     }
 
-    if !expected_iss.is_empty() {
-        let iss = claims.get("iss").and_then(|v| v.as_str()).unwrap_or("");
-        if iss != expected_iss {
-            return Ok(None);
-        }
+    if claims.get("iss").and_then(|v| v.as_str()) != Some(expected_iss) {
+        return Ok(None);
     }
 
     let sub = claims.get("sub").and_then(|v| v.as_str()).unwrap_or("");
@@ -514,6 +510,7 @@ mod tests {
         let mut claims = BTreeMap::new();
         claims.insert("sub".to_string(), serde_json::json!(sub));
         claims.insert("type".to_string(), serde_json::json!("access"));
+        claims.insert("iss".to_string(), serde_json::json!(ISSUER_WITHOUT_ADDRESS));
         claims.insert("family".to_string(), serde_json::json!(family));
         // Sign with the auth-ui-derived key — the only key `extract_auth_meta`
         // accepts now. `secret` is the master; derive the same key the verifier
@@ -537,7 +534,7 @@ mod tests {
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
         let secret = &test_jwt_secret();
         let token = sign_access_jwt(&ctx, secret, "user-a", 3600).await;
-        let claims = verify_access_token(&ctx, &token, secret, "")
+        let claims = verify_access_token(&ctx, &token, secret, ISSUER_WITHOUT_ADDRESS)
             .await
             .expect("the check completes")
             .expect("a freshly minted access token must verify");
@@ -558,14 +555,14 @@ mod tests {
             claims.insert("auth_method".to_string(), serde_json::json!("oauth.github"));
         })
         .await;
-        let claims = verify_access_token(&ctx, &token, secret, "")
+        let claims = verify_access_token(&ctx, &token, secret, ISSUER_WITHOUT_ADDRESS)
             .await
             .expect("the check completes")
             .expect("the token verifies");
         assert_eq!(claims.auth_method, "oauth.github");
 
         let without = sign_access_jwt(&ctx, secret, "user-a", 3600).await;
-        let claims = verify_access_token(&ctx, &without, secret, "")
+        let claims = verify_access_token(&ctx, &without, secret, ISSUER_WITHOUT_ADDRESS)
             .await
             .expect("the check completes")
             .expect("the token verifies");
@@ -585,12 +582,15 @@ mod tests {
         let mut claims = BTreeMap::new();
         claims.insert("sub".to_string(), serde_json::json!("user-a"));
         claims.insert("type".to_string(), serde_json::json!("refresh"));
+        claims.insert("iss".to_string(), serde_json::json!(ISSUER_WITHOUT_ADDRESS));
         let token =
             primitives::jwt_sign(claims, Duration::from_secs(3600), derived.as_bytes()).unwrap();
-        assert!(verify_access_token(&ctx, &token, master, "")
-            .await
-            .expect("the check completes")
-            .is_none());
+        assert!(
+            verify_access_token(&ctx, &token, master, ISSUER_WITHOUT_ADDRESS)
+                .await
+                .expect("the check completes")
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -604,10 +604,41 @@ mod tests {
             claims.insert("iss".to_string(), serde_json::json!("https://elsewhere"));
         })
         .await;
-        assert!(verify_access_token(&ctx, &token, secret, "https://here")
-            .await
-            .expect("the check completes")
-            .is_none());
+        for issuer in ["https://here", ISSUER_WITHOUT_ADDRESS, ""] {
+            assert!(
+                verify_access_token(&ctx, &token, secret, issuer)
+                    .await
+                    .expect("the check completes")
+                    .is_none(),
+                "{issuer:?}"
+            );
+        }
+    }
+
+    /// The issuer is the site's address in one spelling, so a slash at the
+    /// end of the setting signs nobody out. A loopback address counts like
+    /// any other: the tokens of a site that has always stored one stay good.
+    #[tokio::test]
+    async fn the_issuer_is_the_configured_address() {
+        for (address, issuer) in [
+            (None, ISSUER_WITHOUT_ADDRESS),
+            (Some("https://app.example/shop"), ISSUER_WITHOUT_ADDRESS),
+            (Some("https://app.example"), "https://app.example"),
+            (Some("https://app.example/"), "https://app.example"),
+            (Some("http://localhost:5173"), "http://localhost:5173"),
+        ] {
+            let mut ctx = TestContext::new()
+                .await
+                .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
+            if let Some(address) = address {
+                ctx.set_config(crate::config_vars::FRONTEND_URL_KEY, address);
+            }
+            assert_eq!(
+                expected_issuer(&ctx).await.expect("the setting"),
+                issuer,
+                "{address:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -634,10 +665,12 @@ mod tests {
             );
         })
         .await;
-        assert!(verify_access_token(&ctx, &token, secret, "")
-            .await
-            .expect("the check completes")
-            .is_none());
+        assert!(
+            verify_access_token(&ctx, &token, secret, ISSUER_WITHOUT_ADDRESS)
+                .await
+                .expect("the check completes")
+                .is_none()
+        );
     }
 
     /// The current-session badge reads the family off the *verified* token,
@@ -655,9 +688,15 @@ mod tests {
         })
         .await;
         let mut msg = Message::new("http.request");
-        extract_auth_meta(&ctx, &format!("Bearer {token}"), secret, "", &mut msg)
-            .await
-            .expect("the check completes");
+        extract_auth_meta(
+            &ctx,
+            &format!("Bearer {token}"),
+            secret,
+            ISSUER_WITHOUT_ADDRESS,
+            &mut msg,
+        )
+        .await
+        .expect("the check completes");
         assert_eq!(msg.get_meta(META_AUTH_FAMILY), "fam-42");
     }
 
@@ -683,12 +722,19 @@ mod tests {
         let mut claims = BTreeMap::new();
         claims.insert("sub".to_string(), serde_json::json!("user-a"));
         claims.insert("type".to_string(), serde_json::json!("access"));
+        claims.insert("iss".to_string(), serde_json::json!(ISSUER_WITHOUT_ADDRESS));
         let token = primitives::jwt_sign(claims, Duration::from_secs(3600), derived.as_bytes())
             .expect("test jwt_sign");
         let mut msg = Message::new("http.request");
-        extract_auth_meta(&ctx, &format!("Bearer {token}"), secret, "", &mut msg)
-            .await
-            .expect("the check completes");
+        extract_auth_meta(
+            &ctx,
+            &format!("Bearer {token}"),
+            secret,
+            ISSUER_WITHOUT_ADDRESS,
+            &mut msg,
+        )
+        .await
+        .expect("the check completes");
         assert_eq!(msg.get_meta(wafer_run::META_AUTH_USER_ID), "");
         assert_eq!(msg.get_meta(META_AUTH_FAMILY), "");
     }
@@ -707,18 +753,22 @@ mod tests {
             claims.insert("family".to_string(), serde_json::json!("fam-ended"));
         })
         .await;
-        assert!(verify_access_token(&ctx, &token, secret, "")
-            .await
-            .expect("the check completes")
-            .is_some());
+        assert!(
+            verify_access_token(&ctx, &token, secret, ISSUER_WITHOUT_ADDRESS)
+                .await
+                .expect("the check completes")
+                .is_some()
+        );
 
         crate::blocks::auth::repo::sessions::delete(&ctx.fixture(), "fam-ended")
             .await
             .expect("end the family");
-        assert!(verify_access_token(&ctx, &token, secret, "")
-            .await
-            .expect("the check completes")
-            .is_none());
+        assert!(
+            verify_access_token(&ctx, &token, secret, ISSUER_WITHOUT_ADDRESS)
+                .await
+                .expect("the check completes")
+                .is_none()
+        );
     }
 
     /// A family's row names the account it belongs to, and a token whose
@@ -742,18 +792,21 @@ mod tests {
         let mut claims = BTreeMap::new();
         claims.insert("sub".to_string(), serde_json::json!("user-b"));
         claims.insert("type".to_string(), serde_json::json!("access"));
+        claims.insert("iss".to_string(), serde_json::json!(ISSUER_WITHOUT_ADDRESS));
         claims.insert("family".to_string(), serde_json::json!("fam-of-a"));
         let token = primitives::jwt_sign(claims, Duration::from_secs(3600), derived.as_bytes())
             .expect("test jwt_sign");
-        assert!(verify_access_token(&ctx, &token, secret, "")
-            .await
-            .expect("the check completes")
-            .is_none());
+        assert!(
+            verify_access_token(&ctx, &token, secret, ISSUER_WITHOUT_ADDRESS)
+                .await
+                .expect("the check completes")
+                .is_none()
+        );
     }
 
-    /// `sign_access_jwt` with arbitrary extra claims. `type` and a fresh
-    /// `family` are filled in; the caller adds `sub` and whatever else the
-    /// case needs, a `family` of its own included.
+    /// `sign_access_jwt` with arbitrary extra claims. `type`, `iss` and a
+    /// fresh `family` are filled in; the caller adds `sub` and whatever else
+    /// the case needs, an `iss` or a `family` of its own included.
     async fn sign_access_jwt_with(
         ctx: &crate::test_support::TestContext,
         secret: &JwtSecret,
@@ -761,6 +814,7 @@ mod tests {
     ) -> String {
         let mut claims = BTreeMap::new();
         claims.insert("type".to_string(), serde_json::json!("access"));
+        claims.insert("iss".to_string(), serde_json::json!(ISSUER_WITHOUT_ADDRESS));
         claims.insert(
             "family".to_string(),
             serde_json::json!(uuid::Uuid::now_v7().to_string()),
@@ -797,13 +851,20 @@ mod tests {
         let mut claims = BTreeMap::new();
         claims.insert("sub".to_string(), serde_json::json!("user-a"));
         claims.insert("type".to_string(), serde_json::json!("refresh"));
+        claims.insert("iss".to_string(), serde_json::json!(ISSUER_WITHOUT_ADDRESS));
         let token =
             primitives::jwt_sign(claims, Duration::from_secs(3600), derived.as_bytes()).unwrap();
 
         let mut msg = Message::new("http.request");
-        extract_auth_meta(&ctx, &format!("Bearer {token}"), master, "", &mut msg)
-            .await
-            .expect("the check completes");
+        extract_auth_meta(
+            &ctx,
+            &format!("Bearer {token}"),
+            master,
+            ISSUER_WITHOUT_ADDRESS,
+            &mut msg,
+        )
+        .await
+        .expect("the check completes");
         assert_eq!(msg.get_meta(wafer_run::META_AUTH_USER_ID), "");
     }
 
@@ -822,13 +883,20 @@ mod tests {
         );
         let mut claims = BTreeMap::new();
         claims.insert("sub".to_string(), serde_json::json!("user-a"));
+        claims.insert("iss".to_string(), serde_json::json!(ISSUER_WITHOUT_ADDRESS));
         let token =
             primitives::jwt_sign(claims, Duration::from_secs(3600), derived.as_bytes()).unwrap();
 
         let mut msg = Message::new("http.request");
-        extract_auth_meta(&ctx, &format!("Bearer {token}"), master, "", &mut msg)
-            .await
-            .expect("the check completes");
+        extract_auth_meta(
+            &ctx,
+            &format!("Bearer {token}"),
+            master,
+            ISSUER_WITHOUT_ADDRESS,
+            &mut msg,
+        )
+        .await
+        .expect("the check completes");
         assert_eq!(msg.get_meta(wafer_run::META_AUTH_USER_ID), "");
     }
 
@@ -844,6 +912,7 @@ mod tests {
         let mut claims = BTreeMap::new();
         claims.insert("sub".to_string(), serde_json::json!("user-a"));
         claims.insert("type".to_string(), serde_json::json!("access"));
+        claims.insert("iss".to_string(), serde_json::json!(ISSUER_WITHOUT_ADDRESS));
         let token = primitives::jwt_sign(
             claims,
             Duration::from_secs(3600),
@@ -852,9 +921,15 @@ mod tests {
         .unwrap();
 
         let mut msg = Message::new("http.request");
-        extract_auth_meta(&ctx, &format!("Bearer {token}"), master, "", &mut msg)
-            .await
-            .expect("the check completes");
+        extract_auth_meta(
+            &ctx,
+            &format!("Bearer {token}"),
+            master,
+            ISSUER_WITHOUT_ADDRESS,
+            &mut msg,
+        )
+        .await
+        .expect("the check completes");
         assert_eq!(msg.get_meta(wafer_run::META_AUTH_USER_ID), "");
     }
 
@@ -867,9 +942,15 @@ mod tests {
         let secret = &test_jwt_secret();
         let token = sign_access_jwt(&ctx, secret, "user-a", 3600).await;
         let mut msg = Message::new("http.request");
-        extract_auth_meta(&ctx, &format!("Bearer {token}"), secret, "", &mut msg)
-            .await
-            .expect("the check completes");
+        extract_auth_meta(
+            &ctx,
+            &format!("Bearer {token}"),
+            secret,
+            ISSUER_WITHOUT_ADDRESS,
+            &mut msg,
+        )
+        .await
+        .expect("the check completes");
         assert_eq!(msg.get_meta(wafer_run::META_AUTH_USER_ID), "user-a");
     }
 
@@ -897,14 +978,21 @@ mod tests {
         let mut claims = BTreeMap::new();
         claims.insert("sub".to_string(), serde_json::json!("user-prod"));
         claims.insert("type".to_string(), serde_json::json!("access"));
+        claims.insert("iss".to_string(), serde_json::json!(ISSUER_WITHOUT_ADDRESS));
         claims.insert("family".to_string(), serde_json::json!("fam-prod"));
         let token = primitives::jwt_sign(claims, Duration::from_secs(3600), derived.as_bytes())
             .expect("sign with derived");
 
         let mut msg = Message::new("http.request");
-        extract_auth_meta(&ctx, &format!("Bearer {token}"), master, "", &mut msg)
-            .await
-            .expect("the check completes");
+        extract_auth_meta(
+            &ctx,
+            &format!("Bearer {token}"),
+            master,
+            ISSUER_WITHOUT_ADDRESS,
+            &mut msg,
+        )
+        .await
+        .expect("the check completes");
 
         assert_eq!(
             msg.get_meta(wafer_run::META_AUTH_USER_ID),
@@ -930,6 +1018,7 @@ mod tests {
         let mut claims = BTreeMap::new();
         claims.insert("sub".to_string(), serde_json::json!(sub));
         claims.insert("type".to_string(), serde_json::json!("access"));
+        claims.insert("iss".to_string(), serde_json::json!(ISSUER_WITHOUT_ADDRESS));
         claims.insert("family".to_string(), serde_json::json!(family));
         claims.insert(
             crate::blocks::auth::repo::users::AUTH_VERSION_FIELD.to_string(),
@@ -965,9 +1054,15 @@ mod tests {
         let token = sign_access_jwt_with_version(&ctx, secret, &uid, 0, 3600).await;
 
         let mut before = Message::new("http.request");
-        extract_auth_meta(&ctx, &format!("Bearer {token}"), secret, "", &mut before)
-            .await
-            .expect("the check completes");
+        extract_auth_meta(
+            &ctx,
+            &format!("Bearer {token}"),
+            secret,
+            ISSUER_WITHOUT_ADDRESS,
+            &mut before,
+        )
+        .await
+        .expect("the check completes");
         assert_eq!(
             before.get_meta(wafer_run::META_AUTH_USER_ID),
             uid,
@@ -981,9 +1076,15 @@ mod tests {
             .expect("bump auth_version");
 
         let mut after = Message::new("http.request");
-        extract_auth_meta(&ctx, &format!("Bearer {token}"), secret, "", &mut after)
-            .await
-            .expect("the check completes");
+        extract_auth_meta(
+            &ctx,
+            &format!("Bearer {token}"),
+            secret,
+            ISSUER_WITHOUT_ADDRESS,
+            &mut after,
+        )
+        .await
+        .expect("the check completes");
         assert_eq!(
             after.get_meta(wafer_run::META_AUTH_USER_ID),
             "",
@@ -1008,9 +1109,15 @@ mod tests {
         let token = sign_access_jwt_with_version(&ctx, secret, &uid, 1, 3600).await;
 
         let mut msg = Message::new("http.request");
-        extract_auth_meta(&ctx, &format!("Bearer {token}"), secret, "", &mut msg)
-            .await
-            .expect("the check completes");
+        extract_auth_meta(
+            &ctx,
+            &format!("Bearer {token}"),
+            secret,
+            ISSUER_WITHOUT_ADDRESS,
+            &mut msg,
+        )
+        .await
+        .expect("the check completes");
         assert_eq!(
             msg.get_meta(wafer_run::META_AUTH_USER_ID),
             uid,
@@ -1032,9 +1139,15 @@ mod tests {
 
         let token = sign_access_jwt(&ctx, secret, &uid, 3600).await;
         let mut msg = Message::new("http.request");
-        extract_auth_meta(&ctx, &format!("Bearer {token}"), secret, "", &mut msg)
-            .await
-            .expect("the check completes");
+        extract_auth_meta(
+            &ctx,
+            &format!("Bearer {token}"),
+            secret,
+            ISSUER_WITHOUT_ADDRESS,
+            &mut msg,
+        )
+        .await
+        .expect("the check completes");
         assert_eq!(msg.get_meta(wafer_run::META_AUTH_USER_ID), uid);
     }
 
@@ -1067,13 +1180,19 @@ mod tests {
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
 
         let mut msg = Message::new("http.request");
-        extract_auth_meta(&wrapped, &format!("Bearer {token}"), secret, "", &mut msg)
-            .await
-            .expect(
-                "the router's auth_version read must be WRAP-authorized — if this fails, the \
+        extract_auth_meta(
+            &wrapped,
+            &format!("Bearer {token}"),
+            secret,
+            ISSUER_WITHOUT_ADDRESS,
+            &mut msg,
+        )
+        .await
+        .expect(
+            "the router's auth_version read must be WRAP-authorized — if this fails, the \
                  router's read grant on wafer_run__auth__users (auth::service::auth_grants) \
                  is missing or doesn't cover the caller/table pair",
-            );
+        );
         assert_eq!(
             msg.get_meta(wafer_run::META_AUTH_USER_ID),
             uid,

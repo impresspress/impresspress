@@ -116,10 +116,11 @@ const OPFS_WIPE_ON_RECOVERY = __OPFS_WIPE_ON_RECOVERY__;
 // migrating it, importing the seed. Its other stages say nothing about the
 // stored data:
 //   'load'    the wasm module could not be loaded;
-//   'build'   the runtime was compiled for another sandbox mode than the
-//             worker was built for — a bundle assembled from the wrong
-//             runtime, found before `initialize()` was ever called, which
-//             only a rebuild of the bundle fixes;
+//   'build'   the runtime is not one the worker was built for: it was
+//             compiled for another sandbox mode, or does not know what the
+//             bundle offers. A bundle assembled from the wrong runtime,
+//             found before the database was opened, which only a rebuild of
+//             the bundle fixes;
 //   'open'    the database could not be read at all (sql.js would not load,
 //             OPFS was unavailable, the file's read failed), so nothing was
 //             learned about it;
@@ -1394,11 +1395,25 @@ async function enterApp(target, worker, status, waitedMs) {
     }
 }
 
+// How long `whatIsMissing` waits for each answer of the browser's. A browser
+// that is well answers within milliseconds.
+const BROWSER_ANSWER_MS = 3_000;
+
+// What `question` answers, or `undefined` when it takes longer than that.
+function answerTo(question) {
+    return Promise.race([
+        question,
+        new Promise((goOn) => setTimeout(goOn, BROWSER_ANSWER_MS)),
+    ]);
+}
+
 // Whether this browser runs a service worker that is a module, as sw.js is.
-// Firefox before 147 does not, and all that shows it here is that `register()`
-// never reads `type`; asked with an address that is none, it fetches nothing
-// and leaves every registration as it is.
-function runsModuleWorkers() {
+// `register()` is asked with an address that is none, so it fetches nothing,
+// registers nothing and refuses. Two signs mean no: Firefox before 147 never
+// reads `type`, and Chrome before 91 reads it and refuses the call over it
+// (`NotSupportedError`) instead of over the address. Any other answer, or
+// none, is no reason to stop here.
+async function runsModuleWorkers() {
     let read = false;
     const options = {
         get type() {
@@ -1406,14 +1421,13 @@ function runsModuleWorkers() {
             return 'module';
         },
     };
-    // It rejects either way, over the address.
-    navigator.serviceWorker.register('http://[', options).catch(() => {});
-    return read;
+    const refusal = navigator.serviceWorker
+        .register('http://[', options)
+        // Should a browser take that address after all, nothing stays registered.
+        .then((registration) => registration.unregister())
+        .catch((e) => e?.name);
+    return read && (await answerTo(refusal)) !== 'NotSupportedError';
 }
-
-// How long `whatIsMissing` waits to hear whether this window may store
-// anything. A browser that is well answers within milliseconds.
-const STORAGE_ANSWER_MS = 3_000;
 
 // What this browser lacks, or this window refuses, that the app needs: the
 // sentence `#status` shows, or `null`. `boot` asks before it registers,
@@ -1450,7 +1464,7 @@ async function whatIsMissing() {
         typeof navigator.storage?.getDirectory === 'function' &&
         typeof FileSystemFileHandle === 'function' &&
         'createWritable' in FileSystemFileHandle.prototype;
-    if (!keepsFiles || !runsModuleWorkers()) {
+    if (!keepsFiles || !(await runsModuleWorkers())) {
         return (
             `${name} needs a newer browser. On an iPhone or iPad, update to iOS 26 or newer. ` +
             'Anywhere else, update your browser.'
@@ -1460,13 +1474,10 @@ async function whatIsMissing() {
     // who has switched off what sites may store. Any other error may be a
     // fault, such as a failing disk's, so the page goes on: the worker meets
     // it too and reports it, and the recovery ends on the buttons for it. It
-    // goes on as well when no answer comes within STORAGE_ANSWER_MS: only with
-    // a worker to ask can it say that the app takes long (`renderWaitingUI`).
+    // goes on as well when no answer comes: only with a worker to ask can it
+    // say that the app takes long (`renderWaitingUI`).
     try {
-        await Promise.race([
-            navigator.storage.getDirectory(),
-            new Promise((goOn) => setTimeout(goOn, STORAGE_ANSWER_MS)),
-        ]);
+        await answerTo(navigator.storage.getDirectory());
     } catch (e) {
         if (e?.name === 'SecurityError') {
             console.warn('[__APP_NAME__] this window refuses the storage the app needs:', e);

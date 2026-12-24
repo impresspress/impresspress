@@ -1,0 +1,1099 @@
+//! What a sandbox offers: everything the workspace has, or the pages of a
+//! site and nothing else (`[sandbox] offer` in `impresspress.toml`,
+//! `blocks::dev::Offer`).
+//!
+//! Every test asks the block over its own routes, on a sandbox of the kind it
+//! is about. What a sandbox that offers everything DOES is the subject of the
+//! other `dev_*.rs` files, all of which run on one; here it only shows that
+//! each call a sandbox of pages refuses is a call that works.
+//!
+//! Gated on `block-dev` for the same reason `dev_status.rs` is: these tests
+//! drive the workspace half of the block, which no build without that
+//! feature compiles.
+#![cfg(feature = "block-dev")]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read as _,
+};
+
+use base64ct::{Base64, Encoding as _};
+use impresspress_core::{
+    blocks::{
+        all_block_infos,
+        dev::{
+            activation, assets, blobs,
+            control::{DynamicBlockSpec, DynamicRoute, RouteAccessKind},
+            scaffold, seed,
+            test_support::{
+                dev_get, dev_post, dev_status, hello_info, seed_file, FakeControl, MapFetch,
+            },
+            tools::SELECTIONS,
+            Offer, BLOCK_NAME, ROUTES,
+        },
+    },
+    endpoint_match::action_for_method,
+    pages_site,
+    test_support::{admin_msg, output_json, TestContext},
+};
+use serde_json::{json, Value};
+use wafer_block::http_codec::{collect_http_response, HttpResponseParts};
+use wafer_run::{context::Context as _, AuthLevel, HttpMethod};
+
+// ---------------------------------------------------------------------------
+// What a sandbox of pages says
+// ---------------------------------------------------------------------------
+
+/// What refuses a file that cannot be part of a site of pages.
+fn not_kept(path: &str) -> String {
+    format!(
+        "This sandbox keeps what can go online as a site of pages: pages, styles, pictures, \
+         fonts and PDF files. `{path}` is not one of those."
+    )
+}
+
+/// What refuses a file that is not the site's.
+const OUTSIDE_THE_SITE: &str = "This sandbox keeps a site's own files, under `site/`. Backend \
+                                blocks are not offered here.";
+
+/// What refuses the 101st file, however many are there and come at once.
+const AT_MOST_100_FILES: &str = "A site holds at most 100 files here.";
+
+/// What refuses a change, of one file or of several, after which the site
+/// would hold `bytes`.
+fn site_too_large(bytes: u64) -> String {
+    format!(
+        "With this change the site would hold {bytes} bytes. The limit here is 10 MB, which is \
+         what can go online."
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// The largest file either kind of sandbox takes, and the largest site a
+/// sandbox of pages keeps: twenty of those files, to the byte.
+const LARGEST_FILE: usize = 512 * 1024;
+const FILES_IN_A_FULL_SITE: usize = 20;
+
+/// A sandbox that offers `offer`, with nothing in it yet.
+async fn sandbox(offer: Offer) -> TestContext {
+    TestContext::with_admin()
+        .await
+        .with_dev_added_offering(FakeControl::new(), offer)
+        .await
+}
+
+fn body(answer: &HttpResponseParts) -> Value {
+    serde_json::from_slice(&answer.body)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&answer.body)))
+}
+
+fn message(answer: &HttpResponseParts) -> String {
+    body(answer)["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no message: {}", body(answer)))
+        .to_string()
+}
+
+fn header<'a>(answer: &'a HttpResponseParts, name: &str) -> Option<&'a str> {
+    answer
+        .headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+async fn get(ctx: &TestContext, path: &str) -> HttpResponseParts {
+    collect_http_response(dev_get(ctx, path).await).await
+}
+
+async fn post(ctx: &TestContext, path: &str, request: Value) -> HttpResponseParts {
+    collect_http_response(dev_post(ctx, path, request).await).await
+}
+
+/// `path` as a new file holding `content`, as a write names it.
+fn new_file(path: &str, content: &str) -> Value {
+    json!({"path": path, "content": content, "expected_sha256": null})
+}
+
+async fn write(ctx: &TestContext, path: &str, content: &str) -> HttpResponseParts {
+    post(ctx, "/b/dev/api/files/write", new_file(path, content)).await
+}
+
+async fn write_batch(ctx: &TestContext, files: Vec<Value>) -> HttpResponseParts {
+    post(
+        ctx,
+        "/b/dev/api/files/write-batch",
+        json!({ "files": files }),
+    )
+    .await
+}
+
+/// Every file in the workspace: its path and its SHA-256.
+async fn files(ctx: &TestContext) -> BTreeMap<String, String> {
+    body(&get(ctx, "/b/dev/api/files").await)["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .map(|file| {
+            let text = |key: &str| file[key].as_str().expect("text").to_string();
+            (text("path"), text("sha256"))
+        })
+        .collect()
+}
+
+/// `path` with `content` in place of what it holds, as a write names it.
+async fn replacement(ctx: &TestContext, path: &str, content: &str) -> Value {
+    let sha256 = files(ctx).await[path].clone();
+    json!({"path": path, "content": content, "expected_sha256": sha256})
+}
+
+async fn replace(ctx: &TestContext, path: &str, content: &str) -> HttpResponseParts {
+    let request = replacement(ctx, path, content).await;
+    post(ctx, "/b/dev/api/files/write", request).await
+}
+
+/// Writes a site of exactly the size a sandbox of pages keeps. Every file has
+/// the same content: a site is measured by what it serves, which is each file
+/// at its own address, not by how often the store had to keep the bytes.
+async fn fill_to_the_byte(ctx: &TestContext) {
+    let content = "x".repeat(LARGEST_FILE);
+    let site = (0..FILES_IN_A_FULL_SITE)
+        .map(|i| new_file(&format!("site/{i:02}.txt"), &content))
+        .collect();
+    let written = write_batch(ctx, site).await;
+    assert_eq!(written.status, 200, "{}", body(&written));
+}
+
+/// Writes `count` small files, in as few calls as the batch size allows.
+async fn write_small_files(ctx: &TestContext, count: usize) {
+    let paths: Vec<String> = (0..count).map(|i| format!("site/{i:03}.txt")).collect();
+    for batch in paths.chunks(64) {
+        let written =
+            write_batch(ctx, batch.iter().map(|path| new_file(path, "x")).collect()).await;
+        assert_eq!(written.status, 200, "{}", body(&written));
+    }
+}
+
+/// The names in a downloaded archive with their content, in archive order.
+fn archive(bytes: Vec<u8>) -> Vec<(String, Vec<u8>)> {
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("the download is a readable zip");
+    (0..archive.len())
+        .map(|index| {
+            let mut file = archive.by_index(index).expect("entry");
+            let name = file.name().expect("a decodable entry name").into_owned();
+            let mut content = Vec::new();
+            file.read_to_end(&mut content).expect("read entry");
+            (name, content)
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// What is kept
+// ---------------------------------------------------------------------------
+
+/// What a site of pages is made of. Written out rather than read from
+/// [`pages_site::EXTENSIONS`], so that a type added to that list, or dropped
+/// from it, is a decision this file asks for too.
+const KEPT: [&str; 16] = [
+    "html", "htm", "css", "png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "ico", "woff",
+    "woff2", "txt", "xml", "pdf",
+];
+
+/// Files under `site/` that are not part of a site of pages: scripts, data, a
+/// program, and files whose name does not say what they are.
+const NOT_KEPT: [&str; 8] = [
+    "site/app.js",
+    "site/x.mjs",
+    "site/data.json",
+    "site/a.wasm",
+    "site/noextension",
+    "site/trailing.",
+    "site/.html",
+    "site/index.html.js",
+];
+
+/// Files that are not the site's: a backend block's source, also under a name
+/// no block can have, and what someone writes who leaves the `site/` out.
+const NOT_THE_SITES: [&str; 4] = [
+    "blocks/hello/src/lib.rs",
+    "blocks/x/src/lib.rs",
+    "index.html",
+    "images/hut.png",
+];
+
+#[tokio::test]
+async fn pages_keeps_pages_styles_pictures_fonts_and_pdfs() {
+    assert_eq!(pages_site::EXTENSIONS, KEPT);
+
+    let ctx = sandbox(Offer::Pages).await;
+    let mut kept = BTreeSet::new();
+    for extension in KEPT {
+        for path in [
+            format!("site/files/lower.{extension}"),
+            format!("site/files/UPPER.{}", extension.to_uppercase()),
+        ] {
+            let written = write(&ctx, &path, extension).await;
+            assert_eq!(written.status, 200, "{path}: {}", body(&written));
+            assert_eq!(body(&written)["generation"]["status"], "active", "{path}");
+            kept.insert(path);
+        }
+    }
+
+    for path in NOT_KEPT {
+        let refused = write(&ctx, path, "x").await;
+        assert_eq!(refused.status, 400, "{path}: {}", body(&refused));
+        assert_eq!(message(&refused), not_kept(path));
+    }
+    for path in NOT_THE_SITES {
+        let refused = write(&ctx, path, "x").await;
+        assert_eq!(refused.status, 400, "{path}: {}", body(&refused));
+        assert_eq!(message(&refused), OUTSIDE_THE_SITE, "{path}");
+    }
+
+    let held: BTreeSet<String> = files(&ctx).await.into_keys().collect();
+    assert_eq!(held, kept, "nothing that was refused is there");
+}
+
+#[tokio::test]
+async fn a_batch_with_one_file_that_is_not_kept_writes_nothing() {
+    let ctx = sandbox(Offer::Pages).await;
+    for (path, sentence) in [
+        ("site/app.js", not_kept("site/app.js")),
+        ("blocks/hello/src/lib.rs", OUTSIDE_THE_SITE.to_string()),
+        ("index.html", OUTSIDE_THE_SITE.to_string()),
+    ] {
+        let refused = write_batch(
+            &ctx,
+            vec![
+                new_file("site/index.html", "<h1>hi</h1>"),
+                new_file(path, "x"),
+                new_file("site/about.html", "<h1>about</h1>"),
+            ],
+        )
+        .await;
+        assert_eq!(refused.status, 400, "{path}: {}", body(&refused));
+        // A batch names the file it stopped at, then says what a write of
+        // that file alone would have been told.
+        assert_eq!(message(&refused), format!("{path:?}: {sentence}"));
+
+        assert_eq!(files(&ctx).await, BTreeMap::new(), "{path}");
+        let status = dev_status(&ctx).await;
+        assert_eq!(status["storage"]["blobs"], 0, "{path}: {status}");
+        assert_eq!(status["active_generation"], Value::Null, "{path}: {status}");
+    }
+}
+
+/// A sandbox does not go through what it holds: a file that came with it and
+/// that it would not take from anyone now is read and deleted like any other.
+#[tokio::test]
+async fn a_file_that_came_with_the_sandbox_is_read_and_deleted_but_not_written() {
+    let ctx = sandbox(Offer::Pages).await;
+    came_with(&ctx, &[("index.html", b"<h1>hi</h1>"), ("app.js", b"1;")]).await;
+
+    let read = post(
+        &ctx,
+        "/b/dev/api/files/read",
+        json!({"path": "site/app.js"}),
+    )
+    .await;
+    assert_eq!(read.status, 200, "{}", body(&read));
+    assert_eq!(body(&read)["content"], "1;");
+
+    let refused = replace(&ctx, "site/app.js", "2;").await;
+    assert_eq!(refused.status, 400, "{}", body(&refused));
+    assert_eq!(message(&refused), not_kept("site/app.js"));
+
+    let sha256 = files(&ctx).await["site/app.js"].clone();
+    let deleted = post(
+        &ctx,
+        "/b/dev/api/files/delete",
+        json!({"path": "site/app.js", "expected_sha256": sha256}),
+    )
+    .await;
+    assert_eq!(deleted.status, 200, "{}", body(&deleted));
+    assert_eq!(
+        files(&ctx).await.into_keys().collect::<Vec<_>>(),
+        ["site/index.html"]
+    );
+}
+
+/// Every call that takes a path answers one outside the site in the same
+/// words, not only a write.
+#[tokio::test]
+async fn a_path_outside_the_site_is_told_so_by_every_call() {
+    let ctx = sandbox(Offer::Pages).await;
+    for (call, request) in [
+        ("read", json!({"path": "index.html"})),
+        (
+            "delete",
+            json!({"path": "index.html", "expected_sha256": "0".repeat(64)}),
+        ),
+    ] {
+        let refused = post(&ctx, &format!("/b/dev/api/files/{call}"), request).await;
+        assert_eq!(refused.status, 400, "{call}: {}", body(&refused));
+        assert_eq!(message(&refused), OUTSIDE_THE_SITE, "{call}");
+    }
+}
+
+/// Publishes a site that was in the sandbox's own bundle, on its first start.
+async fn came_with(ctx: &TestContext, site: &[(&str, &[u8])]) {
+    let manifest = seed::SeedManifest {
+        schema_version: seed::SCHEMA_VERSION,
+        source_generation: None,
+        site: site
+            .iter()
+            .map(|(path, bytes)| seed_file(path, bytes))
+            .collect(),
+        blocks: vec![],
+        data: None,
+        sandbox: None,
+    };
+    let bundle = site.iter().fold(
+        MapFetch::default().with(
+            seed::MANIFEST_URL,
+            &serde_json::to_vec(&manifest).expect("serialize the manifest"),
+        ),
+        |bundle, (path, bytes)| bundle.with(&seed::site_url(path), bytes),
+    );
+    seed::on_boot(ctx, &ctx.dev_shared(), &bundle)
+        .await
+        .expect("boot")
+        .expect("a fresh sandbox takes the site of its bundle");
+    activation::converge_on_boot(ctx, &ctx.dev_shared())
+        .await
+        .expect("the site goes live");
+}
+
+// ---------------------------------------------------------------------------
+// How much is kept
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pages_stops_at_100_files_and_at_10_mib() {
+    // 100 files. Two at once where one has room: neither is written.
+    let ctx = sandbox(Offer::Pages).await;
+    write_small_files(&ctx, 99).await;
+    let refused = write_batch(
+        &ctx,
+        vec![new_file("site/099.txt", "x"), new_file("site/100.txt", "x")],
+    )
+    .await;
+    assert_eq!(refused.status, 413, "{}", body(&refused));
+    assert_eq!(message(&refused), AT_MOST_100_FILES);
+    assert_eq!(files(&ctx).await.len(), 99);
+    let written = write(&ctx, "site/099.txt", "x").await;
+    assert_eq!(written.status, 200, "{}", body(&written));
+    // And with all 100 there, one more.
+    let refused = write(&ctx, "site/one-more.txt", "x").await;
+    assert_eq!(refused.status, 413, "{}", body(&refused));
+    assert_eq!(message(&refused), AT_MOST_100_FILES);
+    let refused = write_batch(
+        &ctx,
+        vec![
+            replacement(&ctx, "site/000.txt", "y").await,
+            new_file("site/one-more.txt", "x"),
+        ],
+    )
+    .await;
+    assert_eq!(refused.status, 413, "{}", body(&refused));
+    assert_eq!(message(&refused), AT_MOST_100_FILES);
+    assert_eq!(files(&ctx).await.len(), 100);
+    // A file that is there may still be changed, and one that goes makes room.
+    let replaced = replace(&ctx, "site/000.txt", "y").await;
+    assert_eq!(replaced.status, 200, "{}", body(&replaced));
+    let sha256 = files(&ctx).await["site/001.txt"].clone();
+    let deleted = post(
+        &ctx,
+        "/b/dev/api/files/delete",
+        json!({"path": "site/001.txt", "expected_sha256": sha256}),
+    )
+    .await;
+    assert_eq!(deleted.status, 200, "{}", body(&deleted));
+    let written = write(&ctx, "site/one-more.txt", "x").await;
+    assert_eq!(written.status, 200, "{}", body(&written));
+
+    // 10 MiB, to the byte.
+    let ctx = sandbox(Offer::Pages).await;
+    fill_to_the_byte(&ctx).await;
+    let refused = write(&ctx, "site/one-more.txt", "x").await;
+    assert_eq!(refused.status, 413, "{}", body(&refused));
+    assert_eq!(message(&refused), site_too_large(10 * 1024 * 1024 + 1));
+    let refused = write_batch(
+        &ctx,
+        vec![new_file("site/a.txt", "aa"), new_file("site/b.txt", "bbb")],
+    )
+    .await;
+    assert_eq!(refused.status, 413, "{}", body(&refused));
+    assert_eq!(message(&refused), site_too_large(10 * 1024 * 1024 + 5));
+    assert_eq!(files(&ctx).await.len(), FILES_IN_A_FULL_SITE);
+
+    // 512 KiB a file, in both kinds of write.
+    let too_large = "x".repeat(LARGEST_FILE + 1);
+    let ctx = sandbox(Offer::Pages).await;
+    let refused = write(&ctx, "site/large.txt", &too_large).await;
+    assert_eq!(refused.status, 413, "{}", body(&refused));
+    let refused = write_batch(&ctx, vec![new_file("site/large.txt", &too_large)]).await;
+    assert_eq!(refused.status, 413, "{}", body(&refused));
+}
+
+#[tokio::test]
+async fn a_smaller_file_over_a_full_site_still_fits() {
+    let ctx = sandbox(Offer::Pages).await;
+    fill_to_the_byte(&ctx).await;
+
+    // As large as what it replaces, and then smaller.
+    let same = replace(&ctx, "site/00.txt", &"y".repeat(LARGEST_FILE)).await;
+    assert_eq!(same.status, 200, "{}", body(&same));
+    let smaller = replace(&ctx, "site/00.txt", &"z".repeat(LARGEST_FILE - 100)).await;
+    assert_eq!(smaller.status, 200, "{}", body(&smaller));
+    // Which left room for a hundred bytes, whatever was written before.
+    let written = write(&ctx, "site/one-more.txt", &"x".repeat(100)).await;
+    assert_eq!(written.status, 200, "{}", body(&written));
+
+    // A batch is one change, and is measured by what it leaves: the file that
+    // makes room may come after the one that needs it.
+    let written = write_batch(
+        &ctx,
+        vec![
+            new_file("site/another.txt", &"x".repeat(1000)),
+            replacement(&ctx, "site/01.txt", "y").await,
+        ],
+    )
+    .await;
+    assert_eq!(written.status, 200, "{}", body(&written));
+}
+
+/// A bundle is read under the general limits, so a sandbox can start with a
+/// site larger than what it would let anyone write. Such a site can be made
+/// smaller, one file at a time, and in no other way.
+#[tokio::test]
+async fn a_site_that_came_too_large_can_only_get_smaller() {
+    let ctx = sandbox(Offer::Pages).await;
+    let large = vec![b'x'; LARGEST_FILE];
+    let paths: Vec<String> = (0..FILES_IN_A_FULL_SITE + 2)
+        .map(|i| format!("large-{i:02}.txt"))
+        .chain((0..100).map(|i| format!("small-{i:03}.txt")))
+        .collect();
+    let site: Vec<(&str, &[u8])> = paths
+        .iter()
+        .map(|path| match path.starts_with("large") {
+            true => (path.as_str(), large.as_slice()),
+            false => (path.as_str(), b"x".as_slice()),
+        })
+        .collect();
+    came_with(&ctx, &site).await;
+    let held = (LARGEST_FILE * (FILES_IN_A_FULL_SITE + 2) + 100) as u64;
+
+    let refused = write(&ctx, "site/one-more.txt", "x").await;
+    assert_eq!(refused.status, 413, "{}", body(&refused));
+    assert_eq!(message(&refused), AT_MOST_100_FILES);
+    let refused = replace(&ctx, "site/small-000.txt", "xy").await;
+    assert_eq!(refused.status, 413, "{}", body(&refused));
+    assert_eq!(message(&refused), site_too_large(held + 1));
+
+    let smaller = replace(&ctx, "site/large-00.txt", "x").await;
+    assert_eq!(smaller.status, 200, "{}", body(&smaller));
+    let same = replace(&ctx, "site/small-000.txt", "y").await;
+    assert_eq!(same.status, 200, "{}", body(&same));
+}
+
+/// A sandbox takes as many blocks from its own bundle as it offers, and a
+/// sandbox of pages offers none: it has nothing to change or remove one with.
+/// A bundle with one more is refused before anything it names is fetched, so
+/// this origin serves the manifest alone.
+#[tokio::test]
+async fn a_bundle_with_more_blocks_than_the_sandbox_offers_is_refused() {
+    for (offer, blocks, refusal) in [
+        (
+            Offer::Pages,
+            1,
+            "the seed bundle carries 1 block; the limit is 0",
+        ),
+        (
+            Offer::Everything,
+            17,
+            "the seed bundle carries 17 blocks; the limit is 16",
+        ),
+    ] {
+        let ctx = sandbox(offer).await;
+        let manifest = seed::SeedManifest {
+            schema_version: seed::SCHEMA_VERSION,
+            source_generation: None,
+            site: vec![],
+            blocks: (0..blocks)
+                .map(|n| bundled_block(&format!("block{n}")))
+                .collect(),
+            data: None,
+            sandbox: None,
+        };
+        let origin = MapFetch::default().with(
+            seed::MANIFEST_URL,
+            &serde_json::to_vec(&manifest).expect("serialize the manifest"),
+        );
+
+        let refused = seed::on_boot(&ctx, &ctx.dev_shared(), &origin)
+            .await
+            .expect_err("one block too many");
+        assert_eq!(refused, refusal);
+        // And it is said where the sandbox is looked at.
+        assert_eq!(dev_status(&ctx).await["seed_error"], refusal);
+    }
+}
+
+/// A block as a bundle names it.
+fn bundled_block(name: &str) -> seed::SeedBlock {
+    seed::SeedBlock {
+        spec: DynamicBlockSpec {
+            name: format!("site/{name}"),
+            artifact_sha256: blobs::sha256_hex(name.as_bytes()),
+            routes: vec![DynamicRoute {
+                prefix: format!("/b/{name}/"),
+                access: RouteAccessKind::Public,
+            }],
+            capabilities: wafer_block::BlockCapabilities::none(),
+            wafer_guest_version: 0,
+        },
+        sources: vec![],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What is served
+// ---------------------------------------------------------------------------
+
+/// The calls that make, build and remove a backend block, in the order an
+/// agent makes them, and the two files only a compile fetches.
+async fn calls_about_blocks(ctx: &TestContext) -> Vec<(&'static str, HttpResponseParts)> {
+    let create = json!({"name": "hello", "template": "hello"});
+    let stage = json!({
+        "block_name": "hello",
+        "artifact_base64": Base64::encode_string(b"\0asm\x01\0\0\0"),
+        "compiler_version": "test",
+        "diagnostics": [],
+    });
+    vec![
+        ("create", post(ctx, "/b/dev/api/blocks", create).await),
+        ("stage", post(ctx, "/b/dev/api/builds/stage", stage).await),
+        (
+            "remove",
+            post(ctx, "/b/dev/api/blocks/hello/remove", json!({})).await,
+        ),
+        ("guest SDK", get(ctx, "/b/dev/api/guest").await),
+        (
+            "compiler adapter",
+            get(ctx, "/b/dev/static/compiler-adapter.js").await,
+        ),
+    ]
+}
+
+/// To someone who asks a sandbox of pages for them, the routes about blocks
+/// do not exist: the answer is the one to an address nobody ever served.
+#[tokio::test]
+async fn pages_serves_no_block_route() {
+    let ctx = sandbox(Offer::Pages).await;
+    let unknown = get(&ctx, "/b/dev/api/no-such-endpoint").await;
+    assert_eq!(unknown.status, 404);
+    assert_eq!(message(&unknown), "endpoint not found");
+
+    for (call, answer) in calls_about_blocks(&ctx).await {
+        assert_eq!(answer.status, 404, "{call}: {}", body(&answer));
+        assert_eq!(body(&answer), body(&unknown), "{call}");
+        assert_eq!(answer.headers, unknown.headers, "{call}");
+    }
+    assert_eq!(files(&ctx).await, BTreeMap::new());
+}
+
+/// Every call a sandbox of pages refuses, on a sandbox that offers everything.
+#[tokio::test]
+async fn everything_serves_and_keeps_what_it_did() {
+    let control = FakeControl::new();
+    control.set_validated_info(hello_info("site/hello"));
+    let ctx = TestContext::with_admin()
+        .await
+        .with_dev_added_offering(control, Offer::Everything)
+        .await;
+
+    for (call, answer) in calls_about_blocks(&ctx).await {
+        assert_eq!(answer.status, 200, "{call}: {}", body(&answer));
+        if call == "stage" {
+            assert_eq!(body(&answer)["success"], true, "{}", body(&answer));
+        }
+    }
+
+    for path in NOT_KEPT {
+        let written = write(&ctx, path, "x").await;
+        assert_eq!(written.status, 200, "{path}: {}", body(&written));
+    }
+    let written = write(&ctx, "blocks/other/src/lib.rs", "// other").await;
+    assert_eq!(written.status, 200, "{}", body(&written));
+    // A path in neither area is told of both.
+    let refused = write(&ctx, "index.html", "x").await;
+    assert_eq!(refused.status, 400, "{}", body(&refused));
+    assert_eq!(
+        message(&refused),
+        "path must name a file under `site/` or `blocks/<name>/`"
+    );
+
+    write_small_files(&ctx, 101).await;
+    let content = "x".repeat(LARGEST_FILE);
+    let larger_than_pages = (0..=FILES_IN_A_FULL_SITE)
+        .map(|i| new_file(&format!("site/large/{i:02}.txt"), &content))
+        .collect();
+    let written = write_batch(&ctx, larger_than_pages).await;
+    assert_eq!(written.status, 200, "{}", body(&written));
+}
+
+/// `info().endpoints` is what `/openapi.json` lists and what the router reads
+/// a route's access from. What a sandbox declares there and what it answers
+/// are one set, whatever it offers.
+#[tokio::test]
+async fn a_sandbox_declares_the_endpoints_that_answer_and_no_other() {
+    for (offer, not_served) in [(Offer::Everything, 0), (Offer::Pages, 5)] {
+        let ctx = sandbox(offer).await;
+        let declared: Vec<(&str, String)> = ctx
+            .registered_blocks()
+            .iter()
+            .find(|block| block.name == BLOCK_NAME)
+            .expect("the block is registered")
+            .endpoints
+            .iter()
+            .map(|endpoint| (action_for_method(endpoint.method), endpoint.path.clone()))
+            .collect();
+
+        let mut answered = Vec::new();
+        for route in ROUTES {
+            let action = action_for_method(route.method);
+            let path = route
+                .template
+                .replace("{id}", "no-such-id")
+                .replace("{name}", "no-such-name");
+            let answer = collect_http_response(
+                ctx.dispatch_resolved_json(admin_msg(action, &path), &json!({}))
+                    .await,
+            )
+            .await;
+            let unknown = answer.status == 404 && message(&answer) == "endpoint not found";
+            if !unknown {
+                answered.push((action, route.template.to_string()));
+            }
+        }
+
+        assert_eq!(declared, answered, "{offer:?}");
+        assert_eq!(declared.len(), ROUTES.len() - not_served, "{offer:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The tools
+// ---------------------------------------------------------------------------
+
+/// What an agent is offered in a sandbox of pages, from `tools.json`.
+const PAGES_TOOLS: [&str; 11] = [
+    "dev_delete_file",
+    "dev_export_manifest",
+    "dev_get_generation",
+    "dev_list_files",
+    "dev_list_generations",
+    "dev_read_file",
+    "dev_read_reference",
+    "dev_rollback",
+    "dev_status",
+    "dev_write_file",
+    "dev_write_files",
+];
+
+/// `tools.json` of a sandbox that offers `offer`, with the shop's block
+/// registered beside it as every sandbox has it.
+async fn tools(offer: Offer) -> Value {
+    let ctx = TestContext::with_products()
+        .await
+        .with_dev_added_offering(FakeControl::new(), offer)
+        .await;
+    output_json(dev_get(&ctx, "/b/dev/api/tools.json").await).await
+}
+
+/// The `name` of every entry of a list, sorted.
+fn names(list: &Value) -> Vec<&str> {
+    let mut names: Vec<&str> = list
+        .as_array()
+        .unwrap_or_else(|| panic!("not a list: {list}"))
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("name"))
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+#[tokio::test]
+async fn the_tools_follow_the_offer() {
+    let everything = tools(Offer::Everything).await;
+    let mut selected: Vec<&str> = SELECTIONS.iter().map(|(.., name, _)| *name).collect();
+    selected.sort_unstable();
+    assert_eq!(names(&everything["tools"]), selected);
+    // Those the page carries out itself. It has words of its own for them.
+    assert_eq!(
+        everything["page_tools"],
+        json!([{"name": "dev_compile_block"}, {"name": "dev_export"}])
+    );
+
+    let pages = tools(Offer::Pages).await;
+    assert_eq!(names(&pages["tools"]), PAGES_TOOLS);
+    assert_eq!(names(&pages["page_tools"]), ["dev_export"]);
+
+    // `tests/dev_tools_manifest.rs` pins the other document whole.
+    let rendered = serde_json::to_string_pretty(&pages).unwrap() + "\n";
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/snapshots/dev.tools.pages.json"
+    );
+    if std::env::var_os("UPDATE_DEV_TOOLS_SNAPSHOT").is_some() {
+        std::fs::write(path, &rendered).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(path).unwrap_or_else(|e| {
+        panic!("missing snapshot {path}: {e} — run with UPDATE_DEV_TOOLS_SNAPSHOT=1 once, then read it")
+    });
+    assert_eq!(
+        rendered, expected,
+        "tools.json of a sandbox of pages changed — every changed line is a decision; regenerate \
+         deliberately with UPDATE_DEV_TOOLS_SNAPSHOT=1"
+    );
+}
+
+/// Every word in `text` that is the name of a tool, or looks like one.
+fn tool_names_in(text: &str) -> BTreeSet<String> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| word.starts_with("dev_") || word.starts_with("shop_"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// An agent does what it reads. Nothing a sandbox of pages tells it — the
+/// tools, every field of what they take and answer, the guide — may send it
+/// to a tool that is not there, and what a tool says of itself is about a
+/// site and not about blocks, a compiler or a shop.
+#[tokio::test]
+async fn nothing_a_sandbox_of_pages_says_leads_to_what_it_does_not_offer() {
+    let doc = tools(Offer::Pages).await;
+    let offered: BTreeSet<String> = names(&doc["tools"])
+        .into_iter()
+        .chain(names(&doc["page_tools"]))
+        .map(str::to_string)
+        .collect();
+
+    let reference = reference(Offer::Pages).await;
+    let guide = reference["markdown"].as_str().expect("markdown");
+    for text in [&doc.to_string(), guide] {
+        let named = tool_names_in(text);
+        assert!(!named.is_empty());
+        assert_eq!(named.difference(&offered).collect::<Vec<_>>(), [""; 0]);
+    }
+
+    let entries = [&doc["tools"], &doc["page_tools"]]
+        .into_iter()
+        .flat_map(|list| list.as_array().expect("a list"));
+    for tool in entries {
+        let words = tool["description"].as_str().expect("description");
+        for elsewhere in [
+            "block", "compile", "rust", "wasm", "shop", "product", "password",
+        ] {
+            assert!(
+                !words.to_lowercase().contains(elsewhere),
+                "{}: {words}",
+                tool["name"]
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Status and guide
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn status_names_the_offer_and_its_limits() {
+    let status = dev_status(&sandbox(Offer::Pages).await).await;
+    assert_eq!(status["offer"], "pages");
+    assert_eq!(
+        status["limits"],
+        json!({"files": 100, "file_bytes": 524_288, "site_bytes": 10_485_760})
+    );
+
+    let status = dev_status(&sandbox(Offer::Everything).await).await;
+    assert_eq!(status["offer"], "everything");
+    assert_eq!(
+        status["limits"],
+        json!({"files": 2000, "file_bytes": 524_288, "site_bytes": null})
+    );
+}
+
+async fn reference(offer: Offer) -> Value {
+    body(&get(&sandbox(offer).await, "/b/dev/api/reference").await)
+}
+
+#[tokio::test]
+async fn the_reference_of_a_pages_sandbox_is_about_pages() {
+    let reference_of_pages = reference(Offer::Pages).await;
+    let guide = reference_of_pages["markdown"].as_str().expect("markdown");
+
+    // What is kept, as the rules themselves have it.
+    for extension in pages_site::EXTENSIONS {
+        assert!(guide.contains(&format!("`.{extension}`")), ".{extension}");
+    }
+    for limit in [
+        format!("{} files", pages_site::MAX_FILES),
+        format!("{} MB", pages_site::MAX_SITE_BYTES / (1024 * 1024)),
+        format!("{} KB", pages_site::MAX_FILE_BYTES / 1024),
+    ] {
+        assert!(guide.contains(&limit), "{limit}");
+    }
+
+    // The contact form: the two lines a page needs, whole, and the names a
+    // stylesheet can reach its parts by.
+    for line in [
+        "<impresspress-contact-form><a href=\"/b/contact/form\">Send us a message</a></impresspress-contact-form>",
+        "<script src=\"/b/contact/form.js\" defer></script>",
+    ] {
+        assert!(guide.lines().any(|l| l.trim() == line), "{line}");
+    }
+    for part in ["form", "label", "field", "button", "status"] {
+        assert!(guide.contains(&format!("`{part}`")), "{part}");
+    }
+
+    for said in [
+        // The one script there is, and what is data and not a script.
+        "scripts of your own",
+        "application/ld+json",
+        // What is not here at all.
+        "Backend blocks",
+        "shop",
+        // Where everything a page shows has to come from.
+        "from the site itself",
+        "live at once",
+    ] {
+        assert!(guide.contains(said), "{said}");
+    }
+    // And nothing of the other guide.
+    for block_word in ["wafer_guest", "cargo", "Cargo.toml", "lib.rs", "wasm32"] {
+        assert!(!guide.contains(block_word), "{block_word}");
+    }
+
+    let everything = reference(Offer::Everything).await;
+    assert_eq!(everything["markdown"], scaffold::reference_markdown());
+}
+
+/// The guide sends a page to addresses outside the site: those of the contact
+/// form. Each has to be one that a built-in block has for every visitor.
+#[tokio::test]
+async fn every_address_the_guide_names_is_one_for_visitors() {
+    let reference = reference(Offer::Pages).await;
+    let guide = reference["markdown"].as_str().expect("markdown");
+    let named: BTreeSet<&str> = guide
+        .split(|c: char| c.is_whitespace() || "\"'`()<>".contains(c))
+        .filter(|word| word.starts_with("/b/"))
+        .collect();
+    assert!(!named.is_empty(), "the guide names the contact form's");
+
+    let blocks = all_block_infos();
+    for address in named {
+        let for_visitors = blocks.iter().flat_map(|block| &block.endpoints).any(|e| {
+            e.path == address && e.method == HttpMethod::Get && e.auth == AuthLevel::Public
+        });
+        assert!(for_visitors, "no built-in block has {address} for visitors");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The download
+// ---------------------------------------------------------------------------
+
+/// What the read-me of a downloaded site of pages says.
+const README: &str = "\
+Your site's pages
+
+These are the files of your site as they were when you downloaded them. Open index.html in a browser to look at them.
+
+The contact form needs ImpressPress behind the site. In this folder it shows a link instead. It works again once the site is online with ImpressPress.
+";
+
+#[tokio::test]
+async fn a_pages_download_is_the_sites_own_files() {
+    let ctx = sandbox(Offer::Pages).await;
+    let nothing = get(&ctx, "/b/dev/api/export").await;
+    assert_eq!(nothing.status, 400, "{}", body(&nothing));
+
+    let written = write_batch(
+        &ctx,
+        vec![
+            new_file("site/index.html", "<h1>hi</h1>"),
+            new_file("site/css/style.css", "h1{}"),
+            json!({
+                "path": "site/images/hut.png",
+                "content": Base64::encode_string(&[0x89, b'P', b'N', b'G', 0xff]),
+                "encoding": "base64",
+                "expected_sha256": null,
+            }),
+        ],
+    )
+    .await;
+    let generation = body(&written)["generation"]["id"]
+        .as_str()
+        .expect("a site write publishes")
+        .to_string();
+
+    let download = get(&ctx, "/b/dev/api/export").await;
+    assert_eq!(download.status, 200);
+    assert_eq!(header(&download, "Content-Type"), Some("application/zip"));
+    assert_eq!(
+        header(&download, "Content-Disposition"),
+        Some(
+            format!(
+                "attachment; filename=\"impresspress-site-{}.zip\"",
+                &generation[..8]
+            )
+            .as_str()
+        )
+    );
+    let mut files = archive(download.body);
+    files.sort();
+    let expected: Vec<(String, Vec<u8>)> = [
+        ("README.txt", README.as_bytes()),
+        ("css/style.css", b"h1{}"),
+        ("images/hut.png", &[0x89, b'P', b'N', b'G', 0xff]),
+        ("index.html", b"<h1>hi</h1>"),
+    ]
+    .map(|(name, content)| (name.to_string(), content.to_vec()))
+    .to_vec();
+    assert_eq!(files, expected);
+
+    // The preview lists exactly that, and claims nothing else.
+    let mut manifest = body(&get(&ctx, "/b/dev/api/export/manifest").await);
+    manifest["files"]
+        .as_array_mut()
+        .expect("files")
+        .sort_by_key(|file| file["path"].as_str().map(str::to_string));
+    let sizes: Vec<Value> = expected
+        .iter()
+        .map(|(path, content)| json!({"path": path, "bytes": content.len()}))
+        .collect();
+    let total: usize = expected.iter().map(|(_, content)| content.len()).sum();
+    assert_eq!(
+        manifest,
+        json!({
+            "generation_id": generation,
+            "files": sizes,
+            "total_bytes": total,
+            "shell_files": 0,
+            "site_files": 3,
+            "blocks": 0,
+            "tables": {},
+        })
+    );
+}
+
+/// The read-me is ours, the rest of the folder is not: where the site has
+/// something of that name, that is what is downloaded. Compared without
+/// regard to case, because `Readme.txt` and `README.txt` are one file on most
+/// people's computers.
+#[tokio::test]
+async fn a_read_me_of_the_sites_own_is_the_one_that_is_downloaded() {
+    for own in ["README.txt", "readme.TXT", "Readme.txt/notes.html"] {
+        let ctx = sandbox(Offer::Pages).await;
+        let written = write(&ctx, &format!("site/{own}"), "mine").await;
+        assert_eq!(written.status, 200, "{own}: {}", body(&written));
+        let files = archive(get(&ctx, "/b/dev/api/export").await.body);
+        assert_eq!(files, [(own.to_string(), b"mine".to_vec())]);
+    }
+    // One further down is another file.
+    let ctx = sandbox(Offer::Pages).await;
+    let written = write(&ctx, "site/notes/README.txt", "mine").await;
+    assert_eq!(written.status, 200, "{}", body(&written));
+    let names: BTreeSet<String> = archive(get(&ctx, "/b/dev/api/export").await.body)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(
+        names,
+        BTreeSet::from(["README.txt".to_string(), "notes/README.txt".to_string()])
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The page
+// ---------------------------------------------------------------------------
+
+/// The compiler is what the workspace page is cross-origin isolated for, and
+/// isolation costs the site's pages every frame from elsewhere. Without the
+/// one there is not the other.
+#[tokio::test]
+async fn the_page_is_isolated_only_where_blocks_compile() {
+    for (offer, opener, embedder) in [
+        (
+            Offer::Everything,
+            Some("same-origin"),
+            Some("credentialless"),
+        ),
+        (Offer::Pages, None, None),
+    ] {
+        let page = get(&sandbox(offer).await, "/b/dev").await;
+        assert_eq!(page.status, 200, "{offer:?}");
+        assert_eq!(
+            header(&page, "Cross-Origin-Opener-Policy"),
+            opener,
+            "{offer:?}"
+        );
+        assert_eq!(
+            header(&page, "Cross-Origin-Embedder-Policy"),
+            embedder,
+            "{offer:?}"
+        );
+        assert_eq!(header(&page, "Cache-Control"), Some("no-store"));
+    }
+}
+
+/// `dev.js` is a module that begins by importing the compiler adapter. A
+/// module whose import is a 404 does not run at all, so a sandbox that does
+/// not serve the adapter serves a script that does not ask for it — and says
+/// so in the `ETag`, by which a browser tells the two apart on the way from
+/// one sandbox to the other at the same address.
+#[tokio::test]
+async fn the_page_script_imports_only_what_the_sandbox_serves() {
+    const ADAPTER: &str = "/b/dev/static/compiler-adapter.js";
+    let mut tags = Vec::new();
+    for offer in [Offer::Everything, Offer::Pages] {
+        let ctx = sandbox(offer).await;
+        let script = get(&ctx, "/b/dev/static/dev.js").await;
+        assert_eq!(script.status, 200, "{offer:?}");
+        let text = String::from_utf8(script.body.clone()).expect("text");
+        assert_eq!(text, assets::dev_js(offer), "{offer:?}");
+
+        let imports: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("import "))
+            .collect();
+        let served = get(&ctx, ADAPTER).await.status == 200;
+        assert_eq!(served, offer == Offer::Everything);
+        match served {
+            true => assert_eq!(
+                imports,
+                [format!(
+                    "import {{ BrowserRustCompiler }} from '{ADAPTER}';"
+                )]
+            ),
+            false => assert_eq!(imports, [""; 0]),
+        }
+
+        let tag = header(&script, "ETag").expect("an ETag").to_string();
+        let mut again = admin_msg("retrieve", "/b/dev/static/dev.js");
+        again.set_meta("http.header.if-none-match", &tag);
+        let unchanged = collect_http_response(ctx.dispatch_resolved(again).await).await;
+        assert_eq!(unchanged.status, 304, "{offer:?}");
+        tags.push(tag);
+    }
+    assert_ne!(tags[0], tags[1]);
+}

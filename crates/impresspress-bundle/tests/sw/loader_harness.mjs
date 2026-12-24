@@ -73,7 +73,7 @@ function timerDelays(rendered) {
     runtimeAnswer: value('RUNTIME_ANSWER_MS'),
     deadline: value('BOOT_PROBE_TIMEOUT_MS'),
     retry: value('PROBE_RETRY_MS'),
-    storageAnswer: value('STORAGE_ANSWER_MS')
+    browserAnswer: value('BROWSER_ANSWER_MS')
   };
   if (new Set(Object.values(delays)).size !== Object.keys(delays).length) {
     throw new Error(`two of the loader's timer constants share a value: ${JSON.stringify(delays)}`);
@@ -250,14 +250,22 @@ function element() {
 /// - `moduleWorkers` — whether a service worker can be a module, as `sw.js`
 ///                 is; `false` is Firefox before 147, whose `register()` does
 ///                 not read the `type` it is given, runs the file as a classic
-///                 script and refuses it
+///                 script and refuses it; `'refused'` is Chrome before 91,
+///                 whose `register()` reads it and refuses a module, whatever
+///                 the address
+/// - `noAddress` — what `register()` does with an address that is none, which
+///                 is how the page asks about modules: `'refuses'` it;
+///                 `'forbids'` it with a `SecurityError`, as a window may that
+///                 allows no service worker, and its text speaks of the
+///                 module; `'hangs'`, never answering;
+///                 `'takes'` it, and the origin has a registration more
 /// - `directory` — what `navigator.storage.getDirectory()` does:
 ///                 `'resolves'`; `'refuses'`, as in a private window of
 ///                 Firefox or where site data is blocked; `'fails'`, as on a
 ///                 disk that fails and in a private window of Safari;
-///                 `'hangs'`, never answering, and the wait for it runs out
-///                 at once; `'missing'`, a browser without the call; and
-///                 `'no storage'`, one without `navigator.storage`
+///                 `'hangs'`, never answering; `'missing'`, a browser without
+///                 the call; and `'no storage'`, one without
+///                 `navigator.storage`
 /// - `writable`  — whether a file can be written (`createWritable` on
 ///                 `FileSystemFileHandle`); `false` is Safari before 26, and
 ///                 `'no handle'` a browser without `FileSystemFileHandle`
@@ -292,6 +300,7 @@ export function loadShell({
   secure = true,
   serviceWorkers = true,
   moduleWorkers = true,
+  noAddress = 'refuses',
   directory = 'resolves',
   writable = true
 } = {}) {
@@ -485,11 +494,30 @@ export function loadShell({
       // In a browser's order: the options it knows are read, then the
       // address, and only then does anything happen.
       const type = moduleWorkers ? options.type : undefined;
-      if (!URL.canParse(url, ORIGIN)) {
-        notAddresses.push(url);
+      const isAddress = URL.canParse(url, ORIGIN);
+      (isAddress ? registerCalls : notAddresses).push(url);
+      if (moduleWorkers === 'refused' && type === 'module') {
+        throw new DOMException(
+          "type 'module' in RegistrationOptions is not implemented yet.",
+          'NotSupportedError'
+        );
+      }
+      if (!isAddress) {
+        if (noAddress === 'forbids') {
+          throw new DOMException('This window runs no module.', 'SecurityError');
+        }
+        if (noAddress === 'hangs') await new Promise(() => {});
+        if (noAddress === 'takes') {
+          events.push(`register ${url}`);
+          return {
+            unregister: async () => {
+              events.push(`unregister ${url}`);
+              return true;
+            }
+          };
+        }
         throw new TypeError(`ServiceWorkerContainer.register: ${url} is not a valid URL.`);
       }
-      registerCalls.push(url);
       if (type !== 'module') {
         throw new TypeError(
           `ServiceWorker script at ${new URL(url, ORIGIN).href} for scope ${ORIGIN}/ ` +
@@ -657,6 +685,9 @@ export function loadShell({
   // The 10 s wait for control runs out at once for a worker that never
   // claims.
   //
+  // In a browser that hangs, the 3 s it has for an answer run out in the next
+  // turn: after every answer it does give.
+  //
   // The pause before a probe that could not be made is asked again runs in
   // the next turn: a probe that keeps failing is asked again and again, as
   // in a browser, and a test ends that by running the deadline out
@@ -667,11 +698,14 @@ export function loadShell({
   const deadlines = [];
   const setTimeoutStub = (fn, ms) => {
     if (ms === DELAYS.retry) return setTimeout(fn, 0);
+    if (ms === DELAYS.browserAnswer && [directory, noAddress].includes('hangs')) {
+      return setTimeout(fn, 0);
+    }
     let now;
     if (ms === 0) now = true;
     else if (ms === DELAYS.control) now = !claims || stalls || installs === 'late';
     else if (ms === DELAYS.runtimeAnswer) now = !answersRuntime;
-    else if (ms === DELAYS.storageAnswer) now = directory === 'hangs';
+    else if (ms === DELAYS.browserAnswer) now = false;
     else if (ms === DELAYS.deadline) now = probeTimesOut(probes.length);
     else throw new Error(`loader.js set a timer this harness does not know: ${ms} ms`);
     if (now) return (fn(), 0);

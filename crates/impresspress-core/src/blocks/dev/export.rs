@@ -25,6 +25,16 @@
 //!     seed/data.json                the data snapshot
 //! ```
 //!
+//! That is the export of a sandbox that compiles blocks. One that keeps a
+//! site's pages alone ([`Offer::compiles`](super::Offer::compiles)) needs no
+//! runtime to look at them, so there the archive is the files of the site at
+//! their own paths ([`assemble_pages`]):
+//!
+//! ```text
+//!     README.txt                    how to look at them
+//!     index.html css/style.css …    the site's files
+//! ```
+//!
 //! # One list, two answers
 //!
 //! [`assemble`] produces the whole entry list with its bytes; [`build`] zips
@@ -60,10 +70,10 @@
 //! `AssetManifest::verify` over an exported folder reports `index.html` as
 //! changed — which it is, by exactly this edit.
 //!
-//! A deployment without an export shell does not export. It never falls
-//! back to the sandbox's own shell: that would ship the workspace — the
-//! compiler adapter, the scaffold templates, this module — to everyone the
-//! site is handed to, which is what the export shell exists to prevent.
+//! A deployment that lacks the export shell it needs does not export. It
+//! never falls back to the sandbox's own shell: that would ship the workspace
+//! — the compiler adapter, the scaffold templates, this module — to everyone
+//! the site is handed to, which is what the export shell exists to prevent.
 //!
 //! # `llms.txt`
 //!
@@ -111,8 +121,9 @@ use super::{
     artifacts, blobs,
     contracts::{ExportFile, ExportManifest},
     control::{ShellListing, SHELL_MANIFEST},
-    data_snapshot, generation, no_store, no_store_db_error_internal, no_store_error_status, repo,
-    scaffold,
+    data_snapshot,
+    generation::{self, GenerationManifest},
+    no_store, no_store_db_error_internal, no_store_error_status, repo, scaffold,
     seed::{self, SeedBlock, SeedManifest},
     workspace,
     zip::ZipWriter,
@@ -144,6 +155,11 @@ const README_TEMPLATE: &str = include_str!("templates/export-readme.md");
 
 /// Where the README lands in the archive.
 const README_PATH: &str = "README.md";
+
+/// The read-me of a download of a site's pages, and where it lands. Plain
+/// text, for whoever opens the folder on any computer.
+const PAGES_README: &str = include_str!("templates/pages-readme.txt");
+const PAGES_README_PATH: &str = "README.txt";
 
 /// UTF-8's byte order mark: U+FEFF, encoded.
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
@@ -278,6 +294,48 @@ pub async fn manifest_preview(
     Ok(preview(&assembled))
 }
 
+/// The archive of a site that is pages and nothing else: every file of the
+/// generation that is live, at its own path and byte for byte, and a read-me.
+///
+/// The read-me is ours, and the folder is not: a site that has something of
+/// that name keeps it, and ours is left out. The names are compared without
+/// regard to case, as Windows and macOS compare them when the folder is
+/// unpacked, and a directory of that name counts too.
+async fn assemble_pages(
+    ctx: &dyn Context,
+    manifest: GenerationManifest,
+) -> Result<Assembled, Refusal> {
+    let files = &manifest.site.files;
+    let has_a_read_me = files.iter().any(|file| {
+        file.path
+            .split('/')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(PAGES_README_PATH))
+    });
+
+    let mut entries = Vec::with_capacity(files.len() + 1);
+    if !has_a_read_me {
+        entries.push(Entry {
+            path: PAGES_README_PATH.to_string(),
+            bytes: PAGES_README.as_bytes().to_vec(),
+        });
+    }
+    for file in files {
+        entries.push(Entry {
+            path: file.path.clone(),
+            bytes: blobs::get(ctx, &file.sha256).await.map_err(content_gone)?,
+        });
+    }
+    Ok(Assembled {
+        site_files: files.len() as u32,
+        generation_id: manifest.generation_id,
+        entries,
+        shell_files: 0,
+        blocks: 0,
+        tables: BTreeMap::new(),
+    })
+}
+
 /// Every entry of the archive, in the order it is written, with its bytes.
 async fn assemble(ctx: &dyn Context, shared: &DevShared) -> Result<Assembled, Refusal> {
     // The export is a snapshot of what is LIVE, not of the workspace: a block
@@ -287,6 +345,9 @@ async fn assemble(ctx: &dyn Context, shared: &DevShared) -> Result<Assembled, Re
     let Some((row, manifest)) = generation::active(ctx).await.map_err(Refusal::Internal)? else {
         return Err(Refusal::NothingPublished);
     };
+    if !shared.workspace.offer.compiles() {
+        return assemble_pages(ctx, manifest).await;
+    }
 
     // The export shell's listing: one small read, and the rules the EXPORTED
     // worker applies, which the check below needs. A deployment that carries
@@ -960,8 +1021,8 @@ impl Refusal {
             Self::NothingPublished => no_store_error_status(
                 ErrorCode::FailedPrecondition,
                 400,
-                "there is nothing to export yet: no generation is active. Write a site file or \
-                 compile a block first.",
+                "there is nothing to export yet: no generation is active. Write a site file \
+                 first.",
             ),
             // 409, and `Aborted` — "often due to a concurrency conflict" — is
             // exactly what this is. Retrying is the whole remedy: the export

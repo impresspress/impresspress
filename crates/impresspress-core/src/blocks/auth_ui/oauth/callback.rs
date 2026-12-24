@@ -20,7 +20,7 @@ use crate::{
         crud,
         errors::{impresspress_error_code_to_wafer, ErrorCode},
     },
-    config_vars::{ENABLE_OAUTH_KEY, FRONTEND_URL_KEY},
+    config_vars::ENABLE_OAUTH_KEY,
     http::{err_bad_request, err_internal, err_internal_no_cause, ResponseBuilder},
 };
 
@@ -103,7 +103,7 @@ pub async fn handle(
     // for a database call WRAP refused or a quota stopped: the flow is
     // unfinished rather than concluded, and the cookie expires on its own
     // with the state it names.
-    let clear_binding = match super::state_binding::clear(ctx, state).await {
+    let clear_binding = match super::state_binding::clear(ctx, msg, state).await {
         Ok(clear_binding) => clear_binding,
         Err(e) => return crud::db_error_internal(e, "Could not build the OAuth binding cookie"),
     };
@@ -114,6 +114,15 @@ pub async fn handle(
     let lifetime = match SessionLifetime::resolve_or_error(ctx).await {
         Ok(lifetime) => lifetime,
         Err(r) => return r,
+    };
+    // And so is where the browser goes once it is signed in.
+    let return_origin = match super::return_origin_or_refusal(ctx, msg).await {
+        Ok(origin) => origin,
+        Err(refused) => return refused,
+    };
+    let admin_default = match configured_admin_default(ctx).await {
+        Ok(admin_default) => admin_default,
+        Err(e) => return crud::db_error_internal(e, "Could not read the post-login redirect"),
     };
 
     // SEC-040: look up the server-side PKCE state by the opaque `state_id`
@@ -231,6 +240,7 @@ pub async fn handle(
     // that by construction.
     let issued = match issue_tokens_and_cookie(
         ctx,
+        msg,
         issuance,
         &lifetime,
         &user_id,
@@ -245,32 +255,15 @@ pub async fn handle(
         Err(r) => return r,
     };
 
-    // Redirect to frontend — token is set via HttpOnly cookie only (not URL)
-    let frontend_url =
-        match config::get_default(ctx, FRONTEND_URL_KEY, "http://localhost:5173").await {
-            Ok(frontend_url) => frontend_url,
-            Err(e) => return crud::db_error_internal(e, "Could not read the frontend URL"),
-        };
-    // [SEC-036] Validate FRONTEND_URL before plugging it into a Location
-    // header — a misconfigured (or attacker-controlled) value here would
-    // turn every OAuth callback into an open redirect.
-    if !is_safe_frontend_url(&frontend_url) {
-        tracing::error!(
-            frontend_url = %frontend_url,
-            "WAFER_RUN_SHARED__FRONTEND_URL failed validation; refusing OAuth redirect"
-        );
-        return err_internal_no_cause("Frontend URL is not configured correctly");
-    }
-    let admin_default = match configured_admin_default(ctx).await {
-        Ok(admin_default) => admin_default,
-        Err(e) => return crud::db_error_internal(e, "Could not read the post-login redirect"),
-    };
+    // Back to the site's address. The token travels in the HttpOnly cookie
+    // only, never in this URL.
+    //
     // Role-aware default (#1 onboarding bug fix): a non-admin OAuth login
-    // must never default into the admin-only destination above — see
+    // must never default into the admin-only destination — see
     // `redirect::default_post_login_redirect`.
     let is_admin = grant.roles().iter().any(|r| r == "admin");
     let post_login = default_post_login_redirect(is_admin, &admin_default);
-    let redirect_url = format!("{}{}", frontend_url.trim_end_matches('/'), post_login);
+    let redirect_url = format!("{}{post_login}", return_origin.as_str());
 
     ResponseBuilder::new()
         .status(302)
@@ -808,111 +801,6 @@ async fn resolve_user(
     Ok(ResolvedAccount { user: account })
 }
 
-/// [SEC-036] Validates `WAFER_RUN_SHARED__FRONTEND_URL` before it is used as
-/// the origin half of an OAuth callback redirect.
-///
-/// The OAuth flow ends by issuing a `302 Location: {frontend_url}{post_login}`.
-/// If `frontend_url` is attacker-controlled (admin UI mistake, env-var
-/// injection, copy-paste of a phishing URL) this becomes an open redirect that
-/// piggybacks on the trusted authentication step.
-///
-/// Accept only:
-/// - `https://<host>` (any non-empty host), OR
-/// - `http://localhost[:port]` / `http://127.0.0.1[:port]` for local dev.
-///
-/// Reject anything with a path beyond `/`, any query, any fragment, anything
-/// containing CRLF/tab/other control characters, or any non-http(s) scheme.
-fn is_safe_frontend_url(s: &str) -> bool {
-    // Reject control characters outright — they enable header-injection even
-    // if the rest of the URL parses cleanly.
-    if s.chars().any(|c| c.is_control()) {
-        return false;
-    }
-    let Ok(parsed) = url::Url::parse(s) else {
-        return false;
-    };
-    let host = match parsed.host_str() {
-        Some(h) if !h.is_empty() => h,
-        _ => return false,
-    };
-    match parsed.scheme() {
-        "https" => {}
-        "http" => {
-            if !(host == "localhost" || host == "127.0.0.1" || host == "[::1]") {
-                return false;
-            }
-        }
-        _ => return false,
-    }
-    // Forbid an embedded path — the redirect formats as
-    // `{frontend_url}{post_login}` where post_login already starts with `/`.
-    // Allowing a path on frontend_url would invite double-slashes and
-    // injection of an unexpected prefix.
-    if !(parsed.path().is_empty() || parsed.path() == "/") {
-        return false;
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return false;
-    }
-    true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_safe_frontend_url;
-
-    #[test]
-    fn accepts_https_origins() {
-        assert!(is_safe_frontend_url("https://app.example.com"));
-        assert!(is_safe_frontend_url("https://app.example.com/"));
-        assert!(is_safe_frontend_url("https://app.example.com:8443"));
-    }
-
-    #[test]
-    fn accepts_http_localhost_for_dev() {
-        assert!(is_safe_frontend_url("http://localhost:5173"));
-        assert!(is_safe_frontend_url("http://localhost"));
-        assert!(is_safe_frontend_url("http://127.0.0.1:3000"));
-        assert!(is_safe_frontend_url("http://[::1]:5173"));
-    }
-
-    #[test]
-    fn rejects_http_non_localhost() {
-        assert!(!is_safe_frontend_url("http://evil.com"));
-        assert!(!is_safe_frontend_url("http://example.com"));
-    }
-
-    #[test]
-    fn rejects_non_http_schemes() {
-        assert!(!is_safe_frontend_url("javascript:alert(1)"));
-        assert!(!is_safe_frontend_url("data:text/html,<script>x</script>"));
-        assert!(!is_safe_frontend_url("file:///etc/passwd"));
-        assert!(!is_safe_frontend_url("ftp://example.com"));
-    }
-
-    #[test]
-    fn rejects_paths_and_queries_and_fragments() {
-        assert!(!is_safe_frontend_url("https://example.com/path"));
-        assert!(!is_safe_frontend_url("https://example.com/?q=1"));
-        assert!(!is_safe_frontend_url("https://example.com/#frag"));
-    }
-
-    #[test]
-    fn rejects_empty_host() {
-        assert!(!is_safe_frontend_url(""));
-        assert!(!is_safe_frontend_url("https://"));
-        assert!(!is_safe_frontend_url("not a url"));
-    }
-
-    #[test]
-    fn rejects_control_characters() {
-        assert!(!is_safe_frontend_url(
-            "https://example.com\r\nLocation: https://evil.com"
-        ));
-        assert!(!is_safe_frontend_url("https://example.com\n"));
-    }
-}
-
 /// End-to-end tests for the OAuth callback's security gates.
 ///
 /// Every test drives the real handlers — [`handle`], and `api::signup` /
@@ -966,7 +854,7 @@ mod security_regression_tests {
             },
             rate_limit::UserRateLimiter,
         },
-        config_vars::ENABLE_OAUTH_KEY,
+        config_vars::{ENABLE_OAUTH_KEY, FRONTEND_URL_KEY},
         test_support::TestContext,
     };
 
@@ -1340,16 +1228,18 @@ mod security_regression_tests {
         set_cookie.split(';').next().unwrap_or("")
     }
 
+    /// The cookie the start endpoint sets for the browser that sent `msg`.
+    async fn binding_cookie(ctx: &TestContext, msg: &Message, state_id: &str) -> String {
+        crate::blocks::auth_ui::oauth::state_binding::issue(ctx, msg, state_id, 600)
+            .await
+            .expect("binding cookie")
+    }
+
     /// The callback request a browser makes on its way back from the
     /// provider: `code` + `state` query params, plus the binding cookie the
-    /// start endpoint set for `state_id`.
+    /// start endpoint set for [`STATE_ID`].
     async fn callback_msg(ctx: &TestContext) -> Message {
-        let set_cookie = crate::blocks::auth_ui::oauth::state_binding::issue(ctx, STATE_ID, 600)
-            .await
-            .expect("binding cookie");
-        let mut msg = callback_msg_unbound();
-        msg.set_meta("http.header.cookie", cookie_header_for(&set_cookie));
-        msg
+        callback_msg_at(ctx, "localhost:8090").await
     }
 
     /// The same callback with no binding cookie at all — the shape a forged
@@ -1357,6 +1247,7 @@ mod security_regression_tests {
     /// browser.
     fn callback_msg_unbound() -> Message {
         let mut msg = Message::new("auth.oauth.callback");
+        msg.set_meta("http.header.host", "localhost:8090");
         msg.set_meta("req.query.code", "auth-code-123");
         msg.set_meta("req.query.state", STATE_ID);
         // The outbound-mail limiter keys on the client IP, and a request
@@ -1474,6 +1365,7 @@ mod security_regression_tests {
         let ctx = OauthFlow::google(email).ctx().await;
 
         let mut start_msg = Message::new("auth.oauth.login");
+        start_msg.set_meta("http.header.host", "localhost:8090");
         start_msg.set_meta("req.query.provider", "google");
         let started = wafer_block::http_codec::collect_http_response(
             crate::blocks::auth_ui::oauth::start::handle(&ctx, &start_msg).await,
@@ -1517,6 +1409,77 @@ mod security_regression_tests {
         );
     }
 
+    /// [`callback_msg`] from a browser that reached the site as `host`.
+    async fn callback_msg_at(ctx: &TestContext, host: &str) -> Message {
+        let mut msg = callback_msg_unbound();
+        msg.set_meta("http.header.host", host);
+        let set_cookie = binding_cookie(ctx, &msg, STATE_ID).await;
+        msg.set_meta("http.header.cookie", cookie_header_for(&set_cookie));
+        msg
+    }
+
+    /// The callback returns to the site's address: the configured one, and
+    /// where none is, the host a visitor on their own machine used.
+    #[tokio::test]
+    async fn the_callback_returns_to_the_sites_address() {
+        for (address, host, returns_to) in [
+            (
+                Some("https://app.example/"),
+                "app.example",
+                "https://app.example/b/userportal/",
+            ),
+            (
+                None,
+                "localhost:8090",
+                "http://localhost:8090/b/userportal/",
+            ),
+        ] {
+            let mut flow = OauthFlow::google("someone@example.com");
+            if let Some(address) = address {
+                flow = flow.config(FRONTEND_URL_KEY, address);
+            }
+            let ctx = flow.ctx().await;
+            let msg = callback_msg_at(&ctx, host).await;
+            let out = handle(&limiter(), &ctx, &msg).await;
+            assert_eq!(
+                crate::test_support::output_http_header(out, "location")
+                    .await
+                    .as_deref(),
+                Some(returns_to),
+                "{address:?}, {host}"
+            );
+        }
+    }
+
+    /// Without an address there is nowhere to return to. That is said before
+    /// the single-use state is spent, and nobody is signed in or signed up.
+    #[tokio::test]
+    async fn without_an_address_the_callback_signs_nobody_in() {
+        let email = "someone@example.com";
+        let ctx = OauthFlow::google(email).ctx().await;
+        let msg = callback_msg_at(&ctx, "app.example").await;
+
+        let out = handle(&limiter(), &ctx, &msg).await;
+        let answer = crate::test_support::output_http_json(out).await;
+        assert_eq!(
+            answer["message"],
+            "This site has no public address yet. Set WAFER_RUN_SHARED__FRONTEND_URL to its \
+             address, for example https://example.com.",
+            "{answer}"
+        );
+        assert!(users::find_by_email(&ctx, email)
+            .await
+            .expect("user lookup ok")
+            .is_none());
+        assert!(
+            oauth_pkce::take(&ctx, STATE_ID)
+                .await
+                .expect("take ok")
+                .is_some(),
+            "the flow can still be finished"
+        );
+    }
+
     /// Login CSRF: an attacker runs the authorize step in their own browser
     /// and hands the victim the resulting callback URL. The victim's browser
     /// has no binding cookie, so the callback must refuse — otherwise the
@@ -1555,11 +1518,8 @@ mod security_regression_tests {
     async fn callback_with_a_foreign_binding_cookie_is_refused() {
         let ctx = OauthFlow::google("csrf-victim2@example.com").ctx().await;
 
-        let foreign =
-            crate::blocks::auth_ui::oauth::state_binding::issue(&ctx, "some-other-state", 600)
-                .await
-                .expect("binding cookie");
         let mut msg = callback_msg_unbound();
+        let foreign = binding_cookie(&ctx, &msg, "some-other-state").await;
         msg.set_meta("http.header.cookie", cookie_header_for(&foreign));
 
         assert!(
@@ -2280,10 +2240,12 @@ mod security_regression_tests {
     /// (`crate::csrf::SessionIssuance::oauth_callback`), so it still signs in.
     #[tokio::test]
     async fn a_cross_site_callback_navigation_still_signs_in() {
-        let ctx = OauthFlow::google("crosssite@example.com").ctx().await;
-        let mut msg = callback_msg(&ctx).await;
+        let ctx = OauthFlow::google("crosssite@example.com")
+            .config(FRONTEND_URL_KEY, "https://app.example.com")
+            .ctx()
+            .await;
+        let mut msg = callback_msg_at(&ctx, "app.example.com").await;
         msg.set_meta("http.header.sec-fetch-site", "cross-site");
-        msg.set_meta("http.header.host", "app.example.com");
 
         let out = handle(&limiter(), &ctx, &msg).await;
         let parts = wafer_block::http_codec::collect_http_response(out).await;

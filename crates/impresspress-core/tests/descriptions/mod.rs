@@ -23,7 +23,8 @@ use serde_json::Value;
 /// Wording a marker matches but a caller genuinely needs, by the surfaces it
 /// is published on. The scopes are the names the gates check under: a block
 /// name for its slice of `/openapi.json`, `webmcp` for the global WebMCP
-/// manifest, `dev.tools` for the dev sandbox's `tools.json`.
+/// manifest, `dev.tools` for the dev sandbox's `tools.json` and
+/// `dev.tools.pages` for that of a sandbox that offers pages only.
 ///
 /// An entry excuses a marker only when the marker lies inside an occurrence
 /// of `fragment` (whitespace collapsed), and every entry must still excuse
@@ -90,7 +91,7 @@ pub const CALLER_FACING: &[CallerFacing] = &[
     },
     // -- dev: the caller writes, compiles and exports blocks --------------
     CallerFacing {
-        scopes: &["dev", "dev.tools"],
+        scopes: &["dev", "dev.tools", "dev.tools.pages"],
         fragment: "`wafer_guest` crate",
         why: "the guest SDK crate every block the caller writes depends on",
     },
@@ -120,7 +121,7 @@ pub const CALLER_FACING: &[CallerFacing] = &[
         why: "names the `table` template the caller picks",
     },
     CallerFacing {
-        scopes: &["dev", "dev.tools"],
+        scopes: &["dev", "dev.tools", "dev.tools.pages"],
         fragment: "Rows the data snapshot carries, per table",
         why: "the export's `tables` map is keyed by the site's data tables",
     },

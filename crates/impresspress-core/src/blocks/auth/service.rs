@@ -321,6 +321,10 @@ pub fn auth_grants() -> Vec<wafer_block::types::ResourceGrant> {
             "impresspress/contact",
             "wafer_run__auth__rate_limits",
         ),
+        // The two limits on outgoing mail, counted in the same table on wasm32.
+        wafer_run::ResourceGrant::read_write("impresspress/email", "wafer_run__auth__rate_limits"),
+        // Signalling's limit, counted in the same table on wasm32.
+        wafer_run::ResourceGrant::read_write("impresspress/signal", "wafer_run__auth__rate_limits"),
         // auth-ui's login / signup / refresh handlers read the auth-policy
         // config vars declared by `auth::config` (owned by this block). These
         // are CONFIG resources (uppercase `WAFER_RUN__AUTH__*`), a different
@@ -385,6 +389,9 @@ impl AuthService for AuthServiceImpl {
             crate::migration_helper::apply_migrations(ctx, &super::migrations::MIGRATIONS)
                 .await
                 .map_err(|e| AuthError::Backend(e.to_wafer_error()))?;
+        crate::site_address::log_unusable_address(ctx)
+            .await
+            .map_err(|e| init_error(e, "auth init: the site's address"))?;
         let cfg = super::config::AuthConfig::from_ctx(ctx)
             .await
             .map_err(|e| init_error(e, "auth init: config"))?;

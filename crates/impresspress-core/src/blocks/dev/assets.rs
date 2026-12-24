@@ -22,6 +22,8 @@
 
 use std::sync::{LazyLock, OnceLock};
 
+use super::Offer;
+
 /// The workspace page's script, authored as a TAIL: no IIFE, no
 /// `'use strict'`, exactly like `ui/assets/webmcp.js`. It is only ever served
 /// through [`dev_js`], which composes it with the shared `webmcp-core.js`
@@ -30,7 +32,11 @@ use std::sync::{LazyLock, OnceLock};
 /// the only form in which the bytes exist on the wire.
 const DEV_JS_TAIL: &str = include_str!("assets/dev.js");
 
-/// The module imports [`dev_js`] emits ahead of the IIFE.
+/// The module imports [`dev_js`] emits ahead of the IIFE, in a sandbox that
+/// compiles blocks ([`Offer::compiles`]). One that does not serves no adapter,
+/// and a module whose import is a 404 does not run at all, so there the
+/// script has no imports. It asks the host for a toolchain only where it was
+/// given the adapter.
 ///
 /// `import` declarations may only stand at a module's top level, so they
 /// cannot be written inside the tail — the tail is a function body once the
@@ -60,18 +66,42 @@ const DEV_CSS: &str = include_str!("assets/dev.css");
 /// file's own header for the rest of the reasoning.
 const COMPILER_ADAPTER_JS: &str = include_str!("assets/compiler-adapter.js");
 
-/// The composed `/b/dev/static/dev.js`: the module imports, then
-/// `webmcp-core.js` plus [`DEV_JS_TAIL`] inside one IIFE.
+/// A composed `dev.js` with its content hash.
+struct Script {
+    source: String,
+    hash: String,
+}
+
+impl Script {
+    fn with_imports(imports: &'static str) -> Self {
+        let source = crate::ui::assets::compose_webmcp_module(imports, DEV_JS_TAIL);
+        let hash = crate::ui::assets::short_hash(source.as_bytes());
+        Self { source, hash }
+    }
+}
+
+/// The `dev.js` of a sandbox that offers `offer`. Cached, so repeat requests
+/// neither compose nor hash it again.
+fn script(offer: Offer) -> &'static Script {
+    static WITH_THE_ADAPTER: LazyLock<Script> =
+        LazyLock::new(|| Script::with_imports(DEV_JS_IMPORTS));
+    static WITHOUT: LazyLock<Script> = LazyLock::new(|| Script::with_imports(""));
+    if offer.compiles() {
+        &WITH_THE_ADAPTER
+    } else {
+        &WITHOUT
+    }
+}
+
+/// The composed `/b/dev/static/dev.js`: the module imports, where there are
+/// any, then `webmcp-core.js` plus [`DEV_JS_TAIL`] inside one IIFE.
 ///
 /// Composed through [`crate::ui::assets::compose_webmcp_module`] — the module
 /// sibling of the function `webmcp_js()` uses — so both WebMCP scripts this
 /// crate serves are wrapped identically inside the IIFE and
-/// `buildRequest`/`toolOptions` behave the same in each. Cached in a
-/// `LazyLock` so repeat requests don't re-format the string.
-pub fn dev_js() -> &'static str {
-    static SCRIPT: LazyLock<String> =
-        LazyLock::new(|| crate::ui::assets::compose_webmcp_module(DEV_JS_IMPORTS, DEV_JS_TAIL));
-    &SCRIPT
+/// `buildRequest`/`toolOptions` behave the same in each.
+pub fn dev_js(offer: Offer) -> &'static str {
+    &script(offer).source
 }
 
 /// The `/b/dev/static/dev.css` stylesheet.
@@ -80,7 +110,8 @@ pub fn dev_css() -> &'static str {
 }
 
 /// Short content hash of [`dev_js`], for `page.rs::asset`'s `ETag`, so a
-/// rebuilt binary with different script bytes invalidates a repeat visitor's
+/// rebuilt binary with different script bytes — or a bundle with another
+/// offer at the same address — invalidates a repeat visitor's
 /// cached copy instead of serving a `304` for content that changed.
 ///
 /// Hashed here rather than read off a manifest entry because these assets are
@@ -89,9 +120,8 @@ pub fn dev_css() -> &'static str {
 /// there is no manifest entry to read. `ui::assets::short_hash` is the same
 /// projection `build.rs` applies to manifest assets, so a hash means the same
 /// thing on both sides.
-pub fn dev_js_hash() -> &'static str {
-    static HASH: OnceLock<String> = OnceLock::new();
-    HASH.get_or_init(|| crate::ui::assets::short_hash(dev_js().as_bytes()))
+pub fn dev_js_hash(offer: Offer) -> &'static str {
+    &script(offer).hash
 }
 
 /// Short content hash of [`dev_css`], for `page.rs::asset`'s `ETag`.

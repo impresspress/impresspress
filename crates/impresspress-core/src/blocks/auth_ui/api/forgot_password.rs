@@ -38,6 +38,10 @@ pub async fn handle(
         })
     };
 
+    if let Err(refused) = super::link_can_be_mailed(ctx, msg).await {
+        return refused;
+    }
+
     // DELIBERATE, do not "fix": like `verify::handle_resend`, this endpoint
     // is public and answers one constant body for every account state, so a
     // failed lookup must answer it too. Separating "no such account" from

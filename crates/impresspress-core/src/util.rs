@@ -637,7 +637,8 @@ pub(crate) fn validate_url_value(value: &str) -> Result<(), String> {
 /// paths and the settings form run [`validate_declared_config_value`] for a
 /// declared var.
 ///
-/// - A `_URL` key runs [`validate_url_value`] (SSRF).
+/// - A `_URL` key runs [`validate_url_value`] (SSRF), unless its rule says it
+///   stands in for that.
 /// - A key with a declared [`crate::config_vars::ConfigValueRule`] runs it,
 ///   so a write accepts exactly the values its reader can use.
 pub(crate) fn validate_config_value(key: &str, value: &str) -> Result<(), String> {
@@ -654,7 +655,7 @@ pub(crate) fn validate_declared_config_value(
 }
 
 fn config_value_rule(key: &str, is_url: bool, value: &str) -> Result<(), String> {
-    if is_url {
+    if is_url && !crate::config_vars::rule_replaces_url_check(key) {
         validate_url_value(value)?;
     }
     crate::config_vars::check_config_value(key, value)

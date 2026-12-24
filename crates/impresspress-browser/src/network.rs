@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use impresspress_core::streaming::MAX_NETWORK_RESPONSE_BYTES;
+use js_sys::Uint8Array;
 use serde::Deserialize;
 use wafer_block::OutputStream;
 use wafer_core::interfaces::network::service::{
@@ -129,13 +130,13 @@ impl NetworkService for BrowserNetworkService {
         let headers_json = serde_json::to_string(&req.headers)
             .map_err(|e| NetworkError::Other(format!("failed to serialize headers: {e}")))?;
 
-        let body_bytes: &[u8] = req.body.as_deref().unwrap_or(&[]);
+        let body = Uint8Array::from(req.body.as_deref().unwrap_or(&[]));
 
         let js_val = bridge::http_fetch(
             &req.method,
             &req.url,
             &headers_json,
-            body_bytes,
+            body,
             MAX_NETWORK_RESPONSE_BYTES as f64,
         )
         .await
@@ -193,9 +194,9 @@ impl NetworkService for BrowserNetworkService {
 
         let headers_json = serde_json::to_string(&req.headers)
             .map_err(|e| NetworkError::Other(format!("failed to serialize headers: {e}")))?;
-        let body_bytes: &[u8] = req.body.as_deref().unwrap_or(&[]);
+        let body = Uint8Array::from(req.body.as_deref().unwrap_or(&[]));
 
-        let js_val = bridge::http_fetch_stream(&req.method, &req.url, &headers_json, body_bytes)
+        let js_val = bridge::http_fetch_stream(&req.method, &req.url, &headers_json, body)
             .await
             .map_err(|e| NetworkError::RequestError(bridge::describe(&e)))?;
 

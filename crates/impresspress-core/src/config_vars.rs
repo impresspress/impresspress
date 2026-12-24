@@ -108,9 +108,10 @@ pub fn parse_d1_calls_per_invocation(raw: &str) -> Result<u64, String> {
 ///
 /// A row per request on a public unauthenticated route means anyone can mint
 /// rows by sending GETs. On Cloudflare D1 the cost is concrete — one
-/// insert is 3 rows written (the row, the `id` PRIMARY KEY autoindex, the
-/// `created_at` index), so 33,333 requests exhaust a free tier's entire
-/// 100,000 writes/day. Measured on one production site on 2026-09-04: 4,042
+/// insert is 4 rows written (the row, the `id` PRIMARY KEY autoindex, the
+/// `created_at` index, the `block` index), so 25,000 requests exhaust a free
+/// tier's entire 100,000 writes/day. Measured on one production site on
+/// 2026-09-04, before the `block` index, at 3 rows an insert: 4,042
 /// requests/hour, about 291,000 rows/day written, and request logs were 100%
 /// of all writes.
 ///
@@ -149,8 +150,12 @@ pub const ALLOW_SIGNUP_KEY: &str = "WAFER_RUN_SHARED__ALLOW_SIGNUP";
 /// Shared config key: where a user lands after signing in.
 pub const POST_LOGIN_REDIRECT_KEY: &str = "WAFER_RUN_SHARED__POST_LOGIN_REDIRECT";
 
-/// Shared config key: the frontend origin checkout redirects return to.
+/// Shared config key: the address people open the site at. Only
+/// [`crate::site_address`] reads it, and checks it.
 pub const FRONTEND_URL_KEY: &str = "WAFER_RUN_SHARED__FRONTEND_URL";
+
+/// What the settings call [`FRONTEND_URL_KEY`].
+pub const FRONTEND_URL_NAME: &str = "Site address";
 
 /// Shared config key: the brand accent colour; blank keeps the default.
 pub const PRIMARY_COLOR_KEY: &str = "WAFER_RUN_SHARED__PRIMARY_COLOR";
@@ -170,10 +175,6 @@ pub const AUTH_TAGLINE_KEY: &str = "WAFER_RUN_SHARED__AUTH_TAGLINE";
 
 /// Shared config key: the browser tab icon.
 pub const FAVICON_URL_KEY: &str = "WAFER_RUN_SHARED__FAVICON_URL";
-
-/// Shared config key: the runtime environment, `development` or
-/// `production`.
-pub const ENVIRONMENT_KEY: &str = "WAFER_RUN_SHARED__ENVIRONMENT";
 
 /// Shared config key: whether this project has a dispatcher service binding.
 pub const HAS_DISPATCHER_BINDING_KEY: &str = "WAFER_RUN_SHARED__HAS_DISPATCHER_BINDING";
@@ -268,10 +269,11 @@ pub fn shared_config_vars() -> Vec<ConfigVar> {
         .input_type(InputType::Text),
         ConfigVar::new(
             FRONTEND_URL_KEY,
-            "Frontend URL for checkout redirects",
-            "http://localhost:5173",
+            "The address people open this site at, such as https://example.com. Links in mails, \
+             checkout and sign-in with a provider need it",
+            "",
         )
-        .name("Frontend URL")
+        .name(FRONTEND_URL_NAME)
         .input_type(InputType::Url),
         ConfigVar::new(
             LOGO_URL_KEY,
@@ -331,13 +333,6 @@ pub fn shared_config_vars() -> Vec<ConfigVar> {
         )
         .name("User products")
         .input_type(InputType::Toggle),
-        ConfigVar::new(
-            ENVIRONMENT_KEY,
-            "Runtime environment (development/production)",
-            "development",
-        )
-        .name("Environment")
-        .input_type(InputType::Text),
         ConfigVar::new(
             HAS_DISPATCHER_BINDING_KEY,
             "Whether this project has a dispatcher service binding",
@@ -403,19 +398,51 @@ pub fn shared_config_vars() -> Vec<ConfigVar> {
 /// input and deliberately does not apply to the environment, these rules are
 /// about what the value means, whoever supplies it.
 pub struct ConfigValueRule {
-    pub key: &'static str,
-    pub check: fn(&str) -> Result<(), String>,
+    key: &'static str,
+    check: fn(&str) -> Result<(), String>,
+    replaces_url_check: bool,
+}
+
+impl ConfigValueRule {
+    /// The rule of `key`: `check` says why its reader cannot use a value. For
+    /// a URL setting it runs after the SSRF check.
+    pub fn new(key: &'static str, check: fn(&str) -> Result<(), String>) -> Self {
+        Self {
+            key,
+            check,
+            replaces_url_check: false,
+        }
+    }
+
+    /// The rule of a URL setting whose `check` is the whole of what the value
+    /// has to pass, in place of the SSRF check: no request goes to the URL,
+    /// so an address in a private network is fine.
+    pub fn in_place_of_the_url_check(self) -> Self {
+        Self {
+            replaces_url_check: true,
+            ..self
+        }
+    }
 }
 
 /// Every declared [`ConfigValueRule`], gathered from the blocks that own them
 /// and the shared ones this module declares.
 pub fn config_value_rules() -> Vec<ConfigValueRule> {
-    let mut rules = vec![ConfigValueRule {
-        key: CSP_DIRECTIVES_KEY,
-        check: check_csp_directives,
-    }];
+    let mut rules = vec![
+        ConfigValueRule::new(CSP_DIRECTIVES_KEY, check_csp_directives),
+        ConfigValueRule::new(FRONTEND_URL_KEY, crate::site_address::check_setting)
+            .in_place_of_the_url_check(),
+    ];
     rules.extend(crate::blocks::auth::config::config_value_rules());
     rules
+}
+
+/// Whether `key`'s declared [`ConfigValueRule`] stands in for the SSRF check
+/// of a URL setting.
+pub(crate) fn rule_replaces_url_check(key: &str) -> bool {
+    config_value_rules()
+        .iter()
+        .any(|rule| rule.key == key && rule.replaces_url_check)
 }
 
 /// [`CSP_DIRECTIVES_KEY`]'s rule: a policy `wafer-run/security-headers`
@@ -1118,6 +1145,16 @@ mod shared_vars_tests {
             !super::is_declared_key(RETIRED),
             "{RETIRED} must not be declared by any block"
         );
+    }
+
+    /// `WAFER_RUN_SHARED__ENVIRONMENT` said whether a site is served over
+    /// https. The site's address says that ([`crate::site_address`]), so
+    /// nothing may declare a second setting for it.
+    #[test]
+    fn the_environment_setting_is_declared_nowhere() {
+        const RETIRED: &str = "WAFER_RUN_SHARED__ENVIRONMENT";
+        assert!(shared_config_vars().iter().all(|v| v.key != RETIRED));
+        assert!(!super::is_declared_key(RETIRED));
     }
 }
 

@@ -501,20 +501,13 @@ pub async fn seed_defaults(ctx: &dyn Context) -> Result<(), WaferError> {
                 // fresh deployment), otherwise fall back to the declared
                 // default. Empty env values are treated as unset so that
                 // `FOO=` doesn't accidentally clear a meaningful default, and
-                // so is one that fails the key's declared value rule (named
-                // at ERROR, as `seed_and_load` does for the same export).
+                // so is one that fails the key's declared value rule:
+                // `variables::seed_and_load`, which a native start runs
+                // before this, has named that export in the log.
                 let seed_value = std::env::var(&var.key)
                     .ok()
                     .filter(|v| !v.is_empty())
-                    .filter(
-                        |v| match crate::config_vars::check_config_value(&var.key, v) {
-                            Ok(()) => true,
-                            Err(e) => {
-                                variables::log_refused_env_value(&var.key, v, &e);
-                                false
-                            }
-                        },
-                    )
+                    .filter(|v| crate::config_vars::check_config_value(&var.key, v).is_ok())
                     .unwrap_or_else(|| var.default.clone());
                 if !seed_value.is_empty() {
                     let inserted = variables::insert(
@@ -613,7 +606,7 @@ mod tests {
 
     use super::{ops::MASKED_VALUE, *};
     use crate::{
-        config_vars::{FAVICON_URL_KEY, LOGO_ICON_URL_KEY},
+        config_vars::{FAVICON_URL_KEY, FRONTEND_URL_KEY, LOGO_ICON_URL_KEY},
         test_support::TestContext,
     };
 
@@ -634,6 +627,29 @@ mod tests {
         )
         .await
         .expect("seed variable");
+    }
+
+    /// The site's address is what every link starts with, so a value that is
+    /// no such address is refused when it is saved: the answer names the
+    /// problem, and nothing is stored.
+    #[tokio::test]
+    async fn an_address_no_link_can_start_with_is_not_saved() {
+        let mut ctx = TestContext::with_admin().await;
+        for (address, says) in [
+            ("/relative", "https://"),
+            ("https://app.example/shop", "path"),
+            ("http://app.example", "https"),
+        ] {
+            let out = ctx.save_setting(FRONTEND_URL_KEY, address).await;
+            let answer = wafer_block::http_codec::collect_http_response(out).await;
+            let body = String::from_utf8_lossy(&answer.body);
+            assert_eq!(answer.status, 400, "{address}: {body}");
+            assert!(body.contains(says), "{address}: {body}");
+            let row = variables::get_by_key(&ctx.fixture(), FRONTEND_URL_KEY)
+                .await
+                .expect("read back");
+            assert_eq!(row, None, "{address}");
+        }
     }
 
     /// `GET /b/admin/api/settings` never publishes a secret value.

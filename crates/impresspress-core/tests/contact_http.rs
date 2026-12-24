@@ -4,6 +4,7 @@
 
 use impresspress_core::{
     blocks::contact::{service, ContactBlock},
+    config_vars::FRONTEND_URL_KEY,
     test_support::{admin_msg, anon_msg, auth_msg, CapturedEvents, TestContext},
 };
 use serde_json::{json, Value};
@@ -488,6 +489,54 @@ async fn a_post_from_elsewhere_is_refused() {
     // A browser that sends no fetch metadata names this site in `Origin`.
     let answer = send_from(&block, &ctx, JSON, &[("origin", "https://example.test")]).await;
     assert_eq!(answer.status, 201, "{}", answer.body);
+}
+
+/// A proxy in front of the site may put a name of its own in `Host`, here
+/// `example.test`. On plain http a browser then says only which page a post
+/// comes from, and a page at the site's address is the site's own. When the
+/// address cannot be read, the post is refused, and not as one from elsewhere.
+#[tokio::test]
+async fn behind_a_proxy_a_post_from_the_sites_address_is_taken() {
+    const ADDRESS: &str = "http://shop.lan";
+    let ours = [("origin", ADDRESS)];
+    let mut ctx = TestContext::with_contact().await;
+    let block = ContactBlock::new();
+    let answer = send_from(&block, &ctx, JSON, &ours).await;
+    assert_eq!(answer.status, 403, "{}", answer.body);
+
+    ctx.set_config(FRONTEND_URL_KEY, ADDRESS);
+    for elsewhere in [
+        ("origin", "http://elsewhere.test"),
+        ("origin", "http://shop.lan.elsewhere.test"),
+        ("origin", "http://shop.lan:8090"),
+        ("origin", "null"),
+        ("referer", "http://elsewhere.test/?at=http://shop.lan/"),
+    ] {
+        let answer = send_from(&block, &ctx, JSON, &[elsewhere]).await;
+        assert_eq!(answer.status, 403, "{elsewhere:?}: {}", answer.body);
+    }
+    assert!(stored(&ctx).await.is_empty());
+
+    let answer = send_from(&block, &ctx, JSON, &ours).await;
+    assert_eq!(answer.status, 201, "{}", answer.body);
+    let mut form = post(VISITOR, FORM, BROWSER);
+    form.set_meta("http.header.origin", ADDRESS);
+    form.set_meta("http.header.sec-fetch-site", "");
+    let fields = [
+        ("name", "Ann"),
+        ("email", "ann@example.test"),
+        ("message", "With the plain form"),
+    ];
+    let answer = send(&block, &ctx, form, &form_body(&fields)).await;
+    assert_eq!(answer.status, 303, "{}", answer.body);
+    assert_eq!(stored(&ctx).await.len(), 2);
+
+    ctx.refuse_config_reads_of(
+        FRONTEND_URL_KEY,
+        WaferError::new(ErrorCode::Unavailable, "no settings now"),
+    );
+    let answer = send_from(&block, &ctx, JSON, &ours).await;
+    assert_eq!(answer.status, 503, "{}", answer.body);
 }
 
 #[tokio::test]

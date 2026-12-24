@@ -19,11 +19,13 @@ use impresspress_core::test_support::TestContext;
 /// minimum-length check.
 pub const TEST_MASTER_SECRET: &str = "test-jwt-secret-padded-to-min-32-bytes-aaaa";
 
-/// The issuer every fixture-minted token carries: `expected_issuer` reads
-/// `WAFER_RUN_SHARED__FRONTEND_URL` through the config client, which this
-/// fixture leaves unset, so the declared default is what the verifier
-/// compares against.
-pub const TEST_ISSUER: &str = "http://localhost:5173";
+/// The issuer of the fixture's tokens: what `crypto::verify_access_token`
+/// is handed to compare theirs with.
+pub(crate) async fn issuer(ctx: &TestContext) -> String {
+    impresspress_core::crypto::expected_issuer(&ctx.fixture())
+        .await
+        .expect("the fixture's issuer")
+}
 
 /// A fixture with admin's migrations applied — the tracking table every
 /// other block's `apply_pending` upserts into, which production creates
@@ -82,7 +84,7 @@ impl MintAccessToken for TestContext {
         let mut claims: BTreeMap<String, serde_json::Value> = BTreeMap::new();
         claims.insert("sub".to_string(), serde_json::json!(sub));
         claims.insert("type".to_string(), serde_json::json!("access"));
-        claims.insert("iss".to_string(), serde_json::json!(TEST_ISSUER));
+        claims.insert("iss".to_string(), serde_json::json!(issuer(self).await));
         claims.insert(
             "family".to_string(),
             serde_json::json!(uuid::Uuid::now_v7().to_string()),
@@ -110,7 +112,11 @@ impl MintAccessToken for TestContext {
 /// token whose `exp` is already in the past. `jwt_sign` always stamps `exp` as
 /// `now + expiry` and `Duration` cannot be negative, so an already-expired
 /// token has to be assembled from the primitives.
-pub fn sign_access_token_expired(sub: &str, exp_unix: i64) -> String {
+pub(crate) async fn sign_access_token_expired(
+    ctx: &TestContext,
+    sub: &str,
+    exp_unix: i64,
+) -> String {
     use wafer_block_crypto::primitives;
 
     let derived = primitives::derive_block_key(
@@ -120,7 +126,7 @@ pub fn sign_access_token_expired(sub: &str, exp_unix: i64) -> String {
     let payload = serde_json::json!({
         "sub": sub,
         "type": "access",
-        "iss": TEST_ISSUER,
+        "iss": issuer(ctx).await,
         "exp": exp_unix,
     });
     let header_b64 = primitives::b64url_encode(br#"{"alg":"HS256","typ":"JWT"}"#);

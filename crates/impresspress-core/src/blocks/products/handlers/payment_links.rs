@@ -17,6 +17,7 @@ use crate::{
         },
     },
     http::{err_bad_request, ok_json},
+    site_address::link_origin,
 };
 
 /// The `{preset_id}` segment, or the 400 an unbound segment turns into.
@@ -208,7 +209,11 @@ pub(super) async fn create_link(
         Ok(request) => request,
         Err(response) => return response,
     };
-    match stripe::create_payment_link(ctx, &product, offer_id, &request).await {
+    let link = async {
+        let site = link_origin(ctx, msg).await?.ok();
+        stripe::create_payment_link(ctx, site.as_ref(), &product, offer_id, &request).await
+    };
+    match link.await {
         Ok(link) => ok_json(&link),
         Err(error) => offers::domain_error(error),
     }

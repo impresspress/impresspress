@@ -48,6 +48,154 @@ nor on the database.
 A `metadata` that is already stored and was only `true` or `false` comes back as
 `1` or `0`, except on PostgreSQL.
 
+### Browser: a stored file holds the bytes it was given
+
+**What changes.** An app that runs in the browser keeps its files there: what
+its visitors upload, the pages of a site, the files of a development sandbox.
+Such a file now holds exactly the bytes it was given, in every browser, on this
+visit and on the next, also when the app needed more memory while it stored it.
+
+**Who has to act.** Whoever has such an app with visitors in Safari. A file that
+an earlier version stored there has other content than it was given. It opens as
+unreadable text or as a broken picture, it is far larger than it should be, and
+it can hold other data of the app from that browser. This version does not put
+it right. The database is not affected: accounts, settings and messages are
+there.
+
+**What to do.** Tell those visitors to delete such files, to pass none of them
+on, and to upload the originals again. A file stored again is right from then
+on. In another browser, only a file that is empty has to be uploaded again.
+
+**A development sandbox** keeps the pages of its site in such files, and they
+cannot be stored again over the old ones. Do not download a site that was made
+in Safari with an earlier version, and do not put it online. Clear the website's
+data in Safari's settings instead. The app then starts as on a first visit: the
+pages it came with are there, and what was in its database is gone. Somebody who
+used Safari to open a site that was made with a sandbox does the same.
+
+In another browser, a page of a sandbox can be empty. Save it again with a change
+in it, because saving it as it was writes nothing, or clear the website's data
+there, too.
+
+### Site address: mailed links, checkout and provider sign-in need it
+
+**What changes.** A site mails no links, starts no checkout that returns to it
+and signs nobody in with a provider until `WAFER_RUN_SHARED__FRONTEND_URL` holds
+the address people open it at, such as `https://example.com`. Only on the
+server's own machine, at `http://localhost:<port>`, does all of it work without.
+Behind a proxy that puts `127.0.0.1` in `Host`, the page a visitor is on says
+that they are elsewhere.
+
+- **Links.** What starts with that address is the link in a mail, the page a
+  checkout returns to when the storefront names none, and the page a visitor
+  lands on after signing in with a provider. Without an address the request is
+  answered with a 500, `This site has no public address yet. Set
+  WAFER_RUN_SHARED__FRONTEND_URL to its address, for example
+  https://example.com.`, nothing is created, and the sign-in page offers no
+  provider.
+- **The old default is not an address.** `http://localhost:5173`, which every
+  older database has stored, says where the site is for somebody on the server's
+  own machine and for nobody else.
+- **Cookies** are `Secure`, except on a site whose address starts with `http://`
+  and, while there is no address, for a visitor on the server's own machine.
+  `WAFER_RUN_SHARED__ENVIRONMENT`, which used to decide this, is gone: a row or
+  an export that is left does nothing.
+- **Signing in over plain http** from another machine answers a 400 that says
+  what to do, until the site's address is that `http://` address. On the
+  server's own machine it works whatever the address is. On a site with an https
+  address, sign in on the server's own machine at `http://localhost:<port>`, not
+  `http://0.0.0.0:<port>`; in Safari from version 27.
+- **A page at the site's address** is the site's own, whatever a proxy puts in
+  `Host`: people sign in, save, sign out and send the contact form there, over
+  plain http as well.
+- **An address** is `https://` with any host, or `http://` with one that is only
+  reached in a home or office network: a private IP address, a name without a
+  dot, or one that ends in `.local`, `.lan`, `.home`, `.corp`, `.internal`,
+  `.intranet`, `.private`, `.home.arpa` or `.test`. It ends after the host and
+  the port. Anything else is refused when it is saved. A site whose stored or
+  exported address is something else goes on as if it had none, and its log says
+  so at the start.
+- **`/openapi.json` and `/.well-known/agent.json`** can be read by a page of any
+  origin on a site whose address starts with `http://`, and at
+  `http://localhost:<port>` while there is none. On an https site, a page of
+  another origin reads them when `WAFER_RUN_SHARED__CORS_ALLOWED_ORIGINS` lists
+  it.
+- **Sessions** name the site's address as their issuer, as browsers send it: in
+  lower case, without a slash at the end, and `xn--…` for letters such as `ü`.
+  Everyone signs in once more after the address is set or changed, and after this
+  update where it is stored in another form or not at all.
+
+**Why.** Links in mails and the return from a payment led to
+`http://localhost:5173` on a site that had not set its address. One setting now
+says where the site is, and what needs it says when it is missing.
+
+**Who has to act.** Whoever
+
+- has a site that people open from other machines, and has not set its address or
+  has set one with a path,
+- lets people sign in over plain http,
+- runs a frontend on a port of its own during development,
+- starts `wrangler dev` with a config that has a route,
+- has a page on another origin that reads one of those two documents,
+- or sends mail with `email.send_template`, or calls the changed functions in
+  Rust.
+
+**What to do.**
+
+- On a native server, set the address in the environment or `.env`, and start
+  the server again. It takes the place of the old default, and of a stored
+  address that the site cannot use; the log says so. A usable address that an
+  administrator has saved stays: change that one in the settings, as "Site
+  address", over https or on the server's own machine at
+  `http://localhost:<port>`.
+
+  ```
+  WAFER_RUN_SHARED__FRONTEND_URL=https://example.com
+  ```
+
+- On a Worker, save it in the settings, as "Site address" on
+  `/b/admin/settings/variables` or with
+
+  ```
+  curl -X PATCH https://example.com/b/admin/api/settings/WAFER_RUN_SHARED__FRONTEND_URL \
+    -H "Authorization: Bearer <an administrator's access token>" \
+    -H "Content-Type: application/json" -d '{"value": "https://example.com"}'
+  ```
+
+- For plain http in a home or office network, set the address people type in the
+  server's environment, for example `http://192.168.1.5:8090` or
+  `http://nas.lan:8090`. Signing in with a provider needs https there too.
+- Nobody signs in from a browser over plain http under a public name, which
+  `nas.fritz.box` and the names under `.ts.net` are as well: use https, or the IP
+  address.
+- For a frontend on its own port, set the address to the frontend's, such as
+  `http://localhost:5173`, which a new database no longer has. Otherwise signing
+  in with a provider ends at the server's port, and a checkout refuses the
+  frontend's pages.
+- Leave the routes out of a config for `wrangler dev`, which tells the Worker the
+  host of its first route: nobody could sign in at `http://localhost`.
+  `impresspress serve --target cloudflare` leaves them out of the one it writes.
+- List the origin of a page that reads those documents in
+  `WAFER_RUN_SHARED__CORS_ALLOWED_ORIGINS`.
+- `email.send_template` requires `base_url`, what the link in the mail starts
+  with.
+- In Rust, `site_address::link_origin`, `site_address::cookies_are_secure` and
+  `site_address::is_on_https` answer for a request, and
+  `config_vars::ENVIRONMENT_KEY` is gone. `csrf::request_origin` takes the
+  context as well and returns a `Result`.
+  `verify_access_token` compares every issuer it is given, an empty one too.
+
+### Browser: an app starts in Chrome and Edge from version 96
+
+**What changes.** The runtime of an app in the browser is WebAssembly 2.0. A
+release build starts in Chrome and Edge from version 96; until now it took 119.
+Firefox 147 and Safari 26 stay the oldest of theirs, for other reasons
+("Browser requirements" in `docs/dev-sandbox.md`).
+
+**Who has to act.** Nobody. Whoever builds a browser runtime of their own and
+gives `wasm-opt` the switch `--all-features`, as `examples/minimal-browser` did,
+gets the same from the list of switches that is there now.
+
 ### Contact form: a new block and table
 
 **What changes.** Every site has a contact form under `/b/contact/`, and a table
@@ -86,6 +234,19 @@ of its own.
 - Switch the block `impresspress/contact` off. The script and the page with the
   form are then not found, so take the two lines out of the pages that hold
   them.
+
+### Rate limits: mail and signalling count in the database
+
+**What changes.** On Cloudflare and in a browser site, mail and signalling
+(`/b/signal/`) keep to their limits as on a native server: by default 10 mails
+an hour to one address and 100 an hour from one block
+(`IMPRESSPRESS__EMAIL__RATE_LIMIT_*`), and 180 signalling requests a minute from
+one client (`WAFER_RUN_SHARED__RATE_LIMIT_SIGNAL`). A mail over its limit is not
+sent, and the log says so. Each mail is counted twice and each signalling
+request once. On D1 a count is two rows written, and four the first time.
+
+**Who has to act.** Nobody. A site that sends more mail than that raises the
+limits, or sets them to 0 to have none.
 
 ### Cloudflare: an update goes through with API keys and shared files
 
@@ -298,6 +459,43 @@ reads it through the server.
   `Result`, and so does the reader that the last two take. For the process
   environment that is `impresspress_native::env_value`, and for
   `password_peppers_from_env` it is `env_text`, which keeps an empty value.
+
+### Native: a start says what to open, and the log is quiet
+
+**What changes.** A native server logs `info` lines and above. The `debug` lines
+of impresspress and wafer-run, nearly all of what a start printed, are there
+when `RUST_LOG` asks for them. The last line of a start is the address to open:
+
+```
+INFO impresspress_server: open http://localhost:8090
+```
+
+It is in the JSON log too, and in the log of an app that embeds
+`impresspress_server::run`. For port 0 there is no such line, and the log's
+`listening` line has the port that the system chose. Besides that:
+
+- A site without an administrator says at every start how to get one: which
+  setting takes the token, the page where it is entered, and for how long. After
+  that time it asks for another token.
+- `impresspress serve` no longer prints "ready: run `impresspress serve`".
+  `impresspress build` does.
+- When a project has blocks under `blocks/`, `impresspress build` and `serve`
+  for the native target say that this program does not run them, and what does.
+- In a project folder whose path is not UTF-8 text, one error names the three
+  settings that have to be absolute paths.
+
+**Why.** Whoever starts a server for the first time reads what to do next.
+
+**Who has to act.** Whoever
+
+- reads the `debug` lines of a server,
+- or has set an empty `RUST_LOG=` to keep the log short. Empty counts as not
+  set, like the path and listen settings.
+
+**What to do.**
+
+- Set `RUST_LOG=info,wafer=debug,impresspress=debug` for the log as it was.
+- Set `RUST_LOG=error` for the errors alone, or `RUST_LOG=off` for no log.
 
 ### Workers: the token secret is required
 
