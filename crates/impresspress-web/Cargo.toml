@@ -176,8 +176,25 @@ impresspress-browser = { path = "../impresspress-browser", features = ["test-sup
 [lints]
 workspace = true
 
+# The features wasm-opt may use: WebAssembly 2.0 and nothing newer. rustc's
+# wasm32 target uses six of the seven, and `just build` adds SIMD. They have to
+# be named, because `strip = true` removes the section wasm-opt would read them
+# from, and `--all-features` is no way out: it lets wasm-opt write what only
+# newer browsers can compile (functions that take a typed function reference),
+# and the app does not start in the others. "Browser requirements" in
+# `docs/dev-sandbox.md` names the versions, and `bundled_wasm_is_webassembly_2`
+# (`crates/impresspress/tests/wasm_bundling.rs`) checks the result.
 [package.metadata.wasm-pack.profile.release]
-wasm-opt = ["-Oz", "--all-features"]
+wasm-opt = [
+    "-Oz",
+    "--enable-bulk-memory",
+    "--enable-multivalue",
+    "--enable-mutable-globals",
+    "--enable-nontrapping-float-to-int",
+    "--enable-reference-types",
+    "--enable-sign-ext",
+    "--enable-simd",
+]
 
 [package.metadata.wasm-pack.profile.dev]
 wasm-opt = false
