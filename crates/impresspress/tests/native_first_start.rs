@@ -273,14 +273,15 @@ async fn port_0_is_not_an_address_to_open() {
     );
 }
 
-/// A site without an administrator says how to get one. Whoever does what it
-/// says has one, and the next start does not say it again.
+/// A site without an administrator says how to get one, at every start. Whoever
+/// does what it says has one, and the next start does not say it again.
 #[tokio::test]
 async fn a_new_site_says_how_to_get_an_administrator() {
     let hint = |start: Vec<String>| {
-        start
-            .into_iter()
-            .find(|line| line.contains("has no administrator"))
+        start.iter().find_map(|line| {
+            let (_, how) = line.split_once("the site has no administrator. ")?;
+            Some(how.to_string())
+        })
     };
     let project = Project::new();
     let mut server = project.logged(free_port(), &[]);
@@ -291,9 +292,16 @@ async fn a_new_site_says_how_to_get_an_administrator() {
     server.stop().await;
 
     let token = bootstrap_token("first-start");
+    let settings = [(BOOTSTRAP_ADMIN_TOKEN_KEY, OsStr::new(&token))];
+    let mut server = project.logged(free_port(), &settings);
+    let said = hint(server.start().await).expect("the hint");
+    assert!(said.contains("/b/auth/bootstrap"), "{said}");
+    server.stop().await;
+
+    // Started again before anybody entered it.
     let port = free_port();
-    let mut server = project.logged(port, &[(BOOTSTRAP_ADMIN_TOKEN_KEY, OsStr::new(&token))]);
-    server.start().await;
+    let mut server = project.logged(port, &settings);
+    assert_eq!(hint(server.start().await), Some(said));
     let page = format!("http://localhost:{port}/b/auth/bootstrap");
     let form = reqwest::get(&page).await.expect("open the page");
     let form = form.text().await.expect("read the page");
@@ -319,7 +327,7 @@ async fn a_new_site_says_how_to_get_an_administrator() {
     assert!(sent.status().is_redirection(), "{sent:?}");
     server.stop().await;
 
-    let mut server = project.logged(free_port(), &[]);
+    let mut server = project.logged(free_port(), &settings);
     assert_eq!(hint(server.start().await), None);
 }
 

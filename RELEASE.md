@@ -392,8 +392,9 @@ It is in the JSON log too, and in the log of an app that embeds
 `impresspress_server::run`. For port 0 there is no such line, and the
 `listening` line above has the port that the system chose. Besides that:
 
-- A site without an administrator says how to get one: which setting takes the
-  token, and the page where it is entered.
+- A site without an administrator says at every start how to get one: which
+  setting takes the token, the page where it is entered, and for how long. After
+  that time it asks for another token.
 - `impresspress serve` no longer prints "ready: run `impresspress serve`".
   `impresspress build` does.
 - When a project has blocks under `blocks/`, `impresspress build` and `serve`

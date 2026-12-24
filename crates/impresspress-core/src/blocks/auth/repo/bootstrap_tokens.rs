@@ -2,11 +2,11 @@
 //!
 //! A row is one installed bootstrap token: sha256 of the raw token
 //! (`token_hash`, UNIQUE) and when it stops being redeemable (`expires_at`).
-//! [`insert_if_absent`] installs one (`auth::bootstrap::run`, on `Init`). The
-//! redemption route (`POST /b/auth/api/bootstrap`) uses the rest:
-//! [`is_valid`] answers whether a presented token is live, [`take_all_live`]
-//! spends it and every other live one, and [`put_back`] restores them when
-//! that redemption created nobody.
+//! [`insert_if_absent`] installs one (`auth::bootstrap::run`, on `Init`), and
+//! [`is_valid`] answers whether one is live. The redemption route
+//! (`POST /b/auth/api/bootstrap`) uses the rest: [`take_all_live`] spends the
+//! token it is given and every other live one, and [`put_back`] restores them
+//! when that redemption created nobody.
 
 use serde_json::{json, Value};
 use wafer_block::{

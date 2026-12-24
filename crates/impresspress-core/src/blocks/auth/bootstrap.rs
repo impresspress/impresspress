@@ -10,10 +10,10 @@
 //!    ([`create_admin`]). It is always a new account: one that already has
 //!    the address keeps its role, and the log says to choose another address.
 //! 2. `BOOTSTRAP_ADMIN_TOKEN` — store sha256(token) in `bootstrap_tokens`
-//!    with a 24h expiry, unless that token's row is already there. The holder
-//!    later redeems it at `POST /b/auth/api/bootstrap`
-//!    (`auth_ui::api::bootstrap`), which creates the admin through
-//!    [`create_admin`] too.
+//!    with a 24h expiry, unless that token's row is already there, and log
+//!    where to enter the token. The holder redeems it at
+//!    `POST /b/auth/api/bootstrap` (`auth_ui::api::bootstrap`), which creates
+//!    the admin through [`create_admin`] too.
 //! 3. A value that creates nobody: `BOOTSTRAP_ADMIN_EMAIL` alone, since no
 //!    sign-in grants a role from it, or a token its rule refuses
 //!    ([`check_bootstrap_admin_token`]). `Init` fails on a site without any
@@ -78,7 +78,9 @@
 //! and leaves it alone ([`bootstrap_tokens::insert_if_absent`]). The token
 //! stays redeemable for 24 hours from that first install, however often the
 //! runtime is rebuilt; a token that expired unredeemed stays expired, and the
-//! operator configures a different one.
+//! operator configures a different one. A provisioning build looks for that and
+//! logs it. Cloudflare's request path logs what is true of either, so that no
+//! cold isolate pays for the lookup.
 //!
 //! Configuring a different token installs a row of its own and leaves the
 //! earlier one: an isolate still on the old config during a rollout would
@@ -159,11 +161,17 @@ pub async fn run(ctx: &dyn Context, cfg: &AuthConfig) -> Result<(), RunError> {
                 .map_err(RunError::Failed)?
             {
                 tracing::info!(
-                    "auth: bootstrap token installed; expires in {BOOTSTRAP_ADMIN_TOKEN_HOURS}h"
+                    "auth: the site has no administrator. Whoever enters the value of \
+                     {BOOTSTRAP_ADMIN_TOKEN_KEY} at /b/auth/bootstrap within \
+                     {BOOTSTRAP_ADMIN_TOKEN_HOURS} hours of the start that first read it becomes \
+                     the administrator. After those hours, set another value"
                 );
             } else {
-                tracing::debug!(
-                    "auth: bootstrap token already installed; its first install's expiry stands"
+                tracing::info!(
+                    "auth: the site has no administrator. The value of \
+                     {BOOTSTRAP_ADMIN_TOKEN_KEY} was read more than {BOOTSTRAP_ADMIN_TOKEN_HOURS} \
+                     hours ago and can no longer be entered. Set another random text of at least \
+                     {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters, which the next start reads"
                 );
             }
         }
@@ -315,11 +323,19 @@ pub(crate) async fn create_admin(
 }
 
 /// Install `token` for [`BOOTSTRAP_ADMIN_TOKEN_HOURS`] from now, unless it is
-/// installed already. `true` when this call installed it.
+/// installed already. `false` for one that was installed and has expired, which
+/// only a provisioning build looks up (module docs).
 async fn bootstrap_with_token(ctx: &dyn Context, token: &str) -> Result<bool, WaferError> {
+    let hash = hash_token(token);
     let expires = chrono::Utc::now() + chrono::Duration::hours(BOOTSTRAP_ADMIN_TOKEN_HOURS);
     let expires_iso = expires.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    bootstrap_tokens::insert_if_absent(ctx, &hash_token(token), &expires_iso)
+    let installed = bootstrap_tokens::insert_if_absent(ctx, &hash, &expires_iso)
+        .await
+        .map_err(bootstrap_failed)?;
+    if installed || !migration_helper::is_provisioning_build(ctx) {
+        return Ok(true);
+    }
+    bootstrap_tokens::is_valid(ctx, &hash)
         .await
         .map_err(bootstrap_failed)
 }
@@ -338,14 +354,14 @@ mod tests {
     use crate::{
         blocks::auth::{
             repo::{
-                local_credentials,
+                self, local_credentials,
                 test_faults::{drop_trigger, fail_inserts_into, fail_updates_of},
             },
             service::AuthServiceImpl,
         },
         platform_state::user_roles,
         test_support::{
-            bootstrap_token, seed_user, AfterDbOpContext, CapturedEvent, CapturedEvents,
+            bootstrap_token, seed_user, AfterDbOpContext, CapturedEvents, FailingDbOpContext,
             TestContext,
         },
     };
@@ -466,13 +482,21 @@ mod tests {
         }
     }
 
-    /// The lines of a start that name the token setting, which is not set.
-    async fn hints_at_a_start(ctx: &TestContext) -> Vec<CapturedEvent> {
+    /// What a start says about the administrator that the site does not have.
+    async fn hint_at_a_start(ctx: &dyn Context) -> Option<String> {
         let events = CapturedEvents::install();
         AuthServiceImpl.init(ctx).await.expect("the site starts");
         let mut hints = events.events();
         hints.retain(|event| format!("{:?}", event.fields).contains(BOOTSTRAP_ADMIN_TOKEN_KEY));
-        hints
+        assert!(hints.len() < 2, "{hints:?}");
+        let hint = hints.pop()?;
+        assert_eq!(hint.level, tracing::Level::INFO);
+        let hint = &hint.fields["message"];
+        assert!(
+            hint.starts_with("auth: the site has no administrator. "),
+            "{hint}"
+        );
+        Some(hint.clone())
     }
 
     /// A site without an administrator says how to get one: which setting, what
@@ -481,10 +505,7 @@ mod tests {
     #[tokio::test]
     async fn a_site_without_an_administrator_says_how_to_get_one() {
         let ctx = site(&[]).await;
-        let hints = hints_at_a_start(&ctx).await;
-        assert_eq!(hints.len(), 1, "{hints:?}");
-        assert_eq!(hints[0].level, tracing::Level::INFO);
-        let hint = &hints[0].fields["message"];
+        let hint = hint_at_a_start(&ctx).await.expect("the hint");
         for part in [
             format!("at least {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters"),
             "/b/auth/bootstrap".to_string(),
@@ -496,8 +517,47 @@ mod tests {
         create_admin(&ctx, "root@x.test", "not used")
             .await
             .expect("an administrator");
-        let hints = hints_at_a_start(&ctx).await;
-        assert!(hints.is_empty(), "{hints:?}");
+        assert_eq!(hint_at_a_start(&ctx).await, None);
+    }
+
+    /// With a token that is set, it says where to enter it and for how long, at
+    /// every start. Once that time is over, a start asks for another one.
+    ///
+    /// The request path of a Worker, which every cold isolate runs, does not
+    /// look which of the two it is.
+    #[tokio::test]
+    async fn a_site_says_for_how_long_its_token_is_good() {
+        let token = bootstrap_token("how-long");
+        let settings = [(BOOTSTRAP_ADMIN_TOKEN_KEY, token.as_str())];
+
+        let ctx = site(&settings).await;
+        let good = hint_at_a_start(&ctx).await.expect("the hint");
+        for part in [
+            "/b/auth/bootstrap".to_string(),
+            format!("within {BOOTSTRAP_ADMIN_TOKEN_HOURS} hours of the start that first read it"),
+        ] {
+            assert!(good.contains(&part), "{good}");
+        }
+        assert!(!good.contains(&token), "never the token itself: {good}");
+        assert_eq!(hint_at_a_start(&ctx).await.as_ref(), Some(&good));
+
+        let mut ctx = site(&settings).await;
+        let an_hour_ago = repo::iso(chrono::Utc::now() - chrono::Duration::hours(1));
+        bootstrap_tokens::insert_if_absent(&ctx, &hash_token(&token), &an_hour_ago)
+            .await
+            .expect("a start that read it long ago");
+        let over = hint_at_a_start(&ctx).await.expect("the hint");
+        for part in [
+            "can no longer be entered".to_string(),
+            format!("at least {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters"),
+        ] {
+            assert!(over.contains(&part), "{over}");
+        }
+
+        ctx.unset_config(migration_helper::RUN_MIGRATIONS_KEY);
+        let request_path =
+            FailingDbOpContext::new(ctx, vec![("database.list", bootstrap_tokens::TABLE)]);
+        assert_eq!(hint_at_a_start(&request_path).await, Some(good));
     }
 
     /// What `Init` says about a setting that creates nobody: the refusal of a
