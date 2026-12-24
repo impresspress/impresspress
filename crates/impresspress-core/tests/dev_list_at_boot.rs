@@ -729,26 +729,40 @@ async fn a_start_with_nothing_to_go_on_stops_and_keeps_what_is_stored() {
     }
 }
 
-/// A site nobody has changed since it was imported is a seed's, whole or not
-/// at all. When this origin serves another one by now, and that has only some
-/// of the files, nobody would know what is missing from the rest: the start
-/// stops, and the button on that screen brings the new seed. Once somebody has
-/// worked on the site, what is left of it is theirs.
+/// What a seed has of a site is not what somebody made of it. So when this
+/// origin serves another one by now, and that has only some of the files, a
+/// start stops where the others are nowhere: on a site as it was imported,
+/// because nobody would know what is missing, and on one somebody has worked
+/// on, when nothing of it reads back here. With one file of it left, that
+/// person goes on with it and with those the seed has.
 #[tokio::test]
-async fn a_site_as_it_was_imported_needs_all_its_files() {
+async fn the_files_of_a_seed_are_no_site_by_themselves() {
     let newer = [("index.html", "<h1>A newer start page</h1>"), SEED[1]];
-    let ctx = seeded().await;
-    damage_everything(&ctx).await;
-    assert_eq!(start(&ctx, &origin(&newer)).await, Found::Nothing);
+    let as_imported = seeded().await;
+    let worked_on = seeded().await;
+    publish(&worked_on, "site/index.html", "<h1>v2</h1>", Some(PAGE)).await;
+    for ctx in [&as_imported, &worked_on] {
+        damage_everything(ctx).await;
+        assert_eq!(start(ctx, &origin(&newer)).await, Found::Nothing);
+    }
 
     let ctx = seeded().await;
-    publish(&ctx, "site/index.html", ABOUT, Some(PAGE)).await;
+    publish(&ctx, "site/index.html", "<h1>v2</h1>", Some(PAGE)).await;
+    publish(&ctx, "site/about/index.html", ABOUT, None).await;
     damage_everything(&ctx).await;
+    replace(
+        &ctx,
+        "wafer-run/web",
+        "site",
+        "about/index.html",
+        ABOUT.as_bytes(),
+    )
+    .await;
     assert_eq!(
         start(&ctx, &origin(&newer)).await,
         Found::Relisted(Relisted {
-            files: 2,
-            stored_again: 1,
+            files: 3,
+            stored_again: 2,
             lost: vec!["site/index.html".to_string()],
             blocks: Vec::new(),
         })

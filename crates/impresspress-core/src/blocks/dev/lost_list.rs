@@ -26,19 +26,18 @@
 //! The list is saved last. A start that ends before that finds no list again,
 //! and does all of it over.
 //!
-//! Where somebody has worked on the site, one file that has its content is
-//! enough for that: what is left is theirs, and they can write the others
-//! again. A site nobody has changed since it was imported, such as every
-//! exported one, is only as good as the seed it came from, and nobody would
-//! know what is missing. There all of its files are needed.
+//! Where somebody has worked on the site, one file that still reads back here
+//! is enough for that: what is left is theirs, and they can write the others
+//! again. Where none does, or where nobody has changed the site since it was
+//! imported (such as every exported one), it is only as good as the seed, and
+//! nobody would know what is missing. There all of its files are needed.
 //!
 //! # When there is nothing to write it from
 //!
-//! [`Found::Nothing`]: nothing is live, or too little of it has its content.
-//! The start has to stop then, because the page that could repair a sandbox
-//! needs the list as well. Neither the list nor the published folder is
-//! touched: what is stored stays until the person in front of it says
-//! otherwise.
+//! [`Found::Nothing`]: nothing is live, or too little of it is left. The start
+//! has to stop then, because the page that could repair a sandbox needs the
+//! list as well. It takes nothing away: the list and the published folder stay
+//! as they are until the person in front of it says otherwise.
 //!
 //! # A read that fails is not this case
 //!
@@ -187,15 +186,18 @@ struct Site<'a> {
     readable: SiteManifest,
     /// How many of those were not, and are now.
     stored_again: usize,
+    /// Whether any of them still read back here, and did not have to come
+    /// from the seed.
+    kept: bool,
     /// The others, by their workspace paths.
     lost: Vec<String>,
 }
 
 impl Site<'_> {
-    /// Whether a start can go on with this. The module docs say why it takes
-    /// more where the site is a seed's.
+    /// Whether a start can go on with this. The module docs say when it takes
+    /// all of the files.
     fn is_enough(&self) -> bool {
-        self.lost.is_empty() || (!self.imported && !self.readable.files.is_empty())
+        self.lost.is_empty() || (self.kept && !self.imported)
     }
 }
 
@@ -211,11 +213,20 @@ async fn find_content<'a>(
         imported: row.cause == GenerationCause::Seed,
         readable: SiteManifest::default(),
         stored_again: 0,
+        kept: false,
         lost: Vec::new(),
     };
     for file in &manifest.site.files {
-        if let Err(e) = blobs::get(ctx, &file.sha256).await {
-            let Some(bytes) = elsewhere(ctx, file, e, served).await? else {
+        if unless_lost(blobs::get(ctx, &file.sha256).await)?.is_some() {
+            site.kept = true;
+        } else {
+            let published = unless_lost(publisher::published_copy(ctx, file).await)?;
+            site.kept |= published.is_some();
+            let found = match published {
+                Some(bytes) => Some(bytes),
+                None => served.file(&file.sha256).await?,
+            };
+            let Some(bytes) = found else {
                 site.lost.push(workspace_path(file));
                 continue;
             };
@@ -225,34 +236,22 @@ async fn find_content<'a>(
         site.readable.files.push(file.clone());
     }
     for block in &manifest.blocks {
-        match artifacts::get(ctx, &block.artifact_sha256).await {
-            Err(e) if content::is_lost(&e) => {
-                if let Some(bytes) = served.artifact(&block.artifact_sha256).await? {
-                    artifacts::put(ctx, &bytes).await?;
-                }
+        let sha = &block.artifact_sha256;
+        if unless_lost(artifacts::get(ctx, sha).await)?.is_none() {
+            if let Some(bytes) = served.artifact(sha).await? {
+                artifacts::put(ctx, &bytes).await?;
             }
-            read => drop(read?),
         }
     }
     Ok(site)
 }
 
-/// The content of `file`, which could not be read from the store because of
-/// `error`: from the published folder, or from the seed bundle. `None` when
-/// it is in neither.
-async fn elsewhere(
-    ctx: &dyn Context,
-    file: &FileEntry,
-    error: WaferError,
-    served: &mut ServedContent<'_>,
-) -> Result<Option<Vec<u8>>, WaferError> {
-    if !content::is_lost(&error) {
-        return Err(error);
-    }
-    match publisher::published_copy(ctx, file).await {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if content::is_lost(&e) => served.file(&file.sha256).await,
-        Err(e) => Err(e),
+/// What `read` found, or `None` when what is stored there is lost. A read that
+/// failed is still an error.
+fn unless_lost<T>(read: Result<T, WaferError>) -> Result<Option<T>, WaferError> {
+    match read {
+        Err(e) if content::is_lost(&e) => Ok(None),
+        read => read.map(Some),
     }
 }
 
