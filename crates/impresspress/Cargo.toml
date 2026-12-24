@@ -39,6 +39,7 @@ default = [
     "block-userportal",
     "block-products",
     "block-signal",
+    "block-contact",
     "embed-assets",
 ]
 sqlite = ["impresspress-core/sqlite"]
@@ -75,6 +76,7 @@ block-tickets = ["impresspress-core/block-tickets"]
 block-userportal = ["impresspress-core/block-userportal"]
 block-products = ["impresspress-core/block-products"]
 block-signal = ["impresspress-core/block-signal"]
+block-contact = ["impresspress-core/block-contact"]
 block-fastembed = ["impresspress-core/block-fastembed"]
 
 [dependencies]

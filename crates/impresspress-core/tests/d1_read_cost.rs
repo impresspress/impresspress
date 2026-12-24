@@ -67,7 +67,7 @@
 //!
 //! ```text
 //! cargo test -p impresspress-core --no-default-features --features \
-//!   test-support,block-files,block-messages,block-vector,block-llm,block-legalpages,block-tickets,block-userportal,block-products,block-signal \
+//!   test-support,block-files,block-messages,block-vector,block-llm,block-legalpages,block-tickets,block-userportal,block-products,block-signal,block-contact \
 //!   --test d1_read_cost
 //! ```
 //!
@@ -1838,6 +1838,7 @@ async fn a_cold_isolate_sends_d1_the_golden_statements() {
 
 /// Every `impresspress-core` feature, and whether this build has it.
 const COMPILED_FEATURES: &[(&str, bool)] = &[
+    ("block-contact", cfg!(feature = "block-contact")),
     ("block-dev", cfg!(feature = "block-dev")),
     ("block-fastembed", cfg!(feature = "block-fastembed")),
     ("block-files", cfg!(feature = "block-files")),

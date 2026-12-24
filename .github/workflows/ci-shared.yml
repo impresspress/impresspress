@@ -374,8 +374,8 @@ jobs:
       - name: Run the D1 read-cost golden
         run: |
           set -o pipefail
-          cargo clippy --locked -p impresspress-core --no-default-features --features test-support,block-files,block-messages,block-vector,block-llm,block-legalpages,block-tickets,block-userportal,block-products,block-signal --test d1_read_cost -- -D warnings
-          cargo test --locked -p impresspress-core --no-default-features --features test-support,block-files,block-messages,block-vector,block-llm,block-legalpages,block-tickets,block-userportal,block-products,block-signal --test d1_read_cost 2>&1 | tee "$RUNNER_TEMP/d1-read-cost.log"
+          cargo clippy --locked -p impresspress-core --no-default-features --features test-support,block-files,block-messages,block-vector,block-llm,block-legalpages,block-tickets,block-userportal,block-products,block-signal,block-contact --test d1_read_cost -- -D warnings
+          cargo test --locked -p impresspress-core --no-default-features --features test-support,block-files,block-messages,block-vector,block-llm,block-legalpages,block-tickets,block-userportal,block-products,block-signal,block-contact --test d1_read_cost 2>&1 | tee "$RUNNER_TEMP/d1-read-cost.log"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/d1-read-cost.log"
 
       # `dev.js` is a TAIL composed into an IIFE with nothing on `window`
@@ -430,6 +430,13 @@ jobs:
       # and at the field when it is about the field.
       - name: Run files browser unit tests (node --test)
         run: node --test crates/impresspress-core/src/blocks/files/assets/test/*.test.mjs
+
+      # `form.js` is the contact form element that published pages hold.
+      # What these pin: the fields and what is posted, the sentence for each
+      # answer, that nothing typed is lost to a message that was not sent,
+      # and that the script does no harm to a page it is on twice.
+      - name: Run contact form unit tests (node --test)
+        run: node --test crates/impresspress-core/src/blocks/contact/assets/test/*.test.mjs
 
   # A job of its own because this one command recompiles `impresspress-core`
   # under other features and reruns its whole unit suite, about a quarter of an

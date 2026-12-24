@@ -30,6 +30,7 @@ default = [
     "block-userportal",
     "block-products",
     "block-signal",
+    "block-contact",
     "embed-assets",
 ]
 sqlite = []
@@ -134,6 +135,9 @@ block-products = []
 # WebRTC signalling rooms for blockfarming's online play (`impresspress/signal`).
 # No sub-dependencies of its own: typed `db::*` client, no crypto, no HTTP client.
 block-signal = []
+# A ready-made contact form for any page, and its messages
+# (`impresspress/contact`). No sub-dependencies of its own.
+block-contact = []
 # The runtime half of `impresspress/dev`: what a site exported from the
 # browser development sandbox needs to boot and keep running — the
 # generation ledger and its migrations, seed import (`seed/data.json`
