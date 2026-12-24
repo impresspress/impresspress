@@ -1,9 +1,10 @@
 // Harness for the behaviour tests of the RENDERED boot loader
-// (`loader_recovery.test.mjs`). The counterpart of `harness.mjs`, and run the
-// same way: `the_rendered_loader_recovers_once_and_keeps_the_cause` in
-// `tests/bundle_integration.rs` renders the shipped `loader.js.tmpl` with the
-// real bundler — once per value of `opfs_wipe_on_recovery` — and passes the
-// two paths in `LOADER_JS` and `LOADER_JS_WIPE`.
+// (`loader_recovery.test.mjs`, `loader_preflight.test.mjs`). The counterpart
+// of `harness.mjs`, and run the same way: the tests in
+// `tests/bundle_integration.rs` that name the two files render the shipped
+// `loader.js.tmpl` with the real bundler — once per value of
+// `opfs_wipe_on_recovery` — and pass the two paths in `LOADER_JS` and
+// `LOADER_JS_WIPE`.
 //
 // `loader.js` is a classic script whose last statement is `boot();`. One
 // substitution is made: that statement becomes `return boot();`, so a test can
@@ -243,6 +244,20 @@ function element() {
 /// - `secure`    — whether the page is a secure context (`window
 ///                 .isSecureContext`); `false` is the same shell served over
 ///                 plain http at a LAN address
+/// - `serviceWorkers` — whether the browser has `navigator.serviceWorker`;
+///                 `false` is the one built into another app on an iPhone
+/// - `moduleWorkers` — whether a service worker can be a module, as `sw.js`
+///                 is; `false` is Firefox before 147, whose `register()` does
+///                 not read the `type` it is given, runs the file as a classic
+///                 script and refuses it
+/// - `directory` — what `navigator.storage.getDirectory()` does:
+///                 `'resolves'`; `'rejects'`, as in a private window of
+///                 Firefox or where site data is blocked; `'missing'`, a
+///                 browser without the call (Firefox before 111), and
+///                 `'no storage'`, one without `navigator.storage` (Safari
+///                 before 15.2)
+/// - `writable`  — whether a file can be written (`createWritable` on
+///                 `FileSystemFileHandle`); `false` is Safari before 26
 export function loadShell({
   session = {},
   stop,
@@ -269,7 +284,11 @@ export function loadShell({
   opfsFiles = ['app.sqlite'],
   title = 'Kiln & Co',
   documentTitle = title,
-  secure = true
+  secure = true,
+  serviceWorkers = true,
+  moduleWorkers = true,
+  directory = 'resolves',
+  writable = true
 } = {}) {
   // A newly registered version that never activates, either way.
   const stalls = installs === 'stalls' || installs === 'stalls-installing';
@@ -370,6 +389,10 @@ export function loadShell({
   // Registrations and erasures, in the order they happened.
   const events = [];
   const registeredUrls = [];
+  // What `register()` was called with: the addresses, whether the browser went
+  // on to register them or refused, and what was no address at all.
+  const registerCalls = [];
+  const notAddresses = [];
   const asked = [];
   const workerListeners = new Set();
   const worker = {
@@ -453,7 +476,21 @@ export function loadShell({
       if (type === 'message') messageListeners.push(listener);
       if (type === 'controllerchange') controlListeners.push(listener);
     },
-    register: async (url) => {
+    register: async (url, options = {}) => {
+      // In a browser's order: the options it knows are read, then the
+      // address, and only then does anything happen.
+      const type = moduleWorkers ? options.type : undefined;
+      if (!URL.canParse(url, ORIGIN)) {
+        notAddresses.push(url);
+        throw new TypeError(`ServiceWorkerContainer.register: ${url} is not a valid URL.`);
+      }
+      registerCalls.push(url);
+      if (type !== 'module') {
+        throw new TypeError(
+          `ServiceWorker script at ${new URL(url, ORIGIN).href} for scope ${ORIGIN}/ ` +
+            'threw an exception during script evaluation.'
+        );
+      }
       registeredHolding.push([...held]);
       if (registerFails) throw registerFails;
       registered += 1;
@@ -524,24 +561,39 @@ export function loadShell({
   // The locks held at each OPFS removal, and at each registration.
   const erasedHolding = [];
   const registeredHolding = [];
-  const navigator = {
-    serviceWorker,
-    storage: {
-      getDirectory: async () => ({
-        entries: async function* () {
-          for (const name of [...opfs]) yield [name, {}];
-        },
-        removeEntry: async (name) => {
-          events.push(`erase ${name}`);
-          erasedHolding.push([...held]);
-          if (eraseFails.includes(name)) {
-            throw new DOMException('the file is in use', 'NoModificationAllowedError');
-          }
-          opfs.delete(name);
+  // How many registrations had been made each time the storage was asked for.
+  const storageAsked = [];
+  const hasDirectory = directory === 'resolves' || directory === 'rejects';
+  const storageManager = {
+    estimate: async () => ({ usage: 0, quota: 1 }),
+    ...(hasDirectory && {
+      getDirectory: async () => {
+        storageAsked.push(registered);
+        if (directory === 'rejects') {
+          throw new DOMException('Security error when calling GetDirectory', 'SecurityError');
         }
-      })
-    }
+        return {
+          entries: async function* () {
+            for (const name of [...opfs]) yield [name, {}];
+          },
+          removeEntry: async (name) => {
+            events.push(`erase ${name}`);
+            erasedHolding.push([...held]);
+            if (eraseFails.includes(name)) {
+              throw new DOMException('the file is in use', 'NoModificationAllowedError');
+            }
+            opfs.delete(name);
+          }
+        };
+      }
+    })
   };
+  const navigator = {
+    ...(serviceWorkers && { serviceWorker }),
+    ...(directory !== 'no storage' && { storage: storageManager })
+  };
+  class FileHandle {}
+  if (writable) FileHandle.prototype.createWritable = async () => {};
   // The Web Locks this tab holds now, by name.
   const held = new Set();
   if (locks) {
@@ -641,6 +693,7 @@ export function loadShell({
     'clearTimeout',
     'Date',
     'console',
+    'FileSystemFileHandle',
     atShellIsBoot
       ? shellIsBoot()
       : atNonRootShell
@@ -658,7 +711,8 @@ export function loadShell({
     setTimeoutStub,
     clearTimeoutStub,
     DateStub,
-    consoleStub
+    consoleStub,
+    hasDirectory ? FileHandle : undefined
   );
 
   return {
@@ -702,8 +756,15 @@ export function loadShell({
     events,
     /// The script URLs this load registered.
     registeredUrls,
+    /// The addresses `register()` was called with, registered or refused,
+    /// and what it was called with that is no address.
+    registerCalls,
+    notAddresses,
     /// How many update checks were asked of the existing registration.
     updates: () => updates,
+    /// How many registrations this load had made each time it asked for the
+    /// storage's directory.
+    storageAsked,
     /// The worker that controls the page now.
     controller: () => controller,
     /// The origin's registration, once the page has asked for it.

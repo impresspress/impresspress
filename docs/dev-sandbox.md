@@ -365,7 +365,20 @@ would treat any export of an account table.
 
 ## Browser requirements
 
-`/b/dev` has to be cross-origin isolated: the sandbox sets
+The sandbox and every site exported from it run in the browser. They need one
+of these, or newer:
+
+| Browser | Version | What came with it |
+|---|---|---|
+| Chrome, Edge | 119 | WebAssembly's typed function references, which a release build of the runtime uses |
+| Firefox | 147 | service workers that are ES modules, as `sw.js` is |
+| Safari | 26 (iOS 26, iPadOS 26) | `createWritable()`, which writes the database and the files in OPFS |
+
+The window has to allow storage as well; a private window of Firefox does
+not. Before it starts anything, the boot page asks for the service worker and
+the storage, and where one is missing it says in one sentence what to do.
+
+`/b/dev` also has to be cross-origin isolated: the sandbox sets
 `Cross-Origin-Opener-Policy: same-origin` and
 `Cross-Origin-Embedder-Policy: credentialless` so the document gets
 `crossOriginIsolated`, which is what makes `SharedArrayBuffer` — and so the
