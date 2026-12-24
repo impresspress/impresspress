@@ -1722,14 +1722,18 @@ impl seed::SeedFetch for ArchiveFetch {
 // The data snapshot's size
 // ---------------------------------------------------------------------------
 
-/// The ordinary site-config variable the size tests grow.
+/// The ordinary site-config variable the size test grows.
 const NOTES_KEY: &str = "WAFER_RUN_SHARED__SHOP_NOTES";
 
-/// Every timestamp the notes row is written with.
+/// The one that holds half of the limit beside it: D1 takes a value of at most
+/// 2,000,000 bytes, and the limit is larger.
+const OLD_NOTES_KEY: &str = "WAFER_RUN_SHARED__SHOP_OLD_NOTES";
+
+/// Every timestamp a notes row is written with.
 const NOTES_WRITTEN_AT: &str = "2026-01-01T00:00:00.123456789+00:00";
 
-/// Replace the notes variable with one holding `len` bytes, and nothing else
-/// about the row different from the last one.
+/// Replace the notes variable `key` with one holding `len` bytes, and nothing
+/// else about the row different from the last one.
 ///
 /// The row's `created_at` and `updated_at` are pinned because their width is
 /// not fixed: `now_rfc3339` (chrono's `to_rfc3339`) writes the fraction of a
@@ -1737,21 +1741,21 @@ const NOTES_WRITTEN_AT: &str = "2026-01-01T00:00:00.123456789+00:00";
 /// whole microsecond, millisecond or second. Left to the clock, a notes row
 /// written one byte longer can serialize shorter than the last one, and the
 /// size these tests step to the byte is off by up to 20.
-async fn set_notes(ctx: &TestContext, len: usize) {
-    variables::delete_by_key(ctx, NOTES_KEY)
+async fn set_notes(ctx: &TestContext, key: &str, len: usize) {
+    variables::delete_by_key(ctx, key)
         .await
         .expect("clear the notes");
     let row = variables::insert(
         ctx,
         variables::NewVariable {
-            key: NOTES_KEY.to_string(),
+            key: key.to_string(),
             value: "n".repeat(len),
             name: String::new(),
             description: String::new(),
             warning: String::new(),
             sensitive: false,
             updated_by: String::new(),
-            block: variables::block_for_key(NOTES_KEY),
+            block: variables::block_for_key(key),
         },
     )
     .await
@@ -1794,8 +1798,10 @@ async fn a_data_snapshot_over_the_import_limit_is_refused_at_export_and_one_at_i
     // Grow the notes until `data.json` is exactly the limit. The value is
     // plain ASCII, so a byte of value is a byte of JSON; the loop only has to
     // absorb whatever the row's own columns add.
+    let old_len = seed::MAX_DATA_BYTES / 2;
+    set_notes(&a, OLD_NOTES_KEY, old_len).await;
     let mut len = 1;
-    set_notes(&a, len).await;
+    set_notes(&a, NOTES_KEY, len).await;
     for _ in 0..4 {
         let size = data_json_len(&a).await;
         if size == seed::MAX_DATA_BYTES {
@@ -1804,7 +1810,7 @@ async fn a_data_snapshot_over_the_import_limit_is_refused_at_export_and_one_at_i
         len = (len + seed::MAX_DATA_BYTES)
             .checked_sub(size)
             .expect("room");
-        set_notes(&a, len).await;
+        set_notes(&a, NOTES_KEY, len).await;
     }
     assert_eq!(data_json_len(&a).await, seed::MAX_DATA_BYTES);
 
@@ -1828,14 +1834,16 @@ async fn a_data_snapshot_over_the_import_limit_is_refused_at_export_and_one_at_i
         .await
         .expect("a bundle at the limit imports")
         .expect("a fresh instance imports");
-    let notes = variables::get_by_key(&b, NOTES_KEY)
-        .await
-        .expect("read")
-        .expect("the notes travelled");
-    assert_eq!(notes.value.len(), len);
+    for (key, len) in [(OLD_NOTES_KEY, old_len), (NOTES_KEY, len)] {
+        let notes = variables::get_by_key(&b, key)
+            .await
+            .expect("read")
+            .expect("the notes travelled");
+        assert_eq!(notes.value.len(), len, "{key}");
+    }
 
     // One byte over: refused, on both routes and to the non-HTTP caller.
-    set_notes(&a, len + 1).await;
+    set_notes(&a, NOTES_KEY, len + 1).await;
     for path in ["/b/dev/api/export", "/b/dev/api/export/manifest"] {
         let before = a.storage_reads().len();
         let shell_before = a_shell.fetched().len();

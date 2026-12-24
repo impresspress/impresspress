@@ -42,6 +42,10 @@
 -- under SQLite's BINARY collation, which orders them as the numbers they
 -- spell.
 --
+-- The date and the time are tested by a pattern each, because D1 takes no
+-- `LIKE` or `GLOB` pattern of more than 50 bytes: characters 1-10 are the
+-- date, 11-19 the separator and the time.
+--
 -- SQLite's `substr` and `length` are character functions that stop at the
 -- first NUL, so `'2026-06-01T12:00:00Z' || x'00' || 'junk'` would pass every
 -- test on its readable prefix. The `instr` over the BLOB cast compares bytes,
@@ -69,8 +73,8 @@ UPDATE wafer_run__auth__api_keys
  WHERE substr(expires_at, 20) IN ('Z', 'z', '+00:00', '-00:00', '−00:00')
    AND expires_at <> substr(expires_at, 1, 10) || 'T' || substr(expires_at, 12, 8) || 'Z'
    AND instr(CAST(expires_at AS BLOB), x'00') = 0
-   AND substr(expires_at, 1, 19) GLOB
-       '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][Tt ][0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+   AND substr(expires_at, 1, 10) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+   AND substr(expires_at, 11, 9) GLOB '[Tt ][0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
    AND substr(expires_at, 6, 2) BETWEEN '01' AND '12'
    AND substr(expires_at, 9, 2) BETWEEN '01' AND
        CASE
@@ -117,8 +121,8 @@ UPDATE wafer_run__auth__api_keys
    AND (revoked_at IS NULL OR revoked_at = '')
    AND NOT (
          instr(CAST(expires_at AS BLOB), x'00') = 0
-     AND substr(expires_at, 1, 19) GLOB
-         '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][Tt ][0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+     AND substr(expires_at, 1, 10) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+     AND substr(expires_at, 11, 9) GLOB '[Tt ][0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
      AND substr(expires_at, 6, 2) BETWEEN '01' AND '12'
      AND substr(expires_at, 9, 2) BETWEEN '01' AND
          CASE

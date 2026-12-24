@@ -1,7 +1,6 @@
 -- Record on every share the id of the object row it was made for, and delete
 -- the shares that have none. The reasoning lives beside the constant that
--- embeds this file, in `migrations/mod.rs`; a shipped migration is
--- hash-addressed over its whole text, so prose here cannot be corrected.
+-- embeds this file, in `migrations/mod.rs`.
 
 ALTER TABLE impresspress__files__cloud_shares
     ADD COLUMN IF NOT EXISTS object_id TEXT;
