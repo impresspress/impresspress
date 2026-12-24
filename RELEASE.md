@@ -82,8 +82,11 @@ says where the site is, and what needs it says when it is missing.
 **What to do.**
 
 - On a native server, set the address in the environment or `.env`, and start
-  the server again. It takes the place of the old default; an address that an
-  administrator has saved stays.
+  the server again. It takes the place of the old default, and of a stored
+  address that the site cannot use; the log says so. A usable address that an
+  administrator has saved stays: change that one in the settings, as "Site
+  address", over https or on the server's own machine at
+  `http://localhost:<port>`.
 
   ```
   WAFER_RUN_SHARED__FRONTEND_URL=https://example.com

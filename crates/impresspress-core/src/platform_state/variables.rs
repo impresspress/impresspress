@@ -1115,14 +1115,22 @@ async fn seed_one_secret(
 /// back. Silence here would trade one invisible failure for another and fix
 /// nothing.
 ///
-/// ## One stored value that is nobody's choice
+/// ## A stored address that serves nobody
 ///
-/// `http://localhost:5173` in the site's address is the default that setting
-/// was declared with until it had none, and every database seeded before holds
-/// it. No visitor elsewhere can use it, so for that key and that value alone an
-/// unmarked row and a [`Pin::PreUpgrade`] one read as if nothing were stored,
-/// and the environment replaces them ([`holds_the_retired_address`]). An admin
-/// who saved the same text meant it, and keeps it.
+/// Two stored values of the site's address read as if nothing were stored, and
+/// the environment replaces them, whatever their mark says
+/// ([`why_the_address_gives_way`]):
+///
+/// - One that the setting's own rule refuses, such as an address with a path,
+///   whoever saved it. The site goes on without it ([`crate::site_address`]),
+///   so keeping it would protect no choice, and over plain http nobody could
+///   sign in to hand the key back.
+/// - `http://localhost:5173`, the default that setting was declared with until
+///   it had none. Every database seeded before holds it, and no visitor
+///   elsewhere can use it. An admin who saved the same text meant it, and
+///   keeps it.
+///
+/// Every address that works follows the rules above, one on loopback included.
 ///
 /// Ownership is marked the way `block_settings` already marks it — see
 /// [`crate::features::plan_seed_decisions`], which skips any row stamped
@@ -1248,8 +1256,11 @@ pub async fn seed_and_load(
                 continue;
             }
         };
-        let retired = existing.as_ref().is_some_and(holds_the_retired_address);
-        if let Some(row) = existing.as_ref().filter(|_| !retired) {
+        let gives_way = existing.as_ref().and_then(|row| {
+            let reason = why_the_address_gives_way(row)?;
+            Some((shown_in_the_log(key, &row.value).to_string(), reason))
+        });
+        if let Some(row) = existing.as_ref().filter(|_| gives_way.is_none()) {
             // Announced at WARN, never silently: the defect this whole path
             // exists to fix was an env var being ignored without a word, and a
             // pin-wins rule that said nothing would have traded one silent
@@ -1293,20 +1304,29 @@ pub async fn seed_and_load(
         // undeclared-key default `into_new` applies is not what seeds a row on
         // this path.
         //
-        // The upgrade's mark goes with the retired address it was put on: what
-        // the row holds from now on came from the environment.
-        let updated_by = retired.then_some("");
+        // A mark goes with the address it was put on: what the row holds from
+        // now on came from the environment.
+        let updated_by = gives_way.is_some().then_some("");
         match set_with_row(db, key, value, "", "", None, updated_by, existing).await {
-            // Reached only for a row nothing has pinned, so the previous value
-            // was a seeder's: a declared default, or an earlier boot's
-            // environment.
-            Ok(Wrote::Replaced) => tracing::warn!(
-                key = %key,
-                "the process environment replaced a previously seeded value for \
-                 this config key; the new value is now what is stored, and \
-                 removing the environment variable does NOT restore the old one \
-                 — it only stops the override being re-applied on each boot"
-            ),
+            Ok(Wrote::Replaced) => match gives_way {
+                Some((replaced, reason)) => tracing::warn!(
+                    key = %key,
+                    replaced = %replaced,
+                    reason = %reason,
+                    "the site's address in the process environment took the place of the stored \
+                     one, which serves nobody"
+                ),
+                // Reached only for a row nothing has pinned, so the previous
+                // value was a seeder's: a declared default, or an earlier
+                // boot's environment.
+                None => tracing::warn!(
+                    key = %key,
+                    "the process environment replaced a previously seeded value for \
+                     this config key; the new value is now what is stored, and \
+                     removing the environment variable does NOT restore the old one \
+                     — it only stops the override being re-applied on each boot"
+                ),
+            },
             Ok(Wrote::Created | Wrote::FlagRaised | Wrote::Unchanged) => {}
             Err(e) => tracing::warn!(key = %key, error = %e, "failed to seed env variable"),
         }
@@ -1337,13 +1357,18 @@ pub async fn seed_and_load(
         .collect())
 }
 
-/// Whether `row` still holds the address the site was declared with before
-/// that setting lost its default (see [`seed_and_load`]).
-fn holds_the_retired_address(row: &VariableRow) -> bool {
+/// Why the site's address in `row` gives way to one from the environment,
+/// whatever its mark says (see [`seed_and_load`]). `None` when it does not, and
+/// for every other key.
+fn why_the_address_gives_way(row: &VariableRow) -> Option<String> {
     const RETIRED_DEFAULT: &str = "http://localhost:5173";
-    row.key == crate::config_vars::FRONTEND_URL_KEY
-        && row.value == RETIRED_DEFAULT
-        && pin_of(row) != Some(Pin::AdminEdit)
+    if row.key != crate::config_vars::FRONTEND_URL_KEY {
+        return None;
+    }
+    if row.value == RETIRED_DEFAULT && pin_of(row) != Some(Pin::AdminEdit) {
+        return Some("it is the default of an earlier release, which nobody chose".into());
+    }
+    crate::site_address::check_setting(&row.value).err()
 }
 
 /// Why an environment export does not configure its key.
@@ -1399,23 +1424,27 @@ pub fn usable_env_exports(app_env: &HashMap<String, String>) -> HashMap<String, 
 
 /// Name an environment export [`seed_and_load`] refused for failing its key's
 /// declared value rule ([`crate::config_vars::check_config_value`]). At ERROR:
-/// the operator set something that is not taking effect. The value is shown
-/// unless it holds a secret, because the key does or because it is a URL with
-/// a password, so the log line says exactly what to fix.
+/// the operator set something that is not taking effect. The value is shown,
+/// so the log line says exactly what to fix.
 fn log_refused_env_value(key: &str, value: &str, reason: &str) {
-    let has_password = url::Url::parse(value).is_ok_and(|url| url.password().is_some());
-    let shown = if has_password || crate::config_vars::is_sensitive_for_storage(key) {
-        crate::util::MASKED_VALUE
-    } else {
-        value
-    };
     tracing::error!(
         key = %key,
-        value = %shown,
+        value = %shown_in_the_log(key, value),
         reason = %reason,
         "refusing to seed this config key from the environment: its reader cannot use \
          the value; the stored value, else the declared default, stays in effect"
     );
+}
+
+/// `value` as a log line may show it: masked when it holds a secret, because
+/// the key does or because it is a URL with a password.
+fn shown_in_the_log<'a>(key: &str, value: &'a str) -> &'a str {
+    let has_password = url::Url::parse(value).is_ok_and(|url| url.password().is_some());
+    if has_password || crate::config_vars::is_sensitive_for_storage(key) {
+        crate::util::MASKED_VALUE
+    } else {
+        value
+    }
 }
 
 /// JWT_SECRET is not declared as an `auto_generate: true` `ConfigVar` by the
@@ -2780,7 +2809,8 @@ mod boot_tests {
         blocks::email::MAILGUN_API_KEY,
         config_vars::{
             ALLOW_SIGNUP_KEY, APP_NAME_KEY, AUTH_HEADLINE_KEY, EMBEDDED_SCRIPTS_KEY,
-            ENABLE_OAUTH_KEY, FAVICON_URL_KEY, HAS_LANDING_PAGE_KEY, PRIMARY_COLOR_KEY,
+            ENABLE_OAUTH_KEY, FAVICON_URL_KEY, FRONTEND_URL_KEY, HAS_LANDING_PAGE_KEY,
+            PRIMARY_COLOR_KEY,
         },
     };
 
@@ -3238,6 +3268,88 @@ mod boot_tests {
         // A later bad export leaves the good stored value alone.
         let vars = seed_and_load(&db, &env("0")).await.expect("boot");
         assert_eq!(vars.get(key).map(String::as_str), Some("14"));
+    }
+
+    /// The site's address in the environment takes the place of a stored one
+    /// that serves nobody: the default of an earlier release, unless an
+    /// administrator saved it, and one the site cannot use, whoever did. The
+    /// log says what was replaced and why, without a password. An address that
+    /// works stays with its mark.
+    #[tokio::test]
+    async fn an_address_that_serves_nobody_gives_way_to_the_environment() {
+        const ADDRESS: &str = "http://nas.lan:8090";
+        const OLD_DEFAULT: &str = "http://localhost:5173";
+        const WITH_A_PATH: &str = "http://nas.lan:8090/app";
+        const ADMINISTRATOR: &str = "the-administrators-id";
+        for (stored, updated_by, logged) in [
+            (OLD_DEFAULT, "", Some((OLD_DEFAULT, "earlier release"))),
+            (
+                OLD_DEFAULT,
+                PRE_UPGRADE_SENTINEL,
+                Some((OLD_DEFAULT, "earlier release")),
+            ),
+            (WITH_A_PATH, "", Some((WITH_A_PATH, "without a path"))),
+            (
+                WITH_A_PATH,
+                PRE_UPGRADE_SENTINEL,
+                Some((WITH_A_PATH, "without a path")),
+            ),
+            (
+                WITH_A_PATH,
+                ADMINISTRATOR,
+                Some((WITH_A_PATH, "without a path")),
+            ),
+            (
+                "http://nas.fritz.box:8090",
+                ADMINISTRATOR,
+                Some(("http://nas.fritz.box:8090", "must start with https://")),
+            ),
+            (
+                "https://admin:hunter2@nas.lan",
+                ADMINISTRATOR,
+                Some((crate::util::MASKED_VALUE, "user name")),
+            ),
+            (OLD_DEFAULT, ADMINISTRATOR, None),
+            ("http://localhost:8090", ADMINISTRATOR, None),
+            ("https://app.example", PRE_UPGRADE_SENTINEL, None),
+        ] {
+            let case = format!("{stored}, {updated_by:?}");
+            let ctx = crate::test_support::TestContext::with_admin()
+                .await
+                .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
+            seed_row_with_owner(&ctx, FRONTEND_URL_KEY, stored, updated_by).await;
+
+            let capture = crate::test_support::MessageCapture::default();
+            {
+                let _guard = tracing::subscriber::set_default(capture.clone());
+                ctx.seed_env_vars(&[(FRONTEND_URL_KEY, ADDRESS)]).await;
+            }
+            let row = get_by_key(&ctx, FRONTEND_URL_KEY)
+                .await
+                .expect("get")
+                .expect("row");
+
+            let lines = capture.count_containing("took the place of the stored one");
+            assert_eq!(lines, usize::from(logged.is_some()), "{case}");
+            assert_eq!(capture.count_fields_containing("hunter2"), 0, "{case}");
+            match logged {
+                Some((replaced, why)) => {
+                    assert_eq!(
+                        (row.value.as_str(), pin_of(&row)),
+                        (ADDRESS, None),
+                        "{case}"
+                    );
+                    assert_eq!(capture.count_containing("NO EFFECT"), 0, "{case}");
+                    let field = format!("replaced={replaced}");
+                    assert_eq!(capture.count_fields_containing(&field), 1, "{case}");
+                    assert_eq!(capture.count_fields_containing(why), 1, "{case}");
+                }
+                None => {
+                    assert_eq!((row.value.as_str(), &*row.updated_by), (stored, updated_by));
+                    assert_eq!(capture.count_containing("NO EFFECT"), 1, "{case}");
+                }
+            }
+        }
     }
 
     /// `usable_env_exports` — the environment native's blocks resolve their

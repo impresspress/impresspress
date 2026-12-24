@@ -440,21 +440,21 @@ async fn a_cross_site_refresh_leaves_the_presented_token_live() {
 /// What an older release stored as the address of every site that set none.
 const OLD_DEFAULT_ADDRESS: &str = "http://localhost:5173";
 
-/// Leave `site` as one that an older release ran: with [`OLD_DEFAULT_ADDRESS`]
-/// stored and marked `updated_by`, and, for a site whose environment has never
-/// named a setting, without the record that one has.
-async fn store_the_old_default(site: &Site, updated_by: &str) {
+/// Leave `site` as one that an older release ran: with `address` stored and
+/// marked `updated_by`, and, for a site whose environment has never named a
+/// setting, without the record that one has.
+async fn store_the_address(site: &Site, address: &str, updated_by: &str) {
     let database = &site.database;
     variables::set(
         database,
         FRONTEND_URL_KEY,
-        OLD_DEFAULT_ADDRESS,
+        address,
         "Frontend URL",
         "",
         None,
     )
     .await
-    .expect("store the old default");
+    .expect("store the address");
     let row = variables::find_by_key(database, FRONTEND_URL_KEY)
         .await
         .expect("read the address")
@@ -477,19 +477,27 @@ async fn store_the_old_default(site: &Site, updated_by: &str) {
 }
 
 /// A site in a home or office network sets its address in the environment and
-/// starts again. The address takes the place of the old default, which nobody
-/// chose, and people sign in over plain http. An administrator's own choice
-/// stays, the same value included.
+/// starts again. The address takes the place of a stored one that serves
+/// nobody, and people sign in over plain http: of the old default, which
+/// nobody chose, and of one the site cannot use, whoever saved it. An address
+/// that works and that an administrator has saved stays, the value of the old
+/// default included, and the refusal says where it is changed.
 #[tokio::test]
-async fn an_address_from_the_environment_replaces_the_old_default() {
+async fn an_address_from_the_environment_replaces_one_that_serves_nobody() {
     const ADDRESS: &str = "http://192.168.1.5:8090";
-    for (updated_by, replaced) in [
-        ("", true),
-        (variables::PRE_UPGRADE_SENTINEL, true),
-        ("the-administrators-id", false),
+    const WITH_A_PATH: &str = "http://192.168.1.5:8090/app";
+    const ADMINISTRATOR: &str = "the-administrators-id";
+    for (address, updated_by, replaced) in [
+        (OLD_DEFAULT_ADDRESS, "", true),
+        (OLD_DEFAULT_ADDRESS, variables::PRE_UPGRADE_SENTINEL, true),
+        (WITH_A_PATH, "", true),
+        (WITH_A_PATH, variables::PRE_UPGRADE_SENTINEL, true),
+        (WITH_A_PATH, ADMINISTRATOR, true),
+        (OLD_DEFAULT_ADDRESS, ADMINISTRATOR, false),
     ] {
+        let case = format!("{address}, {updated_by:?}");
         let site = start().await;
-        store_the_old_default(&site, updated_by).await;
+        store_the_address(&site, address, updated_by).await;
         let site = restart(site, &[(FRONTEND_URL_KEY, ADDRESS)]).await;
 
         let answer = post_to(
@@ -506,14 +514,23 @@ async fn an_address_from_the_environment_replaces_the_old_default() {
             .expect("the address is stored");
 
         if replaced {
-            assert_eq!(answer.status, 200, "{updated_by:?}: {}", answer.body);
+            assert_eq!(answer.status, 200, "{case}: {}", answer.body);
             let cookie = answer.session_cookie().expect("a session cookie");
-            assert!(!cookie.contains("Secure"), "{updated_by:?}: {cookie}");
-            assert_eq!(stored.value, ADDRESS, "{updated_by:?}");
-            assert!(!variables::is_pinned(&stored), "{updated_by:?}");
+            assert!(!cookie.contains("Secure"), "{case}: {cookie}");
+            assert_eq!(stored.value, ADDRESS, "{case}");
+            assert!(!variables::is_pinned(&stored), "{case}");
         } else {
-            assert_eq!(answer.status, 400, "{updated_by:?}: {}", answer.body);
-            assert_eq!(stored.value, OLD_DEFAULT_ADDRESS, "{updated_by:?}");
+            assert_eq!(answer.status, 400, "{case}: {}", answer.body);
+            assert_eq!(
+                answer.json()["message"],
+                "Signing in over http needs this site's address. Set \
+                 WAFER_RUN_SHARED__FRONTEND_URL=http://192.168.1.5:8090 in the server's \
+                 environment and start it again, or open the site over https. An address that an \
+                 administrator has saved in the settings stays: change it there, as \"Site \
+                 address\", on the server's own machine at http://localhost:<port>.",
+                "{case}"
+            );
+            assert_eq!(stored.value, address, "{case}");
         }
     }
 }
