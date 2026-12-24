@@ -256,7 +256,8 @@ function element() {
 /// - `noAddress` — what `register()` does with an address that is none, which
 ///                 is how the page asks about modules: `'refuses'` it;
 ///                 `'forbids'` it with a `SecurityError`, as a window may that
-///                 allows no service worker; `'hangs'`, never answering;
+///                 allows no service worker, and its text speaks of the
+///                 module; `'hangs'`, never answering;
 ///                 `'takes'` it, and the origin has a registration more
 /// - `directory` — what `navigator.storage.getDirectory()` does:
 ///                 `'resolves'`; `'refuses'`, as in a private window of
@@ -503,7 +504,7 @@ export function loadShell({
       }
       if (!isAddress) {
         if (noAddress === 'forbids') {
-          throw new DOMException('The operation is insecure.', 'SecurityError');
+          throw new DOMException('This window runs no module.', 'SecurityError');
         }
         if (noAddress === 'hangs') await new Promise(() => {});
         if (noAddress === 'takes') {

@@ -45,3 +45,23 @@ fn bundled_wasm_is_webassembly_2() {
         panic!("the bundled wasm is not WebAssembly 2.0: {newer}");
     }
 }
+
+/// Every runtime that wasm-pack builds is optimised with the switches of
+/// `crates/impresspress-web/Cargo.toml`, which says why these. A manifest
+/// cannot take them from another one, so each has the list.
+#[test]
+fn every_runtime_is_optimised_with_the_same_switches() {
+    let switches = |manifest: &str| {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let text = std::fs::read_to_string(format!("{root}/{manifest}")).expect(manifest);
+        let manifest: toml::Table = text.parse().expect(manifest);
+        manifest["package"]["metadata"]["wasm-pack"]["profile"]["release"]["wasm-opt"].clone()
+    };
+    let web = switches("crates/impresspress-web/Cargo.toml");
+    for other in [
+        "crates/impresspress-browser/Cargo.toml",
+        "examples/minimal-browser/Cargo.toml",
+    ] {
+        assert_eq!(switches(other), web, "{other}");
+    }
+}

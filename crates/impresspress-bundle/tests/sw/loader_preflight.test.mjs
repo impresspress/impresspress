@@ -159,7 +159,8 @@ test('storage that goes on failing ends on the two buttons, with the data kept',
 });
 
 // To the question about modules, an answer the page does not know, or none at
-// all, does not make the browser too old.
+// all, does not make the browser too old. What counts is the name of the
+// error: the text of this refusal speaks of the module too.
 for (const [what, noAddress] of [['forbidden', 'forbids'], ['never answered', 'hangs']]) {
   test(`a question about modules that is ${what} goes on to the worker`, async () => {
     const shell = loadShell({ noAddress });

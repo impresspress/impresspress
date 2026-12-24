@@ -385,9 +385,9 @@ sentence comes a little later, on the screen that says the app couldn't start.
 `Cross-Origin-Embedder-Policy: credentialless` so the document gets
 `crossOriginIsolated`, which is what makes `SharedArrayBuffer` — and so the
 in-browser Rust compiler — available. The compiler needs a newer browser than
-the table says: Chrome or Edge 137, which brought WebAssembly's exceptions. An
-older one downloads the compiler and then stops at a `CompileError`. The
-workspace and its database live in OPFS.
+the table says: Chrome or Edge 137, which brought the current form of
+WebAssembly's exceptions (`exnref`). An older one downloads the compiler and
+then stops at a `CompileError`. The workspace and its database live in OPFS.
 
 In practice that means a **Chromium-based browser** — with WebMCP support
 for an agent to call the tools directly, or without it through the
