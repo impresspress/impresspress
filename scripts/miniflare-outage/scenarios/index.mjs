@@ -5,6 +5,7 @@
 // sends out.
 
 import budgetRehearsal from "./budget-rehearsal.mjs";
+import d1Conformance from "./d1-conformance.mjs";
 import dynamicGate from "./dynamic-gate.mjs";
 import dynamicPath from "./dynamic-path.mjs";
 import deploySmoke from "./deploy-smoke.mjs";
@@ -35,5 +36,6 @@ export default [
   healthFailed,
   healthBlockInit,
   networkLimits,
+  d1Conformance,
   deploySmoke,
 ];

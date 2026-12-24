@@ -25,6 +25,9 @@ target-cloudflare = [
     "dep:wafer-run",
     "dep:wafer-block",
     "dep:wafer-core",
+    "dep:wafer-sql-utils",
+    # The shared database suite, for the `d1-conformance` shape.
+    "impresspress-cloudflare/conformance-check",
     "dep:async-trait",
     "dep:serde_json",
     "dep:worker",
@@ -42,6 +45,8 @@ impresspress-core = { path = "../../../crates/impresspress-core", optional = tru
 wafer-run = { workspace = true, optional = true }
 wafer-block = { workspace = true, optional = true }
 wafer-core = { workspace = true, optional = true }
+# The `DROP TABLE` and `ADD COLUMN` of the `d1-conformance` shape's database.
+wafer-sql-utils = { workspace = true, optional = true }
 # `wafer_block::wafer_async_trait` expands to `async_trait`, which the caller
 # names.
 async-trait = { workspace = true, optional = true }
