@@ -18,6 +18,7 @@ import {
     storageGet,
     storageGetStream,
     storageList,
+    storageListFolders,
     storagePut,
     storagePutStreamAbort,
     storagePutStreamChunk,
@@ -30,6 +31,11 @@ beforeEach(installMemoryOpfs);
 
 const bytes = (text) => new TextEncoder().encode(text);
 const put = (folder, key, text) => storagePut(folder, key, bytes(text), 'text/plain');
+const upload = async (folder, key, text) => {
+    const id = await storagePutStreamStart(folder, key);
+    await storagePutStreamChunk(id, bytes(text));
+    await storagePutStreamFinish(id, 'text/plain');
+};
 const read = async (folder, key) => new TextDecoder().decode((await storageGet(folder, key)).data);
 /** What a listing shows: the size of every object, by its key. */
 const listed = async (folder, bridge = { storageList }) => {
@@ -89,15 +95,16 @@ for (const [what, ask, answer] of ASKING) {
     });
 }
 
-test('a read that came before a write finds the version it came for', async () => {
+test('reads that came before a write find the version they came for', async () => {
     await put('site', 'a', 'old');
     const goOn = hold('read', 'a');
-    const asked = read('site', 'a');
+    const slow = read('site', 'a');
     await settled();
+    const quick = read('site', 'a');
     const written = put('site', 'a', 'new');
     await settled();
     goOn();
-    assert.equal(await asked, 'old');
+    assert.deepEqual(await Promise.all([slow, quick]), ['old', 'old']);
     await written;
     assert.equal(await read('site', 'a'), 'new');
 });
@@ -138,6 +145,7 @@ test('reads of one file run side by side', async () => {
     const first = read('site', 'a');
     await settled();
     assert.equal(await read('site', 'a'), 'a');
+    assert.equal((await storageGetStream('site', 'a')).meta.size, 1);
     goOn();
     assert.equal(await first, 'a');
 });
@@ -149,6 +157,7 @@ test('different files are written and read side by side', async () => {
     await settled();
     assert.equal(await read('site', 'b'), 'old');
     await put('site', 'b', 'new');
+    await upload('site', 'c', 'c');
     goOn();
     await written;
 });
@@ -196,6 +205,18 @@ test('an upload that ends after an object was stored under its new name is an ov
     assert.equal(await read('site', 'a'), 'uploaded');
 });
 
+test('an upload that breaks off leaves an object that was stored while it started', async () => {
+    const goOn = hold('remove', 'a.__meta__');
+    const started = storagePutStreamStart('site', 'a');
+    await settled();
+    const written = put('site', 'a', 'stored');
+    await settled();
+    goOn();
+    await written;
+    await storagePutStreamAbort(await started);
+    assert.equal(await read('site', 'a'), 'stored');
+});
+
 test('an upload that breaks off leaves nothing of a removal that was cut short', async () => {
     await put('site', 'a', 'old');
     const first = await restart();
@@ -224,30 +245,46 @@ test('a download that nobody reads holds nobody up', async () => {
 
 // ─── Removals ────────────────────────────────────────────────────────────────
 
-test('a file written into a folder that a removal would empty is there', async () => {
-    await put('site', 'blog/old', 'old');
-    const goOn = hold('open', 'new');
-    const written = put('site', 'blog/new', 'new');
-    await settled();
-    const removed = storageDelete('site', 'blog/old');
-    await settled();
-    goOn();
-    await Promise.all([written, removed]);
-    assert.equal(await read('site', 'blog/new'), 'new');
-    assert.deepEqual(await listed('site'), { 'blog/new': 3 });
-});
+for (const [stored, store] of [['written', put], ['uploaded', upload]]) {
+    test(`a file ${stored} into a folder that a removal would empty is there`, async () => {
+        await put('site', 'blog/old', 'old');
+        const goOn = hold('open', 'new');
+        const written = store('site', 'blog/new', 'new');
+        await settled();
+        const removed = storageDelete('site', 'blog/old');
+        await settled();
+        goOn();
+        await Promise.all([written, removed]);
+        assert.equal(await read('site', 'blog/new'), 'new');
+        assert.deepEqual(await listed('site'), { 'blog/new': 3 });
+    });
 
-test('a folder is removed after what was being written into it', async () => {
-    await put('site', 'a', 'a');
-    const goOn = hold('commit', 'b');
-    const written = put('site', 'b', 'b');
-    await settled();
-    const removed = storageDeleteFolder('site');
-    await settled();
-    goOn();
-    await Promise.all([written, removed]);
-    await assert.rejects(listed('site'), { name: 'NotFoundError' });
-});
+    test(`a folder is removed after what was being ${stored} into it`, async () => {
+        await put('site', 'a', 'a');
+        const goOn = hold('commit', 'b');
+        const written = store('site', 'b', 'b');
+        await settled();
+        const removed = storageDeleteFolder('site');
+        await settled();
+        goOn();
+        await Promise.all([written, removed]);
+        await assert.rejects(listed('site'), { name: 'NotFoundError' });
+    });
+}
+
+for (const [what, open] of [['a read', storageGet], ['the start of a download', storageGetStream]]) {
+    test(`${what} that came before the removal of its file finds the file and its type`, async () => {
+        await put('site', 'a', 'a');
+        const goOn = hold('read', 'a.__meta__');
+        const asked = open('site', 'a');
+        await settled();
+        const removed = storageDelete('site', 'a');
+        await settled();
+        goOn();
+        assert.deepEqual((await asked).meta, { content_type: 'text/plain', size: 1 });
+        await removed;
+    });
+}
 
 test('a file written after its folder is removed is there', async () => {
     await put('site', 'a', 'old');
@@ -273,6 +310,19 @@ test('a listing that came before a removal finds everything that was there', asy
     assert.deepEqual(await asked, { a: 1, 'blog/b': 1 });
     await removed;
     assert.deepEqual(await listed('site'), { a: 1 });
+});
+
+test('the list of the folders names none that is being removed', async () => {
+    await put('site', 'a', 'a');
+    await put('elsewhere', 'b', 'b');
+    const goOn = hold('remove', 'site');
+    const removed = storageDeleteFolder('site');
+    await settled();
+    const asked = storageListFolders();
+    await settled();
+    goOn();
+    assert.deepEqual(await asked, ['elsewhere']);
+    await removed;
 });
 
 test('a folder made after its parent is removed is there', async () => {

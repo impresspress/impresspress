@@ -516,11 +516,11 @@ impl StorageService for BrowserStorageService {
     /// avoid, and worse here than on a server because the buffer shares one
     /// linear memory with the runtime.
     ///
-    /// While the OPFS writable is open the file cannot be removed, so every
-    /// path out of a started write ends in a `finish` or an abort. A body that
-    /// fails part-way (an `Err` item) is one of those paths: it is aborted and
-    /// answered [`StorageError::Body`], never finished as the prefix that
-    /// arrived.
+    /// In Chromium and Firefox the file cannot be removed while the OPFS
+    /// writable is open, so every path out of a started write ends in a
+    /// `finish` or an abort. A body that fails part-way (an `Err` item) is one
+    /// of those paths: it is aborted and answered [`StorageError::Body`], never
+    /// finished as the prefix that arrived.
     ///
     /// What an interrupted upload leaves behind, precisely — OPFS has no
     /// multi-file transaction, so this is a statement about two files, not one:

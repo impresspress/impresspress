@@ -92,8 +92,8 @@ extern "C" {
     /// three calls below take. Until [`storage_put_stream_finish`] an object
     /// that was there is read as it was, and a new one as an empty file.
     ///
-    /// While the writer is open the file cannot be removed, so every path out
-    /// of a started write must reach `finish` or
+    /// In Chromium and Firefox the file cannot be removed while the writer is
+    /// open, so every path out of a started write must reach `finish` or
     /// [`storage_put_stream_abort`].
     #[wasm_bindgen(catch, js_name = storagePutStreamStart)]
     pub async fn storage_put_stream_start(folder: &str, key: &str) -> Result<JsValue, JsValue>;

@@ -4,11 +4,12 @@
 // real `stream()`.
 //
 // It is as strict as Chromium: no read of a file whose write is just being
-// committed, no removal of a file or a folder that is being written to, no
-// write into a folder that is gone. While `x` is written, `x.crswap` stands
-// beside it, or `x.1.crswap` when that name is taken, and it stays when the
-// browser ends in the middle of the write. And it fails where OPFS fails:
-// `close()` is what commits a write, so it is where a quota error surfaces.
+// committed, or that was written or removed since it was opened, no removal of a
+// file or a folder that is being written to, no write into a folder that is
+// gone. While `x` is written, `x.crswap` stands beside it, or `x.1.crswap` when
+// that name is taken, and it stays when the browser ends in the middle of the
+// write. And it fails where OPFS fails: `close()` is what commits a write, so it
+// is where a quota error surfaces.
 
 /** File names whose `close()` rejects, as a quota failure would. */
 export let failCloseOn = new Set();
@@ -122,9 +123,11 @@ function makeFile(name, beside) {
             const opened = bytes;
             file.arrayBuffer = async () => {
                 await pass('read', name);
+                if (gone) throw notFound(name);
                 if (bytes !== opened) throw failure('NotReadableError', `changed since it was opened: ${name}`);
                 return arrayBuffer();
             };
+            file.text = async () => new TextDecoder().decode(await file.arrayBuffer());
             return file;
         },
         async createWritable() {

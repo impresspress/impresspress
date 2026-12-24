@@ -124,14 +124,14 @@ test('a close that fails aborts the writable and leaves a new key unwritten', as
         name: 'QuotaExceededError',
     });
 
-    // The lock is the point: `close()` is the one step that can fail while the
-    // exclusive writable is still open, so dropping the bookkeeping entry
-    // before it resolves left the caller's abort with nothing to find and the
-    // file locked for the life of the Service Worker.
+    // `close()` is the one step that can fail while the writer is still open,
+    // so dropping the bookkeeping entry before it resolves left the caller's
+    // abort with nothing to find and the writer open for the life of the
+    // Service Worker.
     assert.deepEqual(
         abortedFiles,
         ['quota.bin'],
-        'the writable was never aborted, so its exclusive lock is still held',
+        'the writer was never aborted, so it is still open',
     );
     assert.deepEqual(await listKeys('docs'), []);
     await assert.rejects(() => storageGet('docs', 'quota.bin'), { name: 'NotFoundError' });

@@ -374,6 +374,10 @@ async function getKeyParent(folderHandle, dirs, create) {
 //   empties along (`pruneEmptyDirs`), and another file may be on its way into
 //   one of them.
 //
+// Every function that touches `storage/` goes through `reading`, `writing` or
+// `removing`. One that is about no single file shares the turn of the whole
+// storage, as `storageList` does.
+//
 // Nobody outside this browser can hold a turn. An upload takes one to open its
 // file and one to commit or discard it, and none while its body arrives. A
 // download takes one to open the file, and none while its body is read.
@@ -727,7 +731,11 @@ async function deleteFolder(name) {
  * @returns {string[]} A plain JS array of folder name strings — NOT a JSON
  *   string.
  */
-export async function storageListFolders() {
+export function storageListFolders() {
+    return inTurn(WHOLE_STORAGE, true, listFolders);
+}
+
+async function listFolders() {
     const storageRoot = await getStorageRoot();
     const folders = [];
     for await (const [name, handle] of storageRoot.entries()) {
