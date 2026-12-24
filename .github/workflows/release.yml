@@ -8,7 +8,9 @@ name: Release
 # `gh release create`, so the version guard, the wasm build and all five
 # cross-compile targets can be exercised on a branch before a tag is ever
 # pushed. Those dry runs are the only runs this workflow has.
-# See `RELEASE.md`.
+#
+# A run on a tag ends with a DRAFT, which has no public page. Publishing it is
+# a step by hand. See `RELEASE.md`.
 
 on:
   push:
@@ -21,10 +23,10 @@ on:
   # real.
   #
   # Dispatching a BRANCH is the pre-flight; dispatching a TAG with
-  # `dry_run: false` is the way to re-run a release whose publish step failed
-  # after the artifacts were built. The `verify-tag` job below refuses the
-  # second shape on a non-tag ref, because `gh release create --verify-tag`
-  # cannot work without one.
+  # `dry_run: false` builds that tag again, for a release whose own run can no
+  # longer be re-run. The `verify-tag` job below refuses the second shape on a
+  # non-tag ref, because `gh release create --verify-tag` cannot work without
+  # one.
   #
   # This trigger was dispatchable from the branch that added it, before that
   # branch merged: `release.yml` already existed on the default branch, so the
@@ -45,14 +47,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Nothing checks the tag against the manifest today, and the two have already
-  # drifted in the documentation: the workspace is `version = "0.1.0"` while
-  # `RELEASE.md`'s worked example tags `v0.2.0`. A mismatch would publish a
-  # Release named for one version containing binaries that report another, with
-  # no gate. This job is that gate, and it runs before anything is built so a
-  # mistyped tag costs seconds rather than a full five-target matrix.
+  # What a person can get wrong before a release, checked before anything is
+  # built, so that it costs seconds rather than a full five-target matrix. A tag
+  # that is not the workspace version would name a release after one version and
+  # put programs in it that report another. A release without its notes would
+  # have nothing to say to whoever opens its page.
   verify-tag:
-    name: Tag matches Cargo.toml version
+    name: Tag matches Cargo.toml, notes are written
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -77,6 +78,7 @@ jobs:
           echo "Cargo.toml workspace version: $VERSION"
           echo "Expected tag:                 v$VERSION"
           echo "expected tag: \`v$VERSION\` (Cargo.toml \`[workspace.package] version = \"$VERSION\"\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "TAG=v$VERSION" >> "$GITHUB_ENV"
 
           if [ "$REF_TYPE" = "tag" ]; then
             echo "Tag being released:           $REF_NAME"
@@ -93,6 +95,15 @@ jobs:
             fi
             echo "Dry run: push \`v$VERSION\` when this workflow is green."
           fi
+
+      - name: Find the release notes
+        run: |
+          NOTES="docs/releases/$TAG.md"
+          if ! grep -qs '[^[:space:]]' "$NOTES"; then
+            echo "::error::$NOTES is missing or empty. It is the text of the release page: write it and merge it before you tag."
+            exit 1
+          fi
+          echo "Release notes: $NOTES"
 
   # The wasm the release binaries embed. `crates/impresspress/build.rs`
   # `include_bytes!`s `crates/impresspress-web/pkg/impresspress_web_bg.wasm`
@@ -199,7 +210,7 @@ jobs:
   # all five targets and their packaging — runs identically either way, which
   # is what makes the dry run worth anything.
   publish:
-    name: Publish Release
+    name: Make the draft release
     needs: build
     # `inputs` exists only for `workflow_dispatch`, so on a tag push
     # `inputs.dry_run` is null and `null != true` is already true. The explicit
@@ -211,24 +222,40 @@ jobs:
     permissions:
       contents: write
     steps:
+      # The release notes, as they are in the tagged commit.
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
 
+      # `--draft`: nobody but the maintainers sees the release until one of
+      # them has looked at it and publishes it (`RELEASE.md`, "After Release").
+      # With it, `gh release create` neither looks for a release of the same
+      # tag nor removes its own draft when an upload fails, so a second run
+      # would leave two drafts, and `gh release edit` publishes the first one
+      # it finds. So the step looks first.
+      #
       # `--verify-tag`: refuse to create a release for a tag that does not
       # exist in the repository. Without it `gh release create` happily CREATES
       # the tag from whatever the default branch happens to point at, so a
       # deleted or mistyped tag would silently produce a release built from one
       # commit and tagged at another.
-      - name: Create release
+      - name: Create the draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME}"
+          if gh release view "$VERSION" --repo "$REPO"; then
+            echo "::error::$VERSION has a release or a draft already. If it is a draft from an earlier run, delete it with \`gh release delete $VERSION\` and re-run this job."
+            exit 1
+          fi
           FILES=$(find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \))
           gh release create "$VERSION" $FILES \
-            --repo ${{ github.repository }} \
+            --repo "$REPO" \
             --title "$VERSION" \
             --verify-tag \
-            --generate-notes
+            --draft \
+            --notes-file "docs/releases/$VERSION.md"
