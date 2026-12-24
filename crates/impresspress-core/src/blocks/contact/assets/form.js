@@ -1,0 +1,172 @@
+// The contact form of a page that holds these two lines, which stay as they are:
+//
+//   <impresspress-contact-form><a href="/b/contact/form">Send us a message</a></impresspress-contact-form>
+//   <script src="/b/contact/form.js" defer></script>
+//
+// The form is drawn in an open shadow root, so nothing of the page reaches
+// into it but the font and the text colour. A page that wants another look
+// styles the parts: form, label, field, button, status. Where this script
+// does not run, the link leads to a page with the same form.
+(() => {
+  'use strict';
+
+  const NAME = 'impresspress-contact-form';
+  // A page may hold the script twice; a name can be defined once.
+  if (customElements.get(NAME)) return;
+
+  const SEND = 'Send message';
+  const SENT = 'Thank you. Your message was sent.';
+  const SENT_ON_DRAFT =
+    'This site is a draft, so the message stayed in this browser. Open Messages in the bar at the top to read it.';
+  const NOT_SENT = 'Your message was not sent. Please check your connection and try again.';
+  const ENOUGH = 'That is enough messages for now. Please try again in an hour.';
+  const TOO_LONG = 'Your message is too long. Please keep it under 4,000 characters.';
+
+  // The text takes the colours of the page, so the lines and the ground do too.
+  const CSS = `
+    :host { display: block; }
+    :host([hidden]) { display: none; }
+    form { display: grid; gap: 1em; max-width: 36em; text-align: start; }
+    .field { display: grid; gap: 0.3em; }
+    input, textarea, button {
+      box-sizing: border-box;
+      padding: 0.6em 0.75em;
+      border: 1px solid currentColor;
+      border-radius: 0.4em;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      font-size: max(1em, 16px); /* a phone zooms into a field with smaller text */
+    }
+    input, textarea { width: 100%; }
+    textarea { min-height: 9em; resize: vertical; }
+    button { justify-self: start; padding-inline: 1.5em; cursor: pointer; }
+    button[aria-disabled] { opacity: 0.6; cursor: default; }
+    :focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+    [aria-invalid] { box-shadow: inset 0 0 0 2px currentColor; }
+    p { margin: 0; }
+  `;
+
+  const make = (tag, attributes, ...children) => {
+    const element = document.createElement(tag);
+    for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
+    element.append(...children);
+    return element;
+  };
+
+  // A label and its field.
+  const labelled = (text, field) =>
+    make('div', { class: 'field' }, make('label', { part: 'label', for: field.id }, text), field);
+
+  // What to say about a field the server refused.
+  const complaint = {
+    name: () => 'Please fill in your name.',
+    email: () => 'Please fill in a valid e-mail address.',
+    message: (typed) => (typed.trim() ? TOO_LONG : 'Please write a message.'),
+  };
+
+  // Post what was typed. Resolves to whether it was taken, what to say, and
+  // the names of the fields that is about.
+  const post = async (typed) => {
+    try {
+      const answer = await fetch('/b/contact/api/messages', {
+        method: 'POST',
+        headers: { Accept: 'application/json' },
+        body: new URLSearchParams(typed),
+      });
+      if (answer.status === 201) return { taken: true, say: SENT, wrong: [] };
+      if (answer.status === 429) return { say: ENOUGH, wrong: [] };
+      if (answer.status === 413) return { say: TOO_LONG, wrong: ['message'] };
+      if (answer.status === 400) {
+        const { fields: wrong } = await answer.json();
+        const say = wrong.map((name) => complaint[name](typed[name])).join(' ');
+        if (say) return { say, wrong };
+      }
+    } catch {
+      // No connection, or an answer that is not the form's.
+    }
+    return { say: NOT_SENT, wrong: [] };
+  };
+
+  class ContactForm extends HTMLElement {
+    constructor() {
+      super();
+      const makeField = (tag, name, attributes) =>
+        make(tag, { part: 'field', id: name, name, 'aria-required': 'true', ...attributes });
+      const fields = {
+        name: makeField('input', 'name', { type: 'text', autocomplete: 'name' }),
+        email: makeField('input', 'email', { type: 'email', autocomplete: 'email' }),
+        message: makeField('textarea', 'message', { rows: '6' }),
+      };
+
+      // Nobody sees this field, so only a program fills it in. It is out of
+      // sight by its own style, which holds whatever becomes of the sheet.
+      const website = make('input', {
+        id: 'website',
+        name: 'website',
+        type: 'text',
+        tabindex: '-1',
+        autocomplete: 'off',
+      });
+      const unseen = make('div', { 'aria-hidden': 'true' }, make('label', { for: 'website' }, 'Website'), website);
+      Object.assign(unseen.style, {
+        position: 'absolute',
+        width: '1px',
+        height: '1px',
+        overflow: 'hidden',
+        clipPath: 'inset(50%)',
+      });
+
+      const button = make('button', { part: 'button', type: 'submit' }, SEND);
+      const status = make('p', { part: 'status', id: 'status', role: 'status' });
+      // `novalidate`: what is wrong is said once, by the server's rules.
+      const form = make(
+        'form',
+        { part: 'form', novalidate: '' },
+        unseen,
+        labelled('Your name', fields.name),
+        labelled('Your e-mail address', fields.email),
+        labelled('Your message', fields.message),
+        button,
+        status,
+      );
+
+      let sending = false;
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        if (sending) return;
+        sending = true;
+        button.textContent = 'Sending…';
+        button.setAttribute('aria-disabled', 'true');
+        status.textContent = '';
+        for (const field of Object.values(fields)) {
+          field.removeAttribute('aria-invalid');
+          field.removeAttribute('aria-describedby');
+        }
+
+        const { taken, say, wrong } = await post({
+          name: fields.name.value,
+          email: fields.email.value,
+          message: fields.message.value,
+          website: website.value,
+        });
+
+        if (taken) form.reset();
+        const draft = document.documentElement.hasAttribute('data-impresspress-draft');
+        status.textContent = taken && draft ? `${say} ${SENT_ON_DRAFT}` : say;
+        status.scrollIntoView({ block: 'nearest' });
+        for (const name of wrong) {
+          fields[name].setAttribute('aria-invalid', 'true');
+          fields[name].setAttribute('aria-describedby', 'status');
+        }
+        button.textContent = SEND;
+        button.removeAttribute('aria-disabled');
+        sending = false;
+      });
+
+      this.attachShadow({ mode: 'open' }).append(make('style', {}, CSS), form);
+    }
+  }
+
+  customElements.define(NAME, ContactForm);
+})();

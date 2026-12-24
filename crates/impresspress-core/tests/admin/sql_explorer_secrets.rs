@@ -484,6 +484,12 @@ const CLEARED_COLUMNS: &[(&str, &str, &str)] = &[
         "digest of the seed defaults already applied",
     ),
     (
+        "impresspress__contact__messages",
+        "content_hash",
+        "digest of a visitor's message, whose text is in the same row, to find \
+         the same one sent again",
+    ),
+    (
         "impresspress__products__checkout_presets",
         "configuration_hash",
         "digest of a saved checkout configuration",

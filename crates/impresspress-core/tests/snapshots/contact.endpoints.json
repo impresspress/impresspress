@@ -1,0 +1,7 @@
+[
+  "GET /b/contact/api/messages admin",
+  "GET /b/contact/form public",
+  "GET /b/contact/form.js public",
+  "GET /b/contact/sent public",
+  "POST /b/contact/api/messages public"
+]

@@ -19,6 +19,31 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Contact form: a new block and table
+
+**What changes.** Every site has a contact form under `/b/contact/`, and a table
+for its messages, `impresspress__contact__messages`. Two lines of HTML show the
+form on any page of the site:
+
+```html
+<impresspress-contact-form><a href="/b/contact/form">Send us a message</a></impresspress-contact-form>
+<script src="/b/contact/form.js" defer></script>
+```
+
+It asks for a name, an e-mail address and a message. Without JavaScript the link
+leads to a page with the same form. A visitor can send 3 messages an hour, and a
+site takes 100. An administrator reads them, newest first, at
+`GET /b/contact/api/messages`. A message stays until somebody deletes its row.
+
+**Why.** A site takes messages without a service elsewhere and without a setting
+of its own.
+
+**Who has to act.** Whoever does not want the form, or has a route of their own
+under `/b/contact/`, which the new block now answers.
+
+**What to do.** Switch the block `impresspress/contact` off to do without the
+form. Move a route of your own to another path.
+
 ### Native: a server that cannot open its port ends with the reason; wafer-run #507
 
 **What changes.** A native server opens its port as the last step of its start.

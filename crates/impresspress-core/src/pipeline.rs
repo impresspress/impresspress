@@ -126,15 +126,7 @@ fn published_access<'a, B: Borrow<BlockInfo>>(
 /// [`refuse_oversized_body`] is what callers want: this builds the answer,
 /// that one also records it.
 pub fn payload_too_large_error() -> OutputStream {
-    let mut error = WaferError::new(
-        ErrorCode::ResourceExhausted,
-        crate::streaming::request_too_large_message(),
-    );
-    error.meta.push(MetaEntry {
-        key: wafer_run::META_RESP_STATUS.to_string(),
-        value: "413".to_string(),
-    });
-    OutputStream::error(error)
+    crate::http::err_payload_too_large(&crate::streaming::request_too_large_message())
 }
 
 /// Refuse a request whose body the transport would not carry: the 413 from

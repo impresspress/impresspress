@@ -100,6 +100,7 @@ async fn every_block_applies_fresh_atomically() {
 const BLOCK_FEATURES: &[(&str, Option<&str>)] = &[
     ("impresspress/admin", None),
     ("wafer-run/auth", None),
+    ("impresspress/contact", Some("block-contact")),
     ("impresspress/dev", Some("site-runtime")),
     ("impresspress/files", Some("block-files")),
     ("impresspress/legalpages", Some("block-legalpages")),

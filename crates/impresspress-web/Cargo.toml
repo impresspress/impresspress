@@ -150,6 +150,9 @@ impresspress-core = { path = "../impresspress-core", default-features = false, f
     # `db::*` client only — no native HTTP client, no crypto beyond what's
     # already pulled in — so it is wasm32-clean with nothing extra to wire.
     "block-signal",
+    # `block-contact`: the contact form (`impresspress/contact`). Typed `db::*`
+    # client only, nothing extra to wire.
+    "block-contact",
 ] }
 
 # Config service (needed for EnvConfigService::new() and ConfigService::set())
