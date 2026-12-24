@@ -196,10 +196,7 @@ mod tests {
                 assert_eq!(error.code, ErrorCode::DataLoss);
                 assert_eq!(
                     error.message,
-                    format!(
-                        "what is stored for {sha} is not that content ({} bytes)",
-                        damaged.len()
-                    )
+                    format!("what is stored for {sha} is not that content")
                 );
             }
         }

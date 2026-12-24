@@ -21,6 +21,7 @@ use impresspress_core::{
         activation::{self, ActivationIntent},
         artifacts, blobs,
         control::{DynamicBlockSpec, DynamicRoute, RouteAccessKind},
+        gc,
         generation::{self, GenerationManifest},
         lost_list::{self, Found, Relisted},
         repo::{
@@ -30,7 +31,7 @@ use impresspress_core::{
         },
         seed::{self, SandboxSeed, SeedFetch, SeedManifest},
         test_support::{dev_post, dev_status, seed_file, FakeControl, MapFetch},
-        workspace,
+        workspace, Offer,
     },
     test_support::{output_http_json, output_http_status, FailingServiceOpContext, TestContext},
 };
@@ -171,6 +172,9 @@ fn relisted(files: usize) -> Relisted {
         stored_again: 0,
         lost: Vec::new(),
         blocks: Vec::new(),
+        lost_blocks: Vec::new(),
+        recovered: 0,
+        unreadable: 0,
     }
 }
 
@@ -299,6 +303,41 @@ async fn a_start_with_a_list_only_reads_it() {
         );
         assert_eq!(ctx.storage_ops().len(), ops);
     }
+}
+
+/// A later version may write more into a list than this one knows. Nothing is
+/// wrong with such a list: this version cannot use it, and leaves everything
+/// as it is.
+#[tokio::test]
+async fn a_list_of_a_later_version_is_kept() {
+    let ctx = built().await;
+    let list = ctx
+        .storage_get("impresspress/dev", workspace::FOLDER, workspace::KEY)
+        .await
+        .expect("a list is stored");
+    let mut list: Value = serde_json::from_slice(&list).expect("JSON");
+    list["files"]["site/index.html"]["later"] = json!(true);
+    let list = serde_json::to_vec(&list).expect("JSON");
+    replace(
+        &ctx,
+        "impresspress/dev",
+        workspace::FOLDER,
+        workspace::KEY,
+        &list,
+    )
+    .await;
+    workspace::load(&ctx)
+        .await
+        .expect_err("this version cannot use it");
+
+    let stored = everything_stored(&ctx).await;
+    let found = lost_list::on_boot(&ctx, &ctx.dev_shared(), &no_seed()).await;
+    assert_eq!(found.expect("look"), Found::List);
+    gc::collect(&ctx, &ctx.dev_shared())
+        .await
+        .expect_err("nothing is collected without a list");
+    ctx.drain_deferred().await;
+    assert_eq!(everything_stored(&ctx).await, stored);
 }
 
 // ---------------------------------------------------------------------------
@@ -499,9 +538,10 @@ async fn a_block_runs_on_without_its_sources() {
     };
     assert_eq!(relisted.blocks, ["site/hello"]);
     assert!(
-        relisted
-            .to_string()
-            .ends_with("; these blocks run on, but their sources are lost: site/hello"),
+        relisted.to_string().ends_with(
+            "; these blocks run on, but their sources are not under their names any more: \
+                 site/hello"
+        ),
         "{relisted}"
     );
     let running = activation::converge_on_boot(&ctx, &shared)
@@ -515,10 +555,130 @@ async fn a_block_runs_on_without_its_sources() {
     publish(&ctx, "site/index.html", ABOUT, Some(PAGE)).await;
 }
 
+/// A block whose artifact is lost as well does not run on. That stops no start
+/// where somebody has worked, and the log names the block as lost.
+#[tokio::test]
+async fn a_block_without_its_artifact_is_named_as_lost() {
+    let ctx = TestContext::with_dev(FakeControl::new()).await;
+    let blocks = vec![hello(&ctx).await];
+    let artifact = artifacts::key_for(&blocks[0].artifact_sha256);
+    // On a site with files, and on one that is the block alone.
+    for files in [0, 1] {
+        if files > 0 {
+            publish(&ctx, "site/index.html", PAGE, None).await;
+        }
+        activation::request(
+            &ctx,
+            &ctx.dev_shared(),
+            GenerationCause::BlockCompile,
+            ActivationIntent::BlockSet {
+                site: None,
+                blocks: blocks.clone(),
+            },
+            activation::Maintenance::Inline,
+        )
+        .await
+        .expect("the block activates");
+        replace(
+            &ctx,
+            "impresspress/dev",
+            workspace::FOLDER,
+            workspace::KEY,
+            b"something else",
+        )
+        .await;
+        replace(
+            &ctx,
+            "impresspress/dev",
+            artifacts::FOLDER,
+            &artifact,
+            b"something else",
+        )
+        .await;
+
+        let found = lost_list::on_boot(&ctx, &ctx.dev_shared(), &no_seed()).await;
+        let relisted = Relisted {
+            lost_blocks: vec!["site/hello".to_string()],
+            ..relisted(files)
+        };
+        assert!(
+            relisted
+                .to_string()
+                .ends_with("; these blocks are lost, write them again or remove them: site/hello"),
+            "{relisted}"
+        );
+        assert_eq!(
+            found.expect("look"),
+            Found::Relisted(relisted),
+            "{files} files"
+        );
+        artifacts::put(&ctx, HELLO).await.expect("compiled again");
+    }
+}
+
+/// What [`hello`]'s artifact is.
+const HELLO: &[u8] = b"\0asm\x01\0\0\0";
+
+/// What somebody wrote and never compiled is in no generation. The store has
+/// it all the same, so the new list has it, under names of its own, and it is
+/// kept for as long as the person wants it.
+#[tokio::test]
+async fn sources_that_only_the_list_named_are_listed_again() {
+    const SOURCES: [&str; 2] = ["[package]\n", "// a guest\n"];
+    let ctx = TestContext::with_dev(FakeControl::new()).await;
+    publish(&ctx, "site/index.html", PAGE, None).await;
+    for (path, content) in ["Cargo.toml", "src/lib.rs"].into_iter().zip(SOURCES) {
+        let path = format!("blocks/hello/{path}");
+        let request = json!({"path": path, "content": content, "expected_sha256": null});
+        post(&ctx, "/b/dev/api/files/write", request).await;
+    }
+    // One of what the store has is not what it should be.
+    blobs::put(&ctx, b"gone").await.expect("store");
+    damage_blob(&ctx, "gone").await;
+    damage_list(&ctx, NO_LISTS[0]).await;
+
+    let relisted = Relisted {
+        recovered: 2,
+        unreadable: 1,
+        ..relisted(1)
+    };
+    assert!(
+        relisted.to_string().ends_with(
+            "; of what else was stored here, such as the sources of blocks, 2 file(s) are in \
+             blocks/recovered/ now, and 1 could not be read"
+        ),
+        "{relisted}"
+    );
+    assert_eq!(start(&ctx, &no_seed()).await, Found::Relisted(relisted));
+    publish(&ctx, "site/index.html", ABOUT, Some(PAGE)).await;
+    ctx.drain_deferred().await;
+    for content in SOURCES {
+        let path = format!("{}{}.txt", lost_list::RECOVERED, &sha_of(content)[..12]);
+        assert_eq!(read(&ctx, &path).await["content"], content, "{path}");
+        let request = json!({"path": path, "expected_sha256": sha_of(content)});
+        let deleted = post(&ctx, "/b/dev/api/files/delete", request).await;
+        assert_eq!(deleted["path"], path.as_str(), "{deleted}");
+    }
+}
+
+/// Where no blocks are offered there are no sources to list, and nothing is
+/// listed that nobody there could do anything with.
+#[tokio::test]
+async fn a_sandbox_of_pages_lists_its_pages_alone() {
+    let ctx = TestContext::with_admin()
+        .await
+        .with_dev_added_offering(FakeControl::new(), Offer::Pages)
+        .await;
+    publish(&ctx, "site/index.html", PAGE, None).await;
+    blobs::put(&ctx, b"an earlier page").await.expect("store");
+    damage_list(&ctx, NO_LISTS[0]).await;
+    assert_eq!(start(&ctx, &no_seed()).await, Found::Relisted(relisted(1)));
+}
+
 /// One block, stored the way staging stores one: a build row, then the
 /// artifact.
 async fn hello(ctx: &TestContext) -> DynamicBlockSpec {
-    let bytes = b"\0asm\x01\0\0\0";
+    let bytes = HELLO;
     repo::builds::insert(
         ctx,
         &repo::builds::NewBuild {
@@ -765,6 +925,9 @@ async fn the_files_of_a_seed_are_no_site_by_themselves() {
             stored_again: 2,
             lost: vec!["site/index.html".to_string()],
             blocks: Vec::new(),
+            lost_blocks: Vec::new(),
+            recovered: 0,
+            unreadable: 0,
         })
     );
 }

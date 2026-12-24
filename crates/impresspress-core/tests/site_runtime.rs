@@ -247,6 +247,9 @@ async fn a_site_of_which_nothing_reads_back_is_put_right_from_its_seed() {
         stored_again: 1,
         lost: Vec::new(),
         blocks: Vec::new(),
+        lost_blocks: Vec::new(),
+        recovered: 0,
+        unreadable: 0,
     };
     assert_eq!(
         relisted.to_string(),
@@ -275,6 +278,27 @@ async fn a_site_of_which_nothing_reads_back_is_put_right_from_its_seed() {
         ARTIFACT
     );
     assert_eq!(look_at_the_list(&ctx, &bundle).await, Found::List);
+}
+
+/// Nor can anybody compile its block again. When the origin serves the same
+/// pages with another block by now, the site is not what it was.
+#[tokio::test]
+async fn an_exported_site_needs_its_block() {
+    let (ctx, _control) = fixture().await;
+    let (_manifest, bundle) = seed_bundle();
+    seed::on_boot(&ctx, &ctx.dev_shared(), &bundle)
+        .await
+        .expect("boot");
+    for folder in ["impresspress/dev", "impresspress/dev/artifacts"] {
+        damage(&ctx, folder, |_| true).await;
+    }
+    let (mut manifest, bundle) = seed_bundle();
+    manifest.blocks[0].spec.artifact_sha256 = blobs::sha256_hex(b"another block");
+    let newer = bundle.with(
+        seed::MANIFEST_URL,
+        &serde_json::to_vec(&manifest).expect("serialize the manifest"),
+    );
+    assert_eq!(look_at_the_list(&ctx, &newer).await, Found::Nothing);
 }
 
 /// Nobody can write a file of an exported site again, so all of them are
@@ -317,6 +341,9 @@ async fn an_exported_site_needs_all_its_files() {
             stored_again: 1,
             lost: Vec::new(),
             blocks: Vec::new(),
+            lost_blocks: Vec::new(),
+            recovered: 0,
+            unreadable: 0,
         })
     );
     assert_eq!(blobs::get(&ctx, &style).await.expect("the blob"), site[1].1);

@@ -205,7 +205,7 @@ pub async fn as_published(
                 tracing::warn!(
                     path = %file.path,
                     error = %e.message,
-                    "dev sandbox: the published copy of a file is not what it should be; it is \
+                    "dev sandbox: the published copy of a file could not be confirmed; it is \
                      published again",
                 );
                 continue;

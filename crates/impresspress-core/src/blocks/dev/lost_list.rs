@@ -20,8 +20,11 @@
 //!   ([`super::content`]).
 //! * The published folder has the files that have their content, each checked,
 //!   and none of the others: what was there under their names is not theirs.
-//! * The blocks run on. Their sources are named by the list alone, so those
-//!   are gone.
+//! * The blocks run on, where their artifact is in the store or in the seed.
+//!   Their sources had their paths in the list alone. What the store still
+//!   has of those, and of the sources of blocks that never were compiled, is
+//!   listed under paths of its own ([`RECOVERED`]), so that nobody's work is
+//!   collected.
 //!
 //! The list is saved last. A start that ends before that finds no list again,
 //! and does all of it over.
@@ -30,7 +33,8 @@
 //! is enough for that: what is left is theirs, and they can write the others
 //! again. Where none does, or where nobody has changed the site since it was
 //! imported (such as every exported one), it is only as good as the seed, and
-//! nobody would know what is missing. There all of its files are needed.
+//! nobody would know what is missing. There all of its files are needed, and
+//! all of its blocks.
 //!
 //! # When there is nothing to write it from
 //!
@@ -47,12 +51,11 @@
 
 use std::{fmt, sync::Arc};
 
-use futures::StreamExt;
 use wafer_core::clients::storage;
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
 use super::{
-    activation, artifacts, blobs, content,
+    activation, artifacts, blobs, content, gc,
     generation::{GenerationManifest, SiteManifest},
     paths, publisher,
     repo::{
@@ -67,7 +70,12 @@ use super::{
 /// The most bytes a list can have: [`paths::MAX_FILES`] entries, each with its
 /// path twice, a hash and a size. What is longer is no list, and is not read
 /// to find that out.
-const MAX_LIST_BYTES: i64 = (paths::MAX_FILES * (2 * paths::MAX_PATH_BYTES + 256)) as i64;
+const MAX_LIST_BYTES: usize = paths::MAX_FILES * (2 * paths::MAX_PATH_BYTES + 256);
+
+/// Where a list that was written again has the content that no generation
+/// names. Which block it was for, and where, nobody knows any more.
+#[cfg(feature = "block-dev")]
+pub const RECOVERED: &str = "blocks/recovered/";
 
 /// What a start found where the list is stored ([`on_boot`]).
 #[derive(Debug, PartialEq, Eq)]
@@ -92,6 +100,12 @@ pub struct Relisted {
     /// The blocks that run on without their sources. Only a workspace could
     /// have used those, so a build without one names none.
     pub blocks: Vec<String>,
+    /// The blocks that do not run any more: their artifact is nowhere either.
+    pub lost_blocks: Vec<String>,
+    /// How many files are under [`RECOVERED`].
+    pub recovered: usize,
+    /// How many more would be there, but do not read back.
+    pub unreadable: usize,
 }
 
 impl fmt::Display for Relisted {
@@ -112,8 +126,23 @@ impl fmt::Display for Relisted {
         if !self.blocks.is_empty() {
             write!(
                 f,
-                "; these blocks run on, but their sources are lost: {}",
+                "; these blocks run on, but their sources are not under their names any more: {}",
                 self.blocks.join(", ")
+            )?;
+        }
+        if !self.lost_blocks.is_empty() {
+            write!(
+                f,
+                "; these blocks are lost, write them again or remove them: {}",
+                self.lost_blocks.join(", ")
+            )?;
+        }
+        if self.recovered + self.unreadable > 0 {
+            write!(
+                f,
+                "; of what else was stored here, such as the sources of blocks, {} file(s) are \
+                 in blocks/recovered/ now, and {} could not be read",
+                self.recovered, self.unreadable
             )?;
         }
         Ok(())
@@ -153,28 +182,25 @@ pub async fn on_boot(
     if let Some(live) = &live {
         publish_what_is_readable(ctx, live).await?;
     }
-    let relisted = list_again(ctx, listed).await?;
+    let relisted = list_again(ctx, shared, listed).await?;
     // Which also counts what the store holds for the list.
     activation::maintain(ctx, shared).await;
     Ok(Found::Relisted(relisted))
 }
 
 /// Whether what is stored as the list is one. Nothing stored yet is as good:
-/// that is what a fresh instance looks like ([`workspace::load`]).
+/// that is what a fresh instance looks like ([`workspace::load`]). So is one
+/// that a later version wrote, with more in it than this one knows: nothing is
+/// wrong with it, so it is kept, and what cannot use it says so.
 async fn is_list(ctx: &dyn Context) -> Result<bool, WaferError> {
-    let mut body = match storage::get_stream(ctx, workspace::FOLDER, workspace::KEY).await {
+    let body = match storage::get_stream(ctx, workspace::FOLDER, workspace::KEY).await {
         Ok(body) => body,
         Err(e) if e.code == ErrorCode::NotFound => return Ok(true),
         Err(e) => return Err(e),
     };
-    if body.info().size > MAX_LIST_BYTES {
-        return Ok(false);
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = body.next().await {
-        bytes.extend_from_slice(&chunk?);
-    }
-    Ok(workspace::parse(&bytes).is_ok())
+    let bytes = content::at_most(MAX_LIST_BYTES, body.info().size, body).await?;
+    let list = bytes.and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    Ok(list.is_some_and(|list| list["files"].is_object()))
 }
 
 /// A generation, and what became of the content of its site.
@@ -191,13 +217,19 @@ struct Site<'a> {
     kept: bool,
     /// The others, by their workspace paths.
     lost: Vec<String>,
+    /// The blocks whose artifact is nowhere, by their names.
+    lost_blocks: Vec<String>,
 }
 
 impl Site<'_> {
     /// Whether a start can go on with this. The module docs say when it takes
-    /// all of the files.
+    /// all of the site.
     fn is_enough(&self) -> bool {
-        self.lost.is_empty() || (self.kept && !self.imported)
+        if self.imported {
+            self.lost.is_empty() && self.lost_blocks.is_empty()
+        } else {
+            self.lost.is_empty() || self.kept
+        }
     }
 }
 
@@ -215,12 +247,13 @@ async fn find_content<'a>(
         stored_again: 0,
         kept: false,
         lost: Vec::new(),
+        lost_blocks: Vec::new(),
     };
     for file in &manifest.site.files {
-        if unless_lost(blobs::get(ctx, &file.sha256).await)?.is_some() {
+        if content::unless_lost(blobs::get(ctx, &file.sha256).await)?.is_some() {
             site.kept = true;
         } else {
-            let published = unless_lost(publisher::published_copy(ctx, file).await)?;
+            let published = content::unless_lost(publisher::published_copy(ctx, file).await)?;
             site.kept |= published.is_some();
             let found = match published {
                 Some(bytes) => Some(bytes),
@@ -237,22 +270,16 @@ async fn find_content<'a>(
     }
     for block in &manifest.blocks {
         let sha = &block.artifact_sha256;
-        if unless_lost(artifacts::get(ctx, sha).await)?.is_none() {
-            if let Some(bytes) = served.artifact(sha).await? {
-                artifacts::put(ctx, &bytes).await?;
+        if content::unless_lost(artifacts::get(ctx, sha).await)?.is_none() {
+            match served.artifact(sha).await? {
+                Some(bytes) => {
+                    artifacts::put(ctx, &bytes).await?;
+                }
+                None => site.lost_blocks.push(block.name.clone()),
             }
         }
     }
     Ok(site)
-}
-
-/// What `read` found, or `None` when what is stored there is lost. A read that
-/// failed is still an error.
-fn unless_lost<T>(read: Result<T, WaferError>) -> Result<Option<T>, WaferError> {
-    match read {
-        Err(e) if content::is_lost(&e) => Ok(None),
-        read => read.map(Some),
-    }
 }
 
 /// Have in the published folder the files of the live site that have their
@@ -267,12 +294,18 @@ async fn publish_what_is_readable(ctx: &dyn Context, live: &Site<'_>) -> Result<
     Ok(())
 }
 
-/// Save a list of `site`'s files.
-async fn list_again(ctx: &dyn Context, site: &Site<'_>) -> Result<Relisted, WaferError> {
+/// Save a list of `site`'s files, and of what else somebody wrote.
+async fn list_again(
+    ctx: &dyn Context,
+    shared: &DevShared,
+    site: &Site<'_>,
+) -> Result<Relisted, WaferError> {
     let mut ws = Workspace::default();
     for file in &site.manifest.site.files {
         ws.insert(&workspace_path(file), file.sha256.clone(), file.size);
     }
+    let files = ws.files.len();
+    let unreadable = list_unnamed(ctx, shared, &mut ws).await?;
     workspace::save(ctx, &ws).await?;
     let blocks = if cfg!(feature = "block-dev") {
         site.manifest.blocks.as_slice()
@@ -280,11 +313,61 @@ async fn list_again(ctx: &dyn Context, site: &Site<'_>) -> Result<Relisted, Wafe
         &[]
     };
     Ok(Relisted {
-        files: ws.files.len(),
+        files,
+        recovered: ws.files.len() - files,
+        unreadable,
         stored_again: site.stored_again,
         lost: site.lost.clone(),
-        blocks: blocks.iter().map(|block| block.name.clone()).collect(),
+        blocks: blocks
+            .iter()
+            .map(|block| &block.name)
+            .filter(|name| !site.lost_blocks.contains(name))
+            .cloned()
+            .collect(),
+        lost_blocks: site.lost_blocks.clone(),
     })
+}
+
+/// List what the store has and no generation names, under [`RECOVERED`], and
+/// count what of it does not read back.
+///
+/// Only where blocks are offered: every save of a page is in a generation.
+#[cfg(feature = "block-dev")]
+async fn list_unnamed(
+    ctx: &dyn Context,
+    shared: &DevShared,
+    ws: &mut Workspace,
+) -> Result<usize, WaferError> {
+    let mut unreadable = 0;
+    let area = paths::WorkspaceArea::Block("recovered".to_string());
+    if shared.workspace.offer.keeps(RECOVERED, &area).is_err() {
+        return Ok(unreadable);
+    }
+    let (named, _) = gc::named_by_generations(ctx).await?;
+    for object in gc::list_all(ctx, blobs::FOLDER).await? {
+        let sha = object.key;
+        if named.contains(&sha) {
+            continue;
+        }
+        match content::unless_lost(blobs::get(ctx, &sha).await)? {
+            Some(bytes) => {
+                let path = format!("{RECOVERED}{}.txt", &sha[..12]);
+                ws.insert(&path, sha, bytes.len() as u64);
+            }
+            None => unreadable += 1,
+        }
+    }
+    Ok(unreadable)
+}
+
+/// A site without a workspace has no sources anybody could write.
+#[cfg(not(feature = "block-dev"))]
+async fn list_unnamed(
+    _ctx: &dyn Context,
+    _shared: &DevShared,
+    _ws: &mut Workspace,
+) -> Result<usize, WaferError> {
+    Ok(0)
 }
 
 /// Where the workspace has the site's `file`.

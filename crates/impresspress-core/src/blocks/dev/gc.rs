@@ -207,6 +207,28 @@ pub async fn collect_interleaved(
     interleave.after_listing().await;
 
     // 2. The roots, all read after the listings.
+    let (live_blobs, live_artifacts) = named_by_generations(ctx).await?;
+
+    // 3. The deletes. The artifact half needs no workspace lock — nothing in
+    //    `workspace.json` describes an artifact — so it is released first.
+    let mut report = GcReport::default();
+    collect_blobs(ctx, blob_objects, live_blobs, &mut report).await?;
+    drop(serialized);
+    let stale = stale_build_rows(settled, &artifact_objects);
+    collect_artifacts(ctx, artifact_objects, &live_artifacts, &mut report).await?;
+    for id in stale {
+        repo::builds::delete(ctx, &id).await?;
+        report.build_rows_dropped += 1;
+    }
+    Ok(report)
+}
+
+/// The content that the retained generations name, by its hashes: the blobs of
+/// their sites and the artifacts of their blocks. The sources of a block are in
+/// no generation, only in the workspace.
+pub(super) async fn named_by_generations(
+    ctx: &dyn Context,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), WaferError> {
     let retained = retention::retained(ctx).await?;
     let mut live_blobs = BTreeSet::new();
     let mut live_artifacts = BTreeSet::new();
@@ -252,19 +274,7 @@ pub async fn collect_interleaved(
     for build in repo::builds::list_in_flight(ctx).await? {
         live_artifacts.insert(build.artifact_sha256);
     }
-
-    // 3. The deletes. The artifact half needs no workspace lock — nothing in
-    //    `workspace.json` describes an artifact — so it is released first.
-    let mut report = GcReport::default();
-    collect_blobs(ctx, blob_objects, live_blobs, &mut report).await?;
-    drop(serialized);
-    let stale = stale_build_rows(settled, &artifact_objects);
-    collect_artifacts(ctx, artifact_objects, &live_artifacts, &mut report).await?;
-    for id in stale {
-        repo::builds::delete(ctx, &id).await?;
-        report.build_rows_dropped += 1;
-    }
-    Ok(report)
+    Ok((live_blobs, live_artifacts))
 }
 
 /// What the two stores, the workspace and the ledger hold.
@@ -454,7 +464,10 @@ async fn collect_artifacts(
 /// genuinely disagree about it: `wafer-block-local-storage` answers one, the
 /// OPFS backend in `impresspress-browser` rejects with `NotFoundError`. An
 /// empty store has nothing to collect either way.
-async fn list_all(ctx: &dyn Context, folder: &str) -> Result<Vec<ObjectInfo>, WaferError> {
+pub(super) async fn list_all(
+    ctx: &dyn Context,
+    folder: &str,
+) -> Result<Vec<ObjectInfo>, WaferError> {
     let mut objects = Vec::new();
     let mut cursor = Some(String::new());
     let mut offset = 0i64;

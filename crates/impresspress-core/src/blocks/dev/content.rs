@@ -30,10 +30,8 @@ use super::blobs::sha256_hex;
 
 /// The object at `folder`/`key`, if it is the content `sha256` names.
 ///
-/// `max_bytes` is the most such content can have. An object with more is
-/// refused by its size, before its body is read: one that went wrong while it
-/// was stored can be as large as the memory of the program that stored it,
-/// and a start that looks at a hundred of those must not read them all.
+/// `max_bytes` is the most such content can have, and no more is read
+/// ([`at_most`]).
 pub async fn read(
     ctx: &dyn Context,
     folder: &str,
@@ -65,40 +63,62 @@ pub async fn read_direct(
     check(info.size, body.body_stream_or_error(), sha256, max_bytes).await
 }
 
-/// `body`, whole, if it is the content `sha256` names. `size` is what the
-/// store says it has.
+/// `body`, whole, if it is the content `sha256` names.
 async fn check(
     size: i64,
     body: impl Stream<Item = Result<Vec<u8>, WaferError>>,
     sha256: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, WaferError> {
+    match at_most(max_bytes, size, body).await? {
+        Some(bytes) if sha256_hex(&bytes) == sha256 => Ok(bytes),
+        _ => Err(WaferError::new(
+            ErrorCode::DataLoss,
+            format!("what is stored for {sha256} is not that content"),
+        )),
+    }
+}
+
+/// `body`, whole, or `None` when it has more than `max_bytes`.
+///
+/// `size` is what the store says it has. When that is too much already,
+/// nothing is read: an object that went wrong while it was stored can be as
+/// large as the memory of the program that stored it, and a start that looks
+/// at a hundred of those must not read them all. A store that sends more than
+/// it said is stopped there.
+pub(super) async fn at_most(
+    max_bytes: usize,
+    size: i64,
+    body: impl Stream<Item = Result<Vec<u8>, WaferError>>,
+) -> Result<Option<Vec<u8>>, WaferError> {
     let size = usize::try_from(size).unwrap_or(0);
     if size > max_bytes {
-        return Err(damaged(sha256, size));
+        return Ok(None);
     }
     let mut body = std::pin::pin!(body);
     let mut bytes = Vec::with_capacity(size);
     while let Some(chunk) = body.next().await {
         bytes.extend_from_slice(&chunk?);
+        if bytes.len() > max_bytes {
+            return Ok(None);
+        }
     }
-    if sha256_hex(&bytes) != sha256 {
-        return Err(damaged(sha256, bytes.len()));
-    }
-    Ok(bytes)
-}
-
-fn damaged(sha256: &str, size: usize) -> WaferError {
-    WaferError::new(
-        ErrorCode::DataLoss,
-        format!("what is stored for {sha256} is not that content ({size} bytes)"),
-    )
+    Ok(Some(bytes))
 }
 
 /// Whether a read that failed with `error` says that the content is not there
 /// any more. When it does not, the read itself failed.
 pub fn is_lost(error: &WaferError) -> bool {
     matches!(error.code, ErrorCode::DataLoss | ErrorCode::NotFound)
+}
+
+/// What `read` found, or `None` when what is stored there is lost. A read that
+/// failed is still an error.
+pub(super) fn unless_lost<T>(read: Result<T, WaferError>) -> Result<Option<T>, WaferError> {
+    match read {
+        Err(e) if is_lost(&e) => Ok(None),
+        read => read.map(Some),
+    }
 }
 
 /// The sentence for content that [`is_lost`], `None` for any other error.
@@ -190,5 +210,21 @@ mod tests {
         assert_eq!(error.code, ErrorCode::DataLoss);
         let read = ctx.storage_bytes_read() - before;
         assert!(read < 4 * 1024 * 1024, "{read} bytes of 32 MiB were read");
+    }
+
+    /// The size is only what the store says. One that sends more is not read
+    /// to the end.
+    #[tokio::test]
+    async fn a_store_that_sends_more_than_it_said_is_stopped() {
+        let sent = std::cell::Cell::new(0);
+        let body = futures::stream::repeat_with(|| {
+            sent.set(sent.get() + 1);
+            Ok(b"hel".to_vec())
+        });
+        let error = check(5, body.take(100), &sha256_hex(CONTENT), CONTENT.len())
+            .await
+            .expect_err("too long");
+        assert_eq!(error.code, ErrorCode::DataLoss);
+        assert_eq!(sent.get(), 2, "chunks of 3 bytes were read for 5 bytes");
     }
 }

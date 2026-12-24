@@ -386,10 +386,7 @@ async fn assemble(ctx: &dyn Context, shared: &DevShared) -> Result<Assembled, Re
     // error — `super::files`' failure mode 1, and a `500` on an export that
     // asked for nothing unusual. The section is one small JSON read, which is
     // not what the "do not hold this across an export" argument is about.
-    let ws = {
-        let _serialized = shared.workspace_manifest.lock().await;
-        workspace::load(ctx).await.map_err(Refusal::Internal)?
-    };
+    let ws = listed_files(ctx, shared).await?;
 
     // --- the data snapshot -----------------------------------------------
     //
@@ -508,9 +505,10 @@ async fn assemble(ctx: &dyn Context, shared: &DevShared) -> Result<Assembled, Re
         // entries for it rather than by failing the export.
         let sources = workspace::block_sources(&ws, name);
         for source in &sources {
-            let bytes = blobs::get(ctx, &source.sha256)
-                .await
-                .map_err(|e| source_gone(name, &source.path, e))?;
+            let bytes = match blobs::get(ctx, &source.sha256).await {
+                Ok(bytes) => bytes,
+                Err(e) => return Err(source_gone(ctx, shared, name, source, e).await),
+            };
             seed_entries.push(Entry {
                 path: format!("seed/blocks/{name}/{}", source.path),
                 bytes,
@@ -1017,8 +1015,18 @@ async fn site_content(ctx: &dyn Context, file: &FileEntry) -> Result<Vec<u8>, Re
     })
 }
 
-/// A read of a block's source that came back [`ErrorCode::NotFound`] is the
-/// export losing a race, not an internal fault.
+/// The list of the workspace's files, read under the lock its writers hold.
+async fn listed_files(
+    ctx: &dyn Context,
+    shared: &DevShared,
+) -> Result<workspace::Workspace, Refusal> {
+    let _serialized = shared.workspace_manifest.lock().await;
+    workspace::load(ctx).await.map_err(Refusal::Internal)
+}
+
+/// A block's source that is not stored any more ([`ErrorCode::NotFound`]), and
+/// that the workspace does not name any more either, is the export losing a
+/// race, not an internal fault.
 ///
 /// [`assemble`] reads the manifest under `DevShared::workspace_manifest` and then reads
 /// each blob **outside** it — deliberately, because a 10 MB read under that
@@ -1040,13 +1048,27 @@ async fn site_content(ctx: &dyn Context, file: &FileEntry) -> Result<Vec<u8>, Re
 /// The site half cannot lose this race ([`site_content`]), so the archive is
 /// still a consistent snapshot of one generation whenever it is produced at
 /// all. This only names the case where it cannot be produced, so the caller
-/// is told to try again. A source that is there and damaged is no race, and
+/// is told to try again. A source that the workspace still names is no race,
+/// whether it is damaged or not there: trying again would find the same, so it
 /// is named like any other content.
-fn source_gone(block: &str, path: &str, error: WaferError) -> Refusal {
+async fn source_gone(
+    ctx: &dyn Context,
+    shared: &DevShared,
+    block: &str,
+    source: &FileEntry,
+    error: WaferError,
+) -> Refusal {
+    let path = format!("{}{block}/{}", workspace::BLOCKS_PREFIX, source.path);
     if error.code == ErrorCode::NotFound {
-        return Refusal::WorkspaceChanged;
+        let ws = match listed_files(ctx, shared).await {
+            Ok(ws) => ws,
+            Err(refusal) => return refusal,
+        };
+        let named = ws.files.get(&path);
+        if named.is_none_or(|entry| entry.sha256 != source.sha256) {
+            return Refusal::WorkspaceChanged;
+        }
     }
-    let path = format!("{}{block}/{path}", workspace::BLOCKS_PREFIX);
     content_lost(&path, LOST_REMEDY, error)
 }
 

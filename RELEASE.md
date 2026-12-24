@@ -43,7 +43,8 @@ the two differ, it stops and names the file. Somebody who used a sandbox in Safa
 with an earlier version sees one of two things on the next visit:
 
 - The site as it was, when they had not changed it and your address still serves
-  the pages it came with.
+  the pages it came with. Of the source of a block they wrote, what this browser
+  still has is in `blocks/recovered/` then, without the names of its files.
 - Otherwise a page that says "The files of this site can no longer be read in
   this browser". "Try again" there keeps everything. The reset erases what this
   browser stores for the app, and the app then starts as on a first visit: the

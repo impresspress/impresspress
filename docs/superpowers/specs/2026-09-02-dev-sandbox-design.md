@@ -1470,12 +1470,17 @@ and read together with this list.
     of them would leave no room for a write.
 
     **A start looks at `workspace.json` once**, before the runtime serves
-    anything (`blocks::dev::lost_list`). One that does not parse is written
+    anything (`blocks::dev::lost_list`). One that is none is written
     again from the live generation, or from the one that was cut off, whose
     content is looked for in the store, in the published folder, and in the
     seed this origin serves. Where somebody has worked on the site, one file
-    that reads back here is enough, and the others are named; otherwise the
-    seed has to have all of them. With less, `initialize()` rejects with an
+    that reads back here is enough, and the others are named, as is a block
+    whose artifact is lost; otherwise the seed has to have all of them. The
+    sources of blocks had their paths in the lost list alone. Where blocks are
+    offered, what the store still has and no generation names is listed under
+    `blocks/recovered/`, so that the collector keeps it. JSON with a `files`
+    object is a list also when a later version wrote more into it than this
+    one knows: it is left as it is. With less, `initialize()` rejects with an
     error named `SiteUnreadable`, the worker's stage `content`. Nothing is
     restarted or erased for that by itself. The person is told, and has
     "Try again" and the reset. A read that failed says nothing about what is

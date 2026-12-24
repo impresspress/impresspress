@@ -28,7 +28,7 @@
 //!    recomputed over the manifest the row now denotes. The active row is
 //!    rewritten only once step 2 has succeeded. Its stored types are what
 //!    tells the next boot that the folder still has to be published, so a
-//!    publish that fails (a blob gone missing, say) leaves that one row as it
+//!    publish that fails (there is no room, say) leaves that one row as it
 //!    was, and the next boot tries again. That row still reads (the key is
 //!    dropped on the way in), so the boot that follows keeps it active and
 //!    keeps its blocks. Every other row is rewritten regardless.
@@ -46,6 +46,7 @@ use wafer_core::clients::storage;
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
 use super::{
+    blobs, content,
     generation::{self, SiteManifest},
     publisher,
     repo::{self, generations},
@@ -136,12 +137,25 @@ pub async fn upgrade(ctx: &dyn Context) -> Result<Upgrade, WaferError> {
 }
 
 /// Publish `active`'s site in full, with the types its paths derive.
+///
+/// A file whose content is lost does not keep the others from theirs. Where
+/// the folder still has it, it is stored again and published like the rest.
+/// Where it is nowhere, it is passed over, as on the way back to a live site;
+/// it gets its type when somebody writes it again.
 async fn republish_without_types(
     ctx: &dyn Context,
     active: &generations::GenerationRow,
 ) -> Result<(), WaferError> {
     let site = site_without_types(active)?;
-    publisher::publish_site(ctx, None, &site).await?;
+    for file in &site.files {
+        if content::unless_lost(blobs::get(ctx, &file.sha256).await)?.is_none() {
+            let published = publisher::published_copy(ctx, file).await;
+            if let Some(bytes) = content::unless_lost(published)? {
+                blobs::put_hashed(ctx, &file.sha256, &bytes).await?;
+            }
+        }
+    }
+    publisher::republish_site(ctx, None, &site).await?;
     Ok(())
 }
 
