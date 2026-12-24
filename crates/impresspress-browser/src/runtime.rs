@@ -46,13 +46,16 @@ pub fn current_wafer() -> Option<Rc<wafer_run::Wafer>> {
 
 /// Install the first runtime. Cold initialization only — a second call is an
 /// error so an accidental double `initialize()` cannot swap runtimes silently.
-pub fn store_wafer(wafer: wafer_run::Wafer) -> Result<(), StoreError> {
+///
+/// Takes an `Rc` too, from a caller that has worked with the runtime before
+/// anything may be served from it.
+pub fn store_wafer(wafer: impl Into<Rc<wafer_run::Wafer>>) -> Result<(), StoreError> {
     RUNTIME.with(|r| {
         let mut slot = r.borrow_mut();
         if slot.is_some() {
             return Err(StoreError::AlreadyInitialized);
         }
-        *slot = Some(Rc::new(wafer));
+        *slot = Some(wafer.into());
         Ok(())
     })
 }

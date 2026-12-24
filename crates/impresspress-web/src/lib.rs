@@ -186,7 +186,13 @@ pub async fn initialize(options: JsValue) -> Result<(), JsValue> {
         },
     );
 
-    let wafer = factory.build(&[]).await?;
+    let wafer = std::rc::Rc::new(factory.build(&[]).await?);
+
+    // The one step of the sandbox that can stop a start, and so ahead of
+    // storing the runtime: a start that stops leaves none behind. Its error
+    // is an `Error` named `SiteUnreadable` (the worker's stage `content`).
+    #[cfg(feature = "browser-site-runtime")]
+    site_runtime::check_files(&wafer, &sandbox).await?;
 
     web_sys::console::log_1(&"impresspress: WAFER runtime started".into());
 

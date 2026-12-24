@@ -175,7 +175,7 @@ let poisoned = false;
 // see `runtimeStopped`.
 let poisonReason = '';
 // WHERE it failed — `STAGE_LOAD`, `STAGE_BUILD`, `STAGE_OPEN`,
-// `STAGE_MIGRATION`, `STAGE_INITIALIZE` or `STAGE_REQUEST` —
+// `STAGE_MIGRATION`, `STAGE_CONTENT`, `STAGE_INITIALIZE` or `STAGE_REQUEST` —
 // stated by the code that caught the failure and sent beside the cause on
 // every road to `loader.js` (the message, the Cache Storage entry, the 503).
 // It is what the loader's recovery decides on, so it is a field of its own:
@@ -228,6 +228,17 @@ const STAGE_OPEN = 'open';
 // the error. A migration statement that fails on the data is not this stage
 // but `STAGE_INITIALIZE`.
 const STAGE_MIGRATION = 'migration';
+// The runtime's `initialize()` read the files of the site this browser keeps,
+// a sandbox's or an exported site's, and they are not what was stored; nor is
+// there anything left to put them right from. It rejects with an `Error` named
+// `SiteUnreadable` for that, and only for that (impresspress-web's
+// `site_runtime::SITE_UNREADABLE`): a read that failed is not it. Its message
+// is a sentence for whoever opened the site, the only one among these
+// failures, and is reported as it is. A restart would read the same files
+// again, so `loader.js` makes none by itself. And no recovery erases for it:
+// whether all the other data this browser stores for the app goes with the
+// files is for the person to say.
+const STAGE_CONTENT = 'content';
 // The runtime's `initialize()` failed after the database was read: opening
 // it (bytes that are not a database), migrating it, importing the seed. The
 // one failure that can mean the stored data is not what this build can use.
@@ -235,6 +246,17 @@ const STAGE_INITIALIZE = 'initialize';
 // A started runtime died handling a request. The data was good enough to
 // start on, so this says nothing about it either.
 const STAGE_REQUEST = 'request';
+
+// The stage of a failure of `initialize()`, by the `name` of the error it
+// rejects with — which `dbInit`, the migration runner and `initialize()`
+// itself set — and never by its message. Any other error is
+// `STAGE_INITIALIZE`.
+const STAGE_OF_ERROR = new Map([
+    ['DatabaseUnreadable', STAGE_OPEN],
+    ['MigrationRefused', STAGE_MIGRATION],
+    ['OfferUnknown', STAGE_BUILD],
+    ['SiteUnreadable', STAGE_CONTENT]
+]);
 
 // Whether `loader.js`'s recovery may erase the data this browser stores for
 // the app (OPFS) — the same build-time flag `loader.js` is rendered with.
@@ -397,18 +419,9 @@ async function ensureInitialized() {
         try {
             await initialize({ exportShell: EXPORT_SHELL, bypass: BYPASS_RULES, pageEngines: PAGE_ENGINES, offer: SANDBOX_OFFER });
         } catch (e) {
-            // Decided on the error's `name`, which `dbInit`, the migration
-            // runner and `initialize()` itself set, never on its message: see
-            // `STAGE_OPEN`, `STAGE_MIGRATION` and `STAGE_BUILD`.
-            const stage =
-                e && e.name === 'DatabaseUnreadable'
-                    ? STAGE_OPEN
-                    : e && e.name === 'MigrationRefused'
-                      ? STAGE_MIGRATION
-                      : e && e.name === 'OfferUnknown'
-                        ? STAGE_BUILD
-                        : STAGE_INITIALIZE;
-            await selfDestruct(`runtime initialize() failed: ${e}`, stage, true);
+            const stage = STAGE_OF_ERROR.get(e?.name) ?? STAGE_INITIALIZE;
+            const reason = stage === STAGE_CONTENT ? e.message : `runtime initialize() failed: ${e}`;
+            await selfDestruct(reason, stage, true);
             throw e;
         }
         initialized = true;
@@ -869,6 +882,8 @@ function recoveryErases() {
  *   done it), and because the browser may have stopped this worker by then:
  *   the reload then starts a new one, which tries the runtime again and may
  *   simply work.
+ * - `STAGE_CONTENT` — the shell shows its stopped screen, which has the
+ *   person's choices on it.
  * - otherwise — the shell replaces this worker with a fresh one and comes
  *   back to the page; nothing is erased. True on any static host, since the
  *   reload never reaches the host.
@@ -878,16 +893,21 @@ async function runtimeStopped(request) {
         await leaveCauseForBootShell();
         return bootShell();
     }
-    const next = recoveryErases()
-        ? 'Reloading the page may run a recovery that erases the data this browser stores for the app.'
-        : 'Reload the page to restart it; the data this browser stores for the app is kept.';
+    let happened = `The app's runtime stopped (${poisonReason}).`;
+    let next = 'Reload the page to restart it; the data this browser stores for the app is kept.';
+    if (recoveryErases()) {
+        next = 'Reloading the page may run a recovery that erases the data this browser stores for the app.';
+    } else if (poisonStage === STAGE_CONTENT) {
+        happened = `${poisonReason}.`;
+        next = 'Reload the page to see what you can do; the data this browser stores for the app is kept.';
+    }
     // `cause`, `stage`, `id` and `runtime` are the fields the runtime's
     // shape does not have: the bare reason, where it failed, which death
     // this is and which version died (`reportedRuntime`), for `loader.js`, whose boot probe is a request like any other and
     // which words the sentence around them itself.
     const body = {
         error: 'Unavailable',
-        message: `The app's runtime stopped (${poisonReason}). ${next}`,
+        message: `${happened} ${next}`,
         code: 'runtime_stopped',
         cause: poisonReason,
         stage: poisonStage,
