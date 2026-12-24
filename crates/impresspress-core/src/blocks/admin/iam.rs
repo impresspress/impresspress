@@ -377,7 +377,14 @@ pub(super) async fn handle_list_permissions(ctx: &dyn Context) -> OutputStream {
     )
     .await
     {
-        Ok(records) => {
+        Ok(mut records) => {
+            // The column has the list as its JSON text.
+            for record in &mut records {
+                let actions = record.string_list_field("actions");
+                record
+                    .data
+                    .insert("actions".to_string(), serde_json::json!(actions));
+            }
             let total_count = records.len() as i64;
             ok_json(&db::RecordList {
                 records,
@@ -2315,6 +2322,32 @@ mod tests {
             rows[0].str_field("user_id"),
             "admin_1",
             "attributed to the admin the route authenticated"
+        );
+    }
+
+    /// `actions` is the list that was sent, in the answer to the create and in
+    /// the list of permissions.
+    #[tokio::test]
+    async fn a_permissions_actions_read_back_as_they_were_sent() {
+        let ctx = TestContext::with_admin()
+            .await
+            .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
+        let path = "/b/admin/api/iam/permissions";
+        let sent = serde_json::json!(["read", "write"]);
+        let body = serde_json::json!({"name": "posts.edit", "resource": "posts", "actions": sent});
+        let created = permissions_api(&ctx, "create", path, &body.to_string()).await;
+        let created = output_json(created).await;
+        let listed = output_json(permissions_api(&ctx, "retrieve", path, "").await).await;
+        let listed = listed["records"]
+            .as_array()
+            .expect("records array")
+            .iter()
+            .find(|row| row["id"] == created["id"])
+            .expect("the permission is listed");
+        assert_eq!(
+            [&created, listed].map(|row| &row["data"]["actions"]),
+            [&sent, &sent],
+            "create, list"
         );
     }
 

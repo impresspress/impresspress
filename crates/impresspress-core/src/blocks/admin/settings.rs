@@ -74,7 +74,7 @@ pub(super) async fn handle_list(ctx: &dyn Context) -> OutputStream {
                     row.key.clone(),
                     AdminSettingView {
                         key: row.key.clone(),
-                        value: masked_for_reading(&row.key, flag, &row.value).into(),
+                        value: masked_for_reading(&row.key, flag, &row.value).to_string(),
                         sensitive: ops::is_sensitive_key(&row.key, flag),
                     },
                 );

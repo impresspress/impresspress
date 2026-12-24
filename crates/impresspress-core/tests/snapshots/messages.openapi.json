@@ -67,17 +67,57 @@
             "content": {
               "application/json": {
                 "schema": {
+                  "description": "One page of contexts or of entries: its `records`, its `page` and\n`page_size`, and `total_count` across all pages.",
                   "properties": {
+                    "page": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "page_size": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
                     "records": {
                       "items": {
+                        "description": "A context or an entry: its `id`, and its fields under `data`.",
+                        "properties": {
+                          "data": {
+                            "additionalProperties": true,
+                            "description": "The fields of a context or of an entry.",
+                            "properties": {
+                              "metadata": {
+                                "description": "The JSON that was sent, or `{}`."
+                              }
+                            },
+                            "required": [
+                              "metadata"
+                            ],
+                            "type": "object"
+                          },
+                          "id": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "data"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "total_count": {
+                      "format": "int64",
                       "type": "integer"
                     }
                   },
+                  "required": [
+                    "records",
+                    "total_count",
+                    "page",
+                    "page_size"
+                  ],
+                  "title": "RecordListView",
                   "type": "object"
                 }
               }
@@ -102,7 +142,9 @@
               "schema": {
                 "description": "`POST /b/messages/api/contexts` request body.",
                 "properties": {
-                  "metadata": true,
+                  "metadata": {
+                    "description": "Any JSON. `null` counts as not given, and stores `{}`."
+                  },
                   "parent_id": {
                     "description": "Parent context ID for sub-tasks/threads.",
                     "type": [
@@ -139,6 +181,37 @@
         },
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "A context or an entry: its `id`, and its fields under `data`.",
+                  "properties": {
+                    "data": {
+                      "additionalProperties": true,
+                      "description": "The fields of a context or of an entry.",
+                      "properties": {
+                        "metadata": {
+                          "description": "The JSON that was sent, or `{}`."
+                        }
+                      },
+                      "required": [
+                        "metadata"
+                      ],
+                      "type": "object"
+                    },
+                    "id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "data"
+                  ],
+                  "title": "RecordView",
+                  "type": "object"
+                }
+              }
+            },
             "description": "Successful response"
           }
         },
@@ -168,6 +241,37 @@
         ],
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "A context or an entry: its `id`, and its fields under `data`.",
+                  "properties": {
+                    "data": {
+                      "additionalProperties": true,
+                      "description": "The fields of a context or of an entry.",
+                      "properties": {
+                        "metadata": {
+                          "description": "The JSON that was sent, or `{}`."
+                        }
+                      },
+                      "required": [
+                        "metadata"
+                      ],
+                      "type": "object"
+                    },
+                    "id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "data"
+                  ],
+                  "title": "RecordView",
+                  "type": "object"
+                }
+              }
+            },
             "description": "Successful response"
           }
         },
@@ -182,13 +286,26 @@
         ]
       },
       "patch": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Context ID",
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
                 "description": "`PATCH /b/messages/api/contexts/{id}` request body. Every field is\noptional and only the ones present are applied.",
                 "properties": {
-                  "metadata": true,
+                  "metadata": {
+                    "description": "Any JSON. `null` counts as not given, and changes nothing."
+                  },
                   "status": {
                     "type": [
                       "string",
@@ -211,6 +328,37 @@
         },
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "A context or an entry: its `id`, and its fields under `data`.",
+                  "properties": {
+                    "data": {
+                      "additionalProperties": true,
+                      "description": "The fields of a context or of an entry.",
+                      "properties": {
+                        "metadata": {
+                          "description": "The JSON that was sent, or `{}`."
+                        }
+                      },
+                      "required": [
+                        "metadata"
+                      ],
+                      "type": "object"
+                    },
+                    "id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "data"
+                  ],
+                  "title": "RecordView",
+                  "type": "object"
+                }
+              }
+            },
             "description": "Successful response"
           }
         },
@@ -287,6 +435,64 @@
         ],
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "One page of contexts or of entries: its `records`, its `page` and\n`page_size`, and `total_count` across all pages.",
+                  "properties": {
+                    "page": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "page_size": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "records": {
+                      "items": {
+                        "description": "A context or an entry: its `id`, and its fields under `data`.",
+                        "properties": {
+                          "data": {
+                            "additionalProperties": true,
+                            "description": "The fields of a context or of an entry.",
+                            "properties": {
+                              "metadata": {
+                                "description": "The JSON that was sent, or `{}`."
+                              }
+                            },
+                            "required": [
+                              "metadata"
+                            ],
+                            "type": "object"
+                          },
+                          "id": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "data"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "total_count": {
+                      "format": "int64",
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "records",
+                    "total_count",
+                    "page",
+                    "page_size"
+                  ],
+                  "title": "RecordListView",
+                  "type": "object"
+                }
+              }
+            },
             "description": "Successful response"
           }
         },
@@ -341,7 +547,9 @@
                     ],
                     "type": "string"
                   },
-                  "metadata": true,
+                  "metadata": {
+                    "description": "Any JSON. `null` counts as not given, and stores `{}`."
+                  },
                   "role": {
                     "default": "user",
                     "description": "Who produced it. `agent` is accepted as an alias of `assistant` and\nis stored as `assistant`.",
@@ -366,6 +574,37 @@
         },
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "A context or an entry: its `id`, and its fields under `data`.",
+                  "properties": {
+                    "data": {
+                      "additionalProperties": true,
+                      "description": "The fields of a context or of an entry.",
+                      "properties": {
+                        "metadata": {
+                          "description": "The JSON that was sent, or `{}`."
+                        }
+                      },
+                      "required": [
+                        "metadata"
+                      ],
+                      "type": "object"
+                    },
+                    "id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "data"
+                  ],
+                  "title": "RecordView",
+                  "type": "object"
+                }
+              }
+            },
             "description": "Successful response"
           }
         },
@@ -375,6 +614,66 @@
           }
         ],
         "summary": "Add entry to context",
+        "tags": [
+          "entries"
+        ]
+      }
+    },
+    "/b/messages/api/entries/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Entry ID",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "A context or an entry: its `id`, and its fields under `data`.",
+                  "properties": {
+                    "data": {
+                      "additionalProperties": true,
+                      "description": "The fields of a context or of an entry.",
+                      "properties": {
+                        "metadata": {
+                          "description": "The JSON that was sent, or `{}`."
+                        }
+                      },
+                      "required": [
+                        "metadata"
+                      ],
+                      "type": "object"
+                    },
+                    "id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "data"
+                  ],
+                  "title": "RecordView",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get entry",
         "tags": [
           "entries"
         ]

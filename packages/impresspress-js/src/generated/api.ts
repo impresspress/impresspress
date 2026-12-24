@@ -508,15 +508,10 @@ export interface paths {
                                  */
                                 sensitive: boolean;
                                 /**
-                                 * @description The stored value. When `sensitive` is true, `"********"` instead, or
+                                 * @description The stored text. When `sensitive` is true, `"********"` instead, or
                                  *     an empty string if nothing is stored in it.
-                                 *
-                                 *     Usually a string, but not always: on SQLite and D1 deployments a value
-                                 *     that is a JSON object or array is answered as that JSON — a variable
-                                 *     holding `["a","b"]` reads back as an array, one holding `on` as a
-                                 *     string.
                                  */
-                                value: unknown;
+                                value: string;
                             }[];
                         };
                     };
@@ -4524,8 +4519,22 @@ export interface paths {
                     };
                     content: {
                         "application/json": {
-                            records?: Record<string, never>[];
-                            total_count?: number;
+                            /** Format: int64 */
+                            page: number;
+                            /** Format: int64 */
+                            page_size: number;
+                            records: {
+                                /** @description The fields of a context or of an entry. */
+                                data: {
+                                    /** @description The JSON that was sent, or `{}`. */
+                                    metadata: unknown;
+                                } & {
+                                    [key: string]: unknown;
+                                };
+                                id: string;
+                            }[];
+                            /** Format: int64 */
+                            total_count: number;
                         };
                     };
                 };
@@ -4543,6 +4552,7 @@ export interface paths {
             requestBody: {
                 content: {
                     "application/json": {
+                        /** @description Any JSON. `null` counts as not given, and stores `{}`. */
                         metadata?: unknown;
                         /** @description Parent context ID for sub-tasks/threads. */
                         parent_id?: string | null;
@@ -4563,7 +4573,18 @@ export interface paths {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": {
+                            /** @description The fields of a context or of an entry. */
+                            data: {
+                                /** @description The JSON that was sent, or `{}`. */
+                                metadata: unknown;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            id: string;
+                        };
+                    };
                 };
             };
         };
@@ -4597,7 +4618,18 @@ export interface paths {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": {
+                            /** @description The fields of a context or of an entry. */
+                            data: {
+                                /** @description The JSON that was sent, or `{}`. */
+                                metadata: unknown;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            id: string;
+                        };
+                    };
                 };
             };
         };
@@ -4611,12 +4643,15 @@ export interface paths {
             parameters: {
                 query?: never;
                 header?: never;
-                path?: never;
+                path: {
+                    id: string;
+                };
                 cookie?: never;
             };
             requestBody: {
                 content: {
                     "application/json": {
+                        /** @description Any JSON. `null` counts as not given, and changes nothing. */
                         metadata?: unknown;
                         status?: string | null;
                         title?: string | null;
@@ -4629,7 +4664,18 @@ export interface paths {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": {
+                            /** @description The fields of a context or of an entry. */
+                            data: {
+                                /** @description The JSON that was sent, or `{}`. */
+                                metadata: unknown;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            id: string;
+                        };
+                    };
                 };
             };
         };
@@ -4664,7 +4710,26 @@ export interface paths {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": {
+                            /** Format: int64 */
+                            page: number;
+                            /** Format: int64 */
+                            page_size: number;
+                            records: {
+                                /** @description The fields of a context or of an entry. */
+                                data: {
+                                    /** @description The JSON that was sent, or `{}`. */
+                                    metadata: unknown;
+                                } & {
+                                    [key: string]: unknown;
+                                };
+                                id: string;
+                            }[];
+                            /** Format: int64 */
+                            total_count: number;
+                        };
+                    };
                 };
             };
         };
@@ -4696,6 +4761,7 @@ export interface paths {
                          * @enum {string}
                          */
                         kind?: "message" | "artifact" | "notification" | "status";
+                        /** @description Any JSON. `null` counts as not given, and stores `{}`. */
                         metadata?: unknown;
                         /**
                          * @description Who produced it. `agent` is accepted as an alias of `assistant` and
@@ -4715,10 +4781,68 @@ export interface paths {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": {
+                            /** @description The fields of a context or of an entry. */
+                            data: {
+                                /** @description The JSON that was sent, or `{}`. */
+                                metadata: unknown;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            id: string;
+                        };
+                    };
                 };
             };
         };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/b/messages/api/entries/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get entry */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description The fields of a context or of an entry. */
+                            data: {
+                                /** @description The JSON that was sent, or `{}`. */
+                                metadata: unknown;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            id: string;
+                        };
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
