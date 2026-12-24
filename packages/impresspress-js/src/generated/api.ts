@@ -2161,7 +2161,10 @@ export interface paths {
                                  *     otherwise, so this is the most it costs in the zip.
                                  */
                                 bytes: number;
-                                /** @description Path inside the archive (`sw.js`, `seed/site/index.html`). */
+                                /**
+                                 * @description Path inside the archive (`sw.js` and `seed/site/index.html` in a bundle
+                                 *     that runs, `index.html` in a download of a site's pages).
+                                 */
                                 path: string;
                             }[];
                             /**
@@ -2172,17 +2175,20 @@ export interface paths {
                             /**
                              * Format: uint32
                              * @description How many of `files` are the runtime shell (the service worker, the
-                             *     wasm, the loader — everything that makes the folder runnable).
+                             *     wasm, the loader — everything that makes the folder runnable). Zero in
+                             *     a download of a site's pages.
                              */
                             shell_files: number;
                             /**
                              * Format: uint32
-                             * @description How many are the site's own files, under `seed/site/`.
+                             * @description How many are the site's own files: under `seed/site/` in a bundle that
+                             *     runs, at their own paths in a download of a site's pages.
                              */
                             site_files: number;
                             /**
                              * @description Rows the data snapshot carries, per table — products, offers,
-                             *     settings and accounts (`seed/data.json`).
+                             *     settings and accounts (`seed/data.json`). Empty in a download of a
+                             *     site's pages, which has no data snapshot.
                              */
                             tables: {
                                 [key: string]: number;
@@ -2477,7 +2483,10 @@ export interface paths {
                          *     exist yet; send that hash only if it is the one you read.
                          */
                         expected_sha256: string | null;
-                        /** @description Workspace-relative path under `site/` or `blocks/<name>/`. */
+                        /**
+                         * @description Workspace-relative path under `site/`, or under `blocks/<name>/` where
+                         *     the sandbox offers backend blocks.
+                         */
                         path: string;
                     };
                 };
@@ -2595,8 +2604,9 @@ export interface paths {
                 content: {
                     "application/json": {
                         /**
-                         * @description The files to write, 1 to 64, all under `site/` or all under one
-                         *     `blocks/<name>/`. Each entry is exactly a `dev_write_file` request.
+                         * @description The files to write, 1 to 64, all under `site/`, or all under one
+                         *     `blocks/<name>/` where the sandbox offers backend blocks. Each entry is
+                         *     exactly a `dev_write_file` request.
                          */
                         files: {
                             /** @description The file's content, in `encoding`. */
@@ -2618,7 +2628,10 @@ export interface paths {
                              *     exist yet; send that hash only if it is the one you read.
                              */
                             expected_sha256: string | null;
-                            /** @description Workspace-relative path under `site/` or `blocks/<name>/`. */
+                            /**
+                             * @description Workspace-relative path under `site/`, or under `blocks/<name>/` where
+                             *     the sandbox offers backend blocks.
+                             */
                             path: string;
                         }[];
                     };
@@ -3134,8 +3147,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * The backend-block authoring reference
-         * @description The guide for writing a block: the wafer_guest crate's API, the database / storage / config services, the namespace and capability rules, the limits, the diagnostic codes, and both templates in full.
+         * The authoring guides
+         * @description What to read before writing. Where backend blocks can be written: the wafer_guest crate's API, the database / storage / config services, the namespace and capability rules, the limits, the diagnostic codes, and both templates in full. Where only a site's pages are kept: which files, how much of them, and what a page may load. With either, the guide of the site the sandbox started with.
          */
         get: {
             parameters: {
@@ -3154,16 +3167,18 @@ export interface paths {
                     content: {
                         "application/json": {
                             /**
-                             * @description The backend-block (Rust) authoring guide, as Markdown: the API, the
-                             *     host services, the namespace rules, the limits, the diagnostic codes,
-                             *     and both templates in full.
+                             * @description The guide for what this sandbox offers, as Markdown. Where backend
+                             *     blocks are offered, how to write one in Rust: the API, the host
+                             *     services, the namespace rules, the limits, the diagnostic codes, and
+                             *     both templates in full. Where only a site's pages are: which files are
+                             *     kept, how much of them, and what a page may load.
                              */
                             markdown: string;
                             /**
-                             * @description This sandbox's site-authoring guide, as Markdown: the CSS framework
-                             *     it ships, the page skeleton, the storefront element, the catalog API,
-                             *     what a write refuses. Read it before writing under `site/`. Null when
-                             *     the seed carried none.
+                             * @description The guide of the site this sandbox started with, as Markdown: the CSS
+                             *     framework it ships, the page skeleton, what a write refuses, and,
+                             *     where there is a shop, the storefront element and the catalog API.
+                             *     Read it before writing under `site/`. Null when the seed carried none.
                              */
                             site_markdown: string | null;
                             /**
@@ -3179,8 +3194,8 @@ export interface paths {
                             template: string | null;
                             /**
                              * Format: uint32
-                             * @description The `WAFER_GUEST_VERSION` of the guest SDK crate this reference
-                             *     documents and every scaffolded block depends on.
+                             * @description The `WAFER_GUEST_VERSION` of the guest SDK crate that every backend
+                             *     block depends on.
                              */
                             wafer_guest_version: number;
                         };
@@ -3294,6 +3309,31 @@ export interface paths {
                                     prefix: string;
                                 }[];
                             }[];
+                            /** @description How much this sandbox keeps. */
+                            limits: {
+                                /**
+                                 * Format: uint64
+                                 * @description Most bytes in one file.
+                                 */
+                                file_bytes: number;
+                                /**
+                                 * Format: uint32
+                                 * @description Most files.
+                                 */
+                                files: number;
+                                /**
+                                 * Format: uint64
+                                 * @description Most bytes in the site's files together, or null where only what the
+                                 *     sandbox stores in all is limited.
+                                 */
+                                site_bytes: number | null;
+                            };
+                            /**
+                             * @description What this sandbox offers: `everything` (files of any kind, backend
+                             *     blocks, the shop), or `pages` (a site's pages, styles, pictures, fonts
+                             *     and documents, with nothing behind them to write).
+                             */
+                            offer: string;
                             /**
                              * Format: uint64
                              * @description Bumped on every runtime rebuild; the page refreshes tool registrations
@@ -3352,8 +3392,9 @@ export interface paths {
                             template: string | null;
                             /**
                              * Format: uint32
-                             * @description `WAFER_GUEST_VERSION` of the `wafer_guest` crate this sandbox serves
-                             *     (`GET /b/dev/api/guest`) and compiles blocks against.
+                             * @description `WAFER_GUEST_VERSION` of the `wafer_guest` crate that a sandbox with
+                             *     backend blocks serves (`GET /b/dev/api/guest`) and compiles them
+                             *     against.
                              */
                             wafer_guest_version: number;
                         };
