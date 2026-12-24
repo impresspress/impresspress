@@ -2401,7 +2401,8 @@ mod tests {
     const ADMIN_EDITED: &str = crate::config_vars::ALLOW_SIGNUP_KEY;
     const UNCLAIMED: &str = crate::config_vars::PRIMARY_COLOR_KEY;
 
-    /// An admin context holding one row in each pin state.
+    /// An admin context holding one row in each pin state, over the database of
+    /// a site from before edit tracking: only there does a boot pin a row.
     ///
     /// The upgrade-pinned rows are staged through
     /// `variables::seed_row_with_owner`, which writes the `updated_by` column
@@ -2411,7 +2412,7 @@ mod tests {
     /// stamps an admin pin — a hand-written marker there would prove nothing
     /// about the state the surface actually produces.
     async fn ctx_with_every_pin_state(has_process_env: bool) -> TestContext {
-        let mut ctx = TestContext::with_admin()
+        let mut ctx = TestContext::with_admin_from_before_edit_tracking()
             .await
             .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
         if has_process_env {
@@ -2820,12 +2821,12 @@ mod tests {
     /// not merely against later boots — the property
     /// [`variables::RELEASED_TO_ENV_SENTINEL`] exists for.
     ///
-    /// The gate is recorded only by a boot that HAD exports, so a deployment
-    /// whose early boots carried none reaches the admin UI with the transition
-    /// still armed. If the bulk release emptied `updated_by` instead, the first
-    /// boot that did carry an export would read every released row as
-    /// never-considered and pin it straight back — the control silently not
-    /// working, in bulk. Mirrors
+    /// The gate is recorded only by a boot that HAD exports, so an older
+    /// deployment that has had none since the upgrade reaches the admin UI with
+    /// the transition still armed. If the bulk release emptied `updated_by`
+    /// instead, the first boot that did carry an export would read every
+    /// released row as never-considered and pin it straight back — the control
+    /// silently not working, in bulk. Mirrors
     /// `variables::boot_tests::a_reset_is_not_undone_by_a_transition_that_has_not_run_yet`
     /// for the path that releases many keys at once.
     #[tokio::test]

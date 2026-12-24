@@ -29,6 +29,7 @@ use wafer_core::{
 };
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
+use super::applied_migrations;
 use crate::{
     crypto::JwtSecret,
     db_read::{self, Bound},
@@ -466,17 +467,18 @@ pub const PRE_UPGRADE_SENTINEL: &str = "pre-upgrade";
 /// NOT an empty string, which is what it used to write, and the difference is
 /// load-bearing. Empty means "no surface has ever spoken for this row", which is
 /// precisely the condition the upgrade transition acts on — so a reset that
-/// wrote empty could be undone by a later transition, on a deployment whose
-/// first boots carried no exports at all and therefore never recorded the gate.
-/// The operator's reset is a decision; it says "the environment owns this", not
-/// "nobody has considered this".
+/// wrote empty could be undone by a later transition, on an older deployment
+/// that has had no exports since the upgrade and therefore never recorded the
+/// gate. The operator's reset is a decision; it says "the environment owns
+/// this", not "nobody has considered this".
 ///
 /// It reads as UNPINNED ([`pin_of`] answers `None`), so the environment sets the
 /// key on every boot — which is the whole point of the control.
 pub const RELEASED_TO_ENV_SENTINEL: &str = "released-to-environment";
 
 /// The row whose presence records that [`seed_and_load`]'s one-time
-/// env-precedence transition has already run.
+/// env-precedence transition has already run. A database with no row from
+/// before edit tracking needs no transition, and gets no such record.
 ///
 /// A block-scoped key, so it is ordinary storable config rather than a
 /// runtime-owned one — the same shape `dev::seed`'s
@@ -598,9 +600,9 @@ pub fn is_pinned(row: &VariableRow) -> bool {
 ///
 /// It writes [`RELEASED_TO_ENV_SENTINEL`] rather than emptying the column.
 /// Empty is what an untouched row carries, and the upgrade transition acts on
-/// exactly that — so on a deployment whose early boots carried no exports, and
-/// which therefore has not recorded the transition gate yet, an emptied row
-/// would be pinned straight back by the first boot that did carry one. See
+/// exactly that — so on an older deployment that has had no exports since the
+/// upgrade, and therefore has not recorded the transition gate yet, an emptied
+/// row would be pinned straight back by the first boot that did carry one. See
 /// [`is_unclaimed`].
 pub async fn reset_to_environment(ctx: &dyn Context, key: &str) -> Result<(), WaferError> {
     let patch = VariablePatch {
@@ -977,9 +979,8 @@ async fn seed_one_secret(
 /// reconcile every row's `sensitive` flag, and return the full key→value map
 /// currently stored.
 ///
-/// `env_vars` is empty for the browser and Cloudflare targets (their config
-/// lives in the platform store, not process env) and carries the
-/// declared-key-filtered process environment on native.
+/// `env_vars` carries the declared-key-filtered process environment on native
+/// and is empty in the browser, which has none. Cloudflare does not call this.
 ///
 /// ## Precedence: the environment seeds, and an admin edit wins for good
 ///
@@ -994,7 +995,7 @@ async fn seed_one_secret(
 ///
 /// ## The upgrade transition: pin on conflict, once
 ///
-/// Rows written before this release carry no marker, so on the first boot after
+/// Rows from before edit tracking carry no marker, so on the first boot after
 /// upgrading, an admin's settings-form edit and an earlier boot's env seed look
 /// identical. Rule 1 applied to them would revert the edit.
 ///
@@ -1018,13 +1019,17 @@ async fn seed_one_secret(
 ///   there is no conflict to resolve and nothing to tell anybody.
 /// - Once [`ENV_PRECEDENCE_TRANSITION_KEY`] exists, rules 1 and 2 apply as
 ///   written and the transition never runs again.
+/// - In a database created since, every edit is marked
+///   ([`may_hold_rows_from_before_edit_tracking`]). The transition never runs
+///   there: rules 1 and 2 apply from the first boot on, also when that one had
+///   no environment.
 ///
 /// Two things keep an operator's [`reset_to_environment`] from being undone,
 /// and both are needed. The gate stops the transition re-running at all, and
 /// [`RELEASED_TO_ENV_SENTINEL`] stops a released row looking unclaimed — which
 /// matters because the gate is only recorded by a boot that HAD an environment,
-/// so a deployment whose early boots carried no exports reaches the admin UI
-/// with the transition still armed.
+/// so an older deployment that has had no exports since the upgrade reaches the
+/// admin UI with the transition still armed.
 ///
 /// ### Exactly what the transition promises
 ///
@@ -1070,9 +1075,10 @@ async fn seed_one_secret(
 ///   is LOUD: the `Err` arm warns that the process environment may overwrite
 ///   the row on the next boot.)
 ///
-/// A boot whose batch is EMPTY records no gate at all, so a deployment that
-/// exports nothing yet keeps the transition armed for the first boot that does
-/// — see `a_boot_with_no_environment_records_no_transition_and_writes_nothing`.
+/// A boot whose batch is EMPTY records no gate at all, so an older deployment
+/// that exports nothing yet keeps the transition armed for the first boot that
+/// does — see
+/// `a_boot_with_no_environment_records_no_transition_and_writes_nothing`.
 ///
 /// None of this is closed by stamping the rows the transition passes over. A row
 /// that AGREES with its export is most rows on most deployments, and pinning
@@ -1173,24 +1179,20 @@ async fn seed_one_secret(
 /// `seed_defaults` and the auto-generate loop — and is a design decision of
 /// its own rather than part of this path.
 ///
-/// PRECONDITION: the table must already exist — either because the admin
-/// block's `lifecycle(Init)` has run (browser, Cloudflare), or because the
-/// caller ensured it pre-wafer (native). `db.create` does not lazily create
-/// tables.
+/// PRECONDITION: the table and the migration ledger must already exist — either
+/// because the admin block's `lifecycle(Init)` has run (browser), or because the
+/// caller applied admin's migrations pre-wafer (native). `db.create` does not
+/// lazily create tables.
 pub async fn seed_and_load(
     db: &Arc<dyn DatabaseService>,
     env_vars: &[(String, String)],
 ) -> Result<HashMap<String, String>, String> {
-    // 0. Has the one-time upgrade transition already run? One indexed lookup,
-    //    outside the loop, rather than per key.
-    //
-    //    It is read even when `env_vars` is empty so the answer is available to
-    //    the loop without a second branch, but the GATE ROW is only written when
-    //    the loop had something to decide (below). A target with no process
-    //    environment — Cloudflare's deploy hook, the browser's boot hook
-    //    (`impresspress_browser::boot`) — must not record a transition it
-    //    never performed, and must not bump the config-write generation for it.
-    let transition_done = transition_has_run(db).await;
+    // 0. Does the one-time upgrade transition run on this boot? Only with an
+    //    environment to compare the rows with, only once, and only over rows
+    //    that may be from before edit tracking.
+    let transition = !env_vars.is_empty()
+        && !transition_has_run(db).await
+        && may_hold_rows_from_before_edit_tracking(db).await?;
 
     // 1. Apply env-provided values to keys nothing has pinned (see above).
     //
@@ -1282,11 +1284,12 @@ pub async fn seed_and_load(
                 continue;
             }
             // The one-time upgrade transition: a row NOTHING has spoken for,
-            // disagreeing with the export, predates edit tracking — so keep it
-            // and say so. A row an operator released reads as unpinned but is
-            // not unclaimed, and must not be re-pinned here: that reset is the
-            // operator saying the environment owns the key.
-            if !transition_done && is_unclaimed(row) && row.value != *value {
+            // disagreeing with the export, may be an edit from before edit
+            // tracking — so keep it and say so. A row an operator released
+            // reads as unpinned but is not unclaimed, and must not be re-pinned
+            // here: that reset is the operator saying the environment owns the
+            // key.
+            if transition && is_unclaimed(row) && row.value != *value {
                 if pin_at_upgrade(db, row).await {
                     inert_exports += 1;
                     upgrade_pins += 1;
@@ -1307,6 +1310,7 @@ pub async fn seed_and_load(
         // A mark goes with the address it was put on: what the row holds from
         // now on came from the environment.
         let updated_by = gives_way.is_some().then_some("");
+        let replaces_the_default = existing.as_ref().is_some_and(holds_the_declared_default);
         match set_with_row(db, key, value, "", "", None, updated_by, existing).await {
             Ok(Wrote::Replaced) => match gives_way {
                 Some((replaced, reason)) => tracing::warn!(
@@ -1317,8 +1321,14 @@ pub async fn seed_and_load(
                      one, which serves nobody"
                 ),
                 // Reached only for a row nothing has pinned, so the previous
-                // value was a seeder's: a declared default, or an earlier
-                // boot's environment.
+                // value was a seeder's. A default is nobody's choice: this is
+                // the operator's setting taking effect, not a loss.
+                None if replaces_the_default => tracing::info!(
+                    key = %key,
+                    "this setting now has the value from the environment instead of its \
+                     default; it is stored, so it stays when the environment variable is removed"
+                ),
+                // An earlier boot's environment, or a secret it generated.
                 None => tracing::warn!(
                     key = %key,
                     "the process environment replaced a previously seeded value for \
@@ -1337,9 +1347,8 @@ pub async fn seed_and_load(
     }
 
     // 1b. Record that the transition has run — LAST, so a boot that dies
-    //     partway retries rather than recording a pass that only half happened,
-    //     and only when there was an environment to transition against.
-    if !transition_done && !env_vars.is_empty() {
+    //     partway retries rather than recording a pass that only half happened.
+    if transition {
         record_transition(db).await;
     }
 
@@ -1957,6 +1966,37 @@ pub async fn repair_sensitive_flags(db: &Arc<dyn DatabaseService>) {
             "could not read the variables table to repair `sensitive` flags"
         ),
     }
+}
+
+/// Whether the table may hold rows from before edit tracking, which do not say
+/// whether an admin wrote them.
+///
+/// The migration ledger knows, because every build that writes a ledger row
+/// also marks an admin's edit: a database that ran the file creating this table
+/// itself was created by such a build. One that adopted that file from before
+/// the ledger, or has no row for it, may be older.
+///
+/// A failed read is an error, not an answer: "no" could replace an admin's edit
+/// and "yes" could pin a value nobody chose, both for good.
+async fn may_hold_rows_from_before_edit_tracking(
+    db: &Arc<dyn DatabaseService>,
+) -> Result<bool, String> {
+    use crate::blocks::admin::{migrations::ADMIN_SCHEMA, ADMIN_BLOCK_ID};
+
+    applied_migrations::ran_here_via_service(db, ADMIN_BLOCK_ID, ADMIN_SCHEMA)
+        .await
+        .map(|created_here| !created_here)
+        .map_err(|e| {
+            format!("cannot tell whether a stored setting may be an admin's unmarked edit: {e}")
+        })
+}
+
+/// Whether `row` holds the default its key is declared with, which is what a
+/// first start stores for every shared key that has one.
+fn holds_the_declared_default(row: &VariableRow) -> bool {
+    crate::config_vars::shared_config_vars()
+        .iter()
+        .any(|var| var.key == row.key && var.default == row.value)
 }
 
 /// Whether [`seed_and_load`]'s one-time env-precedence transition has already
@@ -2833,6 +2873,14 @@ mod boot_tests {
         db
     }
 
+    /// The database of a site from before edit tracking, upgraded: the one the
+    /// transition is for.
+    async fn db_from_before_edit_tracking() -> Arc<dyn DatabaseService> {
+        crate::test_support::TestContext::with_admin_from_before_edit_tracking()
+            .await
+            .database_service()
+    }
+
     async fn value_of(db: &Arc<dyn DatabaseService>, key: &str) -> Option<String> {
         load_all(db).await.expect("load").remove(key)
     }
@@ -3104,7 +3152,7 @@ mod boot_tests {
     /// because the gate row is already recorded by this point.
     #[tokio::test]
     async fn an_env_var_beats_the_row_already_in_the_table() {
-        let ctx = crate::test_support::TestContext::with_admin()
+        let ctx = crate::test_support::TestContext::with_admin_from_before_edit_tracking()
             .await
             .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
         let key = APP_NAME_KEY;
@@ -3314,7 +3362,7 @@ mod boot_tests {
             ("https://app.example", PRE_UPGRADE_SENTINEL, None),
         ] {
             let case = format!("{stored}, {updated_by:?}");
-            let ctx = crate::test_support::TestContext::with_admin()
+            let ctx = crate::test_support::TestContext::with_admin_from_before_edit_tracking()
                 .await
                 .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
             seed_row_with_owner(&ctx, FRONTEND_URL_KEY, stored, updated_by).await;
@@ -3692,7 +3740,7 @@ mod boot_tests {
     /// afterwards.
     #[tokio::test]
     async fn the_upgrade_boot_keeps_a_pre_existing_settings_form_edit() {
-        let db = migrated_db().await;
+        let db = db_from_before_edit_tracking().await;
         let key = ALLOW_SIGNUP_KEY;
 
         // The pre-upgrade world: signup closed through a settings form, which
@@ -3762,7 +3810,7 @@ mod boot_tests {
         ];
 
         for (exported, why) in cases {
-            let db = migrated_db().await;
+            let db = db_from_before_edit_tracking().await;
             let mut upgrade_env = vec![filler.clone()];
             if let Some(value) = exported {
                 upgrade_env.push((key.to_string(), value));
@@ -3813,7 +3861,7 @@ mod boot_tests {
     /// reverting to a revoked key is the expensive version of this mistake.
     #[tokio::test]
     async fn the_upgrade_boot_keeps_a_rotated_block_scoped_secret() {
-        let db = migrated_db().await;
+        let db = db_from_before_edit_tracking().await;
         let key = MAILGUN_API_KEY;
         assert!(
             crate::config_vars::is_sensitive_for_storage(key),
@@ -3841,7 +3889,7 @@ mod boot_tests {
     /// lines that matter.
     #[tokio::test]
     async fn the_upgrade_boot_leaves_a_row_that_matches_its_export_alone() {
-        let db = migrated_db().await;
+        let db = db_from_before_edit_tracking().await;
         let key = APP_NAME_KEY;
         raw_insert_unowned(&db, key, "Foo").await;
 
@@ -3879,7 +3927,7 @@ mod boot_tests {
     /// considered at all.
     #[tokio::test]
     async fn a_moved_declared_default_is_not_mistaken_for_an_edit() {
-        let db = migrated_db().await;
+        let db = db_from_before_edit_tracking().await;
         let key = FAVICON_URL_KEY;
         // What an earlier release's default was: a hash this build no longer
         // produces, so it differs from today's declared default.
@@ -3913,7 +3961,7 @@ mod boot_tests {
     /// back on. Comparing against the export catches it.
     #[tokio::test]
     async fn the_upgrade_boot_keeps_an_edit_that_reverted_to_the_declared_default() {
-        let db = migrated_db().await;
+        let db = db_from_before_edit_tracking().await;
         let key = ENABLE_OAUTH_KEY;
         let declared = crate::config_vars::shared_config_vars()
             .into_iter()
@@ -3937,7 +3985,7 @@ mod boot_tests {
     /// must stay reset, or the reset route would not work at all.
     #[tokio::test]
     async fn the_upgrade_transition_does_not_reclaim_a_key_after_a_reset() {
-        let ctx = crate::test_support::TestContext::with_admin()
+        let ctx = crate::test_support::TestContext::with_admin_from_before_edit_tracking()
             .await
             .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
         let key = APP_NAME_KEY;
@@ -3979,7 +4027,7 @@ mod boot_tests {
     /// path the boot WARN sends operators down.
     #[tokio::test]
     async fn a_reset_is_not_undone_by_a_transition_that_has_not_run_yet() {
-        let ctx = crate::test_support::TestContext::with_admin()
+        let ctx = crate::test_support::TestContext::with_admin_from_before_edit_tracking()
             .await
             .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
         let key = APP_NAME_KEY;
@@ -4030,7 +4078,7 @@ mod boot_tests {
     /// every key an operator has been waiting to set.
     #[tokio::test]
     async fn after_the_transition_an_unmarked_row_follows_the_environment() {
-        let db = migrated_db().await;
+        let db = db_from_before_edit_tracking().await;
         let key = APP_NAME_KEY;
 
         // Boot 1 runs the transition over an empty table and records the gate.
@@ -4053,16 +4101,14 @@ mod boot_tests {
         );
     }
 
-    /// A target with NO process environment must record nothing.
-    ///
-    /// Cloudflare never calls this at all and the browser calls it with `&[]`
-    /// (`impresspress_browser::boot`'s `BrowserBootHooks`), so the gate row
-    /// must not be written there: it would claim a transition that never ran,
-    /// and it would bump the config-write generation — invalidating every
-    /// memoized config reader — for nothing.
+    /// A boot with NO process environment has nothing to compare a stored value
+    /// with, so it leaves the transition to the first boot that has one. The
+    /// gate row must not be written before: it would claim a transition that
+    /// never ran, and it would bump the config-write generation — invalidating
+    /// every memoized config reader — for nothing.
     #[tokio::test]
     async fn a_boot_with_no_environment_records_no_transition_and_writes_nothing() {
-        let db = migrated_db().await;
+        let db = db_from_before_edit_tracking().await;
         raw_insert_unowned(&db, APP_NAME_KEY, "Stored").await;
 
         seed_and_load(&db, &[]).await.expect("first boot");
@@ -4081,6 +4127,34 @@ mod boot_tests {
             crate::config_generation::writes_noted_on_this_thread(),
             "and must not write at all"
         );
+
+        // The first boot that has one runs it.
+        let vars = seed_and_load(&db, &[(APP_NAME_KEY.to_string(), "Exported".to_string())])
+            .await
+            .expect("third boot");
+        assert_eq!(vars.get(APP_NAME_KEY).map(String::as_str), Some("Stored"));
+        assert!(vars.contains_key(ENV_PRECEDENCE_TRANSITION_KEY));
+    }
+
+    /// Whether an unmarked row may be an admin's is never guessed: a boot that
+    /// has an environment and cannot read the ledger stops, with the row as it
+    /// was.
+    #[tokio::test]
+    async fn a_boot_that_cannot_read_the_ledger_stops_and_changes_nothing() {
+        let db = db_from_before_edit_tracking().await;
+        raw_insert_unowned(&db, ALLOW_SIGNUP_KEY, "false").await;
+        let before = find_by_key(&db, ALLOW_SIGNUP_KEY).await.expect("l");
+        // Test-fixture setup.
+        db.exec_raw(&format!("DROP TABLE {}", applied_migrations::TABLE), &[])
+            .await
+            .expect("drop the ledger");
+
+        let env = [(ALLOW_SIGNUP_KEY.to_string(), "true".to_string())];
+        let Err(error) = seed_and_load(&db, &env).await else {
+            panic!("the boot must stop");
+        };
+        assert!(error.contains(applied_migrations::TABLE), "{error}");
+        assert_eq!(find_by_key(&db, ALLOW_SIGNUP_KEY).await.expect("l"), before);
     }
 
     /// The steady-state WARN fires only on a real disagreement.
@@ -4127,7 +4201,7 @@ mod boot_tests {
     /// has changed, so several at once is the motivating case, not the rare one.
     #[tokio::test]
     async fn the_recovery_advice_is_given_once_however_many_keys_are_pinned() {
-        let db = migrated_db().await;
+        let db = db_from_before_edit_tracking().await;
         let keys = [
             APP_NAME_KEY,
             PRIMARY_COLOR_KEY,
@@ -4282,7 +4356,7 @@ mod boot_tests {
         const EXPORTED: &str = "sk_live_exported_secret";
 
         // The upgrade pin.
-        let db = migrated_db().await;
+        let db = db_from_before_edit_tracking().await;
         raw_insert_unowned(&db, key, STORED).await;
         let capture = crate::test_support::MessageCapture::default();
         {

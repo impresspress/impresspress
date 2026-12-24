@@ -18,7 +18,13 @@ use std::{collections::HashMap, path::Path, sync::Arc};
 
 use impresspress_core::{
     builder::{boot, BootHooks, GrantSource, InitPolicy, SeedError},
+    config_vars::{
+        ALLOW_SIGNUP_KEY, APP_NAME_KEY, DEFAULT_APP_NAME, FRONTEND_URL_KEY, HAS_LANDING_PAGE_KEY,
+    },
     crypto::JwtSecret,
+    test_support::{
+        migration_history::build_admin_before_edit_tracking, CapturedEvent, CapturedEvents,
+    },
 };
 use impresspress_native::InfraConfig;
 use impresspress_server::{build_native_runtime, AppHooks, NativeBootHooks};
@@ -634,11 +640,9 @@ async fn a_short_jwt_secret_stops_the_native_build() {
 /// which shapes the seed batch with `filter_to_declared_keys` as it does in
 /// production.
 ///
-/// Both boots here are a FRESH database's, so the first one creates the row and
-/// records the one-time upgrade transition, and the second is the steady state.
-/// The upgrade boot of a database that predates edit tracking is a different
-/// case — it keeps a disagreeing row and says so — and is covered by
-/// `platform_state::variables`' own tests, which can stage an unmarked row.
+/// Both boots here have a setting. A first start without any, an
+/// administrator's edit in between and a database from before edit tracking are
+/// the tests after this one.
 ///
 /// The `IMPRESSPRESS_DEPLOY_TOKEN` assertion below pins that FILTER, not
 /// `seed_and_load`'s own `is_runtime_owned_key` guard: an infrastructure key
@@ -702,6 +706,198 @@ async fn a_process_env_var_wins_over_the_row_a_previous_boot_stored() {
         None,
         "`filter_to_declared_keys` must keep an infrastructure key out of the batch"
     );
+}
+
+/// The database among the files of a site that is started more than once.
+fn database_of(files: &tempfile::TempDir) -> std::path::PathBuf {
+    files.path().join("site.sqlite3")
+}
+
+/// Start the site whose files are in `files`, with `settings` as its app
+/// environment: the runtime, its database, and what the start logged.
+async fn start(
+    files: &tempfile::TempDir,
+    settings: &[(&str, &str)],
+) -> (Wafer, Arc<dyn DatabaseService>, Vec<CapturedEvent>) {
+    let storage_root = files.path().join("storage");
+    std::fs::create_dir_all(&storage_root).expect("create storage root");
+    let environment = settings
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    let log = CapturedEvents::install();
+    let (mut wafer, db) =
+        build_runtime_with_env(&database_of(files), &storage_root, &environment).await;
+    let report = boot(
+        &mut wafer,
+        &NativeBootHooks,
+        NATIVE_GRANTS,
+        InitPolicy::Reported,
+    )
+    .await
+    .expect("seal");
+    assert!(report.ok, "{report:?}");
+    (wafer, db, log.events())
+}
+
+/// The lines of `log` about any of `settings`, as level, setting and message.
+fn about<'a>(
+    log: &'a [CapturedEvent],
+    settings: &[(&str, &str)],
+) -> Vec<(tracing::Level, &'a str, &'a str)> {
+    log.iter()
+        .filter_map(|line| {
+            let key = line.fields.get("key")?.as_str();
+            let ours = settings.iter().any(|(setting, _)| *setting == key);
+            ours.then(|| (line.level, key, line.fields["message"].as_str()))
+        })
+        .collect()
+}
+
+/// Whoever tries the program starts it without a setting first. What they set
+/// afterwards counts at the next start, and another value at the one after
+/// that. The log says that a setting no longer has its default, and warns once
+/// it is a value of theirs that is replaced.
+#[tokio::test]
+async fn a_setting_given_after_the_first_start_counts() {
+    let files = tempfile::tempdir().expect("tempdir");
+    let (_, db, _) = start(&files, &[]).await;
+    for (key, default) in [
+        (APP_NAME_KEY, Some(DEFAULT_APP_NAME)),
+        (HAS_LANDING_PAGE_KEY, Some("false")),
+        // Has no default, so nothing is stored for it.
+        (FRONTEND_URL_KEY, None),
+    ] {
+        assert_eq!(stored(&db, key).await.as_deref(), default, "{key}");
+    }
+
+    for (settings, level, said, times) in [
+        (
+            [
+                (APP_NAME_KEY, "Shop"),
+                (HAS_LANDING_PAGE_KEY, "true"),
+                (FRONTEND_URL_KEY, "https://shop.example"),
+            ],
+            tracing::Level::INFO,
+            "instead of its default",
+            2,
+        ),
+        (
+            [
+                (APP_NAME_KEY, "Another shop"),
+                (HAS_LANDING_PAGE_KEY, "false"),
+                (FRONTEND_URL_KEY, "https://another.example"),
+            ],
+            tracing::Level::WARN,
+            "replaced a previously seeded value",
+            3,
+        ),
+    ] {
+        let (_, db, log) = start(&files, &settings).await;
+        for (key, value) in settings {
+            assert_eq!(stored(&db, key).await.as_deref(), Some(value), "{key}");
+        }
+        let lines = about(&log, &settings);
+        assert_eq!(lines.len(), times, "{lines:#?}");
+        for (logged_at, _, message) in &lines {
+            assert_eq!(*logged_at, level, "{lines:#?}");
+            assert!(message.contains(said), "{lines:#?}");
+        }
+    }
+}
+
+/// What an administrator changes between two starts stays, and the log says
+/// that the environment does not set it. What they left alone is the
+/// environment's.
+#[tokio::test]
+async fn an_administrators_edit_outranks_a_setting_given_afterwards() {
+    let files = tempfile::tempdir().expect("tempdir");
+    let (wafer, _, _) = start(&files, &[]).await;
+    let mut edit = Message::new("http.request");
+    edit.set_meta("req.action", "update");
+    edit.set_meta(
+        "req.resource",
+        format!("/b/admin/api/settings/{APP_NAME_KEY}"),
+    );
+    edit.set_meta("auth.user_id", "admin_1");
+    edit.set_meta("auth.user_roles", "admin");
+    let name = br#"{"value": "Edited"}"#.to_vec();
+    let out = wafer
+        .run_block("impresspress/admin", edit, InputStream::from_bytes(name))
+        .await;
+    let answer = wafer_block::http_codec::collect_http_response(out).await;
+    let body = String::from_utf8_lossy(&answer.body);
+    assert_eq!(answer.status, 200, "{body}");
+    drop(wafer);
+
+    let settings = [(APP_NAME_KEY, "Shop"), (HAS_LANDING_PAGE_KEY, "true")];
+    let (_, db, log) = start(&files, &settings).await;
+    assert_eq!(stored(&db, APP_NAME_KEY).await.as_deref(), Some("Edited"));
+    assert_eq!(
+        stored(&db, HAS_LANDING_PAGE_KEY).await.as_deref(),
+        Some("true")
+    );
+    let lines = about(&log, &settings);
+    let inert: Vec<_> = lines
+        .iter()
+        .filter(|(_, _, message)| message.contains("NO EFFECT"))
+        .collect();
+    let [(tracing::Level::WARN, APP_NAME_KEY, message)] = inert.as_slice() else {
+        panic!("one line, about the edited setting: {lines:#?}");
+    };
+    assert!(
+        message.contains("an admin edited this setting"),
+        "{message}"
+    );
+}
+
+/// A site from before edit tracking does not say who chose a stored value. Its
+/// first start that has settings keeps every one that differs and says so,
+/// whether or not it has started without settings since the upgrade.
+#[tokio::test]
+async fn a_site_from_before_edit_tracking_keeps_what_differs() {
+    use impresspress_core::platform_state::variables;
+
+    const SETTINGS: &[(&str, &str)] = &[(ALLOW_SIGNUP_KEY, "true")];
+    for starts_without_settings in [0, 1] {
+        let files = tempfile::tempdir().expect("tempdir");
+        let infra = infra_for(&database_of(&files), files.path());
+        let db = impresspress_native::make_database_service(infra.db_type, &infra.db_path, None)
+            .await
+            .expect("construct sqlite database service");
+        build_admin_before_edit_tracking(&db, infra.db_type)
+            .await
+            .expect("build the older database");
+        // Sign-up closed in the settings form, as that release stored it.
+        variables::set(&db, ALLOW_SIGNUP_KEY, "false", "Allow signup", "", None)
+            .await
+            .expect("store the edit");
+        drop(db);
+
+        for _ in 0..starts_without_settings {
+            let (_, db, _) = start(&files, &[]).await;
+            let record = stored(&db, variables::ENV_PRECEDENCE_TRANSITION_KEY).await;
+            assert_eq!(record, None, "nothing to compare with, nothing decided");
+        }
+
+        let (_, db, log) = start(&files, SETTINGS).await;
+        let case = format!("{starts_without_settings} starts without settings");
+        assert_eq!(
+            stored(&db, ALLOW_SIGNUP_KEY).await.as_deref(),
+            Some("false"),
+            "{case}"
+        );
+        let lines = about(&log, SETTINGS);
+        let [(tracing::Level::WARN, _, message)] = lines.as_slice() else {
+            panic!("{case}: one warning: {lines:#?}");
+        };
+        assert!(
+            message.contains("NO EFFECT from now on"),
+            "{case}: {message}"
+        );
+        let record = stored(&db, variables::ENV_PRECEDENCE_TRANSITION_KEY).await;
+        assert!(record.is_some(), "{case}: decided once");
+    }
 }
 
 /// `WAFER_RUN_SHARED__SITE_URL` is no longer declared, but every deployment

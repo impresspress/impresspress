@@ -2634,7 +2634,9 @@ mod tests {
         // 2. Cleared through the settings form BEFORE this release, which left
         //    no marker at all. Nothing has booted this database since, so the
         //    upgrade transition has not run either.
-        let ctx = admin_ctx().await;
+        let ctx = TestContext::with_admin_from_before_edit_tracking()
+            .await
+            .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
         variables::seed_row_with_owner(&ctx, KEY, "", "").await;
         assert!(
             !variables::is_pinned(

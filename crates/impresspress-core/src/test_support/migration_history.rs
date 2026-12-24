@@ -229,6 +229,18 @@ pub async fn build_state(
     Ok(state)
 }
 
+/// Admin's tables as a site from before edit tracking has them: main's list of
+/// 2026-07-13, the last one before it, run and recorded by the runner of that
+/// time. [`upgrade`], or a start over the database, adopts its files.
+pub async fn build_admin_before_edit_tracking(
+    db: &Arc<dyn DatabaseService>,
+    backend: Backend,
+) -> Result<(), String> {
+    let admin = &crate::blocks::admin::migrations::MIGRATIONS;
+    let list = hash_at(admin, backend, "4893cc6b")?;
+    build_state(db, backend, admin, list).await.map(drop)
+}
+
 /// Upgrade `block` through today's runner.
 pub async fn upgrade(
     db: &Arc<dyn DatabaseService>,

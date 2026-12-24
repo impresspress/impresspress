@@ -396,10 +396,11 @@ async fn upgrade_applies_once(database: &Database, storage_root: &str) {
     assert_eq!(runs(database).await, 1, "an applied list is not run again");
 }
 
-/// A boot whose every block is settled reads no ledger: each block's record
-/// answers from the snapshot. With the ledger table gone, such a boot starts
-/// and nothing creates it again.
-async fn a_settled_boot_reads_no_ledger(database: &Database, storage_root: &str) {
+/// For blocks that are all settled the migration runner reads no ledger: each
+/// block's record answers from the snapshot. With the ledger table gone, such a
+/// boot starts and nothing creates it again. (These boots have no settings in
+/// the environment. With some, the variables seeder may ask the ledger once.)
+async fn settled_blocks_read_no_ledger(database: &Database, storage_root: &str) {
     boot_and_serve(database, storage_root, V2)
         .await
         .shutdown()
@@ -411,7 +412,7 @@ async fn a_settled_boot_reads_no_ledger(database: &Database, storage_root: &str)
         .await;
     assert!(
         !ledger_exists(database).await,
-        "no block of a settled boot looked at the ledger"
+        "no settled block looked at the ledger"
     );
 }
 
@@ -649,9 +650,9 @@ async fn two_processes_booting_together_apply_a_list_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_settled_boot_never_reads_the_ledger() {
+async fn settled_blocks_never_read_the_ledger() {
     let db = sqlite();
-    a_settled_boot_reads_no_ledger(&db.database, &db.storage_root).await;
+    settled_blocks_read_no_ledger(&db.database, &db.storage_root).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1183,7 +1184,7 @@ async fn the_same_holds_on_postgres() {
                 failure_refuses_the_boot(&database, &storage_root).await;
             }
             "concurrent" => concurrent_boots_apply_once(&database, &storage_root).await,
-            "settled" => a_settled_boot_reads_no_ledger(&database, &storage_root).await,
+            "settled" => settled_blocks_read_no_ledger(&database, &storage_root).await,
             "edited" => an_edited_migration_refuses_the_boot(&database, &storage_root).await,
             "older" => an_older_build_refuses_the_boot(&database, &storage_root).await,
             "adopt" => a_pre_ledger_database_adopts(&database, &storage_root).await,
