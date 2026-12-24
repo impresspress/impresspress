@@ -287,8 +287,9 @@ impl CreateTicketInput {
             validate_identifier(&self.subject_id, 1, 160, "subject id")?;
         }
         validate_evidence_url(&self.evidence_url)?;
-        validate_email(&self.reporter_email)?;
-        if self.reporter_wants_reply && self.reporter_email.trim().is_empty() {
+        if !self.reporter_email.trim().is_empty() {
+            crate::util::validate_email(&self.reporter_email)?;
+        } else if self.reporter_wants_reply {
             return Err("reply consent requires an email address".into());
         }
         Ok(ValidCreateTicket {
@@ -490,24 +491,6 @@ pub fn validate_evidence_url(value: &str) -> Result<(), String> {
         || url.host_str().is_none()
     {
         return Err("evidence URL must be an http(s) URL without credentials".into());
-    }
-    Ok(())
-}
-
-pub fn validate_email(value: &str) -> Result<(), String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Ok(());
-    }
-    if value.len() > 254
-        || value.chars().any(char::is_whitespace)
-        || value.matches('@').count() != 1
-    {
-        return Err("email address is invalid".into());
-    }
-    let (local, domain) = value.split_once('@').unwrap_or_default();
-    if local.is_empty() || domain.is_empty() || !domain.contains('.') {
-        return Err("email address is invalid".into());
     }
     Ok(())
 }

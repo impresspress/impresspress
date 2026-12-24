@@ -51,7 +51,8 @@ summary { cursor: pointer; }
 	border: 0;
 }
 
-/* Anti-spam honeypot field (blocks/tickets/public.rs's public report form):
+/* Anti-spam honeypot field (the public forms of blocks/tickets/public.rs
+ * and blocks/contact/pages.rs):
  * deliberately NOT `display:none`/`[hidden]` -- some bots skip fields hidden
  * that way but still fill in ones only moved off-screen, which is what
  * makes this trap effective. Sighted users never see it; `aria-hidden` on

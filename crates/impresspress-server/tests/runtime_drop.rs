@@ -60,6 +60,7 @@ const FEATURE_BLOCKS: &[&str] = &[
     "impresspress/userportal",
     "impresspress/products",
     "impresspress/signal",
+    "impresspress/contact",
 ];
 
 /// Answers every request with the user `require_user` resolves its

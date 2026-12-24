@@ -45,6 +45,7 @@ const SNAPSHOTTED_BLOCKS: &[(&str, &[&str])] = &[
     ("vector", &["/b/vector"]),
     ("legalpages", &["/b/legalpages"]),
     ("signal", &["/b/signal"]),
+    ("contact", &["/b/contact"]),
 ];
 
 /// Blocks whose snapshot exists only under a non-default feature: the block,

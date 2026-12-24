@@ -918,6 +918,23 @@ impl TestContext {
         ctx.running_as("impresspress/signal")
     }
 
+    /// Build a `TestContext` with admin, auth and contact migrations applied,
+    /// running as `impresspress/contact` (see [`Self::running_as`]); stage
+    /// and assert through [`Self::fixture`].
+    ///
+    /// Auth's, because its table counts the block's limits on wasm32.
+    #[cfg(feature = "block-contact")]
+    pub async fn with_contact() -> Self {
+        let mut ctx = Self::with_auth().await;
+        ctx.apply_block_migrations(&crate::blocks::contact::migrations::MIGRATIONS)
+            .await;
+        ctx.register_block(
+            "impresspress/contact",
+            Arc::new(crate::blocks::contact::ContactBlock::new()),
+        );
+        ctx.running_as("impresspress/contact")
+    }
+
     /// Build a `TestContext` with admin + dev-sandbox migrations applied, the
     /// `impresspress/dev` block registered over `control`, and the `/b/dev`
     /// `Admin` extra route added the way `ImpresspressBuilder::add_route`

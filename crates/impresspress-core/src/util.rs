@@ -825,6 +825,26 @@ pub fn parse_body_value(data: &[u8]) -> Result<serde_json::Value, serde_json::Er
     Ok(serde_json::Value::Object(obj))
 }
 
+/// Whether `value`, trimmed, can be an e-mail address somebody typed: at most
+/// 254 bytes, one `@` with something before it and a domain with a dot after
+/// it, no white space and no control character.
+///
+/// It says nothing about whether the address exists. An empty value is no
+/// address: a form in which it is optional asks only about one that was given.
+pub fn validate_email(value: &str) -> Result<(), String> {
+    let value = value.trim();
+    let plausible = value.len() <= 254
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+        && value.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && domain.contains('.') && !domain.contains('@')
+        });
+    if plausible {
+        Ok(())
+    } else {
+        Err("email address is invalid".into())
+    }
+}
+
 /// Encode client-side [`Filter`](wafer_block::db::Filter)s as all-leaf wire
 /// [`FilterNode`](wafer_block::wire::database::FilterNode)s for a typed
 /// `db::aggregate` request. Mirrors `wafer-core`'s internal
@@ -1684,6 +1704,36 @@ mod tests {
         assert!(validate_url_value("https://metadata.google.internal./x").is_err());
         // A normal hostname that merely contains the string is still allowed.
         assert!(validate_url_value("https://metadata.google.internal.example.com/x").is_ok());
+    }
+
+    #[test]
+    fn an_email_address_is_one_somebody_can_answer_to() {
+        let longest = format!("{}@example.test", "a".repeat(241));
+        assert_eq!(longest.len(), 254);
+        for good in [
+            "ann@example.test",
+            " ann@example.test\n",
+            "Ann.Lee+site@mail.example.test",
+            "\u{e4}nn@ex\u{e4}mple.test",
+            &longest,
+        ] {
+            assert_eq!(validate_email(good), Ok(()), "{good:?}");
+        }
+        for bad in [
+            "",
+            "  ",
+            "ann",
+            "@example.test",
+            "ann@",
+            "ann@example",
+            "ann@bo@example.test",
+            "ann lee@example.test",
+            "ann@example.test\nBcc: bo@example.test",
+            "ann\u{0}@example.test",
+            &format!("a{longest}"),
+        ] {
+            assert!(validate_email(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

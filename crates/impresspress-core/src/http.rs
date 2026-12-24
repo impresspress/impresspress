@@ -15,6 +15,7 @@
 //! carries the [`WWW_AUTHENTICATE`] challenge. [`json_request`] decodes a
 //! JSON request body only when the request says it is one, and
 //! [`err_unsupported_media_type`] is the `415` it answers otherwise.
+//! [`err_payload_too_large`] is the `413` of a body over a limit.
 
 pub use wafer_block::{
     err_bad_request, err_conflict, err_forbidden, err_internal, err_internal_no_cause,
@@ -111,25 +112,39 @@ pub fn err_unavailable(message: &str) -> OutputStream {
 /// `415` — the request body is not in a media type this route accepts.
 ///
 /// An `InvalidArgument` error whose status is overridden to 415, the way
-/// `pipeline::payload_too_large_error` overrides its 413: no `ErrorCode`
-/// maps to 415, and a bare 400 would tell the client its JSON was malformed
-/// when the problem is that it did not say it was sending JSON.
+/// [`err_payload_too_large`] overrides its 413: no `ErrorCode` maps to 415,
+/// and a bare 400 would tell the client its JSON was malformed when the
+/// problem is that it did not say it was sending JSON.
 pub fn err_unsupported_media_type(message: &str) -> OutputStream {
-    let mut error = WaferError::new(ErrorCode::InvalidArgument, message);
+    err_with_status(ErrorCode::InvalidArgument, 415, message)
+}
+
+/// `413` — the request body is larger than this route takes.
+///
+/// A `ResourceExhausted` error whose status is overridden to 413: no
+/// `ErrorCode` maps to 413, and the code's own 429 would tell the client to
+/// send the same body again later.
+pub fn err_payload_too_large(message: &str) -> OutputStream {
+    err_with_status(ErrorCode::ResourceExhausted, 413, message)
+}
+
+/// An error answered with `status` instead of the one its code maps to.
+fn err_with_status(code: ErrorCode, status: u16, message: &str) -> OutputStream {
+    let mut error = WaferError::new(code, message);
     error.meta.push(MetaEntry {
         key: wafer_run::META_RESP_STATUS.to_string(),
-        value: "415".to_string(),
+        value: status.to_string(),
     });
     OutputStream::error(error)
 }
 
 /// Whether `content_type` (a raw `Content-Type` header value) is
-/// `application/json`, parameters such as `; charset=utf-8` allowed.
-fn is_json_media_type(content_type: &str) -> bool {
+/// `media_type`, parameters such as `; charset=utf-8` allowed.
+pub(crate) fn is_media_type(content_type: &str, media_type: &str) -> bool {
     content_type
         .split(';')
         .next()
-        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"))
+        .is_some_and(|sent| sent.trim().eq_ignore_ascii_case(media_type))
 }
 
 /// Decode `input` as a JSON `T`, but only when the request declares
@@ -150,7 +165,7 @@ pub async fn json_request<T: serde::de::DeserializeOwned>(
     msg: &Message,
     input: InputStream,
 ) -> Result<T, OutputStream> {
-    if !is_json_media_type(msg.header("content-type")) {
+    if !is_media_type(msg.header("content-type"), "application/json") {
         return Err(err_unsupported_media_type(
             "Content-Type must be application/json",
         ));

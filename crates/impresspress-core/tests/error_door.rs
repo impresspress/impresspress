@@ -39,10 +39,10 @@
 //! the allowlist sent it to.
 //!
 //! That last blind spot is closed for every block in `GATED_BLOCKS` — the
-//! whole of `admin`, `auth`, `auth_ui`, `dev`, `files`, `legalpages`, `llm`,
-//! `messages`, `products`, `signal`, `tickets`, `userportal` and `vector`,
-//! and the top-level `email.rs` and `fastembed.rs`: every block that calls
-//! `err_internal` at all. Whether an
+//! whole of `admin`, `auth`, `auth_ui`, `contact`, `dev`, `files`,
+//! `legalpages`, `llm`, `messages`, `products`, `signal`, `tickets`,
+//! `userportal` and `vector`, and the top-level `email.rs` and
+//! `fastembed.rs`: every block that calls `err_internal` at all. Whether an
 //! `err_internal(label, cause)` there wraps a database call is a reading job
 //! per site, so the second gate below does not guess: every `err_internal`
 //! tail left in a gated file is inventoried by its label, with the reason it
@@ -337,6 +337,7 @@ const GATED_BLOCKS: &[&str] = &[
     "admin",
     "auth",
     "auth_ui",
+    "contact",
     "dev",
     "email.rs",
     "fastembed.rs",

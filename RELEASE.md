@@ -48,7 +48,8 @@ that they are elsewhere.
   that takes `http://localhost:<port>`, not `http://0.0.0.0:<port>`, and a
   Safari of version 27 or later.
 - **A page at the site's address** is the site's own, whatever a proxy puts in
-  `Host`: people sign in, save and sign out there, over plain http as well.
+  `Host`: people sign in, save, sign out and send the contact form there, over
+  plain http as well.
 - **An address** is `https://` with any host, or `http://` with one that is only
   reached in a home or office network: a private IP address, a name without a
   dot, or one that ends in `.local`, `.lan`, `.home`, `.corp`, `.internal`,
@@ -125,6 +126,45 @@ says where the site is, and what needs it says when it is missing.
   `config_vars::ENVIRONMENT_KEY` is gone. `csrf::request_origin` takes the
   context as well and returns a `Result`.
   `verify_access_token` compares every issuer it is given, an empty one too.
+
+### Contact form: a new block and table
+
+**What changes.** Every site has a contact form under `/b/contact/`, and a table
+for its messages, `impresspress__contact__messages`. Two lines of HTML show the
+form on any page of the site:
+
+```html
+<impresspress-contact-form><a href="/b/contact/form">Send us a message</a></impresspress-contact-form>
+<script src="/b/contact/form.js" defer></script>
+```
+
+It asks for a name, an e-mail address and a message. Without JavaScript the link
+leads to a page with the same form. A visitor can send 3 messages an hour, and a
+site takes 100. An administrator reads them, newest first, at
+`GET /b/contact/api/messages`. A message stays until somebody deletes its row.
+
+**Why.** A site takes messages without a service elsewhere and without a setting
+of its own.
+
+**Who has to act.** Whoever
+
+- runs a native site behind a reverse proxy without
+  `IMPRESSPRESS_TRUSTED_PROXIES`: all its visitors count as one there, so the
+  fourth message within an hour is refused, whoever sends it,
+- has a route of their own under `/b/contact/`, which the new block now answers,
+- has a block of their own called `contact` in a development sandbox: the form
+  hides it, the sandbox does not build it again, and a site exported with it is
+  refused at its import,
+- or does not want the form.
+
+**What to do.**
+
+- Set `IMPRESSPRESS_TRUSTED_PROXIES` to the proxy's address.
+- Move your route to another path.
+- Give your block another name.
+- Switch the block `impresspress/contact` off. The script and the page with the
+  form are then not found, so take the two lines out of the pages that hold
+  them.
 
 ### Cloudflare: an update goes through with API keys and shared files
 

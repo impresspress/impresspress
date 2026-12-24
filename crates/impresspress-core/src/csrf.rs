@@ -178,7 +178,8 @@ pub enum Origin {
 
 /// Classify where `msg` came from. The single source of that answer for
 /// layer 1 ([`enforce_origin_policy`]), session issuance
-/// ([`SessionIssuance::verify`]) and the public form of the tickets block.
+/// ([`SessionIssuance::verify`]) and the public forms of the contact and
+/// tickets blocks.
 ///
 /// The primary signal is Fetch Metadata, sent by every modern browser for
 /// essentially all requests (fetch/XHR, `<form>` submission, `htmx`),
