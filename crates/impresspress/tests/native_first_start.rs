@@ -305,6 +305,9 @@ async fn a_new_site_says_how_to_get_an_administrator() {
     let page = format!("http://localhost:{port}/b/auth/bootstrap");
     let form = reqwest::get(&page).await.expect("open the page");
     let form = form.text().await.expect("read the page");
+    // The long name may wrap at these.
+    let shown = form.replace("<wbr>", "");
+    assert!(shown.contains(BOOTSTRAP_ADMIN_TOKEN_KEY), "{form}");
     let csrf = form
         .split(r#"name="csrf_token" value=""#)
         .nth(1)

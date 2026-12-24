@@ -389,8 +389,8 @@ INFO impresspress_server: open http://localhost:8090
 ```
 
 It is in the JSON log too, and in the log of an app that embeds
-`impresspress_server::run`. For port 0 there is no such line, and the
-`listening` line above has the port that the system chose. Besides that:
+`impresspress_server::run`. For port 0 there is no such line, and the log's
+`listening` line has the port that the system chose. Besides that:
 
 - A site without an administrator says at every start how to get one: which
   setting takes the token, the page where it is entered, and for how long. After
@@ -408,7 +408,7 @@ It is in the JSON log too, and in the log of an app that embeds
 
 - reads the `debug` lines of a server,
 - or has set an empty `RUST_LOG=` to keep the log short. Empty counts as not
-  set, like every other setting.
+  set, like the path and listen settings.
 
 **What to do.**
 

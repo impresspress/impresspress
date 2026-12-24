@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
 };
 
@@ -793,15 +793,14 @@ fn listen_with_port(listen: &str, port: u16) -> Result<String> {
 }
 
 /// The address to open for a server that listens on `listen`: `localhost` for
-/// one that listens on every address of the machine or on the one `localhost`
-/// is, and otherwise the host `listen` has. `None` for port 0.
+/// one that listens on every address of the machine or on `127.0.0.1`, and
+/// otherwise the host `listen` has. That includes `[::1]`, because `localhost`
+/// can be `127.0.0.1` alone. `None` for port 0.
 fn address_to_open(listen: &str) -> Option<String> {
     let (host, port) = listen.rsplit_once(':')?;
     let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
     let host = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        Ok(ip) if ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST || ip == Ipv6Addr::LOCALHOST => {
-            "localhost".to_string()
-        }
+        Ok(ip) if ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST => "localhost".to_string(),
         Ok(IpAddr::V6(ip)) => format!("[{ip}]"),
         _ => host.to_string(),
     };
@@ -921,9 +920,9 @@ mod infra_config_tests {
             ("0.0.0.0:8090", Some("http://localhost:8090")),
             ("[::]:8090", Some("http://localhost:8090")),
             ("127.0.0.1:8090", Some("http://localhost:8090")),
-            ("[::1]:8090", Some("http://localhost:8090")),
             ("localhost:8090", Some("http://localhost:8090")),
-            // `localhost` is not this one.
+            // `localhost` need not be these two.
+            ("[::1]:8090", Some("http://[::1]:8090")),
             ("127.0.0.2:8090", Some("http://127.0.0.2:8090")),
             ("192.168.1.5:80", Some("http://192.168.1.5:80")),
             ("[2001:db8::5]:8090", Some("http://[2001:db8::5]:8090")),
