@@ -1,3 +1,17 @@
+//! The functions of `js/bridge.js`, as Rust calls them.
+//!
+//! **An import that waits (`async fn`) takes bytes as a [`Uint8Array`], never
+//! as `&[u8]`.** The caller makes it with `Uint8Array::from(bytes)`: a copy
+//! that has its buffer to itself. A slice would reach JavaScript as a view into
+//! the program's memory, and that is not enough, for two reasons:
+//!
+//! - The memory can grow while the function waits, because another request
+//!   needs more. The view is empty from then on, and Chromium and Firefox
+//!   write no bytes and report no error.
+//! - Into a file, WebKit (Safari) writes the whole buffer behind a view, not
+//!   the part that the view shows.
+
+use js_sys::Uint8Array;
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(module = "/js/bridge.js")]
@@ -48,7 +62,7 @@ extern "C" {
     pub async fn storage_put(
         folder: &str,
         key: &str,
-        data: &[u8],
+        data: Uint8Array,
         content_type: &str,
     ) -> Result<JsValue, JsValue>;
 
@@ -87,7 +101,7 @@ extern "C" {
     /// Append one chunk to a chunked write. Rejects on an unknown id rather
     /// than dropping the bytes.
     #[wasm_bindgen(catch, js_name = storagePutStreamChunk)]
-    pub async fn storage_put_stream_chunk(id: &str, chunk: &[u8]) -> Result<JsValue, JsValue>;
+    pub async fn storage_put_stream_chunk(id: &str, chunk: Uint8Array) -> Result<JsValue, JsValue>;
 
     /// Close a chunked write and write its metadata sidecar, with the size
     /// counted from the chunks that actually arrived.
@@ -163,7 +177,7 @@ extern "C" {
 
     /// Execute an HTTP fetch request.
     /// `headers_json` is a JSON object of header key/value pairs.
-    /// `body` is the request body bytes (pass empty slice for no body).
+    /// `body` is the request body bytes (empty for no body).
     /// `max_response_bytes` caps the response body: an advertised
     /// `Content-Length` above it is refused before a byte is read, and the
     /// running total is checked per chunk for a response that advertises
@@ -183,7 +197,7 @@ extern "C" {
         method: &str,
         url: &str,
         headers_json: &str,
-        body: &[u8],
+        body: Uint8Array,
         max_response_bytes: f64,
     ) -> Result<JsValue, JsValue>;
 
@@ -206,7 +220,7 @@ extern "C" {
         method: &str,
         url: &str,
         headers_json: &str,
-        body: &[u8],
+        body: Uint8Array,
     ) -> Result<JsValue, JsValue>;
 
     // ─── Asset loader bridge (SW → main thread) ───────────────────────────────
@@ -348,6 +362,20 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::*;
+
+    /// The rule for bytes at the top of this file, for the next import too.
+    #[wasm_bindgen_test]
+    fn no_import_that_waits_takes_a_view_of_memory() {
+        let (imports, _) = include_str!("bridge.rs")
+            .split_once("mod tests {")
+            .expect("the tests come after the imports");
+        let waiting: Vec<&str> = imports.split("pub async fn ").skip(1).collect();
+        assert!(!waiting.is_empty());
+        for import in waiting {
+            let signature = import.split(';').next().unwrap_or(import);
+            assert!(!signature.contains('['), "{signature}");
+        }
+    }
 
     #[wasm_bindgen_test]
     fn describe_prefers_message_over_bare_string_fallback() {

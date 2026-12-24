@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use chrono::Utc;
+use js_sys::Uint8Array;
 use serde::Deserialize;
 use wafer_block::{InputStream, OutputStream};
 use wafer_core::interfaces::storage::service::{
@@ -176,7 +177,7 @@ impl ChunkSource for BridgeReader {
         // `Vec<u8>` never reaches. A byte array therefore fell back to
         // iterating element by element, allocating an iterator-result object
         // per byte — about 65,536 boundary crossings per 64 KiB chunk.
-        match value.dyn_ref::<js_sys::Uint8Array>() {
+        match value.dyn_ref::<Uint8Array>() {
             Some(bytes) => Ok(Some(bytes.to_vec())),
             None => Err(format!(
                 "expected a Uint8Array chunk, got {}",
@@ -332,7 +333,8 @@ async fn stream_to_opfs(
                 return Err(StorageError::Body(e));
             }
         };
-        if let Err(e) = bridge::storage_put_stream_chunk(&id, &chunk).await {
+        let chunk = Uint8Array::from(chunk.as_slice());
+        if let Err(e) = bridge::storage_put_stream_chunk(&id, chunk).await {
             bridge::storage_put_stream_abort(&id).await;
             return Err(map_rejection(e));
         }
@@ -374,7 +376,8 @@ impl StorageService for BrowserStorageService {
         content_type: &str,
     ) -> Result<(), StorageError> {
         let ticket = with_cache(|cache| cache.invalidate(folder, key));
-        let written = await_bridge(bridge::storage_put(folder, key, data, content_type))
+        let bytes = Uint8Array::from(data);
+        let written = await_bridge(bridge::storage_put(folder, key, bytes, content_type))
             .await
             .map(|_| ());
         match written {
@@ -894,82 +897,13 @@ mod tests {
 #[cfg(all(test, target_arch = "wasm32"))]
 mod listing {
     use wafer_core::interfaces::storage::service::{ListOptions, StorageError, StorageService};
-    use wasm_bindgen::prelude::wasm_bindgen;
     use wasm_bindgen_test::wasm_bindgen_test;
 
-    use super::BrowserStorageService;
-
-    #[wasm_bindgen(inline_js = r#"
-export function installMemoryOpfsWithDirs() {
-    const notFound = (name) => new DOMException(`no such entry: ${name}`, 'NotFoundError');
-    const makeFile = () => {
-        let bytes = new Uint8Array(0);
-        return {
-            kind: 'file',
-            async getFile() { return new Blob([bytes]); },
-            async createWritable() {
-                const parts = [];
-                return {
-                    async write(chunk) {
-                        parts.push(typeof chunk === 'string'
-                            ? new TextEncoder().encode(chunk)
-                            : new Uint8Array(chunk));
-                    },
-                    async close() {
-                        const out = new Uint8Array(parts.reduce((n, p) => n + p.byteLength, 0));
-                        let at = 0;
-                        for (const p of parts) { out.set(p, at); at += p.byteLength; }
-                        bytes = out;
-                    },
-                };
-            },
-        };
-    };
-    const makeDir = () => {
-        const dirs = new Map();
-        const files = new Map();
-        return {
-            kind: 'directory',
-            async getDirectoryHandle(name, opts = {}) {
-                if (!dirs.has(name)) {
-                    if (!opts.create) throw notFound(name);
-                    dirs.set(name, makeDir());
-                }
-                return dirs.get(name);
-            },
-            async getFileHandle(name, opts = {}) {
-                if (!files.has(name)) {
-                    if (!opts.create) throw notFound(name);
-                    files.set(name, makeFile());
-                }
-                return files.get(name);
-            },
-            async removeEntry(name) {
-                if (!files.delete(name) && !dirs.delete(name)) throw notFound(name);
-            },
-            async *entries() {
-                for (const entry of dirs) yield entry;
-                for (const entry of files) yield entry;
-            },
-        };
-    };
-    const root = makeDir();
-    Object.defineProperty(globalThis.navigator, 'storage', {
-        configurable: true,
-        value: { async getDirectory() { return root; } },
-    });
-}
-"#)]
-    extern "C" {
-        /// A fresh in-memory OPFS with nested directories, answering the
-        /// handle calls `bridge.js`'s storage functions make.
-        #[wasm_bindgen(js_name = installMemoryOpfsWithDirs)]
-        fn install_memory_opfs_with_dirs();
-    }
+    use super::{memory_opfs::install_memory_storage_opfs, BrowserStorageService};
 
     #[wasm_bindgen_test]
     async fn list_reports_the_byte_size_put_wrote() {
-        install_memory_opfs_with_dirs();
+        install_memory_storage_opfs();
         let store = BrowserStorageService;
         store
             .put("blobs", "aa/one", &[7u8; 5], "application/octet-stream")
@@ -1025,7 +959,7 @@ export function installMemoryOpfsWithDirs() {
     /// `wafer-block-local-storage`, and not a failure of the store.
     #[wasm_bindgen_test]
     async fn a_cursor_the_store_never_handed_out_is_an_invalid_argument() {
-        install_memory_opfs_with_dirs();
+        install_memory_storage_opfs();
 
         let refused = BrowserStorageService
             .list(
@@ -1227,27 +1161,21 @@ mod drain_loop {
     }
 }
 
-/// **The read cache in front of real `bridge.js`.** Each test drives
-/// `BrowserStorageService` through bridge.js's real storage functions against
-/// an in-memory OPFS that counts file reads, so "served from the cache" is
-/// measured as "no OPFS file was read", not inferred from the bytes.
-///
-/// Under `wasm-pack test --node`, `js/test/node-hooks.mjs` is what lets
-/// bridge.js load at all (see its header). The fake is a directory tree —
-/// the flat one `database.rs` installs for its single database file cannot
-/// hold nested storage folders and keys — with the surface bridge.js's
+/// The browser's files (OPFS) in memory, for the storage tests: a directory
+/// tree — the flat one `database.rs` installs for its single database file
+/// cannot hold nested storage folders and keys — with the surface bridge.js's
 /// storage functions use: create-on-demand directory and file handles,
 /// `removeEntry` (recursive or refusing a non-empty directory, as OPFS does),
 /// `entries()`, and files whose `getFile()` answers a real `Blob`.
+///
+/// `write()` takes an array only with its buffer to itself, the one kind that
+/// every browser stores as it is (`bridge.rs` says why).
 #[cfg(all(test, target_arch = "wasm32"))]
-mod cached_service {
-    use wafer_block::{InputStream, OutputStream};
-    use wafer_core::interfaces::storage::service::{StorageError, StorageService};
+mod memory_opfs {
     use wasm_bindgen::prelude::wasm_bindgen;
-    use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::{BrowserStorageService, READ_CACHE};
-    use crate::storage_cache::{ReadCache, MAX_ENTRY_BYTES};
+    use crate::storage_cache::ReadCache;
 
     #[wasm_bindgen(inline_js = r#"
 let reads = 0;
@@ -1264,6 +1192,10 @@ function makeFile() {
             const parts = [];
             return {
                 async write(chunk) {
+                    const { byteLength, buffer } = chunk;
+                    if (buffer && buffer.byteLength !== byteLength) {
+                        throw new TypeError(`write() got a view: ${byteLength} of ${buffer.byteLength} bytes`);
+                    }
                     parts.push(typeof chunk === 'string'
                         ? new TextEncoder().encode(chunk)
                         : new Uint8Array(chunk));
@@ -1326,27 +1258,127 @@ export function installMemoryStorageOpfs() {
         /// A fresh, empty in-memory OPFS directory tree behind
         /// `navigator.storage.getDirectory()`.
         #[wasm_bindgen(js_name = installMemoryStorageOpfs)]
-        fn install_memory_storage_opfs();
+        pub(super) fn install_memory_storage_opfs();
 
         /// How many OPFS files (objects and metadata sidecars) have been read
         /// since the last install.
         #[wasm_bindgen(js_name = opfsReads)]
-        fn opfs_reads() -> u32;
+        pub(super) fn opfs_reads() -> u32;
     }
-
-    const FOLDER: &str = "wafer-run/web/site";
 
     /// An empty OPFS and an empty read cache: the cache is per worker, so a
     /// previous test's entries would otherwise answer for this test's keys.
-    fn fresh_storage() -> BrowserStorageService {
+    pub(super) fn fresh_storage() -> BrowserStorageService {
         install_memory_storage_opfs();
         forget_cache();
         BrowserStorageService
     }
 
-    fn forget_cache() {
+    pub(super) fn forget_cache() {
         READ_CACHE.with(|cache| *cache.borrow_mut() = ReadCache::new());
     }
+}
+
+/// **What a stored file holds**: the bytes it was given, all of them and no
+/// others. Each test reads the file with the cache emptied, because the cache
+/// answers with the bytes it was given whatever the file holds.
+#[cfg(all(test, target_arch = "wasm32"))]
+mod stored_files {
+    use std::{
+        future::{poll_fn, Future},
+        pin::pin,
+    };
+
+    use futures::stream;
+    use wafer_block::InputStream;
+    use wafer_core::interfaces::storage::service::StorageService;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::{
+        memory_opfs::{forget_cache, fresh_storage},
+        BrowserStorageService,
+    };
+
+    /// Runs `work` and lets the program's memory grow every time it waits, as
+    /// it does when another request allocates in the meantime.
+    async fn while_memory_grows<T>(work: impl Future<Output = T>) -> T {
+        let mut work = pin!(work);
+        poll_fn(|cx| {
+            let step = work.as_mut().poll(cx);
+            assert_ne!(core::arch::wasm32::memory_grow::<0>(1), usize::MAX);
+            step
+        })
+        .await
+    }
+
+    const BYTES: &[u8] = b"some bytes";
+
+    async fn put(svc: &BrowserStorageService) {
+        svc.put("files", "k", BYTES, "text/plain")
+            .await
+            .expect("put");
+    }
+
+    async fn put_streaming(svc: &BrowserStorageService) {
+        let (head, tail) = BYTES.split_at(4);
+        let chunks = stream::iter([Ok(head.to_vec()), Ok(tail.to_vec())]);
+        svc.put_streaming("files", "k", InputStream::from_stream(chunks), "text/plain")
+            .await
+            .expect("put_streaming");
+    }
+
+    async fn assert_stored(svc: &BrowserStorageService) {
+        forget_cache();
+        let (stored, _) = svc.get("files", "k").await.expect("get");
+        assert_eq!(stored, BYTES);
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_put_stores_the_bytes_it_was_given() {
+        let svc = fresh_storage();
+        put(&svc).await;
+        assert_stored(&svc).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_put_stores_its_bytes_when_memory_grows_on_the_way() {
+        let svc = fresh_storage();
+        while_memory_grows(put(&svc)).await;
+        assert_stored(&svc).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_streamed_put_stores_the_bytes_it_was_given() {
+        let svc = fresh_storage();
+        put_streaming(&svc).await;
+        assert_stored(&svc).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_streamed_put_stores_its_bytes_when_memory_grows_on_the_way() {
+        let svc = fresh_storage();
+        while_memory_grows(put_streaming(&svc)).await;
+        assert_stored(&svc).await;
+    }
+}
+
+/// **The read cache in front of real `bridge.js`.** Each test drives
+/// `BrowserStorageService` through bridge.js's real storage functions against
+/// an in-memory OPFS that counts file reads, so "served from the cache" is
+/// measured as "no OPFS file was read", not inferred from the bytes.
+///
+/// Under `wasm-pack test --node`, `js/test/node-hooks.mjs` is what lets
+/// bridge.js load at all (see its header).
+#[cfg(all(test, target_arch = "wasm32"))]
+mod cached_service {
+    use wafer_block::{InputStream, OutputStream};
+    use wafer_core::interfaces::storage::service::{StorageError, StorageService};
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::memory_opfs::{forget_cache, fresh_storage, opfs_reads};
+    use crate::storage_cache::MAX_ENTRY_BYTES;
+
+    const FOLDER: &str = "wafer-run/web/site";
 
     async fn body(stream: OutputStream) -> Vec<u8> {
         stream

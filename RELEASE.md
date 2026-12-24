@@ -19,6 +19,26 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Browser: a stored file holds the bytes it was given
+
+**What changes.** An app that runs in the browser keeps its files there: what
+its visitors upload, the pages of a site, the files of a development sandbox.
+Such a file now holds exactly the bytes it was given, in every browser, on this
+visit and on the next, also when the app needed more memory while it stored it.
+
+**Who has to act.** Whoever has such an app with visitors in Safari. A file that
+an earlier version stored there cannot be read, and this version does not bring
+it back. The database is not affected: accounts, settings and messages are
+there.
+
+**What to do.** Ask those visitors to upload their files again: a file stored
+again is right from then on. In a development sandbox, and on a site made with
+one, the pages are such files too, and they cannot be stored again over the old
+ones. There, the visitor clears the site's data in Safari's settings. The app
+then starts as on a first visit: the pages it came with are there, and what the
+visitor had in the database is gone. In another browser, only a file that is
+empty needs any of this.
+
 ### Site address: mailed links, checkout and provider sign-in need it
 
 **What changes.** A site mails no links, starts no checkout that returns to it
