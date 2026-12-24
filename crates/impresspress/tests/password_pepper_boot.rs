@@ -70,13 +70,14 @@ fn infra_for(db_path: &Path, storage_root: &Path) -> InfraConfig {
 }
 
 /// What `run()` passes `password_peppers_from_env`: a lookup into the process
-/// environment, here a fixed map, so no test mutates the real one.
-fn process_env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+/// environment (`impresspress_native::env_text`), here a fixed map, so no
+/// test mutates the real one.
+fn process_env(vars: &[(&str, &str)]) -> impl Fn(&str) -> anyhow::Result<Option<String>> {
     let vars: HashMap<String, String> = vars
         .iter()
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
         .collect();
-    move |key| vars.get(key).cloned()
+    move |key| Ok(vars.get(key).cloned())
 }
 
 /// The app config `run()` collects: a bootstrap admin — and the pepper
@@ -531,6 +532,20 @@ fn a_malformed_pepper_fails_the_boot_naming_the_variable() {
         err.to_string().contains(PASSWORD_PEPPER_REQUIRED_VAR),
         "{err}"
     );
+}
+
+/// A variable that cannot be read fails the boot, whichever of the three it
+/// is: it does not count as unset, which would leave the pepper out.
+#[test]
+fn an_unreadable_pepper_variable_fails_the_boot() {
+    for unreadable in PEPPER_VARS {
+        let err = password_peppers_from_env(|key| {
+            anyhow::ensure!(key != unreadable, "{key} cannot be read");
+            Ok(None)
+        })
+        .expect_err(unreadable);
+        assert!(err.to_string().contains(unreadable), "{err}");
+    }
 }
 
 /// `Debug` of the parsed pepper — what a `{:?}` of boot state would print —

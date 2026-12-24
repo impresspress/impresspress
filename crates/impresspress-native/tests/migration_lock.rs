@@ -142,6 +142,72 @@ async fn hold_the_lock_until_killed() {
     std::future::pending::<()>().await;
 }
 
+/// The lock file, a new one and one that is there, has the mode of the
+/// database: beside one that is shared through its group it is open to the
+/// group and to nobody else. While there is no database, only this process's
+/// user can open it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_lock_file_has_the_mode_of_the_database() {
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+    let create = |file: &Path, mode| {
+        std::fs::write(file, "").expect("create the file");
+        std::fs::set_permissions(file, Permissions::from_mode(mode)).expect("set its mode");
+    };
+    for (database, lock, expected) in [
+        (None, None, 0o600),
+        (None, Some(0o644), 0o600),
+        (Some(0o600), None, 0o600),
+        (Some(0o600), Some(0o644), 0o600),
+        (Some(0o660), None, 0o660),
+        (Some(0o660), Some(0o664), 0o660),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // The database can be behind a link; the lock file is beside the link.
+        let path = dir.path().join("site.db");
+        std::os::unix::fs::symlink(dir.path().join("volume.db"), &path).expect("create the link");
+        let lock_path = sqlite_lock_path(path.to_str().expect("utf-8 path"));
+        if let Some(mode) = database {
+            create(&dir.path().join("volume.db"), mode);
+        }
+        if let Some(mode) = lock {
+            create(&lock_path, mode);
+        }
+
+        let _held = MigrationLock::acquire(&sqlite(&path))
+            .await
+            .expect("take the lock");
+        let mode = std::fs::metadata(&lock_path)
+            .expect("the lock file is there")
+            .permissions()
+            .mode();
+        let octal = |mode: Option<u32>| mode.map(|mode| format!("{:o}", mode & 0o777));
+        assert_eq!(
+            octal(Some(mode)),
+            octal(Some(expected)),
+            "the database had {:?} and the lock file {:?}",
+            octal(database),
+            octal(lock)
+        );
+    }
+}
+
+/// The settings of a server on the SQLite database at `db_path`.
+#[cfg(unix)]
+fn sqlite(db_path: &Path) -> impresspress_native::InfraConfig {
+    impresspress_native::InfraConfig {
+        listen: String::new(),
+        db_type: wafer_sql_utils::Backend::Sqlite,
+        db_path: db_path.to_str().expect("utf-8 path").to_string(),
+        db_url: None,
+        storage_type: "local".to_string(),
+        storage_root: String::new(),
+        model_cache_dir: String::new(),
+        listener: Default::default(),
+    }
+}
+
 /// On PostgreSQL the lock is a session-level advisory lock: a second process
 /// waits for it, a holder whose session ends learns the lock is lost, and the
 /// server hands the lock to the waiter without any take-over.
