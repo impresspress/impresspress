@@ -51,6 +51,18 @@ const refusedMigration = () => async () => {
 };
 const REFUSED = `runtime initialize() failed: MigrationRefused: ${REFUSED_MESSAGE}`;
 
+// What `initialize()` rejects with when the bundle offers what this runtime
+// does not know (`[sandbox] offer`): the error impresspress-web makes before
+// it opens the database.
+const UNKNOWN_OFFER_MESSAGE =
+  'this bundle\'s service worker names an offer its runtime does not know ("all" is not an offer; it is "everything" or "pages") — rebuild the bundle';
+const unknownOffer = () => async () => {
+  const error = new Error(UNKNOWN_OFFER_MESSAGE);
+  error.name = 'OfferUnknown';
+  throw error;
+};
+const UNKNOWN_OFFER = `runtime initialize() failed: OfferUnknown: ${UNKNOWN_OFFER_MESSAGE}`;
+
 // What a worker built with no sandbox ('none', the default rendering) says
 // over a runtime compiled as `compiled`.
 const builtFor = (compiled) =>
@@ -343,6 +355,21 @@ test('a refused migration stops the worker at stage `migration`, and erases noth
 
     await assertStoppedAnswer(response, REFUSED, 'migration', RESTART);
     assertSentToBootShell(worker, REFUSED, 'migration');
+  }
+});
+
+// An offer the runtime does not know is a bundle put together wrong, found
+// before the database is opened: stage `build`, like a runtime of another
+// sandbox mode, which no recovery erases for.
+test('an offer the runtime does not know stops the worker at stage `build`, and erases nothing', async (t) => {
+  captureConsole(t);
+  for (const wipe of [false, true]) {
+    const worker = await loadWorker({ initialize: unknownOffer() }, { wipe });
+
+    const { response } = await worker.request('/', { method: 'GET' });
+
+    await assertStoppedAnswer(response, UNKNOWN_OFFER, 'build', RESTART);
+    assertSentToBootShell(worker, UNKNOWN_OFFER, 'build');
   }
 });
 

@@ -1,4 +1,5 @@
-// What the rendered service worker does in each sandbox mode.
+// What the rendered service worker does in each sandbox mode, and in a
+// workspace for each thing a workspace may offer.
 //
 // `sw.js` declares the mode once (`const SANDBOX = '…';`, rendered from
 // `[sandbox] mode`) and two places read it: the check, before `initialize()`
@@ -9,21 +10,27 @@
 // in-browser compiler needs. A site — what the sandbox exports — must not:
 // isolation is what stops a page from embedding a third-party iframe, so an
 // exported site that kept it would be a worse site than the one its owner
-// built. The text of the branch is pinned in `tests/bundle_integration.rs`;
-// this drives it.
+// built. A workspace that offers pages only (`[sandbox] offer = "pages"`,
+// `const SANDBOX_OFFER = 'pages';`) compiles nothing, so it must not either.
+// The text of the branch is pinned in `tests/bundle_integration.rs`; this
+// drives it.
 //
 // Run by `the_rendered_worker_behaves_per_sandbox_mode`
 // in `tests/bundle_integration.rs`, which renders one worker per mode and
 // passes them in `SW_JS` ('none'), `SW_JS_SITE` and `SW_JS_WORKSPACE`, plus
-// a workspace built with an export shell in `SW_JS_EXPORT_SHELL`.
+// a workspace that offers pages only in `SW_JS_PAGES` and one built with an
+// export shell in `SW_JS_EXPORT_SHELL`.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { captureConsole, loadWorker } from './harness.mjs';
 
-const MODES = [
-  { sandbox: 'none', variable: 'SW_JS' },
-  { sandbox: 'site', variable: 'SW_JS_SITE' },
-  { sandbox: 'workspace', variable: 'SW_JS_WORKSPACE' }
+const MODES = ['none', 'site', 'workspace'];
+
+const WORKERS = [
+  { sandbox: 'none', offer: 'everything', variable: 'SW_JS' },
+  { sandbox: 'site', offer: 'everything', variable: 'SW_JS_SITE' },
+  { sandbox: 'workspace', offer: 'everything', variable: 'SW_JS_WORKSPACE' },
+  { sandbox: 'workspace', offer: 'pages', variable: 'SW_JS_PAGES' }
 ];
 
 /// A worker of `variable`'s rendering whose runtime records what
@@ -46,8 +53,10 @@ async function worker(variable) {
   return { ...loaded, initialized, served };
 }
 
-for (const { sandbox, variable } of MODES) {
-  test(`a '${sandbox}' worker checks its runtime's mode and hands initialize() none`, async (t) => {
+for (const { sandbox, offer, variable } of WORKERS) {
+  const built = `a '${sandbox}' worker that offers ${offer}`;
+
+  test(`${built} checks its runtime's mode and hands initialize() none`, async (t) => {
     captureConsole(t);
     const sw = await worker(variable);
 
@@ -62,10 +71,13 @@ for (const { sandbox, variable } of MODES) {
     // None of these was built with an export shell, and says so: the option
     // is handed, as null.
     assert.equal(sw.initialized[0].exportShell, null);
+    // What a workspace offers is the bundle's to say, not the build's, so
+    // the runtime is told: the one constant this worker reads too.
+    assert.equal(sw.initialized[0].offer, offer);
   });
 
-  for (const { sandbox: compiled } of MODES.filter((mode) => mode.sandbox !== sandbox)) {
-    test(`a '${sandbox}' worker over a runtime compiled as '${compiled}' stops before initialize()`, async (t) => {
+  for (const compiled of MODES.filter((mode) => mode !== sandbox)) {
+    test(`${built} stops before initialize() over a runtime compiled as '${compiled}'`, async (t) => {
       captureConsole(t);
       const initialized = [];
       const sw = await loadWorker(
@@ -90,7 +102,7 @@ for (const { sandbox, variable } of MODES) {
     });
   }
 
-  test(`a '${sandbox}' worker leaves /seed/ to the static host only if it runs the site runtime`, async (t) => {
+  test(`${built} leaves /seed/ to the static host only if it runs the site runtime`, async (t) => {
     captureConsole(t);
     const sw = await worker(variable);
 
@@ -100,14 +112,14 @@ for (const { sandbox, variable } of MODES) {
     assert.deepEqual(sw.served, sandbox === 'none' ? ['/seed/manifest.json'] : []);
   });
 
-  test(`a '${sandbox}' worker isolates a bypassed response only in a workspace`, async (t) => {
+  test(`${built} isolates a bypassed response only where blocks compile`, async (t) => {
     captureConsole(t);
     const sw = await worker(variable);
 
     // `/loader.js` is on every bundle's bypass list.
     const { response } = await sw.request('/loader.js');
     assert.deepEqual(sw.served, [], 'a bypassed path never reaches the runtime');
-    if (sandbox === 'workspace') {
+    if (sandbox === 'workspace' && offer === 'everything') {
       assert.ok(response, 'the workspace answers the bypassed request itself');
       assert.equal(response.headers.get('Cross-Origin-Embedder-Policy'), 'credentialless');
       assert.equal(response.headers.get('Cross-Origin-Opener-Policy'), 'same-origin');
@@ -116,7 +128,7 @@ for (const { sandbox, variable } of MODES) {
       assert.equal(
         response,
         undefined,
-        `a '${sandbox}' worker leaves the request to the browser, untouched`
+        `${built} leaves the request to the browser, untouched`
       );
       assert.equal(sw.network.length, 0);
     }

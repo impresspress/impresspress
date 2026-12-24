@@ -36,7 +36,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
         }
     }
 
-    let cookie = match clear_auth_cookie(ctx).await {
+    let cookie = match clear_auth_cookie(ctx, msg).await {
         Ok(cookie) => cookie,
         Err(e) => return crud::db_error_internal(e, "Logout could not build the cookie"),
     };

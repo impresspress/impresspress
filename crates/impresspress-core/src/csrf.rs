@@ -33,7 +33,10 @@
 //!    browser signal at all — and [`SessionIssuance::oauth_callback`], whose
 //!    cross-site navigation is defended by the single-use PKCE state it
 //!    consumed. The password-path handlers obtain it before any side effect;
-//!    the callback builds it from the state it has just consumed.
+//!    the callback builds it from the state it has just consumed. `verify`
+//!    also refuses a page whose browser would not keep the cookie
+//!    ([`crate::site_address::sign_in_needs_https`]), so nobody signs in and
+//!    finds themselves signed out.
 //!
 //! 2. [`token`] / [`hidden_field`] / [`verify`] — a stateless synchronizer
 //!    token for the plain (non-JS, non-`htmx`) SSR `<form>` POSTs in this
@@ -99,25 +102,33 @@ pub const ORIGIN_BLOCKED_REASON: &str =
 /// step (so `msg.user_id()` reflects whether the cookie's JWT actually
 /// verified) and before `routing::route_to_block`. Returns `Some(response)`
 /// to short-circuit with the 403 [`crate::ui::forbidden_response`] draws for
-/// [`ORIGIN_BLOCKED_REASON`], `None` to let the request proceed. The decision
-/// itself is [`origin_policy_refuses`].
+/// [`ORIGIN_BLOCKED_REASON`], or with the read's error when the decision needs
+/// the site's address and it cannot be read; `None` to let the request proceed.
+/// The decision itself is [`origin_policy_refuses`].
 pub async fn enforce_origin_policy(
     ctx: &dyn Context,
     msg: &Message,
     cookie_authenticated: bool,
 ) -> Option<OutputStream> {
-    if !origin_policy_refuses(msg, cookie_authenticated) {
-        return None;
+    match origin_policy_refuses(ctx, msg, cookie_authenticated).await {
+        Ok(false) => None,
+        Ok(true) => Some(origin_refusal(ctx, msg).await),
+        Err(e) => Some(address_unreadable(e)),
     }
-    Some(
-        crate::ui::forbidden_response(
-            ctx,
-            msg,
-            ORIGIN_BLOCKED_REASON,
-            crate::ui::SignedOutAction::SignIn,
-        )
-        .await,
+}
+
+async fn origin_refusal(ctx: &dyn Context, msg: &Message) -> OutputStream {
+    crate::ui::forbidden_response(
+        ctx,
+        msg,
+        ORIGIN_BLOCKED_REASON,
+        crate::ui::SignedOutAction::SignIn,
     )
+    .await
+}
+
+fn address_unreadable(e: WaferError) -> OutputStream {
+    crate::blocks::crud::db_error_internal(e, "Could not read the site's address")
 }
 
 /// Whether the CSRF origin policy refuses this request.
@@ -139,21 +150,26 @@ pub async fn enforce_origin_policy(
 /// signal at all ([`Origin::NoBrowserSignal`]) fails closed: the cookie is
 /// an ambient credential, so its presence alone proves nothing about who
 /// sent the request.
-fn origin_policy_refuses(msg: &Message, cookie_authenticated: bool) -> bool {
+async fn origin_policy_refuses(
+    ctx: &dyn Context,
+    msg: &Message,
+    cookie_authenticated: bool,
+) -> Result<bool, WaferError> {
     if !cookie_authenticated || msg.user_id().is_empty() || !is_unsafe_method(msg.action()) {
-        return false;
+        return Ok(false);
     }
-    request_origin(msg) != Origin::SameOrigin
+    Ok(request_origin(ctx, msg).await? != Origin::SameOrigin)
 }
 
 /// Where a request came from, as far as the browser says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     /// `Sec-Fetch-Site` is `same-origin` or `none`, or — without Fetch
-    /// Metadata — `Origin` (else `Referer`) names this request's own `Host`.
+    /// Metadata — `Origin` (else `Referer`) names this request's own `Host`
+    /// or is at the site's address.
     SameOrigin,
-    /// Any other `Sec-Fetch-Site` value, or an `Origin`/`Referer` that names
-    /// another host or none (the opaque `Origin: null`).
+    /// Any other `Sec-Fetch-Site` value, or an `Origin`/`Referer` that is
+    /// neither, or no address at all (the opaque `Origin: null`).
     CrossOrigin,
     /// None of `Sec-Fetch-Site`, `Origin` or `Referer`: not a browser (an API
     /// client, the CLI, `curl`), or a browser too old to send any of them.
@@ -161,8 +177,9 @@ pub enum Origin {
 }
 
 /// Classify where `msg` came from. The single source of that answer for
-/// both layer 1 ([`enforce_origin_policy`]) and session issuance
-/// ([`SessionIssuance::verify`]).
+/// layer 1 ([`enforce_origin_policy`]), session issuance
+/// ([`SessionIssuance::verify`]) and the public forms of the contact and
+/// tickets blocks.
 ///
 /// The primary signal is Fetch Metadata, sent by every modern browser for
 /// essentially all requests (fetch/XHR, `<form>` submission, `htmx`),
@@ -178,37 +195,47 @@ pub enum Origin {
 /// same-origin, so there is no legitimate same-site-but-cross-subdomain flow
 /// to accommodate.
 ///
-/// The fallback, for clients that send no Fetch Metadata (browsers predating
-/// Chrome 76 / Firefox 90 / Safari 16.4, or non-browser clients), compares
-/// `Origin`, then `Referer`, against this request's own `Host`; whichever is
-/// present first decides. The browser runtime's service worker, which is
-/// never sent these headers, synthesizes `sec-fetch-site` for the requests
-/// it intercepts (`impresspress-browser`'s `convert.rs`), so this sees the
-/// same signal on native, Cloudflare and the browser.
-pub fn request_origin(msg: &Message) -> Origin {
+/// The fallback, for requests without Fetch Metadata (from a page on plain
+/// http that is not on the browser's own machine, a browser predating Chrome
+/// 76 / Firefox 90 / Safari 16.4, or no browser), compares `Origin`, then
+/// `Referer`, against this request's own `Host`; whichever is present first
+/// decides. The browser runtime's service worker, which is never sent these
+/// headers, synthesizes `sec-fetch-site` for the requests it intercepts
+/// (`impresspress-browser`'s `convert.rs`), so this sees the same signal on
+/// native, Cloudflare and the browser.
+///
+/// A proxy in front of the site may have put a name of its own in `Host`. So
+/// a page that `Host` does not name is also this site's when it is at the
+/// site's address ([`crate::site_address::is_page_of_this_site`]): a browser
+/// writes both headers, and no page can have it name another. Only for such a
+/// page is the address read. `Err` when it cannot be, which every caller
+/// answers with a refusal.
+pub async fn request_origin(ctx: &dyn Context, msg: &Message) -> Result<Origin, WaferError> {
     let sec_fetch_site = msg.header("sec-fetch-site");
     if !sec_fetch_site.is_empty() {
-        return match sec_fetch_site.to_ascii_lowercase().as_str() {
+        return Ok(match sec_fetch_site.to_ascii_lowercase().as_str() {
             "same-origin" | "none" => Origin::SameOrigin,
             _ => Origin::CrossOrigin,
-        };
+        });
     }
 
     let self_authority = normalize_authority(msg.header("host"));
     for header in ["origin", "referer"] {
-        let value = msg.header(header);
-        if value.is_empty() {
+        let page = msg.header(header);
+        if page.is_empty() {
             continue;
         }
-        let authority = request_authority(value);
-        return if authority.is_some() && authority == self_authority {
+        let authority = request_authority(page);
+        let is_ours = (authority.is_some() && authority == self_authority)
+            || crate::site_address::is_page_of_this_site(ctx, page).await?;
+        return Ok(if is_ours {
             Origin::SameOrigin
         } else {
             Origin::CrossOrigin
-        };
+        });
     }
 
-    Origin::NoBrowserSignal
+    Ok(Origin::NoBrowserSignal)
 }
 
 // ---------------------------------------------------------------------------
@@ -240,19 +267,27 @@ impl SessionIssuance {
     /// responses, but no origin other than this one may obtain this site's
     /// session cookie.
     ///
+    /// A page on plain HTTP whose browser would drop the session cookie is
+    /// refused with a 400 that says what to do
+    /// ([`crate::site_address::sign_in_needs_https`]).
+    ///
     /// Callers check this before any side effect, so a refused request has
     /// created no account, spent no token and checked no password.
     pub async fn verify(ctx: &dyn Context, msg: &Message) -> Result<Self, OutputStream> {
-        match request_origin(msg) {
-            Origin::SameOrigin | Origin::NoBrowserSignal => Ok(Self { _proof: () }),
-            Origin::CrossOrigin => Err(crate::ui::forbidden_response(
-                ctx,
-                msg,
-                ORIGIN_BLOCKED_REASON,
-                crate::ui::SignedOutAction::SignIn,
-            )
-            .await),
+        // Before the origin: where a proxy replaces `Host`, this site's own
+        // page on plain http is from elsewhere until the address is set, and
+        // this is what says to set it.
+        let what_to_do = crate::site_address::sign_in_needs_https(ctx, msg)
+            .await
+            .map_err(address_unreadable)?;
+        if let Some(what_to_do) = what_to_do {
+            return Err(crate::http::err_bad_request(&what_to_do));
         }
+        let origin = request_origin(ctx, msg).await.map_err(address_unreadable)?;
+        if origin == Origin::CrossOrigin {
+            return Err(origin_refusal(ctx, msg).await);
+        }
+        Ok(Self { _proof: () })
     }
 
     /// Admit the OAuth callback. The provider redirects the browser here, so
@@ -354,7 +389,10 @@ pub fn verify(ctx: &dyn Context, msg: &Message, submitted: &str) -> Result<bool,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{anon_msg, auth_msg, TestContext};
+    use crate::{
+        config_vars::FRONTEND_URL_KEY,
+        test_support::{anon_msg, auth_msg, TestContext},
+    };
 
     fn cookie_msg(action: &str, path: &str, user_id: &str) -> Message {
         let mut msg = if user_id.is_empty() {
@@ -366,32 +404,54 @@ mod tests {
         msg
     }
 
-    // -- enforce_origin_policy: gating conditions --------------------------
-
-    #[test]
-    fn safe_method_is_never_blocked_regardless_of_headers() {
-        let mut msg = cookie_msg("retrieve", "/b/admin/users", "user-1");
-        msg.set_meta("http.header.sec-fetch-site", "cross-site");
-        assert!(!origin_policy_refuses(&msg, true));
+    /// A site without an address, in the frame of the router, which asks the
+    /// origin policy.
+    async fn site() -> TestContext {
+        TestContext::new()
+            .await
+            .running_as(crate::blocks::router::ROUTER_BLOCK_ID)
     }
 
-    #[test]
-    fn bearer_authenticated_request_is_exempt_even_when_cross_site() {
+    /// Layer 1's decision on [`site`].
+    async fn refuses(msg: &Message, cookie_authenticated: bool) -> bool {
+        let ctx = site().await;
+        origin_policy_refuses(&ctx, msg, cookie_authenticated)
+            .await
+            .expect("the setting")
+    }
+
+    /// [`request_origin`] on [`site`].
+    async fn origin_of(msg: &Message) -> Origin {
+        let ctx = site().await;
+        request_origin(&ctx, msg).await.expect("the setting")
+    }
+
+    // -- enforce_origin_policy: gating conditions --------------------------
+
+    #[tokio::test]
+    async fn safe_method_is_never_blocked_regardless_of_headers() {
+        let mut msg = cookie_msg("retrieve", "/b/admin/users", "user-1");
+        msg.set_meta("http.header.sec-fetch-site", "cross-site");
+        assert!(!refuses(&msg, true).await);
+    }
+
+    #[tokio::test]
+    async fn bearer_authenticated_request_is_exempt_even_when_cross_site() {
         // cookie_authenticated=false: a real Authorization header resolved
         // this credential, not the cookie fallback — never CSRF-able.
         let mut msg = cookie_msg("create", "/b/admin/users", "user-1");
         msg.set_meta("http.header.sec-fetch-site", "cross-site");
-        assert!(!origin_policy_refuses(&msg, false));
+        assert!(!refuses(&msg, false).await);
     }
 
-    #[test]
-    fn unauthenticated_cookie_is_not_blocked_here() {
+    #[tokio::test]
+    async fn unauthenticated_cookie_is_not_blocked_here() {
         // cookie_authenticated=true but no user_id — the JWT didn't verify.
         // No session to protect; downstream `check_access` handles a
         // protected route, and a genuinely public route is untouched.
         let mut msg = cookie_msg("create", "/b/admin/users", "");
         msg.set_meta("http.header.sec-fetch-site", "cross-site");
-        assert!(!origin_policy_refuses(&msg, true));
+        assert!(!refuses(&msg, true).await);
     }
 
     // -- enforce_origin_policy: Sec-Fetch-Site ------------------------------
@@ -400,29 +460,26 @@ mod tests {
     async fn cross_site_cookie_authenticated_post_is_rejected() {
         let mut msg = cookie_msg("create", "/b/admin/users", "user-1");
         msg.set_meta("http.header.sec-fetch-site", "cross-site");
-        let ctx = TestContext::new().await;
+        let ctx = site().await;
         let out = enforce_origin_policy(&ctx, &msg, true)
             .await
             .expect("must reject");
         assert!(crate::test_support::output_is_error(out, "PermissionDenied").await);
     }
 
-    #[test]
-    fn same_origin_cookie_authenticated_post_is_allowed() {
+    #[tokio::test]
+    async fn same_origin_cookie_authenticated_post_is_allowed() {
         let mut msg = cookie_msg("create", "/b/admin/users", "user-1");
         msg.set_meta("http.header.sec-fetch-site", "same-origin");
-        assert!(!origin_policy_refuses(&msg, true));
+        assert!(!refuses(&msg, true).await);
     }
 
-    #[test]
-    fn none_and_same_origin_are_allowed() {
+    #[tokio::test]
+    async fn none_and_same_origin_are_allowed() {
         for value in ["none", "SAME-ORIGIN"] {
             let mut msg = cookie_msg("update", "/b/admin/users/1", "user-1");
             msg.set_meta("http.header.sec-fetch-site", value);
-            assert!(
-                !origin_policy_refuses(&msg, true),
-                "{value} should be allowed"
-            );
+            assert!(!refuses(&msg, true).await, "{value} should be allowed");
         }
     }
 
@@ -437,7 +494,7 @@ mod tests {
         // `cross-site`.
         let mut msg = cookie_msg("update", "/b/admin/users/1", "user-1");
         msg.set_meta("http.header.sec-fetch-site", "same-site");
-        let ctx = TestContext::new().await;
+        let ctx = site().await;
         let out = enforce_origin_policy(&ctx, &msg, true)
             .await
             .expect("must reject");
@@ -448,7 +505,7 @@ mod tests {
     async fn unrecognized_sec_fetch_site_value_is_rejected() {
         let mut msg = cookie_msg("delete", "/b/admin/users/1", "user-1");
         msg.set_meta("http.header.sec-fetch-site", "garbage");
-        let ctx = TestContext::new().await;
+        let ctx = site().await;
         let out = enforce_origin_policy(&ctx, &msg, true)
             .await
             .expect("must reject");
@@ -457,53 +514,206 @@ mod tests {
 
     // -- enforce_origin_policy: Origin/Referer fallback ---------------------
 
-    #[test]
-    fn matching_origin_is_allowed_when_no_sec_fetch_site() {
+    #[tokio::test]
+    async fn matching_origin_is_allowed_when_no_sec_fetch_site() {
         let mut msg = cookie_msg("create", "/b/admin/users", "user-1");
         msg.set_meta("http.header.origin", "https://impresspress.example.com");
-        assert!(!origin_policy_refuses(&msg, true));
+        assert!(!refuses(&msg, true).await);
     }
 
     #[tokio::test]
     async fn mismatched_origin_is_rejected() {
         let mut msg = cookie_msg("create", "/b/admin/users", "user-1");
         msg.set_meta("http.header.origin", "https://evil.example");
-        let ctx = TestContext::new().await;
+        let ctx = site().await;
         let out = enforce_origin_policy(&ctx, &msg, true)
             .await
             .expect("must reject");
         assert!(crate::test_support::output_is_error(out, "PermissionDenied").await);
     }
 
-    #[test]
-    fn matching_referer_is_allowed_when_origin_absent() {
+    #[tokio::test]
+    async fn matching_referer_is_allowed_when_origin_absent() {
         let mut msg = cookie_msg("create", "/b/admin/users", "user-1");
         msg.set_meta(
             "http.header.referer",
             "https://impresspress.example.com/b/admin/users",
         );
-        assert!(!origin_policy_refuses(&msg, true));
+        assert!(!refuses(&msg, true).await);
     }
 
     #[tokio::test]
     async fn no_fetch_metadata_no_origin_no_referer_is_rejected() {
         let msg = cookie_msg("create", "/b/admin/users", "user-1");
-        let ctx = TestContext::new().await;
+        let ctx = site().await;
         let out = enforce_origin_policy(&ctx, &msg, true)
             .await
             .expect("must reject fail-closed");
         assert!(crate::test_support::output_is_error(out, "PermissionDenied").await);
     }
 
-    #[test]
-    fn origin_ignores_scheme_difference_from_host() {
+    #[tokio::test]
+    async fn origin_ignores_scheme_difference_from_host() {
         // Self-authority comparison is host[:port]-only — dev often serves
         // http:// locally while Origin/Referer construction elsewhere in the
         // stack assumes https. Scheme is not a security-relevant dimension
         // here: an attacker still needs control of the matching host.
         let mut msg = cookie_msg("create", "/b/admin/users", "user-1");
         msg.set_meta("http.header.origin", "http://impresspress.example.com");
-        assert!(!origin_policy_refuses(&msg, true));
+        assert!(!refuses(&msg, true).await);
+    }
+
+    // -- request_origin: the site's address, behind a proxy -----------------
+
+    /// The name a proxy in front of the site may put in `Host`: its own, or
+    /// the one it knows the server by.
+    const PROXIED_AS: [&str; 2] = ["127.0.0.1:8080", "app:8080"];
+
+    /// A site whose address is `address`.
+    async fn site_at(address: &str) -> TestContext {
+        let mut site = site().await;
+        site.set_config(FRONTEND_URL_KEY, address);
+        site
+    }
+
+    /// A signed-in administrator's mutation that arrives as `host`, from a page
+    /// that `headers` name.
+    fn mutation(host: &str, headers: &[(&str, &str)]) -> Message {
+        let mut msg = cookie_msg("create", "/b/admin/api/iam/roles", "user-1");
+        msg.set_meta("http.header.host", host);
+        for (name, value) in headers {
+            msg.set_meta(format!("http.header.{name}"), *value);
+        }
+        msg
+    }
+
+    /// A page at the site's address is its own, whatever a proxy put in
+    /// `Host`. The scheme, the host and the port have to be the same. `Origin`
+    /// decides where there is one, and what `Sec-Fetch-Site` says stands.
+    #[tokio::test]
+    async fn behind_a_proxy_a_page_at_the_sites_address_is_its_own() {
+        const OURS: &str = "http://nas.lan:8090";
+        const OUR_PAGE: &str = "http://nas.lan:8090/b/auth/login?next=/";
+        let site = site_at(OURS).await;
+        for (headers, origin) in [
+            (&[("origin", OURS)][..], Origin::SameOrigin),
+            (&[("referer", OUR_PAGE)], Origin::SameOrigin),
+            (&[], Origin::NoBrowserSignal),
+            (&[("origin", "http://evil.example")], Origin::CrossOrigin),
+            (
+                &[("origin", "http://nas.lan.evil.example:8090")],
+                Origin::CrossOrigin,
+            ),
+            (&[("origin", "http://nas.lan:9000")], Origin::CrossOrigin),
+            (&[("origin", "http://nas.lan")], Origin::CrossOrigin),
+            (&[("origin", "https://nas.lan:8090")], Origin::CrossOrigin),
+            (
+                &[("referer", "http://evil.example/?at=http://nas.lan:8090/")],
+                Origin::CrossOrigin,
+            ),
+            (
+                &[("referer", "http://nas.lan:8090@evil.example/")],
+                Origin::CrossOrigin,
+            ),
+            (
+                &[("origin", "http://evil.example"), ("referer", OUR_PAGE)],
+                Origin::CrossOrigin,
+            ),
+            (&[("origin", "null")], Origin::CrossOrigin),
+            (
+                &[("origin", "null"), ("referer", OUR_PAGE)],
+                Origin::CrossOrigin,
+            ),
+            (
+                &[("origin", "no address"), ("referer", OUR_PAGE)],
+                Origin::CrossOrigin,
+            ),
+            (
+                &[("sec-fetch-site", "cross-site"), ("origin", OURS)],
+                Origin::CrossOrigin,
+            ),
+            (
+                &[("sec-fetch-site", "same-site"), ("origin", OURS)],
+                Origin::CrossOrigin,
+            ),
+        ] {
+            for host in PROXIED_AS {
+                let msg = mutation(host, headers);
+                let case = format!("{host}, {headers:?}");
+                let decided = request_origin(&site, &msg).await.expect("the setting");
+                assert_eq!(decided, origin, "{case}");
+                assert_eq!(
+                    enforce_origin_policy(&site, &msg, true).await.is_none(),
+                    origin == Origin::SameOrigin,
+                    "{case}: a mutation with the cookie"
+                );
+                assert_eq!(
+                    SessionIssuance::verify(&site, &msg).await.is_ok(),
+                    origin != Origin::CrossOrigin,
+                    "{case}: a sign-in"
+                );
+            }
+        }
+    }
+
+    /// An https address is compared in the same way.
+    #[tokio::test]
+    async fn an_https_address_is_not_the_same_page_on_http() {
+        let site = site_at("https://shop.example").await;
+        for (page, origin) in [
+            ("https://shop.example", Origin::SameOrigin),
+            ("http://shop.example", Origin::CrossOrigin),
+            ("https://shop.example.evil.example", Origin::CrossOrigin),
+        ] {
+            let msg = mutation(PROXIED_AS[0], &[("origin", page)]);
+            let decided = request_origin(&site, &msg).await.expect("the setting");
+            assert_eq!(decided, origin, "{page}");
+        }
+    }
+
+    /// An address on loopback, such as the old default that nobody chose, says
+    /// nothing about whose page it is: whatever runs there on the visitor's
+    /// machine answers.
+    #[tokio::test]
+    async fn an_address_on_loopback_makes_no_page_the_sites_own() {
+        for address in [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://0.0.0.0:5173",
+        ] {
+            let site = site_at(address).await;
+            for host in ["localhost:8090", "nas.lan:8090"] {
+                let msg = mutation(host, &[("origin", address)]);
+                let decided = request_origin(&site, &msg).await.expect("the setting");
+                assert_eq!(decided, Origin::CrossOrigin, "{address}, {host}");
+            }
+        }
+    }
+
+    /// The address is read only for a page that `Host` does not name. When it
+    /// cannot be read, such a request is refused, a mutation and a sign-in.
+    #[tokio::test]
+    async fn an_address_that_cannot_be_read_lets_no_request_through() {
+        let mut site = site_at("https://shop.example").await;
+        site.refuse_config_reads_of(
+            FRONTEND_URL_KEY,
+            WaferError::new(wafer_run::ErrorCode::Unavailable, "no settings now"),
+        );
+        let status = |out: Option<OutputStream>| async {
+            let out = out.expect("a refusal");
+            crate::test_support::output_http_status(out).await
+        };
+
+        let page = [("origin", "https://shop.example")];
+        let proxied = mutation(PROXIED_AS[0], &page);
+        let refusal = enforce_origin_policy(&site, &proxied, true).await;
+        assert_eq!(status(refusal).await, 503);
+        let refusal = SessionIssuance::verify(&site, &proxied).await.err();
+        assert_eq!(status(refusal).await, 503);
+
+        let direct = mutation("shop.example", &page);
+        assert!(enforce_origin_policy(&site, &direct, true).await.is_none());
+        assert!(SessionIssuance::verify(&site, &direct).await.is_ok());
     }
 
     // -- SessionIssuance::verify: the signed-out cross-origin shapes --------
@@ -515,7 +725,7 @@ mod tests {
     }
 
     async fn issuance_is_refused(msg: &Message) -> bool {
-        let ctx = TestContext::new().await;
+        let ctx = site().await;
         match SessionIssuance::verify(&ctx, msg).await {
             Ok(_) => false,
             Err(out) => crate::test_support::output_is_error(out, "PermissionDenied").await,
@@ -534,7 +744,7 @@ mod tests {
             if let Some(referer) = referer {
                 msg.set_meta("http.header.referer", referer);
             }
-            assert_eq!(request_origin(&msg), Origin::CrossOrigin, "{referer:?}");
+            assert_eq!(origin_of(&msg).await, Origin::CrossOrigin, "{referer:?}");
             assert!(issuance_is_refused(&msg).await, "{referer:?}");
         }
     }
@@ -548,7 +758,7 @@ mod tests {
             "http.header.referer",
             "https://evil.example/login-csrf.html",
         );
-        assert_eq!(request_origin(&msg), Origin::CrossOrigin);
+        assert_eq!(origin_of(&msg).await, Origin::CrossOrigin);
         assert!(issuance_is_refused(&msg).await);
     }
 

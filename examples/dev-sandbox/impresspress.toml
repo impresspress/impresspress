@@ -2,7 +2,9 @@
 #
 # `[sandbox] mode = "workspace"` (at the end) renders
 # `const SANDBOX = 'workspace';` into `sw.js`; it also puts `/seed/` on the
-# service worker's bypass list and turns on the isolation headers. The
+# service worker's bypass list and, since this workspace offers everything
+# (the default of `[sandbox] offer`; `docs/dev-sandbox.md` has the other
+# value), turns on the isolation headers for its compiler. The
 # workspace itself — the `/b/dev` control-plane page, on top of the runtime
 # half that imports `/seed/manifest.json` as generation 0 on a fresh origin
 # (`impresspress-core::blocks::dev::seed`) — is in the wasm only because it is

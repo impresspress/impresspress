@@ -145,6 +145,23 @@ impl RuntimeFactory {
         self
     }
 
+    /// Whether blocks compile in the workspace this factory builds runtimes
+    /// for: what its bundle offers (`blocks::dev::Offer::compiles`).
+    ///
+    /// Asked only where [`SandboxMode::COMPILED`] is a workspace. A build of
+    /// any other mode has no offer to read, and the answer there is a
+    /// constant too.
+    fn compiles(&self) -> bool {
+        #[cfg(feature = "browser-devtools")]
+        let compiles = self
+            .dev
+            .as_ref()
+            .is_some_and(|dev| dev.workspace.offer.compiles());
+        #[cfg(not(feature = "browser-devtools"))]
+        let compiles = false;
+        compiles
+    }
+
     /// Build + boot one runtime. `dynamic` is empty on cold start.
     ///
     /// Returns the booted `Wafer`; the caller decides whether this runtime
@@ -175,8 +192,10 @@ impl RuntimeFactory {
         // declared once, below; a second `block_config` for the same block
         // would silently drop the CSP.
         //
-        // Widened below for the workspace alone (`SandboxMode::COMPILED`).
-        let mut security_headers = serde_json::json!({ "csp": csp() });
+        // Widened below for the workspace alone (`SandboxMode::COMPILED`),
+        // and as far as what it offers needs.
+        let compiles = self.compiles();
+        let mut security_headers = serde_json::json!({ "csp": csp(compiles) });
 
         #[cfg(feature = "browser-site-runtime")]
         if let Some(dev) = &self.dev {
@@ -277,39 +296,45 @@ impl RuntimeFactory {
             }
         }
 
-        // The workspace's header widening, keyed on the build like
-        // everything else about the mode: a constant, so a build without the
-        // workspace (a site build, or no sandbox at all) folds the branch
-        // away. Outside the `dev` branch above because nothing in it reads
-        // the control plane — the headers are the build's, not the
-        // activation's.
+        // The workspace's header widening. Whether there is one is the
+        // build's to say, like everything else about the mode: a constant, so
+        // a build without the workspace (a site build, or no sandbox at all)
+        // folds the branch away. How far it goes is the bundle's: what the
+        // workspace offers, which only this branch asks. Outside the `dev`
+        // branch above because both hold for as long as this worker does —
+        // the headers are the bundle's, not the activation's.
         if SandboxMode::COMPILED.workspace() {
             // The `/b/dev` page previews the live site in a same-origin
             // iframe. An exported site frames nothing.
             security_headers["frame_ancestors"] = serde_json::json!("self");
-            // The compiler worker spawns blob-URL subordinate workers. The
-            // operator `csp` cannot grant `blob:` in `worker-src` — the
-            // block refuses it there — so the embedder asks the block
-            // itself, which adds exactly that source and nothing else.
-            security_headers["allow_blob_workers"] = serde_json::json!(true);
-            // `/b/dev` is cross-origin isolated (COOP + COEP) for the
-            // compiler's `SharedArrayBuffer`, and a COEP document can only
-            // embed nested documents that carry a compatible COEP themselves
-            // — the HTML spec's check is origin-independent — so the SITE has
-            // to send it too or the preview iframe stays blank. Deployment-
-            // wide, through the block that owns response headers, and
-            // `credentialless` rather than `require-corp` so an agent-built
-            // page can still show a cross-origin image whose host never set
-            // CORP (design §20, amendment 14). `blocks::dev::page` sets the
-            // same pair on its own document and must agree with this value.
-            //
-            // Deliberately NOT set on a site build: there is no compiler to
-            // need `SharedArrayBuffer` and no preview frame to keep
-            // loadable, and isolation is exactly what stops a page the
-            // agent wrote from embedding a YouTube video, a map or Stripe
-            // Embedded Checkout (amendment 14's stated cost). An exported
-            // site gets those back.
-            security_headers["cross_origin_isolation"] = serde_json::json!("credentialless");
+            if compiles {
+                // The compiler worker spawns blob-URL subordinate workers. The
+                // operator `csp` cannot grant `blob:` in `worker-src` — the
+                // block refuses it there — so the embedder asks the block
+                // itself, which adds exactly that source and nothing else.
+                security_headers["allow_blob_workers"] = serde_json::json!(true);
+                // `/b/dev` is cross-origin isolated (COOP + COEP) for the
+                // compiler's `SharedArrayBuffer`, and a COEP document can only
+                // embed nested documents that carry a compatible COEP
+                // themselves — the HTML spec's check is origin-independent —
+                // so the SITE has to send it too or the preview iframe stays
+                // blank. Deployment-wide, through the block that owns response
+                // headers, and `credentialless` rather than `require-corp` so
+                // an agent-built page can still show a cross-origin image
+                // whose host never set CORP (design §20, amendment 14).
+                // `blocks::dev::page` sets the same pair on its own document,
+                // and the worker on the files it leaves to the static host
+                // (`ISOLATED` in `sw.js.tmpl`); all three must agree, which
+                // `tests` below checks.
+                //
+                // Deliberately NOT set where nothing compiles — a workspace
+                // that offers pages only, or a site build: nothing there needs
+                // `SharedArrayBuffer`, and isolation is exactly what stops a
+                // page the agent wrote from embedding a YouTube video, a map
+                // or Stripe Embedded Checkout (amendment 14's stated cost). An
+                // exported site gets those back.
+                security_headers["cross_origin_isolation"] = serde_json::json!("credentialless");
+            }
         }
 
         let builder = builder.block_config("wafer-run/security-headers", security_headers);
@@ -328,18 +353,19 @@ impl RuntimeFactory {
 ///
 /// Keyed on [`SandboxMode::COMPILED`], like the rest of the workspace's
 /// header widening in [`RuntimeFactory::build`]: both relaxations exist for
-/// the workspace alone — the compiler worker and the `/b/dev` preview iframe
-/// — and the workspace exists exactly in a `browser-devtools` build. A site
-/// build, or any build without the sandbox, therefore carries the unrelaxed
-/// policy, which is what the feature-off smoke asserts; the condition is a
-/// constant, so such a build has no branch that could widen it.
-fn csp() -> String {
+/// the workspace alone — the `/b/dev` preview iframe and, where blocks
+/// compile (`compiles`), the compiler worker — and the workspace exists
+/// exactly in a `browser-devtools` build. A site build, or any build without
+/// the sandbox, therefore carries the unrelaxed policy, which is what the
+/// feature-off smoke asserts; the condition is a constant, so such a build
+/// has no branch that could widen it.
+fn csp(compiles: bool) -> String {
     if SandboxMode::COMPILED.workspace() {
-        // The compiler worker (a same-origin module worker; its blob-URL
-        // subordinate workers come from `allow_blob_workers`) and the
-        // live-site preview iframe on `/b/dev`.
+        // The compiler worker is a same-origin module worker; its blob-URL
+        // subordinate workers come from `allow_blob_workers`.
+        let compiler_worker = if compiles { " worker-src 'self';" } else { "" };
         return format!(
-            "{}; worker-src 'self'; frame-src 'self'",
+            "{};{compiler_worker} frame-src 'self'",
             crate::IMPRESSPRESS_CSP
         );
     }
@@ -347,7 +373,7 @@ fn csp() -> String {
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]
-mod tests {
+mod limit_tests {
     use std::sync::Arc;
 
     use impresspress_browser::database::test_support::fresh_db;
@@ -403,5 +429,141 @@ mod tests {
         let signal = [signal().await, signal().await];
         let mail = [mail().await, mail().await];
         assert_eq!((signal, mail), ([200, 429], [200, 429]), "(signal, mail)");
+    }
+}
+
+/// The headers of a workspace, on two runtimes booted as the worker boots
+/// them. Run with `--features browser-devtools`, in Node.
+#[cfg(all(test, target_arch = "wasm32", feature = "browser-devtools"))]
+mod tests {
+    use impresspress_browser::{convert::request_to_message, database::test_support::fresh_db};
+    use impresspress_core::blocks::dev::{BypassRules, Offer, BLOCK_NAME, ROUTE_PREFIX};
+    use wafer_block::http_codec::{collect_http_response, HttpResponseParts};
+    use wafer_run::{InputStream, Message};
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::*;
+    use crate::site_runtime::{attach, SandboxOptions};
+
+    /// The runtime of a sandbox that offers `offer`, on a database of its own.
+    async fn sandbox(offer: Offer) -> wafer_run::Wafer {
+        let _db = fresh_db().await;
+        let services = BrowserServices::new(Vec::new()).expect("the browser services construct");
+        let (factory, _sandbox) = attach(
+            RuntimeFactory::new(services),
+            SandboxOptions {
+                bypass: BypassRules::default(),
+                offer,
+                export_shell: None,
+            },
+        );
+        factory.build(&[]).await.expect("the runtime boots")
+    }
+
+    async fn get(path: &str) -> (Message, InputStream) {
+        let request = web_sys::Request::new_with_str(&format!("https://sandbox.example{path}"))
+            .expect("a request");
+        request_to_message(&request).await.expect("a message")
+    }
+
+    fn header<'a>(answer: &'a HttpResponseParts, name: &str) -> Option<&'a str> {
+        answer
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Whether `answer` isolates its origin: both headers, or neither.
+    fn isolates(answer: &HttpResponseParts) -> bool {
+        match (
+            header(answer, "Cross-Origin-Embedder-Policy"),
+            header(answer, "Cross-Origin-Opener-Policy"),
+        ) {
+            (Some("credentialless"), Some("same-origin")) => true,
+            (None, None) => false,
+            pair => panic!("half an isolation: {pair:?}"),
+        }
+    }
+
+    /// Whether the worker of a workspace that offers `offer` isolates the
+    /// files it leaves to the static host: `sw.js.tmpl`'s own line, evaluated
+    /// with the two words the bundler renders above it.
+    fn the_worker_isolates(offer: Offer) -> bool {
+        let line = include_str!("../../impresspress-bundle/assets/sw.js.tmpl")
+            .lines()
+            .find(|line| line.starts_with("const ISOLATED = "))
+            .expect("sw.js.tmpl declares ISOLATED");
+        js_sys::Function::new_with_args(
+            "SANDBOX, SANDBOX_OFFER",
+            &format!("{line} return ISOLATED;"),
+        )
+        .call2(
+            &JsValue::NULL,
+            &SandboxMode::COMPILED.as_str().into(),
+            &offer.as_str().into(),
+        )
+        .expect("the line evaluates")
+        .as_bool()
+        .expect("a boolean")
+    }
+
+    /// **The worker, the runtime and the page isolate together or not at
+    /// all.** Three places send the pair, each on what only it answers: the
+    /// worker on the files of the static host, the runtime on every response
+    /// of its own (`/` here), and `/b/dev` on its document. One that sends it
+    /// without the others blanks the preview or stops the compiler's worker;
+    /// all of them sending it where nothing compiles costs every page of the
+    /// site its frames from elsewhere.
+    #[wasm_bindgen_test]
+    async fn the_worker_the_runtime_and_the_page_isolate_together() {
+        for offer in Offer::ALL {
+            let wafer = sandbox(offer).await;
+
+            let (msg, input) = get("/").await;
+            let site = collect_http_response(wafer.run("site-main", msg, input).await).await;
+            // Past the router, whose gate asks for a session: the page's
+            // headers are the block's, whoever reads it.
+            let (msg, input) = get(ROUTE_PREFIX).await;
+            let page = collect_http_response(wafer.run_block(BLOCK_NAME, msg, input).await).await;
+            assert_eq!(page.status, 200, "{offer:?}");
+
+            assert_eq!(
+                [the_worker_isolates(offer), isolates(&site), isolates(&page)],
+                [offer.compiles(); 3],
+                "{offer:?}: the worker, the runtime, the page"
+            );
+        }
+    }
+
+    /// **A policy is widened for the compiler where there is one, and for the
+    /// preview wherever there is a page that shows it.**
+    #[wasm_bindgen_test]
+    async fn the_policy_is_widened_for_what_the_sandbox_offers() {
+        for offer in Offer::ALL {
+            let wafer = sandbox(offer).await;
+            let (msg, input) = get("/").await;
+            let site = collect_http_response(wafer.run("site-main", msg, input).await).await;
+            let policy = header(&site, "Content-Security-Policy").expect("a policy");
+            let sources = |name: &str| {
+                policy.split(';').find_map(|directive| {
+                    let mut words = directive.split_whitespace();
+                    (words.next() == Some(name)).then(|| words.collect::<Vec<_>>())
+                })
+            };
+
+            // The preview is one of the frames a page may show; checkout's
+            // are the others.
+            assert!(
+                sources("frame-src").is_some_and(|frames| frames.contains(&"'self'")),
+                "{policy}"
+            );
+            assert_eq!(sources("frame-ancestors"), Some(vec!["'self'"]), "{policy}");
+            assert_eq!(
+                sources("worker-src"),
+                offer.compiles().then(|| vec!["'self'", "blob:"]),
+                "{policy}"
+            );
+        }
     }
 }

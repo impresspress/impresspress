@@ -106,7 +106,8 @@ impl SandboxMode {
 
     /// Whether the **workspace** half is compiled in: the `/b/dev` route, the
     /// widened CSP, the cross-origin isolation and the framing relaxation.
-    /// True only for [`Self::Workspace`].
+    /// True only for [`Self::Workspace`]. Which of those a workspace needs is
+    /// what its bundle offers (`blocks::dev::Offer`), asked behind this.
     pub const fn workspace(self) -> bool {
         matches!(self, Self::Workspace)
     }

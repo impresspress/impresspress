@@ -13,6 +13,7 @@ use impresspress_core::{
             repo::seed_info::{self, SeedInfo},
             test_support::{dev_with_accounts, signed_in_as, FakeControl},
             validation::MAX_ARTIFACT_BYTES,
+            Offer,
         },
     },
     test_support::{
@@ -235,7 +236,7 @@ async fn the_page_assets_are_served_admin_only_and_revalidated() {
                 .await
         )
         .await,
-        assets::dev_js()
+        assets::dev_js(Offer::Everything)
     );
     assert_eq!(
         output_html(
@@ -263,7 +264,10 @@ async fn the_page_assets_answer_conditional_get() {
     let ctx = TestContext::with_dev(FakeControl::new()).await;
 
     for (path, hash) in [
-        ("/b/dev/static/dev.js", assets::dev_js_hash()),
+        (
+            "/b/dev/static/dev.js",
+            assets::dev_js_hash(Offer::Everything),
+        ),
         ("/b/dev/static/dev.css", assets::dev_css_hash()),
     ] {
         let etag = format!("\"{hash}\"");
@@ -309,7 +313,7 @@ async fn the_page_assets_answer_conditional_get() {
 
 #[test]
 fn dev_js_registers_only_from_tools_json_and_never_touches_the_global_manifest() {
-    let js = assets::dev_js();
+    let js = assets::dev_js(Offer::Everything);
     assert!(js.contains("/b/dev/api/tools.json"));
     assert!(
         !js.contains("/b/webmcp/manifest.json"),
@@ -327,7 +331,7 @@ fn dev_js_registers_only_from_tools_json_and_never_touches_the_global_manifest()
 /// the classic `webmcp.js` composition produces.
 #[test]
 fn dev_js_is_one_composed_iife_over_the_shared_webmcp_core() {
-    let js = assets::dev_js();
+    let js = assets::dev_js(Offer::Everything);
     assert!(
         js.starts_with(
             "import { BrowserRustCompiler } from '/b/dev/static/compiler-adapter.js';\n"
@@ -367,7 +371,7 @@ fn dev_js_is_one_composed_iife_over_the_shared_webmcp_core() {
 /// test; this is the cheap standing guard.
 #[test]
 fn the_composed_module_relies_on_nothing_a_module_takes_away() {
-    let js = assets::dev_js();
+    let js = assets::dev_js(Offer::Everything);
     assert!(
         !js.contains("document.currentScript"),
         "currentScript is null in a module"

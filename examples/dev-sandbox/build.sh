@@ -474,9 +474,9 @@ DIST="$HERE/dist"
 # The one build-time constant `sw.js` renders `[sandbox] mode` into
 # (`impresspress-bundle`'s `sw.js.tmpl`): the worker's check that holds the
 # runtime to that mode before `initialize()` (`compiled_sandbox_mode()`; the
-# CLI has already refused a runtime of another mode) and the isolation-header
-# passthrough both read it, so this single line is the whole of "this bundle
-# is the workspace".
+# CLI has already refused a runtime of another mode) and the constant the
+# isolation-header passthrough is taken by (`ISOLATED`) both read it, so this
+# single line is the whole of "this bundle is the workspace".
 grep -q "const SANDBOX = 'workspace';" "$DIST/sw.js" || {
   echo "build.sh: $DIST/sw.js does not declare \"const SANDBOX = 'workspace';\" — is [sandbox] mode = \"workspace\" set?" >&2
   exit 1

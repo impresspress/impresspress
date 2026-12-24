@@ -586,6 +586,10 @@ pub struct SandboxOptions {
     /// applies, kept on the `DevShared` for every site write and the seed
     /// import to refuse a shadowed file by.
     pub bypass: BypassRules,
+    /// `initialize({ offer })`: what the workspace offers. A
+    /// `browser-devtools` build's alone: a site build has no workspace.
+    #[cfg(feature = "browser-devtools")]
+    pub offer: impresspress_core::blocks::dev::Offer,
     /// `initialize({ exportShell })`: the root at which this deployment
     /// carries its export shell, or `None` when the worker handed none —
     /// the workspace's export then refuses. A `browser-devtools` build's
@@ -615,9 +619,9 @@ pub struct SandboxOptions {
 /// The `DevShared` is the one this build's `impresspress-core` defines: a
 /// site build's takes the control and the bypass rules; a `browser-devtools`
 /// build's also takes the workspace half, which `dev_runtime::shared` builds
-/// (the `WorkspaceControl`, and the export shell the export copies). That
-/// call is this function's one reference to the workspace, and it is gated
-/// with it.
+/// (the `WorkspaceControl`, the export shell the export copies, and what the
+/// workspace offers). That call is this function's one reference to the
+/// workspace, and it is gated with it.
 ///
 /// [`SandboxMode`]: impresspress_core::sandbox_mode::SandboxMode
 /// [`SandboxMode::runtime_present`]: impresspress_core::sandbox_mode::SandboxMode::runtime_present
@@ -626,7 +630,12 @@ pub fn attach(factory: RuntimeFactory, options: SandboxOptions) -> (Rc<RuntimeFa
     #[cfg(not(feature = "browser-devtools"))]
     let shared = DevShared::new(control.clone(), options.bypass);
     #[cfg(feature = "browser-devtools")]
-    let shared = crate::dev_runtime::shared(control.clone(), options.bypass, options.export_shell);
+    let shared = crate::dev_runtime::shared(
+        control.clone(),
+        options.bypass,
+        options.export_shell,
+        options.offer,
+    );
     let factory = Rc::new(factory.with_dev(shared.clone()));
     control.set_factory(&factory);
     (factory, Sandbox { control, shared })

@@ -14,10 +14,10 @@ use impresspress_core::{
             blobs, gc, paths,
             repo::generations::GenerationCause,
             test_support::{
-                dev_get, dev_post, dev_status, dev_with_accounts, fake_bypass_rules, signed_in_as,
+                dev_get, dev_post, dev_status, dev_with_accounts, fake_shared, signed_in_as,
                 FakeControl, FakeShell,
             },
-            workspace, BypassRules, DevBlock, DevShared,
+            workspace, BypassRules, DevBlock, Offer,
         },
     },
     test_support::{
@@ -748,12 +748,7 @@ async fn every_files_response_is_never_cached() {
 /// client-side error, and one that is laxer turns it into a 400.
 #[test]
 fn the_write_schema_and_the_handler_agree_on_what_is_required() {
-    let info = DevBlock::new(DevShared::new(
-        FakeControl::new(),
-        fake_bypass_rules(),
-        Some(std::sync::Arc::new(FakeShell::new())),
-    ))
-    .info();
+    let info = DevBlock::new(fake_shared(FakeControl::new(), Offer::Everything)).info();
     let write = info
         .endpoints
         .iter()

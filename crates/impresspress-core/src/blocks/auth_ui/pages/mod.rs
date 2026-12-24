@@ -109,8 +109,8 @@ pub(super) fn oauth_provider_icon(provider: &str) -> Markup {
 /// response is only stored first-party when the page and the API share an
 /// origin — see `oauth::start`. Navigating also means there is no JSON to
 /// read and no error to surface here: a refused start renders the API's own
-/// error response, and the buttons themselves are only rendered for
-/// providers this deployment has configured (`oauth_provider_configured`).
+/// error response, and the buttons themselves are only rendered for the
+/// providers the start endpoint accepts (`oauth::offered_providers`).
 pub(super) fn oauth_button_script() -> &'static str {
     r#"
 document.addEventListener('click',function(e){

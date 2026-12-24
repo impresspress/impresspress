@@ -10,19 +10,21 @@
 //! # Why it builds its own response
 //!
 //! Every other page in the crate is a [`crate::ui::shell_page`] call. This one
-//! needs three headers that page cannot carry:
+//! needs headers that page cannot carry:
 //!
 //! * `Cross-Origin-Opener-Policy: same-origin` and
 //!   `Cross-Origin-Embedder-Policy: credentialless` — together they make the
 //!   document cross-origin isolated, which is what `SharedArrayBuffer` (and
-//!   so the in-browser Rust compiler) requires. This document needs them
-//!   whatever the deployment's policy is, so it sets them itself. Note that a
+//!   so the in-browser Rust compiler) requires. Where blocks are compiled
+//!   ([`Offer::compiles`](super::Offer::compiles)) this document needs them
+//!   whatever the deployment's policy is, so it sets them itself; where none
+//!   are, it is a page like any other. Note that a
 //!   COEP document can only embed nested documents that ALSO carry a
 //!   compatible COEP (the HTML spec's navigation-response adherence check is
 //!   origin-independent), so the preview iframe of `/` only renders when the
 //!   deployment serves the site with COEP too: the browser runtime sets the
 //!   security-headers block's `cross_origin_isolation` to `credentialless`
-//!   when the sandbox is active (design §20, amendment 14). `credentialless`
+//!   on the same condition (design §20, amendment 14). `credentialless`
 //!   rather than `require-corp` so an agent-built site can still show a
 //!   cross-origin image without CORP on the third party.
 //! * `Cache-Control: no-store` — the block-wide rule (design §12).
@@ -38,6 +40,7 @@ use wafer_run::{context::Context, Message, OutputStream};
 use super::{
     assets, no_store,
     repo::seed_info::{self, SeedInfo},
+    DevShared,
 };
 use crate::{
     http::ResponseBuilder,
@@ -46,7 +49,7 @@ use crate::{
 };
 
 /// Serve the workspace document.
-pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
+pub async fn handle(ctx: &dyn Context, shared: &DevShared, msg: &Message) -> OutputStream {
     let seed = match seed_info::read(ctx).await {
         Ok(seed) => seed,
         Err(e) => {
@@ -74,13 +77,16 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
             return super::no_store_db_error_internal(e, "workspace page: site config read failed")
         }
     };
-    no_store()
-        .set_header("Cross-Origin-Opener-Policy", "same-origin")
-        .set_header("Cross-Origin-Embedder-Policy", "credentialless")
-        .body(
-            markup.into_string().into_bytes(),
-            "text/html; charset=utf-8",
-        )
+    let mut response = no_store();
+    if shared.workspace.offer.compiles() {
+        response = response
+            .set_header("Cross-Origin-Opener-Policy", "same-origin")
+            .set_header("Cross-Origin-Embedder-Policy", "credentialless");
+    }
+    response.body(
+        markup.into_string().into_bytes(),
+        "text/html; charset=utf-8",
+    )
 }
 
 /// The page body: seven panes with stable ids, each a [`Card`] on the page
@@ -319,8 +325,9 @@ fn body(seed: Option<&SeedInfo>, credentials: Option<(&str, &str)>) -> Markup {
             }).id("dev-actions").render())
         }
         link rel="stylesheet" href="/b/dev/static/dev.css";
-        // `type="module"`, not `defer`: the script imports
-        // `BrowserRustCompiler` from `/b/dev/static/compiler-adapter.js`, and
+        // `type="module"`, not `defer`: where blocks are compiled the script
+        // imports `BrowserRustCompiler` from
+        // `/b/dev/static/compiler-adapter.js`, and
         // an `import` only resolves in a module. A module script defers by
         // itself — it runs after parsing, in document order with the deferred
         // classic scripts — so `dev.js` still runs before the `webmcp.js`
@@ -330,13 +337,14 @@ fn body(seed: Option<&SeedInfo>, credentials: Option<(&str, &str)>) -> Markup {
     }
 }
 
-/// Serve `/b/dev/static/dev.js`.
-pub fn handle_script(msg: &Message) -> OutputStream {
+/// Serve `/b/dev/static/dev.js`, as the sandbox's offer has it.
+pub fn handle_script(shared: &DevShared, msg: &Message) -> OutputStream {
+    let offer = shared.workspace.offer;
     asset(
         msg,
-        assets::dev_js().as_bytes(),
+        assets::dev_js(offer).as_bytes(),
         "application/javascript; charset=utf-8",
-        assets::dev_js_hash(),
+        assets::dev_js_hash(offer),
     )
 }
 
@@ -393,7 +401,7 @@ fn asset(msg: &Message, bytes: &'static [u8], content_type: &str, hash: &str) ->
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::Offer, *};
 
     /// The ids `dev.js` looks up must exist in the markup it is served with.
     /// The two halves ship in the same crate and are only ever deployed
@@ -423,7 +431,7 @@ mod tests {
             "dev-console-status",
         ] {
             assert!(
-                assets::dev_js().contains(&format!("'{id}'")),
+                assets::dev_js(Offer::Everything).contains(&format!("'{id}'")),
                 "{id} is not looked up by dev.js — drop it or wire it"
             );
             assert!(
@@ -504,7 +512,7 @@ mod tests {
             ),
             "{html}"
         );
-        assert!(assets::dev_js().contains("title.textContent = file.path;"));
+        assert!(assets::dev_js(Offer::Everything).contains("title.textContent = file.path;"));
     }
 
     /// Each pane is a titled `components::Card` with the id `dev.js` and the
@@ -556,7 +564,7 @@ mod tests {
     /// editor's contents and navigates nowhere.
     #[test]
     fn files_open_from_buttons() {
-        let js = assets::dev_js();
+        let js = assets::dev_js(Offer::Everything);
         assert!(js.contains("var button = document.createElement('button');"));
         assert!(js.contains("button.setAttribute('aria-current', 'true');"));
         assert!(!js.contains("link.href = '#';"));
@@ -605,7 +613,7 @@ mod tests {
             ),
             "Run must ship disabled until the tools are loaded; {html}"
         );
-        let js = assets::dev_js();
+        let js = assets::dev_js(Offer::Everything);
         // One publication point feeds both consumers…
         assert_eq!(
             js.matches("pageTools.push(options);").count(),
@@ -651,7 +659,7 @@ mod tests {
     /// until then.
     #[test]
     fn a_binary_file_cannot_be_saved_over() {
-        let js = assets::dev_js();
+        let js = assets::dev_js(Offer::Everything);
         assert!(
             js.contains("if (!current || text.disabled) {"),
             "save() must refuse a disabled editor, not just a missing file"
@@ -668,7 +676,7 @@ mod tests {
 
     /// The script tag is a module, and is not `defer`.
     ///
-    /// `assets::dev_js()` opens with an `import` of the compiler adapter,
+    /// `assets::dev_js` opens with an `import` of the compiler adapter,
     /// which a classic script cannot parse: a `defer` here — the shape this
     /// tag had before the adapter existed — makes the browser drop the whole
     /// script with nothing but a console message, and every pane on the page
@@ -688,7 +696,7 @@ mod tests {
             "a module script must not also be marked defer"
         );
         assert!(
-            assets::dev_js().starts_with("import "),
+            assets::dev_js(Offer::Everything).starts_with("import "),
             "the composed script must be the module this tag promises"
         );
     }
@@ -717,7 +725,7 @@ mod tests {
             ),
             "the Compile button must ship disabled; {html}"
         );
-        let js = assets::dev_js();
+        let js = assets::dev_js(Offer::Everything);
         assert!(
             js.contains("'/__impresspress_dev/compiler/manifest.json'"),
             "dev.js must discover the compiler at the path the bundle overlays it to"
@@ -768,7 +776,7 @@ mod tests {
             .map(|c| c[1].to_string())
             .collect();
         in_markup.sort();
-        let js = assets::dev_js();
+        let js = assets::dev_js(Offer::Everything);
         let table = &js[js
             .find("var DEV_ACTIONS = {")
             .expect("dev.js has DEV_ACTIONS")..];
@@ -845,7 +853,7 @@ mod tests {
     /// being edited.
     #[test]
     fn the_page_only_calls_endpoints_this_block_routes() {
-        let js = assets::dev_js();
+        let js = assets::dev_js(Offer::Everything);
         let mut found = 0;
         for (index, _) in js.match_indices("'/b/dev/api") {
             let rest = &js[index + 1..];
@@ -884,7 +892,7 @@ mod tests {
     #[test]
     fn the_page_can_read_the_version_out_of_a_vendored_guest_module() {
         assert!(
-            assets::dev_js().contains(r"/WAFER_GUEST_VERSION: u32 = (\d+)/"),
+            assets::dev_js(Offer::Everything).contains(r"/WAFER_GUEST_VERSION: u32 = (\d+)/"),
             "dev.js must read a legacy block's own guest version, not assume one"
         );
         let expected = format!(

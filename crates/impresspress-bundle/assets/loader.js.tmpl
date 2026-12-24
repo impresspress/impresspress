@@ -116,10 +116,11 @@ const OPFS_WIPE_ON_RECOVERY = __OPFS_WIPE_ON_RECOVERY__;
 // migrating it, importing the seed. Its other stages say nothing about the
 // stored data:
 //   'load'    the wasm module could not be loaded;
-//   'build'   the runtime was compiled for another sandbox mode than the
-//             worker was built for — a bundle assembled from the wrong
-//             runtime, found before `initialize()` was ever called, which
-//             only a rebuild of the bundle fixes;
+//   'build'   the runtime is not one the worker was built for: it was
+//             compiled for another sandbox mode, or does not know what the
+//             bundle offers. A bundle assembled from the wrong runtime,
+//             found before the database was opened, which only a rebuild of
+//             the bundle fixes;
 //   'open'    the database could not be read at all (sql.js would not load,
 //             OPFS was unavailable, the file's read failed), so nothing was
 //             learned about it;

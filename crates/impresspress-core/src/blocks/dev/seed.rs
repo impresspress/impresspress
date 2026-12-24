@@ -560,10 +560,17 @@ pub async fn on_boot(
         record_failure(ctx, &reason).await;
         return Ok(None);
     }
+    // As many blocks as the sandbox offers. A site that was exported has no
+    // workspace to ask, and takes what a runtime loads.
+    #[cfg(feature = "block-dev")]
+    let max_blocks = shared.workspace.offer.limits().max_blocks;
+    #[cfg(not(feature = "block-dev"))]
+    let max_blocks = paths::MAX_BLOCKS;
     let Some(seed) = import(
         ctx,
         shared.control.as_ref(),
         &shared.bypass,
+        max_blocks,
         &manifest,
         fetch,
     )
@@ -664,6 +671,10 @@ fn parse_manifest(bytes: &[u8]) -> Option<SeedManifest> {
 /// the static host would never be shown, so the bundle is refused before
 /// anything is fetched, exactly as a site write to that path is.
 ///
+/// `max_blocks` is how many blocks this instance takes, and a bundle with more
+/// is refused before anything is fetched too. Where a workspace offers none,
+/// nothing in it could change or remove one that came with the bundle.
+///
 /// The order is: check what needs only the manifest (the declared specs, and
 /// every path and size), fetch and check the sandbox block (its prompt and
 /// guide), fetch and inspect every artifact, check every guest report, fetch
@@ -691,10 +702,11 @@ pub async fn import(
     ctx: &dyn Context,
     control: &dyn RuntimeControl,
     bypass: &BypassRules,
+    max_blocks: usize,
     manifest: &SeedManifest,
     fetch: &dyn SeedFetch,
 ) -> Result<Option<ActivationIntent>, String> {
-    let outcome = import_bundle(ctx, control, bypass, manifest, fetch).await;
+    let outcome = import_bundle(ctx, control, bypass, max_blocks, manifest, fetch).await;
     // An attempt that failed is a fact about THIS instance. One that worked
     // does not end what an earlier one recorded: the seed is not live yet
     // ([`clear_failure_op`]). And `Ok(None)` made no attempt at all, because
@@ -710,6 +722,7 @@ async fn import_bundle(
     ctx: &dyn Context,
     control: &dyn RuntimeControl,
     bypass: &BypassRules,
+    max_blocks: usize,
     manifest: &SeedManifest,
     fetch: &dyn SeedFetch,
 ) -> Result<Option<ActivationIntent>, String> {
@@ -728,11 +741,13 @@ async fn import_bundle(
     if manifest.sandbox.is_some() {
         return Err(SANDBOX_SEED_REFUSAL.to_string());
     }
-    if manifest.blocks.len() > paths::MAX_BLOCKS {
+    if manifest.blocks.len() > max_blocks {
+        let carried = match manifest.blocks.len() {
+            1 => "1 block".to_string(),
+            several => format!("{several} blocks"),
+        };
         return Err(format!(
-            "the seed bundle carries {} blocks; the limit is {}",
-            manifest.blocks.len(),
-            paths::MAX_BLOCKS
+            "the seed bundle carries {carried}; the limit is {max_blocks}"
         ));
     }
 
