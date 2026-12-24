@@ -44,6 +44,10 @@ data in Safari's settings instead. The app then starts as on a first visit: the
 pages it came with are there, and what was in its database is gone. Somebody who
 used Safari to open a site that was made with a sandbox does the same.
 
+In another browser, a page of a sandbox can be empty. Save it again with a change
+in it, because saving it as it was writes nothing, or clear the website's data
+there, too.
+
 ### Site address: mailed links, checkout and provider sign-in need it
 
 **What changes.** A site mails no links, starts no checkout that returns to it

@@ -1,9 +1,9 @@
 //! The functions of `js/bridge.js`, as Rust calls them.
 //!
-//! **An import that waits (`async fn`) takes bytes as a [`Uint8Array`], never
-//! as `&[u8]`.** The caller makes it with `Uint8Array::from(bytes)`: a copy
-//! that has its buffer to itself. A slice would reach JavaScript as a view into
-//! the program's memory, and that is not enough, for two reasons:
+//! **An import takes bytes as a [`Uint8Array`], never as `&[u8]`.** The caller
+//! makes it with `Uint8Array::from(bytes)`: a copy that has its buffer to
+//! itself. A slice would reach JavaScript as a view into the program's memory,
+//! and that is not enough, for two reasons:
 //!
 //! - The memory can grow while the function waits, because another request
 //!   needs more. The view is empty from then on, and Chromium and Firefox
@@ -365,14 +365,22 @@ mod tests {
 
     /// The rule for bytes at the top of this file, for the next import too.
     #[wasm_bindgen_test]
-    fn no_import_that_waits_takes_a_view_of_memory() {
-        let (imports, _) = include_str!("bridge.rs")
-            .split_once("mod tests {")
-            .expect("the tests come after the imports");
-        let waiting: Vec<&str> = imports.split("pub async fn ").skip(1).collect();
-        assert!(!waiting.is_empty());
-        for import in waiting {
-            let signature = import.split(';').next().unwrap_or(import);
+    fn no_import_takes_a_view_of_memory() {
+        let (_, imports) = include_str!("bridge.rs")
+            .split_once("extern \"C\" {")
+            .expect("the block of imports");
+        let (imports, _) = imports.split_once("\n}").expect("the end of the block");
+        let code: String = imports
+            .split_inclusive('\n')
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect();
+        let signatures: Vec<&str> = code
+            .split("fn ")
+            .skip(1)
+            .filter_map(|import| import.split(';').next())
+            .collect();
+        assert!(!signatures.is_empty());
+        for signature in signatures {
             assert!(!signature.contains('['), "{signature}");
         }
     }

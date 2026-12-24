@@ -1169,7 +1169,8 @@ mod drain_loop {
 /// `entries()`, and files whose `getFile()` answers a real `Blob`.
 ///
 /// `write()` takes an array only with its buffer to itself, the one kind that
-/// every browser stores as it is (`bridge.rs` says why).
+/// every browser stores as it is (`bridge.rs` says why), and reads it only after
+/// it has returned, as browsers do.
 #[cfg(all(test, target_arch = "wasm32"))]
 mod memory_opfs {
     use wasm_bindgen::prelude::wasm_bindgen;
@@ -1196,6 +1197,7 @@ function makeFile() {
                     if (buffer && buffer.byteLength !== byteLength) {
                         throw new TypeError(`write() got a view: ${byteLength} of ${buffer.byteLength} bytes`);
                     }
+                    await null;
                     parts.push(typeof chunk === 'string'
                         ? new TextEncoder().encode(chunk)
                         : new Uint8Array(chunk));
