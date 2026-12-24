@@ -205,8 +205,8 @@ crate::impresspress_feature_block! {
             // client on every request.
             "wafer-run/config".into(),
         ])
-        // No `grants(..)`: the block reads and writes only its own table
-        // (`impresspress__signal__rooms`), so it needs no `ResourceGrant`.
+        // No `grants(..)`: no other block uses its table
+        // (`impresspress__signal__rooms`).
         .collections(vec![CollectionSchema::new(service::TABLE)])
         .category(wafer_run::BlockCategory::Feature)
         .description(

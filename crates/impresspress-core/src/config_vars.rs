@@ -108,11 +108,11 @@ pub fn parse_d1_calls_per_invocation(raw: &str) -> Result<u64, String> {
 ///
 /// A row per request on a public unauthenticated route means anyone can mint
 /// rows by sending GETs. On Cloudflare D1 the cost is concrete — one
-/// insert is 3 rows written (the row, the `id` PRIMARY KEY autoindex, the
-/// `created_at` index), so 33,333 requests exhaust a free tier's entire
-/// 100,000 writes/day. Measured on one production site on 2026-09-04: 4,042
-/// requests/hour, about 291,000 rows/day written, and request logs were 100%
-/// of all writes.
+/// insert is 4 rows written (the row, the `id` PRIMARY KEY autoindex, the
+/// `created_at` index, the `block` index), so 25,000 requests exhaust a free
+/// tier's entire 100,000 writes/day. Measured on one production site on
+/// 2026-09-04: 4,042 requests/hour, about 291,000 rows/day written, and request
+/// logs were 100% of all writes.
 ///
 /// `errors` keeps the only field an edge log cannot reconstruct — the app's
 /// own `error_message` on a 5xx — and drops the rest, which Cloudflare's
