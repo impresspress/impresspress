@@ -167,6 +167,10 @@ export, a rollback or a start reads it. A file that does not read back as it
 was written is neither published nor exported: the answer names it, and writing
 it again or deleting it puts that right.
 
+When the list of the workspace's files is lost, a start writes it again from the
+live site. What the browser still has besides that, such as the sources of a
+block, is under `blocks/recovered/` then, without the names it had.
+
 ### Generations, rollback and retention
 
 Every successful change — a site write or delete, a block compile, removing
