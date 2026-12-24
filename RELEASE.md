@@ -127,19 +127,6 @@ says where the site is, and what needs it says when it is missing.
   context as well and returns a `Result`.
   `verify_access_token` compares every issuer it is given, an empty one too.
 
-### Rate limits: mail and signalling count in the database
-
-**What changes.** On Cloudflare and in a browser site, mail and signalling
-(`/b/signal/`) keep to their limits as on a native server: by default 10 mails
-an hour to one address and 100 an hour from one block
-(`IMPRESSPRESS__EMAIL__RATE_LIMIT_*`), and 180 signalling requests a minute from
-one client (`WAFER_RUN_SHARED__RATE_LIMIT_SIGNAL`). A mail over its limit is not
-sent, and the log says so. Each mail is counted twice and each signalling
-request once. On D1 a count is two rows written, and four the first time.
-
-**Who has to act.** Nobody. A site that sends more mail than that raises the
-limits, or sets them to 0 to have none.
-
 ### Contact form: a new block and table
 
 **What changes.** Every site has a contact form under `/b/contact/`, and a table
@@ -178,6 +165,19 @@ of its own.
 - Switch the block `impresspress/contact` off. The script and the page with the
   form are then not found, so take the two lines out of the pages that hold
   them.
+
+### Rate limits: mail and signalling count in the database
+
+**What changes.** On Cloudflare and in a browser site, mail and signalling
+(`/b/signal/`) keep to their limits as on a native server: by default 10 mails
+an hour to one address and 100 an hour from one block
+(`IMPRESSPRESS__EMAIL__RATE_LIMIT_*`), and 180 signalling requests a minute from
+one client (`WAFER_RUN_SHARED__RATE_LIMIT_SIGNAL`). A mail over its limit is not
+sent, and the log says so. Each mail is counted twice and each signalling
+request once. On D1 a count is two rows written, and four the first time.
+
+**Who has to act.** Nobody. A site that sends more mail than that raises the
+limits, or sets them to 0 to have none.
 
 ### Cloudflare: an update goes through with API keys and shared files
 
