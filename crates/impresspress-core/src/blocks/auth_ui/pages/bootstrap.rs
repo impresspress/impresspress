@@ -12,10 +12,13 @@ use maud::html;
 use wafer_run::{context::Context, Message, OutputStream};
 
 use super::site_config;
-use crate::ui::{
-    self,
-    components::{auth_panel, password_field, PasswordPurpose},
-    templates::auth_split,
+use crate::{
+    blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_KEY,
+    ui::{
+        self,
+        components::{auth_panel, breakable_id, password_field, PasswordPurpose},
+        templates::auth_split,
+    },
 };
 
 pub async fn handle_get(ctx: &dyn Context, msg: &Message) -> OutputStream {
@@ -52,9 +55,9 @@ pub async fn handle_get(ctx: &dyn Context, msg: &Message) -> OutputStream {
             html! {
                 div .login-container {
                     p .bootstrap-hint {
-                        "Paste the bootstrap token from your "
-                        code { "BOOTSTRAP_ADMIN_TOKEN" }
-                        " env var, then pick the admin email and password."
+                        "Paste the value of "
+                        code { (breakable_id(BOOTSTRAP_ADMIN_TOKEN_KEY)) }
+                        ", then pick the admin email and password."
                     }
 
                     form method="post" action="/b/auth/api/bootstrap" .login-form {

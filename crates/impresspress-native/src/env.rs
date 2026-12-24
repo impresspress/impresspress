@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     io,
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
 };
 
@@ -713,17 +714,12 @@ impl InfraConfig {
         Ok(Self {
             listen: value_or(LISTEN_VAR, "0.0.0.0:8090")?,
             db_type: db_type_from(var(DB_TYPE_VAR)?.as_deref())?,
-            db_path: project_path(project_root, DB_PATH_VAR, &db_path)?,
+            db_path: project_path(project_root, &db_path)?,
             db_url: var(DB_URL_VAR)?,
             storage_type: value_or(STORAGE_TYPE_VAR, "local")?,
-            storage_root: project_path(
-                project_root,
-                STORAGE_ROOT_VAR,
-                &value_or(STORAGE_ROOT_VAR, "data/storage")?,
-            )?,
+            storage_root: project_path(project_root, &value_or(STORAGE_ROOT_VAR, "data/storage")?)?,
             model_cache_dir: project_path(
                 project_root,
-                MODEL_CACHE_DIR_VAR,
                 &value_or(MODEL_CACHE_DIR_VAR, "data/models")?,
             )?,
             listener: ListenerEnv::from_vars(&var)?,
@@ -737,19 +733,31 @@ impl InfraConfig {
         self.listen = listen_with_port(&self.listen, port)?;
         Ok(())
     }
+
+    /// The address somebody on this machine opens to see the site.
+    ///
+    /// `None` for port 0: the system chooses the port, and only the listener
+    /// knows it.
+    pub fn address_to_open(&self) -> Option<String> {
+        address_to_open(&self.listen)
+    }
 }
 
-/// The path that `path`, the value of the setting `key`, stands for: a
-/// relative one starts at `project_root`.
-fn project_path(project_root: &Path, key: &str, path: &str) -> Result<String> {
+/// The path that `path`, the value of one of the three path settings, stands
+/// for: a relative one starts at `project_root`.
+///
+/// These paths are text. In a folder whose own path is not, none of the three
+/// can be relative, so the error names them all.
+fn project_path(project_root: &Path, path: &str) -> Result<String> {
     project_root
         .join(path)
         .into_os_string()
         .into_string()
-        .map_err(|path| {
+        .map_err(|_| {
             anyhow!(
-                "{key} stands for {}, which is not UTF-8 text: set it to an absolute path that is",
-                path.display()
+                "the path of the project's folder, {}, is not UTF-8 text: set {DB_PATH_VAR}, \
+                 {STORAGE_ROOT_VAR} and {MODEL_CACHE_DIR_VAR} to absolute paths that are",
+                project_root.display()
             )
         })
 }
@@ -782,6 +790,21 @@ fn listen_with_port(listen: &str, port: u16) -> Result<String> {
             "{LISTEN_VAR}={listen} is not a host:port address, so its port cannot be replaced"
         )),
     }
+}
+
+/// The address to open for a server that listens on `listen`: `localhost` for
+/// one that listens on every address of the machine or on `127.0.0.1`, and
+/// otherwise the host `listen` has. That includes `[::1]`, because `localhost`
+/// can be `127.0.0.1` alone. `None` for port 0.
+fn address_to_open(listen: &str) -> Option<String> {
+    let (host, port) = listen.rsplit_once(':')?;
+    let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
+    let host = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) if ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST => "localhost".to_string(),
+        Ok(IpAddr::V6(ip)) => format!("[{ip}]"),
+        _ => host.to_string(),
+    };
+    Some(format!("http://{host}:{port}"))
 }
 
 impl std::fmt::Debug for InfraConfig {
@@ -887,6 +910,33 @@ mod infra_config_tests {
             ("[::1]:8090", "[::1]:9123"),
         ] {
             assert_eq!(super::listen_with_port(listen, 9123).unwrap(), expected);
+        }
+    }
+
+    /// Whoever starts a server on this machine opens it there.
+    #[test]
+    fn the_address_to_open_is_the_one_the_server_listens_on() {
+        for (listen, address) in [
+            ("0.0.0.0:8090", Some("http://localhost:8090")),
+            ("[::]:8090", Some("http://localhost:8090")),
+            ("127.0.0.1:8090", Some("http://localhost:8090")),
+            ("localhost:8090", Some("http://localhost:8090")),
+            // `localhost` need not be these two.
+            ("[::1]:8090", Some("http://[::1]:8090")),
+            ("127.0.0.2:8090", Some("http://127.0.0.2:8090")),
+            ("192.168.1.5:80", Some("http://192.168.1.5:80")),
+            ("[2001:db8::5]:8090", Some("http://[2001:db8::5]:8090")),
+            // The listener takes an address without the brackets too.
+            (":::8090", Some("http://localhost:8090")),
+            ("2001:db8::5:8090", Some("http://[2001:db8::5]:8090")),
+            ("site.internal:8090", Some("http://site.internal:8090")),
+            ("127.0.0.1:0", None),
+        ] {
+            assert_eq!(
+                super::address_to_open(listen).as_deref(),
+                address,
+                "{listen}"
+            );
         }
     }
 
