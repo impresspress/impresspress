@@ -174,10 +174,25 @@ an hour to one address and 100 an hour from one block
 (`IMPRESSPRESS__EMAIL__RATE_LIMIT_*`), and 180 signalling requests a minute from
 one client (`WAFER_RUN_SHARED__RATE_LIMIT_SIGNAL`). A mail over its limit is not
 sent, and the log says so. Each mail is counted twice and each signalling
-request once. On D1 a count is two rows written, and four the first time.
+request once. On D1 a count is one row written, and three the first time.
 
 **Who has to act.** Nobody. A site that sends more mail than that raises the
 limits, or sets them to 0 to have none.
+
+### Rate limits: a refused request writes nothing, and old counters go
+
+**What changes.** On Cloudflare and in a browser site, a client over its limit
+is refused without the database until its window ends (each Worker isolate asks
+it once), and `Retry-After` is the time that is left. On every site the first
+counted request of an hour removes the counters that are older than a day.
+
+**Who has to act.**
+
+- Whoever set a window longer than a day: there it is a day at most.
+- Whoever reads `rate_counters_deleted` from a retention pass of the tickets:
+  the field is gone, because the pass no longer removes counters.
+- Whoever counts with `UserRateLimiter` in Rust: `check` takes the identity and
+  the category apart, and `key`, which joined them, is gone.
 
 ### Cloudflare: an update goes through with API keys and shared files
 
@@ -3434,16 +3449,11 @@ With `WAFER_RUN_SHARED__CORS_ALLOWED_ORIGINS` set, a request that carries no
 
 **What changes.** The rate-counter rows (`wafer_run__auth__rate_limits`,
 written by the Cloudflare rate limiter) now record
-`created_at` / `updated_at` as RFC 3339 text on SQLite/D1, and the tickets
-retention prune compares them against an RFC 3339 cutoff. On Postgres the
-prune's cutoff was refused by the `TIMESTAMPTZ` binding, so every retention
-pass listed `rate-counters` among its errors; that step now runs.
+`created_at` / `updated_at` as RFC 3339 text on SQLite/D1.
 
 **Your data.** Nothing to migrate. A row written before the upgrade keeps the
-`YYYY-MM-DD HH:MM:SS` spelling until its key is hit again; the prune sorts
-such a row below any cutoff on its own calendar date, so an idle counter can
-be swept up to a day early (after 48 hours rather than 72). Sweeping only
-resets a counter, and the built-in windows are a minute or an hour.
+`YYYY-MM-DD HH:MM:SS` spelling until its key is hit again, and nothing compares
+the two: a counter goes by the start of its window, which is a number.
 
 The comment in `auth/migrations/008_rate_limits.postgres.sql` still says the
 timestamps come from SQL `CURRENT_TIMESTAMP`; they are now bound by the
@@ -3471,11 +3481,8 @@ as for a shared IPv4 egress (`WAFER_RUN_SHARED__RATE_LIMIT_{NAME}`).
 request produces a full-address IPv6 key any more, so the old ones are never
 charged again. On native they live in memory and go with the next restart or
 eviction. On Cloudflare they are rows in the `rate_limits` table; a row is read
-only by its own key, so a leftover one is harmless — it limits nobody and costs
-only its storage. Nothing deletes them automatically: the tickets retention
-prune (`POST /b/tickets/api/admin/retention/prune`, or a `tickets.maintenance`
-message if the deployment schedules one) removes them along with every other
-stale counter, and without it they stay.
+only by its own key, so a leftover one limits nobody, and it goes with the
+other counters that are older than a day.
 
 ### Dev sandbox: a hyphenated block spells its collections with `_`
 

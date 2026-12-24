@@ -1,21 +1,20 @@
+use std::{cell::Cell, collections::HashMap, time::Duration};
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::HashMap;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Mutex;
-use std::time::Duration;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
+use std::{sync::Mutex, time::Instant};
 
 use wafer_core::clients::config;
 use wafer_run::{context::Context, OutputStream, WaferError};
 
+use crate::{blocks::auth::repo::rate_limits, IsolateCell};
+
 /// Per-user rate limiter using fixed-window counters.
 ///
-/// Keyed by a composite string (typically `user_id:category`).
+/// A counter belongs to an identity (a user id, a client network) in a
+/// category.
 /// Separate from wafer-core's per-IP rate limiter which runs as middleware.
 /// On native, uses in-memory counters (Mutex<HashMap>).
-/// On wasm32 (Cloudflare Workers), uses D1-backed counters via the
-/// `wafer_run__auth__rate_limits` collection. The block that has the limit
+/// On wasm32 (Cloudflare Workers and the browser), uses [`SharedCounters`] in
+/// the `wafer_run__auth__rate_limits` table. The block that has the limit
 /// writes them itself, so it needs `wafer-run/database` in its `requires` and a
 /// grant on that table in `auth_grants`.
 pub struct UserRateLimiter {
@@ -83,7 +82,8 @@ fn evict_for_new_key(buckets: &mut HashMap<String, RateBucket>, capacity: usize,
 /// Configurable via env vars using the format `RATE_LIMIT_{NAME}=requests/seconds`.
 /// For example: `RATE_LIMIT_AUTH=20/60` means 20 requests per 60 seconds.
 /// Set `RATE_LIMIT_{NAME}=0` to disable rate limiting for that category.
-#[derive(Debug, Clone, Copy)]
+/// On wasm32 a window is a day at most (`rate_limits::windowed_increment`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimit {
     pub max_requests: u32,
     pub window: Duration,
@@ -224,21 +224,27 @@ impl UserRateLimiter {
         }
     }
 
-    /// Check rate limit for a given key. Returns `Ok(remaining)` if allowed,
-    /// or `Err(retry_after_secs)` if the limit is exceeded.
+    /// Count a request of `identity` in `category`, and say how it stands
+    /// against `limit`.
     ///
     /// On native, uses in-memory counters (Mutex<HashMap>).
-    /// On wasm32 (Cloudflare Workers), uses D1-backed counters.
     #[cfg(not(target_arch = "wasm32"))]
-    pub async fn check(&self, _ctx: &dyn Context, key: &str, limit: RateLimit) -> Result<u32, u64> {
+    pub async fn count(
+        &self,
+        _ctx: &dyn Context,
+        identity: &str,
+        category: &str,
+        limit: RateLimit,
+    ) -> CountOutcome {
+        let key = counter_key(identity, category);
         let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
 
-        if !buckets.contains_key(key) && buckets.len() >= self.capacity {
+        if !buckets.contains_key(&key) && buckets.len() >= self.capacity {
             evict_for_new_key(&mut buckets, self.capacity, now);
         }
 
-        let bucket = buckets.entry(key.to_string()).or_insert(RateBucket {
+        let bucket = buckets.entry(key).or_insert(RateBucket {
             count: 0,
             window_start: now,
             limit,
@@ -258,105 +264,170 @@ impl UserRateLimiter {
                 .window
                 .checked_sub(now.duration_since(bucket.window_start))
                 .unwrap_or(Duration::ZERO);
-            Err(remaining.as_secs().max(1))
+            CountOutcome::Limited(remaining.as_secs().max(1))
         } else {
-            Ok(limit.max_requests - bucket.count)
+            CountOutcome::Allowed(limit.max_requests - bucket.count)
         }
     }
 
-    /// On wasm32 (Cloudflare Workers), uses D1-backed fixed-window counters.
+    /// Count a request of `identity` in `category`, and say how it stands
+    /// against `limit`.
     ///
-    /// Uses an atomic INSERT ... ON CONFLICT DO UPDATE to increment the counter
-    /// within the current window, or reset if the window has expired.
+    /// On wasm32 (Cloudflare Workers and the browser), uses the counters in
+    /// the database, through what this isolate knows of them.
     #[cfg(target_arch = "wasm32")]
-    pub async fn check(&self, ctx: &dyn Context, key: &str, limit: RateLimit) -> Result<u32, u64> {
-        // std::time::SystemTime::now() panics on wasm32-unknown-unknown
-        // (no system clock). Use js_sys::Date::now() which returns ms since epoch.
-        let now = (js_sys::Date::now() / 1000.0) as i64;
-        let window_secs = limit.window.as_secs() as i64;
-        let window_cutoff = now - window_secs;
-
-        let id = crate::util::sha256_hex(format!("rl:{key}:{now}").as_bytes());
-        let count = crate::blocks::auth::repo::rate_limits::windowed_increment(
-            ctx,
-            &id,
-            key,
-            now,
-            window_cutoff,
-        )
-        .await;
-
-        match decide_rate_limit(count, key, limit.max_requests, window_secs as u64) {
-            BackendCheckOutcome::Allowed(remaining) => Ok(remaining),
-            BackendCheckOutcome::Limited(retry_after) => Err(retry_after),
-            // Availability is preserved (the request is still allowed), but
-            // `decide_rate_limit` has already emitted a `tracing::warn!` so
-            // this is a loud, distinguishable fail-open — never the silent
-            // `count = 0` allow that left CF rate limiting inert for weeks
-            // (2026-07-10 incident: the `rate_limits` table didn't exist).
-            BackendCheckOutcome::FailedOpen { .. } => Ok(limit.max_requests),
+    pub async fn count(
+        &self,
+        ctx: &dyn Context,
+        identity: &str,
+        category: &str,
+        limit: RateLimit,
+    ) -> CountOutcome {
+        thread_local! {
+            static COUNTERS: std::rc::Rc<SharedCounters> = std::rc::Rc::default();
         }
+        let now = (crate::util::now_millis() / 1_000) as i64;
+        COUNTERS
+            .with(std::rc::Rc::clone)
+            .count(ctx, identity, category, limit, now)
+            .await
     }
 
-    /// Build a composite key from user identity and category.
-    /// For unauthenticated endpoints (login/signup), use IP as the identity.
-    pub fn key(identity: &str, category: &str) -> String {
-        format!("{identity}:{category}")
+    /// [`Self::count`], for a limit that lets a request through when it cannot
+    /// be counted: `Ok(remaining)` if allowed, `Err(retry_after_secs)` if the
+    /// limit is exceeded.
+    pub async fn check(
+        &self,
+        ctx: &dyn Context,
+        identity: &str,
+        category: &str,
+        limit: RateLimit,
+    ) -> Result<u32, u64> {
+        match self.count(ctx, identity, category, limit).await {
+            CountOutcome::Allowed(remaining) => Ok(remaining),
+            CountOutcome::Limited(retry_after) => Err(retry_after),
+            CountOutcome::NotCounted => Ok(limit.max_requests),
+        }
     }
 }
 
-/// Outcome of the wasm32 D1-backed fixed-window decision, factored out of
-/// `UserRateLimiter::check` so the fail-open path is testable on the host —
-/// the `check` arm that calls this only compiles under
-/// `cfg(target_arch = "wasm32")`, so a test placed inside it would never run
-/// in CI. This type and [`decide_rate_limit`] carry no `target_arch` gate.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BackendCheckOutcome {
-    /// Under the limit. Caller should return `Ok(remaining)`.
+/// The key of a counter. For unauthenticated endpoints (login/signup), the
+/// identity is the IP.
+fn counter_key(identity: &str, category: &str) -> String {
+    format!("{identity}:{category}")
+}
+
+/// What [`UserRateLimiter::count`] says of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountOutcome {
+    /// Within the limit, with this many requests left in the window.
     Allowed(u32),
-    /// Over the limit. Caller should return `Err(retry_after_secs)`.
+    /// Over the limit. The window ends in this many seconds.
     Limited(u64),
-    /// The counter's upsert against the D1 backend failed.
-    /// Availability is preserved — the request is still allowed — but this
-    /// is a distinct, logged decision, never an unlabeled `count = 0` allow.
-    /// Regression target for the 2026-07-10 incident where a missing
-    /// `rate_limits` table left CF rate limiting silently inert for weeks
-    /// with zero log evidence.
-    FailedOpen { reason: String },
+    /// The counters did not answer, and a warning in the log says so. Whether
+    /// the request goes through is the caller's decision.
+    NotCounted,
 }
 
-/// Decide the outcome of a D1-backed fixed-window rate-limit check from the
-/// counter `auth::repo::rate_limits::windowed_increment` reported, without
-/// touching the backend itself.
+/// The counters in the `wafer_run__auth__rate_limits` table, and what one
+/// isolate knows of them without asking.
 ///
-/// A failure of that call — the upsert, or an answer without the counter
-/// row — fails open for availability, but loudly: it emits a
-/// `tracing::warn!` and returns [`BackendCheckOutcome::FailedOpen`] instead
-/// of silently deriving `count = 0` from an absent row.
-pub fn decide_rate_limit(
-    count: Result<i64, WaferError>,
-    key: &str,
-    max_requests: u32,
-    retry_after_secs: u64,
-) -> BackendCheckOutcome {
-    let count = match count {
-        Ok(count) => count as u32,
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                key = %key,
-                "rate-limit backend failed — failing open (allowing request, count unknown)"
-            );
-            return BackendCheckOutcome::FailedOpen {
-                reason: e.to_string(),
-            };
-        }
-    };
+/// A count is a statement and a written row. A client that is over its limit
+/// is over it until its window ends, whatever it sends: once the table has said
+/// so, its requests are refused from memory until then. Another isolate asks
+/// the table once itself.
+#[derive(Default)]
+pub struct SharedCounters {
+    refused: IsolateCell<HashMap<String, Refused>>,
+    /// When this isolate last asked for old counters to be removed.
+    clean_up_asked: Cell<Option<i64>>,
+}
 
-    if count > max_requests {
-        BackendCheckOutcome::Limited(retry_after_secs)
-    } else {
-        BackendCheckOutcome::Allowed(max_requests - count)
+/// A counter that the table found over its limit.
+struct Refused {
+    /// The limit it was judged by. Once the setting is another one, the table
+    /// is asked again.
+    limit: RateLimit,
+    window_ends: i64,
+}
+
+/// The most counters [`SharedCounters`] remembers. One that finds no room costs
+/// its statement again, and nothing else.
+const MAX_REFUSED: usize = 1_000;
+
+impl SharedCounters {
+    /// [`UserRateLimiter::count`] at `now`, in seconds since 1970.
+    pub async fn count(
+        &self,
+        ctx: &dyn Context,
+        identity: &str,
+        category: &str,
+        limit: RateLimit,
+        now: i64,
+    ) -> CountOutcome {
+        let key = counter_key(identity, category);
+        if let Some(retry_after) = self.refused_for(&key, limit, now) {
+            return CountOutcome::Limited(retry_after);
+        }
+        let counter = match rate_limits::windowed_increment(ctx, &key, now, limit.window).await {
+            Ok(counter) => counter,
+            Err(error) => {
+                tracing::warn!(%error, category, "a request was not counted against its rate limit");
+                return CountOutcome::NotCounted;
+            }
+        };
+        self.clean_up(ctx, now).await;
+        match u32::try_from(i64::from(limit.max_requests) - counter.count) {
+            Ok(remaining) => CountOutcome::Allowed(remaining),
+            Err(_) => {
+                self.remember(key, limit, counter.window_ends, now);
+                CountOutcome::Limited((counter.window_ends - now) as u64)
+            }
+        }
+    }
+
+    /// The seconds until `key` may try again, if it is known to be over
+    /// `limit` at `now`.
+    fn refused_for(&self, key: &str, limit: RateLimit, now: i64) -> Option<u64> {
+        let refused = self.refused.take()?;
+        let window_ends = refused
+            .get(key)
+            .filter(|known| known.limit == limit)
+            .map(|known| known.window_ends);
+        self.refused.set(refused);
+        window_ends
+            .filter(|ends| *ends > now)
+            .map(|ends| (ends - now) as u64)
+    }
+
+    /// Remember that `key` is over `limit` until `window_ends`.
+    fn remember(&self, key: String, limit: RateLimit, window_ends: i64, now: i64) {
+        let mut refused = self.refused.take().unwrap_or_default();
+        if refused.len() >= MAX_REFUSED {
+            refused.retain(|_, known| known.window_ends > now);
+        }
+        if refused.len() < MAX_REFUSED {
+            refused.insert(key, Refused { limit, window_ends });
+        }
+        self.refused.set(refused);
+    }
+
+    /// Have old counters removed, after the response. This isolate asks for it
+    /// as often as it can be due, and the table knows whether it is.
+    async fn clean_up(&self, ctx: &dyn Context, now: i64) {
+        let last = self.clean_up_asked.get();
+        if last.is_some_and(|last| now - last < rate_limits::CLEAN_UP_EVERY.as_secs() as i64) {
+            return;
+        }
+        self.clean_up_asked.set(Some(now));
+        let ctx = ctx.clone_arc();
+        // The mail block counts in a task that is deferred itself.
+        crate::deferred::defer_or_run(async move {
+            if let Err(error) = rate_limits::clean_up_if_due(&*ctx, now).await {
+                tracing::warn!(%error, "old rate-limit counters were not removed");
+            }
+        })
+        .await;
     }
 }
 
@@ -431,8 +502,7 @@ pub async fn check_rate_limit(
             ))
         }
     };
-    let key = UserRateLimiter::key(identity, category);
-    match limiter.check(ctx, &key, limit).await {
+    match limiter.check(ctx, identity, category, limit).await {
         Ok(remaining) => RateLimitOutcome::Allowed(RateLimitHeaders {
             limit: limit.max_requests,
             remaining,
@@ -572,10 +642,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        blocks::auth::repo::rate_limits,
+        blocks::auth::AUTH_BLOCK_ID,
+        db_read,
+        deferred::{queue_for_test, set_mode, take_for_test, DeferMode},
         test_support::{
             source_scan::{code_before_comment, production_rust_sources},
-            TestContext,
+            CapturedEvents, CountingDbContext, FailingDbOpContext, TestContext,
         },
     };
 
@@ -609,8 +681,9 @@ mod tests {
             .collect()
     }
 
-    /// Counts as each block with a limit, through the runtime's own two gates:
-    /// the block's `requires` and the grants (see [`UserRateLimiter`]).
+    /// Counts as each block with a limit, and removes old counters as that
+    /// block, through the runtime's own two gates: the block's `requires` and
+    /// the grants (see [`UserRateLimiter`]).
     #[tokio::test]
     async fn every_block_with_a_limit_can_count_in_the_shared_table() {
         let blocks = blocks_that_count();
@@ -626,16 +699,21 @@ mod tests {
 
         let ctx = TestContext::with_auth().await;
         let mut refused = Vec::new();
-        for block in &blocks {
+        // An hour apart, so each block's clean-up is due.
+        for (block, now) in blocks.iter().zip((BEGIN..).step_by(3_600)) {
             let own = ctx.clone().running_as(block);
             for expected in 1..=2 {
-                match rate_limits::windowed_increment(&own, block, block, 100, 0).await {
-                    Ok(count) => assert_eq!(count, expected, "{block}"),
+                match rate_limits::windowed_increment(&own, block, now, ONE_A_MINUTE.window).await {
+                    Ok(counter) => assert_eq!(counter.count, expected, "{block}"),
                     Err(e) => {
                         refused.push(format!("{block}: {e}"));
                         break;
                     }
                 }
+            }
+            match rate_limits::clean_up_if_due(&own, now).await {
+                Ok(removed) => assert!(removed.is_some(), "{block}"),
+                Err(e) => refused.push(format!("{block}, cleaning up: {e}")),
             }
         }
         assert!(
@@ -698,16 +776,16 @@ mod tests {
             window: Duration::from_secs(60),
         };
         for _ in 0..2 {
-            assert!(limiter.check(&ctx, "victim:auth", limit).await.is_ok());
+            assert!(limiter.check(&ctx, "victim", "auth", limit).await.is_ok());
         }
-        assert!(limiter.check(&ctx, "victim:auth", limit).await.is_err());
+        assert!(limiter.check(&ctx, "victim", "auth", limit).await.is_err());
 
         for i in 0..100 {
-            let key = format!("2001:db8:0:{i:x}::/64:auth");
-            assert!(limiter.check(&ctx, &key, limit).await.is_ok());
+            let client = format!("2001:db8:0:{i:x}::/64");
+            assert!(limiter.check(&ctx, &client, "auth", limit).await.is_ok());
         }
         assert!(
-            limiter.check(&ctx, "victim:auth", limit).await.is_err(),
+            limiter.check(&ctx, "victim", "auth", limit).await.is_err(),
             "a flood of new keys reset a throttled client's counter"
         );
         let len = limiter
@@ -734,22 +812,22 @@ mod tests {
             window: Duration::from_millis(50),
         };
         assert!(limiter
-            .check(&ctx, "mailer:auth_email", hourly)
+            .check(&ctx, "mailer", "auth_email", hourly)
             .await
             .is_ok());
         assert!(limiter
-            .check(&ctx, "mailer:auth_email", hourly)
+            .check(&ctx, "mailer", "auth_email", hourly)
             .await
             .is_err());
-        assert!(limiter.check(&ctx, "old:signal", brief).await.is_ok());
+        assert!(limiter.check(&ctx, "old", "signal", brief).await.is_ok());
         tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(limiter.check(&ctx, "new:signal", brief).await.is_ok());
+        assert!(limiter.check(&ctx, "new", "signal", brief).await.is_ok());
         {
             let buckets = limiter.buckets.lock().unwrap_or_else(|e| e.into_inner());
             assert!(!buckets.contains_key("old:signal"));
         }
         assert!(limiter
-            .check(&ctx, "mailer:auth_email", hourly)
+            .check(&ctx, "mailer", "auth_email", hourly)
             .await
             .is_err());
     }
@@ -765,7 +843,7 @@ mod tests {
 
         // First 5 requests should succeed
         for i in (0..5).rev() {
-            let result = limiter.check(&ctx, "user1:test", limit).await;
+            let result = limiter.check(&ctx, "user1", "test", limit).await;
             assert_eq!(result, Ok(i));
         }
     }
@@ -780,12 +858,12 @@ mod tests {
         };
 
         // Use up the limit
-        assert!(limiter.check(&ctx, "user1:test", limit).await.is_ok());
-        assert!(limiter.check(&ctx, "user1:test", limit).await.is_ok());
-        assert!(limiter.check(&ctx, "user1:test", limit).await.is_ok());
+        assert!(limiter.check(&ctx, "user1", "test", limit).await.is_ok());
+        assert!(limiter.check(&ctx, "user1", "test", limit).await.is_ok());
+        assert!(limiter.check(&ctx, "user1", "test", limit).await.is_ok());
 
         // 4th request should be denied
-        let result = limiter.check(&ctx, "user1:test", limit).await;
+        let result = limiter.check(&ctx, "user1", "test", limit).await;
         assert!(result.is_err());
         let retry_after = result.unwrap_err();
         assert!(retry_after >= 1);
@@ -801,21 +879,18 @@ mod tests {
         };
 
         // Different keys have independent limits
-        assert!(limiter.check(&ctx, "user1:auth", limit).await.is_ok());
-        assert!(limiter.check(&ctx, "user1:auth", limit).await.is_ok());
-        assert!(limiter.check(&ctx, "user1:auth", limit).await.is_err());
+        assert!(limiter.check(&ctx, "user1", "auth", limit).await.is_ok());
+        assert!(limiter.check(&ctx, "user1", "auth", limit).await.is_ok());
+        assert!(limiter.check(&ctx, "user1", "auth", limit).await.is_err());
 
         // user2 should still be allowed
-        assert!(limiter.check(&ctx, "user2:auth", limit).await.is_ok());
+        assert!(limiter.check(&ctx, "user2", "auth", limit).await.is_ok());
     }
 
     #[test]
     fn test_rate_limit_key_format() {
-        assert_eq!(UserRateLimiter::key("user123", "auth"), "user123:auth");
-        assert_eq!(
-            UserRateLimiter::key("192.168.1.1", "login"),
-            "192.168.1.1:login"
-        );
+        assert_eq!(counter_key("user123", "auth"), "user123:auth");
+        assert_eq!(counter_key("192.168.1.1", "login"), "192.168.1.1:login");
     }
 
     #[tokio::test]
@@ -828,15 +903,15 @@ mod tests {
         };
 
         // Use up the limit
-        assert!(limiter.check(&ctx, "user:test", limit).await.is_ok());
-        assert!(limiter.check(&ctx, "user:test", limit).await.is_ok());
-        assert!(limiter.check(&ctx, "user:test", limit).await.is_err());
+        assert!(limiter.check(&ctx, "user", "test", limit).await.is_ok());
+        assert!(limiter.check(&ctx, "user", "test", limit).await.is_ok());
+        assert!(limiter.check(&ctx, "user", "test", limit).await.is_err());
 
         // Wait for window to expire
         tokio::time::sleep(Duration::from_millis(5)).await;
 
         // Should be allowed again
-        assert!(limiter.check(&ctx, "user:test", limit).await.is_ok());
+        assert!(limiter.check(&ctx, "user", "test", limit).await.is_ok());
     }
 
     #[test]
@@ -860,7 +935,7 @@ mod tests {
             max_requests: 1,
             window: Duration::from_secs(60),
         };
-        assert!(limiter.check(&ctx, "key", limit).await.is_ok());
+        assert!(limiter.check(&ctx, "user", "test", limit).await.is_ok());
     }
 
     fn msg_with(action: &str, user_id: &str, remote: &str) -> Message {
@@ -1038,115 +1113,239 @@ mod tests {
         .is_some());
     }
 
-    // -- decide_rate_limit (wasm32 D1-backend decision logic) --------------
+    // -- SharedCounters ----------------------------------------------------
     //
-    // `UserRateLimiter::check`'s wasm32 arm only compiles under
-    // `cfg(target_arch = "wasm32")`, so `cargo test` on the host never
-    // exercises it directly. `decide_rate_limit` carries no `target_arch`
-    // gate specifically so these regression tests run on every `cargo test`.
+    // `UserRateLimiter::count` uses them on wasm32 only. They take the time as
+    // an argument, so these tests need no clock and run on every target.
 
-    fn wafer_error(message: &str) -> WaferError {
-        WaferError {
-            code: wafer_run::ErrorCode::Unavailable,
-            message: message.to_string(),
-            meta: vec![],
+    const BEGIN: i64 = 1_000_000;
+
+    const ONE_A_MINUTE: RateLimit = RateLimit {
+        max_requests: 1,
+        window: Duration::from_secs(60),
+    };
+
+    /// The auth tables, seen as a block that may write them. What is deferred
+    /// waits for [`take_for_test`].
+    async fn counting_ctx() -> TestContext {
+        queue_for_test();
+        TestContext::with_auth().await.running_as(AUTH_BLOCK_ID)
+    }
+
+    /// The keys in the table, in order.
+    async fn stored_keys(ctx: &TestContext) -> Vec<String> {
+        let mut keys: Vec<String> = db_read::list_every(ctx, rate_limits::TABLE, vec![])
+            .await
+            .expect("read the counters")
+            .into_iter()
+            .map(|row| row.data["key"].as_str().expect("a key").to_string())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// The first request over the limit is the last one the database hears of.
+    /// From then on the client is refused from memory, is told each time how
+    /// long it still has to wait, and is counted again in the first second
+    /// after its window.
+    #[tokio::test]
+    async fn a_client_over_its_limit_costs_no_statement_until_its_window_ends() {
+        let ctx = CountingDbContext::new(counting_ctx().await);
+        let counters = SharedCounters::default();
+
+        for (after, outcome, statements) in [
+            (0, CountOutcome::Allowed(0), 1),
+            (10, CountOutcome::Limited(50), 1),
+            (10, CountOutcome::Limited(50), 0),
+            (11, CountOutcome::Limited(49), 0),
+            (59, CountOutcome::Limited(1), 0),
+            (60, CountOutcome::Allowed(0), 1),
+            (61, CountOutcome::Limited(59), 1),
+        ] {
+            let before = ctx.calls();
+            assert_eq!(
+                counters
+                    .count(&ctx, "client", "test", ONE_A_MINUTE, BEGIN + after)
+                    .await,
+                outcome,
+                "after {after} seconds"
+            );
+            assert_eq!(ctx.calls() - before, statements, "after {after} seconds");
         }
+        set_mode(DeferMode::Spawn);
     }
 
-    #[test]
-    fn rate_limit_decision_is_explicit_when_the_backend_fails() {
-        // Regression for the CF incident where a missing `rate_limits` table
-        // left limiting silently inert for weeks. A backend failure — the
-        // upsert, or an answer without the counter row — must be a logged,
-        // explicit fail-open, not an unlabeled count=0 allow.
-        let upsert = decide_rate_limit(
-            Err(wafer_error("rate_limits windowed upsert: D1 down")),
-            "k",
-            5,
-            60,
+    /// Being over one limit says nothing about another client, about another
+    /// category, or about a limit that has been changed since.
+    #[tokio::test]
+    async fn a_refusal_holds_for_one_client_one_category_and_one_limit() {
+        let ctx = counting_ctx().await;
+        let counters = SharedCounters::default();
+        let ask = |identity: &'static str, category: &'static str, limit: RateLimit| {
+            counters.count(&ctx, identity, category, limit, BEGIN)
+        };
+
+        assert_eq!(
+            ask("client", "test", ONE_A_MINUTE).await,
+            CountOutcome::Allowed(0)
         );
-        assert!(matches!(upsert, BackendCheckOutcome::FailedOpen { .. }));
-        let no_row = decide_rate_limit(
-            Err(wafer_error(
-                "rate_limits windowed upsert answered no counter row: None",
-            )),
-            "k",
-            5,
-            60,
+        assert_eq!(
+            ask("client", "test", ONE_A_MINUTE).await,
+            CountOutcome::Limited(60)
         );
-        assert!(matches!(no_row, BackendCheckOutcome::FailedOpen { .. }));
+        assert_eq!(
+            ask("other", "test", ONE_A_MINUTE).await,
+            CountOutcome::Allowed(0)
+        );
+        assert_eq!(
+            ask("client", "other", ONE_A_MINUTE).await,
+            CountOutcome::Allowed(0)
+        );
+        let raised = RateLimit {
+            max_requests: 5,
+            ..ONE_A_MINUTE
+        };
+        // The third request of the window that is still open.
+        assert_eq!(
+            ask("client", "test", raised).await,
+            CountOutcome::Allowed(2)
+        );
+        set_mode(DeferMode::Spawn);
     }
 
-    #[test]
-    fn rate_limit_decision_allows_under_limit() {
-        let outcome = decide_rate_limit(Ok(2), "k", 5, 60);
-        assert_eq!(outcome, BackendCheckOutcome::Allowed(3));
+    /// An isolate remembers a bounded number of clients. One it has no room
+    /// for is refused by the table each time, until the windows of others have
+    /// ended.
+    #[tokio::test]
+    async fn a_client_the_memory_has_no_room_for_is_refused_by_the_table() {
+        let ctx = CountingDbContext::new(counting_ctx().await);
+        let counters = SharedCounters::default();
+        for i in 0..MAX_REFUSED {
+            counters.remember(format!("{i}:test"), ONE_A_MINUTE, BEGIN + 60, BEGIN);
+        }
+
+        for (after, outcome, statements) in [
+            (30, CountOutcome::Allowed(0), 1),
+            (30, CountOutcome::Limited(60), 1),
+            (59, CountOutcome::Limited(31), 1),
+            (60, CountOutcome::Limited(30), 1),
+            (61, CountOutcome::Limited(29), 0),
+        ] {
+            let before = ctx.calls();
+            assert_eq!(
+                counters
+                    .count(&ctx, "client", "test", ONE_A_MINUTE, BEGIN + after)
+                    .await,
+                outcome,
+                "after {after} seconds"
+            );
+            assert_eq!(ctx.calls() - before, statements, "after {after} seconds");
+        }
+        set_mode(DeferMode::Spawn);
     }
 
-    #[test]
-    fn rate_limit_decision_limits_over_limit() {
-        let outcome = decide_rate_limit(Ok(6), "k", 5, 60);
-        assert_eq!(outcome, BackendCheckOutcome::Limited(60));
+    /// A count that fails is neither an allowance nor a refusal, and the log
+    /// says which limit it was, not who asked.
+    #[tokio::test]
+    async fn a_request_that_cannot_be_counted_is_reported() {
+        let ctx = FailingDbOpContext::new(
+            counting_ctx().await,
+            vec![("database.upsert", rate_limits::TABLE)],
+        );
+        let log = CapturedEvents::install();
+        assert_eq!(
+            SharedCounters::default()
+                .count(&ctx, "192.0.2.7", "test", ONE_A_MINUTE, BEGIN)
+                .await,
+            CountOutcome::NotCounted
+        );
+
+        let warnings: Vec<_> = log
+            .events()
+            .into_iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].fields["category"], "test");
+        assert!(
+            !format!("{warnings:?}").contains("192.0.2.7"),
+            "{warnings:?}"
+        );
+        assert!(take_for_test().is_empty(), "a clean-up would fail as well");
+        set_mode(DeferMode::Spawn);
     }
 
-    #[test]
-    fn rate_limit_counts_when_upsert_succeeds() {
-        // Regression for the adapter fail-open bug: before the D1 /
-        // KV-cached-D1 / browser `DatabaseService::upsert` forwarders existed
-        // (added alongside this test), every wasm rate-limit check's upsert
-        // was `Err("... not implemented by this database backend")`, so
-        // `decide_rate_limit` always took the `FailedOpen` branch below — the
-        // limiter silently allowed every request at full quota, on every
-        // backend, forever. Method *presence* is now
-        // compile-enforced (`upsert`/`aggregate` are required `DatabaseService`
-        // trait methods; the adapters would not build without the forwarders),
-        // so a real deployment's counter read is `Ok(_)`. This test locks in
-        // that once the counter actually lands, the decision is a real
-        // count-based `Allowed`/`Limited` — never the fail-open branch.
+    /// The first count of an hour has old counters removed once the response
+    /// is out; until then, and for the rest of the hour, nothing is.
+    #[tokio::test]
+    async fn an_isolate_removes_old_counters_after_a_response_once_an_hour() {
+        let ctx = counting_ctx().await;
+        rate_limits::windowed_increment(&ctx, "old:test", BEGIN - 86_401, ONE_A_MINUTE.window)
+            .await
+            .expect("an old counter");
+        let counters = SharedCounters::default();
+        let count_after =
+            |seconds: i64| counters.count(&ctx, "client", "test", ONE_A_MINUTE, BEGIN + seconds);
 
-        // Under the limit: counts, allows-by-remaining (not fail-open).
-        let under = decide_rate_limit(Ok(2), "k", 5, 60);
-        assert!(!matches!(under, BackendCheckOutcome::FailedOpen { .. }));
-        assert_eq!(under, BackendCheckOutcome::Allowed(3));
+        assert_eq!(count_after(0).await, CountOutcome::Allowed(0));
+        assert_eq!(stored_keys(&ctx).await, ["client:test", "old:test"]);
+        let tasks = take_for_test();
+        assert_eq!(tasks.len(), 1);
+        for task in tasks {
+            task.await;
+        }
+        assert_eq!(stored_keys(&ctx).await, ["clean-up", "client:test"]);
 
-        // Over the limit: counts, denies (not fail-open).
-        let over = decide_rate_limit(Ok(6), "k", 5, 60);
-        assert!(!matches!(over, BackendCheckOutcome::FailedOpen { .. }));
-        assert_eq!(over, BackendCheckOutcome::Limited(60));
+        assert_eq!(count_after(3_599).await, CountOutcome::Allowed(0));
+        assert!(take_for_test().is_empty(), "asked twice within the hour");
+        assert_eq!(count_after(3_600).await, CountOutcome::Limited(59));
+        assert_eq!(take_for_test().len(), 1);
+        set_mode(DeferMode::Spawn);
+    }
+
+    /// The mail block counts in a task that runs after the response itself,
+    /// with no request left to defer to: the clean-up runs there. One that
+    /// fails is a line in the log, and the request is answered as counted.
+    #[tokio::test]
+    async fn a_count_after_the_response_removes_old_counters_itself() {
+        let ctx = TestContext::with_auth().await.running_as(AUTH_BLOCK_ID);
+        set_mode(DeferMode::Queued);
+        rate_limits::windowed_increment(&ctx, "old:test", BEGIN - 86_401, ONE_A_MINUTE.window)
+            .await
+            .expect("an old counter");
+
+        let failing = FailingDbOpContext::new(
+            ctx.clone(),
+            vec![("database.delete_where_count", rate_limits::TABLE)],
+        );
+        let log = CapturedEvents::install();
+        assert_eq!(
+            SharedCounters::default()
+                .count(&failing, "client", "test", ONE_A_MINUTE, BEGIN - 3_600)
+                .await,
+            CountOutcome::Allowed(0)
+        );
+        let warnings = log
+            .events()
+            .iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .count();
+        assert_eq!(warnings, 1, "{:?}", log.events());
+        assert_eq!(
+            stored_keys(&ctx).await,
+            ["clean-up", "client:test", "old:test"]
+        );
+
+        assert_eq!(
+            SharedCounters::default()
+                .count(&ctx, "client", "test", ONE_A_MINUTE, BEGIN)
+                .await,
+            CountOutcome::Allowed(0)
+        );
+        assert_eq!(stored_keys(&ctx).await, ["clean-up", "client:test"]);
+        set_mode(DeferMode::Spawn);
     }
 }
-
-// ---------------------------------------------------------------------------
-// Cross-adapter backend conformance (scope note)
-// ---------------------------------------------------------------------------
-//
-// The originally proposed Task 3 also called for a cross-adapter conformance
-// suite exercising `D1DatabaseService` / `KvCachedD1DatabaseService` (in
-// `impresspress-cloudflare`) and `BrowserDatabaseService` (in
-// `impresspress-browser`) directly, e.g. over a mock KV / sqlite `inner`.
-// That harness is not buildable: `impresspress-cloudflare` depends
-// unconditionally on the `worker` and `wasm-bindgen` crates (not
-// `target_arch`-gated in `Cargo.toml`), and `cargo check -p
-// impresspress-cloudflare` fails to even *compile* on a native host target
-// (`D1Database`/`R2`/`JsFuture` types are `!Send`, tripping the `async_trait`
-// `Send` bound the non-wasm32 cfg arm requires). `kv_cached_db.rs` documents
-// this directly: "this crate is wasm32-only and excluded from `cargo test
-// --workspace`". `impresspress-browser` is the same shape (wasm-bindgen web
-// bindings). Standing up a wasm-bindgen-test runner or a mock Worker KV was
-// explicitly out of scope for this task.
-//
-// Method *presence* conformance for all three adapters is instead enforced by
-// the compiler: PR 2a made `upsert`/`aggregate` required (non-defaulted)
-// `DatabaseService` trait methods, so `D1DatabaseService`,
-// `KvCachedD1DatabaseService`, and `BrowserDatabaseService` would not compile
-// at all without the forwarders Task 2 added — the workspace build is the
-// presence conformance check, re-run on every `cargo check`/`cargo test`.
-// The SQL *correctness* of the shared `DbExec::upsert`/`aggregate`/
-// `update_where_count` defaults those forwarders call into is covered by
-// wafer-run's own test suite. What remained testable on a native host was the
-// decision logic in `decide_rate_limit` above, which `rate_limit_counts_when_
-// upsert_succeeds` now covers for the success path (mirroring the existing
-// `rate_limit_decision_is_explicit_when_upsert_fails` for the failure path).
 
 #[cfg(test)]
 mod rate_limited_response_tests {

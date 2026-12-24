@@ -62,6 +62,9 @@ const SQL_017_POSTGRES: &str = include_str!("017_reset_token_columns.postgres.sq
 const SQL_018_SQLITE: &str = include_str!("018_drop_jwt_blocklist.sqlite.sql");
 #[cfg(feature = "postgres")]
 const SQL_018_POSTGRES: &str = include_str!("018_drop_jwt_blocklist.postgres.sql");
+const SQL_019_SQLITE: &str = include_str!("019_drop_rate_limit_index.sqlite.sql");
+#[cfg(feature = "postgres")]
+const SQL_019_POSTGRES: &str = include_str!("019_drop_rate_limit_index.postgres.sql");
 
 /// Basename of the API-key expiry repair, named once so the migration list
 /// and the test that drives it cannot drift apart.
@@ -229,6 +232,7 @@ pub const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
     (ROLES_ARE_GRANTS, SQL_016_SQLITE),
     (RESET_TOKEN_COLUMNS, SQL_017_SQLITE),
     (JWT_BLOCKLIST_DROPPED, SQL_018_SQLITE),
+    ("019_drop_rate_limit_index", SQL_019_SQLITE),
 ];
 
 /// Ordered PostgreSQL migration scripts, matching [`SQLITE_MIGRATIONS`] one
@@ -255,6 +259,7 @@ pub const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (ROLES_ARE_GRANTS, SQL_016_POSTGRES),
     (RESET_TOKEN_COLUMNS, SQL_017_POSTGRES),
     (JWT_BLOCKLIST_DROPPED, SQL_018_POSTGRES),
+    ("019_drop_rate_limit_index", SQL_019_POSTGRES),
 ];
 #[cfg(not(feature = "postgres"))]
 pub const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[];
