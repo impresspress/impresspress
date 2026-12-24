@@ -1,22 +1,52 @@
 //! Environment-variable bootstrap helpers for native WAFER apps.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    ffi::OsString,
     io,
     path::{Path, PathBuf},
 };
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use wafer_sql_utils::Backend;
 
 /// Names an env file to load in place of `<dir>/.env`.
 const ENV_FILE_VAR: &str = "IMPRESSPRESS_ENV_FILE";
 
+/// Read the setting `key` from the process environment, by the rules this
+/// crate and `impresspress-server` read their settings by.
+///
+/// An empty value is `None`: `FOO=` in a shell or an env file sets nothing, so
+/// the setting has its default. A value that is not UTF-8 text is an error
+/// that names `key` and never shows the value, which can be a secret.
+pub fn env_value(key: &str) -> Result<Option<String>> {
+    Ok(env_text(key)?.filter(|value| !value.is_empty()))
+}
+
+/// [`env_value`] for a setting that has a rule of its own for an empty value,
+/// which is `Some("")` here.
+pub fn env_text(key: &str) -> Result<Option<String>> {
+    std::env::var_os(key)
+        .map(|value| text_value(key, value))
+        .transpose()
+}
+
+/// The value of the setting `key` as text; see [`env_value`].
+fn text_value(key: &str, value: OsString) -> Result<String> {
+    value
+        .into_string()
+        .map_err(|_| anyhow!("{key} is set to a value that is not UTF-8 text"))
+}
+
 /// Load the env file into the process environment. Honors
 /// `IMPRESSPRESS_ENV_FILE` for an explicit path (absolute or relative to the
 /// current process cwd; set but empty counts as unset); otherwise loads
-/// `<dir>/.env`. A variable already
-/// set in the process environment keeps its value.
+/// `<dir>/.env`.
+///
+/// A variable that has a value in the process environment keeps it. One that
+/// is missing or empty gets the value of its line, because `FOO=` in a service
+/// file sets nothing, as in [`env_value`]. When the file has two lines for one
+/// variable, the first one counts.
 ///
 /// `<dir>/.env` is optional: when there is none, nothing is loaded and this
 /// returns `Ok`. Every other failure is an error — a file that cannot be
@@ -28,13 +58,11 @@ const ENV_FILE_VAR: &str = "IMPRESSPRESS_ENV_FILE";
 /// The message names the file and, for a parse error, the line number; it
 /// never quotes the line, which can hold a secret.
 ///
-/// Taking the dir explicitly (instead of relying on `dotenvy::dotenv`'s
-/// implicit cwd walk) lets the CLI pin the env-file lookup to the
-/// detected repo root without mutating global process state via
-/// `std::env::set_current_dir`.
+/// Only `dir` itself is looked in: the `.env` of a folder above it, such as a
+/// repository's root, is not found (`dotenvy::dotenv` would walk up from the
+/// process's current directory).
 pub fn load_dotenv(dir: &Path) -> Result<()> {
-    // Empty is unset, as for every other variable here (`FOO=` in a shell or
-    // `.env` is "unset", not "set to blank").
+    // Empty is unset, as in `env_value`; but a path need not be UTF-8 text.
     match std::env::var_os(ENV_FILE_VAR).filter(|path| !path.is_empty()) {
         Some(path) => load_env_file(&PathBuf::from(path), Presence::Required)
             .with_context(|| format!("{ENV_FILE_VAR} names an env file that cannot be loaded")),
@@ -60,7 +88,7 @@ fn load_env_file(path: &Path, presence: Presence) -> Result<()> {
         }
         Err(e) => return Err(anyhow!(e).context(format!("read env file {}", path.display()))),
     };
-    match dotenvy::from_read(content.as_bytes()) {
+    match set_variables(&content) {
         Ok(()) => Ok(()),
         Err(dotenvy::Error::LineParse(text, index)) => {
             let at = match failing_line(&content, &text, index) {
@@ -78,12 +106,33 @@ fn load_env_file(path: &Path, presence: Presence) -> Result<()> {
     }
 }
 
-/// The first error dotenvy reports for `content`, parsed the way
-/// `dotenvy::from_read` parses it (a leading byte-order mark is skipped)
-/// but without touching the environment.
-fn first_parse_error(content: &str) -> Option<dotenvy::Error> {
+/// Set the variables of the env file `content` in the process environment,
+/// where [`load_dotenv`] says so, up to the first line that cannot be parsed.
+fn set_variables(content: &str) -> dotenvy::Result<()> {
+    let mut names = HashSet::new();
+    for variable in variables(content) {
+        let (name, value) = variable?;
+        let is_set = std::env::var_os(&name).is_some_and(|value| !value.is_empty());
+        // The first line of a name counts, also when that one is empty.
+        if names.insert(name.clone()) && !is_set {
+            // Before the next line is parsed, which can use it as `${name}`.
+            std::env::set_var(name, value);
+        }
+    }
+    Ok(())
+}
+
+/// The variables of the env file `content`, which can start with a byte-order
+/// mark. Each line is parsed when its variable is asked for.
+fn variables(content: &str) -> dotenvy::Iter<&[u8]> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    dotenvy::from_read_iter(content.as_bytes()).find_map(Result::err)
+    dotenvy::from_read_iter(content.as_bytes())
+}
+
+/// The first error dotenvy reports for `content`, parsed the way
+/// [`set_variables`] parses it but without touching the environment.
+fn first_parse_error(content: &str) -> Option<dotenvy::Error> {
+    variables(content).find_map(Result::err)
 }
 
 /// The 1-based physical line of `content` that dotenvy failed on with
@@ -141,23 +190,34 @@ fn failing_line(content: &str, text: &str, index: usize) -> Option<usize> {
 /// The presence of `__` is the discriminator: every app/block config key
 /// contains it, infra keys never do.
 ///
+/// A value of such a key that is not UTF-8 text is an error that names the
+/// key, as in [`env_value`]; every other variable is skipped, whatever its
+/// bytes. An empty value is kept: the variables seeder
+/// (`impresspress_core::platform_state::variables`) takes it for unset.
+///
 /// Consumers who want additional filtering (e.g., only env vars that
 /// match declared config var keys) should apply their own filter on top
 /// of this result.
-pub fn collect_app_env_vars() -> HashMap<String, String> {
-    filter_app_env_vars(std::env::vars())
+pub fn collect_app_env_vars() -> Result<HashMap<String, String>> {
+    filter_app_env_vars(std::env::vars_os())
 }
 
-/// Pure filter: keeps any pair whose key contains `__`.
+/// [`collect_app_env_vars`] over `vars`.
 ///
 /// Split out so tests can exercise the filter without mutating the
 /// process environment (which is `unsafe` in Rust 2024 and races with
 /// parallel test runs).
-pub(crate) fn filter_app_env_vars<I>(iter: I) -> HashMap<String, String>
-where
-    I: IntoIterator<Item = (String, String)>,
-{
-    iter.into_iter().filter(|(k, _)| k.contains("__")).collect()
+fn filter_app_env_vars(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<HashMap<String, String>> {
+    vars.into_iter()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value)))
+        .filter(|(key, _)| key.contains("__"))
+        .map(|(key, value)| {
+            let value = text_value(&key, value)?;
+            Ok((key, value))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -166,24 +226,74 @@ mod tests {
 
     use super::*;
 
+    /// Set and not empty, or unset: a setting is nothing in between. Only its
+    /// text tells an empty one from a missing one.
+    #[test]
+    fn an_empty_setting_is_unset() {
+        // No other test uses it: the process environment is shared.
+        const KEY: &str = "ENV_VALUE_TEST_SETTING";
+        for (text, value) in [("", None), (" ", Some(" ")), ("text", Some("text"))] {
+            std::env::set_var(KEY, text);
+            assert_eq!(env_value(KEY).unwrap().as_deref(), value, "{text:?}");
+            assert_eq!(env_text(KEY).unwrap().as_deref(), Some(text));
+        }
+        std::env::remove_var(KEY);
+        assert_eq!(env_value(KEY).unwrap(), None);
+        assert_eq!(env_text(KEY).unwrap(), None);
+    }
+
+    /// A value the server cannot read is an error that names its key, never a
+    /// setting that counts as unset, and does not show the value.
+    #[cfg(unix)]
+    #[test]
+    fn a_setting_that_is_not_text_is_an_error_naming_it() {
+        use std::os::unix::ffi::OsStringExt;
+
+        const KEY: &str = "ENV_VALUE_TEST__NOT_TEXT";
+        let not_text = OsString::from_vec(b"\xff\xfehidden-part".to_vec());
+        std::env::set_var(KEY, &not_text);
+        let read = env_value(KEY);
+        std::env::remove_var(KEY);
+        let collected = filter_app_env_vars([(KEY.into(), not_text)]);
+        for error in [read.unwrap_err(), collected.unwrap_err()] {
+            let shown = format!("{error:#}");
+            assert!(shown.contains(KEY), "{shown}");
+            assert!(!shown.contains("hidden-part"), "{shown}");
+        }
+    }
+
+    /// What another program keeps in the environment is not looked at, neither
+    /// its values nor its names.
+    #[cfg(unix)]
+    #[test]
+    fn filter_skips_other_programs_variables_whatever_their_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let not_text = || OsString::from_vec(b"\xff__\xfe".to_vec());
+        let out = filter_app_env_vars([
+            ("LEGACY_PASSWORD".into(), not_text()),
+            (not_text(), "value".into()),
+        ])
+        .unwrap();
+        assert!(out.is_empty());
+    }
+
     #[test]
     fn filter_keeps_shared_and_block_scoped_drops_infra_and_plain() {
-        let input = vec![
+        let input = [
             // Shared app config — keep.
-            (
-                BOOTSTRAP_ADMIN_EMAIL_KEY.to_string(),
-                "admin@example.com".to_string(),
-            ),
+            (BOOTSTRAP_ADMIN_EMAIL_KEY, "admin@example.com"),
             // Block-scoped — keep.
-            (JWT_SECRET_KEY.to_string(), "abc".to_string()),
+            (JWT_SECRET_KEY, "abc"),
             // Infra — drop.
-            (LISTEN_VAR.to_string(), "0.0.0.0:8090".to_string()),
-            (DB_PATH_VAR.to_string(), "data/impresspress.db".to_string()),
+            (LISTEN_VAR, "0.0.0.0:8090"),
+            (DB_PATH_VAR, "data/impresspress.db"),
             // Plain env vars without `__` — drop.
-            ("PATH".to_string(), "/usr/bin".to_string()),
-            ("HOME".to_string(), "/home/joris".to_string()),
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/joris"),
         ];
-        let out = filter_app_env_vars(input);
+        let out =
+            filter_app_env_vars(input.map(|(key, value)| (key.into(), value.into()))).unwrap();
         assert!(out.contains_key(BOOTSTRAP_ADMIN_EMAIL_KEY));
         assert!(out.contains_key(JWT_SECRET_KEY));
         assert!(!out.contains_key(LISTEN_VAR));
@@ -194,7 +304,7 @@ mod tests {
 
     #[test]
     fn filter_app_env_vars_empty_iterator_returns_empty_map() {
-        let out = filter_app_env_vars(std::iter::empty());
+        let out = filter_app_env_vars(std::iter::empty()).unwrap();
         assert!(out.is_empty());
     }
 }
@@ -245,6 +355,77 @@ mod env_file_tests {
             std::env::var("ENV_FILE_TEST_WELL_FORMED_KEPT").unwrap(),
             "from-process"
         );
+    }
+
+    /// Load `content` with `set` in the process environment before.
+    fn load_over(set: &[(&str, &str)], content: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        for (key, value) in set {
+            std::env::set_var(key, value);
+        }
+        load_env_file(&write(&dir, content), Presence::Optional).unwrap();
+    }
+
+    /// `NAME=` in a service file sets nothing, so the line of the env file
+    /// does, whichever kind of setting it is. A later line that uses the name
+    /// sees the same value as the server.
+    #[test]
+    fn an_empty_variable_gets_the_value_of_its_line() {
+        load_over(
+            &[
+                ("ENV_FILE_TEST_EMPTY", ""),
+                ("ENV_FILE_TEST__EMPTY", ""),
+                ("ENV_FILE_TEST_FULL", "from-process"),
+            ],
+            "ENV_FILE_TEST_EMPTY=from-file\n\
+             ENV_FILE_TEST__EMPTY=from-file\n\
+             ENV_FILE_TEST_FULL=from-file\n\
+             ENV_FILE_TEST_USES=\"${ENV_FILE_TEST_EMPTY} ${ENV_FILE_TEST_FULL}\"\n",
+        );
+        for (key, value) in [
+            ("ENV_FILE_TEST_EMPTY", "from-file"),
+            ("ENV_FILE_TEST__EMPTY", "from-file"),
+            ("ENV_FILE_TEST_FULL", "from-process"),
+            ("ENV_FILE_TEST_USES", "from-file from-process"),
+        ] {
+            assert_eq!(std::env::var(key).unwrap(), value, "{key}");
+        }
+    }
+
+    /// Of two lines with one name the first counts, also when it is the empty
+    /// one.
+    #[test]
+    fn the_first_line_of_a_name_counts() {
+        load_over(
+            &[],
+            "ENV_FILE_TEST_TWICE=first\n\
+             ENV_FILE_TEST_TWICE=second\n\
+             ENV_FILE_TEST_TWICE_EMPTY=\n\
+             ENV_FILE_TEST_TWICE_EMPTY=second\n",
+        );
+        assert_eq!(std::env::var("ENV_FILE_TEST_TWICE").unwrap(), "first");
+        assert_eq!(std::env::var("ENV_FILE_TEST_TWICE_EMPTY").unwrap(), "");
+    }
+
+    /// Some editors start a file with a byte-order mark.
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_the_first_name() {
+        load_over(&[], "\u{feff}ENV_FILE_TEST_MARK=read\n");
+        assert_eq!(std::env::var("ENV_FILE_TEST_MARK").unwrap(), "read");
+    }
+
+    /// A variable that has a value the server cannot read has a value all the
+    /// same: reading the setting is what fails, and the file does not hide it.
+    #[cfg(unix)]
+    #[test]
+    fn a_variable_that_is_not_text_keeps_its_value() {
+        use std::os::unix::ffi::OsStringExt;
+
+        const KEY: &str = "ENV_FILE_TEST_NOT_TEXT";
+        let not_text = OsString::from_vec(b"\xff".to_vec());
+        std::env::set_var(KEY, &not_text);
+        load_over(&[], &format!("{KEY}=from-file\n"));
+        assert_eq!(std::env::var_os(KEY), Some(not_text));
     }
 
     /// The reported bug: an unquoted value with a space stopped the load at
@@ -447,16 +628,17 @@ pub struct ListenerEnv {
 
 impl ListenerEnv {
     /// Read the variables through `var`, which answers `None` for an unset
-    /// one. [`InfraConfig::from_env`] passes the process environment.
-    pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Self {
-        Self {
-            trusted_proxies: var(TRUSTED_PROXIES_VAR),
-            header_read_timeout_secs: var(HEADER_READ_TIMEOUT_VAR),
-            body_read_timeout_secs: var(BODY_READ_TIMEOUT_VAR),
-            max_connections: var(MAX_CONNECTIONS_VAR),
-            write_timeout_secs: var(WRITE_TIMEOUT_VAR),
-            shutdown_grace_secs: var(SHUTDOWN_GRACE_VAR),
-        }
+    /// one, and fail on one it cannot read. [`InfraConfig::from_env`] passes
+    /// [`env_value`].
+    pub fn from_vars(var: impl Fn(&str) -> Result<Option<String>>) -> Result<Self> {
+        Ok(Self {
+            trusted_proxies: var(TRUSTED_PROXIES_VAR)?,
+            header_read_timeout_secs: var(HEADER_READ_TIMEOUT_VAR)?,
+            body_read_timeout_secs: var(BODY_READ_TIMEOUT_VAR)?,
+            max_connections: var(MAX_CONNECTIONS_VAR)?,
+            write_timeout_secs: var(WRITE_TIMEOUT_VAR)?,
+            shutdown_grace_secs: var(SHUTDOWN_GRACE_VAR)?,
+        })
     }
 
     /// The set settings as `(listener config key, value)` pairs.
@@ -484,9 +666,11 @@ pub struct InfraConfig {
     /// database service, the migration lock and the runtime's
     /// `IMPRESSPRESS_DB_TYPE` config key all take this value, never the text.
     pub db_type: Backend,
+    /// The file of the SQLite database.
     pub db_path: String,
     pub db_url: Option<String>,
     pub storage_type: String,
+    /// The folder local storage keeps its files in.
     pub storage_root: String,
     /// Where the native ONNX embedding model's weights are cached
     /// (`IMPRESSPRESS_MODEL_CACHE_DIR`), handed to
@@ -497,18 +681,52 @@ pub struct InfraConfig {
 }
 
 impl InfraConfig {
-    /// Read the infrastructure config from the process environment. Fails
-    /// when `IMPRESSPRESS_DB_TYPE` names no supported dialect.
-    pub fn from_env() -> Result<Self> {
+    /// Read the infrastructure config from the process environment, every
+    /// setting with [`env_value`].
+    ///
+    /// A path that is relative, the defaults included, starts at
+    /// `project_root`, whatever folder the process was started in.
+    ///
+    /// Fails when a setting cannot be read, when `IMPRESSPRESS_DB_TYPE` names
+    /// no supported dialect, and when `IMPRESSPRESS_DB_PATH` names no file.
+    pub fn from_env(project_root: &Path) -> Result<Self> {
+        Self::from_vars(project_root, env_value)
+    }
+
+    /// [`Self::from_env`], with `var` reading the settings.
+    fn from_vars(
+        project_root: &Path,
+        var: impl Fn(&str) -> Result<Option<String>>,
+    ) -> Result<Self> {
+        let value_or = |key: &str, default: &str| {
+            var(key).map(|value| value.unwrap_or_else(|| default.to_string()))
+        };
+        let db_path = value_or(DB_PATH_VAR, "data/impresspress.db")?;
+        // What SQLite takes for a database in memory, or for a URI.
+        if db_path.starts_with(':') || db_path.starts_with("file:") {
+            bail!(
+                "{DB_PATH_VAR}={db_path} is not a path: set it to the path of a file, \
+                 without `file:`. A database in memory does not work, because each of \
+                 the server's connections would have one of its own"
+            );
+        }
         Ok(Self {
-            listen: env_or(LISTEN_VAR, "0.0.0.0:8090"),
-            db_type: db_type_from(std::env::var(DB_TYPE_VAR).ok().as_deref())?,
-            db_path: env_or(DB_PATH_VAR, "data/impresspress.db"),
-            db_url: std::env::var(DB_URL_VAR).ok(),
-            storage_type: env_or(STORAGE_TYPE_VAR, "local"),
-            storage_root: env_or(STORAGE_ROOT_VAR, "data/storage"),
-            model_cache_dir: env_or(MODEL_CACHE_DIR_VAR, "data/models"),
-            listener: ListenerEnv::from_vars(|key| std::env::var(key).ok()),
+            listen: value_or(LISTEN_VAR, "0.0.0.0:8090")?,
+            db_type: db_type_from(var(DB_TYPE_VAR)?.as_deref())?,
+            db_path: project_path(project_root, DB_PATH_VAR, &db_path)?,
+            db_url: var(DB_URL_VAR)?,
+            storage_type: value_or(STORAGE_TYPE_VAR, "local")?,
+            storage_root: project_path(
+                project_root,
+                STORAGE_ROOT_VAR,
+                &value_or(STORAGE_ROOT_VAR, "data/storage")?,
+            )?,
+            model_cache_dir: project_path(
+                project_root,
+                MODEL_CACHE_DIR_VAR,
+                &value_or(MODEL_CACHE_DIR_VAR, "data/models")?,
+            )?,
+            listener: ListenerEnv::from_vars(&var)?,
         })
     }
 
@@ -519,6 +737,21 @@ impl InfraConfig {
         self.listen = listen_with_port(&self.listen, port)?;
         Ok(())
     }
+}
+
+/// The path that `path`, the value of the setting `key`, stands for: a
+/// relative one starts at `project_root`.
+fn project_path(project_root: &Path, key: &str, path: &str) -> Result<String> {
+    project_root
+        .join(path)
+        .into_os_string()
+        .into_string()
+        .map_err(|path| {
+            anyhow!(
+                "{key} stands for {}, which is not UTF-8 text: set it to an absolute path that is",
+                path.display()
+            )
+        })
 }
 
 /// The dialect an `IMPRESSPRESS_DB_TYPE` value names: exactly `sqlite` or
@@ -571,7 +804,39 @@ impl std::fmt::Debug for InfraConfig {
 
 #[cfg(test)]
 mod infra_config_tests {
-    use super::InfraConfig;
+    use std::{collections::HashMap, path::Path};
+
+    use super::{InfraConfig, DB_PATH_VAR, MODEL_CACHE_DIR_VAR, STORAGE_ROOT_VAR};
+
+    /// The database, the storage and the models are in the project's folder,
+    /// unless a setting says otherwise with an absolute path.
+    #[test]
+    fn relative_paths_start_at_the_project_folder() {
+        let paths = |settings: &[(&str, &str)]| {
+            let settings: HashMap<&str, &str> = settings.iter().copied().collect();
+            let infra = InfraConfig::from_vars(Path::new("/srv/site"), |key| {
+                Ok(settings.get(key).map(ToString::to_string))
+            })
+            .expect("settings the server takes");
+            [infra.db_path, infra.storage_root, infra.model_cache_dir]
+        };
+        assert_eq!(
+            paths(&[]),
+            [
+                "/srv/site/data/impresspress.db",
+                "/srv/site/data/storage",
+                "/srv/site/data/models",
+            ]
+        );
+        assert_eq!(
+            paths(&[
+                (DB_PATH_VAR, "site.db"),
+                (STORAGE_ROOT_VAR, "/mnt/files"),
+                (MODEL_CACHE_DIR_VAR, "../models"),
+            ]),
+            ["/srv/site/site.db", "/mnt/files", "/srv/site/../models"]
+        );
+    }
 
     /// `IMPRESSPRESS_DB_TYPE` is parsed once, strictly: unset is SQLite, the
     /// two names are their dialects, anything else — a differently cased
@@ -590,7 +855,7 @@ mod infra_config_tests {
             super::db_type_from(Some("postgres")).unwrap(),
             Backend::Postgres
         );
-        for bad in ["mysql", "Postgres", "SQLITE", ""] {
+        for bad in ["mysql", "Postgres", "SQLITE"] {
             let error = super::db_type_from(Some(bad)).expect_err(bad).to_string();
             assert!(error.contains("IMPRESSPRESS_DB_TYPE"), "{bad}: {error}");
         }
@@ -632,8 +897,4 @@ mod infra_config_tests {
             assert!(err.to_string().contains("IMPRESSPRESS_LISTEN"), "{err}");
         }
     }
-}
-
-fn env_or(key: &str, default: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| default.to_string())
 }

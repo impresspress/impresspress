@@ -103,7 +103,8 @@ fn each_variable_feeds_its_own_setting() {
         ("IMPRESSPRESS_MAX_CONNECTIONS", "13"),
         ("IMPRESSPRESS_WRITE_TIMEOUT_SECS", "14"),
     ]);
-    let listener = ListenerEnv::from_vars(|key| vars.get(key).map(|v| (*v).to_string()));
+    let listener = ListenerEnv::from_vars(|key| Ok(vars.get(key).map(ToString::to_string)))
+        .expect("every variable can be read");
     assert_eq!(
         listener,
         ListenerEnv {

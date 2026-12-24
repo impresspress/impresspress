@@ -52,7 +52,7 @@ Edit your `justfile` to run `wasm-opt` directly after `wasm-pack` finishes compi
  build:
      RUSTFLAGS="-C target-feature=+simd128" scripts/wasm-pack-locked.sh crates/impresspress-web build --target web --release --out-dir pkg
 +    wasm-opt -Oz crates/impresspress-web/pkg/impresspress_web_bg.wasm -o crates/impresspress-web/pkg/impresspress_web_bg.wasm
-     cargo build -p impresspress --release
+     cargo build -p impresspress --profile release-native
  
  # Build the CLI in debug profile. Wasm stays release-built (no point
  # shipping a debug wasm — it's data baked into the binary).

@@ -23,8 +23,9 @@ use impresspress_core::{
     crypto::JwtSecret,
 };
 use impresspress_native::{
-    collect_app_env_vars, init_tracing, load_dotenv, migration_lock::MigrationLock,
-    register_http_listener, register_observability_hooks, serve_until_shutdown, InfraConfig,
+    collect_app_env_vars, env_text, env_value, init_tracing, load_dotenv,
+    migration_lock::MigrationLock, register_http_listener, register_observability_hooks,
+    serve_until_shutdown, InfraConfig,
 };
 use impresspress_password::pepper::{self as password_pepper, PasswordPeppers};
 use wafer_core::interfaces::{
@@ -74,6 +75,11 @@ pub use declared_keys::filter_to_declared_keys;
 
 /// Boot the native server end-to-end and serve until shutdown.
 ///
+/// `repo_root` is the project's folder, which can be empty. Its `.env` is
+/// loaded, and the relative paths among the settings start there, those of the
+/// database and the storage included, whatever folder the process was started
+/// in.
+///
 /// `listener_flow` is the flow the HTTP listener dispatches every request to
 /// ([`IMPRESSPRESS_LISTENER_FLOW`] for impresspress itself); `hooks` add the
 /// consumer's blocks and flows. `port`, when given, replaces the port of the
@@ -85,7 +91,9 @@ pub use declared_keys::filter_to_declared_keys;
 /// serves a request, and refuses to start if one fails (see
 /// [`start_native`]). It also refuses to start when its env file cannot
 /// be loaded (see [`load_dotenv`]): a malformed line would otherwise drop
-/// every setting on and after it.
+/// every setting on and after it. The same goes for a setting it cannot read
+/// (see [`env_value`]), and for a process that already has a `tracing`
+/// subscriber (see [`init_tracing`]).
 pub async fn run(
     repo_root: &Path,
     listener_flow: &str,
@@ -99,13 +107,13 @@ pub async fn run(
     load_dotenv(repo_root).context("refusing to start: the env file cannot be loaded")?;
 
     // 2. Initialize tracing / logging
-    let log_format = std::env::var("IMPRESSPRESS_LOG_FORMAT").unwrap_or_else(|_| "text".into());
+    let log_format = env_value("IMPRESSPRESS_LOG_FORMAT")?.unwrap_or_else(|| "text".into());
     init_tracing(&log_format).context("initialize tracing subscriber")?;
     tracing::info!("impresspress starting (Rust/WAFER runtime)");
 
     // 3. Read infrastructure config from IMPRESSPRESS_* env vars
-    let mut infra =
-        InfraConfig::from_env().context("read the IMPRESSPRESS_* infrastructure config")?;
+    let mut infra = InfraConfig::from_env(repo_root)
+        .context("read the IMPRESSPRESS_* infrastructure config")?;
     if let Some(port) = port {
         infra
             .override_port(port)
@@ -121,11 +129,11 @@ pub async fn run(
 
     // 4. Collect app config vars from env (every key carrying `__`; the
     // declared ones are seeded into the variables table below).
-    let app_env = collect_app_env_vars();
+    let app_env = collect_app_env_vars()?;
 
     // 4b. The password pepper, straight from the process environment into the
     // crypto service and nowhere else — see `password_peppers_from_env`.
-    let password_peppers = password_peppers_from_env(|key| std::env::var(key).ok())?;
+    let password_peppers = password_peppers_from_env(env_text)?;
 
     // 5. Construct the platform database service up front. Native seeds the
     //    variables / block_settings tables BEFORE the wafer exists because its
@@ -348,7 +356,7 @@ pub async fn build_native_runtime(
     // `ConfigVar`, deliberately, because it is an operator deploy decision
     // rather than an admin-editable runtime toggle.
     // `pipeline::write_request_log` reads it per request via `config_get`.
-    let request_log = std::env::var(impresspress_core::config_vars::REQUEST_LOG_CONFIG_KEY).ok();
+    let request_log = env_value(impresspress_core::config_vars::REQUEST_LOG_CONFIG_KEY)?;
 
     // 7. Assemble both config surfaces once. `EnvConfigService` is the async
     // (`wafer-run/config`) read surface; the snapshot the builder installs is
@@ -503,8 +511,11 @@ pub async fn build_native_runtime(
     Ok(wafer)
 }
 
-/// Read the password pepper from the process environment (`var` answers
-/// `None` for an unset variable; `run` passes `std::env::var`).
+/// Read the password pepper from the process environment through `var`,
+/// which answers `None` for an unset variable; `run` passes [`env_text`],
+/// because `password_pepper::password_peppers` has its own rules for an empty
+/// one: a key is unset then, and the requirement is refused. A variable `var`
+/// cannot read fails the boot: it is never taken for "no pepper".
 ///
 /// The three `IMPRESSPRESS_PASSWORD_PEPPER_*` variables are infrastructure
 /// keys, and the process environment — or the `.env` file `load_dotenv` reads
@@ -517,12 +528,12 @@ pub async fn build_native_runtime(
 /// key; see `impresspress_password::pepper` for the rules and for how to
 /// generate, rotate and require a key.
 pub fn password_peppers_from_env(
-    var: impl Fn(&str) -> Option<String>,
+    var: impl Fn(&str) -> anyhow::Result<Option<String>>,
 ) -> anyhow::Result<PasswordPeppers> {
     password_pepper::password_peppers(
-        var(password_pepper::PASSWORD_PEPPER_KEY_VAR).as_deref(),
-        var(password_pepper::PASSWORD_PEPPER_PREVIOUS_KEYS_VAR).as_deref(),
-        var(password_pepper::PASSWORD_PEPPER_REQUIRED_VAR).as_deref(),
+        var(password_pepper::PASSWORD_PEPPER_KEY_VAR)?.as_deref(),
+        var(password_pepper::PASSWORD_PEPPER_PREVIOUS_KEYS_VAR)?.as_deref(),
+        var(password_pepper::PASSWORD_PEPPER_REQUIRED_VAR)?.as_deref(),
     )
     .map_err(|e| anyhow!("{e}"))
 }

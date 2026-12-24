@@ -49,10 +49,15 @@ pub(in crate::blocks::files) async fn handle_recent(
 
 #[cfg(test)]
 mod integration_tests {
+    use std::sync::Arc;
+
     use serde_json::json;
 
     use super::*;
-    use crate::test_support::{auth_msg, output_json, TestContext};
+    use crate::{
+        blocks::files::FilesBlock,
+        test_support::{auth_msg, output_json, TestContext},
+    };
 
     /// Seed an object-metadata row directly (bypassing `handle_upload_object`
     /// / the real storage backend, same as `seed_bucket` does for buckets) —
@@ -111,5 +116,29 @@ mod integration_tests {
             vec!["my_report.pdf"],
             "an underscore in the query matches only itself (got: {keys:?})"
         );
+    }
+
+    /// A text of 55 characters is searched for whole: the file whose name
+    /// contains it is found, and one whose name differs in the last character
+    /// is not. Asked for through the router and the block.
+    #[tokio::test]
+    async fn search_takes_a_text_of_55_characters() {
+        let mut ctx = TestContext::with_files().await;
+        ctx.register_block(FilesBlock::BLOCK_NAME, Arc::new(FilesBlock::new()));
+        let text = format!("{}third-quarter", "annual-report-".repeat(3));
+        assert_eq!(text.len(), 55);
+        let (file, decoy) = (
+            format!("2026/{text}.pdf"),
+            format!("2026/{}n.pdf", &text[..54]),
+        );
+        for key in [&file, &decoy] {
+            seed_object(&ctx, "bucket", key, "alice").await;
+        }
+
+        let mut msg = auth_msg("retrieve", "/b/storage/api/search", "alice");
+        msg.set_meta("req.query.q", text);
+        let found = output_json(ctx.dispatch_resolved(msg).await).await;
+
+        assert_eq!(search_result_keys(&found), [file]);
     }
 }

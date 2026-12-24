@@ -326,11 +326,7 @@ pub(crate) async fn seed_fixture_grant(db: &Arc<dyn DatabaseService>) {
 #[cfg(test)]
 pub(crate) async fn fixture_with_failing_reads() -> Arc<dyn DatabaseService> {
     use crate::test_support::d1_shaped::{D1Shaped, Fault, Ledger};
-    let shaped = Arc::new(D1Shaped::new(
-        wafer_block_sqlite::service::SQLiteDatabaseService::open_in_memory()
-            .expect("open in-memory sqlite"),
-        Arc::new(Ledger::default()),
-    ));
+    let shaped = Arc::new(D1Shaped::open_in_memory(Arc::new(Ledger::default())));
     let db: Arc<dyn DatabaseService> = shaped.clone();
     crate::test_support::migrate_sqlite(
         &db,
@@ -826,11 +822,13 @@ mod boot_tests {
     use super::*;
 
     /// Open a fresh in-memory SQLite [`DatabaseService`] with no migrations
-    /// applied.
+    /// applied, held to D1's limits on a statement.
     async fn bare_db() -> Arc<dyn DatabaseService> {
         Arc::new(
-            wafer_block_sqlite::service::SQLiteDatabaseService::open_in_memory()
-                .expect("open in-memory sqlite"),
+            wafer_block_sqlite::service::SQLiteDatabaseService::open_in_memory_with_limits(
+                wafer_block_sqlite::service::StatementLimits::D1,
+            )
+            .expect("open in-memory sqlite"),
         )
     }
 

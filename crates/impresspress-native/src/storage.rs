@@ -5,6 +5,9 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use wafer_core::interfaces::storage::service::StorageService;
 
+#[cfg(feature = "s3")]
+use crate::env_value;
+
 /// Construct the storage service selected by `IMPRESSPRESS_STORAGE_TYPE`.
 ///
 /// - `"local"` (the default) roots a local-filesystem store at
@@ -41,14 +44,14 @@ pub async fn make_storage_service(
 /// `IMPRESSPRESS_S3_PREFIX`, `IMPRESSPRESS_S3_ENDPOINT`, and `IMPRESSPRESS_S3_REGION`.
 #[cfg(feature = "s3")]
 async fn make_s3_storage_service_dispatch() -> Result<Arc<dyn StorageService>> {
-    let bucket = std::env::var("IMPRESSPRESS_S3_BUCKET").map_err(|_| {
+    let bucket = env_value("IMPRESSPRESS_S3_BUCKET")?.ok_or_else(|| {
         anyhow!("IMPRESSPRESS_STORAGE_TYPE=s3 requires IMPRESSPRESS_S3_BUCKET to be set")
     })?;
     let config = S3Config {
         bucket,
-        prefix: std::env::var("IMPRESSPRESS_S3_PREFIX").unwrap_or_default(),
-        endpoint: std::env::var("IMPRESSPRESS_S3_ENDPOINT").ok(),
-        region: std::env::var("IMPRESSPRESS_S3_REGION").ok(),
+        prefix: env_value("IMPRESSPRESS_S3_PREFIX")?.unwrap_or_default(),
+        endpoint: env_value("IMPRESSPRESS_S3_ENDPOINT")?,
+        region: env_value("IMPRESSPRESS_S3_REGION")?,
     };
     make_s3_storage_service(config).await
 }

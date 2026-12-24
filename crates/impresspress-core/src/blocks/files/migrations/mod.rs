@@ -32,11 +32,11 @@ const SQL_001_POSTGRES: &str = include_str!("001_initial_schema.postgres.sql");
 // carries the operator-facing version, including that this costs the losing
 // user access to files they are still charged for.
 //
-// This reasoning lives here rather than in the .sql files because a shipped
-// migration is hash-addressed over its whole text, comments included: a rename
-// of any Rust item named above would make a comment in the .sql file false and
-// uncorrectable without a re-bless. See `crate::migration_helper`'s "A shipped
-// .sql file is immutable, comments included".
+// This reasoning lives here rather than in the .sql files because a rename of
+// any Rust item named above would make a comment there false, and an edit to a
+// shipped file, even to its comments, can ask for a change to the migration
+// history. See `crate::migration_helper`'s "When a shipped file's statements
+// may change".
 const SQL_002_SQLITE: &str = include_str!("002_bucket_name_unique.sqlite.sql");
 #[cfg(any(feature = "postgres", test))]
 const SQL_002_POSTGRES: &str = include_str!("002_bucket_name_unique.postgres.sql");

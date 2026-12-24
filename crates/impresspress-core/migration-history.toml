@@ -10,7 +10,8 @@
 # - `converges`: an older text of a file (`block/basename@<sha8 of its whole
 #   text>`) that a state ran, whose effect today's list reaches once the rest
 #   of it runs. The state's schema then equals a fresh install's;
-#   `migration_history_tests` proves it.
+#   `migration_history_tests` proves it. A text `migration_helper`'s
+#   `earlier_texts` names counts as today's and needs no entry.
 # - `rerun_safe`: a file whose current statements are idempotent, so a state
 #   that ran an older text of it has it pending, and today's text runs.
 # - `superseded_basename`: a basename a state carries that today's list does

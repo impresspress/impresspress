@@ -20,11 +20,13 @@ IMPRESSPRESS_LISTEN=127.0.0.1:8090 \
 ./target/debug/impresspress serve --target native
 ```
 
-Open <http://127.0.0.1:8090/b/auth/login> and sign in with `admin@example.com` and `admin123`. Local data is stored under `data/` by default.
+Open <http://127.0.0.1:8090/b/auth/login> and sign in with `admin@example.com` and `admin123`.
+
+The folder you start from is the project, and it can be new and empty: the server creates `data/` in it, with the database `data/impresspress.db` and the stored files in `data/storage/`. `IMPRESSPRESS_DB_PATH` and `IMPRESSPRESS_STORAGE_ROOT` put them somewhere else; a relative path starts at the project's folder. On Linux and macOS only the user the server runs as can open the database and the files it stores, as long as their disk has permissions (FAT and exFAT have none).
 
 The email and password are read while the site has no administrator: a start creates the admin from them, always as a new account, and ignores them once there is one. Instead of the two you can set `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN` to a random value of at least 32 characters and redeem it at `/b/auth/bootstrap` within 24 hours, choosing the email and password there. With only the email set, a site without any account refuses to start.
 
-The same variables can live in a `.env` file in the directory you start from (or the file `IMPRESSPRESS_ENV_FILE` names); a variable already exported wins. `serve --port` replaces the port of `IMPRESSPRESS_LISTEN` and keeps its host.
+The same variables can live in a `.env` file in the directory you start from (or the file `IMPRESSPRESS_ENV_FILE` names); a variable exported with a value wins. An empty one (`IMPRESSPRESS_LISTEN=`) counts as not set: the line of the `.env` file applies, or else the default, here `0.0.0.0:8090`. `IMPRESSPRESS_PASSWORD_PEPPER_REQUIRED` is the exception: it has to be `true` or `false`, and an empty one stops the start. `serve --port` replaces the port of `IMPRESSPRESS_LISTEN` and keeps its host.
 
 Every start applies the database's pending block migrations before the server takes a request, and refuses to start if a block fails to initialize or if the `.env` file cannot be read or has a line it cannot parse (quote a value that contains spaces: `KEY="two words"`). Before 1.0 an upgrade may require wiping `data/`; a change to auth's migrations signs every user out.
 
@@ -63,10 +65,13 @@ in the environment (`.env`) as well.
 
 ```sh
 cargo test --workspace --exclude impresspress-web --exclude impresspress-cloudflare
-cargo test -p impresspress-cloudflare --target wasm32-unknown-unknown --lib   # needs wasm-bindgen-test-runner
-cargo test -p impresspress-password --features durable-object --target wasm32-unknown-unknown --lib
-NODE_OPTIONS=--import\ ./js/test/node-hooks.mjs scripts/wasm-pack-locked.sh crates/impresspress-browser test --node
+scripts/wasm-tests-finished.sh cargo test -p impresspress-cloudflare --target wasm32-unknown-unknown --lib   # needs wasm-bindgen-test-runner
+scripts/wasm-tests-finished.sh cargo test -p impresspress-password --features durable-object --target wasm32-unknown-unknown --lib
+NODE_OPTIONS=--import\ ./js/test/node-hooks.mjs scripts/wasm-tests-finished.sh scripts/wasm-pack-locked.sh crates/impresspress-browser test --node
 ```
+
+`wasm-tests-finished.sh` passes only when the tests ran to the end, which the
+exit status of a wasm test run does not say.
 
 The browser suite needs that `NODE_OPTIONS` import, which CI sets as a job
 env. `crates/impresspress-browser/js/bridge.js` carries a top-level

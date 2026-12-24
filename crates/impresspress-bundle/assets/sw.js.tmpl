@@ -150,10 +150,10 @@ async function eraseSettled() {
 
 let initialized = false;
 let initPromise = null;
-// Set after a fatal wasm error (init failure or runtime trap). A poisoned
-// worker stops handling requests with wasm for the rest of ITS life: it
-// answers a navigation with the boot shell and everything else with a 503
-// that carries the cause (`runtimeStopped`).
+// Set after a fatal wasm error: a failed init, or a started runtime that can
+// answer no request any more. A poisoned worker stops handling requests with
+// wasm for the rest of ITS life: it answers a navigation with the boot shell
+// and everything else with a 503 that carries the cause (`runtimeStopped`).
 //
 // It stays registered, and is never unregistered. An unregistered worker
 // is no longer asked for navigations, so every path only the runtime serves
@@ -276,13 +276,13 @@ const SHELL_URL = __SHELL_URL__;
  * and it is the caller's to decide because it depends on what failed:
  *
  * - `true` — nothing can be served at all (`init()` / `initialize()` failed),
- *   or a NAVIGATION failed and its document is going to be the boot shell
- *   anyway (`runtimeStopped` answers it with the shell). The cause is left
- *   for the shell (`leaveCauseForBootShell`), each page is told and
+ *   or the runtime died on a NAVIGATION, whose document is going to be the
+ *   boot shell anyway (`runtimeStopped` answers it with the shell). The cause
+ *   is left for the shell (`leaveCauseForBootShell`), each page is told and
  *   re-navigated to its own address — which this worker answers with the
  *   shell — and `loader.js` runs its recovery path with the cause on screen.
- * - `false` — a request FROM a page failed (an API call, a form post) after
- *   the runtime had started. The page is left exactly where it is: the
+ * - `false` — the runtime, once started, died on a request FROM a page (an
+ *   API call, a form post). The page is left exactly where it is: the
  *   request gets `runtimeStopped`'s 503 and the page shows the cause.
  *   Re-navigating here would replace the page a moment after the cause
  *   reached it, with a clean form that says nothing. When the person reloads
@@ -781,15 +781,18 @@ async function handleFetch(event) {
     } catch (error) {
         if (error instanceof ErasePending) return beingReset(request);
         console.error('[__APP_NAME__] Error handling request:', error);
-        // wasm-bindgen surfaces a `RuntimeError` for an `unreachable` trap;
-        // ensureInitialized() also throws for `init()` / `initialize()`
-        // failures, having self-destructed already with its own stage (the
-        // call below is then a no-op). Both modes mean the wasm instance is
-        // unusable for the rest of this SW's life. What is left to decide
-        // here is the trap in a running runtime, and it turns on what was
-        // asked for — see `selfDestruct`: a failed navigation sends the open
-        // pages to the boot shell, a failed request from a page leaves the
-        // page alone to show the answer below.
+        // The runtime answers a request's own failures itself: a 400 when it
+        // cannot read the request, a 500 when it cannot build the response.
+        // So an error that reaches this place means that the wasm instance is
+        // unusable for the rest of this SW's life. ensureInitialized() throws
+        // for `init()` / `initialize()` failures, having self-destructed
+        // already with its own stage (the call below is then a no-op);
+        // `handle_request` throws when a started runtime can answer nothing
+        // any more, not even with an error. What is left to decide here is
+        // that second case, and it turns on what was asked for — see
+        // `selfDestruct`: a navigation sends the open pages to the boot
+        // shell, a request from a page leaves the page alone to show the
+        // answer below.
         await selfDestruct(
             `error handling request: ${error}`,
             STAGE_REQUEST,

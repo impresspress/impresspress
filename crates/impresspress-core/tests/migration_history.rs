@@ -28,16 +28,18 @@ use impresspress_core::{
         migration_history as history,
     },
 };
+use wafer_block_sqlite::service::{SQLiteDatabaseService, StatementLimits};
 use wafer_core::interfaces::database::service::DatabaseService;
 use wafer_sql_utils::Backend;
 
 /// An empty SQLite database in its own directory, file-backed as native
-/// opens one.
+/// opens one, and held to D1's limits on a statement.
 fn sqlite() -> (tempfile::TempDir, Arc<dyn DatabaseService>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db: Arc<dyn DatabaseService> = Arc::new(
-        wafer_block_sqlite::service::SQLiteDatabaseService::open(
+        SQLiteDatabaseService::open_with_limits(
             dir.path().join("db.sqlite3").to_str().expect("utf-8 path"),
+            StatementLimits::D1,
         )
         .expect("open sqlite"),
     );
