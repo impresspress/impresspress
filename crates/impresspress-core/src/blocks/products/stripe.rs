@@ -31,11 +31,11 @@ use super::{
 };
 use crate::{
     blocks::crud,
-    config_vars::FRONTEND_URL_KEY,
     http::{
         err_bad_request, err_forbidden, err_internal, err_internal_no_cause, err_not_found,
         err_unauthorized, err_unavailable, ok_json,
     },
+    site_address::{link_origin, SiteOrigin},
     util::{hex_encode, sha256_hex, RecordExt},
 };
 
@@ -854,7 +854,7 @@ fn build_offer_checkout_form(
     order_id: &str,
     request: &CheckoutRequest,
     success_url: &str,
-    cancel_url: &str,
+    cancel_url: Option<&str>,
     automatic_tax: bool,
     platform_country: Option<&CountryCode>,
     fee_minor: i64,
@@ -898,7 +898,9 @@ fn build_offer_checkout_form(
     match request.presentation {
         CheckoutPresentation::Hosted => {
             push_form(&mut pairs, "success_url", success_url);
-            push_form(&mut pairs, "cancel_url", cancel_url);
+            if let Some(cancel_url) = cancel_url {
+                push_form(&mut pairs, "cancel_url", cancel_url);
+            }
         }
         CheckoutPresentation::Embedded => {
             push_form(&mut pairs, "ui_mode", "embedded");
@@ -1198,24 +1200,41 @@ async fn handle_offer_checkout(
 
     let origins = async {
         Ok::<_, WaferError>((
-            config::get_default(ctx, FRONTEND_URL_KEY, "http://localhost:5173").await?,
+            link_origin(ctx, msg).await?,
             config::get_default(ctx, CHECKOUT_ALLOWED_ORIGINS, "").await?,
         ))
     };
-    let (base_url, allowed_origins) = match origins.await {
+    let (site, allowed_origins) = match origins.await {
         Ok(origins) => origins,
         Err(e) => return crud::db_error_internal(e, "Could not read the checkout origins"),
     };
-    let success_url = request.success_url.clone().unwrap_or_else(|| {
-        format!("{base_url}/checkout/success?session_id={{CHECKOUT_SESSION_ID}}")
-    });
-    let cancel_url = request
-        .cancel_url
-        .clone()
-        .unwrap_or_else(|| format!("{base_url}/checkout/cancel"));
-    if !is_allowed_checkout_url(&success_url, &base_url, &allowed_origins)
-        || !is_allowed_checkout_url(&cancel_url, &base_url, &allowed_origins)
-    {
+    // A page of this site stands in for one the request does not name. That
+    // is all the site's address is needed for: a storefront elsewhere names
+    // its own pages.
+    let own_page = |path: &str| {
+        site.as_ref()
+            .map(|site| format!("{}{path}", site.as_str()))
+            .map_err(|no_address| no_address.response())
+    };
+    let success_url = match &request.success_url {
+        Some(url) => url.clone(),
+        None => match own_page("/checkout/success?session_id={CHECKOUT_SESSION_ID}") {
+            Ok(url) => url,
+            Err(refused) => return refused,
+        },
+    };
+    let cancel_url = match (&request.cancel_url, request.presentation) {
+        (Some(url), _) => Some(url.clone()),
+        (None, CheckoutPresentation::Hosted) => match own_page("/checkout/cancel") {
+            Ok(url) => Some(url),
+            Err(refused) => return refused,
+        },
+        // Nobody leaves the page that an embedded checkout is part of.
+        (None, _) => None,
+    };
+    let is_allowed =
+        |url: &String| is_allowed_checkout_url(url, site.as_ref().ok(), &allowed_origins);
+    if !is_allowed(&success_url) || !cancel_url.iter().all(is_allowed) {
         return err_bad_request(
             "success_url and cancel_url must be on a configured checkout origin",
         );
@@ -1321,7 +1340,7 @@ async fn handle_offer_checkout(
         &order.id,
         &request,
         &success_url,
-        &cancel_url,
+        cancel_url.as_deref(),
         automatic_tax,
         country.as_ref(),
         fee_minor,
@@ -2166,8 +2185,12 @@ fn payment_link_form(
 /// Create or reuse a shareable Payment Link for an immutable active offer and
 /// optional validated preset. Arbitrary runtime inputs are intentionally not
 /// accepted because a reusable URL must always resolve to the same price.
+///
+/// `site` is the site's address, which the page after the payment may be on
+/// beside [`CHECKOUT_ALLOWED_ORIGINS`].
 pub(crate) async fn create_payment_link(
     ctx: &dyn Context,
+    site: Option<&SiteOrigin>,
     product: &Record,
     offer_id: &str,
     request: &PaymentLinkCreateRequest,
@@ -2216,9 +2239,8 @@ pub(crate) async fn create_payment_link(
         .map_err(|error| WaferError::new(wafer_run::ErrorCode::InvalidArgument, error))?;
     let after_completion_url = request.after_completion_url.as_deref();
     if let Some(url) = after_completion_url {
-        let base_url = config::get_default(ctx, FRONTEND_URL_KEY, "http://localhost:5173").await?;
         let allowed = config::get_default(ctx, CHECKOUT_ALLOWED_ORIGINS, "").await?;
-        if !is_allowed_checkout_url(url, &base_url, &allowed) {
+        if !is_allowed_checkout_url(url, site, &allowed) {
             return Err(WaferError::new(
                 wafer_run::ErrorCode::InvalidArgument,
                 "after_completion_url must be on a configured checkout origin",
@@ -4687,14 +4709,14 @@ fn is_same_origin(url: &str, expected_origin: &str) -> bool {
     }
 }
 
-/// Accept the primary frontend origin or one of the explicitly configured
-/// static-storefront origins.
+/// Accept the site's own address, where it has one, or one of the explicitly
+/// configured static-storefront origins.
 pub(crate) fn is_allowed_checkout_url(
     url: &str,
-    frontend_url: &str,
+    site: Option<&SiteOrigin>,
     allowed_origins: &str,
 ) -> bool {
-    is_same_origin(url, frontend_url)
+    site.is_some_and(|site| is_same_origin(url, site.as_str()))
         || allowed_origins
             .split(',')
             .map(str::trim)
@@ -5001,26 +5023,22 @@ mod tests {
     #[test]
     fn checkout_url_accepts_explicit_static_origins_only() {
         let extra = "https://shop.example, https://campaign.example:8443";
-        assert!(is_allowed_checkout_url(
-            "https://shop.example/thanks",
-            "https://app.example",
-            extra
-        ));
-        assert!(is_allowed_checkout_url(
-            "https://campaign.example:8443/thanks",
-            "https://app.example",
-            extra
-        ));
-        assert!(!is_allowed_checkout_url(
-            "https://campaign.example/thanks",
-            "https://app.example",
-            extra
-        ));
-        assert!(!is_allowed_checkout_url(
-            "https://attacker.example/thanks",
-            "https://app.example",
-            extra
-        ));
+        let site = SiteOrigin::parse("https://app.example").expect("an address");
+        for (url, site, allowed) in [
+            ("https://app.example/thanks", Some(&site), true),
+            ("https://app.example/thanks", None, false),
+            ("https://shop.example/thanks", Some(&site), true),
+            ("https://shop.example/thanks", None, true),
+            ("https://campaign.example:8443/thanks", Some(&site), true),
+            ("https://campaign.example/thanks", Some(&site), false),
+            ("https://attacker.example/thanks", Some(&site), false),
+        ] {
+            assert_eq!(
+                is_allowed_checkout_url(url, site, extra),
+                allowed,
+                "{url}, {site:?}"
+            );
+        }
     }
 
     #[test]
@@ -5087,7 +5105,7 @@ mod tests {
                 "order_subscription",
                 &request,
                 "https://shop.example/success",
-                "https://shop.example/cancel",
+                Some("https://shop.example/cancel"),
                 false,
                 CountryCode::parse("NZ").as_ref(),
                 110,
@@ -5173,7 +5191,7 @@ mod tests {
                 "order_shipping",
                 &request,
                 "https://shop.example/success",
-                "https://shop.example/cancel",
+                Some("https://shop.example/cancel"),
                 false,
                 CountryCode::parse("US").as_ref(),
                 0,

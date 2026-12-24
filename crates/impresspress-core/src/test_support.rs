@@ -825,6 +825,24 @@ impl TestContext {
         .expect("store variable");
     }
 
+    /// Save `value` for `key` through `POST /b/admin/api/settings`, as an
+    /// administrator does, and answer what the route answers. The value is
+    /// checked by its key's rule, and a stored row names the administrator.
+    ///
+    /// Registers the admin block, which serves the route. The variables table
+    /// must exist ([`Self::with_admin_added`]) and hold no row for `key`.
+    pub async fn save_setting(&mut self, key: &str, value: &str) -> OutputStream {
+        self.register_block(
+            crate::blocks::admin::ADMIN_BLOCK_ID,
+            Arc::new(crate::blocks::admin::AdminBlock::new()),
+        );
+        self.dispatch_resolved_json(
+            admin_msg("create", "/b/admin/api/settings"),
+            &serde_json::json!({ "key": key, "value": value, "sensitive": false }),
+        )
+        .await
+    }
+
     /// Build a `TestContext` with admin + auth + vector migrations applied,
     /// running as `impresspress/vector` (see [`Self::running_as`]); stage and
     /// assert through [`Self::fixture`].
@@ -1498,6 +1516,20 @@ impl TestContext {
             Arc::new(crate::blocks::auth_ui::AuthUiBlock::new()),
         );
         self
+    }
+
+    /// Let this fixture send mail: the production `impresspress/email` block,
+    /// with Mailgun configured, over the [`RecordingMailgun`] it answers.
+    pub fn add_mail(&mut self) -> RecordingMailgun {
+        let mailgun = RecordingMailgun::default();
+        self.register_block("wafer-run/network", mailgun.network_block());
+        self.register_block(
+            "impresspress/email",
+            Arc::new(crate::blocks::email::EmailBlock::new()),
+        );
+        self.set_config(crate::blocks::email::MAILGUN_API_KEY, "key-test");
+        self.set_config(crate::blocks::email::MAILGUN_DOMAIN, "mg.example.com");
+        mailgun
     }
 
     /// Seed an account that can sign in with `password`: a user row created
@@ -4753,6 +4785,55 @@ impl wafer_run::runtime::call_gates::CallFrame for TestContext {
     /// The runtime logs a warning and admits the call; so does the fixture,
     /// without the log.
     fn unknown_interface(&self, _resolved: &str, _interface: &str) {}
+}
+
+/// A Mailgun stand-in: accepts every message and keeps the request that
+/// carried it.
+#[derive(Clone, Default)]
+pub struct RecordingMailgun {
+    requests: Arc<Mutex<Vec<wafer_core::interfaces::network::service::Request>>>,
+}
+
+impl RecordingMailgun {
+    /// The `wafer-run/network` block that reaches it.
+    pub fn network_block(&self) -> Arc<dyn Block> {
+        Arc::new(wafer_core::service_blocks::network::NetworkBlock::new(
+            Arc::new(self.clone()),
+        ))
+    }
+
+    /// The form fields of every message it accepted, in order.
+    pub fn messages(&self) -> Vec<HashMap<String, String>> {
+        self.requests
+            .lock()
+            .expect("the recorded requests")
+            .iter()
+            .map(|request| {
+                crate::util::parse_form_body(request.body.as_deref().expect("a form body"))
+            })
+            .collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl wafer_core::interfaces::network::service::NetworkService for RecordingMailgun {
+    async fn do_request(
+        &self,
+        request: &wafer_core::interfaces::network::service::Request,
+    ) -> Result<
+        wafer_core::interfaces::network::service::Response,
+        wafer_core::interfaces::network::service::NetworkError,
+    > {
+        self.requests
+            .lock()
+            .expect("the recorded requests")
+            .push(request.clone());
+        Ok(wafer_core::interfaces::network::service::Response {
+            status_code: 200,
+            headers: HashMap::new(),
+            body: br#"{"message":"Queued. Thank you."}"#.to_vec(),
+        })
+    }
 }
 
 /// A signed-in session, as [`TestContext::sign_in`] took it off a real login

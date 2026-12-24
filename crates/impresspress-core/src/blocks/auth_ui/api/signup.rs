@@ -147,6 +147,9 @@ pub async fn handle(
     };
 
     let verification_token = if require_verification {
+        if let Err(refused) = super::link_can_be_mailed(ctx, msg).await {
+            return refused;
+        }
         match crypto::random_bytes(ctx, 32).await {
             Ok(bytes) => hex_encode(&bytes),
             Err(e) => return err_internal("Failed to generate verification token", e),
@@ -475,6 +478,7 @@ mod tests {
         async fn post(ctx: &TestContext, email: &str) -> (u16, serde_json::Value) {
             let mut msg = crate::test_support::json_post_msg("/b/auth/api/signup");
             msg.set_meta(wafer_block::meta::META_REQ_CLIENT_IP, "203.0.113.7");
+            msg.set_meta("http.header.host", "localhost:8090");
             let body = serde_json::json!({"email": email, "password": "correct-horse-battery"});
             let parts = wafer_block::http_codec::collect_http_response(
                 AuthUiBlock::default()

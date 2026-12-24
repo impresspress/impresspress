@@ -1,10 +1,13 @@
 //! JSON API handlers for the auth-ui block. One handler per leaf module;
 //! routed from `auth_ui::AuthUiBlock::handle`.
 
-use wafer_run::{context::Context, InputStream, Message};
+use wafer_run::{context::Context, InputStream, Message, OutputStream};
 
-use crate::blocks::rate_limit::{
-    check_rate_limit, ip_identity, RateLimit, RateLimitOutcome, UserRateLimiter, UNKNOWN_IP,
+use crate::{
+    blocks::rate_limit::{
+        check_rate_limit, ip_identity, RateLimit, RateLimitOutcome, UserRateLimiter, UNKNOWN_IP,
+    },
+    site_address::{link_origin, NoAddress},
 };
 
 pub mod api_keys;
@@ -43,11 +46,15 @@ pub(crate) enum EmailNotSent {
     /// Identified by the `rate_limit_exceeded` detail code its 429 carries
     /// (`rate_limit::rate_limited_response`), never by the message text.
     RateLimited(String),
+    /// The site has no address to start the mail's link with. The routes that
+    /// only mail a link say so to the visitor ([`link_can_be_mailed`]).
+    NoAddress(NoAddress),
     /// The call to the email block failed for any other reason: the block is
     /// absent or disabled, a WRAP grant denies the call, the request is
     /// malformed, or `IMPRESSPRESS__EMAIL__ALLOWED_RECIPIENT_PATTERNS` does
-    /// not match the recipient. Every one of these is a deployment fault
-    /// that silently drops auth mail, and none of them resolves itself.
+    /// not match the recipient. Or the site's address could not be read.
+    /// Every one of these is a deployment fault that silently drops auth
+    /// mail, and none of them resolves itself.
     Undeliverable(String),
     /// The email block accepted the message and the provider call failed.
     ProviderFailed,
@@ -62,7 +69,8 @@ impl EmailNotSent {
     /// that one does affect everybody), and it clears itself when the window
     /// rolls over.
     ///
-    /// Everything else does. A provider failure means the deployment
+    /// Everything else does. A site without an address mails no link until
+    /// somebody sets one. A provider failure means the deployment
     /// believes it can send mail and cannot; an [`Self::Undeliverable`] means
     /// the mail never reached the provider at all — a missing block, a
     /// missing grant, an allow-list that drops every address — and it will
@@ -72,7 +80,7 @@ impl EmailNotSent {
     fn needs_an_operator(&self) -> bool {
         match self {
             Self::RequesterLimited | Self::RateLimited(_) => false,
-            Self::Undeliverable(_) | Self::ProviderFailed => true,
+            Self::NoAddress(_) | Self::Undeliverable(_) | Self::ProviderFailed => true,
         }
     }
 }
@@ -84,11 +92,28 @@ impl std::fmt::Display for EmailNotSent {
                 f.write_str("this requester has sent their limit of transactional mail")
             }
             Self::RateLimited(reason) => write!(f, "rate-limited by the email block: {reason}"),
+            Self::NoAddress(no_address) => no_address.fmt(f),
             Self::Undeliverable(reason) => {
                 write!(f, "the email block could not be asked to send: {reason}")
             }
             Self::ProviderFailed => f.write_str("accepted but the provider send failed"),
         }
+    }
+}
+
+/// `Ok` when a link in a mail that `msg` asks for would lead somewhere, or
+/// else what the route answers.
+///
+/// Each route that mails a link asks this before it looks up an account: the
+/// answer is then the same whether the address in the request has one or not.
+async fn link_can_be_mailed(ctx: &dyn Context, msg: &Message) -> Result<(), OutputStream> {
+    match link_origin(ctx, msg).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(no_address)) => Err(no_address.response()),
+        Err(e) => Err(crate::blocks::crud::db_error_internal(
+            e,
+            "Could not read the site's address",
+        )),
     }
 }
 
@@ -126,14 +151,16 @@ fn classify_email_error(terminal: &wafer_run::TerminalNotResponse) -> EmailNotSe
 /// file silently stop sending mail. A test that IS about the outbound budget
 /// builds its own limiter and holds on to it across calls.
 ///
-/// The request is what an API client sends to these JSON routes: a client IP,
-/// `Content-Type: application/json` (signup decodes through
-/// `crate::http::json_request`) and no browser headers.
+/// The request is what an API client on the server's own machine sends to
+/// these JSON routes: a client IP, `Content-Type: application/json` (signup
+/// decodes through `crate::http::json_request`), a `Host` that a mailed link
+/// can start with, and no browser headers.
 #[cfg(test)]
 pub(crate) fn test_mail_request() -> (std::sync::Arc<UserRateLimiter>, Message) {
     let mut msg = Message::new("http.request");
     msg.set_meta(wafer_block::meta::META_REQ_CLIENT_IP, "203.0.113.7");
     msg.set_meta("http.header.content-type", "application/json");
+    msg.set_meta("http.header.host", "localhost:8090");
     (std::sync::Arc::new(UserRateLimiter::new()), msg)
 }
 
@@ -302,10 +329,6 @@ impl LaterMail {
     }
 }
 
-/// Send a transactional email through the `impresspress/email` block.
-///
-/// Shared by the signup, email-verify and forgot-password handlers — every
-/// caller builds the same `email.send_template` envelope `{template, to,
 /// Seconds an account must wait between verification mails. One caller alone
 /// can be driven by whoever holds the address (the resend endpoint) or by
 /// whoever holds a provider account (an OAuth sign-in refused for want of a
@@ -386,7 +409,13 @@ pub(crate) async fn send_verification_email(
     )
 }
 
-/// token}` and only the template name differs.
+/// Send a transactional email through the `impresspress/email` block.
+///
+/// Shared by the signup, email-verify and forgot-password handlers — every
+/// caller builds the same `email.send_template` envelope `{template, to,
+/// token, base_url}` and only the template name differs. `base_url` is what
+/// the mail's link starts with: the site's address, for the visitor whose
+/// request `msg` is ([`link_origin`]).
 ///
 /// Spends this requester's [`RateLimit::AUTH_EMAIL`] budget first, keyed by
 /// client IP, and gives up without calling the email block when it is empty.
@@ -418,6 +447,16 @@ pub(crate) async fn send_template_email(
     to: &str,
     token: &str,
 ) -> Result<(), EmailNotSent> {
+    let base_url = match link_origin(ctx, msg).await {
+        Ok(Ok(origin)) => origin,
+        Ok(Err(no_address)) => return Err(EmailNotSent::NoAddress(no_address)),
+        Err(e) => {
+            return Err(EmailNotSent::Undeliverable(format!(
+                "{:?}: {}",
+                e.code, e.message
+            )))
+        }
+    };
     let requester = ip_identity(msg);
     if let RateLimitOutcome::Limited(_) = check_rate_limit(
         limiter,
@@ -453,6 +492,7 @@ pub(crate) async fn send_template_email(
         "template": template,
         "to": to,
         "token": token,
+        "base_url": base_url.as_str(),
     });
     let email_msg = Message {
         kind: "email.send_template".to_string(),
@@ -490,7 +530,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        blocks::email::{RATE_LIMIT_PER_RECIPIENT_MAX, RATE_LIMIT_WINDOW_SECS},
+        blocks::{
+            auth::repo::users,
+            email::{RATE_LIMIT_PER_RECIPIENT_MAX, RATE_LIMIT_WINDOW_SECS},
+        },
+        config_vars::FRONTEND_URL_KEY,
         test_support::TestContext,
     };
 
@@ -635,6 +679,43 @@ mod tests {
         );
     }
 
+    /// A mail whose link has nowhere to lead is not sent, and somebody has to
+    /// set the address. The budget is not spent on it.
+    #[tokio::test]
+    async fn a_mail_without_an_address_for_its_link_needs_an_operator() {
+        let mut ctx = ctx_with_email("100").await;
+        let (limiter, mut msg) = test_mail_request();
+        msg.set_meta("http.header.host", "app.example");
+        for _ in 0..=RateLimit::AUTH_EMAIL.max_requests {
+            let sent = send_template_email(
+                &limiter,
+                &ctx,
+                &msg,
+                "verification",
+                "alice@example.com",
+                "t",
+            )
+            .await;
+            assert_eq!(sent, Err(EmailNotSent::NoAddress(NoAddress)));
+        }
+        assert!(EmailNotSent::NoAddress(NoAddress).needs_an_operator());
+
+        ctx.set_config(FRONTEND_URL_KEY, "https://app.example");
+        assert_eq!(
+            send_template_email(
+                &limiter,
+                &ctx,
+                &msg,
+                "verification",
+                "alice@example.com",
+                "t"
+            )
+            .await,
+            Err(EmailNotSent::ProviderFailed),
+            "with an address the mail reaches the email block"
+        );
+    }
+
     /// A send nobody can perform — the email block is not registered at all
     /// — is `Undeliverable`, not a rate limit and not a silent success. It
     /// is the shape a disabled block, a missing WRAP grant and an allow-list
@@ -749,6 +830,156 @@ mod tests {
             .await,
             Ok(()),
         );
+    }
+
+    // -- The address a mailed link starts with -----------------------------
+
+    /// The account of [`site_with_mail`], whose address nobody has proven.
+    const KNOWN: &str = "known@example.com";
+    /// An address without an account there.
+    const UNKNOWN: &str = "unknown@example.com";
+
+    /// A site that mails verification links and has one account, with the
+    /// provider that takes its mail.
+    async fn site_with_mail() -> (TestContext, crate::test_support::RecordingMailgun) {
+        let mut site = TestContext::with_auth().await.with_sign_in_added();
+        let mailgun = site.add_mail();
+        site.set_config(
+            crate::blocks::auth::config::REQUIRE_VERIFICATION_KEY,
+            "true",
+        );
+        crate::test_support::seed_user(KNOWN)
+            .insert(&site.fixture())
+            .await;
+        crate::deferred::queue_for_test();
+        (site, mailgun)
+    }
+
+    /// The routes that mail a link, and what a page posts to each for `email`.
+    fn mailing_routes(email: &str) -> [(&'static str, serde_json::Value); 3] {
+        [
+            (
+                "/b/auth/api/forgot-password",
+                serde_json::json!({ "email": email }),
+            ),
+            (
+                "/b/auth/api/resend-verification",
+                serde_json::json!({ "email": email }),
+            ),
+            (
+                "/b/auth/api/signup",
+                serde_json::json!({ "email": email, "password": "correct-horse-battery" }),
+            ),
+        ]
+    }
+
+    /// What a route answered, and how many tasks it left for after the answer.
+    #[derive(Debug, PartialEq)]
+    struct Posted {
+        status: u16,
+        body: String,
+        left: usize,
+    }
+
+    /// Post `body` to `path` of a site reached as `host`, and run what the
+    /// route left for after its answer.
+    async fn post_at(
+        site: &TestContext,
+        host: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Posted {
+        let mut msg = crate::test_support::json_post_msg(path);
+        msg.set_meta("http.header.host", host);
+        msg.set_meta(wafer_block::meta::META_REQ_CLIENT_IP, "203.0.113.7");
+        let out = site.request_json(msg, body).await;
+        let answer = wafer_block::http_codec::collect_http_response(out).await;
+        Posted {
+            status: answer.status,
+            body: String::from_utf8(answer.body).expect("UTF-8 body"),
+            left: run_deferred().await,
+        }
+    }
+
+    /// Every mailed link starts with the site's address: the saved one,
+    /// without the slash it was typed with, and with none saved the host a
+    /// visitor on the server's own machine used.
+    #[tokio::test]
+    async fn a_mailed_link_starts_with_the_sites_address() {
+        for (saved, host, address) in [
+            (
+                Some("https://app.example/"),
+                "app.example",
+                "https://app.example",
+            ),
+            (None, "localhost:8090", "http://localhost:8090"),
+        ] {
+            let (mut site, mailgun) = site_with_mail().await;
+            if let Some(saved) = saved {
+                let out = site.save_setting(FRONTEND_URL_KEY, saved).await;
+                assert_eq!(crate::test_support::output_http_status(out).await, 200);
+            }
+
+            let [forgot, resend, _] = mailing_routes(KNOWN);
+            let [_, _, signup] = mailing_routes(UNKNOWN);
+            for ((path, body), link) in [
+                (forgot, "/b/auth/reset-password?token="),
+                (resend, "/b/auth/api/verify?token="),
+                (signup, "/b/auth/api/verify?token="),
+            ] {
+                let already = mailgun.messages().len();
+                let posted = post_at(&site, host, path, &body).await;
+                assert!((200..300).contains(&posted.status), "{path}: {posted:?}");
+                let messages = mailgun.messages();
+                assert_eq!(messages.len(), already + 1, "{path}: one mail");
+                let message = &messages[already];
+                let link = format!("{address}{link}");
+                assert!(
+                    message["text"].contains(&format!(": {link}")),
+                    "{path}: {message:?}"
+                );
+                assert!(
+                    message["html"].contains(&format!("\"{link}")),
+                    "{path}: {message:?}"
+                );
+            }
+        }
+    }
+
+    /// Without an address there is no link to mail, whatever `Host` the
+    /// request names. The routes say what to set, with one answer for an
+    /// address that has an account and one that has none, and nothing is
+    /// created, mailed or left to do.
+    #[tokio::test]
+    async fn without_an_address_the_routes_that_mail_a_link_say_what_to_set() {
+        let (site, mailgun) = site_with_mail().await;
+
+        for ((path, known), (_, unknown)) in mailing_routes(KNOWN)
+            .into_iter()
+            .zip(mailing_routes(UNKNOWN))
+        {
+            let posted = post_at(&site, "app.example", path, &known).await;
+            assert_eq!(posted.status, 500, "{path}: {posted:?}");
+            assert_eq!(posted.left, 0, "{path}: {posted:?}");
+            assert!(
+                posted.body.contains(
+                    "This site has no public address yet. Set WAFER_RUN_SHARED__FRONTEND_URL \
+                     to its address, for example https://example.com."
+                ),
+                "{path}: {posted:?}"
+            );
+            assert_eq!(
+                post_at(&site, "app.example", path, &unknown).await,
+                posted,
+                "{path}: the same answer for an address without an account"
+            );
+        }
+
+        assert!(mailgun.messages().is_empty(), "nothing is mailed");
+        assert!(users::find_by_email(&site.fixture(), UNKNOWN)
+            .await
+            .expect("read the accounts")
+            .is_none());
     }
 
     /// Rate limiting is routine; everything else pages. A rate-limit

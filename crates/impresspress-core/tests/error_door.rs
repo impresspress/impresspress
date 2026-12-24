@@ -1627,7 +1627,7 @@ const CAUSE_DROPPING: &[&str] = &["err_internal_no_cause", "server_error_respons
 const CAUSE_DROPPED: &[(&str, usize, &str)] = &[
     (
         "auth_ui",
-        7,
+        6,
         "read: OAuth provider responses, OAuth configuration, and the \
          admin row bootstrap has just inserted — none carries a cause",
     ),

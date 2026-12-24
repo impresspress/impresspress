@@ -380,6 +380,9 @@ impl AuthService for AuthServiceImpl {
             crate::migration_helper::apply_migrations(ctx, &super::migrations::MIGRATIONS)
                 .await
                 .map_err(|e| AuthError::Backend(e.to_wafer_error()))?;
+        crate::site_address::log_unusable_address(ctx)
+            .await
+            .map_err(|e| init_error(e, "auth init: the site's address"))?;
         let cfg = super::config::AuthConfig::from_ctx(ctx)
             .await
             .map_err(|e| init_error(e, "auth init: config"))?;

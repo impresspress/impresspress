@@ -1115,6 +1115,15 @@ async fn seed_one_secret(
 /// back. Silence here would trade one invisible failure for another and fix
 /// nothing.
 ///
+/// ## One stored value that is nobody's choice
+///
+/// `http://localhost:5173` in the site's address is the default that setting
+/// was declared with until it had none, and every database seeded before holds
+/// it. No visitor elsewhere can use it, so for that key and that value alone an
+/// unmarked row and a [`Pin::PreUpgrade`] one read as if nothing were stored,
+/// and the environment replaces them ([`holds_the_retired_address`]). An admin
+/// who saved the same text meant it, and keeps it.
+///
 /// Ownership is marked the way `block_settings` already marks it — see
 /// [`crate::features::plan_seed_decisions`], which skips any row stamped
 /// [`crate::features::USER_EDITED_SENTINEL`]. This mirrors that convention
@@ -1211,11 +1220,12 @@ pub async fn seed_and_load(
         // trusted as the binary reading it — so applying a remote-input guard
         // to it is a category error, and an expensive one:
         // `IMPRESSPRESS__PRODUCTS__STRIPE_API_URL=http://127.0.0.1:12111` (the
-        // Stripe mock) and `WAFER_RUN_SHARED__FRONTEND_URL=http://web:5173` (a
-        // docker-compose service name) are exactly what local and containerised
-        // development sets, and rejecting them would boot the declared default
-        // instead. An operator who can set an env var can already point this
-        // deployment anywhere.
+        // Stripe mock) is exactly what local development sets, and rejecting it
+        // would boot the declared default instead. An operator who can set an
+        // env var can already point this deployment anywhere. A URL key with a
+        // rule of its own has passed that above: the site's address says where
+        // this deployment IS, and its reader refuses what no link can start
+        // with, whoever supplied it.
         //
         // A PIN WINS. A row an admin has written through an admin surface, or
         // one the upgrade transition kept, owns its key from then on, and this
@@ -1238,7 +1248,8 @@ pub async fn seed_and_load(
                 continue;
             }
         };
-        if let Some(row) = &existing {
+        let retired = existing.as_ref().is_some_and(holds_the_retired_address);
+        if let Some(row) = existing.as_ref().filter(|_| !retired) {
             // Announced at WARN, never silently: the defect this whole path
             // exists to fix was an env var being ignored without a word, and a
             // pin-wins rule that said nothing would have traded one silent
@@ -1281,7 +1292,11 @@ pub async fn seed_and_load(
         // (`impresspress_server::filter_to_declared_keys`), so the
         // undeclared-key default `into_new` applies is not what seeds a row on
         // this path.
-        match set_with_row(db, key, value, "", "", None, None, existing).await {
+        //
+        // The upgrade's mark goes with the retired address it was put on: what
+        // the row holds from now on came from the environment.
+        let updated_by = retired.then_some("");
+        match set_with_row(db, key, value, "", "", None, updated_by, existing).await {
             // Reached only for a row nothing has pinned, so the previous value
             // was a seeder's: a declared default, or an earlier boot's
             // environment.
@@ -1320,6 +1335,15 @@ pub async fn seed_and_load(
         .into_iter()
         .map(|loaded| (loaded.row.key, loaded.row.value))
         .collect())
+}
+
+/// Whether `row` still holds the address the site was declared with before
+/// that setting lost its default (see [`seed_and_load`]).
+fn holds_the_retired_address(row: &VariableRow) -> bool {
+    const RETIRED_DEFAULT: &str = "http://localhost:5173";
+    row.key == crate::config_vars::FRONTEND_URL_KEY
+        && row.value == RETIRED_DEFAULT
+        && pin_of(row) != Some(Pin::AdminEdit)
 }
 
 /// Why an environment export does not configure its key.
@@ -1373,12 +1397,14 @@ pub fn usable_env_exports(app_env: &HashMap<String, String>) -> HashMap<String, 
         .collect()
 }
 
-/// Name an environment export a boot seeder refused for failing its key's
+/// Name an environment export [`seed_and_load`] refused for failing its key's
 /// declared value rule ([`crate::config_vars::check_config_value`]). At ERROR:
 /// the operator set something that is not taking effect. The value is shown
-/// unless the key is sensitive, so the log line says exactly what to fix.
-pub(crate) fn log_refused_env_value(key: &str, value: &str, reason: &str) {
-    let shown = if crate::config_vars::is_sensitive_for_storage(key) {
+/// unless it holds a secret, because the key does or because it is a URL with
+/// a password, so the log line says exactly what to fix.
+fn log_refused_env_value(key: &str, value: &str, reason: &str) {
+    let has_password = url::Url::parse(value).is_ok_and(|url| url.password().is_some());
+    let shown = if has_password || crate::config_vars::is_sensitive_for_storage(key) {
         crate::util::MASKED_VALUE
     } else {
         value

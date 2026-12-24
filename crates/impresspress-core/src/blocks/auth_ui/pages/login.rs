@@ -4,8 +4,8 @@ use maud::{html, PreEscaped};
 use wafer_run::{context::Context, Message, OutputStream};
 
 use super::{
-    api_post_script, login_script, oauth_button_script, oauth_provider_configured,
-    oauth_provider_icon, signed_in_notice, signed_in_script, site_config,
+    api_post_script, login_script, oauth_button_script, oauth_provider_icon, signed_in_notice,
+    signed_in_script, site_config,
 };
 use crate::{
     blocks::auth_ui::oauth,
@@ -57,34 +57,31 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
         format!("?redirect={}", crate::util::urlencode(&redirect))
     };
 
-    // OAuth buttons appear only when ENABLE_OAUTH is on AND the provider's
-    // full credential triple (CLIENT_ID + CLIENT_SECRET + REDIRECT_URL) is
-    // present in env. Avoids rendering a "Continue with GitHub" button that
-    // would 4xx as soon as it's clicked.
+    // OAuth buttons appear only when ENABLE_OAUTH is on, the provider's full
+    // credential triple (CLIENT_ID + CLIENT_SECRET + REDIRECT_URL) is
+    // configured, and the site has an address a provider can send the browser
+    // back to. Avoids rendering a "Continue with GitHub" button that would
+    // answer an error as soon as it's clicked.
     let oauth_enabled = match crate::config_vars::get_bool(ctx, ENABLE_OAUTH_KEY, false).await {
         Ok(enabled) => enabled,
         Err(e) => {
             return crate::blocks::crud::db_error_page(msg, e, "Could not read the OAuth switch")
         }
     };
-    // A loop rather than `.filter()`: the predicate reads config through the
-    // async client now, and an async predicate has no place in `Iterator`.
-    let mut oauth_providers: Vec<&'static oauth::spec::OAuthProviderSpec> = Vec::new();
-    if oauth_enabled {
-        for provider in oauth::spec::OAUTH_PROVIDERS {
-            match oauth_provider_configured(ctx, provider.name).await {
-                Ok(true) => oauth_providers.push(provider),
-                Ok(false) => {}
-                Err(e) => {
-                    return crate::blocks::crud::db_error_page(
-                        msg,
-                        e,
-                        "Could not read the OAuth provider config",
-                    )
-                }
+    let oauth_providers = if oauth_enabled {
+        match oauth::offered_providers(ctx, msg).await {
+            Ok(offered) => offered,
+            Err(e) => {
+                return crate::blocks::crud::db_error_page(
+                    msg,
+                    e,
+                    "Could not read the OAuth provider config",
+                )
             }
         }
-    }
+    } else {
+        Vec::new()
+    };
 
     let markup = ui::layout::page(
         "Sign in",
@@ -168,7 +165,7 @@ mod tests {
             OAUTH_GITHUB_CLIENT_ID_KEY, OAUTH_GITHUB_CLIENT_SECRET_KEY, OAUTH_GOOGLE_CLIENT_ID_KEY,
             OAUTH_GOOGLE_CLIENT_SECRET_KEY, OAUTH_REDIRECT_URI_KEY,
         },
-        config_vars::{ALLOW_SIGNUP_KEY, ENABLE_OAUTH_KEY},
+        config_vars::{ALLOW_SIGNUP_KEY, ENABLE_OAUTH_KEY, FRONTEND_URL_KEY},
         test_support::{output_html, TestContext},
     };
 
@@ -227,6 +224,7 @@ mod tests {
         ctx.set_config(OAUTH_GITHUB_CLIENT_ID_KEY, "gh_id");
         ctx.set_config(OAUTH_GITHUB_CLIENT_SECRET_KEY, "gh_secret");
         ctx.set_config(OAUTH_REDIRECT_URI_KEY, "https://app/cb");
+        ctx.set_config(FRONTEND_URL_KEY, "https://app");
         let html = output_html(handle(&ctx, &login_msg(&[])).await).await;
         assert!(
             html.contains(r#"data-provider="github""#),
@@ -248,6 +246,7 @@ mod tests {
         ctx.set_config(OAUTH_GITHUB_CLIENT_ID_KEY, "gh_id");
         ctx.set_config(OAUTH_GITHUB_CLIENT_SECRET_KEY, "gh_secret");
         ctx.set_config(OAUTH_REDIRECT_URI_KEY, "https://app/cb");
+        ctx.set_config(FRONTEND_URL_KEY, "https://app");
         let html = output_html(handle(&ctx, &login_msg(&[])).await).await;
         let github = html.find("Continue with GitHub</button>");
         let google = html.find("Continue with Google</button>");

@@ -89,6 +89,7 @@ pub mod runtime_health;
 pub mod runtime_kind;
 pub mod sandbox_mode;
 pub mod secret_tables;
+pub mod site_address;
 pub mod sqlite_text_error;
 pub mod sse;
 pub mod ssrf;
