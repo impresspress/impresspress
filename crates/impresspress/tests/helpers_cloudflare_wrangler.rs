@@ -398,9 +398,9 @@ fn generate_merges_overrides_with_consumer_winning() {
         r#"
 compatibility_date = "2099-01-01"
 
-[[routes]]
-pattern = "wafer.run/*"
-zone_name = "wafer.run"
+[[services]]
+binding = "SEARCH"
+service = "wafer-search"
 "#,
     )
     .unwrap();
@@ -421,7 +421,7 @@ zone_name = "wafer.run"
         "override primitive should win:\n{body}"
     );
     assert!(
-        body.contains(r#"pattern = "wafer.run/*""#),
+        body.contains(r#"service = "wafer-search""#),
         "new array entry should be present:\n{body}"
     );
     assert!(
@@ -741,10 +741,6 @@ fn generate_upload_uses_prebuilt_artifact_without_build_hook() {
         r#"
 [build]
 command = "must-not-run"
-
-[[routes]]
-pattern = "wafer.run/*"
-zone_name = "wafer.run"
 "#,
     )
     .unwrap();
@@ -777,7 +773,6 @@ zone_name = "wafer.run"
         "d1_databases",
         "r2_buckets",
         "vars",
-        "routes",
         "version_metadata",
     ] {
         assert_eq!(
@@ -785,6 +780,48 @@ zone_name = "wafer.run"
             developer.get(key),
             "upload and developer configs diverged at {key}"
         );
+    }
+}
+
+/// `wrangler dev` tells the Worker the host of its first route instead of
+/// localhost, so the config it runs from names none, and says so to whoever
+/// opens it. The configs a deploy uses keep the project's routes, in either
+/// spelling.
+#[test]
+fn only_the_local_config_leaves_the_routes_out() {
+    let tmp = tempdir().unwrap();
+    let repo_root = tmp.path();
+    let out = repo_root.join("target/impresspress-cloudflare");
+    fs::create_dir_all(&out).unwrap();
+    let mut cfg = sample_cfg();
+    cfg.wrangler_overrides_path = Some("wrangler.overrides.toml".into());
+
+    for (key, overrides) in [
+        (
+            "routes",
+            "[[routes]]\npattern = \"app.example\"\ncustom_domain = true\n",
+        ),
+        ("route", "route = \"app.example/*\"\n"),
+    ] {
+        fs::write(repo_root.join("wrangler.overrides.toml"), overrides).unwrap();
+        let expected: toml::Value = toml::from_str(overrides).unwrap();
+
+        let local = fs::read_to_string(generate(&cfg, repo_root, &out).unwrap()).unwrap();
+        assert!(
+            local.contains("it leaves the project's routes out on purpose"),
+            "{local}"
+        );
+        let local: toml::Value = toml::from_str(&local).unwrap();
+        assert_eq!(local.get(key), None, "{local}");
+
+        for path in [
+            generate_upload(&cfg, repo_root, &out).unwrap(),
+            generate_triggers(&cfg, repo_root, &out).unwrap(),
+        ] {
+            let deployed: toml::Value =
+                toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(deployed.get(key), expected.get(key), "{}", path.display());
+        }
     }
 }
 

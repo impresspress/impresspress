@@ -23,6 +23,9 @@
 //! [`reference_markdown`] at render time. A reference whose samples were
 //! copies would drift from the templates the same endpoint writes, and the
 //! drift would be invisible — both halves would still look right.
+//!
+//! A sandbox without blocks answers the same request with a guide of its own
+//! ([`PAGES_REFERENCE`]).
 
 use serde::{Deserialize, Serialize};
 use wafer_run::{context::Context, ErrorCode, InputStream, OutputStream};
@@ -180,6 +183,10 @@ pub fn reference_markdown() -> String {
         .replace(TEMPLATE_TABLE_MARKER, Template::Table.lib_rs().trim_end())
 }
 
+/// The guide of a sandbox that keeps a site's pages and has no blocks: which
+/// files it keeps, what a page may load, and the contact form.
+pub const PAGES_REFERENCE: &str = include_str!("templates/pages-reference.md");
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -249,6 +256,7 @@ pub async fn handle_create(
         .collect();
     let written = match files::store_files(
         ctx,
+        shared.workspace.offer,
         &mut ws,
         &WorkspaceArea::Block(request.name.clone()),
         &contents,
@@ -265,16 +273,20 @@ pub async fn handle_create(
     })
 }
 
-/// `GET /b/dev/api/reference` — the authoring guides: the Rust one this
-/// crate ships, and the site one the seed carried.
-pub async fn handle_reference(ctx: &dyn Context) -> OutputStream {
+/// `GET /b/dev/api/reference` — the authoring guides: the one this crate
+/// ships for what the sandbox offers, and the site one the seed carried.
+pub async fn handle_reference(ctx: &dyn Context, shared: &DevShared) -> OutputStream {
     let seed = match seed_info::read(ctx).await {
         Ok(seed) => seed,
         Err(e) => return no_store_db_error_internal(e, "dev reference: seed info read"),
     };
     no_store().json(&ReferenceResponse {
         wafer_guest_version: WAFER_GUEST_VERSION,
-        markdown: reference_markdown(),
+        markdown: if shared.workspace.offer.compiles() {
+            reference_markdown()
+        } else {
+            PAGES_REFERENCE.to_string()
+        },
         template: seed.as_ref().map(|seed| seed.template.clone()),
         suggested_prompt: seed
             .as_ref()

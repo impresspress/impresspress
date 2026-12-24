@@ -3,8 +3,8 @@ use std::{fs, path::PathBuf};
 use impresspress_bundle::bundle::{
     run,
     sandbox_mode::fixture::{custom_section, runtime_declaring},
-    AppConfig, AppName, BypassRules, SandboxShell, ShellPath, APP_TITLE_CLOSE, APP_TITLE_OPEN,
-    EXPORT_SHELL_ROOT,
+    AppConfig, AppName, BypassRules, SandboxOffer, SandboxShell, ShellPath, APP_TITLE_CLOSE,
+    APP_TITLE_OPEN, EXPORT_SHELL_ROOT,
 };
 
 /// The shell path the tests of a non-root shell render with: an app that
@@ -433,7 +433,7 @@ fn sw_checks_the_runtime_against_its_sandbox_mode() {
         );
         assert!(
             sw.contains(
-                "initialize({ exportShell: EXPORT_SHELL, bypass: BYPASS_RULES, pageEngines: PAGE_ENGINES })"
+                "initialize({ exportShell: EXPORT_SHELL, bypass: BYPASS_RULES, pageEngines: PAGE_ENGINES, offer: SANDBOX_OFFER })"
             ),
             "initialize() is handed no mode; sw.js = {sw}"
         );
@@ -481,6 +481,39 @@ fn only_a_workspace_with_an_export_shell_names_it() {
             "{sandbox:?}: sw.js = {sw}"
         );
         assert!(!sw.contains(EXPORT_SHELL_ROOT), "{sandbox:?}: sw.js = {sw}");
+    }
+}
+
+/// What a sandbox offers is a workspace's to say, and one that offers pages
+/// only has no runnable export to ship a shell with. The bundler refuses
+/// either combination, naming what is wrong, before it writes anything.
+#[test]
+fn an_offer_is_a_workspaces_and_pages_have_no_export_shell() {
+    for (sandbox, export_shell, named) in [
+        (SandboxShell::None, false, "'none'"),
+        (SandboxShell::Site, false, "'site'"),
+        (SandboxShell::Workspace, true, "export shell"),
+    ] {
+        let tmp = production_pkg_copy();
+        declare_runtime(tmp.path(), sandbox);
+        let before = snapshot(tmp.path());
+        let err = run(
+            tmp.path(),
+            tmp.path(),
+            AppConfig {
+                sandbox,
+                offer: SandboxOffer::Pages,
+                export_shell,
+                ..AppConfig::default()
+            },
+        )
+        .expect_err("a bundle that cannot offer pages only must be refused")
+        .to_string();
+        assert!(
+            err.contains("'pages'") && err.contains(named),
+            "{sandbox:?}: {err}"
+        );
+        assert_eq!(snapshot(tmp.path()), before, "{sandbox:?}");
     }
 }
 
@@ -796,7 +829,7 @@ fn initialize_is_handed_exactly_the_bypass_rules_the_fetch_handler_applies() {
         let handed = sw_initialize_rules(&sw);
 
         assert!(
-            sw.contains("await initialize({ exportShell: EXPORT_SHELL, bypass: BYPASS_RULES, pageEngines: PAGE_ENGINES });"),
+            sw.contains("await initialize({ exportShell: EXPORT_SHELL, bypass: BYPASS_RULES, pageEngines: PAGE_ENGINES, offer: SANDBOX_OFFER });"),
             "sw.js = {sw}"
         );
         // Rule for rule, in order.
@@ -947,7 +980,8 @@ fn a_workspace_bundle_adds_the_isolation_headers_to_bypassed_responses() {
     // file and not in the other.
     assert!(
         sw.contains("const SANDBOX = 'workspace';")
-            && sw.contains("if (SANDBOX === 'workspace' && url.pathname !== '/sw.js') {"),
+            && sw.contains("const SANDBOX_OFFER = 'everything';")
+            && sw.contains(ISOLATED_BRANCH),
         "the workspace rendering must take the passthrough branch; sw.js = {sw}"
     );
     assert!(
@@ -977,24 +1011,63 @@ fn a_workspace_bundle_adds_the_isolation_headers_to_bypassed_responses() {
     );
 }
 
-/// And the other renderings, explicitly: a bundle with no sandbox, and a
-/// site — what the sandbox exports — have no compiler worker to start and no
-/// site-wide isolation to be consistent with, so their bypassed requests go
-/// to the network untouched: the behaviour every bundle had before the
-/// sandbox existed, one less service-worker round trip per static asset, and
-/// for a site, pages that stay free to embed a third-party iframe.
+/// The one constant the fetch handler isolates by, and the branch that reads
+/// it. The constant is made of the two the bundler renders and of nothing
+/// else, so a rendering's first lines say whether it isolates.
+const ISOLATED_BRANCH: &str = "if (ISOLATED && url.pathname !== '/sw.js') {";
+const ISOLATED: &str =
+    "const ISOLATED = SANDBOX === 'workspace' && SANDBOX_OFFER === 'everything';";
+
+/// And the other renderings, explicitly: a bundle with no sandbox, a site —
+/// what the sandbox exports — and a workspace that offers pages only have no
+/// compiler worker to start and no site-wide isolation to be consistent with,
+/// so their bypassed requests go to the network untouched: the behaviour
+/// every bundle had before the sandbox existed, one less service-worker round
+/// trip per static asset, and for a site, pages that stay free to embed a
+/// third-party iframe.
 #[test]
-fn a_site_or_plain_bundle_leaves_bypassed_responses_to_the_network() {
-    for (sandbox, declaration) in [
-        (SandboxShell::None, "const SANDBOX = 'none';"),
-        (SandboxShell::Site, "const SANDBOX = 'site';"),
+fn only_a_workspace_that_compiles_answers_bypassed_requests_itself() {
+    for (sandbox, offer, declarations) in [
+        (
+            SandboxShell::None,
+            SandboxOffer::Everything,
+            [
+                "const SANDBOX = 'none';",
+                "const SANDBOX_OFFER = 'everything';",
+            ],
+        ),
+        (
+            SandboxShell::Site,
+            SandboxOffer::Everything,
+            [
+                "const SANDBOX = 'site';",
+                "const SANDBOX_OFFER = 'everything';",
+            ],
+        ),
+        (
+            SandboxShell::Workspace,
+            SandboxOffer::Pages,
+            [
+                "const SANDBOX = 'workspace';",
+                "const SANDBOX_OFFER = 'pages';",
+            ],
+        ),
     ] {
-        let sw = rendered_sw(sandbox, AppConfig::default());
-        assert!(
-            sw.contains(declaration)
-                && sw.contains("if (SANDBOX === 'workspace' && url.pathname !== '/sw.js') {"),
-            "the {sandbox:?} rendering must not take the passthrough branch; sw.js = {sw}"
+        let sw = rendered_sw(
+            sandbox,
+            AppConfig {
+                offer,
+                ..AppConfig::default()
+            },
         );
+        for text in declarations.into_iter().chain([ISOLATED, ISOLATED_BRANCH]) {
+            assert_eq!(
+                sw.matches(text).count(),
+                1,
+                "the {sandbox:?} rendering that offers {offer:?} must not take the passthrough \
+                 branch: {text}; sw.js = {sw}"
+            );
+        }
         // The early return is still the last statement of the bypass branch.
         assert!(
             sw.contains(
@@ -1462,23 +1535,43 @@ fn the_rendered_worker_keeps_its_own_runtime() {
 /// `initialize()` and stops at stage `build` when it was not, hands
 /// `initialize()` its export shell and no mode (the shell's root for a
 /// workspace built with one, `null` otherwise), leaves `/seed/` to the
-/// static host in a site and a workspace only, and answers a bypassed request
-/// itself with the cross-origin-isolation pair in a workspace only — a site
-/// and a plain bundle leave it to the network, so an exported site is not
-/// cross-origin isolated. `tests/sw/sw_sandbox_mode.test.mjs`.
+/// static host in a site and a workspace only, hands `initialize()` what the
+/// bundle offers, and answers a bypassed request itself with the
+/// cross-origin-isolation pair only in a workspace that compiles blocks — a
+/// workspace that offers pages only, a site and a plain bundle leave it to
+/// the network, so an exported site is not cross-origin isolated.
+/// `tests/sw/sw_sandbox_mode.test.mjs`.
 #[test]
 fn the_rendered_worker_behaves_per_sandbox_mode() {
+    let everything = SandboxOffer::Everything;
     let renderings: Vec<(&str, tempfile::TempDir)> = [
-        ("SW_JS", SandboxShell::None, false),
-        ("SW_JS_SITE", SandboxShell::Site, false),
-        ("SW_JS_WORKSPACE", SandboxShell::Workspace, false),
-        ("SW_JS_EXPORT_SHELL", SandboxShell::Workspace, true),
+        ("SW_JS", SandboxShell::None, everything, false),
+        ("SW_JS_SITE", SandboxShell::Site, everything, false),
+        (
+            "SW_JS_WORKSPACE",
+            SandboxShell::Workspace,
+            everything,
+            false,
+        ),
+        (
+            "SW_JS_PAGES",
+            SandboxShell::Workspace,
+            SandboxOffer::Pages,
+            false,
+        ),
+        (
+            "SW_JS_EXPORT_SHELL",
+            SandboxShell::Workspace,
+            everything,
+            true,
+        ),
     ]
     .into_iter()
-    .map(|(variable, sandbox, export_shell)| {
+    .map(|(variable, sandbox, offer, export_shell)| {
         let tmp = production_pkg_copy();
         let app = AppConfig {
             sandbox,
+            offer,
             export_shell,
             ..AppConfig::default()
         };
@@ -1597,7 +1690,10 @@ fn the_shell_and_the_worker_name_the_page_engines_from_their_one_list() {
         serde_json::to_string(&engines).unwrap()
     );
     assert_eq!(sw.matches(&declaration).count(), 1, "sw.js = {sw}");
-    assert!(sw.contains("pageEngines: PAGE_ENGINES })"), "sw.js = {sw}");
+    assert!(
+        sw.contains("pageEngines: PAGE_ENGINES, offer: SANDBOX_OFFER })"),
+        "sw.js = {sw}"
+    );
     // …and the static host serves them: every one is an exact bypass rule.
     let rules = sw_initialize_rules(&sw);
     for engine in &engines {

@@ -93,6 +93,54 @@ in its guide pane, above the suggested prompt. There is no switching
 templates inside a workspace: a template is a starting point, and
 everything after it is yours.
 
+## A sandbox of pages only
+
+A sandbox offers everything this page describes unless its bundle says
+otherwise, in `impresspress.toml`:
+
+```toml
+[sandbox]
+mode = "workspace"
+offer = "pages"          # "everything" is the default
+```
+
+A sandbox that offers `pages` is for a site that is pages and nothing else,
+which is what can go online with ImpressPress behind it and no program of its
+own.
+
+- **It keeps** files under `site/`: pages (`.html`, `.htm`), styles (`.css`),
+  pictures (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`, `.svg`, `.ico`),
+  fonts (`.woff`, `.woff2`) and documents (`.pdf`, `.txt`, `.xml`). At most 100
+  files, 10 MiB in all of them together and 512 KiB in one. A write of anything
+  else, or of more, is refused with a sentence that says what is kept, and
+  writes nothing. The bundle's own `seed/` is refused if it carries a backend
+  block. Its files are imported under the general [limits](#known-limits), so a
+  seed for such a sandbox has to keep to these itself.
+- **It serves** the workspace without what is there for
+  [backend blocks](#backend-blocks): creating, compiling and removing one, the
+  guest SDK and the compiler adapter answer as an address that was never
+  served. Nothing compiles, so no answer carries the cross-origin isolation
+  headers ([Browser requirements](#browser-requirements)).
+- **It offers** eleven `dev_*` tools and `dev_export`. `dev_create_block`,
+  `dev_compile_block`, `dev_remove_block` and the `shop_*` tools are not among
+  them. `dev_read_reference` returns a guide to writing pages in place of the
+  one to writing a block, and `dev_status` gives the offer and its limits.
+- **Its download** is the site's own files at their own paths and a
+  `README.txt`: no runtime, no `seed/`, no data. A site that has a
+  `README.txt` of its own keeps it.
+
+A workspace that offers everything needs `export_shell`, the runtime its
+[export](#export) ships. One that offers pages must not have it.
+`impresspress build` refuses either mistake and says what to write instead.
+
+The setting is the bundle's and the program is the same: the service worker
+hands it to the runtime when it starts, and nothing a sandbox keeps, its seed
+included, can change it.
+
+Do not change the offer of an address that people already use. What they made
+stays in their browsers, and under `pages` their backend blocks would go on
+running with nothing there to change or remove them.
+
 ## The workspace
 
 `/b/dev` has a file tree and editor, the live site rendered in an iframe
@@ -397,6 +445,9 @@ in-browser compiler. In Firefox only an app without the sandbox has been
 tried, and version 148 starts it; the workspace and its compiler are untested
 there.
 
+The isolation is for the compiler. A sandbox of
+[pages only](#a-sandbox-of-pages-only) has none and is not isolated.
+
 ## Resetting
 
 Clearing this site's data in your browser (or opening it in a fresh or
@@ -417,7 +468,8 @@ anything.
 - No collaboration — one visitor's browser is one instance, with nothing to
   share it with.
 - Workspace quotas: up to 2,000 files, 512 KiB per file, 64 MiB of stored
-  content in total, and 16 backend blocks.
+  content in total, and 16 backend blocks. A sandbox of
+  [pages only](#a-sandbox-of-pages-only) keeps less.
 - `dev_write_files` writes at most 64 files per batch; a larger change is
   several batches, and so several generations.
 - No switching templates inside a workspace; each template is its own

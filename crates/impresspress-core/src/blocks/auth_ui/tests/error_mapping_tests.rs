@@ -481,13 +481,16 @@ async fn orgs_page_read_denial_is_403_for_an_api_caller() {
 // it tells an anonymous caller which addresses have accounts. They answer,
 // whole response, what an unregistered address gets, and log the code instead.
 
-/// Everything the HTTP boundary sends for one public request to `path`.
+/// Everything the HTTP boundary sends for one public request to `path`, from
+/// a visitor to whom a link can be mailed.
 async fn wire(ctx: &dyn Context, path: &str, email: &str) -> (u16, Vec<(String, String)>, String) {
+    let mut msg = from_client(anon_msg("create", path));
+    msg.set_meta("http.header.host", "localhost:8090");
     let parts = wafer_block::http_codec::collect_http_response(
         AuthUiBlock::default()
             .handle(
                 ctx,
-                from_client(anon_msg("create", path)),
+                msg,
                 InputStream::from_bytes(
                     serde_json::to_vec(&json!({ "email": email })).expect("serialize body"),
                 ),

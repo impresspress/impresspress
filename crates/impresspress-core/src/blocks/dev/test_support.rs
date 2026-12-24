@@ -24,8 +24,6 @@ use std::{
 use wafer_run::OutputStream;
 use wafer_run::{AuthLevel, BlockEndpoint, BlockInfo};
 
-#[cfg(feature = "block-dev")]
-use super::control::{GenerationAnnouncement, ShellSource, WorkspaceControl};
 use super::{
     blobs,
     bypass::BypassRules,
@@ -34,10 +32,28 @@ use super::{
     seed::{SeedFetch, SeedFile},
 };
 #[cfg(feature = "block-dev")]
+use super::{
+    control::{GenerationAnnouncement, ShellSource, WorkspaceControl},
+    offer::Offer,
+    DevShared,
+};
+#[cfg(feature = "block-dev")]
 use crate::{
     blocks::auth::repo::users::InitialRole,
     test_support::{admin_msg, output_json, Session, TestContext},
 };
+
+/// The shared state of a sandbox that offers `offer`, over `control`: the
+/// rules a dev-sandbox worker renders ([`fake_bypass_rules`]) and the export
+/// shell a bundle of that kind carries — none for one that does not compile,
+/// which the bundler gives none.
+#[cfg(feature = "block-dev")]
+pub fn fake_shared(control: Arc<dyn WorkspaceControl>, offer: Offer) -> Arc<DevShared> {
+    let export_shell = offer
+        .compiles()
+        .then(|| Arc::new(FakeShell::new()) as Arc<dyn ShellSource>);
+    DevShared::new(control, fake_bypass_rules(), export_shell, offer)
+}
 
 // ---------------------------------------------------------------------------
 // Reaching the block

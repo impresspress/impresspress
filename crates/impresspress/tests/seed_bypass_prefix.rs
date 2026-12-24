@@ -12,7 +12,8 @@
 //! would boot with no seed and no error.
 //!
 //! The title wrapper is the same kind of pair: the bundler renders it, the
-//! sandbox's export finds the export shell's title by it.
+//! sandbox's export finds the export shell's title by it. So are the words
+//! for what a sandbox offers: the bundler renders one, the sandbox reads it.
 
 #[test]
 fn the_bundler_bypasses_exactly_the_prefix_the_seed_importer_fetches_from() {
@@ -94,4 +95,23 @@ fn the_export_retitles_the_boot_page_by_the_wrapper_the_bundler_renders() {
         impresspress_bundle::bundle::APP_TITLE_CLOSE,
         impresspress_core::blocks::dev::export::APP_TITLE_CLOSE,
     );
+}
+
+/// `[sandbox] offer` is written in `impresspress.toml`, rendered into the
+/// worker by the bundler and read by the sandbox, and the two crates share no
+/// type: each has an enum of its own. Every offer one of them can spell is
+/// one the other knows, by the same word, and saying nothing means the same
+/// to both.
+#[test]
+fn the_sandbox_reads_every_offer_the_bundler_renders() {
+    use impresspress_bundle::bundle::SandboxOffer;
+    use impresspress_core::blocks::dev::Offer;
+
+    let rendered: Vec<&str> = SandboxOffer::ALL.iter().map(|o| o.as_str()).collect();
+    let read: Vec<&str> = Offer::ALL.iter().map(|o| o.as_str()).collect();
+    assert_eq!(rendered, read);
+    for word in rendered {
+        assert_eq!(Offer::parse(word).map(Offer::as_str), Ok(word));
+    }
+    assert_eq!(SandboxOffer::default().as_str(), Offer::default().as_str());
 }

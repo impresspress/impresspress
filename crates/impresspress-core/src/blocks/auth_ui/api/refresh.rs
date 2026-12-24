@@ -246,6 +246,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
     // (`helpers::establish_family`).
     let issued = match issue_tokens_and_cookie(
         ctx,
+        msg,
         issuance,
         &lifetime,
         &user_id,

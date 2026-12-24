@@ -205,6 +205,20 @@ impl Workspace {
         self.files.values().map(|entry| entry.size).sum()
     }
 
+    /// How many bytes the site's live files hold together, each file counted
+    /// in full: two files with one content are two files to whoever serves
+    /// the site, however often the store keeps the bytes.
+    ///
+    /// Workspace only (`block-dev`: the limit it is held against).
+    #[cfg(feature = "block-dev")]
+    pub fn site_bytes(&self) -> u64 {
+        self.files
+            .values()
+            .filter(|entry| entry.path.starts_with(SITE_PREFIX))
+            .map(|entry| entry.size)
+            .sum()
+    }
+
     /// Whether any entry names the blob `sha`.
     ///
     /// A referenced blob is necessarily still stored — the collector only

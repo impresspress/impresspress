@@ -372,12 +372,14 @@ impl<H: Copy> EndpointRoute<H> {
     }
 }
 
-/// The `BlockEndpoint`s a table declares, in table order, built through the
-/// upstream builders so the result is what a hand-written `info()` list
-/// produced. Each schema producer is called once.
-pub fn declare<H: Copy>(table: &[EndpointRoute<H>]) -> Vec<BlockEndpoint> {
-    table
-        .iter()
+/// The `BlockEndpoint`s `rows` declare, in their order — a block's whole
+/// table, or the rows of it that it answers — built through the upstream
+/// builders so the result is what a hand-written `info()` list produced. Each
+/// schema producer is called once.
+pub fn declare<'a, H: Copy + 'a>(
+    rows: impl IntoIterator<Item = &'a EndpointRoute<H>>,
+) -> Vec<BlockEndpoint> {
+    rows.into_iter()
         .map(|row| {
             let mut ep = match row.method {
                 HttpMethod::Get => BlockEndpoint::get(row.template),

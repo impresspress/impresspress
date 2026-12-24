@@ -84,6 +84,51 @@ test('a browser that offers only document.modelContext (Codex) has WebMCP and ge
   assert.match(elements.get('dev-webmcp-status').textContent, /^This browser has WebMCP: the 4 workspace tools/);
 });
 
+// Which of the page's own tools there are is the sandbox's to say, in the
+// manifest beside the others: one that keeps pages only has no compiler, and
+// its download is another thing than a runnable bundle.
+test('the page registers those of its own tools the manifest names, in the words it has for them', async () => {
+  const onNavigator = chromeRegistry();
+  const { handle, elements } = instantiate({
+    registries: { navigator: onNavigator },
+    toolsManifest: {
+      tools: MANIFEST.tools,
+      page_tools: [{ name: 'dev_export', description: 'Download the files of the site.' }]
+    }
+  });
+  await settle();
+
+  const named = ['dev_status', 'dev_list_files', 'dev_export'];
+  assert.deepEqual(held(onNavigator), named);
+  assert.deepEqual(
+    handle.pageTools.map((tool) => tool.name),
+    named
+  );
+  const download = onNavigator.tools.get('dev_export');
+  assert.equal(download.description, 'Download the files of the site.');
+  // Only the words are the manifest's: what the tool takes, answers and does
+  // is the page's.
+  assert.deepEqual(download.inputSchema, { type: 'object', properties: {}, additionalProperties: false });
+  assert.equal(typeof download.execute, 'function');
+  assert.match(elements.get('dev-log').textContent, /registered 3 workspace tools(?!;)/);
+});
+
+test('a page tool the manifest has no words for keeps the page’s, and an unknown one is logged', async () => {
+  const onNavigator = chromeRegistry();
+  const { elements } = instantiate({
+    registries: { navigator: onNavigator },
+    toolsManifest: { tools: [], page_tools: [{ name: 'dev_fly' }, { name: 'dev_export' }] }
+  });
+  await settle();
+
+  assert.deepEqual(held(onNavigator), ['dev_export']);
+  assert.match(
+    onNavigator.tools.get('dev_export').description,
+    /^Export the current site as a runnable static bundle/
+  );
+  assert.match(elements.get('dev-log').textContent, /dev_fly/);
+});
+
 test('the same registry in both places is handed each tool once', async () => {
   const shared = chromeRegistry();
   let calls = 0;

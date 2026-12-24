@@ -200,7 +200,7 @@ pub(super) async fn seller_onboarding(
         Ok(request) => request,
         Err(error) => return err_bad_request(&format!("Invalid request body: {error}")),
     };
-    match stripe_provider::start_seller_onboarding(ctx, msg.user_id(), &request).await {
+    match stripe_provider::start_seller_onboarding(ctx, msg, &request).await {
         Ok(response) => ok_json(&response),
         Err(error) => provider_error("Could not start Stripe onboarding", error),
     }
@@ -232,7 +232,7 @@ pub(super) async fn billing_portal(
         Ok(request) => request,
         Err(error) => return err_bad_request(&format!("Invalid request body: {error}")),
     };
-    match stripe_provider::billing_portal_link(ctx, msg.user_id(), &request).await {
+    match stripe_provider::billing_portal_link(ctx, msg, &request).await {
         Ok(response) => ok_json(&response),
         Err(error) => provider_error("Could not create Billing Portal session", error),
     }

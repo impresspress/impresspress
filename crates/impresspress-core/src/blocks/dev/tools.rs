@@ -14,11 +14,18 @@
 //! rather than from `agent_tool` annotations on the selected endpoints (the
 //! selected products endpoints carry none — the manifest below is the only
 //! place they become tools at all).
+//!
+//! What is offered of the list, and in which words, is the sandbox's
+//! ([`Offer::offers_tool`], [`Offer::describes`]). So is which tools the page
+//! carries out itself: no endpoint answers those, so the document names them
+//! under `page_tools` and the page registers what it finds there.
 
 use wafer_core::discovery::{
     generate_webmcp_selected, ToolSelection, WebMcpRefusal, WebMcpRefusalReport,
 };
 use wafer_run::{context::Context, AuthLevel, BlockInfo, HttpMethod, OutputStream};
+
+use super::{DevShared, Offer};
 
 /// The curated tool list this manifest publishes: `(block, method, path,
 /// tool name, description)`.
@@ -150,7 +157,8 @@ pub const SELECTIONS: &[(&str, HttpMethod, &str, &str, &str)] = &[
     ),
     // `dev_export` itself is NOT here: its result is a file the browser
     // downloads, not a tool result, so `dev.js` registers it page-locally
-    // (there is no HTTP tool call whose answer is a multi-megabyte zip). Its manifest
+    // (`Offer::page_tools`; there is no HTTP tool call whose answer is a
+    // multi-megabyte zip). Its manifest
     // is a different matter — it is small JSON, it is a read, and it is the
     // only way an agent can see what an export would contain before asking
     // for one.
@@ -259,8 +267,9 @@ pub const SELECTIONS: &[(&str, HttpMethod, &str, &str, &str)] = &[
     ),
 ];
 
-/// [`SELECTIONS`] projected against `blocks`: the manifest to serve, and
-/// every row that could not be projected.
+/// What `offer` offers of [`SELECTIONS`], projected against `blocks`, and the
+/// page's own tools beside it: the manifest to serve, and every row that is
+/// offered and could not be projected.
 ///
 /// The one place the projection is expressed, so the document [`handle`]
 /// serves and the diagnostic [`log_selection_refusals`] reports are derived
@@ -274,28 +283,45 @@ pub const SELECTIONS: &[(&str, HttpMethod, &str, &str, &str)] = &[
 /// declaration does not already claim. See `pipeline.rs`'s
 /// `/b/webmcp/manifest.json` handler for the case where that is not true.
 fn generate<B: std::borrow::Borrow<BlockInfo>>(
+    offer: Offer,
     blocks: &[B],
 ) -> (serde_json::Value, Vec<WebMcpRefusalReport>) {
     let selections: Vec<ToolSelection> = SELECTIONS
         .iter()
+        .filter(|(.., name, _)| offer.offers_tool(name))
         .map(|(block, method, path, name, description)| ToolSelection {
             block: (*block).into(),
             method: *method,
             path: (*path).into(),
             name: (*name).into(),
-            description: (*description).into(),
+            description: offer.describes(name).unwrap_or(description).into(),
         })
         .collect();
-    generate_webmcp_selected(
+    let (mut doc, refused) = generate_webmcp_selected(
         blocks,
         AuthLevel::Admin,
         |_b, ep| Some(ep.auth),
         &selections,
-    )
+    );
+    doc["page_tools"] = page_tools(offer);
+    (doc, refused)
 }
 
-/// Serve the manifest: [`SELECTIONS`] projected against the runtime's
-/// actually registered blocks.
+/// The page's own tools by name, each with its description where the page's
+/// words for it do not hold here.
+fn page_tools(offer: Offer) -> serde_json::Value {
+    offer
+        .page_tools()
+        .iter()
+        .map(|name| match offer.describes(name) {
+            Some(description) => serde_json::json!({"name": name, "description": description}),
+            None => serde_json::json!({ "name": name }),
+        })
+        .collect()
+}
+
+/// Serve the manifest: what the sandbox offers of [`SELECTIONS`], projected
+/// against the runtime's actually registered blocks.
 ///
 /// Refusals are discarded on purpose. They are a property of the BUILD — a
 /// `SELECTIONS` row naming a block this build did not compile in, or a typo
@@ -304,34 +330,27 @@ fn generate<B: std::borrow::Borrow<BlockInfo>>(
 /// load and again behind "Refresh tools"). Logging them here would emit the
 /// same N lines per request, at the mercy of whoever is clicking: the exact
 /// amplification `pipeline.rs`'s manifest handler documents and avoids. They
-/// are computed and logged once instead, at runtime construction, by
-/// [`log_selection_refusals`] — the diagnostic moved, it was not dropped.
-pub async fn handle(ctx: &dyn Context) -> OutputStream {
-    let (doc, _refused) = generate(ctx.registered_blocks());
+/// are computed and logged once instead, when the block starts, by
+/// [`log_selection_refusals`].
+pub async fn handle(ctx: &dyn Context, shared: &DevShared) -> OutputStream {
+    let (doc, _refused) = generate(shared.workspace.offer, ctx.registered_blocks());
     super::no_store().json(&doc)
 }
 
-/// Log what [`SELECTIONS`] could not project, once, from the block set the
-/// runtime was built with.
+/// Log which of the tools `offer` offers have no endpoint among `blocks`, the
+/// blocks of the runtime that is starting.
 ///
-/// Called from `ImpresspressBuilder::register` (behind `build()`), alongside the deployment-
-/// wide WebMCP refusal pass it mirrors — the one place refusals are turned
-/// into operator-visible warnings. `build()` runs once per `Wafer`
-/// construction (on Cloudflare Workers, once per isolate), so this is
-/// bounded by deploys and sandbox activations rather than by requests.
-///
-/// A build that compiled the dev block in but did not REGISTER it never
-/// serves [`handle`], and every `SELECTIONS` row would refuse for the same
-/// uninteresting reason. Returning early keeps those 21 lines out of the
-/// logs of every runtime that simply is not a sandbox.
-pub(crate) fn log_selection_refusals<B: std::borrow::Borrow<BlockInfo>>(blocks: &[B]) {
-    if !wafer_block::declarations(blocks)
-        .iter()
-        .any(|b| b.name == super::BLOCK_NAME)
-    {
-        return;
-    }
-    let (_doc, refused) = generate(blocks);
+/// Called from the block's own `Init`, which runs once per runtime, so this
+/// is bounded by boots and activations rather than by requests. The
+/// deployment-wide pass over `agent_tool` annotations is logged by
+/// `ImpresspressBuilder::register`; this one is the block's because only the
+/// block knows what the sandbox offers, and a tool that is not offered is not
+/// missing.
+pub(super) fn log_selection_refusals<B: std::borrow::Borrow<BlockInfo>>(
+    offer: Offer,
+    blocks: &[B],
+) {
+    let (_doc, refused) = generate(offer, blocks);
     for r in &refused {
         match r.reason {
             // Expected whenever this build was compiled without
@@ -385,9 +404,11 @@ pub(crate) fn log_selection_refusals<B: std::borrow::Borrow<BlockInfo>>(blocks: 
 
 #[cfg(test)]
 mod tests {
+    use wafer_run::{Block as _, LifecycleEvent, LifecycleType};
+
     use super::*;
     use crate::{
-        blocks::dev::test_support::FakeControl,
+        blocks::dev::{test_support::FakeControl, DevBlock},
         test_support::{MessageCapture, TestContext},
     };
 
@@ -420,7 +441,7 @@ mod tests {
         let ctx = dev_without_products().await;
 
         // Precondition: this fixture genuinely refuses.
-        let (_doc, refused) = generate(ctx.registered_blocks());
+        let (_doc, refused) = generate(Offer::Everything, ctx.registered_blocks());
         assert_eq!(
             refused.len(),
             products_rows(),
@@ -432,59 +453,67 @@ mod tests {
         // More than once: the defect is per-REQUEST amplification, so a
         // single silent call would be weak evidence. The page fetches this
         // on load and again on every "Refresh tools" click.
-        let _first = handle(&ctx).await;
-        let _second = handle(&ctx).await;
-        let _third = handle(&ctx).await;
+        let shared = ctx.dev_shared();
+        let _first = handle(&ctx, &shared).await;
+        let _second = handle(&ctx, &shared).await;
+        let _third = handle(&ctx, &shared).await;
         drop(guard);
 
         assert_eq!(
             capture.count_containing(NOT_FOUND_WARNING),
             0,
             "the per-request path must log no refusals — they are a property of the build, \
-             identical for every call, and logged once at runtime construction instead"
+             identical for every call, and logged once when the block starts instead"
         );
     }
 
+    /// What `ctx`'s dev block says at its start, as every runtime starts it.
+    async fn said_at_the_start(ctx: &TestContext) -> MessageCapture {
+        let capture = MessageCapture::default();
+        let guard = tracing::subscriber::set_default(capture.clone());
+        let init = LifecycleEvent {
+            event_type: LifecycleType::Init,
+            data: vec![],
+        };
+        DevBlock::new(ctx.dev_shared())
+            .lifecycle(ctx, init)
+            .await
+            .expect("the block starts");
+        drop(guard);
+        capture
+    }
+
     #[tokio::test]
-    async fn the_build_time_pass_reports_each_refusal_once() {
+    async fn the_blocks_start_reports_each_refusal_once() {
         let ctx = dev_without_products().await;
 
-        let capture = MessageCapture::default();
-        let guard = tracing::subscriber::set_default(capture.clone());
-        log_selection_refusals(ctx.registered_blocks());
-        drop(guard);
-
         assert_eq!(
-            capture.count_containing(NOT_FOUND_WARNING),
+            said_at_the_start(&ctx)
+                .await
+                .count_containing(NOT_FOUND_WARNING),
             products_rows(),
-            "the diagnostic moved to runtime construction — it must not have been dropped: an \
-             operator wondering why the page is missing its shop_* tools still has to be able \
-             to find out"
+            "the diagnostic belongs to the start of the block — it must not have been dropped: \
+             an operator wondering why the page is missing its shop_* tools still has to be \
+             able to find out"
         );
     }
 
+    /// A sandbox of pages offers no shop tool and no tool that makes a block,
+    /// so neither an absent shop nor a route it does not declare is something
+    /// missing from it.
     #[tokio::test]
-    async fn a_runtime_without_the_dev_block_reports_nothing() {
-        // Compiling `block-dev` in is not the same as registering the block.
-        // Every deployment that is not a sandbox is in this state, never
-        // serves `/b/dev/api/tools.json`, and must not pay a warn line per
-        // `SELECTIONS` row for a manifest it does not publish.
+    async fn a_tool_the_sandbox_does_not_offer_is_not_reported_missing() {
         let ctx = TestContext::with_admin()
             .await
-            .running_as(crate::blocks::dev::BLOCK_NAME);
-        assert!(
-            !ctx.registered_blocks()
-                .iter()
-                .any(|b| b.name == crate::blocks::dev::BLOCK_NAME),
-            "precondition: the dev block must be absent from this fixture"
+            .with_dev_added_offering(FakeControl::new(), Offer::Pages)
+            .await;
+
+        assert_eq!(
+            said_at_the_start(&ctx)
+                .await
+                .count_containing("dev tools.json"),
+            0
         );
-
-        let capture = MessageCapture::default();
-        let guard = tracing::subscriber::set_default(capture.clone());
-        log_selection_refusals(ctx.registered_blocks());
-        drop(guard);
-
-        assert_eq!(capture.count_containing(NOT_FOUND_WARNING), 0);
     }
 
     /// Moving the logging must not have changed a byte of what the page
@@ -492,7 +521,7 @@ mod tests {
     #[tokio::test]
     async fn refusals_do_not_change_what_is_published() {
         let ctx = dev_without_products().await;
-        let (doc, _refused) = generate(ctx.registered_blocks());
+        let (doc, _refused) = generate(Offer::Everything, ctx.registered_blocks());
         let names: Vec<&str> = doc["tools"]
             .as_array()
             .expect("tools array")

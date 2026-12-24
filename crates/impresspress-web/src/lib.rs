@@ -85,14 +85,17 @@ const IMPRESSPRESS_CSP: &str = concat!(
 
 /// Boot the runtime inside the Service Worker.
 ///
-/// `options` is the object `sw.js` passes:
-/// `{ exportShell: <root> | null, bypass: <rules>, pageEngines: <paths> }`,
-/// rendered from the bundle's `__EXPORT_SHELL__`, `__BYPASS_RULES__` and
-/// `__PAGE_ENGINES__` placeholders. `exportShell` roots the export shell a
+/// `options` is the object `sw.js` passes: `{ exportShell: <root> | null,
+/// bypass: <rules>, pageEngines: <paths>, offer: <word> }`, rendered from the
+/// bundle's `__EXPORT_SHELL__`, `__BYPASS_RULES__`, `__PAGE_ENGINES__` and
+/// `__SANDBOX_OFFER__` placeholders. `exportShell` roots the export shell a
 /// workspace's export reads (see `export_shell_option`). `bypass` is the
 /// paths this worker leaves to the static host (see `bypass_rules_option`).
 /// `pageEngines` is the model engines the runtime's pages load (see
-/// [`page_engines_option`]).
+/// [`page_engines_option`]). `offer` is what a workspace offers (see
+/// `offer_option`): the one setting of the bundle that decides what this
+/// runtime does, and the one option a value it does not know stops the start
+/// for.
 ///
 /// The boot itself is `impresspress-browser`'s funnel
 /// ([`impresspress_browser::boot`]); this crate adds its own blocks, routes,
@@ -125,14 +128,21 @@ pub async fn initialize(options: JsValue) -> Result<(), JsValue> {
         return Ok(());
     }
 
+    // Ahead of everything that opens the database: a bundle that offers what
+    // this runtime does not know is put together wrong, which says nothing
+    // about the data this browser stores for it.
+    #[cfg(feature = "browser-devtools")]
+    let offer = offer_option(&options)?;
+
     // A workspace whose deployment carries no export shell still boots — the
     // shell is what its export ships, not what the workspace runs on — but
     // says so once, the way the other missing options do. Its export then
     // refuses, naming the missing shell; it never ships the sandbox's own.
+    // Where nothing compiles the export ships no shell, and none is missing.
     #[cfg(feature = "browser-devtools")]
     let export_shell = export_shell_option(&options);
     #[cfg(feature = "browser-devtools")]
-    if let Err(reason) = &export_shell {
+    if let (true, Err(reason)) = (offer.compiles(), &export_shell) {
         web_sys::console::warn_1(
             &format!(
                 "impresspress: this workspace's deployment carries no export shell \
@@ -169,6 +179,8 @@ pub async fn initialize(options: JsValue) -> Result<(), JsValue> {
         factory,
         site_runtime::SandboxOptions {
             bypass: bypass_rules_option(&options),
+            #[cfg(feature = "browser-devtools")]
+            offer,
             #[cfg(feature = "browser-devtools")]
             export_shell: export_shell.ok(),
         },
@@ -231,6 +243,41 @@ fn bypass_rules_option(options: &JsValue) -> impresspress_core::blocks::dev::Byp
             .into(),
         );
         impresspress_core::blocks::dev::BypassRules::default()
+    })
+}
+
+/// The name of the error `initialize()` rejects with when the bundle offers
+/// what this runtime does not know. `sw.js` reads it and stops at its stage
+/// `build`, which erases nothing.
+#[cfg(feature = "browser-devtools")]
+const OFFER_UNKNOWN: &str = "OfferUnknown";
+
+/// The `offer` option of `initialize()`: what the workspace offers, rendered
+/// by `impresspress-bundle` from `[sandbox] offer` (`SANDBOX_OFFER` in
+/// `sw.js.tmpl`).
+///
+/// Missing — a `sw.js` rendered before the option existed — is everything,
+/// which is all such a bundle ever offered. Anything but one of
+/// [`Offer`](impresspress_core::blocks::dev::Offer)'s words is an error that
+/// names the value: a start with everything instead would open what the
+/// bundle means to keep shut.
+#[cfg(feature = "browser-devtools")]
+fn offer_option(options: &JsValue) -> Result<impresspress_core::blocks::dev::Offer, JsValue> {
+    use impresspress_core::blocks::dev::Offer;
+
+    let value =
+        js_sys::Reflect::get(options, &JsValue::from_str("offer")).unwrap_or(JsValue::UNDEFINED);
+    if value.is_undefined() {
+        return Ok(Offer::Everything);
+    }
+    let word = value.as_string().unwrap_or_else(|| describe_option(&value));
+    Offer::parse(&word).map_err(|unknown| {
+        let error = js_sys::Error::new(&format!(
+            "this bundle's service worker names an offer its runtime does not know \
+             ({unknown}) — rebuild the bundle"
+        ));
+        error.set_name(OFFER_UNKNOWN);
+        error.into()
     })
 }
 
@@ -366,6 +413,82 @@ mod initialize_tests {
             rows,
             vec![newer],
             "the refusal ran nothing and recorded nothing"
+        );
+    }
+
+    /// `{ offer: <value> }`, as `sw.js` hands `initialize()` the option.
+    #[cfg(feature = "browser-devtools")]
+    fn offering(value: impl Into<JsValue>) -> JsValue {
+        let options = js_sys::Object::new();
+        js_sys::Reflect::set(&options, &"offer".into(), &value.into()).expect("a plain object");
+        options.into()
+    }
+
+    /// **An offer this runtime does not know stops the start, before the
+    /// database is opened.** Starting with everything instead would open what
+    /// the bundle meant to keep shut. The worker reports the rejection by its
+    /// name as its non-erasing stage `build`, which is only true of a failure
+    /// that came before anything was read: with a database that cannot be
+    /// read, the offer is still what the start is refused for.
+    #[cfg(feature = "browser-devtools")]
+    #[wasm_bindgen_test]
+    async fn an_unknown_offer_stops_the_start() {
+        let db = fresh_db().await;
+        db.exec_raw("CREATE TABLE unknown_offer_t (id TEXT)", &[])
+            .await
+            .expect("a file with data in it");
+        fail_next_opfs_read("NotReadableError");
+
+        for (offer, named) in [
+            (JsValue::from_str("shop"), "\"shop\""),
+            (JsValue::from_str(""), "\"\""),
+            (JsValue::from_str("Pages"), "\"Pages\""),
+            (JsValue::from_f64(1.0), "1"),
+            (JsValue::NULL, "null"),
+        ] {
+            let err = initialize(offering(offer))
+                .await
+                .expect_err("an unknown offer fails initialize()");
+            let text = |key: &str| {
+                js_sys::Reflect::get(&err, &key.into())
+                    .expect("an Error")
+                    .as_string()
+                    .expect("text")
+            };
+            assert_eq!(text("name"), OFFER_UNKNOWN);
+            assert!(text("message").contains(named), "{}", text("message"));
+            assert!(!impresspress_browser::is_initialized());
+        }
+
+        // The database was not touched: the read that fails is still to come.
+        let err = initialize(offering("pages"))
+            .await
+            .expect_err("an unreadable database fails initialize()");
+        let name = js_sys::Reflect::get(&err, &"name".into()).expect("an Error");
+        assert_eq!(name.as_string().as_deref(), Some("DatabaseUnreadable"));
+    }
+
+    /// **A worker that hands over no offer offers everything**: it was
+    /// rendered before there was one to state, and everything is what it had.
+    #[cfg(feature = "browser-devtools")]
+    #[wasm_bindgen_test]
+    fn no_offer_is_everything() {
+        use impresspress_core::blocks::dev::Offer;
+
+        for options in [
+            JsValue::UNDEFINED,
+            js_sys::Object::new().into(),
+            offering(JsValue::UNDEFINED),
+            offering("everything"),
+        ] {
+            assert_eq!(
+                offer_option(&options).expect("everything"),
+                Offer::Everything
+            );
+        }
+        assert_eq!(
+            offer_option(&offering("pages")).expect("pages"),
+            Offer::Pages
         );
     }
 }

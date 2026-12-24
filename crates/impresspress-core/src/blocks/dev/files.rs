@@ -118,7 +118,8 @@
 //!   terminal renders `{error, message}` instead.
 //! * Everything else is an error terminal built by the block's own
 //!   `no_store_error` / `no_store_error_status`: a bad path or body is `400`
-//!   — a write that left `expected_sha256` out among them, its message naming
+//!   — a file of a kind the sandbox does not keep (`Offer::keeps`) among
+//!   them, and a write that left `expected_sha256` out, its message naming
 //!   each such file with its current hash or as not there yet
 //!   (`refuse_missing_expected_hash`) — a size or count over quota is `413`,
 //!   a missing file is `404`, and the
@@ -148,12 +149,13 @@ use super::{
     },
     generation::GenerationSummary,
     no_store, no_store_db_error_internal, no_store_error, no_store_error_status,
+    offer::{Limits, Offer},
     paths::{self, WorkspaceArea},
     repo::generations::GenerationCause,
     workspace::{self, FileEntry, Workspace},
     DevShared,
 };
-use crate::blocks::crud;
+use crate::{blocks::crud, pages_site};
 
 // ---------------------------------------------------------------------------
 // Handlers
@@ -193,8 +195,8 @@ pub async fn handle_read(
         Ok(request) => request,
         Err(refusal) => return refusal,
     };
-    if let Err(e) = paths::validate_path(&request.path) {
-        return no_store_error(ErrorCode::InvalidArgument, &e.to_string());
+    if let Err(refused) = shared.workspace.offer.area(&request.path) {
+        return no_store_error(ErrorCode::InvalidArgument, &refused);
     }
     // The lock spans the manifest load AND the blob fetch, which is the whole
     // point: an entry and the content it names are one fact, and a read that
@@ -238,9 +240,11 @@ pub async fn handle_write(
         Ok(request) => request,
         Err(refusal) => return refusal,
     };
-    let area = match paths::validate_path(&request.path) {
+    let offer = shared.workspace.offer;
+    let limits = offer.limits();
+    let area = match area_to_write(offer, &request.path) {
         Ok(area) => area,
-        Err(e) => return no_store_error(ErrorCode::InvalidArgument, &e.to_string()),
+        Err(refused) => return no_store_error(ErrorCode::InvalidArgument, &refused),
     };
     // From here on `expected` is what the caller asserted: `None` is an
     // explicit `null`. A left-out key never gets past this line.
@@ -252,22 +256,22 @@ pub async fn handle_write(
     // payload a second time, so a hostile body must not get that far. The
     // bound is a *lower* bound on the decoded length, so this only ever
     // refuses what the exact check below would refuse anyway.
-    if min_decoded_len(request.encoding, &request.content) > paths::MAX_FILE_BYTES {
+    if min_decoded_len(request.encoding, &request.content) > limits.max_file_bytes {
         return too_large(&format!(
             "the {} body decodes to more than the {}-byte file limit",
             encoding_label(request.encoding),
-            paths::MAX_FILE_BYTES
+            limits.max_file_bytes
         ));
     }
     let bytes = match decode_content(request.encoding, &request.content) {
         Ok(bytes) => bytes,
         Err(detail) => return no_store_error(ErrorCode::InvalidArgument, &detail),
     };
-    if bytes.len() > paths::MAX_FILE_BYTES {
+    if bytes.len() > limits.max_file_bytes {
         return too_large(&format!(
             "file is {} bytes; the limit is {} bytes",
             bytes.len(),
-            paths::MAX_FILE_BYTES
+            limits.max_file_bytes
         ));
     }
     if let Err(refusal) =
@@ -314,8 +318,10 @@ pub async fn handle_write(
         } else {
             bytes.len() as u64
         };
-        if let Err(e) = check_quotas(&ws, &request.path, &area, new_blob_bytes) {
-            return e.into_response();
+        if let Err(e) = check_quotas(&limits, &ws, &request.path, &area, new_blob_bytes)
+            .and_then(|()| check_site_size(&limits, &ws, &area, &[(&request.path, &bytes)]))
+        {
+            return e.into_response(offer);
         }
 
         // Store, then save. The other order would let a manifest name a blob
@@ -405,6 +411,8 @@ pub async fn handle_write_batch(
     // Validate, pin the area, and decode every file before the workspace is
     // touched. One area per call: a `site/` batch publishes and a `blocks/`
     // batch only stages, and one call has to mean one of those.
+    let offer = shared.workspace.offer;
+    let max_file_bytes = offer.limits().max_file_bytes;
     let mut area: Option<WorkspaceArea> = None;
     let mut seen = BTreeSet::new();
     let mut decoded: Vec<DecodedWrite> = Vec::with_capacity(request.files.len());
@@ -412,10 +420,13 @@ pub async fn handle_write_batch(
     // so one refusal names them all; nothing is decoded once one is found.
     let mut missing: Vec<&str> = Vec::new();
     for file in &request.files {
-        let this_area = match paths::validate_path(&file.path) {
+        let this_area = match area_to_write(offer, &file.path) {
             Ok(area) => area,
-            Err(e) => {
-                return no_store_error(ErrorCode::InvalidArgument, &format!("{:?}: {e}", file.path))
+            Err(refused) => {
+                return no_store_error(
+                    ErrorCode::InvalidArgument,
+                    &format!("{:?}: {refused}", file.path),
+                )
             }
         };
         match &area {
@@ -448,12 +459,11 @@ pub async fn handle_write_batch(
         }
         // Before decoding, for the reason `handle_write` gives: a hostile
         // body must not be allocated a second time.
-        if min_decoded_len(file.encoding, &file.content) > paths::MAX_FILE_BYTES {
+        if min_decoded_len(file.encoding, &file.content) > max_file_bytes {
             return too_large(&format!(
-                "{:?}: the {} body decodes to more than the {}-byte file limit",
+                "{:?}: the {} body decodes to more than the {max_file_bytes}-byte file limit",
                 file.path,
                 encoding_label(file.encoding),
-                paths::MAX_FILE_BYTES
             ));
         }
         let bytes = match decode_content(file.encoding, &file.content) {
@@ -465,12 +475,11 @@ pub async fn handle_write_batch(
                 )
             }
         };
-        if bytes.len() > paths::MAX_FILE_BYTES {
+        if bytes.len() > max_file_bytes {
             return too_large(&format!(
-                "{:?} is {} bytes; the limit is {} bytes",
+                "{:?} is {} bytes; the limit is {max_file_bytes} bytes",
                 file.path,
                 bytes.len(),
-                paths::MAX_FILE_BYTES
             ));
         }
         decoded.push(DecodedWrite {
@@ -522,7 +531,7 @@ pub async fn handle_write_batch(
             .iter()
             .map(|file| (file.path, file.bytes.as_slice()))
             .collect();
-        match store_files(ctx, &mut ws, &area, &files).await {
+        match store_files(ctx, offer, &mut ws, &area, &files).await {
             Ok(written) => written,
             Err(refusal) => return refusal,
         }
@@ -549,8 +558,8 @@ pub async fn handle_write_batch(
 ///
 /// The caller holds `DevShared::workspace_manifest` and loaded `ws` under it; `files`
 /// are workspace-relative paths in `area`, each with its bytes, with no path
-/// twice. Returns the written entries in `files` order, or the refusal to
-/// send.
+/// twice. `offer` is the sandbox's, whose limits the workspace is held to.
+/// Returns the written entries in `files` order, or the refusal to send.
 ///
 /// # Every check before any store
 ///
@@ -569,7 +578,9 @@ pub async fn handle_write_batch(
 /// is counted on top of the ones ahead of it in this same call: `site/a`
 /// followed by `site/a/b.css` is a collision, a batch whose files fit one at a
 /// time but not together is over quota, and two files with identical content
-/// cost what the store will actually charge for them — once.
+/// cost what the store will actually charge for them — once. How large the
+/// site would be is a question about the whole change instead
+/// ([`check_site_size`]), so it is asked once, after them.
 ///
 /// # Store, then record, then save
 ///
@@ -593,10 +604,12 @@ pub async fn handle_write_batch(
 /// resets both counters from the store's own listing (`super::gc`).
 pub(super) async fn store_files(
     ctx: &dyn Context,
+    offer: Offer,
     ws: &mut Workspace,
     area: &WorkspaceArea,
     files: &[(&str, &[u8])],
 ) -> Result<Vec<FileEntry>, OutputStream> {
+    let limits = offer.limits();
     let mut projected = ws.clone();
     let mut planned = Vec::with_capacity(files.len());
     for &(path, bytes) in files {
@@ -611,14 +624,17 @@ pub(super) async fn store_files(
         } else {
             bytes.len() as u64
         };
-        if let Err(e) = check_quotas(&projected, path, area, new_blob_bytes) {
-            return Err(e.into_response());
+        if let Err(e) = check_quotas(&limits, &projected, path, area, new_blob_bytes) {
+            return Err(e.into_response(offer));
         }
         projected.insert(path, sha.clone(), bytes.len() as u64);
         if new_blob_bytes > 0 {
             projected.record_blob_stored(new_blob_bytes);
         }
         planned.push((path, sha, bytes));
+    }
+    if let Err(e) = check_site_size(&limits, ws, area, files) {
+        return Err(e.into_response(offer));
     }
 
     for (_, sha, bytes) in &planned {
@@ -647,6 +663,15 @@ pub(super) async fn store_files(
         return Err(no_store_db_error_internal(e, "dev workspace save"));
     }
     Ok(written)
+}
+
+/// The part of the workspace a write to `path` changes, or the sentence that
+/// refuses it: a path that names no file of a workspace, or a file this
+/// sandbox does not keep.
+fn area_to_write(offer: Offer, path: &str) -> Result<WorkspaceArea, String> {
+    let area = offer.area(path)?;
+    offer.keeps(path, &area)?;
+    Ok(area)
 }
 
 /// Refuse a site write whose file the runtime's service worker would shadow:
@@ -702,9 +727,9 @@ pub async fn handle_delete(
         Ok(request) => request,
         Err(refusal) => return refusal,
     };
-    let area = match paths::validate_path(&request.path) {
+    let area = match shared.workspace.offer.area(&request.path) {
         Ok(area) => area,
-        Err(e) => return no_store_error(ErrorCode::InvalidArgument, &e.to_string()),
+        Err(refused) => return no_store_error(ErrorCode::InvalidArgument, &refused),
     };
     {
         // Same serialization as a write, for the same reason: a delete is a
@@ -977,45 +1002,42 @@ fn conflict(path: &str, current: Option<&FileEntry>) -> OutputStream {
 }
 
 /// A workspace-wide limit a write would have crossed.
-///
-/// `pub(super)` because [`super::scaffold`] writes into the same workspace
-/// through the same manifest and must be held to the same limits — one
-/// definition of the rules, not a second copy that could disagree about what
-/// a full workspace is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum QuotaError {
-    /// The workspace already holds [`paths::MAX_FILES`] files.
+enum QuotaError {
+    /// The workspace already holds [`Limits::max_files`] files.
     TooManyFiles,
     /// Storing the new blob would take the workspace's blob store past
-    /// [`paths::MAX_WORKSPACE_BYTES`].
+    /// [`Limits::max_stored_bytes`].
     WorkspaceFull { would_be: u64 },
-    /// The write would define a [`paths::MAX_BLOCKS`]-plus-first block.
+    /// The site's files would hold more together than
+    /// [`Limits::max_site_bytes`].
+    SiteTooLarge { would_be: u64 },
+    /// The write would define a [`Limits::max_blocks`]-plus-first block.
     TooManyBlocks,
 }
 
 impl QuotaError {
-    /// The refusal to send.
+    /// The refusal to send, in a sandbox that offers `offer`.
     ///
     /// Size limits are `413`; the block count is `409`, because nothing about
     /// the request is too large — the workspace's shape conflicts with a limit
     /// on how much the runtime can be asked to rebuild.
-    pub(super) fn into_response(self) -> OutputStream {
+    fn into_response(self, offer: Offer) -> OutputStream {
+        let limits = offer.limits();
         match self {
-            Self::TooManyFiles => too_large(&format!(
-                "the workspace already holds {} files, which is the limit",
-                paths::MAX_FILES
-            )),
+            Self::TooManyFiles => too_large(&offer.too_many_files()),
             Self::WorkspaceFull { would_be } => too_large(&format!(
                 "the write would take the workspace's stored blobs to {would_be} bytes; the \
                  limit is {} bytes. Superseded and deleted content still counts until it is \
                  collected.",
-                paths::MAX_WORKSPACE_BYTES
+                limits.max_stored_bytes
             )),
+            Self::SiteTooLarge { would_be } => too_large(&pages_site::too_large(would_be)),
             Self::TooManyBlocks => no_store_error(
                 ErrorCode::AlreadyExists,
                 &format!(
                     "the workspace already defines {} blocks, which is the limit",
-                    paths::MAX_BLOCKS
+                    limits.max_blocks
                 ),
             ),
         }
@@ -1023,10 +1045,10 @@ impl QuotaError {
 }
 
 /// Whether a write that adds `new_blob_bytes` to the blob store at `path`
-/// keeps the workspace inside every limit.
+/// keeps the workspace inside every limit that holds for one file at a time.
 ///
 /// `new_blob_bytes` is what the *store* would grow by, not the file's size:
-/// re-writing content that is already stored grows nothing, and the 64 MiB
+/// re-writing content that is already stored grows nothing, and this
 /// limit is on stored blobs — including the ones no entry names any more —
 /// because that is what actually occupies the user's storage. A limit
 /// computed from the live manifest would let two hundred overwrites of one
@@ -1036,24 +1058,56 @@ impl QuotaError {
 /// boundaries — a workspace full of unreachable blobs, a block that already
 /// exists — and driving hundreds of HTTP writes to reach one of them would
 /// test the loop rather than the rule.
-pub(super) fn check_quotas(
+fn check_quotas(
+    limits: &Limits,
     ws: &Workspace,
     path: &str,
     area: &WorkspaceArea,
     new_blob_bytes: u64,
 ) -> Result<(), QuotaError> {
-    if ws.get(path).is_none() && ws.files.len() >= paths::MAX_FILES {
+    if ws.get(path).is_none() && ws.files.len() >= limits.max_files {
         return Err(QuotaError::TooManyFiles);
     }
     let would_be = ws.blob_bytes.saturating_add(new_blob_bytes);
-    if would_be > paths::MAX_WORKSPACE_BYTES {
+    if would_be > limits.max_stored_bytes {
         return Err(QuotaError::WorkspaceFull { would_be });
     }
     if let WorkspaceArea::Block(name) = area {
         let names = ws.block_names();
-        if !names.iter().any(|known| known == name) && names.len() >= paths::MAX_BLOCKS {
+        if !names.iter().any(|known| known == name) && names.len() >= limits.max_blocks {
             return Err(QuotaError::TooManyBlocks);
         }
+    }
+    Ok(())
+}
+
+/// Whether the site stays inside [`Limits::max_site_bytes`] once `files`, no
+/// path twice, are written to it as one change.
+///
+/// The change is measured by what it leaves: a file that is replaced no
+/// longer counts, whichever of the batch replaces it. One that leaves the
+/// site no larger than it is passes on any size, so a site that is over the
+/// limit already, because it came with the sandbox, can still be changed and
+/// made smaller.
+fn check_site_size(
+    limits: &Limits,
+    ws: &Workspace,
+    area: &WorkspaceArea,
+    files: &[(&str, &[u8])],
+) -> Result<(), QuotaError> {
+    let (Some(max), WorkspaceArea::Site) = (limits.max_site_bytes, area) else {
+        return Ok(());
+    };
+    let held = ws.site_bytes();
+    let replaced: u64 = files
+        .iter()
+        .filter_map(|(path, _)| ws.get(path))
+        .map(|entry| entry.size)
+        .sum();
+    let written: u64 = files.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+    let would_be = held - replaced + written;
+    if would_be > max && would_be > held {
+        return Err(QuotaError::SiteTooLarge { would_be });
     }
     Ok(())
 }
@@ -1127,6 +1181,17 @@ mod tests {
             decode_content(FileEncoding::Utf8, "aGk="),
             Ok(b"aGk=".to_vec())
         );
+    }
+
+    /// [`super::check_quotas`] under the limits of a sandbox that offers
+    /// everything, which are the workspace's own.
+    fn check_quotas(
+        ws: &Workspace,
+        path: &str,
+        area: &WorkspaceArea,
+        new_blob_bytes: u64,
+    ) -> Result<(), QuotaError> {
+        super::check_quotas(&Offer::Everything.limits(), ws, path, area, new_blob_bytes)
     }
 
     /// Build a workspace whose entries are `files`, charged as if each had

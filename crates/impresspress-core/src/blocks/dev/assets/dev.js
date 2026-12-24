@@ -618,7 +618,12 @@ var pageTools = [];
 // panel and starts no catch-up. A manifest tool has already been checked in
 // full by `toolOptions`, which alone knows its path arguments; this repeats
 // only the `required` half for it, which finds nothing new.
-function registerPageTool(options) {
+//
+// `words`, when given, is the description in place of the tool's own.
+function registerPageTool(options, words) {
+  if (words) {
+    options.description = words;
+  }
   if (MUTATING.test(options.name)) {
     options.execute = withProgress(options.execute);
   }
@@ -696,11 +701,29 @@ function registerFromManifest(manifest) {
 // this page and never reaches the server as one request, while exporting
 // DOES have an endpoint (`GET /b/dev/api/export`) whose answer is a multi-megabyte zip
 // — a file for the browser to download, not a tool result to hand an agent.
-// Both are therefore registered here rather than projected from
-// `/b/dev/api/tools.json`. (`dev_export_manifest`, which IS small JSON, is in
-// that manifest — an agent inspects what an export would contain there.)
-function registerPageLocal() {
-  return [registerCompileTool(), registerExportTool()];
+// Both are therefore registered here rather than projected with the `tools` of
+// `/b/dev/api/tools.json`. (`dev_export_manifest`, which IS small JSON, is one
+// of those — an agent inspects what an export would contain with it.)
+var PAGE_LOCAL_TOOLS = {
+  dev_compile_block: registerCompileTool,
+  dev_export: registerExportTool
+};
+
+// Which of the two there are is the sandbox's to say: the manifest names them
+// under `page_tools`, each with a `description` where the one in this file
+// would promise what this sandbox does not have. Returns their registrations,
+// as `registerFromManifest` does.
+function registerPageLocal(manifest) {
+  var named = manifest && Array.isArray(manifest.page_tools) ? manifest.page_tools : [];
+  var registrations = [];
+  named.forEach(function (tool) {
+    if (!Object.prototype.hasOwnProperty.call(PAGE_LOCAL_TOOLS, tool.name)) {
+      logError(new Error('this page has no tool ' + tool.name));
+      return;
+    }
+    registrations.push(PAGE_LOCAL_TOOLS[tool.name](tool.description));
+  });
+  return registrations;
 }
 
 // ---- the tool console -----------------------------------------------------
@@ -1049,7 +1072,7 @@ api
     if (abort.signal.aborted) {
       return;
     }
-    var registrations = registerFromManifest(manifest).concat(registerPageLocal());
+    var registrations = registerFromManifest(manifest).concat(registerPageLocal(manifest));
     renderConsole();
     // Counted once every registry has answered: one that answers with a
     // promise (Codex's) has not accepted anything until it settles.
@@ -2139,7 +2162,7 @@ async function runCompile(name) {
   };
 }
 
-function registerCompileTool() {
+function registerCompileTool(words) {
   return registerPageTool({
     name: 'dev_compile_block',
     description:
@@ -2253,7 +2276,7 @@ once it is running.'
         };
       }
     }
-  });
+  }, words);
 }
 
 // ---- exporting the site ---------------------------------------------------
@@ -2389,7 +2412,7 @@ async function runExport() {
   return manifest;
 }
 
-function registerExportTool() {
+function registerExportTool(words) {
   return registerPageTool({
     name: 'dev_export',
     description:
@@ -2440,7 +2463,7 @@ dev_export_manifest to see that without downloading.',
         };
       }
     }
-  });
+  }, words);
 }
 
 
@@ -2507,4 +2530,9 @@ document.addEventListener('click', function (event) {
 
 loadFiles().catch(logError);
 api.get('/b/dev/api/status').then(json).then(observe).catch(logError);
-discoverCompiler().catch(logError);
+// The adapter is imported ahead of this file only in a sandbox that compiles
+// blocks (`assets.rs`). In one that does not, the name does not exist and
+// there is no toolchain to ask the host for.
+if (typeof BrowserRustCompiler !== 'undefined') {
+  discoverCompiler().catch(logError);
+}
