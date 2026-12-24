@@ -15,7 +15,9 @@ use wafer_run::{context::Context, OutputStream, WaferError};
 /// Separate from wafer-core's per-IP rate limiter which runs as middleware.
 /// On native, uses in-memory counters (Mutex<HashMap>).
 /// On wasm32 (Cloudflare Workers), uses D1-backed counters via the
-/// `wafer_run__auth__rate_limits` collection.
+/// `wafer_run__auth__rate_limits` collection. The block that has the limit
+/// writes them itself, so it needs `wafer-run/database` in its `requires` and a
+/// grant on that table in `auth_grants`.
 pub struct UserRateLimiter {
     #[cfg(not(target_arch = "wasm32"))]
     buckets: Mutex<HashMap<String, RateBucket>>,
@@ -564,9 +566,84 @@ pub async fn apply_route_limit(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use wafer_run::{context::Context, InputStream, Message, OutputStream};
 
     use super::*;
+    use crate::{
+        blocks::auth::repo::rate_limits,
+        test_support::{
+            source_scan::{code_before_comment, production_rust_sources},
+            TestContext,
+        },
+    };
+
+    /// The blocks that count against a limit: each one whose production code
+    /// names the limiter or the counter table's increment.
+    fn blocks_that_count() -> BTreeSet<String> {
+        // Where the two are defined.
+        const DEFINITIONS: [&str; 2] = ["blocks/rate_limit.rs", "blocks/auth/repo/rate_limits.rs"];
+        let infos = crate::blocks::all_block_infos();
+        production_rust_sources()
+            .iter()
+            .filter(|file| !DEFINITIONS.contains(&file.rel.as_str()))
+            .filter(|file| {
+                file.text.lines().map(code_before_comment).any(|code| {
+                    code.contains("UserRateLimiter") || code.contains("windowed_increment")
+                })
+            })
+            .map(|file| {
+                // `blocks/auth_ui/api/mod.rs` belongs to `impresspress/auth-ui`,
+                // `blocks/email.rs` to `impresspress/email`.
+                let module = file.rel.strip_prefix("blocks/").unwrap_or(&file.rel);
+                let module = module.split(['/', '.']).next().unwrap_or_default();
+                let id = format!("impresspress/{}", module.replace('_', "-"));
+                assert!(
+                    infos.iter().any(|info| info.name == id),
+                    "{} counts against a limit, and there is no block {id}",
+                    file.rel
+                );
+                id
+            })
+            .collect()
+    }
+
+    /// Counts as each block with a limit, through the runtime's own two gates:
+    /// the block's `requires` and the grants (see [`UserRateLimiter`]).
+    #[tokio::test]
+    async fn every_block_with_a_limit_can_count_in_the_shared_table() {
+        let blocks = blocks_that_count();
+        // A lower bound: another spelling in the sources must not empty it.
+        for name in [
+            "auth-ui", "contact", "email", "files", "products", "signal", "tickets",
+        ] {
+            assert!(
+                blocks.contains(&format!("impresspress/{name}")),
+                "{name} is not among the blocks found: {blocks:?}"
+            );
+        }
+
+        let ctx = TestContext::with_auth().await;
+        let mut refused = Vec::new();
+        for block in &blocks {
+            let own = ctx.clone().running_as(block);
+            for expected in 1..=2 {
+                match rate_limits::windowed_increment(&own, block, block, 100, 0).await {
+                    Ok(count) => assert_eq!(count, expected, "{block}"),
+                    Err(e) => {
+                        refused.push(format!("{block}: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            refused.is_empty(),
+            "these blocks cannot count:\n{}",
+            refused.join("\n")
+        );
+    }
 
     #[derive(Clone)]
     struct TestCtx;
