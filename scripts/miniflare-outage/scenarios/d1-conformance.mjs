@@ -16,7 +16,8 @@ export default {
   shape: "d1-conformance",
   async run(d) {
     await d.start("candidate");
-    const answer = await d.fetch("/");
+    const answer = await d.fetchCounted("/");
     assert.equal(answer.status, 200, `the suite did not pass: ${answer.body}`);
+    assert.ok(answer.d1Calls.length > 0, "answered 200, but sent D1 nothing");
   },
 };
