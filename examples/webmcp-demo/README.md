@@ -104,7 +104,9 @@ deploy` runs — do not apply them. The upload says so itself: *"Changes to
 triggers (routes, custom domains, cron schedules, etc) must be applied with the
 command `wrangler triggers deploy`"*. `impresspress deploy` now runs that
 command after promotion, so the schedule does reach the live Worker; if you
-deploy by hand with `wrangler versions upload`, you have to run it yourself.
+deploy by hand with `wrangler versions upload`, you have to run it yourself,
+with `--config target/impresspress-cloudflare/wrangler-triggers.toml`. The
+`wrangler.toml` beside it is for local use and leaves routes out.
 
 ## The first admin
 
