@@ -49,8 +49,10 @@ with an earlier version sees one of two things on the next visit:
   browser stores for the app, and the app then starts as on a first visit: the
   pages it comes with are there, and what was in its database is gone.
 
-The same is true of a site that was made with a sandbox, from the next time it is
-downloaded and put online.
+The same is true of a site that was made with a sandbox, from the next time you
+download it and put it online. A visitor who opened that site in Safari before may
+then be asked once, although there is nothing of theirs to keep. The reset brings
+them the site as it is now.
 
 In another browser, a page of a sandbox can be empty. Save it again, as it was or
 changed. When the workspace page opens such a file without its content, or the
