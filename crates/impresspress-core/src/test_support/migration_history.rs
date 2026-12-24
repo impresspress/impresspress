@@ -145,8 +145,8 @@ pub async fn fresh_install(
 }
 
 /// The files of `migrations` before `file`, applied to an empty database with
-/// the real runner (admin's list first): a site of the release that `file` was
-/// new in, before its update. Returns the hash of that list.
+/// the real runner (admin's list first): a site as the release before `file`
+/// left it. Returns the hash of that list.
 pub async fn before_file(
     db: &Arc<dyn DatabaseService>,
     backend: Backend,
