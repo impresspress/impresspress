@@ -1082,7 +1082,7 @@ async fn an_env_export_the_seeder_refuses_does_not_reach_a_blocks_init() {
 async fn a_bootstrap_token_that_is_too_short_stops_a_new_site() {
     use impresspress_core::{
         blocks::auth::config::{BOOTSTRAP_ADMIN_TOKEN_KEY, BOOTSTRAP_ADMIN_TOKEN_MIN_LEN},
-        test_support::bootstrap_token,
+        test_support::{bootstrap_token, SERVER_PATIENCE},
     };
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1096,7 +1096,7 @@ async fn a_bootstrap_token_that_is_too_short_stops_a_new_site() {
         .env(BOOTSTRAP_ADMIN_TOKEN_KEY, short)
         .kill_on_drop(true)
         .output();
-    let stopped = tokio::time::timeout(std::time::Duration::from_secs(60), server)
+    let stopped = tokio::time::timeout(SERVER_PATIENCE, server)
         .await
         .expect("the server stops by itself")
         .expect("run the server");

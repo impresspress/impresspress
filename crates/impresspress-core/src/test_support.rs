@@ -5132,6 +5132,11 @@ pub fn test_jwt_secret() -> JwtSecret {
     JwtSecret::new(TEST_JWT_SECRET.to_string()).expect("the test secret is long enough")
 }
 
+/// How long a test waits for a server it started: to answer, to log a line or
+/// to end. This is for a server that hangs. One that works can need more than a
+/// minute for its start when the disk is busy.
+pub const SERVER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 /// A bootstrap token a site takes: `name`, filled up with dashes to the
 /// shortest length the setting allows.
 pub fn bootstrap_token(name: &str) -> String {

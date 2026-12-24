@@ -270,6 +270,42 @@ reads it through the server.
   environment that is `impresspress_native::env_value`, and for
   `password_peppers_from_env` it is `env_text`, which keeps an empty value.
 
+### Native: a start says what to open, and the log is quiet
+
+**What changes.** A native server logs `info` lines and above. The `debug` lines
+of impresspress and wafer-run, nearly all of what a start printed, are there
+when `RUST_LOG` asks for them. The last line of a start is the address to open:
+
+```
+INFO impresspress_server: open http://localhost:8090
+```
+
+It is in the JSON log too, and in the log of an app that embeds
+`impresspress_server::run`. For port 0 there is no such line, and the
+`listening` line above has the port that the system chose. Besides that:
+
+- A site without an administrator says how to get one: which setting takes the
+  token, and the page where it is entered.
+- `impresspress serve` no longer prints "ready: run `impresspress serve`".
+  `impresspress build` does.
+- When a project has blocks under `blocks/`, `impresspress build` and `serve`
+  for the native target say that this program does not run them, and what does.
+- In a project folder whose path is not UTF-8 text, one error names the three
+  settings that have to be absolute paths.
+
+**Why.** Whoever starts a server for the first time reads what to do next.
+
+**Who has to act.** Whoever
+
+- reads the `debug` lines of a server,
+- or has set an empty `RUST_LOG=` to keep the log short. Empty counts as not
+  set, like every other setting.
+
+**What to do.**
+
+- Set `RUST_LOG=info,wafer=debug,impresspress=debug` for the log as it was.
+- Set `RUST_LOG=error` for the errors alone, or `RUST_LOG=off` for no log.
+
 ### Workers: the token secret is required
 
 **What changes.** A Worker serves its site only when it has the secret
