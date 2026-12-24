@@ -970,6 +970,7 @@ async fn seeded_instance(control: &std::sync::Arc<FakeControl>) -> TestContext {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        MAX_BLOCKS,
         &manifest,
         &fetch,
     )

@@ -578,6 +578,7 @@ async fn a_seed_bundle_becomes_the_workspace_and_generation_zero() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest(),
         &bundle(),
     )
@@ -676,6 +677,7 @@ async fn the_imported_generation_activates_as_generation_zero() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest(),
         &bundle(),
     )
@@ -719,6 +721,7 @@ async fn the_imported_generation_activates_as_generation_zero() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest(),
         &bundle()
     )
@@ -741,6 +744,7 @@ async fn a_second_import_on_a_non_fresh_instance_is_a_no_op() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest(),
         &bundle(),
     )
@@ -763,6 +767,7 @@ async fn a_second_import_on_a_non_fresh_instance_is_a_no_op() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest(),
         &bundle()
     )
@@ -807,6 +812,7 @@ async fn a_failed_generation_still_makes_an_instance_non_fresh() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest(),
         &bundle()
     )
@@ -828,6 +834,7 @@ async fn content_that_does_not_match_its_declared_hash_is_refused() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest(),
         &tampered,
     )
@@ -856,6 +863,7 @@ async fn an_artifact_that_does_not_match_its_declared_hash_is_refused() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest(),
         &tampered,
     )
@@ -882,6 +890,7 @@ async fn an_oversized_artifact_is_refused_and_never_stored() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &bundle,
     )
@@ -913,6 +922,7 @@ async fn a_size_that_does_not_match_the_content_is_refused() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &bundle(),
     )
@@ -940,6 +950,7 @@ async fn a_declared_content_type_is_ignored() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &bundle(),
     )
@@ -967,6 +978,7 @@ async fn a_path_that_escapes_the_workspace_is_refused() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &bundle,
     )
@@ -995,6 +1007,7 @@ async fn a_file_the_bundle_does_not_carry_is_refused() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest(),
         &incomplete,
     )
@@ -1017,6 +1030,7 @@ async fn a_block_artifact_the_bundle_does_not_carry_is_refused() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest(),
         &incomplete,
     )
@@ -1042,6 +1056,7 @@ async fn a_bundle_from_another_schema_version_is_refused() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &bundle(),
     )
@@ -1067,6 +1082,7 @@ async fn a_block_name_that_cannot_be_registered_is_refused() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &bundle,
     )
@@ -1129,6 +1145,7 @@ async fn a_seeded_block_reaching_outside_its_namespace_is_refused() {
             &ctx,
             control.as_ref(),
             &fake_bypass_rules(),
+            paths::MAX_BLOCKS,
             &manifest,
             &bundle(),
         )
@@ -1167,6 +1184,7 @@ async fn a_seeded_block_claiming_someone_elses_route_is_refused() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &bundle(),
     )
@@ -1188,6 +1206,7 @@ async fn identical_content_at_two_paths_is_stored_once() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &bundle,
     )
@@ -1251,6 +1270,7 @@ async fn a_seeded_block_whose_module_reports_another_name_is_refused() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest(),
         &bundle(),
     )
@@ -1288,6 +1308,7 @@ async fn a_seeded_block_declaring_an_endpoint_outside_its_prefix_is_refused() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest(),
         &bundle(),
     )
@@ -1315,6 +1336,7 @@ async fn a_seeded_spec_that_grants_more_than_the_module_asks_for_is_refused() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &bundle(),
     )
@@ -1345,6 +1367,7 @@ async fn a_module_that_asks_for_more_than_the_seeded_spec_is_refused() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest(),
         &bundle(),
     )
@@ -1379,6 +1402,7 @@ async fn a_seeded_hyphenated_block_claiming_the_hyphen_spelling_is_refused() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &bundle,
     )
@@ -1432,6 +1456,7 @@ async fn a_block_built_against_a_different_guest_version_is_refused() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &bundle(),
     )
@@ -1467,6 +1492,7 @@ async fn a_block_that_reports_no_guest_version_still_imports() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &bundle(),
     )
@@ -1514,6 +1540,7 @@ async fn a_refused_import_records_its_reason_for_the_admin() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest(),
         &tampered,
     )

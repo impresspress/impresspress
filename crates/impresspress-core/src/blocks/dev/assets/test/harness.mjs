@@ -24,6 +24,11 @@ const core = fs.readFileSync(
   'utf8'
 );
 
+// The page's own tools, as the `page_tools` of a sandbox that offers
+// everything names them (`Offer::page_tools`, pinned with the rest of that
+// document in `tests/snapshots/dev.tools.json`).
+const PAGE_TOOLS = [{ name: 'dev_compile_block' }, { name: 'dev_export' }];
+
 // Builds one fresh, isolated instance of the tail's closure. Each instance
 // gets its own stub `document`/`window`/`fetch` so tests can't leak state
 // (in particular `outstanding`/`polling`) into one another.
@@ -54,11 +59,12 @@ const core = fs.readFileSync(
  *   `/b/dev/api/files/read` answers with. `encoding` defaults to `utf8`;
  *   `base64` is how the real endpoint reports a file that is not text, which
  *   is the case `snapshotBlock` has to refuse.
- * @param {Function} [options.compiler]  what the tail's
+ * @param {Function|null} [options.compiler]  what the tail's
  *   `new BrowserRustCompiler(manifest, { guest })` builds. In the shipped page this
  *   binding comes from the module import `assets.rs` emits ahead of the IIFE
  *   (`DEV_JS_IMPORTS`); the harness reads the TAIL, which has no import, so it
- *   is supplied here instead.
+ *   is supplied here instead. `null` for a sandbox that compiles no blocks,
+ *   whose script is composed without that import: the name does not exist.
  * @param {object|(() => {status?: number, body: object})} [options.guest]
  *   what `GET /b/dev/api/guest` answers with — a `GuestResponse`
  *   (`contracts.rs`). The default is a well-formed one at version 1, so a
@@ -92,10 +98,12 @@ const core = fs.readFileSync(
  *   answers with — a `StatusResponse`. A function, for a test whose subject
  *   is what the page does when the answer CHANGES: the page polls it, and
  *   every mutating call ends with one more read of it.
- * @param {{tools: object[]}|null} [options.toolsManifest]  what
- *   `/b/dev/api/tools.json` answers with. `null` — the default — is a manifest
- *   with nothing in it, which is what every test that is not about the
- *   manifest's tools wants.
+ * @param {{tools?: object[], page_tools?: object[]}|null} [options.toolsManifest]
+ *   what `/b/dev/api/tools.json` answers with. `null` — the default — is a
+ *   manifest with no tools in it, which is what every test that is not about
+ *   the manifest's tools wants. Unless a test says otherwise it names both of
+ *   the page's own tools (`PAGE_TOOLS`), as a sandbox that offers everything
+ *   does.
  * @param {{generation(): number, count(): number}|null} [options.siteRegistrar]
  *   what `webmcp.js` publishes as `window.__impresspressWebmcp` — the other
  *   registrar on the real page, whose tools sit beside this page's. `null`,
@@ -467,12 +475,12 @@ export function instantiate({
       }
       if (url === '/b/dev/api/tools.json') {
         // A body with no `tools` array is a manifest with nothing to
-        // register, which is what every test that is not about registration
-        // wants.
+        // register but the page's own, which is what every test that is not
+        // about registration wants.
         if (toolsFailure !== null) {
           return answer({ error: 'internal', message: 'no manifest' }, toolsFailure);
         }
-        return answer(toolsManifest === null ? {} : toolsManifest);
+        return answer({ page_tools: PAGE_TOOLS, ...toolsManifest });
       }
       const custom = endpoint(url, args[1]);
       if (custom !== undefined) {
@@ -481,7 +489,7 @@ export function instantiate({
       return answer({ error: 'not_found', message: `the harness has no answer for ${url}` }, 404);
     },
     // The tail's own name for the class `assets.rs` imports into the module.
-    BrowserRustCompiler: compiler,
+    ...(compiler === null ? {} : { BrowserRustCompiler: compiler }),
     // The real `URL` — the preview's stylesheet swap resolves `href`s with
     // it — plus the download half of `exportSite`. A counter rather than a
     // real object URL: the page's only contract with it is "what

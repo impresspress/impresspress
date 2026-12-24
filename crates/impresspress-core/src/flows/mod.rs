@@ -356,10 +356,10 @@ mod tests {
         assert_eq!(written_by_dev, SITE_STORAGE_FOLDER);
     }
 
-    /// What `impresspress-web`'s `RuntimeFactory` declares on a
-    /// `browser-devtools` build with `[sandbox] mode = "workspace"` (`runtime_factory.rs`):
-    /// the app CSP plus the sandbox's two additions, and the frame-ancestors
-    /// relaxation its live-site preview iframe needs.
+    /// What `impresspress-web`'s `RuntimeFactory` declares (`runtime_factory.rs`)
+    /// for a workspace that offers everything (`[sandbox] offer`): the app CSP
+    /// plus the sandbox's two additions, what its compiler needs, and the
+    /// frame-ancestors relaxation its live-site preview iframe needs.
     fn sandbox_security_headers() -> Vec<(String, serde_json::Value)> {
         vec![(
             SECURITY_HEADERS_BLOCK.to_string(),

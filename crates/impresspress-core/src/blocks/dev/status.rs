@@ -8,7 +8,7 @@
 use wafer_run::{context::Context, OutputStream, WaferError};
 
 use super::{
-    contracts::{ActivationView, ActiveBlockView, StatusResponse},
+    contracts::{ActivationView, ActiveBlockView, StatusLimits, StatusResponse},
     gc, generation, no_store, no_store_db_error_internal,
     repo::{self, runtime_state::ActivationPhase, seed_info},
     seed, DevShared, WAFER_GUEST_VERSION,
@@ -42,7 +42,15 @@ async fn build(ctx: &dyn Context, shared: &DevShared) -> Result<StatusResponse, 
         None => None,
     };
 
+    let offer = shared.workspace.offer;
+    let limits = offer.limits();
     Ok(StatusResponse {
+        offer: offer.as_str().to_string(),
+        limits: StatusLimits {
+            files: limits.max_files as u32,
+            file_bytes: limits.max_file_bytes as u64,
+            site_bytes: limits.max_site_bytes,
+        },
         active_generation: active
             .as_ref()
             .map(|(row, manifest)| generation::summarize(row, Some(manifest))),

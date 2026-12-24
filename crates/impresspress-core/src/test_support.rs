@@ -957,14 +957,26 @@ impl TestContext {
         self,
         control: Arc<dyn crate::blocks::dev::WorkspaceControl>,
     ) -> Self {
-        // The default export shell is a plausible one rather than none: a
-        // fixture with no shell could not tell "this test does not exercise
-        // the export" apart from "this deployment carries no export shell",
-        // and the second is something `blocks::dev::export` refuses.
-        self.with_dev_added_and_shell(
-            control,
-            Arc::new(crate::blocks::dev::test_support::FakeShell::new()),
-        )
+        self.with_dev_added_offering(control, crate::blocks::dev::Offer::Everything)
+            .await
+    }
+
+    /// [`Self::with_dev_added`] for a sandbox that offers `offer`, which
+    /// `with_dev_added` calls with everything.
+    ///
+    /// A sandbox that compiles gets a plausible export shell rather than
+    /// none: a fixture with no shell could not tell "this test does not
+    /// exercise the export" apart from "this deployment carries no export
+    /// shell", and the second is something `blocks::dev::export` refuses.
+    #[cfg(feature = "block-dev")]
+    pub async fn with_dev_added_offering(
+        self,
+        control: Arc<dyn crate::blocks::dev::WorkspaceControl>,
+        offer: crate::blocks::dev::Offer,
+    ) -> Self {
+        self.with_workspace_added(crate::blocks::dev::test_support::fake_shared(
+            control, offer,
+        ))
         .await
     }
 
@@ -973,9 +985,7 @@ impl TestContext {
     ///
     /// For the export tests, whose subject IS the shell: which files it
     /// carries, what its manifest says, and what happens when it is missing
-    /// or incomplete. Everything else about the fixture is identical — this
-    /// is the one function that wires the dev block, and `with_dev_added` is
-    /// a call to it with the default shell.
+    /// or incomplete. Everything else about the fixture is identical.
     #[cfg(feature = "block-dev")]
     pub async fn with_dev_added_and_shell(
         self,
@@ -1006,7 +1016,20 @@ impl TestContext {
     ) -> Self {
         use crate::blocks::dev;
 
-        let shared = dev::DevShared::new(control, bypass, export_shell);
+        self.with_workspace_added(dev::DevShared::new(
+            control,
+            bypass,
+            export_shell,
+            dev::Offer::Everything,
+        ))
+        .await
+    }
+
+    /// The workspace over `shared`, routed as a deployment routes it.
+    #[cfg(feature = "block-dev")]
+    async fn with_workspace_added(self, shared: Arc<crate::blocks::dev::DevShared>) -> Self {
+        use crate::blocks::dev;
+
         let block = dev::DevBlock::new(shared.clone());
         self.with_dev_block_added(shared, block, dev::WORKSPACE_ROUTES)
             .await
@@ -5110,10 +5133,9 @@ pub fn real_block_infos() -> Vec<BlockInfo> {
     // nothing the workspace form is built with is ever called here, so the
     // test doubles suffice — and the runtime half is built with nothing.
     #[cfg(feature = "block-dev")]
-    let block = crate::blocks::dev::DevBlock::new(crate::blocks::dev::DevShared::new(
+    let block = crate::blocks::dev::DevBlock::new(crate::blocks::dev::test_support::fake_shared(
         crate::blocks::dev::test_support::FakeControl::new(),
-        crate::blocks::dev::test_support::fake_bypass_rules(),
-        Some(Arc::new(crate::blocks::dev::test_support::FakeShell::new())),
+        crate::blocks::dev::Offer::Everything,
     ));
     #[cfg(all(feature = "site-runtime", not(feature = "block-dev")))]
     let block = crate::blocks::dev::DevBlock::new();

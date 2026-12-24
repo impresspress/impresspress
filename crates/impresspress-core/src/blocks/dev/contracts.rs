@@ -22,6 +22,12 @@ use super::{
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StatusResponse {
+    /// What this sandbox offers: `everything` (files of any kind, backend
+    /// blocks, the shop), or `pages` (a site's pages, styles, pictures, fonts
+    /// and documents, with nothing behind them to write).
+    pub offer: String,
+    /// How much this sandbox keeps.
+    pub limits: StatusLimits,
     /// The active generation, or null on a fresh instance.
     pub active_generation: Option<GenerationSummary>,
     /// Bumped on every runtime rebuild; the page refreshes tool registrations
@@ -34,8 +40,9 @@ pub struct StatusResponse {
     pub activation: Option<ActivationView>,
     /// What the sandbox's content stores hold right now.
     pub storage: StorageUsage,
-    /// `WAFER_GUEST_VERSION` of the `wafer_guest` crate this sandbox serves
-    /// (`GET /b/dev/api/guest`) and compiles blocks against.
+    /// `WAFER_GUEST_VERSION` of the `wafer_guest` crate that a sandbox with
+    /// backend blocks serves (`GET /b/dev/api/guest`) and compiles them
+    /// against.
     pub wafer_guest_version: u32,
     // `site_runtime::install` logs a refused seed and carries on, because a
     // sandbox that refuses to boot is one whose `/b/dev` page — the only thing
@@ -57,6 +64,19 @@ pub struct StatusResponse {
     /// carried no sandbox block. What an agent reads to know which guide
     /// `dev_read_reference.site_markdown` will be.
     pub template: Option<String>,
+}
+
+/// How much a sandbox keeps. A write that goes past one of these is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StatusLimits {
+    /// Most files.
+    pub files: u32,
+    /// Most bytes in one file.
+    pub file_bytes: u64,
+    /// Most bytes in the site's files together, or null where only what the
+    /// sandbox stores in all is limited.
+    pub site_bytes: Option<u64>,
 }
 
 /// What the sandbox's two content stores, its workspace and its ledger hold.
@@ -206,7 +226,7 @@ pub struct ActivationResponse {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FileListQuery {
     /// List only files whose workspace path starts with this prefix, e.g.
-    /// `site/` or `blocks/hello/`. Omit to list the whole workspace.
+    /// `site/`. Omit to list the whole workspace.
     pub prefix: Option<String>,
 }
 
@@ -274,7 +294,8 @@ pub struct FileReadResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(transform = require_expected_sha256)]
 pub struct FileWriteRequest {
-    /// Workspace-relative path under `site/` or `blocks/<name>/`.
+    /// Workspace-relative path under `site/`, or under `blocks/<name>/` where
+    /// the sandbox offers backend blocks.
     pub path: String,
     /// The file's content, in `encoding`.
     pub content: String,
@@ -366,8 +387,9 @@ pub struct FileWriteResponse {
 /// Request of `POST /b/dev/api/files/write-batch`.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FileWriteBatchRequest {
-    /// The files to write, 1 to 64, all under `site/` or all under one
-    /// `blocks/<name>/`. Each entry is exactly a `dev_write_file` request.
+    /// The files to write, 1 to 64, all under `site/`, or all under one
+    /// `blocks/<name>/` where the sandbox offers backend blocks. Each entry is
+    /// exactly a `dev_write_file` request.
     #[schemars(length(min = 1, max = MAX_BATCH_FILES))]
     pub files: Vec<FileWriteRequest>,
 }
@@ -570,12 +592,14 @@ pub struct CreateBlockResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReferenceResponse {
-    /// The `WAFER_GUEST_VERSION` of the guest SDK crate this reference
-    /// documents and every scaffolded block depends on.
+    /// The `WAFER_GUEST_VERSION` of the guest SDK crate that every backend
+    /// block depends on.
     pub wafer_guest_version: u32,
-    /// The backend-block (Rust) authoring guide, as Markdown: the API, the
-    /// host services, the namespace rules, the limits, the diagnostic codes,
-    /// and both templates in full.
+    /// The guide for what this sandbox offers, as Markdown. Where backend
+    /// blocks are offered, how to write one in Rust: the API, the host
+    /// services, the namespace rules, the limits, the diagnostic codes, and
+    /// both templates in full. Where only a site's pages are: which files are
+    /// kept, how much of them, and what a page may load.
     pub markdown: String,
     /// The template this sandbox was seeded from (`dev_status.template`), or
     /// null when the seed carried no sandbox block.
@@ -584,10 +608,10 @@ pub struct ReferenceResponse {
     /// workspace page suggests it. Empty when the template suggests none or
     /// the sandbox carries no seed.
     pub suggested_prompt: String,
-    /// This sandbox's site-authoring guide, as Markdown: the CSS framework
-    /// it ships, the page skeleton, the storefront element, the catalog API,
-    /// what a write refuses. Read it before writing under `site/`. Null when
-    /// the seed carried none.
+    /// The guide of the site this sandbox started with, as Markdown: the CSS
+    /// framework it ships, the page skeleton, what a write refuses, and,
+    /// where there is a shop, the storefront element and the catalog API.
+    /// Read it before writing under `site/`. Null when the seed carried none.
     pub site_markdown: Option<String>,
 }
 
@@ -627,7 +651,8 @@ pub struct WarmupCrate {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExportFile {
-    /// Path inside the archive (`sw.js`, `seed/site/index.html`).
+    /// Path inside the archive (`sw.js` and `seed/site/index.html` in a bundle
+    /// that runs, `index.html` in a download of a site's pages).
     pub path: String,
     /// The entry's uncompressed size in bytes: what it unpacks to. The
     /// archive DEFLATEs an entry when that makes it smaller and stores it
@@ -652,14 +677,17 @@ pub struct ExportManifest {
     /// directory record naming it.
     pub total_bytes: u64,
     /// How many of `files` are the runtime shell (the service worker, the
-    /// wasm, the loader — everything that makes the folder runnable).
+    /// wasm, the loader — everything that makes the folder runnable). Zero in
+    /// a download of a site's pages.
     pub shell_files: u32,
-    /// How many are the site's own files, under `seed/site/`.
+    /// How many are the site's own files: under `seed/site/` in a bundle that
+    /// runs, at their own paths in a download of a site's pages.
     pub site_files: u32,
     /// How many compiled blocks the export carries. Each contributes its
     /// `.wasm` plus its whole source tree.
     pub blocks: u32,
     /// Rows the data snapshot carries, per table — products, offers,
-    /// settings and accounts (`seed/data.json`).
+    /// settings and accounts (`seed/data.json`). Empty in a download of a
+    /// site's pages, which has no data snapshot.
     pub tables: std::collections::BTreeMap<String, usize>,
 }

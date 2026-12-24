@@ -978,6 +978,9 @@ jobs:
       # by path — the streaming decision, the SSRF gate and the OpenAI wire
       # codec all live there now, so a change confined to core is a change to
       # this crate's behaviour with no file of its own touched.
+      # `crates/impresspress-bundle/assets/sw.js.tmpl` joins it because the
+      # `browser-devtools` step below evaluates the line of it that says
+      # whether the worker isolates the files it leaves to the static host.
       - name: Check for impresspress-browser changes
         id: browser-changes
         # Pull requests only: the diff below reads
@@ -987,7 +990,7 @@ jobs:
         # unconditional behaviour the merge gate has always had.
         if: inputs.pull-request
         run: |
-          CHANGED=$(git diff --name-only ${{ github.event.pull_request.base.sha }}..HEAD -- crates/impresspress-browser/ crates/impresspress-core/ crates/impresspress-web/ crates/impresspress-bundle/assets/vendor/ Cargo.toml Cargo.lock scripts/check-cargo-lock.sh scripts/wasm-pack-locked.sh scripts/wasm-tests-finished.sh)
+          CHANGED=$(git diff --name-only ${{ github.event.pull_request.base.sha }}..HEAD -- crates/impresspress-browser/ crates/impresspress-core/ crates/impresspress-web/ crates/impresspress-bundle/assets/vendor/ crates/impresspress-bundle/assets/sw.js.tmpl Cargo.toml Cargo.lock scripts/check-cargo-lock.sh scripts/wasm-pack-locked.sh scripts/wasm-tests-finished.sh)
           if [ -z "$CHANGED" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
@@ -1075,6 +1078,16 @@ jobs:
         env:
           NODE_OPTIONS: --import ../impresspress-browser/js/test/node-hooks.mjs
         run: scripts/wasm-tests-finished.sh scripts/wasm-pack-locked.sh crates/impresspress-web test --node . --features browser-site-runtime
+
+      # And with the workspace compiled in: what the bundle offers there comes
+      # from the worker's options and decides the headers of every answer. The
+      # worker, the runtime and the workspace page isolate together or not at
+      # all, for each offer, and this is the one build that has all of them.
+      - name: Run impresspress-web wasm tests, browser-devtools (Node)
+        if: steps.browser-changes.outputs.skip != 'true'
+        env:
+          NODE_OPTIONS: --import ../impresspress-browser/js/test/node-hooks.mjs
+        run: scripts/wasm-tests-finished.sh scripts/wasm-pack-locked.sh crates/impresspress-web test --node . --features browser-devtools
 
   # E2E is split into a single build stage plus two independent test stages so
   # the browser-WASM smoke tests (port 8080) and the native-server visual
