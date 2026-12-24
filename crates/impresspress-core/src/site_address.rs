@@ -4,7 +4,8 @@
 //! This module is the only reader of that setting. Everything that depends on
 //! it asks here: what a link followed from outside the site starts with
 //! ([`link_origin`]), whether the site's cookies are `Secure`
-//! ([`cookies_are_secure`]), and who issues its tokens
+//! ([`cookies_are_secure`]), which pages are its own
+//! ([`is_page_of_this_site`]), and who issues its tokens
 //! ([`crate::crypto::expected_issuer`]).
 //!
 //! | Address setting | Visitor | Cookies | Links |
@@ -339,6 +340,22 @@ fn page_of(msg: &Message) -> Option<url::Url> {
         .map(|name| msg.header(name))
         .find(|page| !page.is_empty())?;
     url::Url::parse(page).ok()
+}
+
+/// Whether `page`, an `Origin` or a `Referer`, is at this site's address: the
+/// scheme, the host and the port are the same. [`crate::csrf::request_origin`]
+/// asks where `Host` does not say so, which a proxy may have replaced.
+///
+/// Only an address that holds for everybody counts. One on loopback names
+/// whatever runs there on the visitor's machine.
+pub async fn is_page_of_this_site(ctx: &dyn Context, page: &str) -> Result<bool, WaferError> {
+    let Ok(page) = url::Url::parse(page) else {
+        return Ok(false);
+    };
+    let address = configured(ctx).await?;
+    Ok(address
+        .for_everybody()
+        .is_some_and(|address| address.as_str() == origin_of(&page)))
 }
 
 /// What to tell somebody whose browser would not keep the session it asks for:

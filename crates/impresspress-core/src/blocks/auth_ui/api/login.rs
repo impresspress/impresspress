@@ -1031,6 +1031,15 @@ mod tests {
                 "http://0.0.0.0:8090",
                 "Open https://app.example to sign in.",
             ),
+            // Behind a proxy that puts its own address in `Host`.
+            (
+                None,
+                "127.0.0.1:8090",
+                "http://nas.lan",
+                "Signing in over http needs this site's address. Set \
+                 WAFER_RUN_SHARED__FRONTEND_URL to it in the server's environment and start it \
+                 again, or open the site over https.",
+            ),
         ] {
             let mut site = site_with_a_member().await;
             if let Some(address) = address {

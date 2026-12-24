@@ -47,6 +47,8 @@ that they are elsewhere.
   server's own machine it works whatever the address is. With an https address
   that takes `http://localhost:<port>`, not `http://0.0.0.0:<port>`, and a
   Safari of version 27 or later.
+- **A page at the site's address** is the site's own, whatever a proxy puts in
+  `Host`: people sign in, save and sign out there, over plain http as well.
 - **An address** is `https://` with any host, or `http://` with one that is only
   reached in a home or office network: a private IP address, a name without a
   dot, or one that ends in `.local`, `.lan`, `.home`, `.corp`, `.internal`,
@@ -120,7 +122,8 @@ says where the site is, and what needs it says when it is missing.
   with.
 - In Rust, `site_address::link_origin`, `site_address::cookies_are_secure` and
   `site_address::is_on_https` answer for a request, and
-  `config_vars::ENVIRONMENT_KEY` is gone.
+  `config_vars::ENVIRONMENT_KEY` is gone. `csrf::request_origin` takes the
+  context as well and returns a `Result`.
   `verify_access_token` compares every issuer it is given, an empty one too.
 
 ### Cloudflare: an update goes through with API keys and shared files

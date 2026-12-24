@@ -534,3 +534,71 @@ async fn an_address_from_the_environment_replaces_one_that_serves_nobody() {
         }
     }
 }
+
+/// The headers a browser sends with a `fetch` POST of JSON from a page on
+/// plain http, with `session` as its cookie.
+fn from_page<'a>(page: &'a str, session: &'a str) -> [(&'a str, &'a str); 3] {
+    [
+        ("origin", page),
+        ("cookie", session),
+        ("content-type", "application/json"),
+    ]
+}
+
+/// A proxy in front of the site may put a name of its own in `Host`. On plain
+/// http a browser then says only which page a request comes from, and a page
+/// at the site's address is the site's own: somebody signs in there, saves
+/// something and signs out, and a page of another site does none of it. Until
+/// the address is set, signing in says to set it.
+#[tokio::test]
+async fn behind_a_proxy_the_page_at_the_sites_address_is_its_own() {
+    const ADDRESS: &str = "http://nas.lan";
+    const ANOTHER_SITE: &str = "http://evil.example";
+    const LOGIN: &str = "/b/auth/api/login";
+    const ROLES: &str = "/b/admin/api/iam/roles";
+    const LOGOUT: &str = "/b/auth/api/logout";
+    /// What the proxy puts in `Host`: its own address, or the name it knows
+    /// the server by.
+    const PROXIED_AS: [&str; 2] = ["127.0.0.1:8090", "app:8090"];
+    let credentials = admin_credentials();
+    let signed_out = from_page(ADDRESS, "");
+
+    let site = start().await;
+    for host in PROXIED_AS {
+        let refused = post_to(host, &site, LOGIN, &signed_out, &credentials).await;
+        assert_eq!(refused.status, 400, "{host}: {}", refused.body);
+        assert_eq!(
+            refused.json()["message"],
+            "Signing in over http needs this site's address. Set WAFER_RUN_SHARED__FRONTEND_URL \
+             to it in the server's environment and start it again, or open the site over https.",
+            "{host}"
+        );
+    }
+
+    let site = restart(site, &[(FRONTEND_URL_KEY, ADDRESS)]).await;
+    for host in PROXIED_AS {
+        let elsewhere = from_page(ANOTHER_SITE, "");
+        let refused = post_to(host, &site, LOGIN, &elsewhere, &credentials).await;
+        refused.assert_origin_refusal();
+        let answer = post_to(host, &site, LOGIN, &signed_out, &credentials).await;
+        assert_eq!(answer.status, 200, "{host}: {}", answer.body);
+        let cookie = answer.session_cookie().expect("a session cookie");
+        assert!(!cookie.contains("Secure"), "{host}: {cookie}");
+        let session = cookie.split(';').next().expect("the cookie's value");
+
+        let signed_in = from_page(ADDRESS, session);
+        let elsewhere = from_page(ANOTHER_SITE, session);
+        let role = serde_json::json!({ "name": format!("editor at {host}") }).to_string();
+        let refused = post_to(host, &site, ROLES, &elsewhere, &role).await;
+        refused.assert_origin_refusal();
+        let saved = post_to(host, &site, ROLES, &signed_in, &role).await;
+        assert_eq!(saved.status, 200, "{host}: {}", saved.body);
+
+        let refused = post_to(host, &site, LOGOUT, &elsewhere, "").await;
+        refused.assert_origin_refusal();
+        let answer = post_to(host, &site, LOGOUT, &signed_in, "").await;
+        assert_eq!(answer.status, 303, "{host}: {}", answer.body);
+        let after = post_to(host, &site, ROLES, &signed_in, &role).await;
+        assert_eq!(after.status, 401, "{host}: {}", after.body);
+    }
+}
