@@ -254,10 +254,20 @@ fn over_limit_response() -> Result<Response> {
 /// Apply transport-neutral [`HttpResponseParts`] to the Worker types. Headers
 /// are appended in application order (`headers` may legitimately repeat a name,
 /// e.g. `Set-Cookie`).
+///
+/// Empty parts are a response without a body, not one with a body of no
+/// bytes. Under 204, 205 and 304 the Fetch standard allows no body of any
+/// length: workerd warns about one of no bytes, and Node refuses to build the
+/// response.
 fn parts_to_response(parts: HttpResponseParts) -> Result<Response> {
-    Ok(Response::from_bytes(parts.body)?
+    let response = ResponseBuilder::new()
         .with_status(parts.status)
-        .with_headers(headers_from(&parts.headers)?))
+        .with_headers(headers_from(&parts.headers)?);
+    Ok(if parts.body.is_empty() {
+        response.empty()
+    } else {
+        response.fixed(parts.body)
+    })
 }
 
 /// Request-conversion tests: the transport body cap and the path pass-through.
@@ -380,6 +390,7 @@ mod response_tests {
     };
     use wafer_run::{ErrorCode as WaferErrorCode, OutputStream, WaferError};
     use wasm_bindgen_test::wasm_bindgen_test;
+    use worker::worker_sys::web_sys;
 
     use super::output_to_response;
 
@@ -459,6 +470,53 @@ mod response_tests {
 
             assert_eq!(resp.status_code(), 500, "for a status of {status}");
         }
+    }
+
+    /// A status that allows no body is handed to the platform with that
+    /// status, the response's headers and no body, whatever the block sent
+    /// with it. Node refuses to build a `Response` from such a status and a
+    /// body, an empty one included.
+    #[wasm_bindgen_test]
+    async fn a_status_without_a_body_is_answered_without_one() {
+        for status in [204, 205, 304] {
+            for body in [&b""[..], b"not sent"] {
+                let stream = OutputStream::respond_with_meta(
+                    body.to_vec(),
+                    vec![
+                        MetaEntry {
+                            key: "resp.status".to_string(),
+                            value: status.to_string(),
+                        },
+                        MetaEntry {
+                            key: "resp.header.X-Note".to_string(),
+                            value: "kept".to_string(),
+                        },
+                    ],
+                );
+
+                let resp = output_to_response(stream).await.expect("build response");
+                let resp = web_sys::Response::from(resp);
+
+                assert_eq!(resp.status(), status);
+                assert!(resp.body().is_none(), "a {status} has no body");
+                assert_eq!(
+                    resp.headers().get("x-note").expect("headers").as_deref(),
+                    Some("kept")
+                );
+            }
+        }
+    }
+
+    /// An answer with nothing in it has no body either, whatever its status.
+    #[wasm_bindgen_test]
+    async fn an_empty_answer_has_no_body() {
+        let resp = output_to_response(OutputStream::respond(Vec::new()))
+            .await
+            .expect("build response");
+        let resp = web_sys::Response::from(resp);
+
+        assert_eq!(resp.status(), 200);
+        assert!(resp.body().is_none());
     }
 
     /// A streamed body is aborted, not ended, when it fails part-way: by

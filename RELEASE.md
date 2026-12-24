@@ -635,7 +635,26 @@ Each of these ends with an error now.
 **What to do.** Set the limit such a request needs, as a stored variable
 (`POST /b/admin/api/settings`) or in the request config the site's Worker
 passes to `impresspress_cloudflare::run_with_config`. A Worker var that is not
-passed on there is not read. Every value is a whole number from 1 up.
+passed on there is not read. Every value is a whole number from 1 up. A
+buffered request whose answer takes longer than 40 s to begin needs
+`WAFER_RUN__NETWORK__READ_TIMEOUT_SECS` raised as well as
+`WAFER_RUN__NETWORK__REQUEST_TIMEOUT_SECS`.
+
+### Browser: a request that fails is answered, and the site goes on
+
+**What changes.** A site that runs in the browser answers a request it cannot
+read with a 400, for example the upload of a folder, or of a file that was
+deleted after it was picked. A request whose response it cannot build gets a
+500. Both answers are one line of plain text, and the browser's console has the
+cause. Every other request is served as before, in every open tab: the page
+"The app's runtime stopped" is left for a site that can answer nothing any
+more.
+
+To a block that lists stored files with a cursor the store never handed out,
+the browser's storage answers `InvalidArgument`, as the local storage of a
+native server does.
+
+**Who has to act.** Nobody.
 
 ### Cloudflare: `/health` says whether D1 failed the last attempt (`backend`); wafer-run #483
 

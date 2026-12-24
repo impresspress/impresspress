@@ -893,7 +893,7 @@ mod tests {
 /// every write, so the 64 MiB quota never bit in the browser.
 #[cfg(all(test, target_arch = "wasm32"))]
 mod listing {
-    use wafer_core::interfaces::storage::service::{ListOptions, StorageService};
+    use wafer_core::interfaces::storage::service::{ListOptions, StorageError, StorageService};
     use wasm_bindgen::prelude::wasm_bindgen;
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -1019,6 +1019,29 @@ export function installMemoryOpfsWithDirs() {
         assert_eq!(page.objects.len(), 1);
         assert_eq!(page.objects[0].key, "bb/two");
         assert_eq!(page.objects[0].size, 1234);
+    }
+
+    /// A cursor this store never handed out is the caller's mistake, as in
+    /// `wafer-block-local-storage`, and not a failure of the store.
+    #[wasm_bindgen_test]
+    async fn a_cursor_the_store_never_handed_out_is_an_invalid_argument() {
+        install_memory_opfs_with_dirs();
+
+        let refused = BrowserStorageService
+            .list(
+                "blobs",
+                &ListOptions {
+                    cursor: Some("!!".to_string()),
+                    ..ListOptions::default()
+                },
+            )
+            .await
+            .expect_err("not a cursor");
+
+        assert!(
+            matches!(refused, StorageError::InvalidArgument(_)),
+            "{refused:?}"
+        );
     }
 }
 
