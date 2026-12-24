@@ -13,8 +13,9 @@
 //   a `register()` that cannot take a module            A_NEWER_BROWSER
 //   a storage call this window refuses                  ANOTHER_WINDOW
 //
-// A storage call that fails for any other reason is not the page's to judge:
-// it goes on to the worker, and to the recovery when the worker fails too.
+// A storage call that fails for any other reason, or never answers, is not the
+// page's to judge: it goes on to the worker, and to the recovery when the
+// worker fails too.
 //
 // (A page that is not secure is asked about before all of these; its test is
 // the first one in `loader_recovery.test.mjs`.)
@@ -37,6 +38,7 @@ const LACKING = [
   { what: 'a browser with no service workers', browser: { serviceWorkers: false }, reads: ANOTHER_BROWSER },
   { what: 'a browser with no navigator.storage', browser: { directory: 'no storage' }, reads: A_NEWER_BROWSER },
   { what: 'a browser without getDirectory()', browser: { directory: 'missing' }, reads: A_NEWER_BROWSER },
+  { what: 'a browser without FileSystemFileHandle', browser: { writable: 'no handle' }, reads: A_NEWER_BROWSER },
   { what: 'a browser without createWritable()', browser: { writable: false }, reads: A_NEWER_BROWSER },
   { what: 'a browser whose service workers cannot be modules', browser: { moduleWorkers: false }, reads: A_NEWER_BROWSER },
   { what: 'a window that stores nothing', browser: { directory: 'refuses' }, reads: ANOTHER_WINDOW }
@@ -115,15 +117,19 @@ test('a browser that has everything registers the worker', async () => {
 });
 
 // A disk can fail under any window, and a private window of Safari gives the
-// same error. Neither is a refusal, and the page does not call it one.
-test('a storage call that fails goes on to the worker', async () => {
-  const shell = loadShell({ directory: 'fails' });
-  await shell.booted;
+// same error. Neither is a refusal, and the page does not call it one. Nor does
+// it wait for an answer that never comes: only once the worker is registered
+// can the page say that this takes long, and offer something to do about it.
+for (const [what, directory] of [['fails', 'fails'], ['never answers', 'hangs']]) {
+  test(`a storage call that ${what} goes on to the worker`, async () => {
+    const shell = loadShell({ directory });
+    await shell.booted;
 
-  assert.deepEqual(shell.registerCalls, ['/sw.js']);
-  assert.deepEqual(shell.statusLines, ['Registering Service Worker...', 'Loading Kiln & Co...']);
-  assert.deepEqual(shell.warnings, [], 'the worker says what failed');
-});
+    assert.deepEqual(shell.registerCalls, ['/sw.js']);
+    assert.deepEqual(shell.statusLines, ['Registering Service Worker...', 'Loading Kiln & Co...']);
+    assert.deepEqual(shell.warnings, [], 'the worker says what failed');
+  });
+}
 
 // The worker meets the same error and reports it with the stage `open`. What
 // follows is what the app has for that: one restart, then the choice.

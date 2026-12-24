@@ -1411,6 +1411,10 @@ function runsModuleWorkers() {
     return read;
 }
 
+// How long `whatIsMissing` waits to hear whether this window may store
+// anything. A browser that is well answers within milliseconds.
+const STORAGE_ANSWER_MS = 3_000;
+
 // What this browser lacks, or this window refuses, that the app needs: the
 // sentence `#status` shows, or `null`. `boot` asks before it registers,
 // recovers or erases anything, so somebody who comes back in a window that
@@ -1455,9 +1459,14 @@ async function whatIsMissing() {
     // A SecurityError is a refusal: a private window of Firefox, or a person
     // who has switched off what sites may store. Any other error may be a
     // fault, such as a failing disk's, so the page goes on: the worker meets
-    // it too and reports it, and the recovery ends on the buttons for it.
+    // it too and reports it, and the recovery ends on the buttons for it. It
+    // goes on as well when no answer comes within STORAGE_ANSWER_MS: only with
+    // a worker to ask can it say that the app takes long (`renderWaitingUI`).
     try {
-        await navigator.storage.getDirectory();
+        await Promise.race([
+            navigator.storage.getDirectory(),
+            new Promise((goOn) => setTimeout(goOn, STORAGE_ANSWER_MS)),
+        ]);
     } catch (e) {
         if (e?.name === 'SecurityError') {
             console.warn('[__APP_NAME__] this window refuses the storage the app needs:', e);

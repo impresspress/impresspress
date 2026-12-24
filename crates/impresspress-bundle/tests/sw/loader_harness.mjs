@@ -72,7 +72,8 @@ function timerDelays(rendered) {
     control: value('CONTROL_WAIT_MS'),
     runtimeAnswer: value('RUNTIME_ANSWER_MS'),
     deadline: value('BOOT_PROBE_TIMEOUT_MS'),
-    retry: value('PROBE_RETRY_MS')
+    retry: value('PROBE_RETRY_MS'),
+    storageAnswer: value('STORAGE_ANSWER_MS')
   };
   if (new Set(Object.values(delays)).size !== Object.keys(delays).length) {
     throw new Error(`two of the loader's timer constants share a value: ${JSON.stringify(delays)}`);
@@ -254,11 +255,14 @@ function element() {
 ///                 `'resolves'`; `'refuses'`, as in a private window of
 ///                 Firefox or where site data is blocked; `'fails'`, as on a
 ///                 disk that fails and in a private window of Safari;
-///                 `'missing'`, a browser without the call (Firefox before
-///                 111), and `'no storage'`, one without `navigator.storage`
-///                 (Safari before 15.2)
+///                 `'hangs'`, never answering, and the wait for it runs out
+///                 at once; `'missing'`, a browser without the call; and
+///                 `'no storage'`, one without `navigator.storage`
 /// - `writable`  — whether a file can be written (`createWritable` on
-///                 `FileSystemFileHandle`); `false` is Safari before 26
+///                 `FileSystemFileHandle`); `false` is Safari before 26, and
+///                 `'no handle'` a browser without `FileSystemFileHandle`
+///                 (Safari before 15.2 has none of the three; here each is
+///                 missing alone, so a test sees which one was asked for)
 export function loadShell({
   session = {},
   stop,
@@ -572,13 +576,13 @@ export function loadShell({
       'UnknownError'
     ]
   };
-  const hasDirectory = directory === 'resolves' || directory in directoryErrors;
   const storageManager = {
     estimate: async () => ({ usage: 0, quota: 1 }),
-    ...(hasDirectory && {
+    ...(directory !== 'missing' && {
       getDirectory: async () => {
         storageAsked.push(registered);
         if (directory in directoryErrors) throw new DOMException(...directoryErrors[directory]);
+        if (directory === 'hangs') await new Promise(() => {});
         return {
           entries: async function* () {
             for (const name of [...opfs]) yield [name, {}];
@@ -600,7 +604,7 @@ export function loadShell({
     ...(directory !== 'no storage' && { storage: storageManager })
   };
   class FileHandle {}
-  if (writable) FileHandle.prototype.createWritable = async () => {};
+  if (writable === true) FileHandle.prototype.createWritable = async () => {};
   // The Web Locks this tab holds now, by name.
   const held = new Set();
   if (locks) {
@@ -667,6 +671,7 @@ export function loadShell({
     if (ms === 0) now = true;
     else if (ms === DELAYS.control) now = !claims || stalls || installs === 'late';
     else if (ms === DELAYS.runtimeAnswer) now = !answersRuntime;
+    else if (ms === DELAYS.storageAnswer) now = directory === 'hangs';
     else if (ms === DELAYS.deadline) now = probeTimesOut(probes.length);
     else throw new Error(`loader.js set a timer this harness does not know: ${ms} ms`);
     if (now) return (fn(), 0);
@@ -719,7 +724,7 @@ export function loadShell({
     clearTimeoutStub,
     DateStub,
     consoleStub,
-    hasDirectory ? FileHandle : undefined
+    writable === 'no handle' ? undefined : FileHandle
   );
 
   return {
