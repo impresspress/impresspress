@@ -30,11 +30,11 @@ as before, in statements that D1 takes.
 **Who has to act.** Nobody. A database that already ran them, on any target,
 keeps them as they are and runs neither again.
 
-**Rollback.** An earlier build refuses a database in which this version ran one
-of the two ("was applied with content hash …"): a native server does not start,
-a Cloudflare deploy through `impresspress deploy` stops, a browser bundle stops
-without erasing. `wrangler rollback`, or promoting an older version, serves,
-because the request path never plans migrations.
+**Rollback.** An earlier build refuses a database in which this version ran or
+adopted one of the two ("was applied with content hash …"): a native server does
+not start, a Cloudflare deploy through `impresspress deploy` stops, a browser
+bundle stops without erasing. `wrangler rollback`, or promoting an older
+version, serves, because the request path never plans migrations.
 
 ### Native: a server that cannot open its port ends with the reason; wafer-run #507
 
