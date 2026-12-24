@@ -172,10 +172,6 @@ pub const AUTH_TAGLINE_KEY: &str = "WAFER_RUN_SHARED__AUTH_TAGLINE";
 /// Shared config key: the browser tab icon.
 pub const FAVICON_URL_KEY: &str = "WAFER_RUN_SHARED__FAVICON_URL";
 
-/// Shared config key: the runtime environment, `development` or
-/// `production`.
-pub const ENVIRONMENT_KEY: &str = "WAFER_RUN_SHARED__ENVIRONMENT";
-
 /// Shared config key: whether this project has a dispatcher service binding.
 pub const HAS_DISPATCHER_BINDING_KEY: &str = "WAFER_RUN_SHARED__HAS_DISPATCHER_BINDING";
 
@@ -333,13 +329,6 @@ pub fn shared_config_vars() -> Vec<ConfigVar> {
         )
         .name("User products")
         .input_type(InputType::Toggle),
-        ConfigVar::new(
-            ENVIRONMENT_KEY,
-            "Runtime environment (development/production)",
-            "development",
-        )
-        .name("Environment")
-        .input_type(InputType::Text),
         ConfigVar::new(
             HAS_DISPATCHER_BINDING_KEY,
             "Whether this project has a dispatcher service binding",
@@ -1152,6 +1141,16 @@ mod shared_vars_tests {
             !super::is_declared_key(RETIRED),
             "{RETIRED} must not be declared by any block"
         );
+    }
+
+    /// `WAFER_RUN_SHARED__ENVIRONMENT` said whether a site is served over
+    /// https. The site's address says that ([`crate::site_address`]), so
+    /// nothing may declare a second setting for it.
+    #[test]
+    fn the_environment_setting_is_declared_nowhere() {
+        const RETIRED: &str = "WAFER_RUN_SHARED__ENVIRONMENT";
+        assert!(shared_config_vars().iter().all(|v| v.key != RETIRED));
+        assert!(!super::is_declared_key(RETIRED));
     }
 }
 

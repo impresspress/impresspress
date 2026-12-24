@@ -151,12 +151,10 @@ Further admins are granted in the admin UI (`/b/admin`), which records them
 in `impresspress__admin__user_roles`; editing the database by hand is not a
 supported way to change a role.
 
-`WAFER_RUN_SHARED__ENVIRONMENT`, `FRONTEND_URL` and `APP_NAME` edits made in
-the admin UI do not reach the Worker yet: on Workers a shared variable's D1
-row belongs to no block's config (`impresspress-core`'s
-`config_source/database.rs`). The demo runs on their defaults (`development`:
-discovery documents carry `Access-Control-Allow-Origin: *`, cookies are not
-`Secure`).
+Enter the address people open the demo at as "Site address"
+(`WAFER_RUN_SHARED__FRONTEND_URL`) in the admin UI (`/b/admin/variables`):
+`start_checkout` sends buyers back to it after a payment, and links in mails
+start with it. Everyone signs in once more after that.
 
 Stripe keys are entered afterwards in the admin UI (`/b/admin/variables`).
 Without a Stripe key the `start_checkout` tool returns an error result rather
