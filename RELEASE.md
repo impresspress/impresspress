@@ -27,6 +27,9 @@ what it did happens on every native boot.
 the request that created the thing had JSON; every other one had a text with
 JSON in it, `"{\"a\":1}"` for `{"a":1}`.
 
+A `metadata` has at most 64 lists and objects in one another. A request with a
+deeper one gets a 400 that says so.
+
 `/openapi.json`, and with it the types of the SDK, now describe every answer
 with a context or an entry, and say that a setting's `value`
 (`GET /b/admin/api/settings`) is a string, which it is in every answer.
@@ -46,7 +49,7 @@ nor on the database.
   on, but one that is already stored comes back as the JSON in it.
 
 A `metadata` that is already stored and was only `true` or `false` comes back as
-`1` or `0`, except on PostgreSQL.
+`1` or `0`, except on PostgreSQL, and one that is deeper than 64 as a text.
 
 ### Browser: a stored file holds the bytes it was given
 

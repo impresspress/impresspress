@@ -4567,7 +4567,10 @@ export interface paths {
                             records: {
                                 /** @description The fields of a context or of an entry. */
                                 data: {
-                                    /** @description The JSON that was sent, or `{}`. */
+                                    /**
+                                     * @description The JSON that was sent, or `{}`. What an earlier version stored is the
+                                     *     JSON that its text stands for, or that text.
+                                     */
                                     metadata: unknown;
                                 } & {
                                     [key: string]: unknown;
@@ -4593,7 +4596,11 @@ export interface paths {
             requestBody: {
                 content: {
                     "application/json": {
-                        /** @description Any JSON. `null` counts as not given, and stores `{}`. */
+                        /**
+                         * @description Any JSON, with at most 64 lists and objects in one another. `null`
+                         *     counts as not given, and stores `{}`.
+                         * @default null
+                         */
                         metadata?: unknown;
                         /** @description Parent context ID for sub-tasks/threads. */
                         parent_id?: string | null;
@@ -4618,7 +4625,10 @@ export interface paths {
                         "application/json": {
                             /** @description The fields of a context or of an entry. */
                             data: {
-                                /** @description The JSON that was sent, or `{}`. */
+                                /**
+                                 * @description The JSON that was sent, or `{}`. What an earlier version stored is the
+                                 *     JSON that its text stands for, or that text.
+                                 */
                                 metadata: unknown;
                             } & {
                                 [key: string]: unknown;
@@ -4663,7 +4673,10 @@ export interface paths {
                         "application/json": {
                             /** @description The fields of a context or of an entry. */
                             data: {
-                                /** @description The JSON that was sent, or `{}`. */
+                                /**
+                                 * @description The JSON that was sent, or `{}`. What an earlier version stored is the
+                                 *     JSON that its text stands for, or that text.
+                                 */
                                 metadata: unknown;
                             } & {
                                 [key: string]: unknown;
@@ -4692,7 +4705,11 @@ export interface paths {
             requestBody: {
                 content: {
                     "application/json": {
-                        /** @description Any JSON. `null` counts as not given, and changes nothing. */
+                        /**
+                         * @description Any JSON, with at most 64 lists and objects in one another. `null`
+                         *     counts as not given, and changes nothing.
+                         * @default null
+                         */
                         metadata?: unknown;
                         status?: string | null;
                         title?: string | null;
@@ -4709,7 +4726,10 @@ export interface paths {
                         "application/json": {
                             /** @description The fields of a context or of an entry. */
                             data: {
-                                /** @description The JSON that was sent, or `{}`. */
+                                /**
+                                 * @description The JSON that was sent, or `{}`. What an earlier version stored is the
+                                 *     JSON that its text stands for, or that text.
+                                 */
                                 metadata: unknown;
                             } & {
                                 [key: string]: unknown;
@@ -4760,7 +4780,10 @@ export interface paths {
                             records: {
                                 /** @description The fields of a context or of an entry. */
                                 data: {
-                                    /** @description The JSON that was sent, or `{}`. */
+                                    /**
+                                     * @description The JSON that was sent, or `{}`. What an earlier version stored is the
+                                     *     JSON that its text stands for, or that text.
+                                     */
                                     metadata: unknown;
                                 } & {
                                     [key: string]: unknown;
@@ -4802,7 +4825,11 @@ export interface paths {
                          * @enum {string}
                          */
                         kind?: "message" | "artifact" | "notification" | "status";
-                        /** @description Any JSON. `null` counts as not given, and stores `{}`. */
+                        /**
+                         * @description Any JSON, with at most 64 lists and objects in one another. `null`
+                         *     counts as not given, and stores `{}`.
+                         * @default null
+                         */
                         metadata?: unknown;
                         /**
                          * @description Who produced it. `agent` is accepted as an alias of `assistant` and
@@ -4826,7 +4853,10 @@ export interface paths {
                         "application/json": {
                             /** @description The fields of a context or of an entry. */
                             data: {
-                                /** @description The JSON that was sent, or `{}`. */
+                                /**
+                                 * @description The JSON that was sent, or `{}`. What an earlier version stored is the
+                                 *     JSON that its text stands for, or that text.
+                                 */
                                 metadata: unknown;
                             } & {
                                 [key: string]: unknown;
@@ -4871,7 +4901,10 @@ export interface paths {
                         "application/json": {
                             /** @description The fields of a context or of an entry. */
                             data: {
-                                /** @description The JSON that was sent, or `{}`. */
+                                /**
+                                 * @description The JSON that was sent, or `{}`. What an earlier version stored is the
+                                 *     JSON that its text stands for, or that text.
+                                 */
                                 metadata: unknown;
                             } & {
                                 [key: string]: unknown;

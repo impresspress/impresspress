@@ -378,7 +378,9 @@ pub(super) async fn handle_list_permissions(ctx: &dyn Context) -> OutputStream {
     .await
     {
         Ok(mut records) => {
-            // The column has the list as its JSON text.
+            // The column has the list as its JSON text. One that is no list of
+            // strings, which only a row written by hand can have, is answered
+            // as `[]`, or without what is no string.
             for record in &mut records {
                 let actions = record.string_list_field("actions");
                 record

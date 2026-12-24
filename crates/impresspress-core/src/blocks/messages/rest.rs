@@ -1030,6 +1030,66 @@ mod tests {
         assert_eq!([got, listed], ["hello", "hello"]);
     }
 
+    /// `depth` lists in one another.
+    fn nested(depth: usize) -> serde_json::Value {
+        (1..depth).fold(serde_json::json!([]), |inner, _| serde_json::json!([inner]))
+    }
+
+    /// 64 lists in one another are a `metadata`, and 65 are refused by each of
+    /// the three requests that take one.
+    #[tokio::test]
+    async fn a_metadata_deeper_than_the_limit_is_refused() {
+        let ctx = messages_ctx().await;
+        let (deepest, deeper) = (nested(64), nested(65));
+        let body = serde_json::json!({"type": "task", "metadata": deepest});
+        let created = create_as(&ctx, "user-a", body).await;
+        let [_, _, listed, _] = context_metadata(&ctx, &created).await;
+        assert_eq!(listed, deepest);
+
+        let id = created["id"].as_str().expect("id");
+        let body = serde_json::json!({"type": "task", "metadata": deeper});
+        let (msg, input) = request("create", "/b/messages/api/contexts", "user-a", body);
+        let body = serde_json::json!({"content": "x", "metadata": deeper});
+        for (asked, answer) in [
+            ("create a context", dispatch(&ctx, msg, input).await),
+            (
+                "update it",
+                update_context_as(&ctx, "user-a", id, body.clone()).await,
+            ),
+            (
+                "add an entry",
+                add_entry_as(&ctx, "user-a", id, body.clone()).await,
+            ),
+        ] {
+            let (status, _, body) = http_parts(answer).await;
+            assert_eq!(status, 400, "{asked}: {body}");
+            assert!(body.contains("at most 64"), "{asked}: {body}");
+        }
+        let [_, _, listed, _] = context_metadata(&ctx, &created).await;
+        assert_eq!(listed, deepest, "the update changed nothing");
+    }
+
+    /// A row from before December 2026 can hold a deeper one. It reads as its
+    /// text, so that whoever reads the list can read all of it.
+    #[tokio::test]
+    async fn a_stored_metadata_deeper_than_the_limit_reads_as_its_text() {
+        let ctx = messages_ctx().await;
+        let created = create_as(&ctx, "user-a", serde_json::json!({"type": "task"})).await;
+        let id = created["id"].as_str().expect("id");
+        for depth in [65, 126, 1000] {
+            let text = "[".repeat(depth) + &"]".repeat(depth);
+            let data = std::collections::HashMap::from([(
+                "metadata".to_string(),
+                serde_json::json!(text),
+            )]);
+            wafer_core::clients::database::update(&ctx, service::CONTEXTS_TABLE, id, data)
+                .await
+                .expect("store it");
+            let [_, got, listed, _] = context_metadata(&ctx, &created).await;
+            assert_eq!([got, listed], [text.as_str(), text.as_str()]);
+        }
+    }
+
     /// The HTML answer is for the htmx swap, not for the encoding: the same
     /// form bytes without an `HX-Request` header — a curl or an SDK posting a
     /// form — still get the JSON record, and a JSON body still gets JSON.

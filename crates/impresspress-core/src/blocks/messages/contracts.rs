@@ -24,7 +24,7 @@
 //! The query and path parameters stay hand-written in `mod.rs` — see the
 //! comment there for why.
 
-use serde::{Deserialize, Serialize};
+use serde::{de::Error, Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use wafer_core::clients::database::{Record, RecordList};
 
@@ -109,7 +109,9 @@ pub struct CreateContextRequest {
     pub recipient_id: String,
     /// Parent context ID for sub-tasks/threads.
     pub parent_id: Option<String>,
-    /// Any JSON. `null` counts as not given, and stores `{}`.
+    /// Any JSON, with at most 64 lists and objects in one another. `null`
+    /// counts as not given, and stores `{}`.
+    #[serde(default, deserialize_with = "metadata_within_limit")]
     pub metadata: Option<Value>,
 }
 
@@ -121,7 +123,9 @@ pub struct CreateContextRequest {
 pub struct UpdateContextRequest {
     pub status: Option<String>,
     pub title: Option<String>,
-    /// Any JSON. `null` counts as not given, and changes nothing.
+    /// Any JSON, with at most 64 lists and objects in one another. `null`
+    /// counts as not given, and changes nothing.
+    #[serde(default, deserialize_with = "metadata_within_limit")]
     pub metadata: Option<Value>,
 }
 
@@ -149,7 +153,9 @@ pub struct AddEntryRequest {
     // (key missing) or `Some("text/plain")` (key missing, default applied).
     #[serde(default = "default_content_type")]
     pub content_type: Option<String>,
-    /// Any JSON. `null` counts as not given, and stores `{}`.
+    /// Any JSON, with at most 64 lists and objects in one another. `null`
+    /// counts as not given, and stores `{}`.
+    #[serde(default, deserialize_with = "metadata_within_limit")]
     pub metadata: Option<Value>,
 }
 
@@ -167,7 +173,8 @@ pub struct RecordView {
 /// The fields of a context or of an entry.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct RecordFields {
-    /// The JSON that was sent, or `{}`.
+    /// The JSON that was sent, or `{}`. What an earlier version stored is the
+    /// JSON that its text stands for, or that text.
     pub metadata: Value,
     // Every other column, as the row has it.
     #[serde(flatten)]
@@ -210,6 +217,38 @@ impl RecordListView {
     }
 }
 
+/// How many lists and objects a `metadata` may have in one another; the
+/// descriptions of the three requests that take one say the number. An answer
+/// holds it a few levels below its own top, and serde_json, with which the LLM
+/// block reads the answers, takes no more than 127 levels in all.
+const MAX_METADATA_DEPTH: usize = 64;
+
+/// How many lists and objects `value` has in one another.
+fn depth(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
+        Value::Object(fields) => 1 + fields.values().map(depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Reads the `metadata` of a request, and refuses one that is deeper than
+/// [`MAX_METADATA_DEPTH`].
+fn metadata_within_limit<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    let metadata = Option::<Value>::deserialize(deserializer)?;
+    if metadata
+        .as_ref()
+        .is_some_and(|value| depth(value) > MAX_METADATA_DEPTH)
+    {
+        return Err(D::Error::custom(format!(
+            "`metadata` can have at most {MAX_METADATA_DEPTH} lists and objects in one another"
+        )));
+    }
+    Ok(metadata)
+}
+
 /// What the `metadata` column stores for `metadata`: its JSON text, which
 /// [`metadata_from_text`] reads. The column is `TEXT`, so a value bound as it
 /// is would come back as another one: a string without its quotes, and on D1
@@ -223,8 +262,12 @@ fn metadata_from_text(stored: Value) -> Value {
     match stored {
         // A string from before December 2026 has no quotes in its row, so one
         // that is no JSON stands for itself. Nothing tells the others, nor a
-        // `true` stored as 1, from the JSON they look like.
-        Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        // `true` stored as 1, from the JSON they look like. A row from then can
+        // be deeper than the limit, too, and is answered as its text.
+        Value::String(text) => match serde_json::from_str(&text) {
+            Ok(metadata) if depth(&metadata) <= MAX_METADATA_DEPTH => metadata,
+            _ => Value::String(text),
+        },
         other => other,
     }
 }

@@ -86,7 +86,7 @@
                             "description": "The fields of a context or of an entry.",
                             "properties": {
                               "metadata": {
-                                "description": "The JSON that was sent, or `{}`."
+                                "description": "The JSON that was sent, or `{}`. What an earlier version stored is the\nJSON that its text stands for, or that text."
                               }
                             },
                             "required": [
@@ -143,7 +143,8 @@
                 "description": "`POST /b/messages/api/contexts` request body.",
                 "properties": {
                   "metadata": {
-                    "description": "Any JSON. `null` counts as not given, and stores `{}`."
+                    "default": null,
+                    "description": "Any JSON, with at most 64 lists and objects in one another. `null`\ncounts as not given, and stores `{}`."
                   },
                   "parent_id": {
                     "description": "Parent context ID for sub-tasks/threads.",
@@ -191,7 +192,7 @@
                       "description": "The fields of a context or of an entry.",
                       "properties": {
                         "metadata": {
-                          "description": "The JSON that was sent, or `{}`."
+                          "description": "The JSON that was sent, or `{}`. What an earlier version stored is the\nJSON that its text stands for, or that text."
                         }
                       },
                       "required": [
@@ -251,7 +252,7 @@
                       "description": "The fields of a context or of an entry.",
                       "properties": {
                         "metadata": {
-                          "description": "The JSON that was sent, or `{}`."
+                          "description": "The JSON that was sent, or `{}`. What an earlier version stored is the\nJSON that its text stands for, or that text."
                         }
                       },
                       "required": [
@@ -304,7 +305,8 @@
                 "description": "`PATCH /b/messages/api/contexts/{id}` request body. Every field is\noptional and only the ones present are applied.",
                 "properties": {
                   "metadata": {
-                    "description": "Any JSON. `null` counts as not given, and changes nothing."
+                    "default": null,
+                    "description": "Any JSON, with at most 64 lists and objects in one another. `null`\ncounts as not given, and changes nothing."
                   },
                   "status": {
                     "type": [
@@ -338,7 +340,7 @@
                       "description": "The fields of a context or of an entry.",
                       "properties": {
                         "metadata": {
-                          "description": "The JSON that was sent, or `{}`."
+                          "description": "The JSON that was sent, or `{}`. What an earlier version stored is the\nJSON that its text stands for, or that text."
                         }
                       },
                       "required": [
@@ -457,7 +459,7 @@
                             "description": "The fields of a context or of an entry.",
                             "properties": {
                               "metadata": {
-                                "description": "The JSON that was sent, or `{}`."
+                                "description": "The JSON that was sent, or `{}`. What an earlier version stored is the\nJSON that its text stands for, or that text."
                               }
                             },
                             "required": [
@@ -548,7 +550,8 @@
                     "type": "string"
                   },
                   "metadata": {
-                    "description": "Any JSON. `null` counts as not given, and stores `{}`."
+                    "default": null,
+                    "description": "Any JSON, with at most 64 lists and objects in one another. `null`\ncounts as not given, and stores `{}`."
                   },
                   "role": {
                     "default": "user",
@@ -584,7 +587,7 @@
                       "description": "The fields of a context or of an entry.",
                       "properties": {
                         "metadata": {
-                          "description": "The JSON that was sent, or `{}`."
+                          "description": "The JSON that was sent, or `{}`. What an earlier version stored is the\nJSON that its text stands for, or that text."
                         }
                       },
                       "required": [
@@ -644,7 +647,7 @@
                       "description": "The fields of a context or of an entry.",
                       "properties": {
                         "metadata": {
-                          "description": "The JSON that was sent, or `{}`."
+                          "description": "The JSON that was sent, or `{}`. What an earlier version stored is the\nJSON that its text stands for, or that text."
                         }
                       },
                       "required": [
