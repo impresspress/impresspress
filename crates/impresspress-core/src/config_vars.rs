@@ -153,6 +153,9 @@ pub const POST_LOGIN_REDIRECT_KEY: &str = "WAFER_RUN_SHARED__POST_LOGIN_REDIRECT
 /// [`crate::site_address`] reads it, and checks it.
 pub const FRONTEND_URL_KEY: &str = "WAFER_RUN_SHARED__FRONTEND_URL";
 
+/// What the settings call [`FRONTEND_URL_KEY`].
+pub const FRONTEND_URL_NAME: &str = "Site address";
+
 /// Shared config key: the brand accent colour; blank keeps the default.
 pub const PRIMARY_COLOR_KEY: &str = "WAFER_RUN_SHARED__PRIMARY_COLOR";
 
@@ -269,7 +272,7 @@ pub fn shared_config_vars() -> Vec<ConfigVar> {
              checkout and sign-in with a provider need it",
             "",
         )
-        .name("Site address")
+        .name(FRONTEND_URL_NAME)
         .input_type(InputType::Url),
         ConfigVar::new(
             LOGO_URL_KEY,

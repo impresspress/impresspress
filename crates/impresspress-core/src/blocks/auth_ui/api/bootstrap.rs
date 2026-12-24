@@ -506,6 +506,27 @@ mod tests {
         );
     }
 
+    /// A browser keeps no `Secure` cookie from `http://0.0.0.0` either, so on
+    /// an https site the holder is told where to redeem the token, which is
+    /// not spent.
+    #[tokio::test]
+    async fn at_an_https_site_a_token_waits_for_the_https_page() {
+        let ctx = site_on_disk().await;
+        ctx.seed_env_vars(&[(FRONTEND_URL_KEY, "https://app.example")])
+            .await;
+        let (raw, hash) = install_token(&ctx, "https-site").await;
+
+        let (status, body, cookie) = redeem_over_http(&ctx, "0.0.0.0:8090", &raw).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            body.contains("Open https://app.example to sign in."),
+            "{body}"
+        );
+        assert_eq!(cookie, "");
+        assert!(bootstrap_tokens::is_valid(&ctx, &hash).await.unwrap());
+        assert_eq!(roles_of(&ctx, "admin@example.com").await, None);
+    }
+
     /// A token makes the first administrator, so one that is still installed
     /// when the site has an administrator makes none.
     #[tokio::test]

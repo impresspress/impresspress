@@ -881,16 +881,21 @@ mod tests {
         left: usize,
     }
 
-    /// Post `body` to `path` of a site reached as `host`, and run what the
-    /// route left for after its answer.
-    async fn post_at(
+    /// What a browser sends from a page of the site.
+    const FROM_ITS_PAGE: (&str, &str) = ("sec-fetch-site", "same-origin");
+
+    /// Post `body` to `path` of a site with `headers`, and run what the route
+    /// left for after its answer.
+    async fn post_with(
         site: &TestContext,
-        host: &str,
+        headers: &[(&str, &str)],
         path: &str,
         body: &serde_json::Value,
     ) -> Posted {
         let mut msg = crate::test_support::json_post_msg(path);
-        msg.set_meta("http.header.host", host);
+        for (name, value) in headers {
+            msg.set_meta(format!("http.header.{name}"), *value);
+        }
         msg.set_meta(wafer_block::meta::META_REQ_CLIENT_IP, "203.0.113.7");
         let out = site.request_json(msg, body).await;
         let answer = wafer_block::http_codec::collect_http_response(out).await;
@@ -903,16 +908,26 @@ mod tests {
 
     /// Every mailed link starts with the site's address: the saved one,
     /// without the slash it was typed with, and with none saved the host a
-    /// visitor on the server's own machine used.
+    /// visitor on the server's own machine used, whichever port there the page
+    /// is on.
     #[tokio::test]
     async fn a_mailed_link_starts_with_the_sites_address() {
-        for (saved, host, address) in [
+        for (saved, headers, address) in [
             (
                 Some("https://app.example/"),
-                "app.example",
+                &[("host", "app.example")][..],
                 "https://app.example",
             ),
-            (None, "localhost:8090", "http://localhost:8090"),
+            (None, &[("host", "localhost:8090")], "http://localhost:8090"),
+            (
+                None,
+                &[
+                    ("host", "localhost:8090"),
+                    ("origin", "http://localhost:5173"),
+                    FROM_ITS_PAGE,
+                ],
+                "http://localhost:8090",
+            ),
         ] {
             let (mut site, mailgun) = site_with_mail().await;
             if let Some(saved) = saved {
@@ -928,7 +943,7 @@ mod tests {
                 (signup, "/b/auth/api/verify?token="),
             ] {
                 let already = mailgun.messages().len();
-                let posted = post_at(&site, host, path, &body).await;
+                let posted = post_with(&site, headers, path, &body).await;
                 assert!((200..300).contains(&posted.status), "{path}: {posted:?}");
                 let messages = mailgun.messages();
                 assert_eq!(messages.len(), already + 1, "{path}: one mail");
@@ -947,32 +962,43 @@ mod tests {
     }
 
     /// Without an address there is no link to mail, whatever `Host` the
-    /// request names. The routes say what to set, with one answer for an
-    /// address that has an account and one that has none, and nothing is
-    /// created, mailed or left to do.
+    /// request names. That holds for a visitor whose page is elsewhere while a
+    /// proxy puts the server's own machine in `Host`, too. The routes say what
+    /// to set, with one answer for an address that has an account and one that
+    /// has none, and nothing is created, mailed or left to do.
     #[tokio::test]
     async fn without_an_address_the_routes_that_mail_a_link_say_what_to_set() {
         let (site, mailgun) = site_with_mail().await;
 
-        for ((path, known), (_, unknown)) in mailing_routes(KNOWN)
-            .into_iter()
-            .zip(mailing_routes(UNKNOWN))
-        {
-            let posted = post_at(&site, "app.example", path, &known).await;
-            assert_eq!(posted.status, 500, "{path}: {posted:?}");
-            assert_eq!(posted.left, 0, "{path}: {posted:?}");
-            assert!(
-                posted.body.contains(
-                    "This site has no public address yet. Set WAFER_RUN_SHARED__FRONTEND_URL \
-                     to its address, for example https://example.com."
-                ),
-                "{path}: {posted:?}"
-            );
-            assert_eq!(
-                post_at(&site, "app.example", path, &unknown).await,
-                posted,
-                "{path}: the same answer for an address without an account"
-            );
+        for headers in [
+            &[("host", "app.example")][..],
+            &[
+                ("host", "127.0.0.1:8090"),
+                ("origin", "https://app.example"),
+                FROM_ITS_PAGE,
+            ],
+        ] {
+            for ((path, known), (_, unknown)) in mailing_routes(KNOWN)
+                .into_iter()
+                .zip(mailing_routes(UNKNOWN))
+            {
+                let posted = post_with(&site, headers, path, &known).await;
+                assert_eq!(posted.status, 500, "{path}, {headers:?}: {posted:?}");
+                assert_eq!(posted.left, 0, "{path}, {headers:?}: {posted:?}");
+                assert!(
+                    posted.body.contains(
+                        "This site has no public address yet. Set \
+                         WAFER_RUN_SHARED__FRONTEND_URL to its address, for example \
+                         https://example.com."
+                    ),
+                    "{path}, {headers:?}: {posted:?}"
+                );
+                assert_eq!(
+                    post_with(&site, headers, path, &unknown).await,
+                    posted,
+                    "{path}, {headers:?}: the same answer for an address without an account"
+                );
+            }
         }
 
         assert!(mailgun.messages().is_empty(), "nothing is mailed");

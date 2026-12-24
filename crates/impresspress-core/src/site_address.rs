@@ -7,21 +7,28 @@
 //! ([`cookies_are_secure`]), and who issues its tokens
 //! ([`crate::crypto::expected_issuer`]).
 //!
-//! | Address setting | Request's `Host` | Cookies | Links |
+//! | Address setting | Visitor | Cookies | Links |
 //! |---|---|---|---|
-//! | `https://…` | any | `Secure` | the setting |
-//! | `http://` and not loopback | any | not `Secure` | the setting |
-//! | `http://` and loopback | loopback | not `Secure` | the setting |
-//! | not set or not usable | loopback | not `Secure` | `http://` and the `Host` |
-//! | not set, not usable, or `http://` and loopback | anything else | `Secure` | [`NoAddress`] |
+//! | `https://…` | anybody | `Secure` | the setting |
+//! | `http://` and not loopback | anybody | not `Secure` | the setting |
+//! | `http://` and loopback | on the server's own machine | not `Secure` | the setting |
+//! | not set or not usable | on the server's own machine | not `Secure` | `http://` and the `Host` |
+//! | not set, not usable, or `http://` and loopback | anywhere else | `Secure` | [`NoAddress`] |
 //!
-//! "Loopback" is the visitor's own machine: `localhost`, a name under
+//! "Loopback" is what a machine calls itself: `localhost`, a name under
 //! `.localhost`, `127.0.0.0/8`, `[::1]`, and the two addresses a server that
 //! listens everywhere prints, `0.0.0.0` and `[::]`; in any case, with or
-//! without a port and a trailing dot. `Host` is whatever the client sent, so
-//! it decides something only when it names that machine. A loopback address in
-//! the setting says where the site is for somebody on that machine and nothing
-//! about anybody else, so for them it counts as not set.
+//! without a port and a trailing dot. A loopback address in the setting says
+//! where the site is for somebody on that machine and nothing about anybody
+//! else, so for them it counts as not set.
+//!
+//! A visitor is on the server's own machine when the request's `Host` is
+//! loopback and the page the request comes from is not elsewhere. `Host` alone
+//! does not say: a proxy in front of the site often puts its own `127.0.0.1`
+//! there. The page is `Origin`, else `Referer`. A request that names none
+//! (`curl`, an address somebody typed) goes by its `Host`, and so does one from
+//! a page that `Sec-Fetch-Site` calls another site's, because that page does
+//! not say where this site is open.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -31,7 +38,7 @@ use wafer_run::{context::Context, Message, OutputStream, WaferError};
 
 use crate::{
     blocks::errors::{error_response, ErrorCode},
-    config_vars::FRONTEND_URL_KEY,
+    config_vars::{FRONTEND_URL_KEY, FRONTEND_URL_NAME},
 };
 
 /// An address the links of this site can start with: `scheme://host[:port]`,
@@ -91,7 +98,7 @@ impl SiteOrigin {
             );
         }
         Ok(Self {
-            text: url.origin().ascii_serialization(),
+            text: origin_of(&url),
             is_loopback,
         })
     }
@@ -105,11 +112,15 @@ impl SiteOrigin {
         self.text.starts_with("https://")
     }
 
-    /// Whether the host is the visitor's own machine (the module docs say
-    /// which hosts are).
+    /// Whether the host is loopback (the module docs say which hosts are).
     pub fn is_loopback(&self) -> bool {
         self.is_loopback
     }
+}
+
+/// `scheme://host[:port]` of `url`, as a browser writes it in `Origin`.
+fn origin_of(url: &url::Url) -> String {
+    url.origin().ascii_serialization()
 }
 
 /// The endings of names that no public registry gives out. RFC 6762 (Appendix
@@ -146,10 +157,25 @@ fn is_metadata_endpoint(host: &Host<&str>) -> bool {
 }
 
 fn is_loopback(host: &Host<&str>) -> bool {
+    let listens_everywhere = match host {
+        Host::Domain(_) => false,
+        Host::Ipv4(ip) => ip.is_unspecified(),
+        Host::Ipv6(ip) => ip.is_unspecified(),
+    };
+    listens_everywhere || keeps_secure_cookies(host)
+}
+
+/// Whether a browser keeps a `Secure` cookie from a page at `http://{host}`:
+/// only from its own machine, and not from the two addresses that also lead
+/// there, `0.0.0.0` and `[::]`.
+///
+/// Safari does so since version 27. No request says that it comes from an older
+/// one, so nothing here looks for it.
+fn keeps_secure_cookies(host: &Host<&str>) -> bool {
     match host {
         Host::Domain(name) => crate::ssrf::is_loopback_host(name),
-        Host::Ipv4(ip) => ip.is_loopback() || ip.is_unspecified(),
-        Host::Ipv6(ip) => ip.is_loopback() || ip.is_unspecified(),
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => ip.is_loopback(),
     }
 }
 
@@ -255,93 +281,112 @@ pub async fn link_origin(
     })
 }
 
-/// Whether the cookies this request is answered with are `Secure`. A browser
-/// keeps such a cookie only from an https page or from its own machine.
+/// Whether the cookies this request is answered with are `Secure`.
 pub async fn cookies_are_secure(ctx: &dyn Context, msg: &Message) -> Result<bool, WaferError> {
-    let address = configured(ctx).await?;
-    let secure = are_secure(&address, msg);
-    if !secure && address.for_everybody().is_none() {
-        warn_of_a_rewritten_host(msg);
-    }
-    Ok(secure)
+    Ok(are_secure(&configured(ctx).await?, msg))
 }
 
 fn are_secure(address: &SiteAddress, msg: &Message) -> bool {
+    is_https(address, own_machine(msg))
+}
+
+/// Whether this site is on https, as far as its address and the request's
+/// `Host` say.
+///
+/// For an answer that pages of other origins may ask for. The page such a
+/// request comes from says nothing about this site, and not every browser says
+/// that it is another site's, so it has no say here.
+pub async fn is_on_https(ctx: &dyn Context, msg: &Message) -> Result<bool, WaferError> {
+    Ok(is_https(&configured(ctx).await?, loopback_host(msg)))
+}
+
+/// What `address` says for everybody, and otherwise https for every visitor
+/// who is not `on_own_machine`.
+fn is_https(address: &SiteAddress, on_own_machine: Option<SiteOrigin>) -> bool {
     match address.for_everybody() {
         Some(origin) => origin.is_https(),
-        None => own_machine(msg).is_none(),
+        None => on_own_machine.is_none(),
     }
 }
 
-/// `http://` and the request's `Host`, when that is the visitor's own machine.
-fn own_machine(msg: &Message) -> Option<SiteOrigin> {
-    SiteOrigin::parse(&format!("http://{}", msg.header("host")))
-        .ok()
-        .filter(SiteOrigin::is_loopback)
+/// `http://` and the request's `Host`, where the setting would take that.
+fn requested_host(msg: &Message) -> Option<SiteOrigin> {
+    SiteOrigin::parse(&format!("http://{}", msg.header("host"))).ok()
 }
 
-/// Say so in the log when a request names this machine as its `Host` and comes
-/// from a page elsewhere. The browser asked for another host then, and a proxy
-/// in front of the site has replaced it: only the setting can say where the
-/// site is.
-fn warn_of_a_rewritten_host(msg: &Message) {
-    // A page of another site names itself in these headers as well.
-    if matches!(msg.header("sec-fetch-site"), "cross-site" | "same-site") {
-        return;
+fn loopback_host(msg: &Message) -> Option<SiteOrigin> {
+    requested_host(msg).filter(SiteOrigin::is_loopback)
+}
+
+/// `http://` and the request's `Host`, when the visitor is on the server's own
+/// machine.
+fn own_machine(msg: &Message) -> Option<SiteOrigin> {
+    let page = page_of(msg);
+    let host = page.as_ref().and_then(url::Url::host);
+    let page_is_elsewhere = host.is_some_and(|host| !is_loopback(&host));
+    loopback_host(msg).filter(|_| !page_is_elsewhere)
+}
+
+/// The page that sent this request: `Origin`, else `Referer`. `None` when the
+/// request names none, and when `Sec-Fetch-Site` calls it another site's.
+fn page_of(msg: &Message) -> Option<url::Url> {
+    let fetch_site = msg.header("sec-fetch-site").to_ascii_lowercase();
+    if !matches!(fetch_site.as_str(), "" | "none" | "same-origin") {
+        return None;
     }
     let page = ["origin", "referer"]
         .into_iter()
         .map(|name| msg.header(name))
-        .find(|page| !page.is_empty())
-        .and_then(|page| url::Url::parse(page).ok());
-    let Some(page) = page else {
-        return;
-    };
-    if page.host().is_some_and(|host| !is_loopback(&host)) {
-        tracing::warn!(
-            host = %msg.header("host"),
-            page = %page.origin().ascii_serialization(),
-            "a proxy in front of this site replaces the Host that browsers send, so its cookies \
-             are not Secure and its links lead to this machine; set {FRONTEND_URL_KEY} to the \
-             address people open the site at"
-        );
-    }
+        .find(|page| !page.is_empty())?;
+    url::Url::parse(page).ok()
 }
 
 /// What to tell somebody whose browser would not keep the session it asks for:
-/// the page is on http, not on the browser's own machine, and the site's
-/// cookies are `Secure`. `None` when it would keep it, and for a request that
-/// names no page.
+/// the page is on plain http, not on the browser's own machine, and the site's
+/// cookies are `Secure`. `None` when it would keep it, for a request that names
+/// no page, and for another site's page.
 ///
 /// The page's own address is proposed for the setting where the setting takes
-/// it and there is no https address yet.
+/// it and `Host` is the same. Otherwise a proxy has replaced `Host`, or the
+/// page is another site's after all.
 pub async fn sign_in_needs_https(
     ctx: &dyn Context,
     msg: &Message,
 ) -> Result<Option<String>, WaferError> {
-    let page = msg.header("origin");
-    if !page.starts_with("http://") {
+    let Some(page) = page_of(msg).filter(|page| page.scheme() == "http") else {
         return Ok(None);
-    }
-    let page = SiteOrigin::parse(page).ok();
-    if page.as_ref().is_some_and(SiteOrigin::is_loopback) {
+    };
+    if page.host().is_some_and(|host| keeps_secure_cookies(&host)) {
         return Ok(None);
     }
     let address = configured(ctx).await?;
     if !are_secure(&address, msg) {
         return Ok(None);
     }
-    Ok(Some(match (address, page) {
-        (SiteAddress::Set(address), _) if address.is_https() => {
-            format!("Open {} to sign in.", address.as_str())
-        }
-        (_, Some(page)) => format!(
-            "Signing in over http needs this site's address. Set {FRONTEND_URL_KEY}={} in the \
-             server's environment and start it again, or open the site over https.",
-            page.as_str()
-        ),
-        (_, None) => "Open this site over https to sign in.".to_string(),
-    }))
+    if let Some(https) = address.for_everybody() {
+        return Ok(Some(format!("Open {} to sign in.", https.as_str())));
+    }
+    let Ok(page) = SiteOrigin::parse(&origin_of(&page)) else {
+        return Ok(Some("Open this site over https to sign in.".to_string()));
+    };
+    let address_to_set = if requested_host(msg).as_ref() == Some(&page) {
+        format!("{FRONTEND_URL_KEY}={}", page.as_str())
+    } else {
+        format!("{FRONTEND_URL_KEY} to it")
+    };
+    let mut what_to_do = format!(
+        "Signing in over http needs this site's address. Set {address_to_set} in the server's \
+         environment and start it again, or open the site over https."
+    );
+    // The environment does not replace an address that works and that an
+    // administrator has saved, and this page lets nobody in to change it.
+    if matches!(address, SiteAddress::Set(_)) {
+        what_to_do.push_str(&format!(
+            " An address that an administrator has saved in the settings stays: change it there, \
+             as \"{FRONTEND_URL_NAME}\", on the server's own machine at http://localhost:<port>."
+        ));
+    }
+    Ok(Some(what_to_do))
 }
 
 /// Name an address the site cannot use in the log. For the start of the site
@@ -371,7 +416,7 @@ mod tests {
     use super::*;
     use crate::test_support::{MessageCapture, TestContext};
 
-    /// The visitor's own machine, as browsers and tools spell it.
+    /// The server's own machine, as browsers and tools spell it.
     const OWN_MACHINE: [&str; 10] = [
         "localhost",
         "localhost:8090",
@@ -401,6 +446,22 @@ mod tests {
     /// Values that are no address for a site.
     const UNUSABLE: [&str; 2] = ["https://app.example/shop", "http://app.example"];
 
+    /// What a request from a page of this site says about it when the page is
+    /// open on another machine.
+    const PAGES_ELSEWHERE: [&[(&str, &str)]; 5] = [
+        &[("origin", "https://app.example")],
+        &[("origin", "http://192.168.1.5:8090")],
+        &[("referer", "https://app.example/b/auth/login?next=/")],
+        &[
+            ("origin", "https://app.example"),
+            ("referer", "http://localhost:8090/"),
+        ],
+        &[
+            ("sec-fetch-site", "same-origin"),
+            ("referer", "https://app.example/"),
+        ],
+    ];
+
     async fn site(address: Option<&str>) -> TestContext {
         let mut site = TestContext::new()
             .await
@@ -420,10 +481,19 @@ mod tests {
         msg
     }
 
-    /// What the site decides for a request to `host`: whether its cookies are
-    /// `Secure`, and what its links start with.
+    /// What the site decides for a request to `host` that names no page:
+    /// whether its cookies are `Secure`, and what its links start with.
     async fn decide(site: &TestContext, host: &str) -> (bool, Result<String, NoAddress>) {
-        let msg = request(&[("host", host)]);
+        decide_for(site, host, &[]).await
+    }
+
+    /// [`decide`] for a request with the headers `page` as well.
+    async fn decide_for(
+        site: &TestContext,
+        host: &str,
+        page: &[(&str, &str)],
+    ) -> (bool, Result<String, NoAddress>) {
+        let msg = request(&[&[("host", host)], page].concat());
         (
             cookies_are_secure(site, &msg).await.expect("the setting"),
             link_origin(site, &msg)
@@ -495,6 +565,68 @@ mod tests {
                 let decided = decide(&site, host).await;
                 assert_eq!(decided, (true, Err(NoAddress)), "{address:?}, {host:?}");
             }
+        }
+    }
+
+    // -- Who is on the server's own machine --------------------------------
+
+    /// A proxy in front of the site often puts its own address in `Host`. The
+    /// page a visitor is on says where they are, and an address that holds for
+    /// everybody holds for them too.
+    #[tokio::test]
+    async fn a_visitor_whose_page_is_elsewhere_is_not_on_the_own_machine() {
+        let not_for_them = [None, Some("http://localhost:5173")];
+        for address in not_for_them.into_iter().chain(UNUSABLE.map(Some)) {
+            let site = site(address).await;
+            for host in OWN_MACHINE {
+                for page in PAGES_ELSEWHERE {
+                    let decided = decide_for(&site, host, page).await;
+                    let case = format!("{address:?}, {host}, {page:?}");
+                    assert_eq!(decided, (true, Err(NoAddress)), "{case}");
+                }
+            }
+        }
+        for (address, secure) in [
+            ("https://app.example", true),
+            ("http://192.168.1.5:8090", false),
+        ] {
+            let site = site(Some(address)).await;
+            for page in PAGES_ELSEWHERE {
+                let decided = decide_for(&site, "127.0.0.1:8090", page).await;
+                assert_eq!(decided, (secure, Ok(address.into())), "{address}, {page:?}");
+            }
+        }
+    }
+
+    /// A request goes by its `Host` where no page of this site says otherwise.
+    #[tokio::test]
+    async fn the_host_decides_where_no_page_is_elsewhere() {
+        let site = site(None).await;
+        for page in [
+            // `curl`, and an address somebody typed.
+            &[][..],
+            &[("sec-fetch-site", "none")],
+            // Another port of the own machine, as a frontend has it.
+            &[("origin", "http://localhost:5173")],
+            &[
+                ("sec-fetch-site", "same-origin"),
+                ("origin", "http://0.0.0.0:5173"),
+            ],
+            // A page that says nothing about where it is.
+            &[("origin", "null")],
+            // Another site's page, such as the one of a sign-in provider.
+            &[
+                ("sec-fetch-site", "cross-site"),
+                ("referer", "https://provider.example/"),
+            ],
+            &[
+                ("sec-fetch-site", "same-site"),
+                ("origin", "https://app.example"),
+            ],
+        ] {
+            let decided = decide_for(&site, "localhost:8090", page).await;
+            let expected = (false, Ok("http://localhost:8090".into()));
+            assert_eq!(decided, expected, "{page:?}");
         }
     }
 
@@ -587,90 +719,94 @@ mod tests {
     #[tokio::test]
     async fn a_page_on_http_is_told_where_to_sign_in() {
         const NOTHING_SET: Option<&str> = None;
-        for (address, host, page, told) in [
+        const HTTPS: Option<&str> = Some("https://app.example");
+        const NAS: (&str, &str) = ("192.168.1.5:8090", "http://192.168.1.5:8090");
+        let set = |address: &str| {
+            format!(
+                "Signing in over http needs this site's address. Set {address} in the server's \
+                 environment and start it again, or open the site over https."
+            )
+        };
+        let set_the_pages = set("WAFER_RUN_SHARED__FRONTEND_URL=http://192.168.1.5:8090");
+        let set_it = set("WAFER_RUN_SHARED__FRONTEND_URL to it");
+        let or_change_the_saved_one = format!(
+            "{set_the_pages} An address that an administrator has saved in the settings stays: \
+             change it there, as \"Site address\", on the server's own machine at \
+             http://localhost:<port>."
+        );
+        let use_https = "Open this site over https to sign in.";
+        let open_the_address = "Open https://app.example to sign in.";
+
+        for (address, (host, page), told) in [
+            (NOTHING_SET, NAS, Some(set_the_pages.as_str())),
+            // One the site cannot use gives way to the environment. One that
+            // is for somebody else does not, where an administrator saved it.
+            (Some("https://app.example/shop"), NAS, Some(&set_the_pages)),
+            (
+                Some("http://localhost:5173"),
+                NAS,
+                Some(&or_change_the_saved_one),
+            ),
+            // A proxy has replaced `Host`, or the page is another site's.
             (
                 NOTHING_SET,
-                "192.168.1.5:8090",
-                "http://192.168.1.5:8090",
-                Some(format!(
-                    "Signing in over http needs this site's address. Set \
-                     {FRONTEND_URL_KEY}=http://192.168.1.5:8090 in the server's environment and \
-                     start it again, or open the site over https."
-                )),
+                ("127.0.0.1:8090", "http://nas.lan"),
+                Some(&set_it),
+            ),
+            (NOTHING_SET, ("app:8090", "http://nas.lan"), Some(&set_it)),
+            // The setting takes no public name on http.
+            (
+                NOTHING_SET,
+                ("app.example", "http://app.example"),
+                Some(use_https),
             ),
             (
                 NOTHING_SET,
-                "app.example",
-                "http://app.example",
-                Some("Open this site over https to sign in.".to_string()),
+                ("127.0.0.1:8090", "http://app.example"),
+                Some(use_https),
+            ),
+            (HTTPS, NAS, Some(open_the_address)),
+            // The own machine, where a browser keeps no `Secure` cookie.
+            (
+                HTTPS,
+                ("0.0.0.0:8090", "http://0.0.0.0:8090"),
+                Some(open_the_address),
             ),
             (
-                Some("https://app.example"),
-                "192.168.1.5:8090",
-                "http://192.168.1.5:8090",
-                Some("Open https://app.example to sign in.".to_string()),
+                HTTPS,
+                ("[::]:8090", "http://[::]:8090"),
+                Some(open_the_address),
             ),
             // The browser keeps the session in each of these.
-            (NOTHING_SET, "app.example", "https://app.example", None),
-            (NOTHING_SET, "0.0.0.0:8090", "http://0.0.0.0:8090", None),
-            (
-                Some("https://app.example"),
-                "localhost:8090",
-                "http://localhost:8090",
-                None,
-            ),
+            (HTTPS, ("localhost:8090", "http://localhost:8090"), None),
+            (HTTPS, ("shop.localhost", "http://shop.localhost"), None),
+            (HTTPS, ("127.0.0.1:8090", "http://127.0.0.1:8090"), None),
+            (HTTPS, ("[::1]:8090", "http://[::1]:8090"), None),
+            (HTTPS, ("app.example", "https://app.example"), None),
+            (NOTHING_SET, ("app.example", "https://app.example"), None),
+            (NOTHING_SET, ("0.0.0.0:8090", "http://0.0.0.0:8090"), None),
             (
                 Some("http://nas.lan:8090"),
-                "nas.lan:8090",
-                "http://nas.lan:8090",
+                ("nas.lan:8090", "http://nas.lan:8090"),
                 None,
             ),
             // No browser: nothing says that this came over http.
-            (NOTHING_SET, "app.example", "", None),
+            (NOTHING_SET, ("app.example", ""), None),
         ] {
             let site = site(address).await;
             let msg = request(&[("host", host), ("origin", page)]);
             let answer = sign_in_needs_https(&site, &msg).await.expect("the setting");
-            assert_eq!(answer, told, "{address:?}, {host}, {page}");
+            assert_eq!(answer.as_deref(), told, "{address:?}, {host}, {page}");
         }
-    }
 
-    /// A proxy that replaces `Host` makes every visitor look like one on the
-    /// server's own machine. The page they come from gives it away, except
-    /// when that page is another site's.
-    #[tokio::test]
-    async fn a_replaced_host_is_named_in_the_log() {
-        const LINE: &str = "replaces the Host";
-        let page = "https://app.example";
-        for (address, headers, lines) in [
-            (None, vec![("origin", page)], 1),
-            (
-                None,
-                vec![("sec-fetch-site", "same-origin"), ("referer", page)],
-                1,
-            ),
-            (None, vec![("origin", "http://localhost:3000")], 0),
-            (None, vec![], 0),
-            (
-                None,
-                vec![("sec-fetch-site", "cross-site"), ("origin", page)],
-                0,
-            ),
-            // The setting decides here, whatever the proxy does.
-            (Some("http://192.168.1.5:8090"), vec![("origin", page)], 0),
-            (Some(page), vec![("origin", page)], 0),
-        ] {
-            let site = site(address).await;
-            let case = format!("{address:?}, {headers:?}");
-            let msg = request(&[vec![("host", "localhost:8090")], headers].concat());
-
-            let log = MessageCapture::default();
-            let guard = tracing::subscriber::set_default(log.clone());
-            cookies_are_secure(&site, &msg).await.expect("the setting");
-            drop(guard);
-            assert_eq!(log.count_containing(LINE), lines, "{case}");
-            assert_eq!(log.count_containing(FRONTEND_URL_KEY), lines, "{case}");
-        }
+        // What another site's page is told is the origin policy's to say.
+        let msg = request(&[
+            ("host", "192.168.1.5:8090"),
+            ("origin", "http://nas.lan"),
+            ("sec-fetch-site", "cross-site"),
+        ]);
+        let answer = sign_in_needs_https(&site(NOTHING_SET).await, &msg).await;
+        assert_eq!(answer.expect("the setting"), None);
     }
 
     #[tokio::test]

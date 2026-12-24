@@ -377,8 +377,8 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
         // still reconnaissance. There we just omit the header; non-browser
         // clients (curl, the agent runtime, server-side fetchers) don't care
         // about CORS so they still see the body.
-        let on_https = match crate::site_address::cookies_are_secure(ctx, &msg).await {
-            Ok(secure) => secure,
+        let on_https = match crate::site_address::is_on_https(ctx, &msg).await {
+            Ok(on_https) => on_https,
             Err(e) => {
                 return crate::blocks::crud::db_error_internal(
                     e,
@@ -1925,8 +1925,9 @@ mod discovery_tests {
     // anonymous by design).
     // -------------------------------------------------------------------
 
-    /// Like `discovery_json`, but returns the response headers instead of
-    /// parsing the body — used to assert on `Cache-Control`.
+    /// Like `discovery_json`, but asked for by the script of another origin's
+    /// page, in a browser that sends no `Sec-Fetch-Site`, and returns the
+    /// response headers instead of parsing the body.
     async fn discovery_headers(
         ctx: &TestContext,
         path: &str,
@@ -1934,6 +1935,7 @@ mod discovery_tests {
     ) -> std::collections::HashMap<String, String> {
         let mut msg = anon_msg("retrieve", path);
         msg.set_meta("http.header.host", host);
+        msg.set_meta("http.header.origin", "https://editor.example");
         let out = handle_request(
             ctx,
             msg,

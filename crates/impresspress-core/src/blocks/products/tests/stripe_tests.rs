@@ -4629,9 +4629,10 @@ async fn a_checkout_without_return_pages_returns_to_the_sites_address() {
 }
 
 /// Without an address there is no page to return to unless the storefront
-/// names its own. A checkout that names none says what to set, before an
-/// order is written or Stripe is asked; one that names pages on an allowed
-/// origin is created, embedded or not.
+/// names its own. That holds for a buyer whose page is elsewhere while a proxy
+/// puts the server's own machine in `Host`, too. A checkout that names none
+/// says what to set, before an order is written or Stripe is asked; one that
+/// names pages on an allowed origin is created, embedded or not.
 #[tokio::test]
 async fn without_an_address_a_checkout_names_its_return_pages() {
     let mut ctx = ctx_with(&[
@@ -4651,13 +4652,15 @@ async fn without_an_address_a_checkout_names_its_return_pages() {
         }),
     );
     let offer_id = seed_active_offer(&ctx, "product_explicit", "").await;
-    let checkout = |extra: serde_json::Value| {
+    let checkout = |headers: &[(&str, &str)], extra: serde_json::Value| {
         let mut body = serde_json::json!({ "offer_id": offer_id, "inputs": {"pages": 2} });
         body.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         let (mut msg, input) = create_msg("/b/products/checkout", "", body);
-        msg.set_meta("http.header.host", "app.example");
+        for (name, value) in headers {
+            msg.set_meta(format!("http.header.{name}"), *value);
+        }
         let ctx = &ctx;
         async move {
             let out = stripe::handle_checkout(ctx, &msg, input).await;
@@ -4667,19 +4670,27 @@ async fn without_an_address_a_checkout_names_its_return_pages() {
         }
     };
 
-    for named in [
-        serde_json::json!({}),
-        serde_json::json!({ "success_url": "https://shop.example/thanks" }),
-        serde_json::json!({ "presentation": "embedded" }),
-    ] {
-        let (status, body) = checkout(named.clone()).await;
-        assert_eq!(status, 500, "{named}: {body}");
-        assert_eq!(
-            body["message"],
-            "This site has no public address yet. Set WAFER_RUN_SHARED__FRONTEND_URL to its \
-             address, for example https://example.com.",
-            "{named}"
-        );
+    let host = [("host", "app.example")];
+    let behind_a_proxy = [
+        ("host", "127.0.0.1:8090"),
+        ("origin", "https://app.example"),
+        ("sec-fetch-site", "same-origin"),
+    ];
+    for headers in [&host[..], &behind_a_proxy] {
+        for named in [
+            serde_json::json!({}),
+            serde_json::json!({ "success_url": "https://shop.example/thanks" }),
+            serde_json::json!({ "presentation": "embedded" }),
+        ] {
+            let (status, body) = checkout(headers, named.clone()).await;
+            assert_eq!(status, 500, "{named}, {headers:?}: {body}");
+            assert_eq!(
+                body["message"],
+                "This site has no public address yet. Set WAFER_RUN_SHARED__FRONTEND_URL to its \
+                 address, for example https://example.com.",
+                "{named}, {headers:?}"
+            );
+        }
     }
     assert!(requests.lock().unwrap().is_empty(), "Stripe is not asked");
     assert_eq!(
@@ -4702,7 +4713,7 @@ async fn without_an_address_a_checkout_names_its_return_pages() {
             "success_url": "https://shop.example/thanks",
         }),
     ] {
-        let (status, body) = checkout(named.clone()).await;
+        let (status, body) = checkout(&host, named.clone()).await;
         assert_eq!(status, 200, "{named}: {body}");
     }
     assert_eq!(requests.lock().unwrap().len(), 2);

@@ -209,12 +209,13 @@ mod tests {
         site
     }
 
-    /// `GET {path}` from a visitor who reached the site as `host`: the status
-    /// and the body.
-    async fn get(site: &TestContext, host: &str, path: &str) -> (u16, String) {
+    /// `GET {path}` with `headers`: the status and the body.
+    async fn get(site: &TestContext, headers: &[(&str, &str)], path: &str) -> (u16, String) {
         let mut msg = anon_msg("retrieve", path);
         msg.set_meta("req.query.provider", "github");
-        msg.set_meta("http.header.host", host);
+        for (name, value) in headers {
+            msg.set_meta(format!("http.header.{name}"), *value);
+        }
         let answer = wafer_block::http_codec::collect_http_response(site.request(msg).await).await;
         (
             answer.status,
@@ -229,20 +230,35 @@ mod tests {
     async fn a_provider_is_offered_exactly_where_it_can_be_used() {
         const NO_ADDRESS: &str = "This site has no public address yet. Set \
              WAFER_RUN_SHARED__FRONTEND_URL to its address, for example https://example.com.";
-        for (address, host, refused_with) in [
-            (None, "app.example", Some(NO_ADDRESS)),
+        for (address, headers, refused_with) in [
+            (None, &[("host", "app.example")][..], Some(NO_ADDRESS)),
+            // A proxy that puts its own address in `Host`, and the page the
+            // visitor is on.
+            (
+                None,
+                &[
+                    ("host", "127.0.0.1:8090"),
+                    ("referer", "https://app.example/b/auth/login"),
+                    ("sec-fetch-site", "same-origin"),
+                ],
+                Some(NO_ADDRESS),
+            ),
             (
                 Some("http://192.168.1.5:8090"),
-                "192.168.1.5:8090",
+                &[("host", "192.168.1.5:8090")],
                 Some("needs https"),
             ),
-            (None, "localhost:8090", None),
-            (Some("https://app.example"), "app.example", None),
+            (None, &[("host", "localhost:8090")], None),
+            (
+                Some("https://app.example"),
+                &[("host", "app.example")],
+                None,
+            ),
         ] {
             let site = site_with_github(address).await;
-            let case = format!("{address:?}, {host}");
+            let case = format!("{address:?}, {headers:?}");
 
-            let (status, body) = get(&site, host, "/b/auth/oauth/login").await;
+            let (status, body) = get(&site, headers, "/b/auth/oauth/login").await;
             match refused_with {
                 Some(text) => {
                     assert_eq!(status, 500, "{case}: {body}");
@@ -251,14 +267,14 @@ mod tests {
                 None => assert_eq!(status, 302, "{case}: {body}"),
             }
 
-            let (status, page) = get(&site, host, "/b/auth/login").await;
+            let (status, page) = get(&site, headers, "/b/auth/login").await;
             assert_eq!(status, 200, "{case}: {page}");
             assert_eq!(
                 page.contains("Continue with GitHub"),
                 refused_with.is_none(),
                 "{case}: the button on the sign-in page"
             );
-            let (status, listed) = get(&site, host, "/b/auth/api/oauth/providers").await;
+            let (status, listed) = get(&site, headers, "/b/auth/api/oauth/providers").await;
             assert_eq!(status, 200, "{case}: {listed}");
             assert_eq!(
                 listed.contains("github"),

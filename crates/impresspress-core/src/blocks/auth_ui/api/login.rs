@@ -883,20 +883,24 @@ mod tests {
     /// The `Set-Cookie` that carries the session, from a sign-in through the
     /// router at `host`, on a page at `origin`.
     async fn session_cookie(site: &TestContext, host: &str, origin: &str) -> String {
+        sent_session_cookie(site, sign_in_msg(host, origin)).await
+    }
+
+    /// [`session_cookie`] for the request `msg`.
+    async fn sent_session_cookie(site: &TestContext, msg: Message) -> String {
+        let case = format!("{}, {}", msg.header("host"), msg.header("origin"));
         let credentials = serde_json::json!({ "email": MEMBER, "password": PASSWORD });
-        let out = site
-            .request_json(sign_in_msg(host, origin), &credentials)
-            .await;
+        let out = site.request_json(msg, &credentials).await;
         let answer = wafer_block::http_codec::collect_http_response(out).await;
         let body = String::from_utf8_lossy(&answer.body);
-        assert_eq!(answer.status, 200, "{host}, {origin}: {body}");
+        assert_eq!(answer.status, 200, "{case}: {body}");
         answer
             .headers
             .into_iter()
             .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
             .map(|(_, value)| value)
             .find(|value| value.starts_with("auth_token="))
-            .unwrap_or_else(|| panic!("{host}, {origin}: no session cookie"))
+            .unwrap_or_else(|| panic!("{case}: no session cookie"))
     }
 
     /// The spellings of a host that names the visitor's own machine.
@@ -930,6 +934,27 @@ mod tests {
         for host in OWN_MACHINE {
             let cookie = session_cookie(&site, host, &format!("http://{host}")).await;
             assert!(!cookie.contains("Secure"), "{host}: {cookie}");
+        }
+    }
+
+    /// A proxy in front of the site may put its own address in `Host`. The
+    /// page a visitor signs in on still says whether they are on the server's
+    /// own machine; there, a development server may be that proxy.
+    #[tokio::test]
+    async fn the_page_says_who_is_on_the_own_machine_behind_a_proxy() {
+        let site = site_with_a_member().await;
+        for (host, page, secure) in [
+            ("127.0.0.1:8090", "https://app.example", true),
+            ("localhost:8090", "http://localhost:5173", false),
+        ] {
+            let mut msg = sign_in_msg(host, page);
+            msg.set_meta("http.header.sec-fetch-site", "same-origin");
+            let cookie = sent_session_cookie(&site, msg).await;
+            assert_eq!(
+                cookie.contains("; Secure"),
+                secure,
+                "{host}, {page}: {cookie}"
+            );
         }
     }
 
@@ -975,21 +1000,35 @@ mod tests {
     /// signing in there would look right and leave nobody signed in. It is
     /// refused before the password is looked at, and the answer says what to
     /// do: set the address, where it is one that may be set, or use https, at
-    /// the site's address where it has one.
+    /// the site's address where it has one. `0.0.0.0` is the own machine too,
+    /// but a browser keeps no `Secure` cookie from it.
     #[tokio::test]
     async fn signing_in_over_http_without_the_address_says_what_to_do() {
-        for (address, host, says) in [
+        for (address, host, page, says) in [
             (
                 None,
                 "192.168.1.5:8090",
+                "http://192.168.1.5:8090",
                 "Signing in over http needs this site's address. Set \
                  WAFER_RUN_SHARED__FRONTEND_URL=http://192.168.1.5:8090 in the server's \
                  environment and start it again, or open the site over https.",
             ),
-            (None, "app.example", "Open this site over https to sign in."),
+            (
+                None,
+                "app.example",
+                "http://app.example",
+                "Open this site over https to sign in.",
+            ),
             (
                 Some("https://app.example"),
                 "192.168.1.5:8090",
+                "http://192.168.1.5:8090",
+                "Open https://app.example to sign in.",
+            ),
+            (
+                Some("https://app.example"),
+                "0.0.0.0:8090",
+                "http://0.0.0.0:8090",
                 "Open https://app.example to sign in.",
             ),
         ] {
@@ -1000,7 +1039,7 @@ mod tests {
             let site = crate::blocks::auth_ui::api::CallLog::new(
                 site.running_as(crate::blocks::auth_ui::AUTH_UI_BLOCK_ID),
             );
-            let msg = sign_in_msg(host, &format!("http://{host}"));
+            let msg = sign_in_msg(host, page);
             let out = handle(&site, &msg, credentials(MEMBER, PASSWORD)).await;
             let answer = wafer_block::http_codec::collect_http_response(out).await;
             let body: serde_json::Value =

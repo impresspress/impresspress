@@ -25,6 +25,8 @@ what it did happens on every native boot.
 and signs nobody in with a provider until `WAFER_RUN_SHARED__FRONTEND_URL` holds
 the address people open it at, such as `https://example.com`. Only on the
 server's own machine, at `http://localhost:<port>`, does all of it work without.
+Behind a proxy that puts `127.0.0.1` in `Host`, the page a visitor is on says
+that they are elsewhere.
 
 - **Links.** What starts with that address is the link in a mail, the page a
   checkout returns to when the storefront names none, and the page a visitor
@@ -41,7 +43,10 @@ server's own machine, at `http://localhost:<port>`, does all of it work without.
   `WAFER_RUN_SHARED__ENVIRONMENT`, which used to decide this, is gone: a row or
   an export that is left does nothing.
 - **Signing in over plain http** from another machine answers a 400 that says
-  what to do, until the site's address is that `http://` address.
+  what to do, until the site's address is that `http://` address. On the
+  server's own machine it works whatever the address is. With an https address
+  that takes `http://localhost:<port>`, not `http://0.0.0.0:<port>`, and a
+  Safari of version 27 or later.
 - **An address** is `https://` with any host, or `http://` with one that is only
   reached in a home or office network: a private IP address, a name without a
   dot, or one that ends in `.local`, `.lan`, `.home`, `.corp`, `.internal`,
@@ -50,8 +55,10 @@ server's own machine, at `http://localhost:<port>`, does all of it work without.
   exported address is something else goes on as if it had none, and its log says
   so at the start.
 - **`/openapi.json` and `/.well-known/agent.json`** can be read by a page of any
-  origin where cookies are not `Secure`. On an https site, a page of another
-  origin reads them when `WAFER_RUN_SHARED__CORS_ALLOWED_ORIGINS` lists it.
+  origin on a site whose address starts with `http://`, and at
+  `http://localhost:<port>` while there is none. On an https site, a page of
+  another origin reads them when `WAFER_RUN_SHARED__CORS_ALLOWED_ORIGINS` lists
+  it.
 - **Sessions** name the site's address as their issuer, as browsers send it: in
   lower case, without a slash at the end, and `xn--…` for letters such as `ü`.
   Everyone signs in once more after the address is set or changed, and after this
@@ -108,8 +115,9 @@ says where the site is, and what needs it says when it is missing.
   `WAFER_RUN_SHARED__CORS_ALLOWED_ORIGINS`.
 - `email.send_template` requires `base_url`, what the link in the mail starts
   with.
-- In Rust, `site_address::link_origin` and `site_address::cookies_are_secure`
-  answer for a request, and `config_vars::ENVIRONMENT_KEY` is gone.
+- In Rust, `site_address::link_origin`, `site_address::cookies_are_secure` and
+  `site_address::is_on_https` answer for a request, and
+  `config_vars::ENVIRONMENT_KEY` is gone.
   `verify_access_token` compares every issuer it is given, an empty one too.
 
 ### Cloudflare: an update goes through with API keys and shared files
