@@ -13,11 +13,14 @@
 //   a `register()` that cannot take a module            A_NEWER_BROWSER
 //   a storage call this window refuses                  ANOTHER_WINDOW
 //
+// A storage call that fails for any other reason is not the page's to judge:
+// it goes on to the worker, and to the recovery when the worker fails too.
+//
 // (A page that is not secure is asked about before all of these; its test is
 // the first one in `loader_recovery.test.mjs`.)
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BREAKER, loadShell, SEEDED_CACHES, STOP_CACHE } from './loader_harness.mjs';
+import { BREAKER, loadShell, SEEDED_CACHES, STOP_CACHE, stoppedResponse } from './loader_harness.mjs';
 
 // `Kiln & Co` is the name the harness's page shows.
 const ANOTHER_BROWSER =
@@ -36,7 +39,7 @@ const LACKING = [
   { what: 'a browser without getDirectory()', browser: { directory: 'missing' }, reads: A_NEWER_BROWSER },
   { what: 'a browser without createWritable()', browser: { writable: false }, reads: A_NEWER_BROWSER },
   { what: 'a browser whose service workers cannot be modules', browser: { moduleWorkers: false }, reads: A_NEWER_BROWSER },
-  { what: 'a window that stores nothing', browser: { directory: 'rejects' }, reads: ANOTHER_WINDOW }
+  { what: 'a window that stores nothing', browser: { directory: 'refuses' }, reads: ANOTHER_WINDOW }
 ];
 
 /// The page said `sentence`, only that, and did nothing else: no worker was
@@ -93,7 +96,7 @@ for (const { what, browser, reads } of LACKING) {
 // normal window first, and only there tell them that it is the browser.
 test('a private window of a browser that is too old is told about the browser', async () => {
   for (const old of [{ writable: false }, { moduleWorkers: false }]) {
-    const shell = loadShell({ ...old, directory: 'rejects' });
+    const shell = loadShell({ ...old, directory: 'refuses' });
     await shell.booted;
 
     assertOnlySaid(shell, A_NEWER_BROWSER);
@@ -109,6 +112,43 @@ test('a browser that has everything registers the worker', async () => {
   assert.deepEqual(shell.statusLines, ['Registering Service Worker...', 'Loading Kiln & Co...']);
   // Asked once, while nothing was registered yet.
   assert.deepEqual(shell.storageAsked, [0]);
+});
+
+// A disk can fail under any window, and a private window of Safari gives the
+// same error. Neither is a refusal, and the page does not call it one.
+test('a storage call that fails goes on to the worker', async () => {
+  const shell = loadShell({ directory: 'fails' });
+  await shell.booted;
+
+  assert.deepEqual(shell.registerCalls, ['/sw.js']);
+  assert.deepEqual(shell.statusLines, ['Registering Service Worker...', 'Loading Kiln & Co...']);
+  assert.deepEqual(shell.warnings, [], 'the worker says what failed');
+});
+
+// The worker meets the same error and reports it with the stage `open`. What
+// follows is what the app has for that: one restart, then the choice.
+test('storage that goes on failing ends on the two buttons, with the data kept', async () => {
+  const visit = {
+    directory: 'fails',
+    registeredUrl: '/sw.js',
+    probe: () => stoppedResponse('the stored database could not be read', 'open'),
+    wipe: true
+  };
+  const loads = [];
+  for (let load = 0; load < 3; load += 1) {
+    const session = Object.fromEntries(loads.at(-1)?.session.map ?? []);
+    loads.push(loadShell({ ...visit, session }));
+    await loads.at(-1).booted;
+    assert.deepEqual(loads.at(-1).opfs(), ['app.sqlite']);
+  }
+
+  const [comesBack, restarts, stops] = loads;
+  assert.deepEqual(comesBack.registerCalls, ['/sw.js']);
+  assert.deepEqual(restarts.registerCalls, ['/sw.js?recovery=1000000']);
+  assert.deepEqual(stops.registerCalls, []);
+  assert.equal(stops.stuck('impresspress-stopped-title').textContent, "Kiln & Co couldn't start");
+  assert.equal(stops.stuck('impresspress-retry').textContent, 'Try again');
+  assert.equal(stops.stuck('impresspress-reset').textContent, 'Reset local data and reload');
 });
 
 // Whether a service worker can be a module is asked of `register()` itself,
@@ -129,7 +169,7 @@ test('whether the worker can be a module is asked once, of a call that registers
 // The sentence is for the person. Why the window refused is for whoever built
 // the app, and is nowhere else.
 test('why a window refuses to store is left in the console', async () => {
-  const shell = loadShell({ directory: 'rejects' });
+  const shell = loadShell({ directory: 'refuses' });
   await shell.booted;
 
   assert.equal(shell.warnings.length, 1);

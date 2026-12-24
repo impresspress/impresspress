@@ -133,6 +133,8 @@ const OPFS_WIPE_ON_RECOVERY = __OPFS_WIPE_ON_RECOVERY__;
 // Each is recovered from as any failure that keeps the data is: one restart,
 // then the stopped screen with the cause, which for 'build' says to rebuild.
 const STAGE_INITIALIZE = 'initialize';
+// And the one the stopped screen adds a sentence for (`renderStoppedUI`).
+const STAGE_OPEN = 'open';
 // How long the shell waits for the app to answer, each time it asks
 // (`askApp`) — however many probes that takes. A pending Service Worker
 // response has no browser-level deadline, and a probe that could not be made
@@ -951,6 +953,10 @@ function renderChoices({ title, said, next, buttons }) {
 // (`dropCaches` says why). Worded for an app that has none as well.
 const MODELS_KEPT = 'Any AI models already downloaded are kept.';
 
+// What to do about a window that keeps nothing. Nothing tells the page that it
+// is in one, so this is worded for a window that is not one as well.
+const LEAVE_PRIVATE_WINDOW = 'If this is a private window, open the page in a normal one.';
+
 // "Reset local data and reload", on both screens below: erase the app's
 // local data — OPFS, whatever the build and whatever the failure — and its
 // own caches (`dropCaches`), clear `localStorage` and `sessionStorage`, and
@@ -979,6 +985,12 @@ function resetButton(failure, status, busy = 'Resetting…') {
 // erasing, not offered as the harmless option. `spent` is the recovery that
 // did not help (RECOVERY_DONE_KEY's value), so the first sentence is about
 // what was actually done.
+//
+// Where the database could not be read, the person is told about private
+// windows too. In Safari's, `getDirectory()` fails with the `UnknownError` that
+// a failing disk gives as well, so `whatIsMissing` cannot say it up front: it
+// would send somebody whose disk fails to another window, and keep these two
+// buttons from them.
 function renderStoppedUI(failure, spent, status) {
     // Read before the card is replaced: the title lives inside it.
     const name = appTitle();
@@ -989,13 +1001,14 @@ function renderStoppedUI(failure, spent, status) {
     } else if (spent === RECOVERY_ERASE_FAILED) {
         tried = "The data stored locally in this browser could not be erased, and restarting didn't help.";
     }
+    const elsewhere = failure.stage === STAGE_OPEN ? `${LEAVE_PRIVATE_WINDOW} ` : '';
     const offered = erases
         ? `You can erase the data stored locally in this browser and try again, or reset, which also clears the app's other settings in this browser. Both start the app from its first page. ${MODELS_KEPT}`
         : `You can try again, which keeps the data stored locally in this browser, or reset, which erases it. Both start the app from its first page. ${MODELS_KEPT}`;
     renderChoices({
         title: `${name} couldn't start`,
         said: stoppedText(failure.cause),
-        next: `${tried} ${offered}`,
+        next: `${tried} ${elsewhere}${offered}`,
         buttons: [
             {
                 id: 'impresspress-retry',
@@ -1398,10 +1411,10 @@ function runsModuleWorkers() {
     return read;
 }
 
-// What keeps the app from starting here, as the sentence `#status` shows, or
-// `null` when nothing does. `boot` asks before it registers, recovers or
-// erases anything, so somebody who comes back in a window that allows less
-// than the last one keeps the worker and the data that visit left.
+// What this browser lacks, or this window refuses, that the app needs: the
+// sentence `#status` shows, or `null`. `boot` asks before it registers,
+// recovers or erases anything, so somebody who comes back in a window that
+// allows less than the last one keeps the worker and the data that visit left.
 //
 // The questions are about what the WORKER needs: to be a module, and to keep
 // the database and every file with `getDirectory()` and `createWritable()`
@@ -1439,16 +1452,20 @@ async function whatIsMissing() {
             'Anywhere else, update your browser.'
         );
     }
-    // Refused in a private window of Firefox, and where the person has
-    // switched off what sites may store.
+    // A SecurityError is a refusal: a private window of Firefox, or a person
+    // who has switched off what sites may store. Any other error may be a
+    // fault, such as a failing disk's, so the page goes on: the worker meets
+    // it too and reports it, and the recovery ends on the buttons for it.
     try {
         await navigator.storage.getDirectory();
     } catch (e) {
-        console.warn('[__APP_NAME__] this window refuses the storage the app needs:', e);
-        return (
-            `${name} keeps its data in your browser, and this window does not allow that. ` +
-            'If this is a private window, open the page in a normal one.'
-        );
+        if (e?.name === 'SecurityError') {
+            console.warn('[__APP_NAME__] this window refuses the storage the app needs:', e);
+            return (
+                `${name} keeps its data in your browser, and this window does not allow that. ` +
+                LEAVE_PRIVATE_WINDOW
+            );
+        }
     }
     return null;
 }

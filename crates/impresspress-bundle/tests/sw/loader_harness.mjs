@@ -251,11 +251,12 @@ function element() {
 ///                 not read the `type` it is given, runs the file as a classic
 ///                 script and refuses it
 /// - `directory` — what `navigator.storage.getDirectory()` does:
-///                 `'resolves'`; `'rejects'`, as in a private window of
-///                 Firefox or where site data is blocked; `'missing'`, a
-///                 browser without the call (Firefox before 111), and
-///                 `'no storage'`, one without `navigator.storage` (Safari
-///                 before 15.2)
+///                 `'resolves'`; `'refuses'`, as in a private window of
+///                 Firefox or where site data is blocked; `'fails'`, as on a
+///                 disk that fails and in a private window of Safari;
+///                 `'missing'`, a browser without the call (Firefox before
+///                 111), and `'no storage'`, one without `navigator.storage`
+///                 (Safari before 15.2)
 /// - `writable`  — whether a file can be written (`createWritable` on
 ///                 `FileSystemFileHandle`); `false` is Safari before 26
 export function loadShell({
@@ -563,15 +564,21 @@ export function loadShell({
   const registeredHolding = [];
   // How many registrations had been made each time the storage was asked for.
   const storageAsked = [];
-  const hasDirectory = directory === 'resolves' || directory === 'rejects';
+  // What the two that reject give, as Firefox and as WebKit word it.
+  const directoryErrors = {
+    refuses: ['Security error when calling GetDirectory', 'SecurityError'],
+    fails: [
+      'The operation failed for an unknown transient reason (e.g. out of memory).',
+      'UnknownError'
+    ]
+  };
+  const hasDirectory = directory === 'resolves' || directory in directoryErrors;
   const storageManager = {
     estimate: async () => ({ usage: 0, quota: 1 }),
     ...(hasDirectory && {
       getDirectory: async () => {
         storageAsked.push(registered);
-        if (directory === 'rejects') {
-          throw new DOMException('Security error when calling GetDirectory', 'SecurityError');
-        }
+        if (directory in directoryErrors) throw new DOMException(...directoryErrors[directory]);
         return {
           entries: async function* () {
             for (const name of [...opfs]) yield [name, {}];

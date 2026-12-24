@@ -374,9 +374,11 @@ of these, or newer:
 | Firefox | 147 | service workers that are ES modules, as `sw.js` is |
 | Safari | 26 (iOS 26, iPadOS 26) | `createWritable()`, which writes the database and the files in OPFS |
 
-The window has to allow storage as well; a private window of Firefox does
-not. Before it starts anything, the boot page asks for the service worker and
-the storage, and where one is missing it says in one sentence what to do.
+The window has to allow storage as well; a private window of Firefox or Safari
+does not. Before it starts anything, the boot page asks for the service worker
+and the storage, and where one is missing it says in one sentence what to do.
+A private window of Safari answers as a failing disk does, so there the
+sentence comes a little later, on the screen that says the app couldn't start.
 
 `/b/dev` also has to be cross-origin isolated: the sandbox sets
 `Cross-Origin-Opener-Policy: same-origin` and

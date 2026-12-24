@@ -13,7 +13,7 @@ import { served } from './fixtures/stopped-runtime';
  *
  * The page's name is read from the page, and these cases need no storage, so
  * they run on any bundle and in any engine, Playwright's WebKit included, which
- * has no `navigator.storage`. The last test needs the app itself to have run.
+ * has no `navigator.storage`. The last two tests need the app itself to run.
  */
 
 const CANNOT_START =
@@ -104,6 +104,22 @@ for (const { browser, take, reads } of [
     await expect(page.locator('#status')).toHaveText(`${name} ${reads}`);
   });
 }
+
+test('a storage call that fails, and is no refusal, goes on to the worker', async ({
+  page,
+  browserName,
+}) => {
+  test.skip(browserName === 'webkit', "the app needs storage, which Playwright's WebKit has not");
+
+  // In the page only: what the worker makes of its own storage is up to the
+  // worker, and here nothing is wrong with it, so the app starts.
+  await page.addInitScript(() => {
+    StorageManager.prototype.getDirectory = () =>
+      Promise.reject(new DOMException('The operation failed for an unknown reason', 'UnknownError'));
+  });
+  await page.goto('/', { waitUntil: 'commit' });
+  await served(page);
+});
 
 test('a window that stores nothing leaves an earlier visit its worker and its data', async ({
   page,
