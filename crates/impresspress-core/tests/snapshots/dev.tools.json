@@ -1,4 +1,12 @@
 {
+  "page_tools": [
+    {
+      "name": "dev_compile_block"
+    },
+    {
+      "name": "dev_export"
+    }
+  ],
   "schema_version": 1,
   "tools": [
     {
@@ -9332,6 +9340,43 @@
             },
             "type": "array"
           },
+          "limits": {
+            "additionalProperties": false,
+            "description": "How much this sandbox keeps.",
+            "properties": {
+              "file_bytes": {
+                "description": "Most bytes in one file.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "files": {
+                "description": "Most files.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "site_bytes": {
+                "description": "Most bytes in the site's files together, or null where only what the\nsandbox stores in all is limited.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "files",
+              "file_bytes",
+              "site_bytes"
+            ],
+            "type": "object"
+          },
+          "offer": {
+            "description": "What this sandbox offers: `everything` (files of any kind, backend\nblocks, the shop), or `pages` (a site's pages, styles, pictures, fonts\nand documents, with nothing behind them to write).",
+            "type": "string"
+          },
           "runtime_generation": {
             "description": "Bumped on every runtime rebuild; the page refreshes tool registrations\nwhen it changes.",
             "format": "uint64",
@@ -9404,13 +9449,15 @@
             ]
           },
           "wafer_guest_version": {
-            "description": "`WAFER_GUEST_VERSION` of the `wafer_guest` crate this sandbox serves\n(`GET /b/dev/api/guest`) and compiles blocks against.",
+            "description": "`WAFER_GUEST_VERSION` of the `wafer_guest` crate that a sandbox with\nbackend blocks serves (`GET /b/dev/api/guest`) and compiles them\nagainst.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
           }
         },
         "required": [
+          "offer",
+          "limits",
           "active_generation",
           "runtime_generation",
           "blocks",
@@ -9428,7 +9475,7 @@
       "inputSchema": {
         "properties": {
           "prefix": {
-            "description": "List only files whose workspace path starts with this prefix, e.g.\n`site/` or `blocks/hello/`. Omit to list the whole workspace.",
+            "description": "List only files whose workspace path starts with this prefix, e.g.\n`site/`. Omit to list the whole workspace.",
             "type": [
               "string",
               "null"
@@ -9592,7 +9639,7 @@
             ]
           },
           "path": {
-            "description": "Workspace-relative path under `site/` or `blocks/<name>/`.",
+            "description": "Workspace-relative path under `site/`, or under `blocks/<name>/` where\nthe sandbox offers backend blocks.",
             "type": "string"
           }
         },
@@ -9849,7 +9896,7 @@
       "inputSchema": {
         "properties": {
           "files": {
-            "description": "The files to write, 1 to 64, all under `site/` or all under one\n`blocks/<name>/`. Each entry is exactly a `dev_write_file` request.",
+            "description": "The files to write, 1 to 64, all under `site/`, or all under one\n`blocks/<name>/` where the sandbox offers backend blocks. Each entry is\nexactly a `dev_write_file` request.",
             "items": {
               "description": "Request of `POST /b/dev/api/files/write`.",
               "properties": {
@@ -9881,7 +9928,7 @@
                   ]
                 },
                 "path": {
-                  "description": "Workspace-relative path under `site/` or `blocks/<name>/`.",
+                  "description": "Workspace-relative path under `site/`, or under `blocks/<name>/` where\nthe sandbox offers backend blocks.",
                   "type": "string"
                 }
               },
@@ -11521,11 +11568,11 @@
         "description": "Response of `GET /b/dev/api/reference`.",
         "properties": {
           "markdown": {
-            "description": "The backend-block (Rust) authoring guide, as Markdown: the API, the\nhost services, the namespace rules, the limits, the diagnostic codes,\nand both templates in full.",
+            "description": "The guide for what this sandbox offers, as Markdown. Where backend\nblocks are offered, how to write one in Rust: the API, the host\nservices, the namespace rules, the limits, the diagnostic codes, and\nboth templates in full. Where only a site's pages are: which files are\nkept, how much of them, and what a page may load.",
             "type": "string"
           },
           "site_markdown": {
-            "description": "This sandbox's site-authoring guide, as Markdown: the CSS framework\nit ships, the page skeleton, the storefront element, the catalog API,\nwhat a write refuses. Read it before writing under `site/`. Null when\nthe seed carried none.",
+            "description": "The guide of the site this sandbox started with, as Markdown: the CSS\nframework it ships, the page skeleton, what a write refuses, and,\nwhere there is a shop, the storefront element and the catalog API.\nRead it before writing under `site/`. Null when the seed carried none.",
             "type": [
               "string",
               "null"
@@ -11543,7 +11590,7 @@
             ]
           },
           "wafer_guest_version": {
-            "description": "The `WAFER_GUEST_VERSION` of the guest SDK crate this reference\ndocuments and every scaffolded block depends on.",
+            "description": "The `WAFER_GUEST_VERSION` of the guest SDK crate that every backend\nblock depends on.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -11596,7 +11643,7 @@
                   "type": "integer"
                 },
                 "path": {
-                  "description": "Path inside the archive (`sw.js`, `seed/site/index.html`).",
+                  "description": "Path inside the archive (`sw.js` and `seed/site/index.html` in a bundle\nthat runs, `index.html` in a download of a site's pages).",
                   "type": "string"
                 }
               },
@@ -11613,13 +11660,13 @@
             "type": "string"
           },
           "shell_files": {
-            "description": "How many of `files` are the runtime shell (the service worker, the\nwasm, the loader — everything that makes the folder runnable).",
+            "description": "How many of `files` are the runtime shell (the service worker, the\nwasm, the loader — everything that makes the folder runnable). Zero in\na download of a site's pages.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
           },
           "site_files": {
-            "description": "How many are the site's own files, under `seed/site/`.",
+            "description": "How many are the site's own files: under `seed/site/` in a bundle that\nruns, at their own paths in a download of a site's pages.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -11630,7 +11677,7 @@
               "minimum": 0,
               "type": "integer"
             },
-            "description": "Rows the data snapshot carries, per table — products, offers,\nsettings and accounts (`seed/data.json`).",
+            "description": "Rows the data snapshot carries, per table — products, offers,\nsettings and accounts (`seed/data.json`). Empty in a download of a\nsite's pages, which has no data snapshot.",
             "type": "object"
           },
           "total_bytes": {

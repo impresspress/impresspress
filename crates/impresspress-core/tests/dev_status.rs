@@ -20,11 +20,8 @@ use impresspress_core::{
                 runtime_state::{self, ActivationPhase, RuntimeState},
                 seed_info::{self, SeedInfo},
             },
-            test_support::{
-                dev_status, dev_with_accounts, fake_bypass_rules, signed_in_as, FakeControl,
-                FakeShell,
-            },
-            DevBlock, DevShared, RuntimeControl, ROUTES, WAFER_GUEST_VERSION,
+            test_support::{dev_status, dev_with_accounts, fake_shared, signed_in_as, FakeControl},
+            DevBlock, Offer, RuntimeControl, ROUTES, WAFER_GUEST_VERSION,
         },
     },
     test_support::{
@@ -290,12 +287,7 @@ async fn every_response_is_never_cached() {
 /// `/openapi.json` (and registered as an agent tool) while 404-ing.
 #[test]
 fn routes_and_endpoints_stay_in_lockstep() {
-    let info = DevBlock::new(DevShared::new(
-        FakeControl::new(),
-        fake_bypass_rules(),
-        Some(std::sync::Arc::new(FakeShell::new())),
-    ))
-    .info();
+    let info = DevBlock::new(fake_shared(FakeControl::new(), Offer::Everything)).info();
 
     assert_eq!(ROUTES.len(), info.endpoints.len());
 

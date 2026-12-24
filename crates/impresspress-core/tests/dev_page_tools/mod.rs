@@ -14,10 +14,13 @@
 //! `dev.js` (a `site-runtime` build has the dev block's runtime half only).
 #![cfg(feature = "block-dev")]
 
+use impresspress_core::blocks::dev::{assets, Offer};
 use serde_json::Value;
 
 /// The tools the dev page registers itself (`registerPageTool({ … })` in
 /// `dev.js`), read off the script the block serves, as `{"tools": [ … ]}`.
+/// Which of them a sandbox has is `tools.json`'s to say (`page_tools`); these
+/// are the definitions, all of them, in the words the page has for each.
 ///
 /// Their definitions are JavaScript object literals rather than a document
 /// any endpoint serves, so they are read here with [`js_literal`]: every
@@ -28,7 +31,7 @@ use serde_json::Value;
 /// `tools.json` (checked as `dev.tools`). So no description the page
 /// publishes can sit outside the gate.
 pub fn dev_page_tools() -> Value {
-    let js = impresspress_core::blocks::dev::assets::dev_js();
+    let js = assets::dev_js(Offer::Everything);
     const CALL: &str = "registerPageTool(";
     let mut tools = Vec::new();
     // The two places the name is followed by something other than a literal:
@@ -54,7 +57,7 @@ pub fn dev_page_tools() -> Value {
     // as a literal or added here with the reason it is not a page tool.
     assert_eq!(
         forwarded,
-        ["definition(options)", "call(options)"],
+        ["definition(options, words)", "call(options)"],
         "dev.js passes `registerPageTool` something other than an object literal; the \
          description gate can only read a literal definition"
     );

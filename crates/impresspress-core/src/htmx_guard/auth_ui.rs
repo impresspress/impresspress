@@ -78,8 +78,10 @@ fn caller(action: &str, path: &str) -> Message {
 fn fixture() -> std::pin::Pin<Box<dyn std::future::Future<Output = Fixture>>> {
     Box::pin(async {
         let mut ctx = TestContext::with_auth_and_crypto().await;
-        // One provider configured, so the OAuth start hands off to it.
+        // One provider configured, on a site that has an address, so the OAuth
+        // start hands off to it.
         ctx.set_config(crate::config_vars::ENABLE_OAUTH_KEY, "true");
+        ctx.set_config(crate::config_vars::FRONTEND_URL_KEY, "https://app.example");
         ctx.set_config(
             crate::blocks::auth_ui::OAUTH_GOOGLE_CLIENT_ID_KEY,
             "htmx-guard-client",

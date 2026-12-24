@@ -24,7 +24,7 @@ use wafer_core::interfaces::auth::service::{AuthError, AuthService};
 use wafer_run::{context::Context, ErrorCode, Message};
 
 use crate::common::{
-    auth_fixture, sign_access_token_expired, MintAccessToken, TEST_ISSUER, TEST_MASTER_SECRET,
+    auth_fixture, issuer, sign_access_token_expired, MintAccessToken, TEST_MASTER_SECRET,
 };
 
 fn msg_with_bearer(token: &str) -> Message {
@@ -206,10 +206,10 @@ async fn require_user_rejects_a_refresh_jwt() {
 
 #[tokio::test]
 async fn require_user_rejects_an_expired_access_jwt() {
-    let (_raw, ctx) = fixture().await;
+    let (raw, ctx) = fixture().await;
     let uid = seed_user_id(ctx.as_ref(), "expired@example.com").await;
 
-    let expired = sign_access_token_expired(&uid, chrono::Utc::now().timestamp() - 60);
+    let expired = sign_access_token_expired(&raw, &uid, chrono::Utc::now().timestamp() - 60).await;
 
     let svc = AuthServiceImpl;
     let err = svc
@@ -251,10 +251,6 @@ async fn require_user_rejects_a_stale_auth_version() {
 async fn require_user_rejects_a_foreign_issuer() {
     let (raw, ctx) = fixture().await;
     let uid = seed_user_id(ctx.as_ref(), "iss@example.com").await;
-    assert_eq!(
-        TEST_ISSUER, "http://localhost:5173",
-        "the fixture issuer must be `expected_issuer`'s declared default"
-    );
 
     let token = raw
         .mint_access_token(
@@ -328,7 +324,7 @@ async fn require_user_rejects_an_expired_pat() {
 async fn require_user_rejects_a_token_signed_with_a_foreign_secret() {
     use wafer_block_crypto::primitives;
 
-    let (_raw, ctx) = fixture().await;
+    let (raw, ctx) = fixture().await;
     let uid = seed_user_id(ctx.as_ref(), "foreign@example.com").await;
     assert_ne!(TEST_MASTER_SECRET, "some-other-deployments-master-secret");
 
@@ -339,7 +335,7 @@ async fn require_user_rejects_a_token_signed_with_a_foreign_secret() {
     let mut claims = std::collections::BTreeMap::new();
     claims.insert("sub".to_string(), serde_json::json!(uid));
     claims.insert("type".to_string(), serde_json::json!("access"));
-    claims.insert("iss".to_string(), serde_json::json!(TEST_ISSUER));
+    claims.insert("iss".to_string(), serde_json::json!(issuer(&raw).await));
     let token = primitives::jwt_sign(claims, Duration::from_secs(3600), derived.as_bytes())
         .expect("sign with a foreign key");
 
@@ -407,7 +403,7 @@ async fn require_user_rejects_an_access_jwt_without_a_family() {
     let claims = std::collections::BTreeMap::from([
         ("sub".to_string(), serde_json::json!(uid)),
         ("type".to_string(), serde_json::json!("access")),
-        ("iss".to_string(), serde_json::json!(TEST_ISSUER)),
+        ("iss".to_string(), serde_json::json!(issuer(&raw).await)),
     ]);
     let as_auth_ui = raw
         .fixture()

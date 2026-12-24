@@ -149,6 +149,10 @@ pub async fn handle_resend(
         })
     };
 
+    if let Err(refused) = super::link_can_be_mailed(ctx, msg).await {
+        return refused;
+    }
+
     // DELIBERATE, do not "fix": the `Err` arm is folded into the constant
     // response on purpose. It is the same collapse the T4 sweep removes
     // everywhere else, and here it is the feature — an answer that varied

@@ -87,9 +87,10 @@ pub enum SandboxShell {
     /// wants its pages free to embed a third-party iframe.
     Site,
     /// The development sandbox itself: the runtime half plus `/b/dev`. The
-    /// service worker bypasses [`SEED_BYPASS_PREFIX`] and answers every
-    /// bypassed same-origin request itself, adding the cross-origin-isolation
-    /// headers the in-browser compiler's worker needs.
+    /// service worker bypasses [`SEED_BYPASS_PREFIX`]. Where blocks compile
+    /// ([`SandboxOffer::Everything`]) it also answers every bypassed
+    /// same-origin request itself, adding the cross-origin-isolation headers
+    /// the in-browser compiler's worker needs.
     Workspace,
 }
 
@@ -116,6 +117,46 @@ impl SandboxShell {
     /// the seed served under [`SEED_BYPASS_PREFIX`] on a cold boot.
     pub const fn runs_the_site_runtime(self) -> bool {
         matches!(self, Self::Site | Self::Workspace)
+    }
+}
+
+/// What a [`SandboxShell::Workspace`] bundle offers whoever works in it.
+/// `sw.js.tmpl`'s `__SANDBOX_OFFER__` placeholder renders [`Self::as_str`]
+/// into ONE constant, `const SANDBOX_OFFER = '…';`, which the worker hands
+/// `initialize({ offer })` and reads for the isolation-header passthrough.
+///
+/// Unlike the mode, this is a setting of the bundle and of nothing else: the
+/// runtime wasm is the same for both, so there is nothing to compare it with
+/// and the runtime is told. The spelling is the same everywhere it appears:
+/// `[sandbox] offer = "pages"` in `impresspress.toml`, this enum,
+/// `const SANDBOX_OFFER = 'pages';` in the shipped `sw.js`, and
+/// `impresspress-core`'s `blocks::dev::Offer`, which knows what the difference
+/// is. This crate depends on no impresspress crate, so
+/// `crates/impresspress/tests/seed_bypass_prefix.rs` compares the two lists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxOffer {
+    /// The whole workspace: files of any kind, backend blocks and the
+    /// compiler that builds them, and an export that runs on its own.
+    #[default]
+    Everything,
+    /// The pages of a site and nothing else: no compiler, so no isolation
+    /// headers, and a download that is the site's own files, so no export
+    /// shell.
+    Pages,
+}
+
+impl SandboxOffer {
+    /// Every offer there is.
+    pub const ALL: [Self; 2] = [Self::Everything, Self::Pages];
+
+    /// The offer as `sw.js` spells it: `'everything'` or `'pages'` — the same
+    /// words `[sandbox] offer` takes.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Everything => "everything",
+            Self::Pages => "pages",
+        }
     }
 }
 
@@ -178,22 +219,29 @@ pub struct AppConfig {
     /// — [`SandboxShell`]. **Default: [`SandboxShell::None`].** Driven by
     /// `[sandbox] mode` in `impresspress.toml`.
     pub sandbox: SandboxShell,
+    /// What this bundle's workspace offers — [`SandboxOffer`].
+    /// **Default: [`SandboxOffer::Everything`].** Driven by `[sandbox] offer`
+    /// in `impresspress.toml`. [`run`] refuses [`SandboxOffer::Pages`] for any
+    /// bundle but a [`SandboxShell::Workspace`]: nothing else offers anything.
+    pub offer: SandboxOffer,
     /// Whether this bundle's deployment carries an export shell at
     /// [`EXPORT_SHELL_ROOT`]. **Default: false.** Only a
-    /// [`SandboxShell::Workspace`] bundle may: [`run`] refuses it for any other
-    /// mode, because the export shell is what the WORKSPACE's export copies.
+    /// [`SandboxShell::Workspace`] bundle that offers
+    /// [`SandboxOffer::Everything`] may: the export shell is what the export
+    /// of such a workspace copies, and nothing else reads it, so [`run`]
+    /// refuses it for any other bundle.
     /// When set, `sw.js` hands `initialize({ exportShell })` that root; when
     /// not, `null`. Driven by `[sandbox] export_shell` in `impresspress.toml`,
     /// whose directory the `impresspress` CLI copies there after `run`
     /// returns — `run` itself writes no file for it.
     ///
-    /// `run` does NOT require it of a workspace bundle. It could only require
-    /// the flag, never the files — those are the CLI's to lay down — so the
-    /// rule that a workspace carries a shell lives where both are known: the
-    /// CLI's `[sandbox]` parser refuses a workspace without `export_shell`. A
-    /// workspace bundle built some other way without one still boots, and its
-    /// export refuses, naming the missing shell — never falls back to the
-    /// sandbox's own runtime.
+    /// `run` does NOT require it of a workspace that offers everything. It
+    /// could only require the flag, never the files — those are the CLI's to
+    /// lay down — so the rule that such a workspace carries a shell lives
+    /// where both are known: the CLI's `[sandbox]` parser refuses one without
+    /// `export_shell`. A bundle built some other way without one still boots,
+    /// and its export refuses, naming the missing shell — never falls back to
+    /// the sandbox's own runtime.
     pub export_shell: bool,
     /// An HTML fragment the boot shell (`index.html`) shows under its title.
     /// **Default: none.**
@@ -275,6 +323,21 @@ pub fn run(pkg_dir: &Path, repo_dir: &Path, app: AppConfig) -> Result<()> {
              bundle's sandbox mode is '{}', not 'workspace'",
             app.sandbox.as_str()
         );
+    }
+    if app.offer == SandboxOffer::Pages {
+        if app.sandbox != SandboxShell::Workspace {
+            anyhow::bail!(
+                "only a development sandbox offers 'pages', but this bundle's sandbox mode is \
+                 '{}', not 'workspace'",
+                app.sandbox.as_str()
+            );
+        }
+        if app.export_shell {
+            anyhow::bail!(
+                "a development sandbox that offers 'pages' downloads the site's own files, so \
+                 there is no export shell for it to ship; build it without one"
+            );
+        }
     }
 
     // --- Discovery -----------------------------------------------------------
@@ -614,6 +677,9 @@ fn build_template_vars(
     // Rendered between the quotes of `const SANDBOX = '__SANDBOX__';` — one
     // of three fixed words, none of which needs escaping.
     vars.insert("SANDBOX".to_string(), app.sandbox.as_str().to_string());
+    // The same, between the quotes of `const SANDBOX_OFFER = '…';`: one of
+    // two fixed words, whatever the mode.
+    vars.insert("SANDBOX_OFFER".to_string(), app.offer.as_str().to_string());
     // Rendered as a JavaScript value, `const EXPORT_SHELL = __EXPORT_SHELL__;`:
     // the root as a JSON string, or `null` for a bundle that carries none.
     vars.insert(

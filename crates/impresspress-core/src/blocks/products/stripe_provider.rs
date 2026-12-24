@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use wafer_core::clients::config;
-use wafer_run::{context::Context, ErrorCode, WaferError};
+use wafer_run::{context::Context, ErrorCode, Message, WaferError};
 
 use super::{
     config::{
@@ -25,7 +25,10 @@ use super::{
     stripe_client::{publishable_livemode, secret_livemode, StripeClient, DEFAULT_API_VERSION},
     stripe_secret_operations_allowed,
 };
-use crate::{config_vars::FRONTEND_URL_KEY, util::RecordExt};
+use crate::{
+    site_address::{link_origin, SiteOrigin},
+    util::RecordExt,
+};
 
 fn bool_at(value: &Value, pointer: &str) -> bool {
     value
@@ -241,10 +244,13 @@ pub(crate) async fn connection_status(
     })
 }
 
-async fn validate_redirect(ctx: &dyn Context, url: &str) -> Result<(), WaferError> {
-    let frontend = config::get_default(ctx, FRONTEND_URL_KEY, "http://localhost:5173").await?;
+async fn validate_redirect(
+    ctx: &dyn Context,
+    site: Option<&SiteOrigin>,
+    url: &str,
+) -> Result<(), WaferError> {
     let allowed = config::get_default(ctx, CHECKOUT_ALLOWED_ORIGINS, "").await?;
-    if url.trim().is_empty() || !super::stripe::is_allowed_checkout_url(url, &frontend, &allowed) {
+    if url.trim().is_empty() || !super::stripe::is_allowed_checkout_url(url, site, &allowed) {
         return Err(WaferError::new(
             ErrorCode::InvalidArgument,
             "redirect URL must use a configured application origin",
@@ -316,13 +322,16 @@ pub(crate) async fn seller_status(
     repo::seller_accounts::to_contract(&record, fee)
 }
 
+/// Start Stripe onboarding for the user whose request `msg` is.
 pub(crate) async fn start_seller_onboarding(
     ctx: &dyn Context,
-    user_id: &str,
+    msg: &Message,
     request: &SellerOnboardingRequest,
 ) -> Result<SellerOnboardingResponse, WaferError> {
-    validate_redirect(ctx, &request.return_url).await?;
-    validate_redirect(ctx, &request.refresh_url).await?;
+    let user_id = msg.user_id();
+    let site = link_origin(ctx, msg).await?.ok();
+    validate_redirect(ctx, site.as_ref(), &request.return_url).await?;
+    validate_redirect(ctx, site.as_ref(), &request.refresh_url).await?;
     let fee = seller_fee_bps(ctx).await?;
     let client = StripeClient::load(ctx).await?;
     let mut local = repo::seller_accounts::ensure_for_user(ctx, user_id).await?;
@@ -461,12 +470,15 @@ pub(crate) async fn seller_dashboard_link(
     Ok(ProviderRedirect { url })
 }
 
+/// A Billing Portal session for the user whose request `msg` is.
 pub(crate) async fn billing_portal_link(
     ctx: &dyn Context,
-    user_id: &str,
+    msg: &Message,
     request: &BillingPortalRequest,
 ) -> Result<ProviderRedirect, WaferError> {
-    validate_redirect(ctx, &request.return_url).await?;
+    let user_id = msg.user_id();
+    let site = link_origin(ctx, msg).await?.ok();
+    validate_redirect(ctx, site.as_ref(), &request.return_url).await?;
     let client = StripeClient::load(ctx).await?;
     let order_context =
         repo::purchases::customer_for_buyer(ctx, user_id, request.order_id.as_deref()).await?;

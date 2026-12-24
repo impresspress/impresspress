@@ -955,10 +955,7 @@ mod auth_version_cache_tests {
 /// - `"bootstrap"` — bootstrap-token redemption (see [`bootstrap`]).
 pub(crate) mod helpers {
     use super::*;
-    use crate::{
-        blocks::auth::config::ALLOWED_EMAIL_DOMAINS_KEY,
-        config_vars::{ALLOW_SIGNUP_KEY, ENVIRONMENT_KEY},
-    };
+    use crate::{blocks::auth::config::ALLOWED_EMAIL_DOMAINS_KEY, config_vars::ALLOW_SIGNUP_KEY};
 
     /// `user_id`'s roles: the names of its `user_roles` grants, the one
     /// representation of a role (auth migration 016).
@@ -1268,21 +1265,20 @@ pub(crate) mod helpers {
         Ok((access_token, refresh_token, family))
     }
 
-    /// The `; Secure` attribute, or nothing on a development deployment that
-    /// serves plain HTTP (where a `Secure` cookie would be dropped by the
-    /// browser and nothing would work).
+    /// The `; Secure` attribute, or nothing where the site is on plain HTTP
+    /// (where a `Secure` cookie would be dropped by the browser and nothing
+    /// would work).
     ///
     /// Every cookie this app sets shares the rule, so it is resolved here
-    /// rather than re-derived from `WAFER_RUN_SHARED__ENVIRONMENT` per cookie.
+    /// rather than re-derived from
+    /// [`cookies_are_secure`](crate::site_address::cookies_are_secure) per
+    /// cookie. `msg` is the request that the cookie answers.
     pub(crate) async fn cookie_secure_attribute(
         ctx: &dyn wafer_run::context::Context,
+        msg: &wafer_run::Message,
     ) -> Result<&'static str, WaferError> {
-        let env = config_client::get_default(ctx, ENVIRONMENT_KEY, "development").await?;
-        Ok(if env.to_lowercase() == "development" {
-            ""
-        } else {
-            "; Secure"
-        })
+        let secure = crate::site_address::cookies_are_secure(ctx, msg).await?;
+        Ok(if secure { "; Secure" } else { "" })
     }
 
     /// The `auth_token` cookie carrying `token`.
@@ -1295,12 +1291,13 @@ pub(crate) mod helpers {
         token: &str,
         max_age: u64,
         ctx: &dyn wafer_run::context::Context,
+        msg: &wafer_run::Message,
     ) -> Result<String, WaferError> {
         Ok(format!(
             "auth_token={}; HttpOnly; Path=/; SameSite=Lax; Max-Age={}{}",
             token,
             max_age,
-            cookie_secure_attribute(ctx).await?
+            cookie_secure_attribute(ctx, msg).await?
         ))
     }
 
@@ -1308,8 +1305,9 @@ pub(crate) mod helpers {
     /// What logout and revoking the current device answer with.
     pub(crate) async fn clear_auth_cookie(
         ctx: &dyn wafer_run::context::Context,
+        msg: &wafer_run::Message,
     ) -> Result<String, WaferError> {
-        auth_cookie("", 0, ctx).await
+        auth_cookie("", 0, ctx, msg).await
     }
 
     /// Resolve the configured minimum signup password length
@@ -1680,6 +1678,7 @@ pub(crate) mod helpers {
     /// are private to `helpers`, and this is their one caller there.
     ///
     /// `rotation` says which family the tokens belong to: see [`Rotation`].
+    /// `msg` is the request that signs in, which the cookie answers.
     ///
     /// [B12] The session row is keyed by that family, not by the access
     /// token, so a rotation touches the row the device already has instead of
@@ -1709,6 +1708,7 @@ pub(crate) mod helpers {
     )]
     pub(crate) async fn issue_tokens_and_cookie(
         ctx: &dyn wafer_run::context::Context,
+        msg: &wafer_run::Message,
         _issuance: crate::csrf::SessionIssuance,
         lifetime: &SessionLifetime,
         user_id: &str,
@@ -1758,7 +1758,7 @@ pub(crate) mod helpers {
         let access_lifetime = access_token_lifetime_secs(ctx)
             .await
             .map_err(wafer_run::OutputStream::error)?;
-        let cookie = auth_cookie(&access_token, access_lifetime, ctx)
+        let cookie = auth_cookie(&access_token, access_lifetime, ctx, msg)
             .await
             .map_err(wafer_run::OutputStream::error)?;
 

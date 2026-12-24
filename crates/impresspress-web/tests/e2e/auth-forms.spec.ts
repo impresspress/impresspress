@@ -79,4 +79,23 @@ test.describe('auth forms', () => {
     await signIn(page);
     await page.waitForURL('**/b/storage/');
   });
+
+  test('a setting named in the message stays inside its box on a phone', async ({ page }) => {
+    // The answer of a site that a phone opened by its IP address, before that
+    // address is set. The setting with its value is one long word.
+    const message =
+      "Signing in over http needs this site's address. Set " +
+      "WAFER_RUN_SHARED__FRONTEND_URL=http://192.168.178.123:8090 in the server's environment " +
+      'and start it again, or open the site over https.';
+    await page.route('**/b/auth/api/login', (route) =>
+      route.fulfill({ status: 400, json: { error: 'InvalidArgument', message } }),
+    );
+    await page.setViewportSize({ width: 360, height: 740 });
+    await page.goto('/b/auth/login', { waitUntil: 'networkidle' });
+    await signIn(page);
+
+    const alert = page.getByRole('alert');
+    await expect(alert).toHaveText(message);
+    expect(await alert.evaluate((box) => box.scrollWidth - box.clientWidth)).toBe(0);
+  });
 });

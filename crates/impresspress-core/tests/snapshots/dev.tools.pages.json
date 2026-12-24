@@ -1,0 +1,2325 @@
+{
+  "page_tools": [
+    {
+      "description": "Download the site's files as they are now, as a zip: every file at its own path, and a `README.txt` that says how to look at them. Returns what the download contains; use `dev_export_manifest` to see that without downloading.",
+      "name": "dev_export"
+    }
+  ],
+  "schema_version": 1,
+  "tools": [
+    {
+      "description": "Read the sandbox state: what is kept here and its limits, the generation that is live, any activation in progress. Call this first.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "invocation": {
+        "body_params": [],
+        "method": "get",
+        "path": "/b/dev/api/status",
+        "path_params": [],
+        "query_params": []
+      },
+      "name": "dev_status",
+      "outputSchema": {
+        "additionalProperties": false,
+        "description": "Response of `GET /b/dev/api/status`.",
+        "properties": {
+          "activation": {
+            "additionalProperties": false,
+            "description": "The activation in progress, or one that failed and is still to be put\nback; null when there is neither.",
+            "properties": {
+              "detail": {
+                "description": "Human-readable detail for the progress panel: why it failed, for phase\n`failed`, and empty for every other.",
+                "type": "string"
+              },
+              "generation_id": {
+                "description": "The generation being activated.",
+                "type": "string"
+              },
+              "phase": {
+                "description": "Which phase it has reached.",
+                "oneOf": [
+                  {
+                    "const": "idle",
+                    "description": "Nothing in flight.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "validating",
+                    "description": "Hashes, manifests and guests are being checked.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "building_runtime",
+                    "description": "A candidate runtime is being constructed from the block set.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "publishing",
+                    "description": "The site files are being written into `wafer-run/web/site`.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "active",
+                    "description": "The generation is live.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "failed",
+                    "description": "The activation failed, and what it changed is not all put back yet:\nthe next publish or start tries again. The previous generation is\nstill the active one.",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "generation_id",
+              "phase",
+              "detail"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "active_generation": {
+            "additionalProperties": false,
+            "description": "The active generation, or null on a fresh instance.",
+            "properties": {
+              "activated_at": {
+                "description": "RFC 3339 time the generation went live, or null if it never did.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "blocks": {
+                "description": "Number of blocks in the generation's block manifest, or null when its\nstored manifest cannot be read back.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "cause": {
+                "description": "What created this generation.",
+                "oneOf": [
+                  {
+                    "const": "site_write",
+                    "description": "A `site/**` write. Site-only — no runtime rebuild.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "site_delete",
+                    "description": "A `site/**` delete. Site-only — no runtime rebuild.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "block_compile",
+                    "description": "A successful compile stage; the block set changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "block_remove",
+                    "description": "A block was removed; the block set changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "rollback",
+                    "description": "A republish of an earlier generation's manifests.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "seed",
+                    "description": "Generation 0, imported from the seed bundle on cold boot.",
+                    "type": "string"
+                  }
+                ]
+              },
+              "created_at": {
+                "description": "RFC 3339 creation time.",
+                "type": "string"
+              },
+              "failure_message": {
+                "description": "Why the generation failed: set when `status` is `failed`, null\notherwise.\n\nWhen its validation or activation failed, this is the message a\nrequest that publishes it is refused with, and it names what failed:\nsite content or a block artifact that is not stored, the error that\nstopped the blocks from loading, or a storage failure. When the\nsandbox stopped before its activation finished, it says that instead,\nwhich is not a verdict on the generation's content. When the sandbox\ncould not read the generation's stored manifest back on its next start,\nit says that, and `site_files` and `blocks` are null.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "description": "Generation id.",
+                "type": "string"
+              },
+              "parent_id": {
+                "description": "The generation this one was derived from, or null for the first.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "site_files": {
+                "description": "Number of files in the generation's site manifest, or null when its\nstored manifest cannot be read back (`failure_message` then says so\nfor a generation the sandbox abandoned over it).",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "status": {
+                "description": "Where the generation sits in its lifecycle.",
+                "oneOf": [
+                  {
+                    "const": "staged",
+                    "description": "Recorded, not yet examined.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "validating",
+                    "description": "Blobs, artifacts and guests are being checked.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "activating",
+                    "description": "The runtime swap and site publish are in progress.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "active",
+                    "description": "Currently serving.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "failed",
+                    "description": "Abandoned: its validation or activation failed, the sandbox stopped\nbefore its activation finished, or on the next start its stored\nmanifest could not be read back. `failure_message` says which.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "superseded",
+                    "description": "No longer serving — replaced by a later generation.\n\nWritten by the activation that replaced it, and by nothing else. It is\nnot an ageing marker: a generation that falls out of the retention\nwindow is deleted rather than relabelled, so a `failed` generation\nstill reads as `failed` for as long as the ledger keeps it.",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "parent_id",
+              "cause",
+              "status",
+              "created_at",
+              "activated_at",
+              "failure_message",
+              "site_files",
+              "blocks"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "blocks": {
+            "description": "Blocks in the active generation.",
+            "items": {
+              "additionalProperties": false,
+              "description": "A block serving in the active generation.",
+              "properties": {
+                "artifact_sha256": {
+                  "description": "SHA-256 of the artifact the block was loaded from, hex-encoded.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Registered block name.",
+                  "type": "string"
+                },
+                "routes": {
+                  "description": "Route prefixes the block serves, with the access tier the router\nenforces for each.",
+                  "items": {
+                    "description": "One route prefix a dynamically-registered block serves.",
+                    "properties": {
+                      "access": {
+                        "description": "Access tier the router enforces for the prefix.",
+                        "oneOf": [
+                          {
+                            "const": "Public",
+                            "description": "No auth check; anyone may reach the route.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "Authenticated",
+                            "description": "A resolved user identity is required.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "Admin",
+                            "description": "The `admin` role is required.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      "prefix": {
+                        "description": "Route prefix, normalized and under `/b/{block}/`.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "prefix",
+                      "access"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "name",
+                "artifact_sha256",
+                "routes"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "limits": {
+            "additionalProperties": false,
+            "description": "How much this sandbox keeps.",
+            "properties": {
+              "file_bytes": {
+                "description": "Most bytes in one file.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "files": {
+                "description": "Most files.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "site_bytes": {
+                "description": "Most bytes in the site's files together, or null where only what the\nsandbox stores in all is limited.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "files",
+              "file_bytes",
+              "site_bytes"
+            ],
+            "type": "object"
+          },
+          "offer": {
+            "description": "What this sandbox offers: `everything` (files of any kind, backend\nblocks, the shop), or `pages` (a site's pages, styles, pictures, fonts\nand documents, with nothing behind them to write).",
+            "type": "string"
+          },
+          "runtime_generation": {
+            "description": "Bumped on every runtime rebuild; the page refreshes tool registrations\nwhen it changes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "seed_error": {
+            "description": "Why the seed its origin serves is not live on this instance, if it is not.\n\nNull once the seed is live, and where the origin serves none. A sandbox\nwhose seed was refused boots with an empty site and no other sign of\nit, so this is where the cause is read. The next load tries a missed or\nrefused import again, until the sandbox is in use.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "storage": {
+            "additionalProperties": false,
+            "description": "What the sandbox's content stores hold right now.",
+            "properties": {
+              "artifacts": {
+                "description": "How many compiled block artifacts are stored.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "artifacts_bytes": {
+                "description": "Total size of those artifacts, in bytes.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "blobs": {
+                "description": "How many content-addressed blobs are stored. Includes blobs no file\nnames any more but a retained generation still does.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "blobs_bytes": {
+                "description": "Total size of those blobs, in bytes.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "retained_generations": {
+                "description": "How many generations the ledger is keeping: the retention window, plus\nanything older that is still serving or still in flight.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "workspace_files": {
+                "description": "How many files the workspace currently holds.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "blobs",
+              "blobs_bytes",
+              "artifacts",
+              "artifacts_bytes",
+              "workspace_files",
+              "retained_generations"
+            ],
+            "type": "object"
+          },
+          "template": {
+            "description": "The template this sandbox was seeded from, or null when the seed\ncarried no sandbox block. What an agent reads to know which guide\n`dev_read_reference.site_markdown` will be.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wafer_guest_version": {
+            "description": "`WAFER_GUEST_VERSION` of the `wafer_guest` crate that a sandbox with\nbackend blocks serves (`GET /b/dev/api/guest`) and compiles them\nagainst.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "offer",
+          "limits",
+          "active_generation",
+          "runtime_generation",
+          "blocks",
+          "activation",
+          "storage",
+          "wafer_guest_version",
+          "seed_error",
+          "template"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "List the site's files with their sizes and hashes, optionally only those whose path starts with `prefix` (e.g. `site/images/`).",
+      "inputSchema": {
+        "properties": {
+          "prefix": {
+            "description": "List only files whose workspace path starts with this prefix, e.g.\n`site/`. Omit to list the whole workspace.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "invocation": {
+        "body_params": [],
+        "method": "get",
+        "path": "/b/dev/api/files",
+        "path_params": [],
+        "query_params": [
+          "prefix"
+        ]
+      },
+      "name": "dev_list_files",
+      "outputSchema": {
+        "additionalProperties": false,
+        "description": "Response of `GET /b/dev/api/files`.",
+        "properties": {
+          "files": {
+            "description": "Matching files, in path order.",
+            "items": {
+              "additionalProperties": false,
+              "description": "One file in the workspace: where it is, which blob holds it and how big\nit is.\n\nThe same type is what a generation's site manifest is made of — a\ngeneration *is* the workspace's `site/` entries, frozen — so there is one\ndefinition rather than a wire type and a stored type that have to be kept\nin step.",
+              "properties": {
+                "path": {
+                  "description": "Where the file lives. Workspace-relative (`site/index.html`) in the\nfiles API; relative to its area's root (`index.html`) in a\ngeneration's site manifest and in a block's source listing.",
+                  "type": "string"
+                },
+                "sha256": {
+                  "description": "SHA-256 of the file's content-addressed blob, hex-encoded.",
+                  "type": "string"
+                },
+                "size": {
+                  "description": "Size in bytes.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path",
+                "sha256",
+                "size"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Read one workspace file's content and its SHA-256. Pass the hash back as `expected_sha256` on `dev_write_file` or `dev_delete_file` to avoid overwriting an edit you have not seen.",
+      "inputSchema": {
+        "properties": {
+          "path": {
+            "description": "Workspace-relative path, e.g. `site/index.html`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "invocation": {
+        "body_params": [
+          "path"
+        ],
+        "method": "post",
+        "path": "/b/dev/api/files/read",
+        "path_params": [],
+        "query_params": []
+      },
+      "name": "dev_read_file",
+      "outputSchema": {
+        "additionalProperties": false,
+        "description": "Response of `POST /b/dev/api/files/read`.",
+        "properties": {
+          "content": {
+            "description": "The file's content, in `encoding`.",
+            "type": "string"
+          },
+          "encoding": {
+            "description": "How `content` is encoded. Text files come back as `utf8`; anything\nelse, including text that is not valid UTF-8, comes back as `base64`.",
+            "oneOf": [
+              {
+                "const": "utf8",
+                "description": "`content` is the file's text. The default.",
+                "type": "string"
+              },
+              {
+                "const": "base64",
+                "description": "`content` is the file's bytes, standard base64 with padding.",
+                "type": "string"
+              }
+            ]
+          },
+          "path": {
+            "description": "Workspace-relative path that was read.",
+            "type": "string"
+          },
+          "sha256": {
+            "description": "SHA-256 of the content, hex-encoded. Pass it back as\n`expected_sha256` to write over what you just read.",
+            "type": "string"
+          },
+          "size": {
+            "description": "Size in bytes of the decoded content.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "sha256",
+          "size",
+          "encoding",
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Write a file of the site under `site/`: a page, a stylesheet, a picture, a font or a document (`dev_read_reference` lists what is kept). The change is live at once, as a new generation. `expected_sha256` is required: the file's current hash to replace it (a seeded sandbox starts with files such as `site/index.html`; `dev_list_files` lists every hash), `null` to create it.",
+      "inputSchema": {
+        "properties": {
+          "content": {
+            "description": "The file's content, in `encoding`.",
+            "type": "string"
+          },
+          "encoding": {
+            "default": "utf8",
+            "description": "How `content` is encoded. Defaults to `utf8`.",
+            "oneOf": [
+              {
+                "const": "utf8",
+                "description": "`content` is the file's text. The default.",
+                "type": "string"
+              },
+              {
+                "const": "base64",
+                "description": "`content` is the file's bytes, standard base64 with padding.",
+                "type": "string"
+              }
+            ]
+          },
+          "expected_sha256": {
+            "description": "Required. The SHA-256 the file has now — as `dev_list_files`,\n`dev_read_file` or your last write reported it — or `null` to say the\nfile does not exist yet. A seeded sandbox starts with files of its own\n(usually `site/index.html`), so look a path up in `dev_list_files`\nbefore writing `null` to it. A hash that no longer matches, or `null`\nfor a path that holds a file, is refused with `409` and the file's\ncurrent hash; nothing is written. Leaving the key out is a `400`\nnaming each such file with its current hash, or saying it does not\nexist yet; send that hash only if it is the one you read.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "Workspace-relative path under `site/`, or under `blocks/<name>/` where\nthe sandbox offers backend blocks.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "content",
+          "expected_sha256",
+          "path"
+        ],
+        "type": "object"
+      },
+      "invocation": {
+        "body_params": [
+          "content",
+          "encoding",
+          "expected_sha256",
+          "path"
+        ],
+        "method": "post",
+        "path": "/b/dev/api/files/write",
+        "path_params": [],
+        "query_params": []
+      },
+      "name": "dev_write_file",
+      "outputSchema": {
+        "additionalProperties": false,
+        "description": "Response of `POST /b/dev/api/files/write`.",
+        "properties": {
+          "generation": {
+            "additionalProperties": false,
+            "description": "The generation this write published, when it published one. A write\nunder `site/` publishes; a write under `blocks/` does not — only a\ncompile turns block source into a published block.",
+            "properties": {
+              "activated_at": {
+                "description": "RFC 3339 time the generation went live, or null if it never did.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "blocks": {
+                "description": "Number of blocks in the generation's block manifest, or null when its\nstored manifest cannot be read back.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "cause": {
+                "description": "What created this generation.",
+                "oneOf": [
+                  {
+                    "const": "site_write",
+                    "description": "A `site/**` write. Site-only — no runtime rebuild.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "site_delete",
+                    "description": "A `site/**` delete. Site-only — no runtime rebuild.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "block_compile",
+                    "description": "A successful compile stage; the block set changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "block_remove",
+                    "description": "A block was removed; the block set changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "rollback",
+                    "description": "A republish of an earlier generation's manifests.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "seed",
+                    "description": "Generation 0, imported from the seed bundle on cold boot.",
+                    "type": "string"
+                  }
+                ]
+              },
+              "created_at": {
+                "description": "RFC 3339 creation time.",
+                "type": "string"
+              },
+              "failure_message": {
+                "description": "Why the generation failed: set when `status` is `failed`, null\notherwise.\n\nWhen its validation or activation failed, this is the message a\nrequest that publishes it is refused with, and it names what failed:\nsite content or a block artifact that is not stored, the error that\nstopped the blocks from loading, or a storage failure. When the\nsandbox stopped before its activation finished, it says that instead,\nwhich is not a verdict on the generation's content. When the sandbox\ncould not read the generation's stored manifest back on its next start,\nit says that, and `site_files` and `blocks` are null.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "description": "Generation id.",
+                "type": "string"
+              },
+              "parent_id": {
+                "description": "The generation this one was derived from, or null for the first.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "site_files": {
+                "description": "Number of files in the generation's site manifest, or null when its\nstored manifest cannot be read back (`failure_message` then says so\nfor a generation the sandbox abandoned over it).",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "status": {
+                "description": "Where the generation sits in its lifecycle.",
+                "oneOf": [
+                  {
+                    "const": "staged",
+                    "description": "Recorded, not yet examined.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "validating",
+                    "description": "Blobs, artifacts and guests are being checked.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "activating",
+                    "description": "The runtime swap and site publish are in progress.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "active",
+                    "description": "Currently serving.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "failed",
+                    "description": "Abandoned: its validation or activation failed, the sandbox stopped\nbefore its activation finished, or on the next start its stored\nmanifest could not be read back. `failure_message` says which.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "superseded",
+                    "description": "No longer serving — replaced by a later generation.\n\nWritten by the activation that replaced it, and by nothing else. It is\nnot an ageing marker: a generation that falls out of the retention\nwindow is deleted rather than relabelled, so a `failed` generation\nstill reads as `failed` for as long as the ledger keeps it.",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "parent_id",
+              "cause",
+              "status",
+              "created_at",
+              "activated_at",
+              "failure_message",
+              "site_files",
+              "blocks"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "Workspace-relative path that was written.",
+            "type": "string"
+          },
+          "progress": {
+            "description": "One entry per phase the write's activation passed through, with how\nlong it took. The last is `active`. Empty when nothing was published.",
+            "items": {
+              "additionalProperties": false,
+              "description": "One phase of an activation, with how long it took.\n\nPublished in the result of every call that activates a generation — file\nwrites and deletes, staging, block removal, rollback — so the caller that\nasked for a change sees where its time went.",
+              "properties": {
+                "detail": {
+                  "description": "Human-readable detail for the progress panel.",
+                  "type": "string"
+                },
+                "ms": {
+                  "description": "Milliseconds spent in it.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "phase": {
+                  "description": "The phase this step covers.",
+                  "oneOf": [
+                    {
+                      "const": "idle",
+                      "description": "Nothing in flight.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "validating",
+                      "description": "Hashes, manifests and guests are being checked.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "building_runtime",
+                      "description": "A candidate runtime is being constructed from the block set.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "publishing",
+                      "description": "The site files are being written into `wafer-run/web/site`.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "active",
+                      "description": "The generation is live.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "failed",
+                      "description": "The activation failed, and what it changed is not all put back yet:\nthe next publish or start tries again. The previous generation is\nstill the active one.",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "phase",
+                "ms",
+                "detail"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "sha256": {
+            "description": "SHA-256 of the stored content, hex-encoded. Pass it as the next\nwrite's `expected_sha256`.",
+            "type": "string"
+          },
+          "size": {
+            "description": "Size in bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "sha256",
+          "size",
+          "generation",
+          "progress"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Write several files of the site as ONE change, live at once as one new generation. Every `expected_sha256` is checked before anything is written; any mismatch refuses the whole batch and lists every conflict. Each entry needs its own `expected_sha256`: the current hash for a file that exists (a seeded sandbox starts with `site/index.html`), `null` for a new one. Use it for several pages at once; `dev_write_file` for one file.",
+      "inputSchema": {
+        "properties": {
+          "files": {
+            "description": "The files to write, 1 to 64, all under `site/`, or all under one\n`blocks/<name>/` where the sandbox offers backend blocks. Each entry is\nexactly a `dev_write_file` request.",
+            "items": {
+              "description": "Request of `POST /b/dev/api/files/write`.",
+              "properties": {
+                "content": {
+                  "description": "The file's content, in `encoding`.",
+                  "type": "string"
+                },
+                "encoding": {
+                  "default": "utf8",
+                  "description": "How `content` is encoded. Defaults to `utf8`.",
+                  "oneOf": [
+                    {
+                      "const": "utf8",
+                      "description": "`content` is the file's text. The default.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "base64",
+                      "description": "`content` is the file's bytes, standard base64 with padding.",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "expected_sha256": {
+                  "description": "Required. The SHA-256 the file has now — as `dev_list_files`,\n`dev_read_file` or your last write reported it — or `null` to say the\nfile does not exist yet. A seeded sandbox starts with files of its own\n(usually `site/index.html`), so look a path up in `dev_list_files`\nbefore writing `null` to it. A hash that no longer matches, or `null`\nfor a path that holds a file, is refused with `409` and the file's\ncurrent hash; nothing is written. Leaving the key out is a `400`\nnaming each such file with its current hash, or saying it does not\nexist yet; send that hash only if it is the one you read.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "path": {
+                  "description": "Workspace-relative path under `site/`, or under `blocks/<name>/` where\nthe sandbox offers backend blocks.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "content",
+                "expected_sha256"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "type": "object"
+      },
+      "invocation": {
+        "body_params": [
+          "files"
+        ],
+        "method": "post",
+        "path": "/b/dev/api/files/write-batch",
+        "path_params": [],
+        "query_params": []
+      },
+      "name": "dev_write_files",
+      "outputSchema": {
+        "additionalProperties": false,
+        "description": "Response of `POST /b/dev/api/files/write-batch`.",
+        "properties": {
+          "files": {
+            "description": "Every file written, in path order, each with the hash to pass as its\nnext `expected_sha256`.",
+            "items": {
+              "additionalProperties": false,
+              "description": "One file in the workspace: where it is, which blob holds it and how big\nit is.\n\nThe same type is what a generation's site manifest is made of — a\ngeneration *is* the workspace's `site/` entries, frozen — so there is one\ndefinition rather than a wire type and a stored type that have to be kept\nin step.",
+              "properties": {
+                "path": {
+                  "description": "Where the file lives. Workspace-relative (`site/index.html`) in the\nfiles API; relative to its area's root (`index.html`) in a\ngeneration's site manifest and in a block's source listing.",
+                  "type": "string"
+                },
+                "sha256": {
+                  "description": "SHA-256 of the file's content-addressed blob, hex-encoded.",
+                  "type": "string"
+                },
+                "size": {
+                  "description": "Size in bytes.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path",
+                "sha256",
+                "size"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "generation": {
+            "additionalProperties": false,
+            "description": "The one generation the batch published, or null for a `blocks/`\nbatch — only a compile turns block source into a published block.",
+            "properties": {
+              "activated_at": {
+                "description": "RFC 3339 time the generation went live, or null if it never did.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "blocks": {
+                "description": "Number of blocks in the generation's block manifest, or null when its\nstored manifest cannot be read back.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "cause": {
+                "description": "What created this generation.",
+                "oneOf": [
+                  {
+                    "const": "site_write",
+                    "description": "A `site/**` write. Site-only — no runtime rebuild.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "site_delete",
+                    "description": "A `site/**` delete. Site-only — no runtime rebuild.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "block_compile",
+                    "description": "A successful compile stage; the block set changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "block_remove",
+                    "description": "A block was removed; the block set changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "rollback",
+                    "description": "A republish of an earlier generation's manifests.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "seed",
+                    "description": "Generation 0, imported from the seed bundle on cold boot.",
+                    "type": "string"
+                  }
+                ]
+              },
+              "created_at": {
+                "description": "RFC 3339 creation time.",
+                "type": "string"
+              },
+              "failure_message": {
+                "description": "Why the generation failed: set when `status` is `failed`, null\notherwise.\n\nWhen its validation or activation failed, this is the message a\nrequest that publishes it is refused with, and it names what failed:\nsite content or a block artifact that is not stored, the error that\nstopped the blocks from loading, or a storage failure. When the\nsandbox stopped before its activation finished, it says that instead,\nwhich is not a verdict on the generation's content. When the sandbox\ncould not read the generation's stored manifest back on its next start,\nit says that, and `site_files` and `blocks` are null.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "description": "Generation id.",
+                "type": "string"
+              },
+              "parent_id": {
+                "description": "The generation this one was derived from, or null for the first.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "site_files": {
+                "description": "Number of files in the generation's site manifest, or null when its\nstored manifest cannot be read back (`failure_message` then says so\nfor a generation the sandbox abandoned over it).",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "status": {
+                "description": "Where the generation sits in its lifecycle.",
+                "oneOf": [
+                  {
+                    "const": "staged",
+                    "description": "Recorded, not yet examined.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "validating",
+                    "description": "Blobs, artifacts and guests are being checked.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "activating",
+                    "description": "The runtime swap and site publish are in progress.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "active",
+                    "description": "Currently serving.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "failed",
+                    "description": "Abandoned: its validation or activation failed, the sandbox stopped\nbefore its activation finished, or on the next start its stored\nmanifest could not be read back. `failure_message` says which.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "superseded",
+                    "description": "No longer serving — replaced by a later generation.\n\nWritten by the activation that replaced it, and by nothing else. It is\nnot an ageing marker: a generation that falls out of the retention\nwindow is deleted rather than relabelled, so a `failed` generation\nstill reads as `failed` for as long as the ledger keeps it.",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "parent_id",
+              "cause",
+              "status",
+              "created_at",
+              "activated_at",
+              "failure_message",
+              "site_files",
+              "blocks"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "progress": {
+            "description": "One entry per phase the batch's activation passed through, with how\nlong it took. The last is `active`. Empty when nothing was published.",
+            "items": {
+              "additionalProperties": false,
+              "description": "One phase of an activation, with how long it took.\n\nPublished in the result of every call that activates a generation — file\nwrites and deletes, staging, block removal, rollback — so the caller that\nasked for a change sees where its time went.",
+              "properties": {
+                "detail": {
+                  "description": "Human-readable detail for the progress panel.",
+                  "type": "string"
+                },
+                "ms": {
+                  "description": "Milliseconds spent in it.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "phase": {
+                  "description": "The phase this step covers.",
+                  "oneOf": [
+                    {
+                      "const": "idle",
+                      "description": "Nothing in flight.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "validating",
+                      "description": "Hashes, manifests and guests are being checked.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "building_runtime",
+                      "description": "A candidate runtime is being constructed from the block set.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "publishing",
+                      "description": "The site files are being written into `wafer-run/web/site`.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "active",
+                      "description": "The generation is live.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "failed",
+                      "description": "The activation failed, and what it changed is not all put back yet:\nthe next publish or start tries again. The previous generation is\nstill the active one.",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "phase",
+                "ms",
+                "detail"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "files",
+          "generation",
+          "progress"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Delete a file of the site. Requires the file's current SHA-256 as `expected_sha256`; a mismatch is refused so you never delete over an edit you have not seen. The change is live at once, as a new generation.",
+      "inputSchema": {
+        "properties": {
+          "expected_sha256": {
+            "description": "The SHA-256 you expect the file to have right now. A mismatch — a\nfile that changed, or is already gone — is a `409`.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Workspace-relative path to remove.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_sha256",
+          "path"
+        ],
+        "type": "object"
+      },
+      "invocation": {
+        "body_params": [
+          "expected_sha256",
+          "path"
+        ],
+        "method": "post",
+        "path": "/b/dev/api/files/delete",
+        "path_params": [],
+        "query_params": []
+      },
+      "name": "dev_delete_file",
+      "outputSchema": {
+        "additionalProperties": false,
+        "description": "Response of `POST /b/dev/api/files/delete`.",
+        "properties": {
+          "generation": {
+            "additionalProperties": false,
+            "description": "The generation this delete published, when it published one. A delete\nunder `site/` publishes; a delete under `blocks/` does not.",
+            "properties": {
+              "activated_at": {
+                "description": "RFC 3339 time the generation went live, or null if it never did.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "blocks": {
+                "description": "Number of blocks in the generation's block manifest, or null when its\nstored manifest cannot be read back.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "cause": {
+                "description": "What created this generation.",
+                "oneOf": [
+                  {
+                    "const": "site_write",
+                    "description": "A `site/**` write. Site-only — no runtime rebuild.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "site_delete",
+                    "description": "A `site/**` delete. Site-only — no runtime rebuild.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "block_compile",
+                    "description": "A successful compile stage; the block set changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "block_remove",
+                    "description": "A block was removed; the block set changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "rollback",
+                    "description": "A republish of an earlier generation's manifests.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "seed",
+                    "description": "Generation 0, imported from the seed bundle on cold boot.",
+                    "type": "string"
+                  }
+                ]
+              },
+              "created_at": {
+                "description": "RFC 3339 creation time.",
+                "type": "string"
+              },
+              "failure_message": {
+                "description": "Why the generation failed: set when `status` is `failed`, null\notherwise.\n\nWhen its validation or activation failed, this is the message a\nrequest that publishes it is refused with, and it names what failed:\nsite content or a block artifact that is not stored, the error that\nstopped the blocks from loading, or a storage failure. When the\nsandbox stopped before its activation finished, it says that instead,\nwhich is not a verdict on the generation's content. When the sandbox\ncould not read the generation's stored manifest back on its next start,\nit says that, and `site_files` and `blocks` are null.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "description": "Generation id.",
+                "type": "string"
+              },
+              "parent_id": {
+                "description": "The generation this one was derived from, or null for the first.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "site_files": {
+                "description": "Number of files in the generation's site manifest, or null when its\nstored manifest cannot be read back (`failure_message` then says so\nfor a generation the sandbox abandoned over it).",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "status": {
+                "description": "Where the generation sits in its lifecycle.",
+                "oneOf": [
+                  {
+                    "const": "staged",
+                    "description": "Recorded, not yet examined.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "validating",
+                    "description": "Blobs, artifacts and guests are being checked.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "activating",
+                    "description": "The runtime swap and site publish are in progress.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "active",
+                    "description": "Currently serving.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "failed",
+                    "description": "Abandoned: its validation or activation failed, the sandbox stopped\nbefore its activation finished, or on the next start its stored\nmanifest could not be read back. `failure_message` says which.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "superseded",
+                    "description": "No longer serving — replaced by a later generation.\n\nWritten by the activation that replaced it, and by nothing else. It is\nnot an ageing marker: a generation that falls out of the retention\nwindow is deleted rather than relabelled, so a `failed` generation\nstill reads as `failed` for as long as the ledger keeps it.",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "parent_id",
+              "cause",
+              "status",
+              "created_at",
+              "activated_at",
+              "failure_message",
+              "site_files",
+              "blocks"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "Workspace-relative path that was removed.",
+            "type": "string"
+          },
+          "progress": {
+            "description": "One entry per phase the delete's activation passed through, with how\nlong it took. The last is `active`. Empty when nothing was published.",
+            "items": {
+              "additionalProperties": false,
+              "description": "One phase of an activation, with how long it took.\n\nPublished in the result of every call that activates a generation — file\nwrites and deletes, staging, block removal, rollback — so the caller that\nasked for a change sees where its time went.",
+              "properties": {
+                "detail": {
+                  "description": "Human-readable detail for the progress panel.",
+                  "type": "string"
+                },
+                "ms": {
+                  "description": "Milliseconds spent in it.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "phase": {
+                  "description": "The phase this step covers.",
+                  "oneOf": [
+                    {
+                      "const": "idle",
+                      "description": "Nothing in flight.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "validating",
+                      "description": "Hashes, manifests and guests are being checked.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "building_runtime",
+                      "description": "A candidate runtime is being constructed from the block set.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "publishing",
+                      "description": "The site files are being written into `wafer-run/web/site`.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "active",
+                      "description": "The generation is live.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "failed",
+                      "description": "The activation failed, and what it changed is not all put back yet:\nthe next publish or start tries again. The previous generation is\nstill the active one.",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "phase",
+                "ms",
+                "detail"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "path",
+          "generation",
+          "progress"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "List the publication ledger, newest first: the generations the sandbox still keeps. A generation whose `status` is `failed` carries `failure_message`, saying why it failed.",
+      "inputSchema": {
+        "properties": {
+          "limit": {
+            "description": "How many generations to return, newest first. Defaults to the\nretention window (20) and is capped at 200.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "invocation": {
+        "body_params": [],
+        "method": "get",
+        "path": "/b/dev/api/generations",
+        "path_params": [],
+        "query_params": [
+          "limit"
+        ]
+      },
+      "name": "dev_list_generations",
+      "outputSchema": {
+        "additionalProperties": false,
+        "description": "Response of `GET /b/dev/api/generations`.",
+        "properties": {
+          "generations": {
+            "description": "Matching generations, newest first.",
+            "items": {
+              "additionalProperties": false,
+              "description": "One entry in the publication ledger, as the status and generation views\npublish it.",
+              "properties": {
+                "activated_at": {
+                  "description": "RFC 3339 time the generation went live, or null if it never did.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "blocks": {
+                  "description": "Number of blocks in the generation's block manifest, or null when its\nstored manifest cannot be read back.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "cause": {
+                  "description": "What created this generation.",
+                  "oneOf": [
+                    {
+                      "const": "site_write",
+                      "description": "A `site/**` write. Site-only — no runtime rebuild.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "site_delete",
+                      "description": "A `site/**` delete. Site-only — no runtime rebuild.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "block_compile",
+                      "description": "A successful compile stage; the block set changed.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "block_remove",
+                      "description": "A block was removed; the block set changed.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "rollback",
+                      "description": "A republish of an earlier generation's manifests.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "seed",
+                      "description": "Generation 0, imported from the seed bundle on cold boot.",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "created_at": {
+                  "description": "RFC 3339 creation time.",
+                  "type": "string"
+                },
+                "failure_message": {
+                  "description": "Why the generation failed: set when `status` is `failed`, null\notherwise.\n\nWhen its validation or activation failed, this is the message a\nrequest that publishes it is refused with, and it names what failed:\nsite content or a block artifact that is not stored, the error that\nstopped the blocks from loading, or a storage failure. When the\nsandbox stopped before its activation finished, it says that instead,\nwhich is not a verdict on the generation's content. When the sandbox\ncould not read the generation's stored manifest back on its next start,\nit says that, and `site_files` and `blocks` are null.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "description": "Generation id.",
+                  "type": "string"
+                },
+                "parent_id": {
+                  "description": "The generation this one was derived from, or null for the first.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "site_files": {
+                  "description": "Number of files in the generation's site manifest, or null when its\nstored manifest cannot be read back (`failure_message` then says so\nfor a generation the sandbox abandoned over it).",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "status": {
+                  "description": "Where the generation sits in its lifecycle.",
+                  "oneOf": [
+                    {
+                      "const": "staged",
+                      "description": "Recorded, not yet examined.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "validating",
+                      "description": "Blobs, artifacts and guests are being checked.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "activating",
+                      "description": "The runtime swap and site publish are in progress.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "active",
+                      "description": "Currently serving.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "failed",
+                      "description": "Abandoned: its validation or activation failed, the sandbox stopped\nbefore its activation finished, or on the next start its stored\nmanifest could not be read back. `failure_message` says which.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "superseded",
+                      "description": "No longer serving — replaced by a later generation.\n\nWritten by the activation that replaced it, and by nothing else. It is\nnot an ageing marker: a generation that falls out of the retention\nwindow is deleted rather than relabelled, so a `failed` generation\nstill reads as `failed` for as long as the ledger keeps it.",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "parent_id",
+                "cause",
+                "status",
+                "created_at",
+                "activated_at",
+                "failure_message",
+                "site_files",
+                "blocks"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "generations"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Read one generation: its site files, and what it changed relative to the generation it was derived from.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "The generation's id, as `GET /b/dev/api/generations` reports it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "invocation": {
+        "body_params": [],
+        "method": "get",
+        "path": "/b/dev/api/generations/{id}",
+        "path_params": [
+          "id"
+        ],
+        "query_params": []
+      },
+      "name": "dev_get_generation",
+      "outputSchema": {
+        "additionalProperties": false,
+        "description": "Response of `GET /b/dev/api/generations/{id}`.",
+        "properties": {
+          "diff_from_parent": {
+            "additionalProperties": false,
+            "description": "What this generation changed relative to the one it was derived from.\nA generation with no parent adds everything it holds.",
+            "properties": {
+              "added_blocks": {
+                "description": "Blocks the generation adds.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "added_paths": {
+                "description": "Site paths the generation adds.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "changed_blocks": {
+                "description": "Blocks whose spec changed.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "changed_paths": {
+                "description": "Site paths whose content hash changed.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "removed_blocks": {
+                "description": "Blocks the generation drops.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "removed_paths": {
+                "description": "Site paths the generation drops.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "added_paths",
+              "changed_paths",
+              "removed_paths",
+              "added_blocks",
+              "changed_blocks",
+              "removed_blocks"
+            ],
+            "type": "object"
+          },
+          "manifest": {
+            "additionalProperties": false,
+            "description": "The manifest the generation publishes: its site files and its blocks.",
+            "properties": {
+              "blocks": {
+                "description": "The blocks the generation's runtime is built from.",
+                "items": {
+                  "description": "Everything the host needs to put one compiled guest into a runtime.",
+                  "properties": {
+                    "artifact_sha256": {
+                      "description": "SHA-256 of the `wasm32-wasip1` artifact, hex-encoded.",
+                      "type": "string"
+                    },
+                    "capabilities": {
+                      "description": "Capabilities the guest is loaded under, deny-by-default: what the\nblock declared, checked against the block's own namespace before it\nis loaded."
+                    },
+                    "name": {
+                      "description": "Registered block name (`site/{name}`).",
+                      "type": "string"
+                    },
+                    "routes": {
+                      "description": "Route prefixes the block serves.",
+                      "items": {
+                        "description": "One route prefix a dynamically-registered block serves.",
+                        "properties": {
+                          "access": {
+                            "description": "Access tier the router enforces for the prefix.",
+                            "oneOf": [
+                              {
+                                "const": "Public",
+                                "description": "No auth check; anyone may reach the route.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "Authenticated",
+                                "description": "A resolved user identity is required.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "Admin",
+                                "description": "The `admin` role is required.",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          "prefix": {
+                            "description": "Route prefix, normalized and under `/b/{block}/`.",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "prefix",
+                          "access"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "wafer_guest_version": {
+                      "description": "`WAFER_GUEST_VERSION` of the `wafer_guest` crate the artifact was\nbuilt against; `0` when the compiler did not report one.",
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "artifact_sha256",
+                    "routes",
+                    "capabilities",
+                    "wafer_guest_version"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "generation_id": {
+                "description": "The generation this manifest describes.",
+                "type": "string"
+              },
+              "parent_id": {
+                "description": "The generation this one was derived from, or null for the first.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "schema_version": {
+                "description": "Manifest schema version. `1` for every manifest this build writes.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "site": {
+                "additionalProperties": false,
+                "description": "The files the generation publishes.",
+                "properties": {
+                  "files": {
+                    "default": [],
+                    "description": "Every file the generation publishes, path relative to the site root.",
+                    "items": {
+                      "additionalProperties": false,
+                      "description": "One file in the workspace: where it is, which blob holds it and how big\nit is.\n\nThe same type is what a generation's site manifest is made of — a\ngeneration *is* the workspace's `site/` entries, frozen — so there is one\ndefinition rather than a wire type and a stored type that have to be kept\nin step.",
+                      "properties": {
+                        "path": {
+                          "description": "Where the file lives. Workspace-relative (`site/index.html`) in the\nfiles API; relative to its area's root (`index.html`) in a\ngeneration's site manifest and in a block's source listing.",
+                          "type": "string"
+                        },
+                        "sha256": {
+                          "description": "SHA-256 of the file's content-addressed blob, hex-encoded.",
+                          "type": "string"
+                        },
+                        "size": {
+                          "description": "Size in bytes.",
+                          "format": "uint64",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "path",
+                        "sha256",
+                        "size"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "files"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "schema_version",
+              "generation_id",
+              "parent_id",
+              "site",
+              "blocks"
+            ],
+            "type": "object"
+          },
+          "summary": {
+            "additionalProperties": false,
+            "description": "The ledger entry.",
+            "properties": {
+              "activated_at": {
+                "description": "RFC 3339 time the generation went live, or null if it never did.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "blocks": {
+                "description": "Number of blocks in the generation's block manifest, or null when its\nstored manifest cannot be read back.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "cause": {
+                "description": "What created this generation.",
+                "oneOf": [
+                  {
+                    "const": "site_write",
+                    "description": "A `site/**` write. Site-only — no runtime rebuild.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "site_delete",
+                    "description": "A `site/**` delete. Site-only — no runtime rebuild.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "block_compile",
+                    "description": "A successful compile stage; the block set changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "block_remove",
+                    "description": "A block was removed; the block set changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "rollback",
+                    "description": "A republish of an earlier generation's manifests.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "seed",
+                    "description": "Generation 0, imported from the seed bundle on cold boot.",
+                    "type": "string"
+                  }
+                ]
+              },
+              "created_at": {
+                "description": "RFC 3339 creation time.",
+                "type": "string"
+              },
+              "failure_message": {
+                "description": "Why the generation failed: set when `status` is `failed`, null\notherwise.\n\nWhen its validation or activation failed, this is the message a\nrequest that publishes it is refused with, and it names what failed:\nsite content or a block artifact that is not stored, the error that\nstopped the blocks from loading, or a storage failure. When the\nsandbox stopped before its activation finished, it says that instead,\nwhich is not a verdict on the generation's content. When the sandbox\ncould not read the generation's stored manifest back on its next start,\nit says that, and `site_files` and `blocks` are null.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "description": "Generation id.",
+                "type": "string"
+              },
+              "parent_id": {
+                "description": "The generation this one was derived from, or null for the first.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "site_files": {
+                "description": "Number of files in the generation's site manifest, or null when its\nstored manifest cannot be read back (`failure_message` then says so\nfor a generation the sandbox abandoned over it).",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "status": {
+                "description": "Where the generation sits in its lifecycle.",
+                "oneOf": [
+                  {
+                    "const": "staged",
+                    "description": "Recorded, not yet examined.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "validating",
+                    "description": "Blobs, artifacts and guests are being checked.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "activating",
+                    "description": "The runtime swap and site publish are in progress.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "active",
+                    "description": "Currently serving.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "failed",
+                    "description": "Abandoned: its validation or activation failed, the sandbox stopped\nbefore its activation finished, or on the next start its stored\nmanifest could not be read back. `failure_message` says which.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "superseded",
+                    "description": "No longer serving — replaced by a later generation.\n\nWritten by the activation that replaced it, and by nothing else. It is\nnot an ageing marker: a generation that falls out of the retention\nwindow is deleted rather than relabelled, so a `failed` generation\nstill reads as `failed` for as long as the ledger keeps it.",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "parent_id",
+              "cause",
+              "status",
+              "created_at",
+              "activated_at",
+              "failure_message",
+              "site_files",
+              "blocks"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "summary",
+          "manifest",
+          "diff_from_parent"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Republish an earlier generation as the active one, reverting every change to the site made since. Call `dev_list_generations` first to find the `id` to roll back to.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "The generation's id, as `GET /b/dev/api/generations` reports it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "invocation": {
+        "body_params": [],
+        "method": "post",
+        "path": "/b/dev/api/generations/{id}/rollback",
+        "path_params": [
+          "id"
+        ],
+        "query_params": []
+      },
+      "name": "dev_rollback",
+      "outputSchema": {
+        "additionalProperties": false,
+        "description": "Response of every endpoint whose whole job is to activate a generation.",
+        "properties": {
+          "generation": {
+            "additionalProperties": false,
+            "description": "The generation that went live.",
+            "properties": {
+              "activated_at": {
+                "description": "RFC 3339 time the generation went live, or null if it never did.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "blocks": {
+                "description": "Number of blocks in the generation's block manifest, or null when its\nstored manifest cannot be read back.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "cause": {
+                "description": "What created this generation.",
+                "oneOf": [
+                  {
+                    "const": "site_write",
+                    "description": "A `site/**` write. Site-only — no runtime rebuild.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "site_delete",
+                    "description": "A `site/**` delete. Site-only — no runtime rebuild.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "block_compile",
+                    "description": "A successful compile stage; the block set changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "block_remove",
+                    "description": "A block was removed; the block set changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "rollback",
+                    "description": "A republish of an earlier generation's manifests.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "seed",
+                    "description": "Generation 0, imported from the seed bundle on cold boot.",
+                    "type": "string"
+                  }
+                ]
+              },
+              "created_at": {
+                "description": "RFC 3339 creation time.",
+                "type": "string"
+              },
+              "failure_message": {
+                "description": "Why the generation failed: set when `status` is `failed`, null\notherwise.\n\nWhen its validation or activation failed, this is the message a\nrequest that publishes it is refused with, and it names what failed:\nsite content or a block artifact that is not stored, the error that\nstopped the blocks from loading, or a storage failure. When the\nsandbox stopped before its activation finished, it says that instead,\nwhich is not a verdict on the generation's content. When the sandbox\ncould not read the generation's stored manifest back on its next start,\nit says that, and `site_files` and `blocks` are null.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "description": "Generation id.",
+                "type": "string"
+              },
+              "parent_id": {
+                "description": "The generation this one was derived from, or null for the first.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "site_files": {
+                "description": "Number of files in the generation's site manifest, or null when its\nstored manifest cannot be read back (`failure_message` then says so\nfor a generation the sandbox abandoned over it).",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "status": {
+                "description": "Where the generation sits in its lifecycle.",
+                "oneOf": [
+                  {
+                    "const": "staged",
+                    "description": "Recorded, not yet examined.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "validating",
+                    "description": "Blobs, artifacts and guests are being checked.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "activating",
+                    "description": "The runtime swap and site publish are in progress.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "active",
+                    "description": "Currently serving.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "failed",
+                    "description": "Abandoned: its validation or activation failed, the sandbox stopped\nbefore its activation finished, or on the next start its stored\nmanifest could not be read back. `failure_message` says which.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "superseded",
+                    "description": "No longer serving — replaced by a later generation.\n\nWritten by the activation that replaced it, and by nothing else. It is\nnot an ageing marker: a generation that falls out of the retention\nwindow is deleted rather than relabelled, so a `failed` generation\nstill reads as `failed` for as long as the ledger keeps it.",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "parent_id",
+              "cause",
+              "status",
+              "created_at",
+              "activated_at",
+              "failure_message",
+              "site_files",
+              "blocks"
+            ],
+            "type": "object"
+          },
+          "progress": {
+            "description": "One entry per phase the activation passed through, with how long it\ntook. The last is always `active`.",
+            "items": {
+              "additionalProperties": false,
+              "description": "One phase of an activation, with how long it took.\n\nPublished in the result of every call that activates a generation — file\nwrites and deletes, staging, block removal, rollback — so the caller that\nasked for a change sees where its time went.",
+              "properties": {
+                "detail": {
+                  "description": "Human-readable detail for the progress panel.",
+                  "type": "string"
+                },
+                "ms": {
+                  "description": "Milliseconds spent in it.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "phase": {
+                  "description": "The phase this step covers.",
+                  "oneOf": [
+                    {
+                      "const": "idle",
+                      "description": "Nothing in flight.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "validating",
+                      "description": "Hashes, manifests and guests are being checked.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "building_runtime",
+                      "description": "A candidate runtime is being constructed from the block set.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "publishing",
+                      "description": "The site files are being written into `wafer-run/web/site`.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "active",
+                      "description": "The generation is live.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "failed",
+                      "description": "The activation failed, and what it changed is not all put back yet:\nthe next publish or start tries again. The previous generation is\nstill the active one.",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "phase",
+                "ms",
+                "detail"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "generation",
+          "progress"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "The guides to read before you write. `markdown` is about this sandbox: which files it keeps and how much of them, what a page may load, the contact form. `site_markdown` is the guide of the site this sandbox started with (the CSS framework it ships, the page skeleton, what a write refuses), null when it came with none. `suggested_prompt` is the task the workspace page suggests for this template, empty when it suggests none.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "invocation": {
+        "body_params": [],
+        "method": "get",
+        "path": "/b/dev/api/reference",
+        "path_params": [],
+        "query_params": []
+      },
+      "name": "dev_read_reference",
+      "outputSchema": {
+        "additionalProperties": false,
+        "description": "Response of `GET /b/dev/api/reference`.",
+        "properties": {
+          "markdown": {
+            "description": "The guide for what this sandbox offers, as Markdown. Where backend\nblocks are offered, how to write one in Rust: the API, the host\nservices, the namespace rules, the limits, the diagnostic codes, and\nboth templates in full. Where only a site's pages are: which files are\nkept, how much of them, and what a page may load.",
+            "type": "string"
+          },
+          "site_markdown": {
+            "description": "The guide of the site this sandbox started with, as Markdown: the CSS\nframework it ships, the page skeleton, what a write refuses, and,\nwhere there is a shop, the storefront element and the catalog API.\nRead it before writing under `site/`. Null when the seed carried none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "suggested_prompt": {
+            "description": "The task this template was designed to walk an agent through, as the\nworkspace page suggests it. Empty when the template suggests none or\nthe sandbox carries no seed.",
+            "type": "string"
+          },
+          "template": {
+            "description": "The template this sandbox was seeded from (`dev_status.template`), or\nnull when the seed carried no sandbox block.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wafer_guest_version": {
+            "description": "The `WAFER_GUEST_VERSION` of the guest SDK crate that every backend\nblock depends on.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "wafer_guest_version",
+          "markdown",
+          "template",
+          "suggested_prompt",
+          "site_markdown"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "What downloading the site right now would give: every file with its size, and the total. A read — use `dev_export` to actually download it.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "invocation": {
+        "body_params": [],
+        "method": "get",
+        "path": "/b/dev/api/export/manifest",
+        "path_params": [],
+        "query_params": []
+      },
+      "name": "dev_export_manifest",
+      "outputSchema": {
+        "additionalProperties": false,
+        "description": "Response of `GET /b/dev/api/export/manifest` — what\n`GET /b/dev/api/export` would produce, without producing it.",
+        "properties": {
+          "blocks": {
+            "description": "How many compiled blocks the export carries. Each contributes its\n`.wasm` plus its whole source tree.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "files": {
+            "description": "Every entry of the archive, in the order it is written.",
+            "items": {
+              "additionalProperties": false,
+              "description": "One entry of the export bundle: where it lands in the zip, and how big it\nis.",
+              "properties": {
+                "bytes": {
+                  "description": "The entry's uncompressed size in bytes: what it unpacks to. The\narchive DEFLATEs an entry when that makes it smaller and stores it\notherwise, so this is the most it costs in the zip.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "path": {
+                  "description": "Path inside the archive (`sw.js` and `seed/site/index.html` in a bundle\nthat runs, `index.html` in a download of a site's pages).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "bytes"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "generation_id": {
+            "description": "The generation the export is a snapshot of — the one that is live now.\nThe downloaded file is named after its first eight characters.",
+            "type": "string"
+          },
+          "shell_files": {
+            "description": "How many of `files` are the runtime shell (the service worker, the\nwasm, the loader — everything that makes the folder runnable). Zero in\na download of a site's pages.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "site_files": {
+            "description": "How many are the site's own files: under `seed/site/` in a bundle that\nruns, at their own paths in a download of a site's pages.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tables": {
+            "additionalProperties": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Rows the data snapshot carries, per table — products, offers,\nsettings and accounts (`seed/data.json`). Empty in a download of a\nsite's pages, which has no data snapshot.",
+            "type": "object"
+          },
+          "total_bytes": {
+            "description": "Total size of every entry's content, unpacked. The archive itself is\nusually much smaller, because entries are DEFLATEd where that helps\n(the runtime wasm to about a third). Only when nothing compresses is\nit slightly larger: each entry carries a local header and a central\ndirectory record naming it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "generation_id",
+          "files",
+          "total_bytes",
+          "shell_files",
+          "site_files",
+          "blocks",
+          "tables"
+        ],
+        "type": "object"
+      }
+    }
+  ]
+}

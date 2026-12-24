@@ -162,7 +162,7 @@ async fn post(
     msg: &Message,
     input: InputStream,
 ) -> OutputStream {
-    let (typed, taken) = match service::read(msg, input).await {
+    let (typed, taken) = match service::read(ctx, msg, input).await {
         Ok(typed) => {
             let taken = service::take(limiter, ctx, msg, &typed).await;
             (typed, taken)

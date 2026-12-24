@@ -12,7 +12,7 @@ use wafer_core::{
     clients::database as db,
     interfaces::network::service::{NetworkError, NetworkService, Request, Response},
 };
-use wafer_run::{Block, InputStream, Message};
+use wafer_run::{Block, ErrorCode, InputStream, Message, WaferError};
 
 #[derive(Clone)]
 struct TurnstileNetwork {
@@ -264,4 +264,44 @@ async fn origin_body_limit_and_turnstile_hostname_fail_closed_without_writes() {
     assert_eq!(call(&block, &ctx, msg, body).await.status, 400);
     assert_eq!(requests.lock().unwrap().len(), 1);
     assert_eq!(db::count(&ctx, repo::TICKETS, &[]).await.unwrap(), 0);
+}
+
+/// Behind a proxy that puts a name of its own in `Host`, a browser on plain
+/// http says only which page the form is on. The page at the site's address is
+/// the form's own, and only its post gets as far as the challenge. While the
+/// address cannot be read, no post does.
+#[tokio::test]
+async fn behind_a_proxy_the_form_at_the_sites_address_is_the_sites_own() {
+    const ADDRESS_KEY: &str = "WAFER_RUN_SHARED__FRONTEND_URL";
+    let (mut ctx, kind, requests) = ready_context("nas.lan", "Incorrect information").await;
+    ctx.set_config(ADDRESS_KEY, "http://nas.lan");
+    let block = TicketsBlock::new();
+    let payload = valid_submission(&kind.id);
+    let post_from = |page: &str| {
+        let (mut msg, body) = public_post(&payload);
+        msg.set_meta("http.header.host", "127.0.0.1:8090");
+        msg.set_meta("http.header.origin", page);
+        // Empty is what a header that was not sent reads as.
+        msg.set_meta("http.header.sec-fetch-site", "");
+        (msg, body)
+    };
+
+    for page in ["http://evil.example", ""] {
+        let (msg, body) = post_from(page);
+        let answer = call(&block, &ctx, msg, body).await;
+        assert_eq!(answer.status, 403, "{page:?}");
+        assert!(requests.lock().unwrap().is_empty(), "{page:?}");
+    }
+
+    let (msg, body) = post_from("http://nas.lan");
+    let answer = call(&block, &ctx, msg, body).await;
+    assert_ne!(answer.status, 403);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+
+    let unreadable = WaferError::new(ErrorCode::Unavailable, "no settings now");
+    ctx.refuse_config_reads_of(ADDRESS_KEY, unreadable);
+    let (msg, body) = post_from("http://nas.lan");
+    let answer = call(&block, &ctx, msg, body).await;
+    assert_eq!(answer.status, 503);
+    assert_eq!(requests.lock().unwrap().len(), 1);
 }

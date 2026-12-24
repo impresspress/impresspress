@@ -20,6 +20,7 @@ use crate::{
         },
         offer_pricing, repo, stripe,
     },
+    site_address::SiteOrigin,
     util::{hex_encode, sha256_hex, RecordExt},
 };
 
@@ -3460,6 +3461,7 @@ async fn catalog_sync_persists_fixed_prices_and_reuses_them_in_checkout_and_paym
     .expect("create immutable Payment Link preset");
     let link = stripe::create_payment_link(
         &ctx,
+        None,
         &product,
         &offer_id,
         &PaymentLinkCreateRequest {
@@ -4582,6 +4584,141 @@ async fn a_created_order_writes_the_same_value_into_both_duplicated_columns() {
     );
 }
 
+/// A storefront that names no return pages sends its buyers back to the
+/// site's address: the configured one, without the slash it was typed with,
+/// and with none set the host a visitor on the server's own machine used.
+#[tokio::test]
+async fn a_checkout_without_return_pages_returns_to_the_sites_address() {
+    for (address, host, origin) in [
+        (
+            Some("https://shop.example/"),
+            "shop.example",
+            "https://shop.example",
+        ),
+        (None, "localhost:8090", "http://localhost:8090"),
+    ] {
+        let mut ctx = ctx_with(&[("IMPRESSPRESS__PRODUCTS__STRIPE_SECRET_KEY", "sk_test_x")]).await;
+        if let Some(address) = address {
+            ctx.set_config("WAFER_RUN_SHARED__FRONTEND_URL", address);
+        }
+        let requests = register_stripe_network(
+            &mut ctx,
+            serde_json::json!({
+                "id": "cs_test_return",
+                "url": "https://checkout.stripe.com/c/pay/cs_test_return"
+            }),
+        );
+        let offer_id = seed_active_offer(&ctx, "product_return", "").await;
+        let (mut msg, input) = create_msg(
+            "/b/products/checkout",
+            "",
+            serde_json::json!({ "offer_id": offer_id, "inputs": {"pages": 2} }),
+        );
+        msg.set_meta("http.header.host", host);
+        let body = output_to_json(stripe::handle_checkout(&ctx, &msg, input).await).await;
+        assert_eq!(body["presentation"], "hosted", "{host}: {body}");
+
+        let requests = requests.lock().unwrap();
+        let form = crate::util::parse_form_body(requests[0].body.as_deref().unwrap());
+        assert_eq!(
+            form["success_url"],
+            format!("{origin}/checkout/success?session_id={{CHECKOUT_SESSION_ID}}")
+        );
+        assert_eq!(form["cancel_url"], format!("{origin}/checkout/cancel"));
+    }
+}
+
+/// Without an address there is no page to return to unless the storefront
+/// names its own. That holds for a buyer whose page is elsewhere while a proxy
+/// puts the server's own machine in `Host`, too. A checkout that names none
+/// says what to set, before an order is written or Stripe is asked; one that
+/// names pages on an allowed origin is created, embedded or not.
+#[tokio::test]
+async fn without_an_address_a_checkout_names_its_return_pages() {
+    let mut ctx = ctx_with(&[
+        ("IMPRESSPRESS__PRODUCTS__STRIPE_SECRET_KEY", "sk_test_x"),
+        (
+            "IMPRESSPRESS__PRODUCTS__CHECKOUT_ALLOWED_ORIGINS",
+            "https://shop.example",
+        ),
+    ])
+    .await;
+    let requests = register_stripe_network(
+        &mut ctx,
+        serde_json::json!({
+            "id": "cs_test_explicit",
+            "url": "https://checkout.stripe.com/c/pay/cs_test_explicit",
+            "client_secret": "cs_test_explicit_secret"
+        }),
+    );
+    let offer_id = seed_active_offer(&ctx, "product_explicit", "").await;
+    let checkout = |headers: &[(&str, &str)], extra: serde_json::Value| {
+        let mut body = serde_json::json!({ "offer_id": offer_id, "inputs": {"pages": 2} });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (mut msg, input) = create_msg("/b/products/checkout", "", body);
+        for (name, value) in headers {
+            msg.set_meta(format!("http.header.{name}"), *value);
+        }
+        let ctx = &ctx;
+        async move {
+            let out = stripe::handle_checkout(ctx, &msg, input).await;
+            let answer = wafer_block::http_codec::collect_http_response(out).await;
+            let body: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+            (answer.status, body)
+        }
+    };
+
+    let host = [("host", "app.example")];
+    let behind_a_proxy = [
+        ("host", "127.0.0.1:8090"),
+        ("origin", "https://app.example"),
+        ("sec-fetch-site", "same-origin"),
+    ];
+    for headers in [&host[..], &behind_a_proxy] {
+        for named in [
+            serde_json::json!({}),
+            serde_json::json!({ "success_url": "https://shop.example/thanks" }),
+            serde_json::json!({ "presentation": "embedded" }),
+        ] {
+            let (status, body) = checkout(headers, named.clone()).await;
+            assert_eq!(status, 500, "{named}, {headers:?}: {body}");
+            assert_eq!(
+                body["message"],
+                "This site has no public address yet. Set WAFER_RUN_SHARED__FRONTEND_URL to its \
+                 address, for example https://example.com.",
+                "{named}, {headers:?}"
+            );
+        }
+    }
+    assert!(requests.lock().unwrap().is_empty(), "Stripe is not asked");
+    assert_eq!(
+        db::count(&ctx, "impresspress__products__purchases", &[])
+            .await
+            .unwrap(),
+        0,
+        "no order is written"
+    );
+
+    for named in [
+        serde_json::json!({
+            "success_url": "https://shop.example/thanks",
+            "cancel_url": "https://shop.example/basket",
+        }),
+        // An embedded checkout is closed on the page it is embedded in, so it
+        // has no cancel page to name.
+        serde_json::json!({
+            "presentation": "embedded",
+            "success_url": "https://shop.example/thanks",
+        }),
+    ] {
+        let (status, body) = checkout(&host, named.clone()).await;
+        assert_eq!(status, 200, "{named}: {body}");
+    }
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn embedded_offer_checkout_returns_client_secret_and_uses_return_url() {
     let mut ctx = ctx_with(&[
@@ -5277,7 +5414,7 @@ async fn payment_link_retry_reuses_one_idempotency_key_and_one_row() {
     let (product, offer_id, request) =
         seed_payment_link_configuration(&ctx, "product_link_retry").await;
 
-    let error = stripe::create_payment_link(&ctx, &product, &offer_id, &request)
+    let error = stripe::create_payment_link(&ctx, None, &product, &offer_id, &request)
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Internal, "{error:?}");
@@ -5287,7 +5424,7 @@ async fn payment_link_retry_reuses_one_idempotency_key_and_one_row() {
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].sync_status, "error");
 
-    let link = stripe::create_payment_link(&ctx, &product, &offer_id, &request)
+    let link = stripe::create_payment_link(&ctx, None, &product, &offer_id, &request)
         .await
         .expect("the retry must succeed");
     assert_eq!(link.sync_status, "synced");
@@ -5323,7 +5460,7 @@ async fn payment_link_retry_adopts_the_link_stripe_created_when_recording_it_fai
         vec![("database.update_where_count", repo::payment_links::TABLE)],
     )
     .after_passing(1);
-    stripe::create_payment_link(&failing, &product, &offer_id, &request)
+    stripe::create_payment_link(&failing, None, &product, &offer_id, &request)
         .await
         .expect_err("the local write after Stripe succeeded fails");
     assert_eq!(
@@ -5337,7 +5474,7 @@ async fn payment_link_retry_adopts_the_link_stripe_created_when_recording_it_fai
     assert_eq!(stuck.len(), 1);
     assert_eq!(stuck[0].sync_status, "syncing");
 
-    let link = stripe::create_payment_link(&ctx, &product, &offer_id, &request)
+    let link = stripe::create_payment_link(&ctx, None, &product, &offer_id, &request)
         .await
         .expect("the retry must succeed");
     assert_eq!(
@@ -5389,7 +5526,7 @@ async fn a_live_link_no_row_records(
         vec![("database.update_where_count", repo::payment_links::TABLE)],
     )
     .after_passing(1);
-    stripe::create_payment_link(&failing, &product, &offer_id, &request)
+    stripe::create_payment_link(&failing, None, &product, &offer_id, &request)
         .await
         .expect_err("the local write after Stripe succeeded fails");
     assert_eq!(
@@ -5633,7 +5770,7 @@ async fn a_takedown_that_fails_at_stripe_is_retried_from_the_recorded_link_id() 
         .held
         .armed
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let create = stripe::create_payment_link(&ctx, &product, &offer_id, &request);
+    let create = stripe::create_payment_link(&ctx, None, &product, &offer_id, &request);
     let retire = async {
         stripe.held.started.notified().await;
         let rows = repo::payment_links::list_for_offer(&ctx, &offer_id)
@@ -6003,7 +6140,7 @@ async fn a_link_minted_for_a_row_retired_mid_flight_is_deactivated_at_stripe() {
         .held
         .armed
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let create = stripe::create_payment_link(&ctx, &product, &offer_id, &request);
+    let create = stripe::create_payment_link(&ctx, None, &product, &offer_id, &request);
     let retire = async {
         stripe.held.started.notified().await;
         let rows = repo::payment_links::list_for_offer(&ctx, &offer_id)
@@ -6069,7 +6206,7 @@ async fn an_invalid_payment_link_request_leaves_no_row_behind() {
         after_completion_url: None,
     };
     for _ in 0..2 {
-        let error = stripe::create_payment_link(&ctx, &product, &offer_id, &request)
+        let error = stripe::create_payment_link(&ctx, None, &product, &offer_id, &request)
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument, "{error:?}");
@@ -6087,7 +6224,7 @@ async fn an_invalid_payment_link_request_leaves_no_row_behind() {
     let (product, offer_id, request) =
         seed_payment_link_configuration(&ctx, "product_link_bad_country").await;
     for _ in 0..2 {
-        let error = stripe::create_payment_link(&ctx, &product, &offer_id, &request)
+        let error = stripe::create_payment_link(&ctx, None, &product, &offer_id, &request)
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::FailedPrecondition, "{error:?}");
@@ -6113,13 +6250,13 @@ async fn a_deactivated_configuration_can_be_recreated_as_a_new_stripe_link() {
     let (product, offer_id, request) =
         seed_payment_link_configuration(&ctx, "product_link_recreate").await;
 
-    let first = stripe::create_payment_link(&ctx, &product, &offer_id, &request)
+    let first = stripe::create_payment_link(&ctx, None, &product, &offer_id, &request)
         .await
         .expect("the first link");
     stripe::deactivate_payment_link(&ctx, &offer_id, &first.id)
         .await
         .expect("deactivate");
-    let second = stripe::create_payment_link(&ctx, &product, &offer_id, &request)
+    let second = stripe::create_payment_link(&ctx, None, &product, &offer_id, &request)
         .await
         .expect("recreating a deactivated configuration must succeed");
 
@@ -6155,8 +6292,8 @@ async fn concurrent_first_attempts_share_one_row_and_one_stripe_link() {
     );
     let (left, right) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::join!(
-            stripe::create_payment_link(&racing, &product, &offer_id, &request),
-            stripe::create_payment_link(&racing, &product, &offer_id, &request),
+            stripe::create_payment_link(&racing, None, &product, &offer_id, &request),
+            stripe::create_payment_link(&racing, None, &product, &offer_id, &request),
         )
     })
     .await
@@ -6193,12 +6330,12 @@ async fn a_retry_after_a_definite_stripe_refusal_uses_a_fresh_key() {
     let (product, offer_id, request) =
         seed_payment_link_configuration(&ctx, "product_link_refused").await;
 
-    let error = stripe::create_payment_link(&ctx, &product, &offer_id, &request)
+    let error = stripe::create_payment_link(&ctx, None, &product, &offer_id, &request)
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::FailedPrecondition, "{error:?}");
 
-    let link = stripe::create_payment_link(&ctx, &product, &offer_id, &request)
+    let link = stripe::create_payment_link(&ctx, None, &product, &offer_id, &request)
         .await
         .expect("once the Stripe-side cause is fixed, the retry must succeed");
     let keys = idempotency_keys(&stripe);
@@ -6226,7 +6363,7 @@ async fn a_conflicting_retry_cannot_unsync_the_link_its_twin_recorded() {
     let stripe = register_idempotent_payment_link_stripe(&mut ctx, 1);
     let (product, offer_id, request) =
         seed_payment_link_configuration(&ctx, "product_link_twins").await;
-    stripe::create_payment_link(&ctx, &product, &offer_id, &request)
+    stripe::create_payment_link(&ctx, None, &product, &offer_id, &request)
         .await
         .expect_err("rate limited");
 
@@ -6239,13 +6376,13 @@ async fn a_conflicting_retry_cannot_unsync_the_link_its_twin_recorded() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let held = stripe.held.clone();
     let first = async {
-        let result = stripe::create_payment_link(&ctx, &product, &offer_id, &request).await;
+        let result = stripe::create_payment_link(&ctx, None, &product, &offer_id, &request).await;
         held.answer_conflict.notify_one();
         result
     };
     let second = async {
         stripe.held.started.notified().await;
-        stripe::create_payment_link(&ctx, &product, &offer_id, &request).await
+        stripe::create_payment_link(&ctx, None, &product, &offer_id, &request).await
     };
     let let_first_go = async {
         stripe.held.conflict_met.notified().await;
@@ -6282,7 +6419,7 @@ async fn a_conflict_answered_mid_flight_does_not_retire_the_row() {
     let stripe = register_idempotent_payment_link_stripe(&mut ctx, 1);
     let (product, offer_id, request) =
         seed_payment_link_configuration(&ctx, "product_link_mid_flight").await;
-    stripe::create_payment_link(&ctx, &product, &offer_id, &request)
+    stripe::create_payment_link(&ctx, None, &product, &offer_id, &request)
         .await
         .expect_err("rate limited");
 
@@ -6293,10 +6430,10 @@ async fn a_conflict_answered_mid_flight_does_not_retire_the_row() {
     // The conflict is answered as soon as it is met, and the first retry is
     // let go only once the second has finished recording its failure.
     stripe.held.answer_conflict.notify_one();
-    let first = stripe::create_payment_link(&ctx, &product, &offer_id, &request);
+    let first = stripe::create_payment_link(&ctx, None, &product, &offer_id, &request);
     let second = async {
         stripe.held.started.notified().await;
-        let result = stripe::create_payment_link(&ctx, &product, &offer_id, &request).await;
+        let result = stripe::create_payment_link(&ctx, None, &product, &offer_id, &request).await;
         stripe.held.release.notify_one();
         result
     };
@@ -6316,7 +6453,7 @@ async fn a_conflict_answered_mid_flight_does_not_retire_the_row() {
         "a 409 must not retire the row its twin records the link on"
     );
     assert_eq!(stored.managed.sync_status, "synced");
-    let again = stripe::create_payment_link(&ctx, &product, &offer_id, &request)
+    let again = stripe::create_payment_link(&ctx, None, &product, &offer_id, &request)
         .await
         .expect("the recorded link is reused");
     assert_eq!(again.id, first.id);
@@ -6597,6 +6734,7 @@ async fn checkout_and_payment_links_enforce_offer_total_policy_before_stripe() {
         .unwrap();
     let error = stripe::create_payment_link(
         &ctx,
+        None,
         &product,
         &offer_id,
         &PaymentLinkCreateRequest {
@@ -6869,7 +7007,6 @@ async fn payment_link_webhook_reconciles_exact_order_and_rejects_tampering() {
             "IMPRESSPRESS__PRODUCTS__STRIPE_WEBHOOK_SECRET",
             WEBHOOK_SECRET,
         ),
-        ("WAFER_RUN_SHARED__FRONTEND_URL", "https://shop.example"),
     ])
     .await;
     register_stripe_network(
@@ -6917,8 +7054,10 @@ async fn payment_link_webhook_reconciles_exact_order_and_rejects_tampering() {
     let product = db::get(&ctx, repo::products::TABLE, "product_payment_link_webhook")
         .await
         .unwrap();
+    let site = SiteOrigin::parse("https://shop.example").expect("an address");
     let link = stripe::create_payment_link(
         &ctx,
+        Some(&site),
         &product,
         &offer_id,
         &PaymentLinkCreateRequest {

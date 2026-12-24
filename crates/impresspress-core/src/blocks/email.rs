@@ -3,7 +3,8 @@
 //! Routes:
 //! - `email.send` — Send a raw email (to, subject, html, text)
 //! - `email.send_template` — Send one of the auth emails (`verification`,
-//!   `password_reset`) by template name
+//!   `password_reset`) by template name (template, to, token, base_url: the
+//!   site's address, which the link in the mail starts with)
 //!
 //! Uses the `wafer-run/network` block to make HTTP requests to Mailgun,
 //! and `wafer-run/config` for MAILGUN_API_KEY, MAILGUN_DOMAIN, MAILGUN_FROM.
@@ -22,8 +23,9 @@ use super::{
     rate_limit::{RateLimit, UserRateLimiter},
 };
 use crate::{
-    config_vars::{FRONTEND_URL_KEY, PRIMARY_COLOR_KEY},
+    config_vars::PRIMARY_COLOR_KEY,
     http::{err_bad_request, err_not_found, ok_json},
+    site_address::SiteOrigin,
     util::urlencode,
 };
 
@@ -271,6 +273,10 @@ struct TemplateReq {
     to: String,
     #[serde(default)]
     token: Option<String>,
+    /// What the link in the mail starts with: the site's address, which only
+    /// the caller can tell, because it answers the visitor's request
+    /// ([`crate::site_address::link_origin`]).
+    base_url: String,
 }
 
 async fn handle_send_template(
@@ -286,6 +292,10 @@ async fn handle_send_template(
         Ok(r) => r,
         Err(e) => return err_bad_request(&format!("invalid email.send_template: {e}")),
     };
+    let base_url = match SiteOrigin::parse(&req.base_url) {
+        Ok(origin) => origin,
+        Err(why) => return err_bad_request(&format!("base_url {why}")),
+    };
 
     if let Err(e) = validate_recipient(&req.to) {
         return err_bad_request(&e);
@@ -297,10 +307,6 @@ async fn handle_send_template(
         return e;
     }
 
-    let base_url = match config::get_default(ctx, FRONTEND_URL_KEY, "http://localhost:5173").await {
-        Ok(base_url) => base_url,
-        Err(e) => return crud::db_error_internal(e, "Could not read the frontend URL"),
-    };
     let app_name = match app_name(ctx).await {
         Ok(app_name) => app_name,
         Err(e) => return crud::db_error_internal(e, "Could not read the app name"),
@@ -324,7 +330,11 @@ async fn handle_send_template(
     let (subject, html, text) = match req.template.as_str() {
         "verification" => {
             let token = req.token.as_deref().unwrap_or("");
-            let url = format!("{}/b/auth/api/verify?token={}", base_url, urlencode(token));
+            let url = format!(
+                "{}/b/auth/api/verify?token={}",
+                base_url.as_str(),
+                urlencode(token)
+            );
             (
                 format!("Verify your {app_name} email"),
                 email_shell(
@@ -341,7 +351,7 @@ async fn handle_send_template(
             let token = req.token.as_deref().unwrap_or("");
             let url = format!(
                 "{}/b/auth/reset-password?token={}",
-                base_url,
+                base_url.as_str(),
                 urlencode(token)
             );
             (
@@ -815,12 +825,10 @@ mod tests {
     };
 
     use wafer_block::{codec, wire::config as cfg_wire};
-    use wafer_core::interfaces::network::service::{
-        NetworkError, NetworkService, Request as NetRequest, Response as NetResponse,
-    };
     use wafer_run::{context::Context, ErrorCode, InputStream, Message, OutputStream};
 
     use super::*;
+    use crate::test_support::RecordingMailgun;
 
     /// Minimal Context routing `wafer-run/config` `config.get` to an in-memory
     /// map. Mirrors `MockContext::handle_config_call` in products' tests but
@@ -843,19 +851,13 @@ mod tests {
         /// A context with Mailgun configured and `wafer-run/network` served by
         /// the real `NetworkBlock` over a recording transport that answers
         /// 200, so a test can read the exact request the block sent.
-        fn with_mailgun() -> (Self, Arc<Mutex<Vec<NetRequest>>>) {
-            let requests = Arc::new(Mutex::new(Vec::new()));
+        fn with_mailgun() -> (Self, RecordingMailgun) {
+            let mailgun = RecordingMailgun::default();
             let mut ctx = Self::new();
-            ctx.network = Some(Arc::new(
-                wafer_core::service_blocks::network::NetworkBlock::new(Arc::new(
-                    RecordingMailgun {
-                        requests: requests.clone(),
-                    },
-                )),
-            ));
+            ctx.network = Some(mailgun.network_block());
             ctx.set(MAILGUN_API_KEY, "key-test");
             ctx.set(MAILGUN_DOMAIN, "mg.example.com");
-            (ctx, requests)
+            (ctx, mailgun)
         }
         fn set(&self, k: &str, v: &str) {
             self.cfg
@@ -954,22 +956,8 @@ mod tests {
         }
     }
 
-    /// A Mailgun stand-in: records every request and accepts it.
-    struct RecordingMailgun {
-        requests: Arc<Mutex<Vec<NetRequest>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl NetworkService for RecordingMailgun {
-        async fn do_request(&self, request: &NetRequest) -> Result<NetResponse, NetworkError> {
-            self.requests.lock().unwrap().push(request.clone());
-            Ok(NetResponse {
-                status_code: 200,
-                headers: HashMap::new(),
-                body: br#"{"message":"Queued. Thank you."}"#.to_vec(),
-            })
-        }
-    }
+    /// What the links in these mails start with.
+    const BASE_URL: &str = "https://app.example";
 
     /// Drive `email.send_template` through the block's real dispatch and
     /// return the HTTP status it answered with and its body.
@@ -991,14 +979,16 @@ mod tests {
         )
     }
 
-    /// The `from` field of the one form-encoded request sent to Mailgun.
-    fn sent_from(requests: &Mutex<Vec<NetRequest>>) -> String {
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 1, "exactly one Mailgun request");
-        let body = requests[0].body.as_deref().expect("a form body");
-        crate::util::parse_form_body(body)
-            .remove("from")
-            .expect("a from field")
+    /// The one message sent to Mailgun, as its form fields.
+    fn sent(mailgun: &RecordingMailgun) -> HashMap<String, String> {
+        let mut messages = mailgun.messages();
+        assert_eq!(messages.len(), 1, "exactly one Mailgun request");
+        messages.remove(0)
+    }
+
+    /// The `from` field of the one message sent to Mailgun.
+    fn sent_from(mailgun: &RecordingMailgun) -> String {
+        sent(mailgun).remove("from").expect("a from field")
     }
 
     /// Decode one RFC 2047 `=?UTF-8?B?…?=` word, failing on anything else.
@@ -1021,10 +1011,14 @@ mod tests {
     #[tokio::test]
     async fn a_template_nothing_sends_is_refused() {
         for template in ["welcome", "payment_failed"] {
-            let (ctx, requests) = ConfigCtx::with_mailgun();
+            let (ctx, mailgun) = ConfigCtx::with_mailgun();
             let (status, body) = send_template(
                 &ctx,
-                serde_json::json!({"template": template, "to": "a@example.com"}),
+                serde_json::json!({
+                    "template": template,
+                    "to": "a@example.com",
+                    "base_url": BASE_URL,
+                }),
             )
             .await;
             assert_eq!(status, 400, "{template}: {body}");
@@ -1033,7 +1027,7 @@ mod tests {
                 "{template}: {body}"
             );
             assert!(
-                requests.lock().unwrap().is_empty(),
+                mailgun.messages().is_empty(),
                 "{template}: nothing may reach Mailgun"
             );
         }
@@ -1044,15 +1038,60 @@ mod tests {
     #[tokio::test]
     async fn the_auth_templates_still_send() {
         for template in ["verification", "password_reset"] {
-            let (ctx, requests) = ConfigCtx::with_mailgun();
+            let (ctx, mailgun) = ConfigCtx::with_mailgun();
             let (status, body) = send_template(
                 &ctx,
-                serde_json::json!({"template": template, "to": "a@example.com", "token": "t"}),
+                serde_json::json!({
+                    "template": template,
+                    "to": "a@example.com",
+                    "token": "t",
+                    "base_url": BASE_URL,
+                }),
             )
             .await;
             assert_eq!(status, 200, "{template}: {body}");
             assert!(body.contains(r#""sent":true"#), "{template}: {body}");
-            assert_eq!(requests.lock().unwrap().len(), 1, "{template}");
+            assert_eq!(mailgun.messages().len(), 1, "{template}");
+        }
+    }
+
+    /// The link in a mail starts with the address the sender hands over. A
+    /// request without one, or with something else there, sends nothing.
+    #[tokio::test]
+    async fn a_mailed_link_starts_with_the_address_in_the_request() {
+        for (template, path) in [
+            ("verification", "/b/auth/api/verify?token=a%2Fb"),
+            ("password_reset", "/b/auth/reset-password?token=a%2Fb"),
+        ] {
+            let (ctx, mailgun) = ConfigCtx::with_mailgun();
+            let mut request = serde_json::json!({
+                "template": template,
+                "to": "a@example.com",
+                "token": "a/b",
+                "base_url": BASE_URL,
+            });
+            let (status, body) = send_template(&ctx, request.clone()).await;
+            assert_eq!(status, 200, "{template}: {body}");
+            let message = sent(&mailgun);
+            let link = format!("{BASE_URL}{path}");
+            assert!(
+                message["text"].ends_with(&format!(": {link}")),
+                "{message:?}"
+            );
+            assert!(message["html"].contains(&link), "{message:?}");
+
+            for base_url in [None, Some(""), Some("https://app.example/x")] {
+                let fields = request.as_object_mut().expect("a JSON object");
+                match base_url {
+                    Some(base_url) => fields.insert("base_url".into(), base_url.into()),
+                    None => fields.remove("base_url"),
+                };
+                let (ctx, mailgun) = ConfigCtx::with_mailgun();
+                let (status, body) = send_template(&ctx, request.clone()).await;
+                assert_eq!(status, 400, "{request}: {body}");
+                assert!(body.contains("base_url"), "{request}: {body}");
+                assert!(mailgun.messages().is_empty(), "{request}");
+            }
         }
     }
 
@@ -1063,16 +1102,21 @@ mod tests {
     /// this block.
     #[tokio::test]
     async fn the_default_from_carries_the_configured_app_name() {
-        let (ctx, requests) = ConfigCtx::with_mailgun();
+        let (ctx, mailgun) = ConfigCtx::with_mailgun();
         ctx.set(crate::config_vars::APP_NAME_KEY, "Acme Mail");
         let (status, body) = send_template(
             &ctx,
-            serde_json::json!({"template": "verification", "to": "a@example.com", "token": "t"}),
+            serde_json::json!({
+                "template": "verification",
+                "to": "a@example.com",
+                "token": "t",
+                "base_url": BASE_URL,
+            }),
         )
         .await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(
-            sent_from(&requests),
+            sent_from(&mailgun),
             r#""Acme Mail" <noreply@mg.example.com>"#
         );
     }
@@ -1081,15 +1125,20 @@ mod tests {
     /// sending an empty display name.
     #[tokio::test]
     async fn a_blank_app_name_sends_under_the_declared_default() {
-        let (ctx, requests) = ConfigCtx::with_mailgun();
+        let (ctx, mailgun) = ConfigCtx::with_mailgun();
         ctx.set(crate::config_vars::APP_NAME_KEY, "   ");
         send_template(
             &ctx,
-            serde_json::json!({"template": "verification", "to": "a@example.com", "token": "t"}),
+            serde_json::json!({
+                "template": "verification",
+                "to": "a@example.com",
+                "token": "t",
+                "base_url": BASE_URL,
+            }),
         )
         .await;
         assert_eq!(
-            sent_from(&requests),
+            sent_from(&mailgun),
             format!(
                 "\"{}\" <noreply@mg.example.com>",
                 crate::config_vars::DEFAULT_APP_NAME
@@ -1102,17 +1151,22 @@ mod tests {
     /// header, and the comma cannot start a second address.
     #[tokio::test]
     async fn a_hostile_app_name_cannot_inject_a_header_or_a_mailbox() {
-        let (ctx, requests) = ConfigCtx::with_mailgun();
+        let (ctx, mailgun) = ConfigCtx::with_mailgun();
         ctx.set(
             crate::config_vars::APP_NAME_KEY,
             "Acme, \"Inc\"\r\nBcc: victim@evil.test",
         );
         send_template(
             &ctx,
-            serde_json::json!({"template": "password_reset", "to": "a@example.com", "token": "t"}),
+            serde_json::json!({
+                "template": "password_reset",
+                "to": "a@example.com",
+                "token": "t",
+                "base_url": BASE_URL,
+            }),
         )
         .await;
-        let from = sent_from(&requests);
+        let from = sent_from(&mailgun);
         assert!(!from.contains('\r') && !from.contains('\n'), "{from}");
         assert_eq!(
             from,
@@ -1124,15 +1178,20 @@ mod tests {
     /// it; the App name only fills the default.
     #[tokio::test]
     async fn a_configured_from_address_wins() {
-        let (ctx, requests) = ConfigCtx::with_mailgun();
+        let (ctx, mailgun) = ConfigCtx::with_mailgun();
         ctx.set(crate::config_vars::APP_NAME_KEY, "Acme Mail");
         ctx.set(MAILGUN_FROM, "Support <help@acme.test>");
         send_template(
             &ctx,
-            serde_json::json!({"template": "verification", "to": "a@example.com", "token": "t"}),
+            serde_json::json!({
+                "template": "verification",
+                "to": "a@example.com",
+                "token": "t",
+                "base_url": BASE_URL,
+            }),
         )
         .await;
-        assert_eq!(sent_from(&requests), "Support <help@acme.test>");
+        assert_eq!(sent_from(&mailgun), "Support <help@acme.test>");
     }
 
     #[test]
@@ -1356,6 +1415,7 @@ mod tests {
             "template": "verification",
             "to": to,
             "token": "t0ken",
+            "base_url": BASE_URL,
         });
         let out = wafer_run::Block::handle(
             block,

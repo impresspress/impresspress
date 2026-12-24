@@ -549,7 +549,7 @@ crate::impresspress_feature_block! {
                 api::forgot_password::handle(&this.limiter, ctx, &msg, input).await
             }
             Route::ResetPassword => api::reset_password::handle(ctx, input).await,
-            Route::OauthProviders => oauth::providers::handle(ctx).await,
+            Route::OauthProviders => oauth::providers::handle(ctx, &msg).await,
             Route::Bootstrap => api::bootstrap::handle(ctx, &msg, input).await,
         }
     },
@@ -900,6 +900,7 @@ mod outbound_mail_wiring_tests {
         for _ in 0..budget + 1 {
             let mut msg = anon_msg("create", "/b/auth/api/forgot-password");
             msg.set_meta(wafer_block::meta::META_REQ_CLIENT_IP, "203.0.113.9");
+            msg.set_meta("http.header.host", "localhost:8090");
             let body = serde_json::to_vec(&serde_json::json!({ "email": "known@example.com" }))
                 .expect("serialize body");
             bodies.push(
@@ -944,6 +945,7 @@ mod oauth_start_limit_tests {
         let mut msg = anon_msg("retrieve", "/b/auth/oauth/login");
         msg.set_meta("req.query.provider", "google");
         msg.set_meta(wafer_block::meta::META_REQ_CLIENT_IP, "203.0.113.21");
+        msg.set_meta("http.header.host", "localhost:8090");
         msg
     }
 

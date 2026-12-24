@@ -19,6 +19,114 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Site address: mailed links, checkout and provider sign-in need it
+
+**What changes.** A site mails no links, starts no checkout that returns to it
+and signs nobody in with a provider until `WAFER_RUN_SHARED__FRONTEND_URL` holds
+the address people open it at, such as `https://example.com`. Only on the
+server's own machine, at `http://localhost:<port>`, does all of it work without.
+Behind a proxy that puts `127.0.0.1` in `Host`, the page a visitor is on says
+that they are elsewhere.
+
+- **Links.** What starts with that address is the link in a mail, the page a
+  checkout returns to when the storefront names none, and the page a visitor
+  lands on after signing in with a provider. Without an address the request is
+  answered with a 500, `This site has no public address yet. Set
+  WAFER_RUN_SHARED__FRONTEND_URL to its address, for example
+  https://example.com.`, nothing is created, and the sign-in page offers no
+  provider.
+- **The old default is not an address.** `http://localhost:5173`, which every
+  older database has stored, says where the site is for somebody on the server's
+  own machine and for nobody else.
+- **Cookies** are `Secure`, except on a site whose address starts with `http://`
+  and, while there is no address, for a visitor on the server's own machine.
+  `WAFER_RUN_SHARED__ENVIRONMENT`, which used to decide this, is gone: a row or
+  an export that is left does nothing.
+- **Signing in over plain http** from another machine answers a 400 that says
+  what to do, until the site's address is that `http://` address. On the
+  server's own machine it works whatever the address is. On a site with an https
+  address, sign in on the server's own machine at `http://localhost:<port>`, not
+  `http://0.0.0.0:<port>`; in Safari from version 27.
+- **A page at the site's address** is the site's own, whatever a proxy puts in
+  `Host`: people sign in, save, sign out and send the contact form there, over
+  plain http as well.
+- **An address** is `https://` with any host, or `http://` with one that is only
+  reached in a home or office network: a private IP address, a name without a
+  dot, or one that ends in `.local`, `.lan`, `.home`, `.corp`, `.internal`,
+  `.intranet`, `.private`, `.home.arpa` or `.test`. It ends after the host and
+  the port. Anything else is refused when it is saved. A site whose stored or
+  exported address is something else goes on as if it had none, and its log says
+  so at the start.
+- **`/openapi.json` and `/.well-known/agent.json`** can be read by a page of any
+  origin on a site whose address starts with `http://`, and at
+  `http://localhost:<port>` while there is none. On an https site, a page of
+  another origin reads them when `WAFER_RUN_SHARED__CORS_ALLOWED_ORIGINS` lists
+  it.
+- **Sessions** name the site's address as their issuer, as browsers send it: in
+  lower case, without a slash at the end, and `xn--…` for letters such as `ü`.
+  Everyone signs in once more after the address is set or changed, and after this
+  update where it is stored in another form or not at all.
+
+**Why.** Links in mails and the return from a payment led to
+`http://localhost:5173` on a site that had not set its address. One setting now
+says where the site is, and what needs it says when it is missing.
+
+**Who has to act.** Whoever
+
+- has a site that people open from other machines, and has not set its address or
+  has set one with a path,
+- lets people sign in over plain http,
+- runs a frontend on a port of its own during development,
+- starts `wrangler dev` with a config that has a route,
+- has a page on another origin that reads one of those two documents,
+- or sends mail with `email.send_template`, or calls the changed functions in
+  Rust.
+
+**What to do.**
+
+- On a native server, set the address in the environment or `.env`, and start
+  the server again. It takes the place of the old default, and of a stored
+  address that the site cannot use; the log says so. A usable address that an
+  administrator has saved stays: change that one in the settings, as "Site
+  address", over https or on the server's own machine at
+  `http://localhost:<port>`.
+
+  ```
+  WAFER_RUN_SHARED__FRONTEND_URL=https://example.com
+  ```
+
+- On a Worker, save it in the settings, as "Site address" on
+  `/b/admin/settings/variables` or with
+
+  ```
+  curl -X PATCH https://example.com/b/admin/api/settings/WAFER_RUN_SHARED__FRONTEND_URL \
+    -H "Authorization: Bearer <an administrator's access token>" \
+    -H "Content-Type: application/json" -d '{"value": "https://example.com"}'
+  ```
+
+- For plain http in a home or office network, set the address people type in the
+  server's environment, for example `http://192.168.1.5:8090` or
+  `http://nas.lan:8090`. Signing in with a provider needs https there too.
+- Nobody signs in from a browser over plain http under a public name, which
+  `nas.fritz.box` and the names under `.ts.net` are as well: use https, or the IP
+  address.
+- For a frontend on its own port, set the address to the frontend's, such as
+  `http://localhost:5173`, which a new database no longer has. Otherwise signing
+  in with a provider ends at the server's port, and a checkout refuses the
+  frontend's pages.
+- Leave the routes out of a config for `wrangler dev`, which tells the Worker the
+  host of its first route: nobody could sign in at `http://localhost`.
+  `impresspress serve --target cloudflare` leaves them out of the one it writes.
+- List the origin of a page that reads those documents in
+  `WAFER_RUN_SHARED__CORS_ALLOWED_ORIGINS`.
+- `email.send_template` requires `base_url`, what the link in the mail starts
+  with.
+- In Rust, `site_address::link_origin`, `site_address::cookies_are_secure` and
+  `site_address::is_on_https` answer for a request, and
+  `config_vars::ENVIRONMENT_KEY` is gone. `csrf::request_origin` takes the
+  context as well and returns a `Result`.
+  `verify_access_token` compares every issuer it is given, an empty one too.
+
 ### Contact form: a new block and table
 
 **What changes.** Every site has a contact form under `/b/contact/`, and a table

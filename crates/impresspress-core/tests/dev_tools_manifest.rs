@@ -7,7 +7,7 @@
 #![cfg(feature = "block-dev")]
 
 use impresspress_core::{
-    blocks::dev::test_support::FakeControl,
+    blocks::dev::{test_support::FakeControl, Offer},
     test_support::{admin_msg, discovery_json_as, output_json, TestContext},
 };
 use wafer_run::context::Context;
@@ -19,6 +19,20 @@ mod dev_page_tools;
 /// other discovery-document tests (`openapi_document`,
 /// `pipeline.rs`'s discovery tests) so a failure's context matches theirs.
 const HOST: &str = "impresspress.example.com";
+
+/// `tools.json` of a sandbox that offers `offer`, with the shop's block beside
+/// the dev block as the browser runtime has it.
+async fn tools_json(offer: Offer) -> serde_json::Value {
+    let ctx = TestContext::with_products()
+        .await
+        .with_dev_added_offering(FakeControl::new(), offer)
+        .await;
+    output_json(
+        ctx.dispatch_resolved(admin_msg("retrieve", "/b/dev/api/tools.json"))
+            .await,
+    )
+    .await
+}
 
 #[tokio::test]
 async fn tools_json_publishes_every_selection_with_zero_refusals() {
@@ -195,23 +209,21 @@ async fn tools_json_matches_its_snapshot() {
 /// projected from a contract. They reach the agent the same way, so their
 /// descriptions are checked too, under `dev.page`. Prose in either may name
 /// a tool from the other.
+///
+/// A sandbox of pages has words of its own for the tools whose general ones
+/// speak of blocks (`Offer::describes`), the page's included, so its document
+/// is a surface of its own: `dev.tools.pages`.
 #[tokio::test]
 async fn tools_json_descriptions_carry_no_maintainer_notes() {
-    let ctx = TestContext::with_products()
-        .await
-        .with_dev_added(FakeControl::new())
-        .await;
-    let doc = output_json(
-        ctx.dispatch_resolved(admin_msg("retrieve", "/b/dev/api/tools.json"))
-            .await,
-    )
-    .await;
+    let doc = tools_json(Offer::Everything).await;
+    let pages = tools_json(Offer::Pages).await;
 
     let page = dev_page_tools::dev_page_tools();
     let page_tools = dev_page_tools::dev_page_tool_names();
     let failures = descriptions::check(&[
         descriptions::Scope::new("dev.tools", &doc, &[], &page_tools),
         descriptions::Scope::new("dev.page", &page, &[&doc], &[]),
+        descriptions::Scope::new("dev.tools.pages", &pages, &[], &[]),
     ]);
     assert!(
         failures.is_empty(),
@@ -220,6 +232,18 @@ async fn tools_json_descriptions_carry_no_maintainer_notes() {
          beside the code:\n{}",
         failures.join("\n---\n")
     );
+}
+
+/// The page registers those of its own tools that `tools.json` names. A tool
+/// `dev.js` defines and no sandbox names would never be registered; a name
+/// `dev.js` has no tool for would be one an agent is told of and never gets.
+#[test]
+fn the_tools_named_for_the_page_are_the_ones_it_has() {
+    let defined = dev_page_tools::dev_page_tool_names();
+    assert_eq!(Offer::Everything.page_tools(), defined);
+    for name in Offer::Pages.page_tools() {
+        assert!(defined.iter().any(|tool| tool == name), "{name}");
+    }
 }
 
 /// The page tools are read off `dev.js` by a small JavaScript reader, so it
