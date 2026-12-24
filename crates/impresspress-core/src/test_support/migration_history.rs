@@ -241,6 +241,14 @@ pub async fn build_admin_before_edit_tracking(
     build_state(db, backend, admin, list).await.map(drop)
 }
 
+/// Take the migration ledger away, so that every read of it fails.
+pub async fn drop_ledger(db: &Arc<dyn DatabaseService>) -> Result<(), String> {
+    db.exec_raw(&format!("DROP TABLE {}", applied_migrations::TABLE), &[])
+        .await
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
 /// Upgrade `block` through today's runner.
 pub async fn upgrade(
     db: &Arc<dyn DatabaseService>,

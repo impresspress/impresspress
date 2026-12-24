@@ -4144,8 +4144,7 @@ mod boot_tests {
         let db = db_from_before_edit_tracking().await;
         raw_insert_unowned(&db, ALLOW_SIGNUP_KEY, "false").await;
         let before = find_by_key(&db, ALLOW_SIGNUP_KEY).await.expect("l");
-        // Test-fixture setup.
-        db.exec_raw(&format!("DROP TABLE {}", applied_migrations::TABLE), &[])
+        crate::test_support::migration_history::drop_ledger(&db)
             .await
             .expect("drop the ledger");
 
@@ -4153,7 +4152,10 @@ mod boot_tests {
         let Err(error) = seed_and_load(&db, &env).await else {
             panic!("the boot must stop");
         };
-        assert!(error.contains(applied_migrations::TABLE), "{error}");
+        assert!(
+            error.contains("cannot tell whether a stored setting"),
+            "{error}"
+        );
         assert_eq!(find_by_key(&db, ALLOW_SIGNUP_KEY).await.expect("l"), before);
     }
 
