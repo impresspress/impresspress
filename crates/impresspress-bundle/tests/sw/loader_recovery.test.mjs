@@ -1552,7 +1552,7 @@ test('a dead worker an update is replacing is left to the update: nothing replac
   assert.deepEqual(waits.slice(0, 2), ['Checking for a new version…', 'Updating the app…']);
   assert.ok(
     shell.statusLines.includes(
-      `${STOPPED} — a new version is replacing it; the data stored locally in this browser is kept…`
+      `${STOPPED} — a new version of the app is starting; the data stored locally in this browser is kept…`
     ),
     shell.statusLines
   );
@@ -1578,7 +1578,7 @@ test('a new version is waited for before the person is asked about files that ca
   assert.deepEqual(shell.registeredUrls, []);
   assert.ok(
     shell.statusLines.includes(
-      `${FILES_LOST} — a new version is replacing it; the data stored locally in this browser is kept…`
+      `${FILES_LOST} — a new version of the app is starting; the data stored locally in this browser is kept…`
     ),
     shell.statusLines
   );

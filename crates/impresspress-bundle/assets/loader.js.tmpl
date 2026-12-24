@@ -1199,7 +1199,7 @@ async function recoverIfStopped(status) {
         if (current && (await updateUnderway(current, failure, status))) {
             status.textContent =
                 stoppedText(failure) +
-                ' — a new version is replacing it; the data stored locally in this browser is kept…';
+                ' — a new version of the app is starting; the data stored locally in this browser is kept…';
             await recordRecovered(failure);
             return { kind: 'updating', registration: current };
         }
