@@ -2401,9 +2401,10 @@ jobs:
   # and — until main carries the table — fails if main changed a block's
   # migrations after the commit the table was derived through, which a
   # database could then hold a state of that the table does not name. It
-  # also fails when main ever shipped a file with another content hash and
-  # `migration_helper::earlier_texts` does not list that hash. Both read
-  # main's history, so the checkout is full on both callers.
+  # also fails when a database that ran a build of main would refuse this
+  # one: a file it recorded is gone or has other statements, or a new file
+  # sorts before one it recorded. Both read main's history, so the checkout
+  # is full on both callers.
   migration-history:
     name: Migration history is current
     runs-on: ubuntu-latest

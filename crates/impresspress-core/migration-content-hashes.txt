@@ -3,13 +3,14 @@
 #
 # A database records the content hash of each file it applies, and refuses a
 # build that ships the same file with another hash. So a change to a shipped
-# migration goes in a NEW file, which adds its lines. A line here changes only
-# when a supported database cannot run the file as it is, only for a text with
-# the same effect, and only with the old hash in `migration_helper`'s
-# `earlier_texts`: `examples/migration-history.rs --check` compares this file
-# with every version of it on main. (The release that introduced the ledger
-# edited auth 016 and admin 009 before any database had recorded a hash; the
-# texts they replaced are pinned by the history table,
+# migration goes in a NEW file, which takes its block's next number and adds its
+# lines here. A line changes only when a supported database cannot run the file
+# as it is, only for a text with the same effect, and only with the old hash in
+# `migration_helper`'s `earlier_texts`. `examples/migration-history.rs --check`
+# takes every version of this file on main for the ledger of a database, and
+# fails when this build would refuse to start on it. (The release that
+# introduced the ledger edited auth 016 and admin 009 before any database had
+# recorded a hash; the texts they replaced are pinned by the history table,
 # `src/migration_history/`.)
 # `migration_helper`'s `shipped_migration_content_hashes_match_the_manifest`
 # compares this file with the files on disk and prints the lines that differ.
