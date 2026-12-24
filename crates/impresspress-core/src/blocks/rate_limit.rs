@@ -1116,37 +1116,11 @@ mod tests {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Cross-adapter backend conformance (scope note)
-// ---------------------------------------------------------------------------
-//
-// The originally proposed Task 3 also called for a cross-adapter conformance
-// suite exercising `D1DatabaseService` / `KvCachedD1DatabaseService` (in
-// `impresspress-cloudflare`) and `BrowserDatabaseService` (in
-// `impresspress-browser`) directly, e.g. over a mock KV / sqlite `inner`.
-// That harness is not buildable: `impresspress-cloudflare` depends
-// unconditionally on the `worker` and `wasm-bindgen` crates (not
-// `target_arch`-gated in `Cargo.toml`), and `cargo check -p
-// impresspress-cloudflare` fails to even *compile* on a native host target
-// (`D1Database`/`R2`/`JsFuture` types are `!Send`, tripping the `async_trait`
-// `Send` bound the non-wasm32 cfg arm requires). `kv_cached_db.rs` documents
-// this directly: "this crate is wasm32-only and excluded from `cargo test
-// --workspace`". `impresspress-browser` is the same shape (wasm-bindgen web
-// bindings). Standing up a wasm-bindgen-test runner or a mock Worker KV was
-// explicitly out of scope for this task.
-//
-// Method *presence* conformance for all three adapters is instead enforced by
-// the compiler: PR 2a made `upsert`/`aggregate` required (non-defaulted)
-// `DatabaseService` trait methods, so `D1DatabaseService`,
-// `KvCachedD1DatabaseService`, and `BrowserDatabaseService` would not compile
-// at all without the forwarders Task 2 added — the workspace build is the
-// presence conformance check, re-run on every `cargo check`/`cargo test`.
-// The SQL *correctness* of the shared `DbExec::upsert`/`aggregate`/
-// `update_where_count` defaults those forwarders call into is covered by
-// wafer-run's own test suite. What remained testable on a native host was the
-// decision logic in `decide_rate_limit` above, which `rate_limit_counts_when_
-// upsert_succeeds` now covers for the success path (mirroring the existing
-// `rate_limit_decision_is_explicit_when_upsert_fails` for the failure path).
+// On wasm32 the counter is the database's windowed upsert, and the tests above
+// cover what the limiter makes of its answer. The upsert itself is checked on
+// every backend by wafer-run's shared database suite: on SQLite and PostgreSQL
+// in wafer-run, on sql.js by `impresspress-browser`'s `sql_js_conformance`, and
+// on D1 by the `d1-conformance` scenario of `scripts/miniflare-outage`.
 
 #[cfg(test)]
 mod rate_limited_response_tests {
