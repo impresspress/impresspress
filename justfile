@@ -7,7 +7,7 @@ default: build
 # wasm-pack runs; `wasm-pack … -- --locked` would not (see that script).
 build:
     RUSTFLAGS="-C target-feature=+simd128" scripts/wasm-pack-locked.sh crates/impresspress-web build --target web --release --out-dir pkg
-    cargo build -p impresspress --release
+    cargo build -p impresspress --profile release-native
 
 # Build the CLI in debug profile. Wasm stays release-built (no point
 # shipping a debug wasm — it's data baked into the binary).
@@ -15,13 +15,14 @@ build-debug:
     RUSTFLAGS="-C target-feature=+simd128" scripts/wasm-pack-locked.sh crates/impresspress-web build --target web --release --out-dir pkg
     cargo build -p impresspress
 
-# Run the workspace test suite.
+# Run the workspace test suite, as CI does: without the browser and the
+# Cloudflare crate, which are wasm programs.
 test:
-    cargo test --workspace
+    cargo test --workspace --exclude impresspress-web --exclude impresspress-cloudflare
 
 # Run only the unit tests (no integration tests that need a wasm rebuild).
 test-unit:
-    cargo test --workspace --lib
+    cargo test --workspace --exclude impresspress-web --exclude impresspress-cloudflare --lib
 
 # Clean all build artifacts.
 clean:

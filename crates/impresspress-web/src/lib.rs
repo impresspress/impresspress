@@ -277,7 +277,8 @@ fn describe_option(value: &JsValue) -> String {
 /// promise for the work the request left to run after it (its request-log
 /// row and the tasks its handlers deferred). The service worker must pass
 /// `after` to `event.waitUntil`, or the worker can be stopped before that
-/// work has run. See `impresspress_browser::dispatch_request`.
+/// work has run. Rejects only when the runtime can answer nothing any more.
+/// See `impresspress_browser::dispatch_request`.
 #[wasm_bindgen]
 pub async fn handle_request(request: web_sys::Request) -> Result<JsValue, JsValue> {
     impresspress_browser::dispatch_fetch(request).await
