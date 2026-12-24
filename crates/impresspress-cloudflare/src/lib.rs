@@ -79,12 +79,13 @@
 #[cfg(test)]
 mod boot_hooks;
 pub mod config_service;
-// Compile-time `DatabaseService` conformance assertions for the D1 and
-// KV-cached adapters (wafer-run #319 shared suite). Gated behind the
-// off-by-default `conformance-check` feature so the suite never enters the
-// production Worker wasm; CI checks it explicitly. See the module doc.
+// What the D1 adapter tells wafer-run's shared `DatabaseService` suite, and
+// compile-time assertions that the D1 and KV-cached adapters fit it. Gated
+// behind the off-by-default `conformance-check` feature so the suite never
+// enters the production Worker wasm; CI checks it explicitly. See the module
+// doc.
 #[cfg(feature = "conformance-check")]
-mod conformance;
+pub mod conformance;
 pub mod convert;
 pub mod crypto_service;
 pub mod database;

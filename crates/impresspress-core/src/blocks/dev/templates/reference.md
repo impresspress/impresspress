@@ -318,6 +318,9 @@ Columns are `string`, `text`, `int`, `int64`, `float`, `bool`, `datetime`,
 `.primary_key()`, `.unique()`, `.auto_increment()`, `.default_now()` and
 `.default_value(..)` tighten that.
 
+Put a number in an `int`, `int64` or `float` column. In a `string` or `text`
+column the number `7` is stored as the text `7`, and on Cloudflare as `7.0`.
+
 This is the only schema tool a block gets, and it is enough: raw SQL and raw
 DDL are never granted. Claiming a collection is what turns on the capability
 that authorizes it, so `ensure_table` on an unclaimed table is refused.

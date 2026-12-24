@@ -2659,6 +2659,7 @@ dependencies = [
  "wafer-block",
  "wafer-core",
  "wafer-run",
+ "wafer-sql-utils",
  "wasm-bindgen",
  "worker",
 ]
