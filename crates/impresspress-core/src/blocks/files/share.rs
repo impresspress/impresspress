@@ -757,10 +757,8 @@ mod tests {
         let ctx = share_ctx("photos", "alice").await;
         upload_a_png(&ctx, b"shared on purpose").await;
         let token = share_a_png(&ctx).await;
-        let clean_up_fails = FailingDbOpContext::new(
-            ctx.clone(),
-            vec![("database.delete_where", repo::shares::TABLE)],
-        );
+        let clean_up_fails =
+            FailingDbOpContext::new(ctx.clone(), vec![("database.batch", repo::shares::TABLE)]);
         delete_a_png(&clean_up_fails).await;
         assert_eq!(repo::shares::count_all(&ctx).await.expect("count"), 1);
 

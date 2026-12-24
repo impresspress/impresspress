@@ -549,7 +549,7 @@ mod integration_tests {
             let out = if clean_up_fails {
                 let failing = FailingDbOpContext::new(
                     ctx.clone(),
-                    vec![("database.delete_where", repo::shares::TABLE)],
+                    vec![("database.batch", repo::shares::TABLE)],
                 );
                 handle_delete_bucket(&failing, &delete_bucket_msg("assets")).await
             } else {

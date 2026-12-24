@@ -773,10 +773,8 @@ mod integration_tests {
     async fn a_failed_share_clean_up_does_not_fail_the_delete() {
         let ctx = ctx_with_stored_object().await;
         let id = share(&ctx, "assets", "pic.png", "alice").await;
-        let failing = FailingDbOpContext::new(
-            ctx.clone(),
-            vec![("database.delete_where", repo::shares::TABLE)],
-        );
+        let failing =
+            FailingDbOpContext::new(ctx.clone(), vec![("database.batch", repo::shares::TABLE)]);
 
         let out = handle_delete_object(&failing, &delete_msg("assets", "pic.png")).await;
 

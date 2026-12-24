@@ -603,8 +603,8 @@ pub async fn find_stored_by_id(
     }
 }
 
-/// Which of `ids` have a row. One statement however many ids there are, and
-/// none for none.
+/// Which of `ids`, the files a page of shares names (at most
+/// [`shares::SHARES_PER_PAGE`]), have a row. One statement, and none for none.
 pub(super) async fn existing_ids(
     ctx: &dyn Context,
     ids: &HashSet<&str>,
