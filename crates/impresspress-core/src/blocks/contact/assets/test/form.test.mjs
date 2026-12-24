@@ -17,7 +17,7 @@ const source = fs.readFileSync(path.join(here, '..', 'form.js'), 'utf8');
 const TAG = 'impresspress-contact-form';
 const SENT = 'Thank you. Your message was sent.';
 const ON_DRAFT =
-  'This site is a draft, so the message stayed in this browser. Open Messages in the bar at the top to read it.';
+  'This site is a draft, so the message stayed in this browser. Open Messages in the bar at the bottom to read it.';
 const NOT_SENT = 'Your message was not sent. Please check your connection and try again.';
 const TOO_LONG = 'Your message is too long. Please keep it under 4,000 characters.';
 
@@ -282,37 +282,28 @@ test('what is typed while a message is on its way stays', async () => {
 });
 
 test('only a draft says where the message is', async () => {
-  let on;
-  const mark = (method) => on.document.documentElement[method]('data-impresspress-draft', '');
+  const taken = answering(201);
+  const send = async (on) => {
+    const form = formOn(on);
+    form.type(...HELLO);
+    await form.send();
+    return form.said();
+  };
+  // The bar over a draft defines its element after the form has defined its own.
+  const asDraft = (on) => {
+    on.defined.set('impresspress-draft-bar', class {});
+    return on;
+  };
+  assert.equal(await send(asDraft(page(taken))), `${SENT} ${ON_DRAFT}`);
+  assert.equal(await send(page(taken)), SENT);
 
-  // A page that becomes a draft while the message is on its way is one.
-  on = page(async () => {
-    mark('setAttribute');
-    return new Response(null, { status: 201 });
-  });
-  const form = formOn(on);
-  form.type(...HELLO);
-  await form.send();
-  assert.equal(form.said(), `${SENT} ${ON_DRAFT}`);
-
-  // And one that stops being a draft is none.
-  on = page(async () => {
-    mark('removeAttribute');
-    return new Response(null, { status: 201 });
-  });
-  mark('setAttribute');
-  const published = formOn(on);
-  published.type(...HELLO);
-  await published.send();
-  assert.equal(published.said(), SENT);
+  // A page that was copied with the bar's element in it, and is online.
+  const copied = page(taken);
+  copied.document.documentElement.append(new StubElement('impresspress-draft-bar'));
+  assert.equal(await send(copied), SENT);
 
   // A message that was not sent did not stay anywhere.
-  on = page(answering(500));
-  mark('setAttribute');
-  const failed = formOn(on);
-  failed.type(...HELLO);
-  await failed.send();
-  assert.equal(failed.said(), NOT_SENT);
+  assert.equal(await send(asDraft(page(answering(500)))), NOT_SENT);
 });
 
 test('a field that was refused is named and marked, and the text stays', async () => {

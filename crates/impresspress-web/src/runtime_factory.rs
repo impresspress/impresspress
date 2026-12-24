@@ -284,15 +284,24 @@ impl RuntimeFactory {
             // `/b/dev` is registered at `RouteAccess::Admin` here, at the
             // router — not by a check inside any handler. That is the single
             // gate keeping the sandbox admin-only, and its absence is what
-            // makes `/b/dev` a 404 on an exported site. The one `Public` row,
-            // the one-click entry page, is registered ahead of it and is
-            // absent from an exported site for the same reason;
+            // makes `/b/dev` a 404 on an exported site. The `Public` rows, the
+            // one-click entry page and the script of the bar over the site,
+            // are registered ahead of it and are absent from an exported site
+            // for the same reason;
             // `dev::WORKSPACE_ROUTES` owns the list and its order, and
             // `workspace_routes` is the one place that decides whether this
             // runtime gets it — the function the const assertions above check
             // in this configuration.
             for (prefix, access) in workspace_routes() {
                 builder = builder.add_route(*prefix, dev::BLOCK_NAME, *access);
+            }
+
+            // A site of pages is shown with a bar at the end of each and under
+            // the policy it has online. Where the site can be more than pages,
+            // `wafer-run/web` answers for it alone.
+            #[cfg(feature = "browser-devtools")]
+            if dev.workspace.offer.frames_site() {
+                builder = dev::site_frame::install(builder);
             }
         }
 
@@ -377,7 +386,9 @@ fn csp(compiles: bool) -> String {
 #[cfg(all(test, target_arch = "wasm32", feature = "browser-devtools"))]
 mod tests {
     use impresspress_browser::{convert::request_to_message, database::test_support::fresh_db};
-    use impresspress_core::blocks::dev::{BypassRules, Offer, BLOCK_NAME, ROUTE_PREFIX};
+    use impresspress_core::blocks::dev::{
+        site_frame::content_security_policy, BypassRules, Offer, BLOCK_NAME, ROUTE_PREFIX,
+    };
     use wafer_block::http_codec::{collect_http_response, HttpResponseParts};
     use wafer_run::{InputStream, Message};
     use wasm_bindgen_test::wasm_bindgen_test;
@@ -400,10 +411,16 @@ mod tests {
         factory.build(&[]).await.expect("the runtime boots")
     }
 
+    const HOST: &str = "sandbox.example";
+
     async fn get(path: &str) -> (Message, InputStream) {
-        let request = web_sys::Request::new_with_str(&format!("https://sandbox.example{path}"))
-            .expect("a request");
-        request_to_message(&request).await.expect("a message")
+        let request =
+            web_sys::Request::new_with_str(&format!("https://{HOST}{path}")).expect("a request");
+        let (mut msg, input) = request_to_message(&request).await.expect("a message");
+        // A worker says at which host it is (`impresspress_browser::convert`),
+        // and Node is none.
+        msg.set_meta("http.header.host", HOST);
+        (msg, input)
     }
 
     fn header<'a>(answer: &'a HttpResponseParts, name: &str) -> Option<&'a str> {
@@ -477,14 +494,19 @@ mod tests {
     }
 
     /// **A policy is widened for the compiler where there is one, and for the
-    /// preview wherever there is a page that shows it.**
+    /// preview wherever there is a page that shows it.** The site has a second
+    /// one where it is made of pages, which nothing widens.
     #[wasm_bindgen_test]
     async fn the_policy_is_widened_for_what_the_sandbox_offers() {
         for offer in Offer::ALL {
             let wafer = sandbox(offer).await;
             let (msg, input) = get("/").await;
             let site = collect_http_response(wafer.run("site-main", msg, input).await).await;
-            let policy = header(&site, "Content-Security-Policy").expect("a policy");
+            let policies: Vec<&str> = header(&site, "Content-Security-Policy")
+                .expect("a policy")
+                .split(", ")
+                .collect();
+            let policy = policies[0];
             let sources = |name: &str| {
                 policy.split(';').find_map(|directive| {
                     let mut words = directive.split_whitespace();
@@ -503,6 +525,14 @@ mod tests {
                 sources("worker-src"),
                 offer.compiles().then(|| vec!["'self'", "blob:"]),
                 "{policy}"
+            );
+            assert_eq!(
+                policies[1..],
+                *offer
+                    .frames_site()
+                    .then(|| content_security_policy(HOST))
+                    .as_slice(),
+                "{offer:?}"
             );
         }
     }

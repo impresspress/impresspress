@@ -121,6 +121,25 @@ own.
   guest SDK and the compiler adapter answer as an address that was never
   served. Nothing compiles, so no answer carries the cross-origin isolation
   headers ([Browser requirements](#browser-requirements)).
+- **It shows** the site at `/`, with a bar along the lower edge of every page:
+  `Only in this browser`, and three links to the workspace. The bar is not part
+  of the site. A script draws it, and the runtime puts the tag for that script
+  after the last byte of a page as it answers: files, generations and the
+  download are what was written. There is no bar in the workspace's preview or
+  on paper, nor over a page that breaks off inside a comment or a script.
+- **It holds the site to the policy it has online.** Every answer of the site
+  carries a second `Content-Security-Policy` beside the general one, and a
+  browser applies both. A page gets its styles, pictures, fonts, sound and
+  video from the site itself (a style may also stand in the page, and a picture
+  be a `data:` address). It runs the contact form's script and the bar's, by
+  their full address, and no other. It sends the contact form's message and
+  nothing else: a form of its own goes nowhere. Nothing is shown in a frame,
+  and no other site can show this one in a frame. The full address starts with
+  the host of the request, and a policy cannot name every host: at an IPv6
+  address such as `http://[::1]:8000` there is no bar, and a link in place of
+  the contact form. In a sandbox the policy names `/sw.js` too, the script of
+  its service worker: Firefox holds every answer a worker makes to the policy
+  with that address as well. In a page the script does not run.
 - **It offers** eleven `dev_*` tools and `dev_export`. `dev_create_block`,
   `dev_compile_block`, `dev_remove_block` and the `shop_*` tools are not among
   them. `dev_read_reference` returns a guide to writing pages in place of the

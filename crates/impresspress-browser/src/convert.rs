@@ -134,16 +134,21 @@ pub async fn request_to_message(
     // the policy then fails closed exactly as it did before this ran.
     if let Some(location) = worker_location() {
         if !saw_host {
-            // Defence in depth, and **not the live path**. `host` only matters
-            // to `csrf::enforce_origin_policy`'s `origin`/`referer` fallback,
-            // and that fallback is unreachable whenever this block runs at
-            // all: the `sec-fetch-site` synthesized just below is
-            // unconditional inside this `if`, and the policy reads
-            // `sec-fetch-site` *first* and returns on it. So a future reader
-            // should not assume the fallback is exercised by any test here —
-            // it is what would carry the policy if the `Sec-Fetch-Site` arm
-            // were ever removed, or if a client sent a `host` header of its
-            // own that this branch then declines to overwrite.
+            // The policy of a site of pages names its scripts by this host
+            // (`impresspress_core::pages_site`): without it, no script of a
+            // page runs.
+            //
+            // For `csrf::enforce_origin_policy` it is defence in depth, and
+            // **not the live path**. There `host` only matters to the
+            // `origin`/`referer` fallback, and that fallback is unreachable
+            // whenever this block runs at all: the `sec-fetch-site`
+            // synthesized just below is unconditional inside this `if`, and
+            // the policy reads `sec-fetch-site` *first* and returns on it. So
+            // a future reader should not assume the fallback is exercised by
+            // any test here — it is what would carry the policy if the
+            // `Sec-Fetch-Site` arm were ever removed, or if a client sent a
+            // `host` header of its own that this branch then declines to
+            // overwrite.
             header_pairs.push(("host".to_string(), location.host));
         }
         if !saw_fetch_site {
@@ -641,6 +646,63 @@ mod fetch_site_tests {
         assert_eq!(origin_of("http://127.0.0.1:8082"), "http://127.0.0.1:8082");
         assert_eq!(origin_of("about:client"), "");
         assert_eq!(origin_of(""), "");
+    }
+}
+
+/// What a worker says in place of the headers it is not sent. Node has no
+/// worker's global, so [`Worker`] stands in for one.
+#[cfg(all(test, target_arch = "wasm32"))]
+mod worker_tests {
+    use js_sys::{Function, Reflect};
+    use wafer_block::Message;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::request_to_message;
+
+    /// While this lives, the global is that of a worker at `origin`.
+    struct Worker;
+
+    impl Worker {
+        fn at(origin: &str) -> Self {
+            Function::new_with_args(
+                "origin",
+                "globalThis.location = new URL(origin);
+                 globalThis.WorkerGlobalScope =
+                     class { static [Symbol.hasInstance]() { return true; } };",
+            )
+            .call1(&js_sys::global(), &origin.into())
+            .expect("a worker's global");
+            Self
+        }
+    }
+
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            for name in ["location", "WorkerGlobalScope"] {
+                Reflect::delete_property(&js_sys::global(), &name.into())
+                    .expect("Node's own global");
+            }
+        }
+    }
+
+    async fn message(url: &str) -> Message {
+        let request = web_sys::Request::new_with_str(url).expect("a request");
+        request_to_message(&request).await.expect("a message").0
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_request_names_the_host_the_worker_is_at() {
+        for (origin, host) in [
+            ("https://bakery.example", "bakery.example"),
+            ("http://localhost:8788", "localhost:8788"),
+        ] {
+            let _worker = Worker::at(origin);
+            let msg = message(&format!("{origin}/about.html")).await;
+            assert_eq!(msg.header("host"), host);
+            assert_eq!(msg.header("sec-fetch-site"), "same-origin");
+        }
+        // Outside a worker nobody knows.
+        assert_eq!(message("https://bakery.example/").await.header("host"), "");
     }
 }
 
