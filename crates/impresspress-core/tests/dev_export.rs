@@ -34,7 +34,7 @@ use impresspress_core::{
         activation, blobs,
         contracts::ExportManifest,
         data_snapshot::DataSnapshot,
-        export, generation,
+        export, generation, paths,
         repo::{
             generations::{self, GenerationCause},
             seed_info::{self, SeedInfo},
@@ -1619,6 +1619,7 @@ async fn an_exported_seed_imports_into_a_fresh_instance() {
         &b,
         b_control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &fetch,
     )
@@ -2186,6 +2187,7 @@ async fn a_sites_own_llms_txt_is_exported_and_served_by_the_imported_instance() 
         &b,
         b_control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &fetch,
     )
@@ -2380,6 +2382,7 @@ async fn a_sandbox_that_stored_old_types_serves_exports_and_imports_the_tables()
         &b,
         b_control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &fetch,
     )

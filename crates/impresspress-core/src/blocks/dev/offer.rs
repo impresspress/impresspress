@@ -42,7 +42,10 @@ pub struct Limits {
     /// Most bytes the site's files hold together, or `None` where only
     /// [`Self::max_stored_bytes`] bounds them.
     pub max_site_bytes: Option<u64>,
-    /// Most blocks.
+    /// Most blocks, those of the sandbox's own bundle included
+    /// ([`super::seed::import`]). A bundle's files are held to the
+    /// workspace's own limits alone: one too many can be deleted, a block
+    /// could not be removed where none are offered.
     pub max_blocks: usize,
 }
 

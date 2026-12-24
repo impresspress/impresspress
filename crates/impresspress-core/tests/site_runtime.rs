@@ -27,6 +27,7 @@ use impresspress_core::{
         self, blobs,
         control::{DynamicBlockSpec, DynamicRoute, RouteAccessKind},
         data_snapshot::{self, DataSnapshot},
+        paths,
         seed::{self, Readiness, SandboxSeed, SeedBlock, SeedManifest},
         test_support::{fake_bypass_rules, hello_info, seed_file, FakeControl, MapFetch},
         DevBlock,
@@ -295,6 +296,7 @@ async fn a_seed_with_a_sandbox_section_is_refused_naming_it() {
         &ctx,
         control.as_ref(),
         &fake_bypass_rules(),
+        paths::MAX_BLOCKS,
         &manifest,
         &fetch,
     )

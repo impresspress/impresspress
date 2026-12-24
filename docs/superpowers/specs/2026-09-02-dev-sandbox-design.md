@@ -1436,8 +1436,11 @@ and read together with this list.
     now also names the page's own tools, under `page_tools`), the status,
     the guide and the export. What a site of pages is made of, and how much
     of it there may be, is `pages_site`, which every build compiles. The
-    import of the bundle's own seed asks neither: it keeps to the
-    workspace's limits, and a site that came too large can be made smaller.
+    import of the bundle's own seed asks for the number of blocks alone, and
+    so refuses a seed with a block where none are offered: nothing there
+    could remove it. The seed's files keep to the workspace's limits, and a
+    site that came too large can be made smaller. For the same reason the
+    offer of an address that people already use is not changed.
 
     **Where nothing compiles, nothing is isolated.** Amendment 14's pair of
     headers and the policy's `worker-src` are there for the compiler, so with

@@ -20,7 +20,9 @@ use std::{
 use base64ct::{Base64, Encoding as _};
 use impresspress_core::{
     blocks::dev::{
-        activation, assets, scaffold, seed,
+        activation, assets, blobs,
+        control::{DynamicBlockSpec, DynamicRoute, RouteAccessKind},
+        scaffold, seed,
         test_support::{
             dev_get, dev_post, dev_status, hello_info, seed_file, FakeControl, MapFetch,
         },
@@ -483,6 +485,66 @@ async fn a_site_that_came_too_large_can_only_get_smaller() {
     assert_eq!(smaller.status, 200, "{}", body(&smaller));
     let same = replace(&ctx, "site/small-000.txt", "y").await;
     assert_eq!(same.status, 200, "{}", body(&same));
+}
+
+/// A sandbox takes as many blocks from its own bundle as it offers, and a
+/// sandbox of pages offers none: it has nothing to change or remove one with.
+/// A bundle with one more is refused before anything it names is fetched, so
+/// this origin serves the manifest alone.
+#[tokio::test]
+async fn a_bundle_with_more_blocks_than_the_sandbox_offers_is_refused() {
+    for (offer, blocks, refusal) in [
+        (
+            Offer::Pages,
+            1,
+            "the seed bundle carries 1 block; the limit is 0",
+        ),
+        (
+            Offer::Everything,
+            17,
+            "the seed bundle carries 17 blocks; the limit is 16",
+        ),
+    ] {
+        let ctx = sandbox(offer).await;
+        let manifest = seed::SeedManifest {
+            schema_version: seed::SCHEMA_VERSION,
+            source_generation: None,
+            site: vec![],
+            blocks: (0..blocks)
+                .map(|n| bundled_block(&format!("block{n}")))
+                .collect(),
+            data: None,
+            sandbox: None,
+        };
+        let origin = MapFetch::default().with(
+            seed::MANIFEST_URL,
+            &serde_json::to_vec(&manifest).expect("serialize the manifest"),
+        );
+
+        let refused = seed::on_boot(&ctx, &ctx.dev_shared(), &origin)
+            .await
+            .expect_err("one block too many");
+        assert_eq!(refused, refusal);
+        // And it is said where the sandbox is looked at.
+        assert_eq!(dev_status(&ctx).await["seed_error"], refusal);
+    }
+}
+
+/// A block as a bundle names it.
+fn bundled_block(name: &str) -> seed::SeedBlock {
+    seed::SeedBlock {
+        spec: DynamicBlockSpec {
+            name: format!("site/{name}"),
+            artifact_sha256: blobs::sha256_hex(name.as_bytes()),
+            routes: vec![DynamicRoute {
+                prefix: format!("/b/{name}/"),
+                access: RouteAccessKind::Public,
+            }],
+            capabilities: wafer_block::BlockCapabilities::none(),
+            wafer_guest_version: 0,
+        },
+        sources: vec![],
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -113,9 +113,9 @@ own.
   fonts (`.woff`, `.woff2`) and documents (`.pdf`, `.txt`, `.xml`). At most 100
   files, 10 MiB in all of them together and 512 KiB in one. A write of anything
   else, or of more, is refused with a sentence that says what is kept, and
-  writes nothing. The bundle's own `seed/` is imported under the general
-  [limits](#known-limits), so a seed for such a sandbox has to keep to these
-  itself.
+  writes nothing. The bundle's own `seed/` is refused if it carries a backend
+  block. Its files are imported under the general [limits](#known-limits), so a
+  seed for such a sandbox has to keep to these itself.
 - **It serves** the workspace without what is there for
   [backend blocks](#backend-blocks): creating, compiling and removing one, the
   guest SDK and the compiler adapter answer as an address that was never
@@ -136,6 +136,10 @@ A workspace that offers everything needs `export_shell`, the runtime its
 The setting is the bundle's and the program is the same: the service worker
 hands it to the runtime when it starts, and nothing a sandbox keeps, its seed
 included, can change it.
+
+Do not change the offer of an address that people already use. What they made
+stays in their browsers, and under `pages` their backend blocks would go on
+running with nothing there to change or remove them.
 
 ## The workspace
 
