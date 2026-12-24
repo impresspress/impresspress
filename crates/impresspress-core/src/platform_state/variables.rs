@@ -477,8 +477,8 @@ pub const PRE_UPGRADE_SENTINEL: &str = "pre-upgrade";
 pub const RELEASED_TO_ENV_SENTINEL: &str = "released-to-environment";
 
 /// The row whose presence records that [`seed_and_load`]'s one-time
-/// env-precedence transition has already run. A database with no row from
-/// before edit tracking needs no transition, and gets no such record.
+/// env-precedence transition has already run. A database that cannot hold rows
+/// from before edit tracking needs no transition, and gets no such record.
 ///
 /// A block-scoped key, so it is ordinary storable config rather than a
 /// runtime-owned one — the same shape `dev::seed`'s
