@@ -89,10 +89,10 @@ extern "C" {
     pub async fn storage_get_stream(folder: &str, key: &str) -> Result<JsValue, JsValue>;
 
     /// Open `folder/key` for a chunked write; resolves the writer id the
-    /// three calls below take. The object is not visible to `storageGet`
-    /// until [`storage_put_stream_finish`].
+    /// three calls below take. Until [`storage_put_stream_finish`] an object
+    /// that was there is read as it was, and a new one as an empty file.
     ///
-    /// The open writer holds an exclusive lock on the file, so every path out
+    /// While the writer is open the file cannot be removed, so every path out
     /// of a started write must reach `finish` or
     /// [`storage_put_stream_abort`].
     #[wasm_bindgen(catch, js_name = storagePutStreamStart)]
@@ -111,7 +111,7 @@ extern "C" {
         content_type: &str,
     ) -> Result<JsValue, JsValue>;
 
-    /// Abandon a chunked write, releasing the file lock. Idempotent and never
+    /// Abandon a chunked write, letting go of the file. Idempotent and never
     /// rejects, so an error path can call it without masking its own error.
     #[wasm_bindgen(js_name = storagePutStreamAbort)]
     pub async fn storage_put_stream_abort(id: &str);

@@ -316,6 +316,19 @@ export function isMetaName(name) {
     return name.endsWith(META_SUFFIX);
 }
 
+/**
+ * Whether `name` is a file of Chromium's own. Until a write of `x` is
+ * committed, Chromium keeps its bytes in `x.crswap` beside it, or in
+ * `x.1.crswap` when that name is taken. An object that is called so has a
+ * sidecar.
+ *
+ * @param {string} name
+ * @param {{has: (name: string) => boolean}} names - all that are in the folder
+ */
+function isSwapFile(name, names) {
+    return name.endsWith('.crswap') && !names.has(metaName(name));
+}
+
 const STORAGE_DIR = 'storage';
 
 async function getStorageRoot() {
@@ -360,6 +373,76 @@ async function getKeyParent(folderHandle, dirs, create) {
     return handle;
 }
 
+// ─── Turns ──────────────────────────────────────────────────────────────────
+//
+// The worker answers several requests at once, so two calls can meet at one
+// file, and browsers do not sort that out. Chromium and Firefox refuse to read
+// a file whose write is just being committed, WebKit may answer with parts of
+// both versions, and Chromium writes nothing into a folder that is just being
+// removed. So the calls take turns:
+//
+// - A read of a file waits for the writes of that file asked for before it,
+//   and a write for the reads too. Different files do not wait for each other.
+// - A removal is alone in the whole storage, because it takes the folders it
+//   empties along (`pruneEmptyDirs`), and another file may be on its way into
+//   one of them.
+//
+// Nobody outside this browser can hold a turn. An upload takes one to open its
+// file and one to commit or discard it, and none while its body arrives. A
+// download takes one to open the file, and none while its body is read.
+
+/** The name of the turn everybody shares, and a removal has alone. */
+const WHOLE_STORAGE = '';
+
+/**
+ * By name, the last things asked for: `written` settles with the last one that
+ * was alone, `done` with all of them. Neither rejects. Exported for its test.
+ */
+export const _turns = new Map();
+const NOTHING_ASKED = { written: Promise.resolve(), done: Promise.resolve() };
+
+/**
+ * Run `work` when its turn comes, and settle as it does. One that fails does
+ * not stop those after it.
+ *
+ * @param {string} name - `WHOLE_STORAGE`, or a file's path
+ * @param {boolean} shared - whether others that share may run at the same time
+ * @param {() => Promise<T>} work
+ * @returns {Promise<T>}
+ * @template T
+ */
+function inTurn(name, shared, work) {
+    const { written, done } = _turns.get(name) ?? NOTHING_ASKED;
+    const turn = (shared ? written : done).then(work);
+    const settled = turn.then(() => {}, () => {});
+    const last = shared
+        ? { written, done: done.then(() => settled) }
+        : { written: settled, done: settled };
+    _turns.set(name, last);
+    last.done.then(() => {
+        if (_turns.get(name) === last) _turns.delete(name);
+    });
+    return turn;
+}
+
+// OPFS keeps `("a", "b/c")` and `("a/b", "c")` as one file, so its turn goes by
+// the joined path.
+
+/** Read a file, or its size. */
+function reading(folder, key, work) {
+    return inTurn(WHOLE_STORAGE, true, () => inTurn(`${folder}/${key}`, true, work));
+}
+
+/** Write a file and its metadata. */
+function writing(folder, key, work) {
+    return inTurn(WHOLE_STORAGE, true, () => inTurn(`${folder}/${key}`, false, work));
+}
+
+/** Remove a file or a folder. */
+function removing(work) {
+    return inTurn(WHOLE_STORAGE, false, work);
+}
+
 /**
  * Write file + metadata to OPFS.
  * @param {string} folder
@@ -367,7 +450,11 @@ async function getKeyParent(folderHandle, dirs, create) {
  * @param {Uint8Array} data - with its buffer to itself (`src/bridge.rs` says why)
  * @param {string} contentType
  */
-export async function storagePut(folder, key, data, contentType) {
+export function storagePut(folder, key, data, contentType) {
+    return writing(folder, key, () => putObject(folder, key, data, contentType));
+}
+
+async function putObject(folder, key, data, contentType) {
     const storageRoot = await getStorageRoot();
     const folderHandle = await getFolderHandle(storageRoot, folder, true);
     const { dirs, leaf } = splitKey(key);
@@ -397,7 +484,11 @@ export async function storagePut(folder, key, data, contentType) {
  *   a Rust `Vec<u8>` from the real `Uint8Array` here, with no
  *   Uint8Array→Array<number>→JSON round trip in either direction.
  */
-export async function storageGet(folder, key) {
+export function storageGet(folder, key) {
+    return reading(folder, key, () => getObject(folder, key));
+}
+
+async function getObject(folder, key) {
     const storageRoot = await getStorageRoot();
     const folderHandle = await getFolderHandle(storageRoot, folder, false);
     const { dirs, leaf } = splitKey(key);
@@ -437,7 +528,11 @@ export async function storageGet(folder, key) {
  * @param {string} folder
  * @param {string} key
  */
-export async function storageDelete(folder, key) {
+export function storageDelete(folder, key) {
+    return removing(() => deleteObject(folder, key));
+}
+
+async function deleteObject(folder, key) {
     const storageRoot = await getStorageRoot();
     const folderHandle = await getFolderHandle(storageRoot, folder, false);
     const { dirs, leaf } = splitKey(key);
@@ -510,11 +605,11 @@ async function pruneEmptyDirs(folderHandle, dirs) {
  *   whose sidecar write failed it can describe the previous body
  *   (`storage.rs::put_streaming`), where the file itself cannot.
  *
- *   An object deleted between the walk and its size read is dropped from the
- *   page: it is not there any more, which is what a listing taken a moment
- *   later would say. Rejecting instead would surface as `NotFoundError`,
- *   which `storage.rs` reads as "the folder is missing" — and the dev
- *   sandbox's collector as an empty folder. `total` still counts it; it
+ *   An object that is gone at its size read is dropped from the page: another
+ *   worker deleted it (this one's removals wait for the listing), and a listing
+ *   taken a moment later would say the same. Rejecting instead would surface as
+ *   `NotFoundError`, which `storage.rs` reads as "the folder is missing" — and
+ *   the dev sandbox's collector as an empty folder. `total` still counts it; it
  *   describes the walk the page was cut from.
  *
  *   OPFS's directory iterator (`FileSystemDirectoryHandle.entries()`) has no
@@ -526,16 +621,22 @@ async function pruneEmptyDirs(folderHandle, dirs) {
  *   returns an HONEST total by counting matches, during the one full
  *   enumeration this already required, before applying offset/limit.
  */
-export async function storageList(folder, prefix, limit, offset) {
+export function storageList(folder, prefix, limit, offset) {
+    return inTurn(WHOLE_STORAGE, true, () => listObjects(folder, prefix, limit, offset));
+}
+
+async function listObjects(folder, prefix, limit, offset) {
     const storageRoot = await getStorageRoot();
     const folderHandle = await getFolderHandle(storageRoot, folder, false);
 
     const found = [];
     async function walk(handle, dirs) {
-        for await (const [name, entry] of handle.entries()) {
+        const entries = new Map();
+        for await (const [name, entry] of handle.entries()) entries.set(name, entry);
+        for (const [name, entry] of entries) {
             if (entry.kind === 'directory') {
                 await walk(entry, [...dirs, name]);
-            } else if (!isMetaName(name)) {
+            } else if (!isMetaName(name) && !isSwapFile(name, entries)) {
                 const key = joinKey(dirs, name);
                 if (!prefix || key.startsWith(prefix)) found.push({ key, entry });
             }
@@ -549,7 +650,8 @@ export async function storageList(folder, prefix, limit, offset) {
     const sized = await Promise.all(
         page.map(async ({ key, entry }) => {
             try {
-                return { key, size: (await entry.getFile()).size };
+                const file = await inTurn(`${folder}/${key}`, true, () => entry.getFile());
+                return { key, size: file.size };
             } catch (e) {
                 if (e && e.name === 'NotFoundError') return null;
                 throw e;
@@ -568,7 +670,11 @@ export async function storageList(folder, prefix, limit, offset) {
  * Create OPFS directory under storage root.
  * @param {string} name
  */
-export async function storageCreateFolder(name) {
+export function storageCreateFolder(name) {
+    return inTurn(WHOLE_STORAGE, true, () => createFolder(name));
+}
+
+async function createFolder(name) {
     const storageRoot = await getStorageRoot();
     await getFolderHandle(storageRoot, name, true);
 }
@@ -577,7 +683,11 @@ export async function storageCreateFolder(name) {
  * Remove a nested OPFS directory recursively.
  * @param {string} name
  */
-export async function storageDeleteFolder(name) {
+export function storageDeleteFolder(name) {
+    return removing(() => deleteFolder(name));
+}
+
+async function deleteFolder(name) {
     const storageRoot = await getStorageRoot();
     const segments = storageFolderSegments(name);
     const leaf = segments.pop();
@@ -1480,15 +1590,22 @@ export async function readerCancel(id) {
  * chunked read — the file is never held whole in the Service Worker's memory,
  * which is the same linear memory the whole runtime is using.
  *
- * `size` comes from the same `File` snapshot the body is read from, so a
- * concurrent writer cannot make the advertised length disagree with the bytes
- * that actually stream.
+ * `size` comes from the same `File` the body is read from. A write or a removal
+ * of the file does not wait for a body that is still being read. That body goes
+ * on with the version that was opened, or ends with an error. After a write,
+ * WebKit may also go on with the new bytes, or end the body early, and reports
+ * no error, so whoever passes the body on holds it to `size`
+ * (impresspress-core's `stream_download` does).
  *
  * @param {string} folder
  * @param {string} key
  * @returns {{stream_id: string, meta: {content_type: string, size: number}}}
  */
-export async function storageGetStream(folder, key) {
+export function storageGetStream(folder, key) {
+    return reading(folder, key, () => openObject(folder, key));
+}
+
+async function openObject(folder, key) {
     const storageRoot = await getStorageRoot();
     const folderHandle = await getFolderHandle(storageRoot, folder, false);
     const { dirs, leaf } = splitKey(key);
@@ -1520,9 +1637,9 @@ export async function storageGetStream(folder, key) {
 // incremental `write()` calls, so a large upload is never assembled in memory
 // first.
 //
-// An open writer holds an exclusive lock on the file, so a start with no
-// matching finish or abort leaves the object unwritable until the Service
-// Worker restarts. Rust's `put_streaming` aborts on every error path.
+// While a writer is open the file cannot be removed, so a start with no matching
+// finish or abort leaves the object there until the Service Worker restarts.
+// Rust's `put_streaming` aborts on every error path.
 //
 // `createWritable()` needs a file handle, so opening a writer for a key that
 // does not exist yet has to CREATE that key first — and an empty file is listed
@@ -1542,7 +1659,11 @@ let _nextFileWriterId = 1;
  * @param {string} key
  * @returns {Promise<string>} the id the chunk/finish/abort calls take.
  */
-export async function storagePutStreamStart(folder, key) {
+export function storagePutStreamStart(folder, key) {
+    return writing(folder, key, () => startUpload(folder, key));
+}
+
+async function startUpload(folder, key) {
     const storageRoot = await getStorageRoot();
     const folderHandle = await getFolderHandle(storageRoot, folder, true);
     const { dirs, leaf } = splitKey(key);
@@ -1564,7 +1685,7 @@ export async function storagePutStreamStart(folder, key) {
     const writable = await fileHandle.createWritable();
 
     const id = `write-${_nextFileWriterId++}`;
-    _fileWriters.set(id, { writable, parent, leaf, size: 0, created });
+    _fileWriters.set(id, { folder, key, writable, parent, leaf, size: 0, created });
     return id;
 }
 
@@ -1606,14 +1727,17 @@ export async function storagePutStreamFinish(id, contentType) {
     if (!entry) {
         throw new Error(`storagePutStreamFinish: unknown writer id ${JSON.stringify(id)}`);
     }
+    await ending(entry, () => finishUpload(id, entry, contentType));
+}
 
+async function finishUpload(id, entry, contentType) {
     // `close()` is what commits the swap file, so it is exactly where a quota
     // failure surfaces — and it is the one step here that can fail while the
-    // exclusive lock is still held. The bookkeeping entry therefore survives
-    // until it resolves, and this discards the writer itself rather than
-    // relying on the caller's abort: dropping the entry first left the writable
-    // un-aborted and the file locked for the life of the Service Worker, which
-    // is the failure the note above this registry warns about.
+    // writer is still open. The bookkeeping entry therefore survives until it
+    // resolves, and this discards the writer itself rather than relying on the
+    // caller's abort: dropping the entry first would leave the writer open for
+    // the life of the Service Worker, which is the failure the note above this
+    // registry warns about.
     try {
         await entry.writable.close();
     } catch (e) {
@@ -1621,7 +1745,7 @@ export async function storagePutStreamFinish(id, contentType) {
         throw e;
     }
 
-    // The body is committed and the lock is gone; only the two files can still
+    // The body is committed and the writer closed; only the two files can still
     // need cleaning up.
     _fileWriters.delete(id);
 
@@ -1643,21 +1767,23 @@ export async function storagePutStreamFinish(id, contentType) {
 }
 
 /**
- * Abandon a chunked write: release the file lock and remove the target file if
- * this write is what created it, so an interrupted upload of a NEW key leaves
- * nothing listed or gettable. Idempotent and non-throwing — every Rust error
- * path calls it, and a failure to clean up must not replace the error that
- * caused the abort.
+ * Abandon a chunked write: let go of the file, and remove it if this write is
+ * what created it, so an interrupted upload of a NEW key leaves nothing listed
+ * or gettable. Idempotent and non-throwing — every Rust error path calls it, and
+ * a failure to clean up must not replace the error that caused the abort.
  *
  * @param {string} id
  */
 export async function storagePutStreamAbort(id) {
-    await discardWriter(id);
+    const entry = _fileWriters.get(id);
+    if (entry) {
+        await ending(entry, () => discardWriter(id));
+    }
 }
 
 /**
  * Release a writer and undo whatever it brought into existence: abort the
- * writable (which releases the exclusive lock and discards the swap file), then
+ * writable (which lets go of the file and discards the swap file), then
  * remove the target file if this write is what created it.
  *
  * Never throws — every caller either has an error to report already or is a
@@ -1674,9 +1800,41 @@ async function discardWriter(id) {
     try {
         await entry.writable.abort();
     } catch (_e) {
-        // Already closed or the handle is gone; the lock is released either way.
+        // Already closed or the handle is gone; the file is let go either way.
     }
     await removeCreatedFiles(entry);
+}
+
+/**
+ * The turn an upload ends in, one way or the other. Another write may have
+ * stored an object under the key since this one created it. Then this one is an
+ * overwrite like any other, and cleans nothing up.
+ *
+ * @param {{folder: string, key: string, created: boolean}} entry
+ * @param {() => Promise<void>} work
+ */
+function ending(entry, work) {
+    return writing(entry.folder, entry.key, async () => {
+        if (entry.created && (await isStored(entry))) entry.created = false;
+        await work();
+    });
+}
+
+/**
+ * Whether an object is stored under the key. Its sidecar says so, and not its
+ * size: an empty object has one too, and the file of an upload that is still
+ * arriving has none.
+ *
+ * @param {{parent: FileSystemDirectoryHandle, leaf: string}} entry
+ * @returns {Promise<boolean>} `true` also when the browser does not say.
+ */
+async function isStored({ parent, leaf }) {
+    try {
+        await parent.getFileHandle(metaName(leaf));
+        return true;
+    } catch (e) {
+        return e?.name !== 'NotFoundError';
+    }
 }
 
 /**
