@@ -119,6 +119,20 @@ async function navigateDuringBoot(
   const host = await serveShell();
   const context = await browser.newContext({ baseURL: `http://127.0.0.1:${PORT}` });
   try {
+    // The shell starts a worker only where the real one could keep its data
+    // (`whatIsMissing` in `loader.js.tmpl`). The stand-in keeps none, so in
+    // Playwright's WebKit, which has no `navigator.storage`, the page is given
+    // the two calls the shell asks for.
+    await context.addInitScript(() => {
+      if (navigator.storage) return;
+      Object.defineProperty(Navigator.prototype, 'storage', {
+        configurable: true,
+        get: () => ({ getDirectory: async () => ({}) }),
+      });
+      (window as any).FileSystemFileHandle = class {
+        createWritable() {}
+      };
+    });
     if (!beforeunload) {
       // What iOS Safari does: the page is not told. Every listener the page
       // adds for it is dropped, the shell's included.

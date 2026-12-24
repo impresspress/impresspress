@@ -1632,6 +1632,15 @@ fn the_rendered_loader_recovers_once_and_keeps_the_cause() {
     node_test("loader_recovery.test.mjs", "loader.js", "LOADER_JS");
 }
 
+/// In a browser that cannot run the worker, or a window that lets it store
+/// nothing, the boot shell says in one sentence what to do about it, before it
+/// has registered, replaced or erased anything —
+/// `tests/sw/loader_preflight.test.mjs`.
+#[test]
+fn the_rendered_loader_says_what_a_browser_is_missing() {
+    node_test("loader_preflight.test.mjs", "loader.js", "LOADER_JS");
+}
+
 /// Each shipped engine script answers the worker's `engine-probe` for one
 /// engine, says which models it holds, and the engines together cover every
 /// family once — `tests/sw/engine_probe.test.mjs`. It is handed the engines

@@ -17,6 +17,8 @@ pub mod admin;
 #[rustfmt::skip]
 pub mod auth;
 #[rustfmt::skip]
+pub mod contact;
+#[rustfmt::skip]
 pub mod dev;
 #[rustfmt::skip]
 pub mod files;

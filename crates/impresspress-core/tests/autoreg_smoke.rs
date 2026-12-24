@@ -26,6 +26,7 @@ use wafer_run::{StaticConfigSource, Wafer};
 /// the table.
 const MANIFEST_ZERO_ARG_BLOCKS: &[&str] = &[
     "impresspress/auth-ui",
+    "impresspress/contact",
     "impresspress/email",
     "impresspress/files",
     "impresspress/legalpages",

@@ -19,6 +19,8 @@
 //!   crawl reaches are exactly the ones the entry names.
 
 mod auth_ui;
+#[cfg(feature = "block-contact")]
+mod contact;
 #[cfg(feature = "block-dev")]
 mod dev;
 mod email;
@@ -157,6 +159,8 @@ fn entries() -> Vec<Entry> {
     entries.push(auth_ui::entry());
     entries.push(email::entry());
     entries.push(system::entry());
+    #[cfg(feature = "block-contact")]
+    entries.push(contact::entry());
     #[cfg(feature = "block-dev")]
     entries.push(dev::entry());
     #[cfg(feature = "block-files")]

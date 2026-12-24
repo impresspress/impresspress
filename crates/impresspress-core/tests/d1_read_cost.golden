@@ -53,24 +53,24 @@
 # still carry the `block` column (NULL), so the runtime's variables snapshot
 # memoizes them like any other: one read per build, as in `mixed` (PR 6, R4).
 #
-# Blocks (30): impresspress/admin, impresspress/auth-ui, impresspress/body-limit, impresspress/email, impresspress/files, impresspress/legalpages, impresspress/llm, impresspress/messages, impresspress/products, impresspress/router, impresspress/signal, impresspress/system, impresspress/tickets, impresspress/userportal, impresspress/vector, wafer-run/auth, wafer-run/config, wafer-run/cors, wafer-run/crypto, wafer-run/database, wafer-run/image, wafer-run/inspector, wafer-run/llm, wafer-run/logger, wafer-run/network, wafer-run/readonly-guard, wafer-run/router, wafer-run/security-headers, wafer-run/storage, wafer-run/web
+# Blocks (31): impresspress/admin, impresspress/auth-ui, impresspress/body-limit, impresspress/contact, impresspress/email, impresspress/files, impresspress/legalpages, impresspress/llm, impresspress/messages, impresspress/products, impresspress/router, impresspress/signal, impresspress/system, impresspress/tickets, impresspress/userportal, impresspress/vector, wafer-run/auth, wafer-run/config, wafer-run/cors, wafer-run/crypto, wafer-run/database, wafer-run/image, wafer-run/inspector, wafer-run/llm, wafer-run/logger, wafer-run/network, wafer-run/readonly-guard, wafer-run/router, wafer-run/security-headers, wafer-run/storage, wafer-run/web
 # Config-declaring blocks (9): impresspress/auth-ui, impresspress/email, impresspress/files, impresspress/legalpages, impresspress/llm, impresspress/products, impresspress/signal, impresspress/tickets, wafer-run/network
 # Seeded (mixed): variables=26 (block-scoped 8), legal documents=300, users=500, roles=2, grants=3
 # Seeded (shared): variables=18 (block-scoped 0), legal documents=300, users=500, roles=2, grants=3; block-scoped rows deleted and forwarded as request config: IMPRESSPRESS__PRODUCTS__WEBHOOK_SECRET, WAFER_RUN_SHARED__AUTH__PASSWORD_MIN_LENGTH, WAFER_RUN_SHARED__AUTH__SESSION_LIFETIME_DAYS, WAFER_RUN__AUTH__ACCESS_TOKEN_LIFETIME_SECS
 
-## provision — 588 statements, 212 D1 calls, rows≈539
+## provision — 602 statements, 222 D1 calls, rows≈562
 api_keys                                         WRITE         1       0
 auth_sessions                                    WRITE         1       0
 iam_user_roles                                   WRITE         1       0
-impresspress__admin__applied_migrations          SEARCH       11      71
-impresspress__admin__applied_migrations          INTROSPECT   22      88
-impresspress__admin__applied_migrations          WRITE        82       0
+impresspress__admin__applied_migrations          SEARCH       12      72
+impresspress__admin__applied_migrations          INTROSPECT   24      96
+impresspress__admin__applied_migrations          WRITE        84       0
 impresspress__admin__audit_logs                  WRITE         2       0
-impresspress__admin__block_settings              SCAN          4      44
-impresspress__admin__block_settings              SEARCH       21      21
-impresspress__admin__block_settings              INTROSPECT   24      96
+impresspress__admin__block_settings              SCAN          4      48
+impresspress__admin__block_settings              SEARCH       23      23
+impresspress__admin__block_settings              INTROSPECT   26     104
 impresspress__admin__block_settings              EXISTS        2      68
-impresspress__admin__block_settings              WRITE        25       0
+impresspress__admin__block_settings              WRITE        27       0
 impresspress__admin__block_settings_v2           WRITE         3       0
 impresspress__admin__permissions                 WRITE         2       0
 impresspress__admin__request_logs                WRITE         9       0
@@ -87,6 +87,7 @@ impresspress__admin__wrap_grants                 SCAN          2       0
 impresspress__admin__wrap_grants                 INTROSPECT    4      20
 impresspress__admin__wrap_grants                 EXISTS        2      56
 impresspress__admin__wrap_grants                 WRITE         4       0
+impresspress__contact__messages                  WRITE         3       0
 impresspress__files__buckets                     WRITE         4       0
 impresspress__files__cloud_access_logs           WRITE         2       0
 impresspress__files__cloud_quotas                WRITE         2       0
@@ -154,16 +155,16 @@ impresspress__admin__variables                   INTROSPECT    2      12
 wafer_run__auth__bootstrap_tokens                INTROSPECT    1       5
 wafer_run__auth__bootstrap_tokens                WRITE         1       0
 
-## mixed: 3 database build — 10 statements, 10 D1 calls, rows≈81
-impresspress__admin__block_settings              SCAN          2      22
+## mixed: 3 database build — 10 statements, 10 D1 calls, rows≈83
+impresspress__admin__block_settings              SCAN          2      24
 impresspress__admin__block_settings              INTROSPECT    2       8
 impresspress__admin__variables                   SCAN          1      26
 impresspress__admin__variables                   INTROSPECT    2      12
 impresspress__admin__wrap_grants                 SCAN          1       3
 impresspress__admin__wrap_grants                 INTROSPECT    2      10
 
-## mixed: 3b database build, seed hash stale — 10 statements, 10 D1 calls, rows≈81
-impresspress__admin__block_settings              SCAN          2      22
+## mixed: 3b database build, seed hash stale — 10 statements, 10 D1 calls, rows≈83
+impresspress__admin__block_settings              SCAN          2      24
 impresspress__admin__block_settings              INTROSPECT    2       8
 impresspress__admin__variables                   SCAN          1      26
 impresspress__admin__variables                   INTROSPECT    2      12
@@ -230,16 +231,16 @@ impresspress__admin__variables                   INTROSPECT    2      12
 wafer_run__auth__bootstrap_tokens                INTROSPECT    1       5
 wafer_run__auth__bootstrap_tokens                WRITE         1       0
 
-## shared: 3 database build — 10 statements, 10 D1 calls, rows≈73
-impresspress__admin__block_settings              SCAN          2      22
+## shared: 3 database build — 10 statements, 10 D1 calls, rows≈75
+impresspress__admin__block_settings              SCAN          2      24
 impresspress__admin__block_settings              INTROSPECT    2       8
 impresspress__admin__variables                   SCAN          1      18
 impresspress__admin__variables                   INTROSPECT    2      12
 impresspress__admin__wrap_grants                 SCAN          1       3
 impresspress__admin__wrap_grants                 INTROSPECT    2      10
 
-## shared: 3b database build, seed hash stale — 10 statements, 10 D1 calls, rows≈73
-impresspress__admin__block_settings              SCAN          2      22
+## shared: 3b database build, seed hash stale — 10 statements, 10 D1 calls, rows≈75
+impresspress__admin__block_settings              SCAN          2      24
 impresspress__admin__block_settings              INTROSPECT    2       8
 impresspress__admin__variables                   SCAN          1      18
 impresspress__admin__variables                   INTROSPECT    2      12

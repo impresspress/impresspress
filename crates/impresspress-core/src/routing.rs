@@ -284,6 +284,9 @@ pub const ROUTES: &[Route] = &[
     Route::new("/b/products", RouteAccess::Public, "impresspress/products"),
     // Tickets — three declared public intake routes plus declared admin UI/API.
     Route::new("/b/tickets", RouteAccess::Public, "impresspress/tickets"),
+    // Contact — the contact form is public; the list of its messages is
+    // declared `admin`.
+    Route::new("/b/contact/", RouteAccess::Public, "impresspress/contact"),
     // Legalpages — public reads (`/terms`, `/privacy`); every row under
     // `/admin` and `/api` is declared `admin`. The handlers do not re-check
     // `is_admin`, so those declarations are the gate.
@@ -937,6 +940,8 @@ mod tests {
             ("/b/products", "impresspress/products"),
             ("/b/products/webhooks", "impresspress/products"),
             ("/b/tickets/submit", "impresspress/tickets"),
+            ("/b/contact/form.js", "impresspress/contact"),
+            ("/b/contact/api/messages", "impresspress/contact"),
             ("/b/legalpages", "impresspress/legalpages"),
             ("/b/legalpages/admin/terms", "impresspress/legalpages"),
             ("/b/userportal", "impresspress/userportal"),
@@ -1116,6 +1121,7 @@ mod tests {
         "impresspress/files",
         "impresspress/products",
         "impresspress/tickets",
+        "impresspress/contact",
         "impresspress/legalpages",
         "impresspress/userportal",
     ];

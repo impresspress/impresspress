@@ -443,6 +443,28 @@ async fn contact_required_types_require_email_and_reply_permission() {
     .expect("contact report with permission");
 }
 
+/// A report needs no address, but one that is given is checked.
+#[test]
+fn a_reporter_address_is_optional_and_checked_when_given() {
+    let mut report = ticket("type");
+    for (address, wants_reply, good) in [
+        ("", false, true),
+        ("  ", false, true),
+        ("  ", true, false),
+        ("reporter@example.test", true, true),
+        ("reporter@", false, false),
+        ("reporter@", true, false),
+    ] {
+        report.reporter_email = address.into();
+        report.reporter_wants_reply = wants_reply;
+        assert_eq!(
+            report.clone().validate().is_ok(),
+            good,
+            "{address:?}, reply {wants_reply}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn database_checks_reject_invalid_status_and_duplicate_type_key() {
     let ctx = TestContext::with_tickets().await;

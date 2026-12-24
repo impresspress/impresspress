@@ -413,7 +413,22 @@ would treat any export of an account table.
 
 ## Browser requirements
 
-`/b/dev` has to be cross-origin isolated: the sandbox sets
+The sandbox and every site exported from it run in the browser. They need one
+of these, or newer:
+
+| Browser | Version | What came with it |
+|---|---|---|
+| Chrome, Edge | 119 | WebAssembly's typed function references, which a release build of the runtime uses |
+| Firefox | 147 | service workers that are ES modules, as `sw.js` is |
+| Safari | 26 (iOS 26, iPadOS 26) | `createWritable()`, which writes the database and the files in OPFS |
+
+The window has to allow storage as well; a private window of Firefox or Safari
+does not. Before it starts anything, the boot page asks for the service worker
+and the storage, and where one is missing it says in one sentence what to do.
+A private window of Safari answers as a failing disk does, so there the
+sentence comes a little later, on the screen that says the app couldn't start.
+
+`/b/dev` also has to be cross-origin isolated: the sandbox sets
 `Cross-Origin-Opener-Policy: same-origin` and
 `Cross-Origin-Embedder-Policy: credentialless` so the document gets
 `crossOriginIsolated`, which is what makes `SharedArrayBuffer` — and so the
@@ -427,7 +442,9 @@ In practice that means a **Chromium-based browser** — with WebMCP support
 for an agent to call the tools directly, or without it through the
 [Tool console](#without-webmcp). Safari does not implement the `credentialless` cross-origin-embedder-policy
 mode the sandbox relies on, so it gets no cross-origin isolation and no
-in-browser compiler. Firefox is untested.
+in-browser compiler. In Firefox only an app without the sandbox has been
+tried, and version 148 starts it; the workspace and its compiler are untested
+there.
 
 ## Resetting
 

@@ -3,6 +3,8 @@ pub mod auth;
 pub mod auth_ui;
 pub mod body_limit;
 pub mod config;
+#[cfg(feature = "block-contact")]
+pub mod contact;
 pub mod crud;
 // The browser development sandbox's block: its runtime half under
 // `site-runtime`, its workspace half under `block-dev` (which implies
@@ -223,6 +225,8 @@ feature_block_manifest! {
     vector::VectorBlock,
     #[cfg(feature = "block-signal")]
     signal::SignalBlock,
+    #[cfg(feature = "block-contact")]
+    contact::ContactBlock,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -377,6 +381,8 @@ pub fn all_block_migrations() -> Vec<&'static crate::migration_helper::BlockMigr
     vec![
         &admin::migrations::MIGRATIONS,
         &auth::migrations::MIGRATIONS,
+        #[cfg(feature = "block-contact")]
+        &contact::migrations::MIGRATIONS,
         #[cfg(feature = "site-runtime")]
         &dev::migrations::MIGRATIONS,
         #[cfg(feature = "block-files")]
