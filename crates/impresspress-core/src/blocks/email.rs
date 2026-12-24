@@ -182,7 +182,12 @@ crate::impresspress_feature_block! {
     info: |_this| {
         BlockInfo::new("impresspress/email", "0.0.1", "service@v1", "Email sending via Mailgun")
             .instance_mode(InstanceMode::Singleton)
-            .requires(vec!["wafer-run/network".into(), "wafer-run/config".into()])
+            .requires(vec![
+                "wafer-run/network".into(),
+                "wafer-run/config".into(),
+                // Only for the limits: on wasm32 they are counted in the database.
+                "wafer-run/database".into(),
+            ])
             .category(wafer_run::BlockCategory::Service)
             .description("Email sending service via Mailgun HTTP API. Supports raw email sending and templated emails for email verification and password reset. Used internally by the auth block for email verification and password reset flows.")
             .config_keys(config_vars())
@@ -195,11 +200,11 @@ crate::impresspress_feature_block! {
         }
     },
     lifecycle: |_this, ctx, event| {
-        // No schema — the email block is stateless. The only Init work is a
-        // config sanity warning (no migrations, so this does NOT go through
-        // `migration_helper::lifecycle_init`). It is a provisioning step: it
-        // is said once per deploy or boot, not by every Cloudflare cold
-        // isolate.
+        // No schema — the email block has no table of its own. The only Init
+        // work is a config sanity warning (no migrations, so this does NOT go
+        // through `migration_helper::lifecycle_init`). It is a provisioning
+        // step: it is said once per deploy or boot, not by every Cloudflare
+        // cold isolate.
         if event.event_type == LifecycleType::Init
             && crate::migration_helper::is_provisioning_build(ctx)
         {

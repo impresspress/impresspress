@@ -6,8 +6,7 @@
 //! one point the database, storage and listener into a temp dir, so a `run`
 //! that ignored the error would boot there and serve until the timeout.
 
-use std::time::Duration;
-
+use impresspress_core::test_support::SERVER_PATIENCE;
 use impresspress_server::{run, AppHooks, IMPRESSPRESS_LISTENER_FLOW};
 
 #[tokio::test]
@@ -27,7 +26,7 @@ async fn run_refuses_to_start_on_an_unparseable_env_line() {
     std::fs::write(&env_path, env).expect("write .env");
 
     let outcome = tokio::time::timeout(
-        Duration::from_secs(60),
+        SERVER_PATIENCE,
         run(root, IMPRESSPRESS_LISTENER_FLOW, AppHooks::none(), None),
     )
     .await

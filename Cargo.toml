@@ -147,9 +147,10 @@ panic = "abort"
 #     code (crypto uses portable soft backends; `-Oz` disables autovectoriz-
 #     ation), so it gains nothing. Only the browser's `vector/score.rs` f32x4
 #     dot-product benefits, and only during vector search — a niche win that
-#     doesn't justify raising the browser floor to Safari 16.4 or threading
-#     RUSTFLAGS through every CI/deploy job (`.cargo/config.toml` is already
-#     owned by the gitignored local wafer-run `[patch]` workflow).
+#     doesn't justify threading RUSTFLAGS through every CI/deploy job
+#     (`.cargo/config.toml` is already owned by the gitignored local wafer-run
+#     `[patch]` workflow). Browsers are no reason against it: SIMD is part of
+#     WebAssembly 2.0, which the browser build asks for anyway.
 
 # The `impresspress` program (server and CLI): nobody downloads it on a page
 # load, so it is optimized for speed. `just build` and the release packages use

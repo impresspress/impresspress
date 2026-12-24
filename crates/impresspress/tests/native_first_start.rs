@@ -13,10 +13,14 @@ use std::{
     time::Duration,
 };
 
-use tokio::process::Child;
-
-/// How long a server may take to answer, or to end.
-const PATIENCE: Duration = Duration::from_secs(120);
+use impresspress_core::{
+    blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_KEY,
+    test_support::{bootstrap_token, SERVER_PATIENCE},
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader, Lines},
+    process::{Child, ChildStdout},
+};
 
 /// A port nothing listens on right now.
 fn free_port() -> u16 {
@@ -31,21 +35,30 @@ fn free_port() -> u16 {
 struct Project {
     /// Holds the project folder, and what a test keeps outside of it.
     around: tempfile::TempDir,
+    folder: OsString,
 }
 
 impl Project {
     fn new() -> Self {
+        Self::named(OsStr::new("project"))
+    }
+
+    /// A project whose folder has this name.
+    fn named(folder: &OsStr) -> Self {
         let around = tempfile::tempdir().expect("tempdir");
         // Where the search for a surrounding Cargo package stops.
         std::fs::create_dir(around.path().join(".git")).expect("create .git");
-        let project = Self { around };
+        let project = Self {
+            around,
+            folder: folder.to_os_string(),
+        };
         std::fs::create_dir(project.path("")).expect("create the project folder");
         project
     }
 
     /// `name` in the project folder.
     fn path(&self, name: &str) -> PathBuf {
-        self.around.path().join("project").join(name)
+        self.around.path().join(&self.folder).join(name)
     }
 
     /// `impresspress serve` in this project, with `settings` as its whole
@@ -73,13 +86,32 @@ impl Project {
         healthy(self.serve(&settings), port).await
     }
 
+    /// Start a server with `settings` on `port` of this machine, to read what
+    /// it logs.
+    fn logged(&self, port: u16, settings: &[(&str, &OsStr)]) -> Logged {
+        let mut server = self
+            .serve(settings)
+            .env("IMPRESSPRESS_LISTEN", format!("127.0.0.1:{port}"))
+            // The text of the lines without their colours.
+            .env("NO_COLOR", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start the server");
+        let log = server.stdout.take().expect("the server's log");
+        Logged {
+            server,
+            log: BufReader::new(log).lines(),
+        }
+    }
+
     /// Start a server with `settings`, which it refuses: what it prints before
     /// it ends.
     async fn refused(&self, settings: &[(&str, &OsStr)]) -> String {
         let mut settings = settings.to_vec();
         settings.push(("IMPRESSPRESS_LISTEN", OsStr::new("127.0.0.1:0")));
         let ended = self.serve(&settings).stdout(Stdio::piped()).output();
-        let ended = tokio::time::timeout(PATIENCE, ended)
+        let ended = tokio::time::timeout(SERVER_PATIENCE, ended)
             .await
             .expect("the server started with a setting it must refuse")
             .expect("run the server");
@@ -93,12 +125,41 @@ impl Project {
     }
 }
 
+/// A server whose log is read while it runs.
+struct Logged {
+    server: Child,
+    log: Lines<BufReader<ChildStdout>>,
+}
+
+impl Logged {
+    /// The next lines, up to and with the first one that contains `text`.
+    async fn lines_to(&mut self, text: &str) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        while !lines.last().is_some_and(|line| line.contains(text)) {
+            match tokio::time::timeout(SERVER_PATIENCE, self.log.next_line()).await {
+                Ok(Ok(Some(line))) => lines.push(line),
+                other => panic!("{other:?} and no line with {text:?} after {lines:#?}"),
+            }
+        }
+        lines
+    }
+
+    /// The lines of its start.
+    async fn start(&mut self) -> Vec<String> {
+        self.lines_to("open http").await
+    }
+
+    async fn stop(mut self) {
+        self.server.kill().await.expect("stop the server");
+    }
+}
+
 /// Run `program` and wait until it answers on `port`.
 async fn healthy(mut program: tokio::process::Command, port: u16) -> Child {
     let mut server = program.spawn().expect("start the server");
     let client = reqwest::Client::new();
     let url = format!("http://127.0.0.1:{port}/health");
-    tokio::time::timeout(PATIENCE, async {
+    tokio::time::timeout(SERVER_PATIENCE, async {
         loop {
             if let Some(status) = server.try_wait().expect("ask for the server's status") {
                 let ended = server.wait_with_output().await.expect("read its errors");
@@ -123,6 +184,154 @@ async fn an_empty_folder_starts() {
     let project = Project::new();
     let _server = project.started(&[]).await;
     assert!(project.path("data/impresspress.db").is_file());
+}
+
+/// The first start as whoever started it reads it: nothing that is only there
+/// to look for a fault, nothing about another step, and at the end the address
+/// to open.
+#[tokio::test]
+async fn a_start_ends_with_the_address_to_open() {
+    let port = free_port();
+    let project = Project::new();
+    let mut server = project.logged(port, &[]);
+
+    let start = server.start().await;
+    for unwanted in ["DEBUG", "ready: run"] {
+        let lines: Vec<_> = start.iter().filter(|it| it.contains(unwanted)).collect();
+        assert!(lines.is_empty(), "{lines:#?}");
+    }
+    let last = start.last().expect("a line");
+    let address = format!("http://localhost:{port}");
+    assert!(
+        last.ends_with(&format!(" INFO impresspress_server: open {address}")),
+        "{last}"
+    );
+
+    let health = reqwest::get(format!("{address}/health")).await;
+    assert_eq!(health.expect("open the address").status(), 200);
+    // The next line is the one of that request: the start had said all.
+    let next = server.lines_to("flow completed").await;
+    assert_eq!(next.len(), 1, "{next:#?}");
+}
+
+/// The JSON log ends with it as well, and all of its lines are JSON.
+#[tokio::test]
+async fn a_start_logged_as_json_ends_with_the_address_to_open() {
+    let port = free_port();
+    let project = Project::new();
+    let mut server = project.logged(port, &[("IMPRESSPRESS_LOG_FORMAT", OsStr::new("json"))]);
+
+    let start: Vec<serde_json::Value> = server
+        .start()
+        .await
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
+        .collect();
+    let last = start.last().expect("a line");
+    assert_eq!(last["level"], "INFO", "{last}");
+    assert_eq!(last["target"], "impresspress_server", "{last}");
+    assert_eq!(
+        last["fields"]["message"],
+        format!("open http://localhost:{port}"),
+        "{last}"
+    );
+}
+
+/// Whoever looks for a fault asks for more lines.
+#[tokio::test]
+async fn rust_log_asks_for_the_debug_lines() {
+    let project = Project::new();
+    let mut server = project.logged(
+        free_port(),
+        &[("RUST_LOG", OsStr::new("impresspress=debug"))],
+    );
+    let start = server.start().await;
+    assert!(
+        start.iter().any(|line| line.contains("DEBUG impresspress")),
+        "{start:#?}"
+    );
+}
+
+/// Only the listener knows the port it got for port 0. Its own line names it,
+/// and there is none about port 0.
+#[tokio::test]
+async fn port_0_is_not_an_address_to_open() {
+    let project = Project::new();
+    let mut server = project.logged(0, &[]);
+    let mut lines = server.lines_to("listening").await;
+    let address = lines
+        .last()
+        .and_then(|line| line.split("addr=").nth(1)?.split_whitespace().next())
+        .expect("the address that is open");
+
+    let health = reqwest::get(format!("http://{address}/health")).await;
+    assert_eq!(health.expect("open the address").status(), 200);
+    lines.extend(server.lines_to("flow completed").await);
+    assert!(
+        !lines.iter().any(|line| line.contains("open http")),
+        "{lines:#?}"
+    );
+}
+
+/// A site without an administrator says how to get one, at every start. Whoever
+/// does what it says has one, and the next start does not say it again.
+#[tokio::test]
+async fn a_new_site_says_how_to_get_an_administrator() {
+    let hint = |start: Vec<String>| {
+        start.iter().find_map(|line| {
+            let (_, how) = line.split_once("the site has no administrator. ")?;
+            Some(how.to_string())
+        })
+    };
+    let project = Project::new();
+    let mut server = project.logged(free_port(), &[]);
+    let said = hint(server.start().await).expect("the hint");
+    for part in [BOOTSTRAP_ADMIN_TOKEN_KEY, "/b/auth/bootstrap"] {
+        assert!(said.contains(part), "{said}");
+    }
+    server.stop().await;
+
+    let token = bootstrap_token("first-start");
+    let settings = [(BOOTSTRAP_ADMIN_TOKEN_KEY, OsStr::new(&token))];
+    let mut server = project.logged(free_port(), &settings);
+    let said = hint(server.start().await).expect("the hint");
+    assert!(said.contains("/b/auth/bootstrap"), "{said}");
+    server.stop().await;
+
+    // Started again before anybody entered it.
+    let port = free_port();
+    let mut server = project.logged(port, &settings);
+    assert_eq!(hint(server.start().await), Some(said));
+    let page = format!("http://localhost:{port}/b/auth/bootstrap");
+    let form = reqwest::get(&page).await.expect("open the page");
+    let form = form.text().await.expect("read the page");
+    // The long name may wrap at these.
+    let shown = form.replace("<wbr>", "");
+    assert!(shown.contains(BOOTSTRAP_ADMIN_TOKEN_KEY), "{form}");
+    let csrf = form
+        .split(r#"name="csrf_token" value=""#)
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the form's own token");
+    let sent = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("a client")
+        .post(format!("http://localhost:{port}/b/auth/api/bootstrap"))
+        .form(&[
+            ("csrf_token", csrf),
+            ("token", &token),
+            ("email", "admin@example.com"),
+            ("password", "correct-horse-battery"),
+        ])
+        .send()
+        .await
+        .expect("send the form");
+    assert!(sent.status().is_redirection(), "{sent:?}");
+    server.stop().await;
+
+    let mut server = project.logged(free_port(), &settings);
+    assert_eq!(hint(server.start().await), None);
 }
 
 /// Only the server's own user can open the database and the files beside it,
@@ -237,6 +446,33 @@ async fn an_empty_listen_address_is_the_default_one() {
     let mut program = project.serve(&[("IMPRESSPRESS_LISTEN", OsStr::new(""))]);
     program.args(["--port", &port.to_string()]);
     healthy(program, port).await;
+}
+
+/// The paths a server uses are text. In a project folder whose name is not, it
+/// says once which settings it needs as absolute paths, and with them it
+/// starts.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_folder_that_is_not_text_needs_absolute_paths() {
+    let project = Project::named(not_text());
+    let settings = [
+        "IMPRESSPRESS_DB_PATH",
+        "IMPRESSPRESS_STORAGE_ROOT",
+        "IMPRESSPRESS_MODEL_CACHE_DIR",
+    ];
+    let printed = project.refused(&[]).await;
+    assert!(
+        printed
+            .lines()
+            .any(|line| settings.iter().all(|setting| line.contains(setting))),
+        "{printed}"
+    );
+
+    let paths = settings.map(|setting| (setting, project.around.path().join(setting)));
+    let settings = paths
+        .each_ref()
+        .map(|(setting, path)| (*setting, path.as_os_str()));
+    let _server = project.started(&settings).await;
 }
 
 /// A value that is not text, with a part that is.

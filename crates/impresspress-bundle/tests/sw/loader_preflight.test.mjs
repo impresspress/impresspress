@@ -13,9 +13,9 @@
 //   a `register()` that cannot take a module            A_NEWER_BROWSER
 //   a storage call this window refuses                  ANOTHER_WINDOW
 //
-// A storage call that fails for any other reason, or never answers, is not the
-// page's to judge: it goes on to the worker, and to the recovery when the
-// worker fails too.
+// A question that is answered in any other way, or never, is not the page's to
+// judge: it goes on to the worker, and to the recovery when the worker fails
+// too.
 //
 // (A page that is not secure is asked about before all of these; its test is
 // the first one in `loader_recovery.test.mjs`.)
@@ -41,6 +41,7 @@ const LACKING = [
   { what: 'a browser without FileSystemFileHandle', browser: { writable: 'no handle' }, reads: A_NEWER_BROWSER },
   { what: 'a browser without createWritable()', browser: { writable: false }, reads: A_NEWER_BROWSER },
   { what: 'a browser whose service workers cannot be modules', browser: { moduleWorkers: false }, reads: A_NEWER_BROWSER },
+  { what: 'a browser that refuses a service worker over being a module', browser: { moduleWorkers: 'refused' }, reads: A_NEWER_BROWSER },
   { what: 'a window that stores nothing', browser: { directory: 'refuses' }, reads: ANOTHER_WINDOW }
 ];
 
@@ -97,7 +98,7 @@ for (const { what, browser, reads } of LACKING) {
 // window of a browser that is too old would otherwise send the person to a
 // normal window first, and only there tell them that it is the browser.
 test('a private window of a browser that is too old is told about the browser', async () => {
-  for (const old of [{ writable: false }, { moduleWorkers: false }]) {
+  for (const old of [{ writable: false }, { moduleWorkers: false }, { moduleWorkers: 'refused' }]) {
     const shell = loadShell({ ...old, directory: 'refuses' });
     await shell.booted;
 
@@ -157,12 +158,32 @@ test('storage that goes on failing ends on the two buttons, with the data kept',
   assert.equal(stops.stuck('impresspress-reset').textContent, 'Reset local data and reload');
 });
 
-// Whether a service worker can be a module is asked of `register()` itself,
-// by whether it reads the `type` it is handed. The call has no address to
-// register, so in a browser it ends there: this is what keeps asking apart
-// from registering.
+// To the question about modules, an answer the page does not know, or none at
+// all, does not make the browser too old. What counts is the name of the
+// error: the text of this refusal speaks of the module too.
+for (const [what, noAddress] of [['forbidden', 'forbids'], ['never answered', 'hangs']]) {
+  test(`a question about modules that is ${what} goes on to the worker`, async () => {
+    const shell = loadShell({ noAddress });
+    await shell.booted;
+
+    assert.deepEqual(shell.registerCalls, ['/sw.js']);
+    assert.deepEqual(shell.statusLines, ['Registering Service Worker...', 'Loading Kiln & Co...']);
+  });
+}
+
+test('a private window that forbids both questions is told about the window', async () => {
+  const shell = loadShell({ noAddress: 'forbids', directory: 'refuses' });
+  await shell.booted;
+
+  assertOnlySaid(shell, ANOTHER_WINDOW);
+});
+
+// Whether a service worker can be a module is asked of `register()` itself, by
+// whether it reads the `type` it is handed and what it refuses the call over.
+// The call has no address to register, so in a browser it ends there: this is
+// what keeps asking apart from registering.
 test('whether the worker can be a module is asked once, of a call that registers nothing', async () => {
-  for (const [moduleWorkers, registers] of [[true, ['/sw.js']], [false, []]]) {
+  for (const [moduleWorkers, registers] of [[true, ['/sw.js']], [false, []], ['refused', []]]) {
     const shell = loadShell({ moduleWorkers });
     await shell.booted;
 
@@ -170,6 +191,23 @@ test('whether the worker can be a module is asked once, of a call that registers
     assert.deepEqual(shell.registerCalls, registers);
     assert.deepEqual(shell.warnings, [], 'the question leaves no line in the console');
   }
+});
+
+// `events` has every registration made and undone. By the URL standard what
+// the page asks with is no address, on whatever page, so no browser has
+// anything to register for it (`boot-preflight.spec.ts` looks what a real one
+// has afterwards). Should one take it all the same, nothing of it is left when
+// the app's own worker is registered.
+test('asking whether the worker can be a module leaves nothing registered', async () => {
+  const refuses = loadShell();
+  await refuses.booted;
+  assert.deepEqual(refuses.notAddresses.map((a) => URL.canParse(a, 'https://app.example/a/page')), [false]);
+  assert.deepEqual(refuses.events, ['register /sw.js']);
+
+  const takes = loadShell({ noAddress: 'takes' });
+  await takes.booted;
+  const [address] = takes.notAddresses;
+  assert.deepEqual(takes.events, [`register ${address}`, `unregister ${address}`, 'register /sw.js']);
 });
 
 // The sentence is for the person. Why the window refused is for whoever built

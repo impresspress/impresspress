@@ -421,11 +421,11 @@ would treat any export of an account table.
 The sandbox and every site exported from it run in the browser. They need one
 of these, or newer:
 
-| Browser | Version | What came with it |
-|---|---|---|
-| Chrome, Edge | 119 | WebAssembly's typed function references, which a release build of the runtime uses |
-| Firefox | 147 | service workers that are ES modules, as `sw.js` is |
-| Safari | 26 (iOS 26, iPadOS 26) | `createWritable()`, which writes the database and the files in OPFS |
+| Browser | Version | What came with it | An app was started in |
+|---|---|---|---|
+| Chrome, Edge | 96, on Android 109 | WebAssembly 2.0, which the runtime is built as; on Android `createWritable()` | Chromium 96 and 147 |
+| Firefox | 147 | service workers that are ES modules, as `sw.js` is | Firefox 148 |
+| Safari | 26 (iOS 26, iPadOS 26) | `createWritable()`, which writes the database and the files in OPFS | WebKit 26.4 on Linux |
 
 The window has to allow storage as well; a private window of Firefox or Safari
 does not. Before it starts anything, the boot page asks for the service worker
@@ -437,8 +437,10 @@ sentence comes a little later, on the screen that says the app couldn't start.
 `Cross-Origin-Opener-Policy: same-origin` and
 `Cross-Origin-Embedder-Policy: credentialless` so the document gets
 `crossOriginIsolated`, which is what makes `SharedArrayBuffer` — and so the
-in-browser Rust compiler — available. The workspace and its database live
-in OPFS.
+in-browser Rust compiler — available. The compiler needs a newer browser than
+the table says: Chrome or Edge 137, which brought the current form of
+WebAssembly's exceptions (`exnref`). An older one downloads the compiler and
+then stops at a `CompileError`. The workspace and its database live in OPFS.
 
 In practice that means a **Chromium-based browser** — with WebMCP support
 for an agent to call the tools directly, or without it through the
