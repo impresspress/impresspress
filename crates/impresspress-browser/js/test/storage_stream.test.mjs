@@ -262,6 +262,11 @@ test('a listing reports each object size, for the requested page', async () => {
         { keys: ['b/two'], sizes: [12], total: 3 },
         'a page carries the sizes of its own keys',
     );
+    assert.deepEqual(
+        await storageList('blobs', 'b/', 0, 0),
+        { keys: ['b/two'], sizes: [12], total: 1 },
+        'a prefix is matched against the whole key',
+    );
 });
 
 test('an object removed between the walk and its size read is dropped from the page', async () => {

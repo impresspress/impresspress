@@ -6,9 +6,9 @@
 // It is as strict as Chromium: no read of a file whose write is just being
 // committed, no removal of a file or a folder that is being written to, no
 // write into a folder that is gone. While `x` is written, `x.crswap` stands
-// beside it, or `x.1.crswap` when that name is taken. And it fails where OPFS
-// fails: `close()` is what commits a write, so it is where a quota error
-// surfaces.
+// beside it, or `x.1.crswap` when that name is taken, and it stays when the
+// browser ends in the middle of the write. And it fails where OPFS fails:
+// `close()` is what commits a write, so it is where a quota error surfaces.
 
 /** File names whose `close()` rejects, as a quota failure would. */
 export let failCloseOn = new Set();
@@ -19,6 +19,14 @@ export let goneOnRead = new Set();
 
 /** Steps that wait, by `<step> <name>`. */
 let held = new Map();
+/** For every open writer, what the end of the browser does to it. */
+let openWriters = new Set();
+
+/** End the browser: its writers let go of their files, and commit nothing. */
+export function endBrowser() {
+    for (const end of openWriters) end();
+    openWriters = new Set();
+}
 
 /**
  * Hold the next such step of this file open, as a slow disk would.
@@ -124,12 +132,23 @@ function makeFile(name, beside) {
             writers += 1;
             let swap = `${name}.crswap`;
             for (let n = 1; beside.has(swap); n++) swap = `${name}.${n}.crswap`;
-            beside.set(swap, makeFile(swap, beside));
+            const swapFile = makeFile(swap, beside);
+            beside.set(swap, swapFile);
             const parts = [];
             let closed = false;
-            const close = () => {
+            const letGo = () => {
                 closed = true;
                 writers -= 1;
+            };
+            const end = () => {
+                committing = false;
+                letGo();
+            };
+            openWriters.add(end);
+            const close = () => {
+                letGo();
+                openWriters.delete(end);
+                swapFile.remove();
                 beside.delete(swap);
             };
             return {
@@ -164,6 +183,7 @@ export function installMemoryOpfs() {
     goneOnRead = new Set();
     abortedFiles = [];
     held = new Map();
+    openWriters = new Set();
     const root = makeDir('').handle;
     // Node defines `navigator` as a getter-only global, so it is redefined
     // rather than assigned.

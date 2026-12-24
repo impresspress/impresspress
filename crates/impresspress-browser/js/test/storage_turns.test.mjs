@@ -24,7 +24,7 @@ import {
     storagePutStreamFinish,
     storagePutStreamStart,
 } from '../bridge.js';
-import { failCloseOn, hold, installMemoryOpfs, settled } from './memory_opfs.mjs';
+import { endBrowser, failCloseOn, hold, installMemoryOpfs, settled } from './memory_opfs.mjs';
 
 beforeEach(installMemoryOpfs);
 
@@ -32,9 +32,21 @@ const bytes = (text) => new TextEncoder().encode(text);
 const put = (folder, key, text) => storagePut(folder, key, bytes(text), 'text/plain');
 const read = async (folder, key) => new TextDecoder().decode((await storageGet(folder, key)).data);
 /** What a listing shows: the size of every object, by its key. */
-const listed = async (folder) => {
-    const { keys, sizes } = await storageList(folder, '', 0, 0);
+const listed = async (folder, bridge = { storageList }) => {
+    const { keys, sizes, total } = await bridge.storageList(folder, '', 0, 0);
+    assert.equal(total, keys.length);
     return Object.fromEntries(keys.map((key, i) => [key, sizes[i]]));
+};
+
+let starts = 0;
+/**
+ * End the browser, in the middle of whatever it is doing, and answer the bridge
+ * of its next start. It finds the same files.
+ */
+const restart = () => {
+    endBrowser();
+    starts += 1;
+    return import(`../bridge.js?start=${starts}`);
 };
 
 // ─── One file ────────────────────────────────────────────────────────────────
@@ -88,6 +100,22 @@ test('a read that came before a write finds the version it came for', async () =
     assert.equal(await asked, 'old');
     await written;
     assert.equal(await read('site', 'a'), 'new');
+});
+
+test('a listing that has seen a file before its write finds what was written', async () => {
+    await put('site', 'a', 'old');
+    await put('site', 'blog/b', 'b');
+    const walkOn = hold('list', 'blog');
+    const asked = listed('site');
+    await settled();
+    const goOn = hold('commit', 'a');
+    const written = put('site', 'a', 'the new one');
+    await settled();
+    walkOn();
+    await settled();
+    goOn();
+    assert.deepEqual(await asked, { a: 11, 'blog/b': 1 });
+    await written;
 });
 
 test('a write that fails does not stop what was asked for after it', async () => {
@@ -166,6 +194,21 @@ test('an upload that ends after an object was stored under its new name is an ov
     failCloseOn.add('a.__meta__');
     await assert.rejects(storagePutStreamFinish(id, 'text/plain'), { name: 'QuotaExceededError' });
     assert.equal(await read('site', 'a'), 'uploaded');
+});
+
+test('an upload that breaks off leaves nothing of a removal that was cut short', async () => {
+    await put('site', 'a', 'old');
+    const first = await restart();
+    hold('remove', 'a.__meta__');
+    first.storageDelete('site', 'a');
+    await settled();
+
+    const next = await restart();
+    const id = await next.storagePutStreamStart('site', 'a');
+    await next.storagePutStreamChunk(id, bytes('half of'));
+    await next.storagePutStreamAbort(id);
+    assert.deepEqual(await listed('site', next), {});
+    await assert.rejects(next.storageGet('site', 'a'), { name: 'NotFoundError' });
 });
 
 test('a download that nobody reads holds nobody up', async () => {
@@ -252,6 +295,49 @@ test('a listing shows the files of the app, and none that the browser keeps besi
     await storagePutStreamStart('site', 'a');
     await storagePutStreamStart('site', 'a');
     assert.deepEqual(await listed('site'), { a: 1, 'a.crswap': 9 });
+});
+
+test('a listing during the write of the metadata of a file shows the file alone', async () => {
+    const goOn = hold('commit', 'a.__meta__');
+    const written = put('site', 'a', 'a');
+    await settled();
+    const asked = listed('site');
+    await settled();
+    goOn();
+    assert.deepEqual(await asked, { a: 1 });
+    await written;
+});
+
+test('what is left when the browser ends during a write is listed, and can be removed', async () => {
+    const first = await restart();
+    await first.storagePutStreamStart('site', 'blog/a');
+    hold('commit', 'b.__meta__');
+    first.storagePut('site', 'blog/b', bytes('b'), 'text/plain');
+    await settled();
+
+    const next = await restart();
+    const left = { 'blog/a': 0, 'blog/a.crswap': 0, 'blog/b': 1, 'blog/b.__meta__.crswap': 0 };
+    assert.deepEqual(await listed('site', next), left);
+    for (const key of Object.keys(left)) await next.storageDelete('site', key);
+    assert.deepEqual(await listed('site', next), {});
+    // With the last of them its folder is gone, and the name is free.
+    await next.storagePut('site', 'blog', bytes('a page'), 'text/plain');
+});
+
+test('what is left of a write is listed beside the next write of the file, too', async () => {
+    await put('site', 'a', 'old');
+    const first = await restart();
+    await first.storagePutStreamStart('site', 'a');
+
+    const next = await restart();
+    const goOn = hold('commit', 'a');
+    const written = next.storagePut('site', 'a', bytes('new'), 'text/plain');
+    await settled();
+    const asked = listed('site', next);
+    await settled();
+    goOn();
+    assert.deepEqual(await asked, { a: 3, 'a.crswap': 0 });
+    await written;
 });
 
 test('nothing is kept of the turns that are over', async () => {

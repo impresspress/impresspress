@@ -316,19 +316,6 @@ export function isMetaName(name) {
     return name.endsWith(META_SUFFIX);
 }
 
-/**
- * Whether `name` is a file of Chromium's own. Until a write of `x` is
- * committed, Chromium keeps its bytes in `x.crswap` beside it, or in
- * `x.1.crswap` when that name is taken. An object that is called so has a
- * sidecar.
- *
- * @param {string} name
- * @param {{has: (name: string) => boolean}} names - all that are in the folder
- */
-function isSwapFile(name, names) {
-    return name.endsWith('.crswap') && !names.has(metaName(name));
-}
-
 const STORAGE_DIR = 'storage';
 
 async function getStorageRoot() {
@@ -636,10 +623,13 @@ async function listObjects(folder, prefix, limit, offset) {
         for (const [name, entry] of entries) {
             if (entry.kind === 'directory') {
                 await walk(entry, [...dirs, name]);
-            } else if (!isMetaName(name) && !isSwapFile(name, entries)) {
-                const key = joinKey(dirs, name);
-                if (!prefix || key.startsWith(prefix)) found.push({ key, entry });
+                continue;
             }
+            const key = joinKey(dirs, name);
+            if (isMetaName(name) || (prefix && !key.startsWith(prefix))) continue;
+            // An object may be called like a swap file. It has a sidecar.
+            const isObject = entries.has(metaName(name));
+            if (isObject || !(await isSwapFile(`${folder}/${key}`, entry))) found.push({ key, entry });
         }
     }
     await walk(folderHandle, []);
@@ -648,22 +638,56 @@ async function listObjects(folder, prefix, limit, offset) {
     const total = found.length;
     const page = found.slice(offset, limit > 0 ? offset + limit : undefined);
     const sized = await Promise.all(
-        page.map(async ({ key, entry }) => {
-            try {
-                const file = await inTurn(`${folder}/${key}`, true, () => entry.getFile());
-                return { key, size: file.size };
-            } catch (e) {
-                if (e && e.name === 'NotFoundError') return null;
-                throw e;
-            }
-        }),
+        page.map(async ({ key, entry }) => ({
+            key,
+            size: await inTurn(`${folder}/${key}`, true, () => sizeOf(entry)),
+        })),
     );
-    const present = sized.filter((object) => object !== null);
+    const present = sized.filter(({ size }) => size !== null);
     return {
         keys: present.map(({ key }) => key),
         sizes: present.map(({ size }) => size),
         total,
     };
+}
+
+/** The size of a file that a listing has found, or `null` when it is gone. */
+async function sizeOf(entry) {
+    try {
+        return (await entry.getFile()).size;
+    } catch (e) {
+        if (e && e.name === 'NotFoundError') return null;
+        throw e;
+    }
+}
+
+const SWAP_SUFFIX = '.crswap';
+
+/**
+ * Whether Chromium has this file for a write that is under way. It keeps what
+ * is written to `x` in `x.crswap` until the write is committed, or in
+ * `x.1.crswap` when that name is taken.
+ *
+ * In the turn of `x` nothing is being committed to it. An upload of `x` that is
+ * still arriving has such a file, and that of a write which has ended since the
+ * folder was read is gone. Any other belongs to no write of this worker:
+ * Chromium leaves it when the browser ends in the middle of a write, and nobody
+ * uses it any more. So it is listed, and whoever cleans the folder up can remove
+ * it.
+ *
+ * @param {string} path
+ * @param {FileSystemFileHandle} entry
+ */
+async function isSwapFile(path, entry) {
+    if (!path.endsWith(SWAP_SUFFIX)) return false;
+    const written = path.slice(0, -SWAP_SUFFIX.length);
+    for (const name of new Set([written, written.replace(/\.\d+$/, '')])) {
+        // A sidecar is written in the turn of its object.
+        const file = isMetaName(name) ? name.slice(0, -META_SUFFIX.length) : name;
+        const inUse = await inTurn(file, true, async () => isArriving(file) || (await sizeOf(entry)) === null);
+        if (inUse) return true;
+    }
+    return false;
 }
 
 /**
@@ -1637,9 +1661,9 @@ async function openObject(folder, key) {
 // incremental `write()` calls, so a large upload is never assembled in memory
 // first.
 //
-// While a writer is open the file cannot be removed, so a start with no matching
-// finish or abort leaves the object there until the Service Worker restarts.
-// Rust's `put_streaming` aborts on every error path.
+// In Chromium and Firefox a file cannot be removed while a writer on it is open,
+// and a start with no matching finish or abort leaves one open until the Service
+// Worker restarts. So Rust's `put_streaming` aborts on every error path.
 //
 // `createWritable()` needs a file handle, so opening a writer for a key that
 // does not exist yet has to CREATE that key first — and an empty file is listed
@@ -1651,6 +1675,11 @@ async function openObject(folder, key) {
 
 const _fileWriters = new Map();
 let _nextFileWriterId = 1;
+
+/** Whether an upload of the file at `path` is still arriving. */
+function isArriving(path) {
+    return [..._fileWriters.values()].some(({ folder, key }) => `${folder}/${key}` === path);
+}
 
 /**
  * Open `folder/key` for a chunked write.
@@ -1679,6 +1708,7 @@ async function startUpload(folder, key) {
         if (e && e.name !== 'NotFoundError') {
             throw e;
         }
+        await removeLeftSidecar(parent, leaf);
         fileHandle = await parent.getFileHandle(leaf, { create: true });
         created = true;
     }
@@ -1687,6 +1717,24 @@ async function startUpload(folder, key) {
     const id = `write-${_nextFileWriterId++}`;
     _fileWriters.set(id, { folder, key, writable, parent, leaf, size: 0, created });
     return id;
+}
+
+/**
+ * Remove the sidecar of a file that is gone, which a removal leaves when it is
+ * cut short. So a sidecar that is there when the upload ends (`isStored`) is
+ * newer than the upload.
+ *
+ * @param {FileSystemDirectoryHandle} parent
+ * @param {string} leaf
+ */
+async function removeLeftSidecar(parent, leaf) {
+    try {
+        await parent.removeEntry(metaName(leaf));
+    } catch (e) {
+        if (e && e.name !== 'NotFoundError') {
+            throw e;
+        }
+    }
 }
 
 /**
