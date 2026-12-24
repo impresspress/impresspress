@@ -4873,7 +4873,11 @@ A dry run executes, for real:
    `build-wasm.yml` every CI run uses.
 3. **`build`** — all five cross-compile targets, packaged as `.tar.gz`/`.zip`
    and uploaded as run artifacts, which GitHub keeps for 90 days. To try one:
-   `gh run download <run-id> -n impresspress-linux-amd64`.
+   `gh run download <run-id> -n impresspress-linux-amd64`. The Linux amd64
+   program and both Mac programs are started from their package first
+   (`--version`), and one that does not start is not uploaded. The Linux arm64
+   and the Windows program cannot run on the machines that build them, so a
+   green run does not say whether they start.
 
 It does **not** run `publish`, so no draft, no GitHub Release and no tag is created.
 A skipped `publish` does not turn a red run green: a run's conclusion is

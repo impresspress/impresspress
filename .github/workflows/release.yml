@@ -201,6 +201,17 @@ jobs:
           zip /tmp/${{ matrix.name }}.zip impresspress.exe
           echo "ASSET=/tmp/${{ matrix.name }}.zip" >> $GITHUB_ENV
 
+      # A package is uploaded only when the program in it starts. The targets
+      # marked `cross` are left out: the machine that builds them cannot run
+      # them. A Mac runs the Intel program with Rosetta.
+      - name: Start the program from its package
+        if: ${{ !matrix.cross }}
+        run: |
+          mkdir "$RUNNER_TEMP/package"
+          cd "$RUNNER_TEMP/package"
+          tar xzf "$ASSET"
+          ./impresspress --version
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
