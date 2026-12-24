@@ -9,15 +9,17 @@
 //! blob is reachable from a workspace path, an artifact is reachable from a
 //! generation's block manifest. Sharing a folder would mean the blob collector
 //! had to know about block manifests to avoid deleting a live guest.
+//!
+//! What both do alike is read: an artifact is checked against its name too
+//! ([`super::content`]).
 
 use std::sync::Arc;
 
 use wafer_block::hash::sha256_hex;
-use wafer_core::{
-    clients::storage,
-    interfaces::storage::service::{StorageError, StorageService},
-};
+use wafer_core::{clients::storage, interfaces::storage::service::StorageService};
 use wafer_run::{context::Context, ErrorCode, WaferError};
+
+use super::{content, validation::MAX_ARTIFACT_BYTES};
 
 /// Storage folder the artifacts live in, relative to the block's own
 /// namespace — `wafer-run/storage` resolves it to
@@ -69,18 +71,13 @@ pub async fn put(ctx: &dyn Context, bytes: &[u8]) -> Result<String, WaferError> 
     Ok(sha)
 }
 
-/// Fetch the artifact stored under `sha`.
-///
-/// Workspace only (`block-dev`: the export copies artifacts into the
-/// bundle), and compiled for this crate's unit tests.
-#[cfg(any(test, feature = "block-dev"))]
+/// The artifact named `sha`, checked against that name ([`content::read`]).
 pub async fn get(ctx: &dyn Context, sha: &str) -> Result<Vec<u8>, WaferError> {
-    let (bytes, _info) = storage::get(ctx, FOLDER, &key_for(sha)).await?;
-    Ok(bytes)
+    content::read(ctx, FOLDER, &key_for(sha), sha, MAX_ARTIFACT_BYTES).await
 }
 
-/// `get` (`block-dev`) for a caller that holds the platform `StorageService` rather than
-/// a request [`Context`].
+/// [`get`] for a caller that holds the platform `StorageService` rather than a
+/// request [`Context`].
 ///
 /// The runtime rebuild is that caller and can be no other:
 /// [`super::control::RuntimeControl::rebuild`] is handed a block set and asked
@@ -93,17 +90,14 @@ pub async fn get_direct(
     storage: &Arc<dyn StorageService>,
     sha: &str,
 ) -> Result<Vec<u8>, WaferError> {
-    storage
-        .get(&namespaced_folder(), &key_for(sha))
-        .await
-        .map(|(bytes, _info)| bytes)
-        .map_err(|e| {
-            let code = match e {
-                StorageError::NotFound => ErrorCode::NotFound,
-                _ => ErrorCode::Internal,
-            };
-            WaferError::new(code, format!("reading artifact {sha}: {e}"))
-        })
+    content::read_direct(
+        storage,
+        &namespaced_folder(),
+        &key_for(sha),
+        sha,
+        MAX_ARTIFACT_BYTES,
+    )
+    .await
 }
 
 /// Whether an artifact is stored under `sha`.
@@ -116,7 +110,7 @@ pub async fn get_direct(
 ///
 /// Activation answers the same question from the builds ledger
 /// ([`artifact_index`](super::repo::builds::artifact_index)), which costs no
-/// storage call at all — see `activation::missing_content`.
+/// storage call at all — see `activation::lost_content`.
 ///
 /// A test observer: nothing in either build reads it. Compiled for this
 /// crate's unit tests and for the `test-support` integration tests, which
@@ -182,6 +176,33 @@ mod tests {
                 .code,
             ErrorCode::NotFound
         );
+    }
+
+    /// On either path an artifact is what its name says, or an error.
+    #[tokio::test]
+    async fn neither_read_answers_something_else() {
+        let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+        let sha = put(&ctx, b"\0asm\x01\0\0\0").await.expect("put");
+        let too_long = vec![0; MAX_ARTIFACT_BYTES + 1];
+        for damaged in [&b"\0asm\x02\0\0\0"[..], &too_long] {
+            storage::put(&ctx, FOLDER, &key_for(&sha), damaged, ARTIFACT_CONTENT_TYPE)
+                .await
+                .expect("replace what is stored");
+            for read in [
+                get(&ctx, &sha).await,
+                get_direct(&ctx.storage_service(), &sha).await,
+            ] {
+                let error = read.expect_err("not the artifact");
+                assert_eq!(error.code, ErrorCode::DataLoss);
+                assert_eq!(
+                    error.message,
+                    format!(
+                        "what is stored for {sha} is not that content ({} bytes)",
+                        damaged.len()
+                    )
+                );
+            }
+        }
     }
 
     /// The key grammar has to round-trip, or the collector would read a

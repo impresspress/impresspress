@@ -380,7 +380,9 @@ fn block_name_of(path: &str) -> Option<&str> {
 ///
 /// A manifest that is present but does not parse is an error, never an empty
 /// workspace: answering "no files" for a workspace that has some would let the
-/// next write save a manifest that had dropped every existing entry.
+/// next write save a manifest that had dropped every existing entry. It is
+/// [`ErrorCode::DataLoss`], like other content that was read and is not what
+/// it should be ([`super::content`]).
 pub async fn load(ctx: &dyn Context) -> Result<Workspace, WaferError> {
     let bytes = match storage::get(ctx, FOLDER, KEY).await {
         Ok((bytes, _info)) => bytes,
@@ -389,7 +391,7 @@ pub async fn load(ctx: &dyn Context) -> Result<Workspace, WaferError> {
     };
     serde_json::from_slice(&bytes).map_err(|e| {
         WaferError::new(
-            ErrorCode::Internal,
+            ErrorCode::DataLoss,
             format!("dev workspace manifest ({KEY}) did not parse: {e}"),
         )
     })
@@ -663,7 +665,8 @@ mod tests {
     }
 
     /// A corrupt manifest must not read as "no files": the next write would
-    /// then save a manifest that had silently dropped every entry.
+    /// then save a manifest that had silently dropped every entry. The error
+    /// is the one that says so, and not that the read failed.
     #[tokio::test]
     async fn a_manifest_that_does_not_parse_is_an_error_not_an_empty_workspace() {
         let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
@@ -672,7 +675,7 @@ mod tests {
             .expect("put");
         assert_eq!(
             load(&ctx).await.expect_err("load must fail").code,
-            ErrorCode::Internal
+            ErrorCode::DataLoss
         );
     }
 }

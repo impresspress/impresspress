@@ -105,13 +105,31 @@
 //! Every entry names a content-addressed blob, so "unchanged" is exact —
 //! same path, same sha — and re-uploading the whole site on every keystroke
 //! would make a one-line edit cost as much as the site is big.
+//!
+//! That a file is unchanged says what its published copy should be, not that
+//! it is. Whoever has a reason to look asks [`as_published`] first, and
+//! publishes from its answer: a copy that is not what the manifest says is
+//! then written again like any changed file. An edit asks for the files it
+//! was given, which costs a look at those.
+//!
+//! # What cannot be read is never published
+//!
+//! Content is checked when it is read ([`blobs::get`]). A publish that needs
+//! content which is damaged or gone fails, naming the file.
 
 use std::{borrow::Cow, collections::BTreeMap};
 
 use wafer_core::clients::storage;
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
-use super::{blobs, generation::SiteManifest, repo::seed_info, seed, workspace::FileEntry};
+use super::{
+    blobs, content,
+    generation::SiteManifest,
+    paths::MAX_FILE_BYTES,
+    repo::seed_info,
+    seed,
+    workspace::{FileEntry, SITE_PREFIX},
+};
 
 /// The cross-block folder the published site lives in, as this block names
 /// it: [`crate::flows::SITE_STORAGE_FOLDER`] made absolute with `@`, since a
@@ -148,9 +166,9 @@ pub async fn publish_site(
 ///
 /// As [`publish_site`], with two differences. Every deletion comes first; the
 /// module docs say why, and what a reader can get meanwhile. And a file whose
-/// content is no longer stored can never be put back, so it is logged and
-/// passed over: the folder keeps what it has at its path. Returns the paths
-/// of those files, spelled as [`publish_site`] spells its own.
+/// content is damaged or no longer stored can never be put back, so it is
+/// logged and passed over: the folder keeps what it has at its path. Returns
+/// the paths of those files, spelled as [`publish_site`] spells its own.
 pub async fn republish_site(
     ctx: &dyn Context,
     attempted: Option<&SiteManifest>,
@@ -158,6 +176,56 @@ pub async fn republish_site(
 ) -> Result<Vec<String>, WaferError> {
     let done = publish(ctx, attempted, live, Way::Back).await?;
     Ok(done.passed_over)
+}
+
+/// `published`, without the files whose copy in the folder is not the content
+/// it says: what a publish to `next` may take as already there.
+///
+/// Only the files `looked_at` answers `true` for are read, and of those only
+/// the ones `next` has with the same content. Every other file is written or
+/// removed by that publish anyway. A copy that cannot be read counts as wrong
+/// whatever the reason, because writing a file again never does harm.
+pub async fn as_published(
+    ctx: &dyn Context,
+    published: &SiteManifest,
+    next: &SiteManifest,
+    looked_at: impl Fn(&FileEntry) -> bool,
+) -> SiteManifest {
+    let kept: BTreeMap<&str, &str> = next
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.sha256.as_str()))
+        .collect();
+    let mut files = Vec::with_capacity(published.files.len());
+    for file in &published.files {
+        let is_kept = kept.get(file.path.as_str()) == Some(&file.sha256.as_str());
+        if is_kept && looked_at(file) {
+            if let Err(e) = published_copy(ctx, file).await {
+                tracing::warn!(
+                    path = %file.path,
+                    error = %e.message,
+                    "dev sandbox: the published copy of a file is not what it should be; it is \
+                     published again",
+                );
+                continue;
+            }
+        }
+        files.push(file.clone());
+    }
+    SiteManifest { files }
+}
+
+/// What the published folder has at `file`'s path, checked like a blob
+/// ([`content::read`]).
+pub async fn published_copy(ctx: &dyn Context, file: &FileEntry) -> Result<Vec<u8>, WaferError> {
+    content::read(
+        ctx,
+        &site_folder(),
+        &file.path,
+        &file.sha256,
+        MAX_FILE_BYTES,
+    )
+    .await
 }
 
 /// Which way a [`publish`] goes.
@@ -395,15 +463,16 @@ fn published_view<'a>(
 struct Done {
     /// Every path it wrote or removed, in the order it touched them.
     touched: Vec<String>,
-    /// The paths it had no content for on the way back.
+    /// The paths whose content did not read back on the way back.
     passed_over: Vec<String>,
 }
 
 impl Done {
     /// Write one file into the published folder.
     ///
-    /// Content that is not stored is an error on the way to a new generation,
-    /// and passed over on the way back ([`republish_site`]).
+    /// Content that is damaged or not stored is an error that names the file
+    /// on the way to a new generation, and passed over on the way back
+    /// ([`republish_site`]).
     async fn write(
         &mut self,
         ctx: &dyn Context,
@@ -411,24 +480,27 @@ impl Done {
         way: Way,
     ) -> Result<(), WaferError> {
         let entry = file.entry();
-        let content = match file.content(ctx).await {
-            Err(e) if way == Way::Back && e.code == ErrorCode::NotFound => {
-                tracing::error!(
-                    path = %entry.path,
-                    sha256 = %entry.sha256,
-                    "dev sandbox: the content of a file of the live site is no longer stored; \
-                     the published folder keeps what it has at its path",
-                );
-                self.passed_over.push(entry.path.clone());
-                return Ok(());
-            }
-            read => read?,
+        let bytes = match file.content(ctx).await {
+            Ok(bytes) => bytes,
+            Err(e) => match content::lost(&format!("{SITE_PREFIX}{}", entry.path), &e) {
+                Some(lost) if way == Way::Back => {
+                    tracing::error!(
+                        path = %entry.path,
+                        sha256 = %entry.sha256,
+                        "dev sandbox: {lost}; the published folder keeps what it has at its path",
+                    );
+                    self.passed_over.push(entry.path.clone());
+                    return Ok(());
+                }
+                Some(lost) => return Err(WaferError::new(e.code, lost)),
+                None => return Err(e),
+            },
         };
         storage::put(
             ctx,
             &site_folder(),
             &entry.path,
-            &content,
+            &bytes,
             entry.content_type(),
         )
         .await?;
@@ -476,6 +548,13 @@ mod tests {
 
     async fn published(ctx: &TestContext, key: &str) -> Option<Vec<u8>> {
         ctx.storage_get("wafer-run/web", "site", key).await.ok()
+    }
+
+    /// Put something else where an object is stored.
+    async fn damage(ctx: &TestContext, block: &str, folder: &str, key: &str) {
+        ctx.storage_put(block, folder, key, b"something else", "text/plain")
+            .await
+            .expect("replace what is stored");
     }
 
     /// Only the `@wafer-run/web/site` writes, in order, without the blob
@@ -715,21 +794,24 @@ mod tests {
             .expect("publish");
     }
 
-    /// Content that is gone can never be put back, so the way back does
-    /// without it. That is all it does without: content that merely cannot be
-    /// read is still to be put back, and a new generation needs every file.
+    /// Content that is gone or damaged can never be put back, so the way back
+    /// does without it. That is all it does without: content that merely
+    /// cannot be read is still to be put back, and a new generation needs
+    /// every file.
     #[tokio::test]
-    async fn only_the_way_back_passes_over_content_that_is_gone() {
+    async fn only_the_way_back_passes_over_content_that_is_lost() {
         let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
         let attempted = SiteManifest {
             files: vec![
                 entry(&ctx, "a.css", b"a1").await,
+                entry(&ctx, "b.css", b"b1").await,
                 entry(&ctx, "index.html", b"v1").await,
             ],
         };
         let live = SiteManifest {
             files: vec![
                 entry(&ctx, "a.css", b"a2").await,
+                entry(&ctx, "b.css", b"b2").await,
                 entry(&ctx, "index.html", b"v2").await,
             ],
         };
@@ -738,7 +820,7 @@ mod tests {
         let silent = FailingServiceOpContext::failing_with(
             ctx.clone(),
             "wafer-run/storage",
-            vec![ServiceOp::STORAGE_GET],
+            vec![ServiceOp::STORAGE_GET_STREAMING],
             WaferError::new(ErrorCode::Unavailable, "the store does not answer"),
         );
         let error = republish_site(&silent, Some(&attempted), &live)
@@ -749,6 +831,13 @@ mod tests {
         blobs::delete(&ctx, &live.files[0].sha256)
             .await
             .expect("delete a blob");
+        damage(
+            &ctx,
+            "impresspress/dev",
+            blobs::FOLDER,
+            &live.files[1].sha256,
+        )
+        .await;
         let error = publish_site(&ctx, Some(&attempted), &live)
             .await
             .expect_err("a new generation is published whole");
@@ -761,8 +850,9 @@ mod tests {
         let passed_over = republish_site(&ctx, Some(&attempted), &live)
             .await
             .expect("republish");
-        assert_eq!(passed_over, ["a.css"]);
+        assert_eq!(passed_over, ["a.css", "b.css"]);
         assert_eq!(published(&ctx, "a.css").await.as_deref(), Some(&b"a1"[..]));
+        assert_eq!(published(&ctx, "b.css").await.as_deref(), Some(&b"b1"[..]));
         assert_eq!(
             published(&ctx, "index.html").await.as_deref(),
             Some(&b"v2"[..])
@@ -979,24 +1069,104 @@ mod tests {
             .is_empty());
     }
 
-    /// A manifest naming a blob that is not stored is corruption, and must
-    /// surface rather than publish a partial site quietly.
+    /// A manifest that names content which is not stored, or is something
+    /// else by now, must surface rather than publish a partial site quietly.
+    /// The file is named, and what is served from its path stays.
     #[tokio::test]
-    async fn a_missing_blob_fails_the_publish() {
+    async fn content_that_is_lost_fails_the_publish() {
         let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
-        let next = SiteManifest {
-            files: vec![FileEntry {
-                path: "a.css".to_string(),
-                sha256: blobs::sha256_hex(b"never stored"),
-                size: 3,
-            }],
+        let live = SiteManifest {
+            files: vec![entry(&ctx, "a.css", b"a1").await],
         };
+        publish_site(&ctx, None, &live).await.expect("publish");
+        let next = SiteManifest {
+            files: vec![entry(&ctx, "a.css", b"a2").await],
+        };
+        let sha256 = &next.files[0].sha256;
+
+        damage(&ctx, "impresspress/dev", blobs::FOLDER, sha256).await;
+        let error = publish_site(&ctx, Some(&live), &next)
+            .await
+            .expect_err("damaged");
+        assert_eq!(error.code, ErrorCode::DataLoss);
+        assert_eq!(error.message, "the stored content of site/a.css is damaged");
+
+        blobs::delete(&ctx, sha256).await.expect("delete the blob");
+        let error = publish_site(&ctx, Some(&live), &next)
+            .await
+            .expect_err("gone");
+        assert_eq!(error.code, ErrorCode::NotFound);
         assert_eq!(
-            publish_site(&ctx, None, &next)
-                .await
-                .expect_err("must fail")
-                .code,
-            ErrorCode::NotFound
+            error.message,
+            "the content of site/a.css is no longer stored"
         );
+        assert_eq!(published(&ctx, "a.css").await.as_deref(), Some(&b"a1"[..]));
+    }
+
+    /// What a publish may take as already there: a copy that is looked at has
+    /// to be the content its name says. One that is not looked at is taken at
+    /// its word, and so is one the publish writes or removes in any case.
+    #[tokio::test]
+    async fn a_published_copy_counts_when_it_is_the_content_it_should_be() {
+        let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+        let in_folder = SiteManifest {
+            files: vec![
+                entry(&ctx, "changed.css", b"c1").await,
+                entry(&ctx, "damaged.css", b"d").await,
+                entry(&ctx, "gone.css", b"g").await,
+                entry(&ctx, "index.html", b"i").await,
+                entry(&ctx, "removed.css", b"r").await,
+            ],
+        };
+        publish_site(&ctx, None, &in_folder).await.expect("publish");
+        for path in ["changed.css", "damaged.css", "removed.css"] {
+            damage(&ctx, "wafer-run/web", "site", path).await;
+        }
+        ctx.storage_service()
+            .delete("wafer-run/web/site", "gone.css")
+            .await
+            .expect("delete a published copy");
+        let next = SiteManifest {
+            files: vec![
+                entry(&ctx, "changed.css", b"c2").await,
+                in_folder.files[1].clone(),
+                in_folder.files[2].clone(),
+                in_folder.files[3].clone(),
+            ],
+        };
+
+        let paths = |site: SiteManifest| -> Vec<String> {
+            site.files.into_iter().map(|file| file.path).collect()
+        };
+        let reads = ctx.storage_reads().len();
+        let untouched = as_published(&ctx, &in_folder, &next, |_| false).await;
+        assert_eq!(untouched, in_folder);
+        assert_eq!(ctx.storage_reads().len(), reads);
+
+        let one = as_published(&ctx, &in_folder, &next, |file| file.path == "gone.css").await;
+        assert_eq!(
+            paths(one),
+            ["changed.css", "damaged.css", "index.html", "removed.css"]
+        );
+        let all = as_published(&ctx, &in_folder, &next, |_| true).await;
+        assert_eq!(
+            paths(all.clone()),
+            ["changed.css", "index.html", "removed.css"]
+        );
+        // One read for the first, and one for each kept file of the second.
+        assert_eq!(ctx.storage_reads().len(), reads + 1 + 3);
+
+        publish_site(&ctx, Some(&all), &next)
+            .await
+            .expect("publish");
+        for (path, content) in [
+            ("changed.css", Some(&b"c2"[..])),
+            ("damaged.css", Some(b"d")),
+            ("gone.css", Some(b"g")),
+            ("index.html", Some(b"i")),
+            ("removed.css", None),
+        ] {
+            assert_eq!(published(&ctx, path).await.as_deref(), content, "{path}");
+        }
     }
 }

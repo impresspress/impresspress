@@ -52,6 +52,7 @@ pub mod activation;
 pub mod artifacts;
 pub mod blobs;
 pub mod bypass;
+pub mod content;
 pub mod control;
 pub mod data_snapshot;
 pub mod gc;
@@ -697,6 +698,36 @@ pub struct Workspace {
     /// behind a compile, and `ActivationIntent::SiteOnly` composes its block
     /// half at dequeue precisely so it does not have to.
     pub compile: futures::lock::Mutex<()>,
+    /// The site files that were saved since they were last published, by the
+    /// path the site has them at.
+    ///
+    /// Whoever saves a file has its content, so afterwards what is stored and
+    /// what is published are that content, also when the site had the file
+    /// already and nothing else about it changes. The activation that follows
+    /// looks at the published copies of these files
+    /// ([`publisher::as_published`]) and takes them out of here once it has
+    /// committed; one that fails leaves them for the next.
+    ///
+    /// A `std` mutex, held for one operation on the set and never across an
+    /// `await`.
+    saved: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+#[cfg(feature = "block-dev")]
+impl Workspace {
+    /// [`Self::saved`], for one operation on it.
+    fn saved(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<String>> {
+        self.saved.lock().expect("saved files mutex")
+    }
+
+    /// `file` was saved: to be called once the manifest that names it is
+    /// stored, before the publish that follows. A block's source is not
+    /// published, and is left out.
+    fn was_saved(&self, file: &workspace::FileEntry) {
+        if let Some(path) = file.path.strip_prefix(workspace::SITE_PREFIX) {
+            self.saved().insert(path.to_string());
+        }
+    }
 }
 
 impl DevShared {
@@ -748,6 +779,7 @@ impl DevShared {
                 offer,
                 export_shell,
                 compile: futures::lock::Mutex::new(()),
+                saved: std::sync::Mutex::default(),
             },
         })
     }
