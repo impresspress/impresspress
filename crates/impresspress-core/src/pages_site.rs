@@ -44,16 +44,18 @@ pub fn admits(site_path: &str) -> Result<(), String> {
     ))
 }
 
-/// What refuses one more file on a site that holds [`MAX_FILES`].
+/// What refuses a change after which the site would have more files than
+/// [`MAX_FILES`]. It says the rule and no number of the site's: several files
+/// can come at once, and a site can have come with more.
 pub fn too_many_files() -> String {
-    format!("The site already holds {MAX_FILES} files, which is the limit here.")
+    format!("A site holds at most {MAX_FILES} files here.")
 }
 
-/// What refuses a change after which the site would hold `would_be` bytes,
-/// more than [`MAX_SITE_BYTES`].
+/// What refuses a change, of one file or of several, after which the site
+/// would hold `would_be` bytes, more than [`MAX_SITE_BYTES`].
 pub fn too_large(would_be: u64) -> String {
     format!(
-        "With this file the site would hold {would_be} bytes. The limit here is {} MB, which is \
+        "With this change the site would hold {would_be} bytes. The limit here is {} MB, which is \
          what can go online.",
         MAX_SITE_BYTES / (1024 * 1024)
     )

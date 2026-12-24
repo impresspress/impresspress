@@ -56,13 +56,14 @@ fn not_kept(path: &str) -> String {
 const OUTSIDE_THE_SITE: &str = "This sandbox keeps a site's own files, under `site/`. Backend \
                                 blocks are not offered here.";
 
-/// What refuses the 101st file.
-const SITE_HOLDS_ITS_FILES: &str = "The site already holds 100 files, which is the limit here.";
+/// What refuses the 101st file, however many are there and come at once.
+const AT_MOST_100_FILES: &str = "A site holds at most 100 files here.";
 
-/// What refuses a write after which the site would hold `bytes`.
+/// What refuses a change, of one file or of several, after which the site
+/// would hold `bytes`.
 fn site_too_large(bytes: u64) -> String {
     format!(
-        "With this file the site would hold {bytes} bytes. The limit here is 10 MB, which is \
+        "With this change the site would hold {bytes} bytes. The limit here is 10 MB, which is \
          what can go online."
     )
 }
@@ -374,12 +375,23 @@ async fn came_with(ctx: &TestContext, site: &[(&str, &[u8])]) {
 
 #[tokio::test]
 async fn pages_stops_at_100_files_and_at_10_mib() {
-    // 100 files.
+    // 100 files. Two at once where one has room: neither is written.
     let ctx = sandbox(Offer::Pages).await;
-    write_small_files(&ctx, 100).await;
+    write_small_files(&ctx, 99).await;
+    let refused = write_batch(
+        &ctx,
+        vec![new_file("site/099.txt", "x"), new_file("site/100.txt", "x")],
+    )
+    .await;
+    assert_eq!(refused.status, 413, "{}", body(&refused));
+    assert_eq!(message(&refused), AT_MOST_100_FILES);
+    assert_eq!(files(&ctx).await.len(), 99);
+    let written = write(&ctx, "site/099.txt", "x").await;
+    assert_eq!(written.status, 200, "{}", body(&written));
+    // And with all 100 there, one more.
     let refused = write(&ctx, "site/one-more.txt", "x").await;
     assert_eq!(refused.status, 413, "{}", body(&refused));
-    assert_eq!(message(&refused), SITE_HOLDS_ITS_FILES);
+    assert_eq!(message(&refused), AT_MOST_100_FILES);
     let refused = write_batch(
         &ctx,
         vec![
@@ -389,7 +401,7 @@ async fn pages_stops_at_100_files_and_at_10_mib() {
     )
     .await;
     assert_eq!(refused.status, 413, "{}", body(&refused));
-    assert_eq!(message(&refused), SITE_HOLDS_ITS_FILES);
+    assert_eq!(message(&refused), AT_MOST_100_FILES);
     assert_eq!(files(&ctx).await.len(), 100);
     // A file that is there may still be changed, and one that goes makes room.
     let replaced = replace(&ctx, "site/000.txt", "y").await;
@@ -479,7 +491,7 @@ async fn a_site_that_came_too_large_can_only_get_smaller() {
 
     let refused = write(&ctx, "site/one-more.txt", "x").await;
     assert_eq!(refused.status, 413, "{}", body(&refused));
-    assert_eq!(message(&refused), SITE_HOLDS_ITS_FILES);
+    assert_eq!(message(&refused), AT_MOST_100_FILES);
     let refused = replace(&ctx, "site/small-000.txt", "xy").await;
     assert_eq!(refused.status, 413, "{}", body(&refused));
     assert_eq!(message(&refused), site_too_large(held + 1));
