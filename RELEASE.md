@@ -24,8 +24,8 @@ what it did happens on every native boot.
 **What changes.** `metadata` of a context and of an entry
 (`/b/messages/api/...`), and `actions` of a permission
 (`/b/admin/api/iam/permissions`), are JSON in every answer. Only the answer to
-the request that stored them had JSON; a later one had a text with JSON in it,
-`"{\"a\":1}"` for `{"a":1}`.
+the request that created the thing had JSON; every other one had a text with
+JSON in it, `"{\"a\":1}"` for `{"a":1}`.
 
 `/openapi.json`, and with it the types of the SDK, now describe every answer
 with a context or an entry, and say that a setting's `value`
