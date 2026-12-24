@@ -19,15 +19,18 @@ use std::{
 
 use base64ct::{Base64, Encoding as _};
 use impresspress_core::{
-    blocks::dev::{
-        activation, assets, blobs,
-        control::{DynamicBlockSpec, DynamicRoute, RouteAccessKind},
-        scaffold, seed,
-        test_support::{
-            dev_get, dev_post, dev_status, hello_info, seed_file, FakeControl, MapFetch,
+    blocks::{
+        all_block_infos,
+        dev::{
+            activation, assets, blobs,
+            control::{DynamicBlockSpec, DynamicRoute, RouteAccessKind},
+            scaffold, seed,
+            test_support::{
+                dev_get, dev_post, dev_status, hello_info, seed_file, FakeControl, MapFetch,
+            },
+            tools::SELECTIONS,
+            Offer, BLOCK_NAME, ROUTES,
         },
-        tools::SELECTIONS,
-        Offer, BLOCK_NAME, ROUTES,
     },
     endpoint_match::action_for_method,
     pages_site,
@@ -35,7 +38,7 @@ use impresspress_core::{
 };
 use serde_json::{json, Value};
 use wafer_block::http_codec::{collect_http_response, HttpResponseParts};
-use wafer_run::context::Context as _;
+use wafer_run::{context::Context as _, AuthLevel, HttpMethod};
 
 // ---------------------------------------------------------------------------
 // What a sandbox of pages says
@@ -870,6 +873,27 @@ async fn the_reference_of_a_pages_sandbox_is_about_pages() {
 
     let everything = reference(Offer::Everything).await;
     assert_eq!(everything["markdown"], scaffold::reference_markdown());
+}
+
+/// The guide sends a page to addresses outside the site: those of the contact
+/// form. Each has to be one that a built-in block has for every visitor.
+#[tokio::test]
+async fn every_address_the_guide_names_is_one_for_visitors() {
+    let reference = reference(Offer::Pages).await;
+    let guide = reference["markdown"].as_str().expect("markdown");
+    let named: BTreeSet<&str> = guide
+        .split(|c: char| c.is_whitespace() || "\"'`()<>".contains(c))
+        .filter(|word| word.starts_with("/b/"))
+        .collect();
+    assert!(!named.is_empty(), "the guide names the contact form's");
+
+    let blocks = all_block_infos();
+    for address in named {
+        let for_visitors = blocks.iter().flat_map(|block| &block.endpoints).any(|e| {
+            e.path == address && e.method == HttpMethod::Get && e.auth == AuthLevel::Public
+        });
+        assert!(for_visitors, "no built-in block has {address} for visitors");
+    }
 }
 
 // ---------------------------------------------------------------------------
