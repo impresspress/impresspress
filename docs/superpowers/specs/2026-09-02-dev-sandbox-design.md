@@ -1453,6 +1453,35 @@ and read together with this list.
     mandatory for a workspace that offers everything, and refused for one
     that offers pages.
 
+30. **§7.3 / §10.2 / §11.2 / amendment 28 — stored content is checked when it
+    is read (2026-12-24).** A blob and an artifact are compared with the hash
+    they are stored under by every read (`blocks::dev::content`). It answers
+    that content, `DataLoss` when something else is there, or `NotFound` when
+    nothing is. An object that is longer than such content can be is refused
+    by its size, before its body is read. Whoever needed the content names the
+    file it belongs to. An activation finds out in step 2, so before anything
+    is published: a site write reads the file it adds, and a rollback, a seed
+    and the convergence of a start read the whole site.
+
+    Saving a file again puts it right, also when nothing about it changed:
+    the blob, and the published copy (`publisher::as_published`). The
+    collector deletes a blob that is longer than a file can be although a
+    generation names it: it counts towards the workspace's 64 MiB, and a few
+    of them would leave no room for a write.
+
+    **A start looks at `workspace.json` once**, before the runtime serves
+    anything (`blocks::dev::lost_list`). One that does not parse is written
+    again from the live generation, or from the one that was cut off, whose
+    content is looked for in the store, in the published folder, and in the
+    seed this origin serves. Where somebody has worked on the site, one file
+    that reads back here is enough, and the others are named; otherwise the
+    seed has to have all of them. With less, `initialize()` rejects with an
+    error named `SiteUnreadable`, the worker's stage `content`. Nothing is
+    restarted or erased for that by itself. The person is told, and has
+    "Try again" and the reset. A read that failed says nothing about what is
+    stored, and an origin that does not answer nothing about its seed: the
+    start goes on, and the next one looks again.
+
 ## 21. Definition of done
 
 - `browser-devtools` is off by default and absent from a normal bundle; the
