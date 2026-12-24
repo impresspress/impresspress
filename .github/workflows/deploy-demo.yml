@@ -40,6 +40,12 @@ on:
       - '.github/workflows/deploy-demo.yml'
   workflow_dispatch:
 
+# One deploy at a time: a newer run cancels the one before it, so an older
+# commit's demo cannot be the last to arrive.
+concurrency:
+  group: deploy-demo
+  cancel-in-progress: true
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
