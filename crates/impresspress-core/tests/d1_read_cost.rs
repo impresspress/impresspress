@@ -980,6 +980,8 @@ impl Classifier {
         let is_read = upper.starts_with("SELECT") || upper.starts_with("WITH");
         if !is_read {
             let table = table_after(sql, &["INTO", "UPDATE", "FROM", "TABLE", "ON"])
+                // A `DROP INDEX` names no table.
+                .or_else(|| table_after(sql, &["INDEX"]))
                 .unwrap_or_else(|| "?".to_string());
             return verbatim(table, Class::Write, 0);
         }
@@ -1693,7 +1695,8 @@ const HEADER: &str = "\
 #               looks for.
 #   ID-PROBE    the executor's id-kind probe before a table's first create
 #               (sqlite_master and pragmas), under the table it probes.
-#   WRITE       any write, DDL included.
+#   WRITE       any write, DDL included; a DROP INDEX under its index, because it
+#               names no table.
 #   READ        a read whose plan could not be taken (its table is gone by the end
 #               of the phase); provisioning only.
 # rows≈ is a model, not D1's own rows_read: a SCAN reads every row of its table,
@@ -2832,14 +2835,14 @@ async fn no_call_budget_fails_the_funnel_permanently() {
 
 /// The budgets [`no_call_budget_fails_the_funnel_permanently`] sweeps: every
 /// one up to past the last band the reviewer's 1–260 sweep found (admin's
-/// variables seed, 28–49), with margin. A provision takes 210 calls; the
-/// budgets above this reach only later blocks' `Init`s and the seal, which
-/// the sweep up to 260 found transient.
+/// variables seed, 28–49), with margin. A provision takes more than 200 calls
+/// (the golden has their number); the budgets above this reach only later
+/// blocks' `Init`s and the seal, which the sweep up to 260 found transient.
 const SWEPT_CALL_BUDGETS: usize = 64;
 
 /// Enough calls for [`a_funnel_under_a_spent_call_budget_reports_it_transiently`]'s
 /// build (its `block_settings` read and probe) and too few for admin's
-/// migrations, which provisioning spends most of its 210 on.
+/// migrations, which provisioning spends most of its calls on.
 const FUNNEL_CALLS_PAST_THE_BUILD: usize = 20;
 
 /// The `[features]` table of the manifest at `crate_dir`.

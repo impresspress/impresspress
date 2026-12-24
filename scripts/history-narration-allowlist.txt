@@ -20,7 +20,6 @@
 1	crates/impresspress-core/src/blocks/admin/pages/settings.rs
 2	crates/impresspress-core/src/blocks/admin/settings.rs
 1	crates/impresspress-core/src/blocks/auth/mod.rs
-1	crates/impresspress-core/src/blocks/auth/service.rs
 1	crates/impresspress-core/src/blocks/auth_ui/api/api_keys.rs
 1	crates/impresspress-core/src/blocks/auth_ui/mod.rs
 1	crates/impresspress-core/src/blocks/auth_ui/oauth/callback.rs
@@ -39,7 +38,6 @@
 1	crates/impresspress-core/src/blocks/products/tests/status_enum_tests.rs
 1	crates/impresspress-core/src/blocks/products/tests/stripe_event_type_tests.rs
 1	crates/impresspress-core/src/blocks/products/tests/stripe_tests.rs
-1	crates/impresspress-core/src/blocks/rate_limit.rs
 1	crates/impresspress-core/src/blocks/userportal/pages/security.rs
 1	crates/impresspress-core/src/blocks/userportal/pages/sessions.rs
 1	crates/impresspress-core/src/pipeline.rs

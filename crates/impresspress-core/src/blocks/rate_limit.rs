@@ -9,8 +9,7 @@ use crate::{blocks::auth::repo::rate_limits, IsolateCell};
 
 /// Per-user rate limiter using fixed-window counters.
 ///
-/// A counter belongs to an identity (a user id, a client network) in a
-/// category.
+/// A counter belongs to an identity (a user id, a client network) in a category.
 /// Separate from wafer-core's per-IP rate limiter which runs as middleware.
 /// On native, uses in-memory counters (Mutex<HashMap>).
 /// On wasm32 (Cloudflare Workers and the browser), uses [`SharedCounters`] in
