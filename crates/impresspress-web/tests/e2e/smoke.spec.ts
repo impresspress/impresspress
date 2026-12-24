@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { test, expect, type BrowserContext, type Page } from '@playwright/test';
@@ -200,6 +200,44 @@ test('the default bundle serves the products catalog', async ({ page }) => {
   const page1 = JSON.parse(catalog.body) as { records: unknown[]; total_count: number };
   expect(Array.isArray(page1.records), catalog.body).toBe(true);
   expect(page1.total_count).toBe(0);
+});
+
+test('an upload that cannot be read is answered, and the app goes on', async ({ page }, testInfo) => {
+  // A file can be gone, or changed, by the time a page sends it. The browser
+  // then hands the worker a request whose body cannot be read. That is this
+  // one request's failure, and its answer says so. Every page of the app
+  // shares the runtime it was sent to, so that same runtime has to answer the
+  // next request.
+  await page.goto('/', { waitUntil: 'commit' });
+  await page.waitForURL(/\/b\/auth\/login/, { timeout: 30_000 });
+
+  const picked = testInfo.outputPath('picked.txt');
+  writeFileSync(picked, 'gone before it is sent');
+  await page.evaluate(() => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.id = 'picked';
+    document.body.append(input);
+  });
+  await page.locator('#picked').setInputFiles(picked);
+  rmSync(picked);
+
+  const { upload, next } = await page.evaluate(async () => {
+    const answer = async (response: Response) => ({
+      status: response.status,
+      body: await response.text(),
+    });
+    const file = document.querySelector<HTMLInputElement>('#picked')!.files![0];
+    return {
+      upload: await answer(
+        await fetch('/b/storage/api/buckets/photos/objects', { method: 'POST', body: file }),
+      ),
+      next: await answer(await fetch('/b/products/catalog')),
+    };
+  });
+  expect(upload.status, upload.body).toBe(400);
+  expect(upload.body).toContain('the request could not be read');
+  expect(next.status, next.body).toBe(200);
 });
 
 test('a cold visitor gets WebMCP tools without a reload', async ({ page }) => {

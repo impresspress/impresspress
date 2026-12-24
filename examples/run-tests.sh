@@ -18,7 +18,7 @@ WAFER_RUN__AUTH__JWT_SECRET="${WAFER_RUN__AUTH__JWT_SECRET:-examples-test-secret
 echo "==> Building impresspress..."
 cd "$REPO_ROOT"
 just build 2>&1 | tail -1
-BINARY="$REPO_ROOT/target/release/impresspress"
+BINARY="$REPO_ROOT/target/release-native/impresspress"
 
 if [ ! -f "$BINARY" ]; then
   echo "ERROR: Binary not found at $BINARY"
