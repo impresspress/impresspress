@@ -45,6 +45,12 @@
 //! state is a ledger-era state and only the regeneration is compared (a
 //! later edit to a live file's comments, say, needs its old text pinned as
 //! a fixture).
+//!
+//! `--check` also fails when a database that ran a build of main would refuse
+//! this one. It reads `migration-content-hashes.txt` at every commit of main
+//! that changed it, up to the merge-base: a content hash its file no longer
+//! has must be in `migration_helper::earlier_texts`, and a file stays as long
+//! as its block migrates.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -63,6 +69,8 @@ use impresspress_core::{
 
 const CRATE_DIR: &str = "crates/impresspress-core";
 const OLD_CRATE_DIR: &str = "crates/solobase-core";
+/// Every shipped file's content hash, relative to the crate.
+const MANIFEST: &str = "migration-content-hashes.txt";
 const DIALECTS: [&str; 2] = ["sqlite", "postgres"];
 
 fn main() {
@@ -507,6 +515,106 @@ fn applied_prefix(
 }
 
 // ---------------------------------------------------------------------------
+// What a ledger already records
+// ---------------------------------------------------------------------------
+
+/// A line of `migration-content-hashes.txt`: a shipped file and what the ledger
+/// of a database that ran it records.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ContentHash {
+    /// The block's directory.
+    block: String,
+    /// The file's basename.
+    file: String,
+    dialect: String,
+    hash: String,
+}
+
+impl ContentHash {
+    fn parse(line: &str) -> Option<Self> {
+        let (path, rest) = line.split_once(' ')?;
+        let (block, file) = path.split_once('/')?;
+        let (dialect, hash) = rest.split_once(' ')?;
+        Some(Self {
+            block: block.to_string(),
+            file: file.to_string(),
+            dialect: dialect.to_string(),
+            hash: hash.to_string(),
+        })
+    }
+}
+
+fn content_hashes(manifest: &str) -> Result<BTreeSet<ContentHash>, String> {
+    manifest
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            ContentHash::parse(line).ok_or_else(|| format!("{MANIFEST}: unexpected line `{line}`"))
+        })
+        .collect()
+}
+
+/// Every content hash a database may have recorded: the lines the manifest had
+/// at any commit of main up to `base`. A commit inside a pull request does not
+/// count, because no build of main has it.
+fn ever_shipped(repo: &Path, base: &str) -> Result<BTreeSet<ContentHash>, String> {
+    let path = format!("{CRATE_DIR}/{MANIFEST}");
+    let log = git_text(
+        repo,
+        &["log", "--first-parent", "--format=%H", base, "--", &path],
+    )?;
+    let mut out = BTreeSet::new();
+    for commit in log.lines() {
+        out.extend(content_hashes(&git_text(
+            repo,
+            &["show", &format!("{commit}:{path}")],
+        )?)?);
+    }
+    if out.is_empty() {
+        return Err(format!("no commit up to {base} has {path}"));
+    }
+    Ok(out)
+}
+
+/// Why a database that recorded one of `shipped` would refuse a build that
+/// ships `now`, one line per file and hash; none when it would not.
+fn refusals(shipped: &BTreeSet<ContentHash>, now: &BTreeSet<ContentHash>) -> Vec<String> {
+    let mut out = Vec::new();
+    for old in shipped.difference(now) {
+        let ContentHash {
+            block,
+            file,
+            dialect,
+            hash,
+        } = old;
+        let of_the_block: Vec<_> = now
+            .iter()
+            .filter(|line| line.block == *block && line.dialect == *dialect)
+            .collect();
+        // A block that is gone runs no migrations, so nothing refuses.
+        if of_the_block.is_empty() {
+            continue;
+        }
+        let Some(new) = of_the_block.iter().find(|line| line.file == *file) else {
+            out.push(format!(
+                "{block}/{file} ({dialect}) is gone, and {block} still migrates"
+            ));
+            continue;
+        };
+        let listed = earlier_texts(block, dialect)
+            .any(|earlier| earlier.file == file && earlier.content_sha256 == hash);
+        if !listed {
+            out.push(format!(
+                "{block}/{file} ({dialect}) changed from {hash} to {}: put the change in a new \
+                 file, or read `migration_helper::earlier_texts`",
+                new.hash
+            ));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Output
 // ---------------------------------------------------------------------------
 
@@ -786,6 +894,15 @@ fn run() -> Result<(), String> {
              --until {merge_base}:\n{moved}"
         ));
     }
+    let now = std::fs::read_to_string(crate_dir.join(MANIFEST))
+        .map_err(|e| format!("{MANIFEST}: {e}"))?;
+    let refused = refusals(&ever_shipped(&repo, &merge_base)?, &content_hashes(&now)?);
+    if !refused.is_empty() {
+        return Err(format!(
+            "a database that ran a build of main would refuse this one:\n  {}",
+            refused.join("\n  ")
+        ));
+    }
     let files = generate(&repo, &crate_dir, &until, &merge_base)?;
     let mut problems = Vec::new();
     for (path, text) in &files {
@@ -809,5 +926,141 @@ fn run() -> Result<(), String> {
              --write and review the diff:\n  {}",
             problems.join("\n  ")
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NONE: [&str; 0] = [];
+
+    /// The lines of a manifest, each a file, a dialect and a hash.
+    fn manifest(lines: &[(&str, &str, &str)]) -> BTreeSet<ContentHash> {
+        let lines = lines
+            .iter()
+            .map(|(file, dialect, hash)| format!("{file} {dialect} {hash}\n"));
+        content_hashes(&format!("# A comment.\n\n{}", lines.collect::<String>()))
+            .expect("a manifest")
+    }
+
+    /// The first of [`EARLIER_TEXTS`]: its file as the manifest names it, its
+    /// dialect and the hash of its earlier text.
+    fn listed() -> (String, &'static str, &'static str) {
+        let earlier = EARLIER_TEXTS.first().expect("a shipped text has changed");
+        let block = earlier.block.rsplit('/').next().expect("a block's name");
+        (
+            format!("{block}/{}", earlier.file),
+            backend_name(earlier.dialect),
+            earlier.content_sha256,
+        )
+    }
+
+    #[test]
+    fn a_changed_file_needs_its_earlier_text_on_the_list() {
+        let (file, dialect, earlier) = listed();
+        let now = manifest(&[(&file, dialect, "now")]);
+        assert_eq!(
+            refusals(&manifest(&[(&file, dialect, earlier)]), &now),
+            NONE,
+            "it is listed"
+        );
+        assert_eq!(
+            refusals(
+                &manifest(&[(&file, dialect, earlier), (&file, dialect, "other")]),
+                &now
+            ),
+            [format!(
+                "{file} ({dialect}) changed from other to now: put the change in a new file, or \
+                 read `migration_helper::earlier_texts`"
+            )],
+            "another text main shipped is not"
+        );
+    }
+
+    /// Every version of the manifest on main counts, not only the newest. One
+    /// that only a commit inside a pull request had does not.
+    #[test]
+    fn every_version_main_had_counts() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let repo = folder.path();
+        let run = |args: &[&str]| {
+            let identity = [
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ];
+            git(repo, &[&identity, args].concat()).expect("git");
+        };
+        let commit = |hash: &str| {
+            let text = format!("a/001_one sqlite {hash}\n");
+            std::fs::write(repo.join(CRATE_DIR).join(MANIFEST), text).expect("write it");
+            run(&["add", "."]);
+            run(&["commit", "-q", "-m", hash]);
+        };
+        std::fs::create_dir_all(repo.join(CRATE_DIR)).expect("the crate's folder");
+        run(&["init", "-q", "-b", "main"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "before the manifest"]);
+        commit("first");
+        run(&["checkout", "-q", "-b", "work"]);
+        commit("tried");
+        commit("merged");
+        run(&["checkout", "-q", "main"]);
+        run(&["merge", "-q", "--no-ff", "--no-edit", "work"]);
+        commit("newest");
+
+        let one = |hash| ("a/001_one", "sqlite", hash);
+        assert_eq!(
+            ever_shipped(repo, "main"),
+            Ok(manifest(&[one("first"), one("merged"), one("newest")]))
+        );
+        // Nothing to compare with is an error, never a pass.
+        assert_eq!(
+            ever_shipped(repo, "main~3"),
+            Err(format!("no commit up to main~3 has {CRATE_DIR}/{MANIFEST}"))
+        );
+    }
+
+    /// An entry is for one dialect: the file of the other one keeps its text.
+    #[test]
+    fn an_earlier_text_is_listed_for_its_dialect() {
+        let (file, dialect, earlier) = listed();
+        let other = DIALECTS
+            .into_iter()
+            .find(|other| *other != dialect)
+            .expect("two dialects");
+        let refused = refusals(
+            &manifest(&[(&file, other, earlier)]),
+            &manifest(&[(&file, other, "now")]),
+        );
+        assert_eq!(refused.len(), 1, "{refused:?}");
+    }
+
+    #[test]
+    fn new_files_pass_and_shipped_ones_stay() {
+        let [one, two, only] = [
+            ("a/001_one", "sqlite", "1"),
+            ("a/002_two", "sqlite", "2"),
+            ("ab/001_only", "sqlite", "3"),
+        ];
+        let shipped = manifest(&[one, two, only]);
+        let three = ("a/003_three", "sqlite", "4");
+        assert_eq!(
+            refusals(&shipped, &manifest(&[one, two, three, only])),
+            NONE,
+            "a new file"
+        );
+        assert_eq!(
+            refusals(&shipped, &manifest(&[two, only])),
+            ["a/001_one (sqlite) is gone, and a still migrates"]
+        );
+        assert_eq!(
+            refusals(&shipped, &manifest(&[only])),
+            NONE,
+            "a block that is gone"
+        );
     }
 }

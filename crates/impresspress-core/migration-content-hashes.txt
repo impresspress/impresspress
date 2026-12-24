@@ -6,9 +6,11 @@
 # migration goes in a NEW file, which adds its lines. A line here changes only
 # when a supported database cannot run the file as it is, only for a text with
 # the same effect, and only with the old hash in `migration_helper`'s
-# `earlier_texts`. (The release that introduced the ledger edited auth 016 and
-# admin 009 before any database had recorded a hash; the texts they replaced
-# are pinned by the history table, `src/migration_history/`.)
+# `earlier_texts`: `examples/migration-history.rs --check` compares this file
+# with every version of it on main. (The release that introduced the ledger
+# edited auth 016 and admin 009 before any database had recorded a hash; the
+# texts they replaced are pinned by the history table,
+# `src/migration_history/`.)
 # `migration_helper`'s `shipped_migration_content_hashes_match_the_manifest`
 # compares this file with the files on disk and prints the lines that differ.
 admin/001_admin_schema postgres aaaf28d7d6d0ad5e5db09c08246b7c44ac3493790fc9de7fd935d1a8dc9cf052
