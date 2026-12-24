@@ -18,8 +18,8 @@
 //!
 //! And in a third, which decides whether a statement runs there at all:
 //!
-//! - **D1's limits on a statement** ([`StatementLimits::D1`]): one that binds
-//!   too many values, or whose text, value or pattern is too long, fails.
+//! - **D1's limits on a statement**: one that goes past any that
+//!   [`StatementLimits::D1`] lists fails.
 //!
 //! Every `get`/`list`/`create`/... is the shared `DbExec` default D1 runs too,
 //! so the statements recorded are the ones D1 would be sent — the table-exists

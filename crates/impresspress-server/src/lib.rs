@@ -76,9 +76,11 @@ pub use declared_keys::filter_to_declared_keys;
 /// Boot the native server end-to-end and serve until shutdown.
 ///
 /// `repo_root` is the project's folder, which can be empty. Its `.env` is
-/// loaded, and the relative paths among the settings start there, those of the
-/// database and the storage included, whatever folder the process was started
-/// in.
+/// loaded, and `IMPRESSPRESS_DB_PATH`, `IMPRESSPRESS_STORAGE_ROOT` and
+/// `IMPRESSPRESS_MODEL_CACHE_DIR` start there when they are relative, as their
+/// defaults are, whatever folder the process was started in. A relative
+/// `IMPRESSPRESS_ENV_FILE`, which names another env file, starts at the
+/// process's current directory.
 ///
 /// `listener_flow` is the flow the HTTP listener dispatches every request to
 /// ([`IMPRESSPRESS_LISTENER_FLOW`] for impresspress itself); `hooks` add the
@@ -94,6 +96,9 @@ pub use declared_keys::filter_to_declared_keys;
 /// every setting on and after it. The same goes for a setting it cannot read
 /// (see [`env_value`]), and for a process that already has a `tracing`
 /// subscriber (see [`init_tracing`]).
+///
+/// The last line that a start logs is the address to open
+/// ([`InfraConfig::address_to_open`]), unless its port is 0.
 pub async fn run(
     repo_root: &Path,
     listener_flow: &str,
@@ -161,6 +166,10 @@ pub async fn run(
         hooks,
     )
     .await?;
+    // For port 0 the listener's own line names the port it got.
+    if let Some(address) = infra.address_to_open() {
+        tracing::info!("open {address}");
+    }
 
     // 13. Wait for shutdown signal, then graceful shutdown
     serve_until_shutdown(&wafer)

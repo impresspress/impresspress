@@ -8,6 +8,7 @@
 
 use std::{net::TcpListener, path::PathBuf, time::Duration};
 
+use impresspress_core::test_support::SERVER_PATIENCE;
 use impresspress_server::{run, AppHooks, IMPRESSPRESS_LISTENER_FLOW};
 
 /// The env var naming the project the child process serves.
@@ -39,7 +40,7 @@ async fn relative_paths_start_at_the_folder_run_is_given() {
 
     let client = reqwest::Client::new();
     let url = format!("http://{address}/health");
-    let status = tokio::time::timeout(Duration::from_secs(120), async {
+    let status = tokio::time::timeout(SERVER_PATIENCE, async {
         loop {
             if let Some(status) = server.try_wait().expect("ask for the server's status") {
                 panic!("the server stopped before answering: {status}");

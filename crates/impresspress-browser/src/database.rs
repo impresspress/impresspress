@@ -1030,12 +1030,14 @@ export function installMemoryOpfs() {
     }
 }
 
-/// **The `DatabaseService` contract on real sql.js.** `run_conformance` is the
-/// suite wafer-run runs on native SQLite and on PostgreSQL. It drives every
+/// **The `DatabaseService` contract on real sql.js.** `run_conformance_with` is
+/// the suite wafer-run runs on native SQLite and on PostgreSQL. It drives every
 /// operation and asserts what a caller observes, so an adapter that departs
 /// from the others fails here, and so does a rule the browser's own SQLite
 /// version does not keep: 3.45 reads some decimals in a JSON text back as the
-/// number next to them, which a long list of decimals must not depend on.
+/// number next to them, which a long list of decimals must not depend on. The
+/// one thing sql.js does differently, [`SQL_JS_DIFFERENCES`], is declared and
+/// asserted too.
 ///
 /// The other tests pin what impresspress rests on. A write never adds a
 /// column. A write that duplicates a primary or unique key is `AlreadyExists`
@@ -1052,17 +1054,26 @@ mod sql_js_conformance {
     use std::collections::HashMap;
 
     use wafer_core::interfaces::database::{
-        conformance::{run_conformance, run_existence_probe_conformance},
+        conformance::{
+            run_conformance_with, run_existence_probe_conformance, DeclaredDifferences,
+            WholeNumbers,
+        },
         service::{DatabaseError, DatabaseService},
     };
     use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::test_support::fresh_db;
 
+    /// sql.js binds a number as an integer only when it is one of 32 bits.
+    const SQL_JS_DIFFERENCES: DeclaredDifferences = DeclaredDifferences {
+        names_no_failed_statement: false,
+        binds_as_floating_point: WholeNumbers::Beyond32Bits,
+    };
+
     #[wasm_bindgen_test]
     async fn the_shared_suite_passes_on_sql_js() {
         let svc = fresh_db().await;
-        run_conformance(&svc).await;
+        run_conformance_with(&svc, SQL_JS_DIFFERENCES).await;
     }
 
     #[wasm_bindgen_test]

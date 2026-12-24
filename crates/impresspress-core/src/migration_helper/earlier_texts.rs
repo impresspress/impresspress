@@ -11,7 +11,9 @@
 //! - only when a supported database cannot run it,
 //! - only to a text with the same effect on every row, which
 //!   `tests/migration_earlier_texts.rs` shows for each entry,
-//! - and only with an entry in [`EARLIER_TEXTS`].
+//! - and only with an entry in [`EARLIER_TEXTS`], which stays there. In CI
+//!   `examples/migration-history.rs --check` asks for one for every content
+//!   hash that a file had on main and no longer has.
 //!
 //! A database that recorded the earlier text then goes on: its ledger row
 //! stays as it is, and the file does not run again. Every other recorded hash

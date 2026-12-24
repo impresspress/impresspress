@@ -1082,7 +1082,7 @@ async fn an_env_export_the_seeder_refuses_does_not_reach_a_blocks_init() {
 async fn a_bootstrap_token_that_is_too_short_stops_a_new_site() {
     use impresspress_core::{
         blocks::auth::config::{BOOTSTRAP_ADMIN_TOKEN_KEY, BOOTSTRAP_ADMIN_TOKEN_MIN_LEN},
-        test_support::bootstrap_token,
+        test_support::{bootstrap_token, SERVER_PATIENCE},
     };
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1096,7 +1096,7 @@ async fn a_bootstrap_token_that_is_too_short_stops_a_new_site() {
         .env(BOOTSTRAP_ADMIN_TOKEN_KEY, short)
         .kill_on_drop(true)
         .output();
-    let stopped = tokio::time::timeout(std::time::Duration::from_secs(60), server)
+    let stopped = tokio::time::timeout(SERVER_PATIENCE, server)
         .await
         .expect("the server stops by itself")
         .expect("run the server");
@@ -1131,6 +1131,7 @@ async fn a_start_names_an_address_the_site_cannot_use_and_goes_on_without_it() {
     use impresspress_core::{
         blocks::auth::config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
         config_vars::FRONTEND_URL_KEY,
+        test_support::SERVER_PATIENCE,
     };
     const EMAIL: &str = "admin@example.com";
     const PASSWORD: &str = "correct-horse-battery-staple";
@@ -1152,7 +1153,7 @@ async fn a_start_names_an_address_the_site_cannot_use_and_goes_on_without_it() {
         .spawn()
         .expect("start the server");
     // The last line of a start names the address that is open.
-    let (log, address) = tokio::time::timeout(Duration::from_secs(120), async {
+    let (log, address) = tokio::time::timeout(SERVER_PATIENCE, async {
         loop {
             let log = std::fs::read_to_string(&log).expect("read the log");
             let listening = log

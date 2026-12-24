@@ -13,9 +13,9 @@ use std::{
     net::TcpListener,
     path::Path,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
+use impresspress_core::test_support::SERVER_PATIENCE;
 use impresspress_native::{register_http_listener, InfraConfig, ListenerEnv};
 use impresspress_server::{
     boot_native, build_native_runtime, start_native, AppHooks, IMPRESSPRESS_LISTENER_FLOW,
@@ -208,7 +208,7 @@ async fn the_program_exits_when_its_port_is_taken() {
         .env("IMPRESSPRESS_MODEL_CACHE_DIR", root.join("models"))
         .kill_on_drop(true)
         .output();
-    let ended = tokio::time::timeout(Duration::from_secs(120), program)
+    let ended = tokio::time::timeout(SERVER_PATIENCE, program)
         .await
         .expect("the program ends")
         .expect("run the program");

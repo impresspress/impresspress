@@ -9,6 +9,11 @@ description = "Impresspress shared platform abstraction — routing, crypto, fea
 name = "impresspress_core"
 path = "src/lib.rs"
 
+# `cargo test` builds an example, and runs its tests only when told to.
+[[example]]
+name = "migration-history"
+test = true
+
 [features]
 # Per-block features default to enabled so the native binary + in-tree
 # integration tests see every block that was previously unconditionally

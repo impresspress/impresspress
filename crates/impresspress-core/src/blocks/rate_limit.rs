@@ -1346,6 +1346,12 @@ mod tests {
     }
 }
 
+// On wasm32 the counter is the database's windowed upsert, and the tests above
+// cover what the limiter makes of its answer. The upsert itself is checked on
+// every backend by wafer-run's shared database suite: on SQLite and PostgreSQL
+// in wafer-run, on sql.js by `impresspress-browser`'s `sql_js_conformance`, and
+// on D1 by the `d1-conformance` scenario of `scripts/miniflare-outage`.
+
 #[cfg(test)]
 mod rate_limited_response_tests {
     use super::*;
