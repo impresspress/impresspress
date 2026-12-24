@@ -75,6 +75,11 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
         .await;
     }
 
+    // Before a flow is recorded that the callback could not finish.
+    if let Err(refused) = super::return_origin_or_refusal(ctx, msg).await {
+        return refused;
+    }
+
     let provider = msg.query("provider");
     if provider.is_empty() {
         return err_bad_request("Missing provider parameter");
@@ -157,7 +162,8 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
     // Bind the flow to this browser. The provider echoes `state_id` back to
     // whichever browser follows the callback URL; only the browser holding
     // this cookie may redeem it (see `state_binding`).
-    let binding = match super::state_binding::issue(ctx, &state_id, PKCE_STATE_TTL_SECS).await {
+    let binding = super::state_binding::issue(ctx, msg, &state_id, PKCE_STATE_TTL_SECS).await;
+    let binding = match binding {
         Ok(binding) => binding,
         Err(e) => return crud::db_error_internal(e, "Could not build the OAuth binding cookie"),
     };
@@ -171,4 +177,110 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
         // a URL whose binding cookie it does not hold.
         .set_header("Cache-Control", "no-store")
         .body(Vec::new(), "")
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        blocks::auth_ui::{
+            OAUTH_GITHUB_CLIENT_ID_KEY, OAUTH_GITHUB_CLIENT_SECRET_KEY, OAUTH_REDIRECT_URI_KEY,
+        },
+        config_vars::{ENABLE_OAUTH_KEY, FRONTEND_URL_KEY},
+        test_support::{anon_msg, TestContext},
+    };
+
+    /// A site where GitHub is configured, with `address` as its own.
+    async fn site_with_github(address: Option<&str>) -> TestContext {
+        let mut site = TestContext::with_auth().await.with_sign_in_added();
+        for (key, value) in [
+            (ENABLE_OAUTH_KEY, "true"),
+            (OAUTH_GITHUB_CLIENT_ID_KEY, "id"),
+            (OAUTH_GITHUB_CLIENT_SECRET_KEY, "secret"),
+            (
+                OAUTH_REDIRECT_URI_KEY,
+                "https://app.example/b/auth/oauth/callback",
+            ),
+        ] {
+            site.set_config(key, value);
+        }
+        if let Some(address) = address {
+            site.set_config(FRONTEND_URL_KEY, address);
+        }
+        site
+    }
+
+    /// `GET {path}` with `headers`: the status and the body.
+    async fn get(site: &TestContext, headers: &[(&str, &str)], path: &str) -> (u16, String) {
+        let mut msg = anon_msg("retrieve", path);
+        msg.set_meta("req.query.provider", "github");
+        for (name, value) in headers {
+            msg.set_meta(format!("http.header.{name}"), *value);
+        }
+        let answer = wafer_block::http_codec::collect_http_response(site.request(msg).await).await;
+        (
+            answer.status,
+            String::from_utf8(answer.body).expect("UTF-8 body"),
+        )
+    }
+
+    /// Signing in with a provider ends at the site's address, so it needs one,
+    /// on https or on the visitor's own machine. The sign-in page and the list
+    /// of providers offer it exactly where the start endpoint accepts it.
+    #[tokio::test]
+    async fn a_provider_is_offered_exactly_where_it_can_be_used() {
+        const NO_ADDRESS: &str = "This site has no public address yet. Set \
+             WAFER_RUN_SHARED__FRONTEND_URL to its address, for example https://example.com.";
+        for (address, headers, refused_with) in [
+            (None, &[("host", "app.example")][..], Some(NO_ADDRESS)),
+            // A proxy that puts its own address in `Host`, and the page the
+            // visitor is on.
+            (
+                None,
+                &[
+                    ("host", "127.0.0.1:8090"),
+                    ("referer", "https://app.example/b/auth/login"),
+                    ("sec-fetch-site", "same-origin"),
+                ],
+                Some(NO_ADDRESS),
+            ),
+            (
+                Some("http://192.168.1.5:8090"),
+                &[("host", "192.168.1.5:8090")],
+                Some("needs https"),
+            ),
+            (None, &[("host", "localhost:8090")], None),
+            (
+                Some("https://app.example"),
+                &[("host", "app.example")],
+                None,
+            ),
+        ] {
+            let site = site_with_github(address).await;
+            let case = format!("{address:?}, {headers:?}");
+
+            let (status, body) = get(&site, headers, "/b/auth/oauth/login").await;
+            match refused_with {
+                Some(text) => {
+                    assert_eq!(status, 500, "{case}: {body}");
+                    assert!(body.contains(text), "{case}: {body}");
+                }
+                None => assert_eq!(status, 302, "{case}: {body}"),
+            }
+
+            let (status, page) = get(&site, headers, "/b/auth/login").await;
+            assert_eq!(status, 200, "{case}: {page}");
+            assert_eq!(
+                page.contains("Continue with GitHub"),
+                refused_with.is_none(),
+                "{case}: the button on the sign-in page"
+            );
+            let (status, listed) = get(&site, headers, "/b/auth/api/oauth/providers").await;
+            assert_eq!(status, 200, "{case}: {listed}");
+            assert_eq!(
+                listed.contains("github"),
+                refused_with.is_none(),
+                "{case}: {listed}"
+            );
+        }
+    }
 }

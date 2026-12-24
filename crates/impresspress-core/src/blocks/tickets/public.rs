@@ -15,6 +15,7 @@ use super::{
 };
 use crate::{
     blocks::{crud, rate_limit::UserRateLimiter},
+    csrf::{request_origin, Origin},
     http::ResponseBuilder,
     ui::{
         components::{Action, ActionTarget},
@@ -208,8 +209,12 @@ pub async fn submit(
     if !submission.website.trim().is_empty() {
         return success_response(msg, "");
     }
-    if !same_origin(msg) {
-        return public_error(403, "Submission origin could not be verified");
+    match request_origin(ctx, msg).await {
+        Ok(Origin::SameOrigin) => {}
+        Ok(Origin::CrossOrigin | Origin::NoBrowserSignal) => {
+            return public_error(403, "Submission origin could not be verified")
+        }
+        Err(e) => return settings_unavailable(&e),
     }
 
     let settings = async {
@@ -600,40 +605,6 @@ fn parse_submission(content_type: &str, raw: &[u8]) -> Result<Submission, String
             .unwrap_or_default(),
         website: form_value(&form, "website"),
     })
-}
-
-fn same_origin(msg: &Message) -> bool {
-    let fetch_site = msg.header("sec-fetch-site").to_ascii_lowercase();
-    if !fetch_site.is_empty() {
-        return matches!(fetch_site.as_str(), "same-origin" | "none");
-    }
-    let host = canonical_authority(msg.header("host"));
-    ["origin", "referer"]
-        .into_iter()
-        .find_map(|header| {
-            let value = msg.header(header);
-            (!value.is_empty()).then(|| {
-                url::Url::parse(value)
-                    .ok()
-                    .and_then(|url| url.host_str().map(|h| authority(h, url.port())))
-                    .is_some_and(|candidate| candidate == host)
-            })
-        })
-        .unwrap_or(false)
-}
-
-fn canonical_authority(value: &str) -> String {
-    url::Url::parse(&format!("https://{}", value.trim()))
-        .ok()
-        .and_then(|url| url.host_str().map(|host| authority(host, url.port())))
-        .unwrap_or_default()
-}
-
-fn authority(host: &str, port: Option<u16>) -> String {
-    match port {
-        Some(port) => format!("{}:{port}", host.to_ascii_lowercase()),
-        None => host.to_ascii_lowercase(),
-    }
 }
 
 async fn enforce_limit(

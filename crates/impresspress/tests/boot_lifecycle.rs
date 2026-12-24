@@ -1117,6 +1117,95 @@ async fn a_bootstrap_token_that_is_too_short_stops_a_new_site() {
     );
 }
 
+/// An address no link can start with does not stop a site. The start says once
+/// which setting is wrong and why, and the site goes on as one that has no
+/// address: people sign in on the server's own machine, and elsewhere over
+/// http they are told to use https.
+///
+/// The refused value is in the process environment alone, which `config.get`
+/// answers from when there is no stored row, so this runs the binary.
+#[tokio::test]
+async fn a_start_names_an_address_the_site_cannot_use_and_goes_on_without_it() {
+    use std::time::Duration;
+
+    use impresspress_core::{
+        blocks::auth::config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
+        config_vars::FRONTEND_URL_KEY,
+    };
+    const EMAIL: &str = "admin@example.com";
+    const PASSWORD: &str = "correct-horse-battery-staple";
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log = tmp.path().join("server.log");
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_impresspress"))
+        .current_dir(tmp.path())
+        .env("NO_COLOR", "1")
+        .env("IMPRESSPRESS_LISTEN", "127.0.0.1:0")
+        .env("IMPRESSPRESS_DB_PATH", tmp.path().join("site.sqlite3"))
+        .env("IMPRESSPRESS_STORAGE_ROOT", tmp.path().join("storage"))
+        .env("IMPRESSPRESS_MODEL_CACHE_DIR", tmp.path().join("models"))
+        .env(BOOTSTRAP_ADMIN_EMAIL_KEY, EMAIL)
+        .env(BOOTSTRAP_ADMIN_PASSWORD_KEY, PASSWORD)
+        .env(FRONTEND_URL_KEY, "http://app.example")
+        .stdout(std::fs::File::create(&log).expect("create the log"))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start the server");
+    // The last line of a start names the address that is open.
+    let (log, address) = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let log = std::fs::read_to_string(&log).expect("read the log");
+            let listening = log
+                .lines()
+                .find(|line| line.contains("event=\"listening\""));
+            if let Some((_, address)) = listening.and_then(|line| line.split_once("addr=")) {
+                let address = address.to_string();
+                return (log, address);
+            }
+            if let Some(status) = server.try_wait().expect("ask for the server's status") {
+                panic!("the server stopped, {status}: {log}");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the server listens");
+
+    let named: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains(FRONTEND_URL_KEY))
+        .collect();
+    assert_eq!(named.len(), 1, "{log}");
+    assert!(
+        named[0].contains("ERROR") && named[0].contains("https"),
+        "{}",
+        named[0]
+    );
+
+    let client = reqwest::Client::new();
+    let sign_in = |host: &str| {
+        client
+            .post(format!("http://{address}/b/auth/api/login"))
+            .header("origin", format!("http://{host}"))
+            .header("host", host)
+            .json(&serde_json::json!({ "email": EMAIL, "password": PASSWORD }))
+            .send()
+    };
+    let here = sign_in(&address).await.expect("sign in");
+    assert_eq!(here.status(), 200);
+    let cookie = here.headers()["set-cookie"].to_str().expect("a cookie");
+    assert!(!cookie.contains("Secure"), "{cookie}");
+
+    let away = sign_in("app.example").await.expect("sign in");
+    assert_eq!(away.status(), 400);
+    assert!(!away.headers().contains_key("set-cookie"));
+    let answer = away.text().await.expect("read the answer");
+    assert!(
+        answer.contains("Open this site over https to sign in."),
+        "{answer}"
+    );
+}
+
 /// The test discovery documents are built from the build's block manifest
 /// (`impresspress_core::test_support::real_block_infos`, which is
 /// `blocks::all_block_infos()` plus the dev sandbox where its feature is on),

@@ -107,7 +107,11 @@ pub enum Refusal {
 /// holds no text is empty, so a body nothing can be read from is a message
 /// with three empty fields. Any other field is ignored, but for the
 /// [`HIDDEN_FIELD`] of a form.
-pub async fn read(msg: &Message, input: InputStream) -> Result<MessageRequest, Refusal> {
+pub async fn read(
+    ctx: &dyn Context,
+    msg: &Message,
+    input: InputStream,
+) -> Result<MessageRequest, Refusal> {
     let announced = msg.header("content-length").parse::<usize>();
     if announced.is_ok_and(|size| size > MAX_BODY_BYTES) {
         return Err(Refusal::TooLarge);
@@ -121,7 +125,13 @@ pub async fn read(msg: &Message, input: InputStream) -> Result<MessageRequest, R
     }
     // A post that says nothing about its page is refused too: every browser a
     // person fills the form in with does.
-    if request_origin(msg) != Origin::SameOrigin {
+    let origin = request_origin(ctx, msg).await.map_err(|e| {
+        Refusal::Answer(crud::db_error_internal(
+            e,
+            "contact: the site's address was not read",
+        ))
+    })?;
+    if origin != Origin::SameOrigin {
         return Err(Refusal::FromElsewhere);
     }
 

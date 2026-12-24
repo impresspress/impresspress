@@ -257,19 +257,13 @@ pub fn check_bootstrap_admin_token(value: &str) -> Result<(), String> {
 /// The value rules the auth block's readers apply
 /// ([`crate::config_vars::ConfigValueRule`]).
 pub fn config_value_rules() -> Vec<crate::config_vars::ConfigValueRule> {
+    use crate::config_vars::ConfigValueRule;
     vec![
-        crate::config_vars::ConfigValueRule {
-            key: SESSION_LIFETIME_DAYS_KEY,
-            check: |value| parse_session_lifetime_days(value).map(drop),
-        },
-        crate::config_vars::ConfigValueRule {
-            key: super::JWT_SECRET_KEY,
-            check: check_jwt_secret,
-        },
-        crate::config_vars::ConfigValueRule {
-            key: BOOTSTRAP_ADMIN_TOKEN_KEY,
-            check: check_bootstrap_admin_token,
-        },
+        ConfigValueRule::new(SESSION_LIFETIME_DAYS_KEY, |value| {
+            parse_session_lifetime_days(value).map(drop)
+        }),
+        ConfigValueRule::new(super::JWT_SECRET_KEY, check_jwt_secret),
+        ConfigValueRule::new(BOOTSTRAP_ADMIN_TOKEN_KEY, check_bootstrap_admin_token),
     ]
 }
 
