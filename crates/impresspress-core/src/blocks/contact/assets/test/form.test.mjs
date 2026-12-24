@@ -28,7 +28,6 @@ class StubElement {
     this.attributes = new Map();
     this.children = [];
     this.listeners = [];
-    this.style = {};
     this.value = '';
     this.scrolledTo = 0;
   }
@@ -82,9 +81,15 @@ class StubHTMLElement extends StubElement {
   }
 }
 
+class StubSheet {
+  replaceSync(text) {
+    this.text = text;
+  }
+}
+
 // A page the script has run on, as the classic script it is, answering every
-// post with `fetch`.
-function page(fetch) {
+// post with `fetch`. An `old` browser cannot construct a style sheet.
+function page(fetch, { old = false } = {}) {
   const defined = new Map();
   const world = vm.createContext({
     customElements: {
@@ -98,7 +103,9 @@ function page(fetch) {
     document: {
       documentElement: new StubElement('html'),
       createElement: (tag) => new StubElement(tag),
+      ...(old ? {} : { adoptedStyleSheets: [] }),
     },
+    ...(old ? {} : { CSSStyleSheet: StubSheet }),
     URLSearchParams,
     fetch,
   });
@@ -122,7 +129,7 @@ function formOn(on) {
     field,
     part,
     said: () => part('status')[0].textContent,
-    typed: () => ['name', 'email', 'message', 'website'].map((name) => field(name).value),
+    typed: () => ['name', 'email', 'message'].map((name) => field(name).value),
     type(name, email, message) {
       Object.assign(field('name'), { value: name });
       Object.assign(field('email'), { value: email });
@@ -143,7 +150,7 @@ function formOn(on) {
 const answering = (status, body) => async () => new Response(body, { status });
 const HELLO = ['Ann', 'ann@example.test', 'Hello'];
 
-test('the form has three fields for a person and one for a program', () => {
+test('the form has three fields', () => {
   const form = formOn(page(answering(201)));
   assert.equal(form.element.shadowInit.mode, 'open');
   assert.deepEqual(
@@ -166,20 +173,31 @@ test('the form has three fields for a person and one for a program', () => {
   assert.equal(form.part('status')[0].getAttribute('role'), 'status');
   assert.equal(form.part('form')[0], form.form);
 
-  // The browser cuts a pasted text off at `maxlength` without a word.
-  assert.deepEqual(form.root.find((it) => it.hasAttribute('maxlength')), []);
+  // And none that a visitor does not see: a password manager would fill it in.
+  assert.equal(form.root.find((it) => ['input', 'textarea'].includes(it.tag)).length, 3);
 
-  const website = form.field('website');
-  assert.equal(website.getAttribute('tabindex'), '-1');
-  assert.equal(website.getAttribute('autocomplete'), 'off');
-  const [around] = form.root.find((it) => it.children.includes(website));
-  assert.equal(around.getAttribute('aria-hidden'), 'true');
-  assert.equal(around.style.position, 'absolute', 'out of sight by its own style');
-  assert.equal(around.style.clipPath, 'inset(50%)');
-  assert.deepEqual(form.part('website'), [], 'no part of it can be styled into view');
+  // The browser cuts a pasted text off at `maxlength` without a word, and
+  // without `novalidate` it says what is wrong with an address itself.
+  assert.deepEqual(form.root.find((it) => it.hasAttribute('maxlength')), []);
+  assert.ok(form.form.hasAttribute('novalidate'));
 });
 
-test('a message is posted as the plain form posts it, and thanked', async () => {
+test('the form has its look where a policy forbids inline styles, and in an old browser', () => {
+  const on = page(answering(201));
+  const [one, other] = [formOn(on), formOn(on)];
+  const [sheet] = one.root.adoptedStyleSheets;
+  assert.match(sheet.text, /\[aria-invalid\]/);
+  assert.deepEqual(one.root.find((it) => it.tag === 'style'), [], 'such a policy ignores a <style>');
+  assert.equal(other.root.adoptedStyleSheets[0], sheet, 'one sheet for all');
+
+  const old = formOn(page(answering(201), { old: true }));
+  assert.deepEqual(
+    old.root.find((it) => it.tag === 'style').map((it) => it.textContent),
+    [sheet.text],
+  );
+});
+
+test('a message is posted as a form with its three fields, and thanked', async () => {
   const calls = [];
   const form = formOn(
     page(async (url, init) => {
@@ -199,31 +217,15 @@ test('a message is posted as the plain form posts it, and thanked', async () => 
     new Request('https://example.test/', init).headers.get('Content-Type'),
     'application/x-www-form-urlencoded;charset=UTF-8',
   );
-  assert.deepEqual(Object.fromEntries(new URLSearchParams(String(init.body))), {
-    name: 'Ann & Bo',
-    email: 'ann@example.test',
-    message: 'Hello,\nis this open? \u{1F600}',
-    website: '',
-  });
+  assert.deepEqual([...new URLSearchParams(String(init.body))], [
+    ['name', 'Ann & Bo'],
+    ['email', 'ann@example.test'],
+    ['message', 'Hello,\nis this open? \u{1F600}'],
+  ]);
 
   assert.equal(form.said(), SENT);
   assert.equal(form.part('status')[0].scrolledTo, 1, 'the answer is in view');
-  assert.deepEqual(form.typed(), ['', '', '', '']);
-});
-
-test('what a program put into the hidden field is posted with the rest', async () => {
-  let posted;
-  const form = formOn(
-    page(async (_url, init) => {
-      posted = init.body;
-      return new Response(null, { status: 201 });
-    }),
-  );
-  form.type(...HELLO);
-  form.field('website').value = 'https://example.test';
-  await form.send();
-  assert.equal(posted.get('website'), 'https://example.test');
-  assert.deepEqual(form.typed(), ['', '', '', '']);
+  assert.deepEqual(form.typed(), ['', '', '']);
 });
 
 test('a second click while the first is on its way sends nothing', async () => {
@@ -334,7 +336,7 @@ test('a field that was refused is named and marked, and the text stays', async (
     form.type(...typed);
     await form.send();
     assert.equal(form.said(), said);
-    assert.deepEqual(form.typed(), [...typed, '']);
+    assert.deepEqual(form.typed(), typed);
     for (const name of ['name', 'email', 'message']) {
       const wrong = fields.includes(name);
       const field = form.field(name);
@@ -362,7 +364,7 @@ test('a limit is said in words, and the text stays', async () => {
   form.type(...HELLO);
   await form.send();
   assert.equal(form.said(), 'That is enough messages for now. Please try again in an hour.');
-  assert.deepEqual(form.typed(), [...HELLO, '']);
+  assert.deepEqual(form.typed(), HELLO);
 });
 
 test('a post that is too large is a message that is too long', async () => {
@@ -371,7 +373,7 @@ test('a post that is too large is a message that is too long', async () => {
   await form.send();
   assert.equal(form.said(), TOO_LONG);
   assert.equal(form.field('message').getAttribute('aria-invalid'), 'true');
-  assert.deepEqual(form.typed(), [...HELLO, '']);
+  assert.deepEqual(form.typed(), HELLO);
 });
 
 test('without an answer of the form the message was not sent, and the text stays', async () => {
@@ -393,7 +395,7 @@ test('without an answer of the form the message was not sent, and the text stays
     form.type(...HELLO);
     await form.send();
     assert.equal(form.said(), NOT_SENT, what);
-    assert.deepEqual(form.typed(), [...HELLO, ''], what);
+    assert.deepEqual(form.typed(), HELLO, what);
     assert.equal(form.part('button')[0].textContent, 'Send message', what);
   }
 });
@@ -415,5 +417,5 @@ test('the script and the element may be on a page twice, and leave no name behin
   await one.send();
   assert.deepEqual(posted, ['one']);
   assert.equal(other.said(), '');
-  assert.deepEqual(other.typed(), ['Bo', 'bo@example.test', 'other', '']);
+  assert.deepEqual(other.typed(), ['Bo', 'bo@example.test', 'other']);
 });

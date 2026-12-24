@@ -1,13 +1,13 @@
 //! The form for a visitor without JavaScript, and the page that thanks for a
 //! message.
 //!
-//! `assets/form.js` has the same fields and says the same sentences.
+//! `assets/form.js` asks for the same and says the same sentences.
 
 use maud::{html, Markup};
 use wafer_block::http_codec::collect_http_response;
 use wafer_run::{context::Context, Message, OutputStream};
 
-use super::service::{Field, MessageRequest, Refusal};
+use super::service::{Field, MessageRequest, Refusal, HIDDEN_FIELD};
 use crate::{
     blocks::crud,
     http::ResponseBuilder,
@@ -122,8 +122,8 @@ fn form_markup(typed: &MessageRequest, say: &[&str], wrong: &[Field]) -> Markup 
                     div #contact-status .alert .alert--error role="status" { (say.join(" ")) }
                 }
                 div .honeypot aria-hidden="true" {
-                    label for="website" { "Website" }
-                    input #website type="text" name="website" tabindex="-1" autocomplete="off";
+                    label for="contact-leave-empty" { "Leave this field empty" }
+                    input #contact-leave-empty type="text" name=(HIDDEN_FIELD) tabindex="-1" autocomplete="off";
                 }
                 div .form-group {
                     label .form-label for="contact-name" { "Your name" }

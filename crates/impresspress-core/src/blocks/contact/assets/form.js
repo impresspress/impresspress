@@ -47,6 +47,15 @@
     p { margin: 0; }
   `;
 
+  // One sheet for every form on the page. It holds under a policy that forbids
+  // inline styles too. A browser that cannot construct one (Safari before 16.4)
+  // gets a <style> in each form instead.
+  let sheet;
+  if ('adoptedStyleSheets' in document) {
+    sheet = new CSSStyleSheet();
+    sheet.replaceSync(CSS);
+  }
+
   const make = (tag, attributes, ...children) => {
     const element = document.createElement(tag);
     for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
@@ -100,31 +109,12 @@
         message: makeField('textarea', 'message', { rows: '6' }),
       };
 
-      // Nobody sees this field, so only a program fills it in. It is out of
-      // sight by its own style, which holds whatever becomes of the sheet.
-      const website = make('input', {
-        id: 'website',
-        name: 'website',
-        type: 'text',
-        tabindex: '-1',
-        autocomplete: 'off',
-      });
-      const unseen = make('div', { 'aria-hidden': 'true' }, make('label', { for: 'website' }, 'Website'), website);
-      Object.assign(unseen.style, {
-        position: 'absolute',
-        width: '1px',
-        height: '1px',
-        overflow: 'hidden',
-        clipPath: 'inset(50%)',
-      });
-
       const button = make('button', { part: 'button', type: 'submit' }, SEND);
       const status = make('p', { part: 'status', id: 'status', role: 'status' });
       // `novalidate`: what is wrong is said once, by the server's rules.
       const form = make(
         'form',
         { part: 'form', novalidate: '' },
-        unseen,
         labelled('Your name', fields.name),
         labelled('Your e-mail address', fields.email),
         labelled('Your message', fields.message),
@@ -149,7 +139,6 @@
           name: fields.name.value,
           email: fields.email.value,
           message: fields.message.value,
-          website: website.value,
         };
         const { taken, say, wrong } = await post(typed);
 
@@ -158,7 +147,6 @@
           for (const [name, field] of Object.entries(fields)) {
             if (field.value === typed[name]) field.value = '';
           }
-          website.value = '';
         }
         const draft = document.documentElement.hasAttribute('data-impresspress-draft');
         status.textContent = taken && draft ? `${say} ${SENT_ON_DRAFT}` : say;
@@ -172,7 +160,10 @@
         sending = false;
       });
 
-      this.attachShadow({ mode: 'open' }).append(make('style', {}, CSS), form);
+      const root = this.attachShadow({ mode: 'open' });
+      if (sheet) root.adoptedStyleSheets = [sheet];
+      else root.append(make('style', {}, CSS));
+      root.append(form);
     }
   }
 

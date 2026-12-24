@@ -383,40 +383,64 @@ async fn a_site_takes_100_an_hour_from_all_visitors_together() {
     assert_eq!(stored(&ctx).await.len(), 100);
 }
 
+/// Only a program fills in the field of the plain form that nobody sees. It is
+/// thanked like a person, and nothing is stored.
 #[tokio::test]
-async fn a_filled_hidden_field_is_thanked_and_stores_nothing() {
+async fn a_form_with_the_hidden_field_filled_is_thanked_and_stores_nothing() {
     let ctx = TestContext::with_contact().await;
     let block = ContactBlock::new();
-    for filled in [
-        json!("https://example.test"),
-        json!(1),
-        json!([]),
-        json!(false),
-    ] {
-        let mut body = about("Buy this");
-        body["website"] = filled.clone();
-        let answer = send_json(&block, &ctx, VISITOR, &body).await;
-        assert_eq!(answer.status, 201, "{filled}: {}", answer.body);
-        assert_eq!(answer.json(), json!({ "received": true }), "{filled}");
+    let form = get(&block, &ctx, "/b/contact/form").await;
+    for part in ["Leave this field empty", r#"name="leave_empty""#] {
+        assert!(form.body.contains(part), "{part} in {}", form.body);
     }
+
+    let send_with = async |leave_empty: &str| {
+        let fields = [
+            ("name", "Ann"),
+            ("email", "ann@example.test"),
+            ("message", "Buy this"),
+            ("leave_empty", leave_empty),
+        ];
+        let page = send_form(&block, &ctx, VISITOR, &fields).await;
+        assert_eq!(page.status, 303, "{}", page.body);
+        assert_eq!(page.header("Location"), Some("/b/contact/sent"));
+    };
+    send_with("https://example.test").await;
+    assert!(stored(&ctx).await.is_empty());
+
+    // An empty one is what a person sends.
+    send_with("").await;
+    assert_eq!(stored(&ctx).await.len(), 1);
+}
+
+/// A password manager fills in a field called `website`, and a form of
+/// somebody's own may ask for it. In JSON no field is hidden.
+#[tokio::test]
+async fn a_message_with_a_field_too_many_is_stored() {
+    let ctx = TestContext::with_contact().await;
+    let block = ContactBlock::new();
     let fields = [
         ("name", "Ann"),
         ("email", "ann@example.test"),
-        ("message", "Buy this"),
+        ("message", "A form with a website"),
         ("website", "https://example.test"),
     ];
     let page = send_form(&block, &ctx, VISITOR, &fields).await;
     assert_eq!(page.status, 303, "{}", page.body);
-    assert_eq!(page.header("Location"), Some("/b/contact/sent"));
-    assert!(stored(&ctx).await.is_empty());
-
-    // An empty one is what a person sends.
-    for empty in [json!(""), json!(null)] {
-        let mut body = about(&format!("Hello {empty}"));
-        body["website"] = empty;
-        assert_eq!(send_json(&block, &ctx, VISITOR, &body).await.status, 201);
+    for field in ["website", "leave_empty"] {
+        let mut body = about(&format!("JSON with {field}"));
+        body[field] = json!("https://example.test");
+        let answer = send_json(&block, &ctx, VISITOR, &body).await;
+        assert_eq!(answer.status, 201, "{field}: {}", answer.body);
     }
-    assert_eq!(stored(&ctx).await.len(), 2);
+    assert_eq!(
+        texts(&list(&block, &ctx, &[]).await),
+        [
+            "JSON with leave_empty",
+            "JSON with website",
+            "A form with a website"
+        ]
+    );
 }
 
 /// A post whose headers are what `change` makes of a post from this site.
@@ -470,21 +494,23 @@ async fn a_post_from_elsewhere_is_refused() {
 async fn a_refused_post_counts_against_nobody() {
     let ctx = TestContext::with_contact().await;
     let block = ContactBlock::new();
-    let mut trapped = about("Buy this");
-    trapped["website"] = json!("https://example.test");
+    let trapped = [
+        ("name", "Ann"),
+        ("email", "ann@example.test"),
+        ("message", "Buy this"),
+        ("leave_empty", "https://example.test"),
+    ];
     let first = about("number 1");
     assert_eq!(send_json(&block, &ctx, VISITOR, &first).await.status, 201);
 
     // More of each than the site takes in an hour.
     let too_large = vec![b'x'; service::MAX_BODY_BYTES + 1];
     for _ in 0..101 {
-        for (body, status) in [
-            (message("", "", ""), 400),
-            (trapped.clone(), 201),
-            (first.clone(), 201),
-        ] {
+        for (body, status) in [(message("", "", ""), 400), (first.clone(), 201)] {
             assert_eq!(send_json(&block, &ctx, VISITOR, &body).await.status, status);
         }
+        let answer = send_form(&block, &ctx, VISITOR, &trapped).await;
+        assert_eq!(answer.status, 303);
         assert_eq!(send_from(&block, &ctx, JSON, &[]).await.status, 403);
         let answer = send(&block, &ctx, post(VISITOR, FORM, JSON), &too_large).await;
         assert_eq!(answer.status, 413);
@@ -678,6 +704,8 @@ async fn a_form_post_lands_on_the_thank_you_page() {
         "<h1>Send a message</h1>",
         r#"method="post""#,
         r#"action="/b/contact/api/messages""#,
+        // What is wrong is said in the form's own words.
+        "novalidate",
         "Your name",
         "Your e-mail address",
         "Your message",
@@ -694,7 +722,7 @@ async fn a_form_post_lands_on_the_thank_you_page() {
         ("name", "Ann"),
         ("email", "ann@example.test"),
         ("message", "Hello"),
-        ("website", ""),
+        ("leave_empty", ""),
     ];
     let answer = send_form(&block, &ctx, VISITOR, &fields).await;
     assert_eq!(answer.status, 303, "{}", answer.body);
@@ -898,21 +926,21 @@ async fn nothing_a_visitor_wrote_is_logged() {
     let block = ContactBlock::new();
 
     let log = CapturedEvents::install();
-    // Stored, doubled, trapped, refused for a field, for its origin and by
-    // the limit.
-    let mut trapped = written.clone();
-    trapped["website"] = json!("https://example.test");
+    // Stored, doubled, refused for a field, trapped, refused for its origin
+    // and by the limit.
     let mut bad = written.clone();
     bad["name"] = json!(format!("{NAME}\n{TEXT}"));
     bad["email"] = json!(format!("{EMAIL}@"));
-    for (body, status) in [
-        (&written, 201),
-        (&written, 201),
-        (&trapped, 201),
-        (&bad, 400),
-    ] {
+    for (body, status) in [(&written, 201), (&written, 201), (&bad, 400)] {
         assert_eq!(send_json(&block, &ctx, VISITOR, body).await.status, status);
     }
+    let trapped = [
+        ("name", NAME),
+        ("email", EMAIL),
+        ("message", TEXT),
+        ("leave_empty", "https://example.test"),
+    ];
+    assert_eq!(send_form(&block, &ctx, VISITOR, &trapped).await.status, 303);
     let mut foreign = post(VISITOR, JSON, JSON);
     foreign.set_meta("http.header.sec-fetch-site", "cross-site");
     let body = serde_json::to_vec(&written).expect("a JSON body");

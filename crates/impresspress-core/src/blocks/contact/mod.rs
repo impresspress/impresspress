@@ -144,7 +144,7 @@ fn script() -> OutputStream {
 }
 
 /// Whether a post is answered in JSON: its body is JSON, or its `Accept` asks
-/// for it. A browser's own form does neither, and only it is shown a page.
+/// for it. A browser's own form does neither, and is answered with a page.
 fn wants_json(msg: &Message) -> bool {
     is_media_type(msg.header("content-type"), "application/json")
         || msg

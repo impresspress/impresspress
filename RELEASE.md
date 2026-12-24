@@ -38,14 +38,25 @@ site takes 100. An administrator reads them, newest first, at
 **Why.** A site takes messages without a service elsewhere and without a setting
 of its own.
 
-**Who has to act.** Whoever does not want the form, has a route of their own
-under `/b/contact/`, which the new block now answers, or has a block of their own
-called `contact` in a development sandbox.
+**Who has to act.** Whoever
 
-**What to do.** Switch the block `impresspress/contact` off to do without the
-form. Move a route of your own to another path. Give your block in a sandbox
-another name: the form hides one called `contact`, the sandbox does not build it
-again, and a site exported with it is refused at its import.
+- runs a native site behind a reverse proxy without
+  `IMPRESSPRESS_TRUSTED_PROXIES`: all its visitors count as one there, so the
+  fourth message within an hour is refused, whoever sends it,
+- has a route of their own under `/b/contact/`, which the new block now answers,
+- has a block of their own called `contact` in a development sandbox: the form
+  hides it, the sandbox does not build it again, and a site exported with it is
+  refused at its import,
+- or does not want the form.
+
+**What to do.**
+
+- Set `IMPRESSPRESS_TRUSTED_PROXIES` to the proxy's address.
+- Move your route to another path.
+- Give your block another name.
+- Switch the block `impresspress/contact` off. The script and the page with the
+  form are then not found, so take the two lines out of the pages that hold
+  them.
 
 ### Native: a server that cannot open its port ends with the reason; wafer-run #507
 

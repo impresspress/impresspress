@@ -32,6 +32,12 @@ pub const MAX_MESSAGE_CHARS: usize = 4_000;
 /// (`%F0%9F%98%80`) or as JSON escapes, are 48,000 bytes.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 
+/// The field of the plain form that nobody sees, so only a program that fills
+/// in everything fills it in. It is not called `website`, which password
+/// managers fill in and a form of somebody's own may ask for: a person would
+/// be thanked for a message that is not stored.
+pub const HIDDEN_FIELD: &str = "leave_empty";
+
 /// What one visitor may send, by network address (category `contact`).
 pub const PER_VISITOR: RateLimit = RateLimit {
     max_requests: 3,
@@ -68,8 +74,8 @@ pub struct MessageRequest {
     /// What the visitor wrote.
     #[schemars(length(min = 1, max = MAX_MESSAGE_CHARS))]
     pub message: String,
-    // Whether the form's hidden field was filled in. Not in the schema: the
-    // field only catches a program that does not know what it is for.
+    // Whether the plain form's hidden field was filled in. Not in the schema:
+    // the field only catches a program that does not know what it is for.
     #[schemars(skip)]
     trapped: bool,
 }
@@ -99,7 +105,8 @@ pub enum Refusal {
 ///
 /// A form and JSON are read by the same rules. A field that is missing or
 /// holds no text is empty, so a body nothing can be read from is a message
-/// with three empty fields. Any other field is ignored.
+/// with three empty fields. Any other field is ignored, but for the
+/// [`HIDDEN_FIELD`] of a form.
 pub async fn read(msg: &Message, input: InputStream) -> Result<MessageRequest, Refusal> {
     let announced = msg.header("content-length").parse::<usize>();
     if announced.is_ok_and(|size| size > MAX_BODY_BYTES) {
@@ -118,13 +125,8 @@ pub async fn read(msg: &Message, input: InputStream) -> Result<MessageRequest, R
         return Err(Refusal::FromElsewhere);
     }
 
-    let mut fields = fields_of(msg.header("content-type"), &body);
-    let trapped = match fields.get("website") {
-        None | Some(Value::Null) => false,
-        Some(Value::String(text)) => !text.trim().is_empty(),
-        // No browser posts anything but text.
-        Some(_) => true,
-    };
+    let content_type = msg.header("content-type");
+    let mut fields = fields_of(content_type, &body);
     let mut text = |field: &str| match fields.remove(field) {
         Some(Value::String(text)) => text,
         _ => String::new(),
@@ -139,16 +141,19 @@ pub async fn read(msg: &Message, input: InputStream) -> Result<MessageRequest, R
             .replace("\r\n", "\n")
             .replace('\r', "\n")
             .replace('\0', ""),
-        trapped,
+        trapped: is_media_type(content_type, FORM) && !text(HIDDEN_FIELD).trim().is_empty(),
     })
 }
+
+/// What a browser's own form is posted as.
+const FORM: &str = "application/x-www-form-urlencoded";
 
 /// The fields of a body by name, none when it is neither JSON nor a form.
 fn fields_of(content_type: &str, body: &[u8]) -> serde_json::Map<String, Value> {
     if is_media_type(content_type, "application/json") {
         return serde_json::from_slice(body).unwrap_or_default();
     }
-    if is_media_type(content_type, "application/x-www-form-urlencoded") {
+    if is_media_type(content_type, FORM) {
         return parse_form_body(body)
             .into_iter()
             .map(|(name, text)| (name, Value::String(text)))
