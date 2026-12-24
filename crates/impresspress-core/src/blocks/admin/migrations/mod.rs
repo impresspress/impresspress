@@ -32,7 +32,7 @@ const SQL_001_POSTGRES: &str = include_str!("001_admin_schema.postgres.sql");
 // fixture (`examples/migration-history.rs --write` copies it, and
 // `tests/migration_history.rs` says which state needs one). That is its own
 // change, with its own review of the regenerated table. See
-// `crate::migration_helper`'s "A shipped file's statements are immutable".
+// `crate::migration_helper`'s "When a shipped file's statements may change".
 // It is also why `scripts/check-doc-pointers.sh` skips `migrations/*.sql`.
 // This file is not skipped.
 const SQL_002_SQLITE: &str = include_str!("002_variables_block_column.sqlite.sql");

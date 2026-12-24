@@ -540,6 +540,7 @@ mod integration_tests {
         blocks::files::{
             contracts::ObjectStatus,
             test_support::{seed_legacy_object, stored_object},
+            FilesBlock,
         },
         test_support::{auth_msg, output_is_error, output_json, FailingDbOpContext, TestContext},
     };
@@ -3360,6 +3361,43 @@ mod integration_tests {
             Vec::<String>::new(),
             "case is significant"
         );
+    }
+
+    /// A prefix of 60 characters is compared whole, with its letter case and
+    /// with the brackets in it as they are: the one file under that folder is
+    /// listed, and neither the file that shares only the prefix's first 52
+    /// characters nor the one whose key spells it in capitals. Asked for
+    /// through the router and the block.
+    #[tokio::test]
+    async fn the_object_listing_takes_a_prefix_of_60_characters() {
+        let mut ctx = ctx_with_storage().await;
+        ctx.register_block(
+            FilesBlock::BLOCK_NAME,
+            std::sync::Arc::new(FilesBlock::new()),
+        );
+        seed_bucket(&ctx, "assets", "alice").await;
+        // The brackets are what puts the length to the test: SQLite answers
+        // `key GLOB 'archive/*'` from the index on (bucket, key) alone, however
+        // long the pattern, and `key GLOB 'archive/[[]*'` by comparing it.
+        let shared = "archive/[26]/".repeat(4);
+        let prefix = format!("{shared}archive/");
+        assert_eq!(prefix.len(), 60);
+        let file = format!("{prefix}a.txt");
+        let decoys = [
+            format!("{shared}b.txt"),
+            format!("{}a.txt", prefix.to_uppercase()),
+        ];
+        for key in [&file].into_iter().chain(&decoys) {
+            let out = alice_uploads(&ctx, "assets", key).await;
+            assert_eq!(output_json(out).await["uploaded"], serde_json::json!(true));
+        }
+
+        let mut msg = auth_msg("retrieve", "/b/storage/api/buckets/assets/objects", "alice");
+        msg.set_meta("req.query.prefix", prefix);
+        let listed = output_json(ctx.dispatch_resolved(msg).await).await;
+
+        assert_eq!(listed["total_count"], serde_json::json!(1));
+        assert_eq!(listed["objects"][0]["key"], serde_json::json!(file));
     }
 
     /// **Fails on the pre-fix tree.** The pending sweep reclaims the blob of

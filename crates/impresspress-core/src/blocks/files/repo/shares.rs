@@ -144,10 +144,8 @@ impl ShareRow {
     }
 }
 
-/// How many shares a page of either share table lists. No more than
-/// [`IDS_PER_STATEMENT`], because one statement asks after all their files.
+/// How many shares a page of either share table lists.
 pub const SHARES_PER_PAGE: u32 = 100;
-const _: () = assert!(SHARES_PER_PAGE as usize <= IDS_PER_STATEMENT);
 
 /// One page of a share table: what [`listing`] read.
 #[derive(Debug, Clone)]
@@ -387,8 +385,12 @@ pub(super) async fn object_ids_in_bucket(
         .collect())
 }
 
-/// Object ids named by one statement: D1 binds at most 100 parameters.
-pub(super) const IDS_PER_STATEMENT: usize = 100;
+/// Object ids named by one statement of [`delete_for_objects`], well under
+/// what each database takes. D1 gets them as one value of at most 2,000,000
+/// bytes, and these are 390,000 bytes there: 36 characters, two quotes and a
+/// comma an id. PostgreSQL gets each id as a value of its own, and takes
+/// 65,535 in a statement.
+const IDS_PER_STATEMENT: usize = 10_000;
 
 /// Delete the shares of `object_ids`, whose rows are gone. One database call
 /// however many ids there are, and none for none.
@@ -514,6 +516,44 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::test_support::{CountingDbContext, TestContext};
+
+    /// The share links of 60,002 deleted files go in one call: those of the
+    /// first and the last file on the list are gone, and that of a file which is
+    /// not on it stays. As one value the ids are 2,340,000 bytes, and D1, whose
+    /// limits a `TestContext` has, takes 2,000,000. No file makes no call.
+    #[tokio::test]
+    async fn the_links_of_60_000_deleted_files_go_in_one_call() {
+        let ctx = CountingDbContext::new(TestContext::with_files().await);
+        for object_id in ["first", "last", "kept"] {
+            let share = json!({
+                "token": object_id, "object_id": object_id, "bucket": "photos",
+                "key": object_id, "created_by": "alice",
+            });
+            seed(&ctx, crate::util::json_map(share))
+                .await
+                .expect("seed a share");
+        }
+        let never_shared: Vec<String> = (0..60_000).map(|n| format!("{n:036}")).collect();
+        let deleted: Vec<&str> = std::iter::once("first")
+            .chain(never_shared.iter().map(String::as_str))
+            .chain(["last"])
+            .collect();
+
+        let before = ctx.calls();
+        delete_for_objects(&ctx, &deleted)
+            .await
+            .expect("delete the links");
+        assert_eq!(ctx.calls() - before, 1);
+
+        let left = list_recent(&ctx, 10, 0).await.expect("list the links");
+        let left: Vec<&str> = left.rows.iter().map(|row| row.object_id.as_str()).collect();
+        assert_eq!(left, ["kept"]);
+
+        let before = ctx.calls();
+        delete_for_objects(&ctx, &[]).await.expect("nothing to do");
+        assert_eq!(ctx.calls(), before);
+    }
 
     /// Every state the row alone decides, and the order they are checked in:
     /// a link both expired and used up says it expired, as its page does.

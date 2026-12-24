@@ -801,7 +801,7 @@ jobs:
         # unconditional behaviour the merge gate has always had.
         if: inputs.pull-request
         run: |
-          CHANGED=$(git diff --name-only ${{ github.event.pull_request.base.sha }}..HEAD -- crates/impresspress-cloudflare/ crates/impresspress-core/ crates/impresspress-password/ Cargo.toml Cargo.lock)
+          CHANGED=$(git diff --name-only ${{ github.event.pull_request.base.sha }}..HEAD -- crates/impresspress-cloudflare/ crates/impresspress-core/ crates/impresspress-password/ Cargo.toml Cargo.lock scripts/wasm-tests-finished.sh)
           if [ -z "$CHANGED" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
@@ -822,11 +822,14 @@ jobs:
         if: steps.cloudflare-changes.outputs.skip != 'true'
         run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
 
+      # Every step that runs wasm tests, here and in `browser-wasm-test`, goes
+      # through `scripts/wasm-tests-finished.sh`: the runner's exit status does
+      # not say whether the tests ran to the end, and its last line does.
       - name: Run impresspress-cloudflare wasm tests (Node)
         if: steps.cloudflare-changes.outputs.skip != 'true'
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
-        run: cargo test --locked -p impresspress-cloudflare --target wasm32-unknown-unknown --lib
+        run: scripts/wasm-tests-finished.sh cargo test --locked -p impresspress-cloudflare --target wasm32-unknown-unknown --lib
 
       # The default feature set enables no `can_disable` block at all, so
       # `blocks::block_enabled_defaults()` is EMPTY there and any test about
@@ -839,7 +842,7 @@ jobs:
         if: steps.cloudflare-changes.outputs.skip != 'true'
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
-        run: cargo test --locked -p impresspress-cloudflare --features full --target wasm32-unknown-unknown --lib
+        run: scripts/wasm-tests-finished.sh cargo test --locked -p impresspress-cloudflare --features full --target wasm32-unknown-unknown --lib
 
       # The password-hasher Worker's Durable Object class, constructed from a
       # fake `Env` and asked through its `fetch`, as the runtime does.
@@ -847,7 +850,7 @@ jobs:
         if: steps.cloudflare-changes.outputs.skip != 'true'
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
-        run: cargo test --locked -p impresspress-password --features durable-object --target wasm32-unknown-unknown --lib
+        run: scripts/wasm-tests-finished.sh cargo test --locked -p impresspress-password --features durable-object --target wasm32-unknown-unknown --lib
 
   # The D1 outage scenarios end to end on the real `worker::Env` path
   # (`scripts/miniflare-outage/`): the fixture Worker built and packaged by
@@ -977,7 +980,7 @@ jobs:
         # unconditional behaviour the merge gate has always had.
         if: inputs.pull-request
         run: |
-          CHANGED=$(git diff --name-only ${{ github.event.pull_request.base.sha }}..HEAD -- crates/impresspress-browser/ crates/impresspress-core/ crates/impresspress-web/ crates/impresspress-bundle/assets/vendor/ Cargo.toml Cargo.lock scripts/check-cargo-lock.sh scripts/wasm-pack-locked.sh)
+          CHANGED=$(git diff --name-only ${{ github.event.pull_request.base.sha }}..HEAD -- crates/impresspress-browser/ crates/impresspress-core/ crates/impresspress-web/ crates/impresspress-bundle/assets/vendor/ Cargo.toml Cargo.lock scripts/check-cargo-lock.sh scripts/wasm-pack-locked.sh scripts/wasm-tests-finished.sh)
           if [ -z "$CHANGED" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
@@ -1040,7 +1043,7 @@ jobs:
         if: steps.browser-changes.outputs.skip != 'true'
         env:
           NODE_OPTIONS: --import ./js/test/node-hooks.mjs
-        run: scripts/wasm-pack-locked.sh crates/impresspress-browser test --node
+        run: scripts/wasm-tests-finished.sh scripts/wasm-pack-locked.sh crates/impresspress-browser test --node
 
       # impresspress-web's own wasm tests: its runtime factory booted through
       # the `impresspress_browser::boot` funnel on a fresh in-memory database
@@ -1054,7 +1057,7 @@ jobs:
         if: steps.browser-changes.outputs.skip != 'true'
         env:
           NODE_OPTIONS: --import ../impresspress-browser/js/test/node-hooks.mjs
-        run: scripts/wasm-pack-locked.sh crates/impresspress-web test --node
+        run: scripts/wasm-tests-finished.sh scripts/wasm-pack-locked.sh crates/impresspress-web test --node
 
       # The same tests with the sandbox's runtime half compiled in. The seeds
       # force `WAFER_RUN_SHARED__HAS_LANDING_PAGE` in both directions, and the
@@ -1064,7 +1067,7 @@ jobs:
         if: steps.browser-changes.outputs.skip != 'true'
         env:
           NODE_OPTIONS: --import ../impresspress-browser/js/test/node-hooks.mjs
-        run: scripts/wasm-pack-locked.sh crates/impresspress-web test --node . --features browser-site-runtime
+        run: scripts/wasm-tests-finished.sh scripts/wasm-pack-locked.sh crates/impresspress-web test --node . --features browser-site-runtime
 
   # E2E is split into a single build stage plus two independent test stages so
   # the browser-WASM smoke tests (port 8080) and the native-server visual

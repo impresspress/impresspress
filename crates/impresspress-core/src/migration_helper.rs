@@ -38,8 +38,9 @@
 //!    block's rows.
 //! 4. **Plan.** Refuse, before running anything for the block, when the
 //!    ledger and the code disagree ([`Refusal`]):
-//!    - a recorded file's [`content_hash`] differs from the shipped file of
-//!      that name (**content changed**);
+//!    - a recorded file's [`content_hash`] is neither that of the shipped file
+//!      of that name nor that of an [earlier text](earlier_texts) of it
+//!      (**content changed**);
 //!    - the ledger names a file the code does not ship (**database ahead**);
 //!    - a recorded file follows one that is not recorded (**gap**).
 //! 5. A block with no ledger rows is classified by its `current_hash` (see
@@ -64,11 +65,11 @@
 //! When a file's transaction fails, whatever the error, the runner reads the
 //! block's ledger once more:
 //!
-//! - **the file is recorded with the same hash:** another migrator applied
-//!   it (the ledger insert is the claim, and the second claim on a file is
-//!   refused with its transaction), or this run's own commit landed although
-//!   the backend reported a failure after it. Continue with the next file.
-//! - **recorded with another hash:** the content-changed refusal.
+//! - **the file is recorded:** another migrator applied it (the ledger insert
+//!   is the claim, and the second claim on a file is refused with its
+//!   transaction), or this run's own commit landed although the backend
+//!   reported a failure after it. What the ledger holds now is planned against
+//!   as in step 4: refuse, or continue with the next file.
 //! - **not recorded:** nothing of the file remains. The error names the
 //!   block, the file, the backend's classification, the failing statement
 //!   when the backend says which (D1's `batch()` never does) and its message.
@@ -184,7 +185,7 @@
 //! a block's config-dependent provisioning runs only where [`provisions`]
 //! says so, never on every Cloudflare cold isolate.
 //!
-//! # A shipped file's statements are immutable
+//! # When a shipped file's statements may change
 //!
 //! A file's ledger row holds the [`content_hash`] of the statements that ran,
 //! and step 4 refuses a database whose recorded hash differs from the code's:
@@ -192,10 +193,14 @@
 //! with an error its boot shell reports without erasing anything. So a
 //! change to a shipped migration goes in a NEW file
 //! (`migration-content-hashes.txt` records every shipped file's hash, and a
-//! test fails at PR time when one moves). [`content_hash`] covers the
-//! statements only, so editing a whole-line `--` comment does not move it;
-//! it does move the file's [`migration_set_hash`], and the history table's
-//! pinning test then names the fixture the edit has to add.
+//! test fails at PR time when one moves). The one exception is a file that a
+//! supported database cannot run as it is: its text changes to one with the
+//! same effect, with an entry in [`earlier_texts`].
+//!
+//! [`content_hash`] covers the statements only, so editing a whole-line `--`
+//! comment does not move it; it does move the file's [`migration_set_hash`],
+//! and the history table's pinning test then names the fixture the edit has
+//! to add.
 //!
 //! The statement splitter handles `;` outside `--` comments. Block comments
 //! `/* ... */` and `;` inside string literals are not supported — the
@@ -228,6 +233,8 @@ use crate::{
 /// is behind `migration-fixtures`, which only test builds enable.
 #[cfg(any(test, feature = "migration-fixtures"))]
 pub mod legacy_runner;
+
+pub mod earlier_texts;
 
 /// Config key a runtime build carries, as `"1"`, when it applies pending
 /// migrations: every native boot, Cloudflare's deploy funnel and every
@@ -655,8 +662,9 @@ enum MigrationErrorKind {
 /// none ran anything of the refused file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// The ledger records `file` with `recorded`, and the code ships it with
-    /// `shipped`: a shipped migration's statements were edited.
+    /// The ledger records `file` with `recorded`, which is neither the text
+    /// the code ships (`shipped`) nor an [earlier one](earlier_texts) of it: a
+    /// shipped migration's statements were edited.
     ContentChanged {
         file: String,
         recorded: String,
@@ -1064,9 +1072,14 @@ fn classify<'h>(
     }
 }
 
-/// Where the code's list resumes against the block's ledger rows: the index
-/// of the first file not recorded, or the [`Refusal`] that stops the block.
-fn plan(files: &[MigrationFile<'_>], rows: &[AppliedMigration]) -> Result<usize, Refusal> {
+/// Where the code's list for `backend` resumes against the block's ledger
+/// rows: the index of the first file not recorded, or the [`Refusal`] that
+/// stops the block. The one place that judges what a ledger records.
+fn plan(
+    files: &[MigrationFile<'_>],
+    rows: &[AppliedMigration],
+    backend: Backend,
+) -> Result<usize, Refusal> {
     let ahead: Vec<String> = rows
         .iter()
         .filter(|row| !files.iter().any(|(name, _)| *name == row.file_name))
@@ -1081,7 +1094,7 @@ fn plan(files: &[MigrationFile<'_>], rows: &[AppliedMigration]) -> Result<usize,
     for &(name, sql) in files {
         if let Some(row) = recorded(name) {
             let shipped = content_hash(sql);
-            if row.content_sha256 != shipped {
+            if row.content_sha256 != shipped && !earlier_texts::is_recorded_by(row, backend) {
                 return Err(Refusal::ContentChanged {
                     file: name.to_string(),
                     recorded: row.content_sha256.clone(),
@@ -1212,7 +1225,8 @@ impl Ledger<'_> {
         files: &[MigrationFile<'_>],
         rows: &[AppliedMigration],
     ) -> Result<usize, MigrationError> {
-        plan(files, rows).map_err(|refusal| MigrationError::refused(self.block, refusal))
+        plan(files, rows, self.backend)
+            .map_err(|refusal| MigrationError::refused(self.block, refusal))
     }
 
     /// Record `adopted` as applied without running them, in one transaction,
@@ -1284,53 +1298,44 @@ impl Ledger<'_> {
         };
 
         let rows = self.reread(name, &failure).await?;
-        match rows.iter().find(|row| row.file_name == name) {
-            Some(row) if row.content_sha256 == content_hash(sql) => {
-                tracing::info!(
-                    block = %self.block,
-                    file = %name,
-                    error = %failure.message,
-                    "migration's transaction reported a failure, but the ledger records the \
-                     file: another migrator applied it, or the commit landed; continuing"
-                );
-                // What the other migrator recorded is held to the same
-                // refusals as a record read at the start.
-                self.plan(files, &rows).map(drop)
-            }
-            Some(row) => Err(MigrationError::refused(
-                self.block,
-                Refusal::ContentChanged {
-                    file: name.to_string(),
-                    recorded: row.content_sha256.clone(),
-                    shipped: content_hash(sql),
-                },
-            )),
-            // The file is refused either way and nothing of it remains; the
-            // message only picks which named refusal says so (module docs,
-            // "A column that already exists").
-            None if is_duplicate_column_error(&failure.message) => {
-                let refusal = if fresh {
-                    Refusal::TrackingLost {
-                        file: name.to_string(),
-                        message: failure.message,
-                    }
-                } else {
-                    Refusal::DriftedSchema {
-                        file: name.to_string(),
-                        message: failure.message,
-                    }
-                };
-                Err(MigrationError::refused(self.block, refusal))
-            }
-            None => Err(MigrationError {
-                block: self.block.to_string(),
-                kind: Box::new(MigrationErrorKind::FileFailed {
-                    file: name.to_string(),
-                    statements: statements.into_iter().map(|s| s.query).collect(),
-                    failure,
-                }),
-            }),
+        if rows.iter().any(|row| row.file_name == name) {
+            // What the other migrator recorded is held to the same refusals
+            // as a record read at the start.
+            self.plan(files, &rows)?;
+            tracing::info!(
+                block = %self.block,
+                file = %name,
+                error = %failure.message,
+                "migration's transaction reported a failure, but the ledger records the \
+                 file: another migrator applied it, or the commit landed; continuing"
+            );
+            return Ok(());
         }
+        // The file is refused either way and nothing of it remains; the
+        // message only picks which named refusal says so (module docs, "A
+        // column that already exists").
+        if is_duplicate_column_error(&failure.message) {
+            let refusal = if fresh {
+                Refusal::TrackingLost {
+                    file: name.to_string(),
+                    message: failure.message,
+                }
+            } else {
+                Refusal::DriftedSchema {
+                    file: name.to_string(),
+                    message: failure.message,
+                }
+            };
+            return Err(MigrationError::refused(self.block, refusal));
+        }
+        Err(MigrationError {
+            block: self.block.to_string(),
+            kind: Box::new(MigrationErrorKind::FileFailed {
+                file: name.to_string(),
+                statements: statements.into_iter().map(|s| s.query).collect(),
+                failure,
+            }),
+        })
     }
 }
 
@@ -2626,6 +2631,70 @@ INSERT INTO fixture_t (id, name) VALUES ('1', 'x');
         assert_eq!(state.current_hash, migration_set_hash(&[F1, F2, F3]));
     }
 
+    /// The version before is the other migrator, and claims auth's 015 with
+    /// the earlier text it ships: the run goes on, and that row stays. A claim
+    /// with any other text is refused.
+    #[tokio::test]
+    async fn a_claim_by_the_version_before_is_held_to_the_same_texts_as_the_plan() {
+        let auth = &crate::blocks::auth::migrations::MIGRATIONS;
+        let earlier = earlier_texts::EARLIER_TEXTS
+            .iter()
+            .find(|earlier| earlier.block == auth.block)
+            .expect("auth's 015 has an earlier text");
+        let at = auth
+            .sqlite
+            .iter()
+            .position(|(name, _)| *name == earlier.file)
+            .expect("auth ships the file");
+        let other = content_hash("SELECT 1");
+        for recorded in [earlier.content_sha256, other.as_str()] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let sqlite = open_sqlite(&tmp);
+            for (block, files) in [
+                (ADMIN, crate::blocks::admin::migrations::SQLITE_MIGRATIONS),
+                (auth.block, &auth.sqlite[..at]),
+            ] {
+                apply_pending_via_service(&sqlite, Backend::Sqlite, block, files, &[])
+                    .await
+                    .expect("the lists before 015");
+            }
+            let claim = applied_migrations::insert_statement(
+                &AppliedMigration::ran(auth.block, earlier.file, recorded),
+                Backend::Sqlite,
+            );
+            let db: Arc<dyn DatabaseService> = RacingDb::new(Arc::clone(&sqlite), Some(claim));
+            let result =
+                apply_pending_via_service(&db, Backend::Sqlite, auth.block, auth.sqlite, &[]).await;
+
+            let state = block_settings::load(&sqlite)
+                .await
+                .expect("load")
+                .state(auth.block)
+                .migration;
+            if recorded == earlier.content_sha256 {
+                result.expect("the run goes on");
+                assert_eq!(state.current_hash, migration_set_hash(auth.sqlite));
+            } else {
+                assert_eq!(
+                    result.expect_err("another text").refusal(),
+                    Some(&Refusal::ContentChanged {
+                        file: earlier.file.to_string(),
+                        recorded: recorded.to_string(),
+                        shipped: content_hash(auth.sqlite[at].1),
+                    })
+                );
+                assert_eq!(state.current_hash, migration_set_hash(&auth.sqlite[..at]));
+            }
+            let row = applied_migrations::list_for_block_via_service(&sqlite, auth.block)
+                .await
+                .expect("read the ledger")
+                .into_iter()
+                .find(|row| row.file_name == earlier.file)
+                .expect("the claim");
+            assert_eq!(row.content_sha256, recorded);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Guards over the shipped migration files
     // -----------------------------------------------------------------------
@@ -2719,10 +2788,9 @@ INSERT INTO fixture_t (id, name) VALUES ('1', 'x');
 
     /// The content hash of every shipped migration, per dialect, as
     /// `migration-content-hashes.txt` (next to this crate's `Cargo.toml`)
-    /// records it. A shipped file is immutable: a database that applied it
-    /// refuses a build whose copy hashes differently. So a moved hash fails
-    /// here, at PR time, with the lines that moved; a new file fails until
-    /// its line is added.
+    /// records it. A database that applied a file refuses a build whose copy
+    /// hashes differently, so a moved hash fails here, at PR time, with the
+    /// lines that moved; a new file fails until its line is added.
     #[test]
     fn shipped_migration_content_hashes_match_the_manifest() {
         let path =
@@ -2743,8 +2811,9 @@ INSERT INTO fixture_t (id, name) VALUES ('1', 'x');
         assert!(
             moved_or_new.is_empty() && gone_or_old.is_empty(),
             "{} does not match the shipped migrations.\n\
-             In the files, not the manifest (a new file, or an EDITED shipped file — which no \
-             database that applied it will accept; put the change in a new file):\n  {}\n\
+             In the files, not the manifest (a new file, or an EDITED shipped file — which a \
+             database that applied it refuses; put the change in a new file, or read \
+             `migration_helper::earlier_texts`):\n  {}\n\
              In the manifest, not the files (removed or edited):\n  {}",
             path.display(),
             moved_or_new

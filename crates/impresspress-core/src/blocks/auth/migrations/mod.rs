@@ -194,10 +194,10 @@ pub const RESET_TOKEN_COLUMNS: &str = "017_reset_token_columns";
 ///   D1 does not say which statement failed, so there the operator reads the
 ///   message rather than a statement. `IF EXISTS` would record 018 as `ran`
 ///   over a schema the ledger does not describe.
-/// - **005 and 010 stay as shipped.** A shipped file is immutable: the ledger
-///   pins each file's content hash, so 005 still creates the table and 010
-///   still adds its `id`, `created_at` and `updated_at` columns before 018
-///   drops it on a fresh install.
+/// - **005 and 010 stay as shipped.** The ledger pins each file's content
+///   hash, so 005 still creates the table and 010 still adds its `id`,
+///   `created_at` and `updated_at` columns before 018 drops it on a fresh
+///   install.
 /// - **The `suppers_ai__auth__jwt_blocklist` residue** on databases that
 ///   crossed from a state before the `wafer_run__` rename is not 018's
 ///   concern: no supported state's migrations create it, and the crossing
@@ -304,7 +304,7 @@ mod strict_upgrade_tests {
     use std::{collections::HashMap, sync::Arc};
 
     use serde_json::json;
-    use wafer_block_sqlite::service::SQLiteDatabaseService;
+    use wafer_block_sqlite::service::{SQLiteDatabaseService, StatementLimits};
     use wafer_core::interfaces::database::service::DatabaseService;
 
     use super::SQLITE_MIGRATIONS;
@@ -329,8 +329,9 @@ mod strict_upgrade_tests {
 
     #[tokio::test]
     async fn strict_writes_succeed_after_010_alter_on_preexisting_tables() {
-        let db: Arc<dyn DatabaseService> =
-            Arc::new(SQLiteDatabaseService::open_in_memory().unwrap());
+        let db: Arc<dyn DatabaseService> = Arc::new(
+            SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1).unwrap(),
+        );
 
         // 1. Pre-upgrade schema: base auth tables WITHOUT the 010 columns.
         migrate_sqlite(&db, AUTH_BLOCK_ID, &SQLITE_MIGRATIONS[..at_010()])
@@ -453,7 +454,7 @@ mod provider_token_clearing_tests {
     use std::sync::Arc;
 
     use serde_json::json;
-    use wafer_block_sqlite::service::SQLiteDatabaseService;
+    use wafer_block_sqlite::service::{SQLiteDatabaseService, StatementLimits};
     use wafer_core::interfaces::database::service::DatabaseService;
 
     use super::SQLITE_MIGRATIONS;
@@ -479,8 +480,9 @@ mod provider_token_clearing_tests {
 
     #[tokio::test]
     async fn the_upgrade_clears_stored_provider_tokens() {
-        let db: Arc<dyn DatabaseService> =
-            Arc::new(SQLiteDatabaseService::open_in_memory().unwrap());
+        let db: Arc<dyn DatabaseService> = Arc::new(
+            SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1).unwrap(),
+        );
         let before = SQLITE_MIGRATIONS
             .iter()
             .position(|(name, _)| *name == "014_clear_provider_access_tokens")
@@ -535,7 +537,7 @@ mod roles_are_grants_tests {
 
     use std::sync::Arc;
 
-    use wafer_block_sqlite::service::SQLiteDatabaseService;
+    use wafer_block_sqlite::service::{SQLiteDatabaseService, StatementLimits};
     use wafer_core::interfaces::database::service::DatabaseService;
     use wafer_sql_utils::Backend;
 
@@ -551,8 +553,9 @@ mod roles_are_grants_tests {
     /// a deployment whose auth migrations stop at 016.
     #[tokio::test]
     async fn the_auth_list_needs_admins_schema() {
-        let bare: Arc<dyn DatabaseService> =
-            Arc::new(SQLiteDatabaseService::open_in_memory().unwrap());
+        let bare: Arc<dyn DatabaseService> = Arc::new(
+            SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1).unwrap(),
+        );
         let err = apply_pending_via_service(
             &bare,
             Backend::Sqlite,
@@ -569,8 +572,9 @@ mod roles_are_grants_tests {
         );
 
         // `migrate_sqlite` applies admin's whole list first, as boot does.
-        let ordered: Arc<dyn DatabaseService> =
-            Arc::new(SQLiteDatabaseService::open_in_memory().unwrap());
+        let ordered: Arc<dyn DatabaseService> = Arc::new(
+            SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1).unwrap(),
+        );
         migrate_sqlite(&ordered, AUTH_BLOCK_ID, SQLITE_MIGRATIONS)
             .await
             .expect("after admin's, the auth list applies");

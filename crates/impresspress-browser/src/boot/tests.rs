@@ -399,9 +399,9 @@ fn auth_block_probe(wafer: &wafer_run::Wafer) -> std::sync::Weak<dyn Block> {
 /// `AuthServiceImpl::init` kept its `Init` context in the service the auth
 /// block owns: a reference cycle, and no runtime was ever freed. This is the
 /// wasm half of `impresspress-server`'s `runtime_drop` test, over the boot
-/// funnel the browser shares with native, on the wasm32 build. It runs with
-/// this crate's features, which leave core's feature blocks off, so it covers
-/// auth and core on wasm32; the native test covers the full block set.
+/// funnel the browser shares with native, on the wasm32 build. Of core's
+/// feature blocks it has only those this crate's dev-dependency turns on; the
+/// native test covers the full block set.
 #[wasm_bindgen_test]
 async fn a_booted_runtime_is_freed_when_dropped() {
     let wafer = booted_runtime().await;
@@ -849,6 +849,154 @@ mod pre_ledger_migrations {
                 .is_empty(),
             "the failed file is not recorded"
         );
+    }
+}
+
+/// The database of a visitor who comes back: the version they had recorded the
+/// earlier text of a migration whose statements changed since
+/// (`impresspress_core::migration_helper::earlier_texts`).
+mod earlier_texts {
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use impresspress_core::{
+        blocks::all_block_migrations,
+        migration_helper::{
+            apply_pending_via_service, content_hash, migration_set_hash, MigrationFile,
+        },
+        platform_state::{
+            applied_migrations::{self, AppliedMigration},
+            block_settings,
+        },
+    };
+    use wafer_core::interfaces::database::service::DatabaseService;
+    use wafer_sql_utils::Backend;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::runtime_over_this_database;
+    use crate::database::test_support::fresh_db;
+
+    /// Each changed file as the version before shipped it.
+    const EARLIER: [(&str, &str, &str); 2] = [
+        (
+            "wafer-run/auth",
+            "015_api_key_expiry_canonical",
+            include_str!(
+                "../../../impresspress-core/src/blocks/auth/migrations/history/015_api_key_expiry_canonical.537b64cc.sqlite.sql"
+            ),
+        ),
+        (
+            "impresspress/files",
+            "006_share_object_id",
+            include_str!(
+                "../../../impresspress-core/src/blocks/files/migrations/history/006_share_object_id.57ec0ccd.sqlite.sql"
+            ),
+        ),
+    ];
+
+    const TABLES: [&str; 4] = [
+        "wafer_run__auth__users",
+        "wafer_run__auth__api_keys",
+        "impresspress__files__objects",
+        "impresspress__files__cloud_shares",
+    ];
+
+    /// Every row of [`TABLES`], every column as stored.
+    async fn visitors_rows(
+        db: &Arc<dyn DatabaseService>,
+    ) -> Vec<(&'static str, String, BTreeMap<String, serde_json::Value>)> {
+        let mut rows = Vec::new();
+        for table in TABLES {
+            for record in db
+                .query_raw(&format!("SELECT * FROM {table} ORDER BY id"), &[])
+                .await
+                .unwrap_or_else(|e| panic!("read {table}: {e}"))
+            {
+                rows.push((table, record.id, record.data.into_iter().collect()));
+            }
+        }
+        rows
+    }
+
+    /// The ledger rows of the two blocks.
+    async fn ledger(db: &Arc<dyn DatabaseService>) -> Vec<AppliedMigration> {
+        let mut rows = Vec::new();
+        for (block, _, _) in EARLIER {
+            rows.extend(
+                applied_migrations::list_for_block_via_service(db, block)
+                    .await
+                    .expect("read the ledger"),
+            );
+        }
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        rows
+    }
+
+    /// **A visitor who comes back finds their API key and their share.** The
+    /// version they had ran every block's list, two files of it with the
+    /// earlier text. This one starts over that database, twice, runs neither
+    /// file again and leaves their rows and the record as they were.
+    #[wasm_bindgen_test]
+    async fn a_database_that_recorded_the_earlier_texts_starts_and_keeps_its_rows() {
+        let db: Arc<dyn DatabaseService> = Arc::new(fresh_db().await);
+        for migrations in all_block_migrations() {
+            let files: Vec<MigrationFile<'static>> = migrations
+                .sqlite
+                .iter()
+                .map(|&(name, sql)| {
+                    let earlier = EARLIER
+                        .iter()
+                        .find(|(block, file, _)| *block == migrations.block && *file == name);
+                    (name, earlier.map_or(sql, |(_, _, text)| *text))
+                })
+                .collect();
+            apply_pending_via_service(&db, Backend::Sqlite, migrations.block, &files, &[])
+                .await
+                .unwrap_or_else(|e| panic!("the version before applies its lists: {e}"));
+        }
+        // Test-fixture setup: what the visitor made with that version.
+        for statement in [
+            "INSERT INTO wafer_run__auth__users (id, email, display_name, created_at, updated_at) \
+             VALUES ('visitor', 'visitor@example.com', 'Visitor', '2026-12-23T00:00:00Z', \
+             '2026-12-23T00:00:00Z')",
+            "INSERT INTO wafer_run__auth__api_keys \
+             (id, user_id, name, key_hash, key_prefix, created_at, updated_at, expires_at) \
+             VALUES ('key', 'visitor', 'My key', 'digest', 'sb_1', '2026-12-23T00:00:00Z', \
+             '2026-12-23T00:00:00Z', '2099-01-01T00:00:00Z')",
+            "INSERT INTO impresspress__files__objects (id, bucket, key, created_at, updated_at) \
+             VALUES ('object', 'photos', 'a.png', '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')",
+            "INSERT INTO impresspress__files__cloud_shares \
+             (id, token, bucket, key, object_id, created_at, updated_at) \
+             VALUES ('share', 'token', 'photos', 'a.png', 'object', '2026-12-23T00:00:00Z', \
+             '2026-12-23T00:00:00Z')",
+        ] {
+            db.exec_raw(statement, &[]).await.expect("a visitor's row");
+        }
+        let recorded = ledger(&db).await;
+        for (block, file, text) in EARLIER {
+            assert!(
+                recorded.iter().any(|row| row.block_name == block
+                    && row.file_name == file
+                    && row.content_sha256 == content_hash(text)),
+                "{file} is recorded with its earlier text"
+            );
+        }
+        let rows = visitors_rows(&db).await;
+        assert_eq!(rows.len(), 4);
+
+        for start in ["first", "second"] {
+            runtime_over_this_database().await;
+            assert_eq!(visitors_rows(&db).await, rows, "after the {start} start");
+            assert_eq!(ledger(&db).await, recorded, "after the {start} start");
+        }
+        let settings = block_settings::load(&db).await.expect("read the records");
+        for migrations in all_block_migrations() {
+            assert_eq!(
+                settings.state(migrations.block).migration.current_hash,
+                migration_set_hash(migrations.sqlite),
+                "{} is up to date",
+                migrations.block
+            );
+        }
     }
 }
 
