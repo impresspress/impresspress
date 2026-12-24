@@ -38,11 +38,14 @@ site takes 100. An administrator reads them, newest first, at
 **Why.** A site takes messages without a service elsewhere and without a setting
 of its own.
 
-**Who has to act.** Whoever does not want the form, or has a route of their own
-under `/b/contact/`, which the new block now answers.
+**Who has to act.** Whoever does not want the form, has a route of their own
+under `/b/contact/`, which the new block now answers, or has a block of their own
+called `contact` in a development sandbox.
 
 **What to do.** Switch the block `impresspress/contact` off to do without the
-form. Move a route of your own to another path.
+form. Move a route of your own to another path. Give your block in a sandbox
+another name: the form hides one called `contact`, the sandbox does not build it
+again, and a site exported with it is refused at its import.
 
 ### Native: a server that cannot open its port ends with the reason; wafer-run #507
 

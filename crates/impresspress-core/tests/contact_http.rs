@@ -219,8 +219,7 @@ async fn each_field_is_checked_and_named() {
         ("", ok.1, ok.2, vec!["name"]),
         ("   ", ok.1, ok.2, vec!["name"]),
         (&long_name, ok.1, ok.2, vec!["name"]),
-        ("Ann\u{7}", ok.1, ok.2, vec!["name"]),
-        ("Ann\nBcc: everybody", ok.1, ok.2, vec!["name"]),
+        ("\t\u{7}\r\n", ok.1, ok.2, vec!["name"]),
         (ok.0, "", ok.2, vec!["email"]),
         (ok.0, "a@", ok.2, vec!["email"]),
         (ok.0, "ann", ok.2, vec!["email"]),
@@ -526,7 +525,8 @@ async fn a_body_over_64_kib_is_refused() {
     let answer = send(&block, &ctx, msg, b"").await;
     assert_eq!(answer.status, 413, "{}", answer.body);
 
-    let page = send(&block, &ctx, post(VISITOR, JSON, BROWSER), &body).await;
+    let too_large = "x".repeat(service::MAX_BODY_BYTES);
+    let page = send_form(&block, &ctx, VISITOR, &[("message", &too_large)]).await;
     assert_eq!(page.status, 413);
     assert!(
         page.body
@@ -603,6 +603,69 @@ async fn a_line_break_counts_once() {
     let rows = stored(&ctx).await;
     assert_eq!(rows.len(), 1, "one message, sent twice");
     assert_eq!(rows[0].data["message"], json!(lines("\n")));
+}
+
+/// A name is one line: a tab or a line break pasted into it is a space, and
+/// no reason to refuse it.
+#[tokio::test]
+async fn a_line_break_in_a_name_is_a_space() {
+    let ctx = TestContext::with_contact().await;
+    let block = ContactBlock::new();
+    let longest = "n".repeat(100);
+    let pasted = format!("\t{longest}\r\n");
+    let fields = |name| {
+        [
+            ("name", name),
+            ("email", "ann@example.test"),
+            ("message", "Hello"),
+        ]
+    };
+    for (typed, kept) in [
+        ("Ann\tLee\u{7}", "Ann Lee"),
+        ("Bo\nBcc: everybody", "Bo Bcc: everybody"),
+        (&pasted, &longest),
+    ] {
+        let answer = send_form(&block, &ctx, VISITOR, &fields(typed)).await;
+        assert_eq!(answer.status, 303, "{typed:?}: {}", answer.body);
+        // The same in JSON is the same message.
+        let body = message(typed, "ann@example.test", "Hello");
+        let answer = send_json(&block, &ctx, VISITOR, &body).await;
+        assert_eq!(answer.status, 201, "{typed:?}: {}", answer.body);
+
+        let list = list(&block, &ctx, &[("limit", "1")]).await;
+        assert_eq!(list["messages"][0]["name"], kept, "{typed:?}");
+    }
+    assert_eq!(stored(&ctx).await.len(), 3);
+}
+
+/// A script that posts JSON gets JSON, whatever it says it accepts: the pages
+/// are for a browser's own form.
+#[tokio::test]
+async fn a_post_in_json_is_answered_in_json() {
+    let ctx = TestContext::with_contact().await;
+    let block = ContactBlock::new();
+    for (ip, accept) in [("203.0.113.1", Some("*/*")), ("203.0.113.2", None)] {
+        let answer_to = async |body: Value| {
+            let mut msg = post(ip, JSON, accept.unwrap_or_default());
+            if accept.is_none() {
+                msg.meta.retain(|it| it.key != "http.header.accept");
+            }
+            let body = serde_json::to_vec(&body).expect("a JSON body");
+            send(&block, &ctx, msg, &body).await
+        };
+        for n in 1..=3 {
+            let taken = answer_to(about(&format!("{accept:?} {n}"))).await;
+            assert_eq!(taken.status, 201, "{accept:?}: {}", taken.body);
+            assert_eq!(taken.json(), json!({ "received": true }));
+        }
+        let wrong = answer_to(message("Ann", "a@", "Hello")).await;
+        assert_eq!(wrong.status, 400, "{accept:?}: {}", wrong.body);
+        assert_eq!(wrong.json(), json!({ "fields": ["email"] }));
+        let enough = answer_to(about("A fourth")).await;
+        assert_eq!(enough.status, 429, "{accept:?}: {}", enough.body);
+        assert!((1..=3_600).contains(&enough.retry_after()));
+        assert!(enough.json().is_object(), "{}", enough.body);
+    }
 }
 
 #[tokio::test]
@@ -689,6 +752,7 @@ async fn a_bad_form_post_shows_the_form_again_with_what_was_typed() {
     assert!(!message.contains("aria-invalid"), "{message}");
 
     // Each of the other sentences, with the text it is about still there.
+    let long_name = "n".repeat(101);
     let too_long = "m".repeat(4_001);
     for (fields, sentence, typed) in [
         (
@@ -699,6 +763,15 @@ async fn a_bad_form_post_shows_the_form_again_with_what_was_typed() {
             ],
             "Please fill in your name.",
             "Hello",
+        ),
+        (
+            [
+                ("name", &long_name),
+                ("email", "ann@example.test"),
+                ("message", "Hello"),
+            ],
+            "Your name is too long. Please keep it under 100 characters.",
+            &long_name,
         ),
         (
             [

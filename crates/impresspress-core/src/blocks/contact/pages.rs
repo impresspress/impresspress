@@ -21,9 +21,10 @@ const SENT: &str = "Thank you. Your message was sent.";
 const NOT_SENT: &str = "Your message was not sent. Please check your connection and try again.";
 const ENOUGH: &str = "That is enough messages for now. Please try again in an hour.";
 const NO_NAME: &str = "Please fill in your name.";
+const NAME_TOO_LONG: &str = "Your name is too long. Please keep it under 100 characters.";
 const NO_EMAIL: &str = "Please fill in a valid e-mail address.";
 const NO_MESSAGE: &str = "Please write a message.";
-const TOO_LONG: &str = "Your message is too long. Please keep it under 4,000 characters.";
+const MESSAGE_TOO_LONG: &str = "Your message is too long. Please keep it under 4,000 characters.";
 
 /// The title of the page with the form, and its heading.
 const FORM_TITLE: &str = "Send a message";
@@ -65,7 +66,7 @@ pub async fn refused(
     // What was typed is personal.
     let mut answer = ResponseBuilder::new().set_header("Cache-Control", "no-store");
     let (status, say, wrong) = match refusal {
-        Refusal::TooLarge => (413, vec![TOO_LONG], vec![Field::Message]),
+        Refusal::TooLarge => (413, vec![MESSAGE_TOO_LONG], vec![Field::Message]),
         Refusal::FromElsewhere => (403, vec![NOT_SENT], vec![]),
         Refusal::Fields(wrong) => {
             let say = wrong.iter().map(|field| complaint(*field, typed));
@@ -93,10 +94,11 @@ pub async fn refused(
 /// What to say about a field that does not hold what it should.
 fn complaint(field: Field, typed: &MessageRequest) -> &'static str {
     match field {
-        Field::Name => NO_NAME,
+        Field::Name if typed.name.trim().is_empty() => NO_NAME,
+        Field::Name => NAME_TOO_LONG,
         Field::Email => NO_EMAIL,
         Field::Message if typed.message.trim().is_empty() => NO_MESSAGE,
-        Field::Message => TOO_LONG,
+        Field::Message => MESSAGE_TOO_LONG,
     }
 }
 
@@ -192,7 +194,14 @@ mod tests {
     fn the_element_says_the_same_sentences() {
         let script = include_str!("assets/form.js");
         for sentence in [
-            SENT, NOT_SENT, ENOUGH, NO_NAME, NO_EMAIL, NO_MESSAGE, TOO_LONG,
+            SENT,
+            NOT_SENT,
+            ENOUGH,
+            NO_NAME,
+            NAME_TOO_LONG,
+            NO_EMAIL,
+            NO_MESSAGE,
+            MESSAGE_TOO_LONG,
         ] {
             assert!(
                 script.contains(&format!("'{sentence}'")),

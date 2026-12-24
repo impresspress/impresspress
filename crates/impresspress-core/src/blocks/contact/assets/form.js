@@ -60,7 +60,8 @@
 
   // What to say about a field the server refused.
   const complaint = {
-    name: () => 'Please fill in your name.',
+    name: (typed) =>
+      typed.trim() ? 'Your name is too long. Please keep it under 100 characters.' : 'Please fill in your name.',
     email: () => 'Please fill in a valid e-mail address.',
     message: (typed) => (typed.trim() ? TOO_LONG : 'Please write a message.'),
   };
@@ -144,14 +145,21 @@
           field.removeAttribute('aria-describedby');
         }
 
-        const { taken, say, wrong } = await post({
+        const typed = {
           name: fields.name.value,
           email: fields.email.value,
           message: fields.message.value,
           website: website.value,
-        });
+        };
+        const { taken, say, wrong } = await post(typed);
 
-        if (taken) form.reset();
+        if (taken) {
+          // What was typed since then was not sent, so it stays.
+          for (const [name, field] of Object.entries(fields)) {
+            if (field.value === typed[name]) field.value = '';
+          }
+          website.value = '';
+        }
         const draft = document.documentElement.hasAttribute('data-impresspress-draft');
         status.textContent = taken && draft ? `${say} ${SENT_ON_DRAFT}` : say;
         status.scrollIntoView({ block: 'nearest' });

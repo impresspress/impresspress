@@ -130,7 +130,8 @@ pub async fn read(msg: &Message, input: InputStream) -> Result<MessageRequest, R
         _ => String::new(),
     };
     Ok(MessageRequest {
-        name: text("name"),
+        // A name is one line: a tab or a line break pasted into it is a space.
+        name: text("name").replace(char::is_control, " "),
         email: text("email"),
         // One character for a line break, which a plain form sends as two;
         // and no U+0000, which PostgreSQL does not store.
@@ -162,10 +163,7 @@ impl MessageRequest {
         let name = self.name.trim();
         let message = self.message.trim();
         let mut wrong = Vec::new();
-        if name.is_empty()
-            || name.chars().count() > MAX_NAME_CHARS
-            || name.chars().any(char::is_control)
-        {
+        if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
             wrong.push(Field::Name);
         }
         if validate_email(&self.email).is_err() {

@@ -24,7 +24,9 @@ use crate::{
     blocks::{crud, rate_limit::UserRateLimiter},
     csrf::ORIGIN_BLOCKED_REASON,
     endpoint_match::{self, request_schema_of, response_schema_of, EndpointRoute},
-    http::{err_forbidden, err_payload_too_large, ok_json, redirect, ResponseBuilder},
+    http::{
+        err_forbidden, err_payload_too_large, is_media_type, ok_json, redirect, ResponseBuilder,
+    },
 };
 
 const FORM_JS: &str = include_str!("assets/form.js");
@@ -141,6 +143,16 @@ fn script() -> OutputStream {
         )
 }
 
+/// Whether a post is answered in JSON: its body is JSON, or its `Accept` asks
+/// for it. A browser's own form does neither, and only it is shown a page.
+fn wants_json(msg: &Message) -> bool {
+    is_media_type(msg.header("content-type"), "application/json")
+        || msg
+            .header("accept")
+            .to_ascii_lowercase()
+            .contains("application/json")
+}
+
 /// `POST /b/contact/api/messages`, from the element and from the plain form.
 /// The two are read and judged by the same functions; only the answer
 /// differs: JSON for a script, the next page for a browser's own form.
@@ -159,8 +171,7 @@ async fn post(
         Err(refusal) => (MessageRequest::default(), Err(refusal)),
     };
 
-    let accept = msg.header("accept").to_ascii_lowercase();
-    if !accept.contains("application/json") {
+    if !wants_json(msg) {
         return match taken {
             Ok(()) => redirect(303, "/b/contact/sent"),
             Err(refusal) => pages::refused(ctx, msg, &typed, refusal).await,

@@ -72,9 +72,6 @@ class StubElement {
   scrollIntoView() {
     this.scrolledTo += 1;
   }
-  reset() {
-    for (const it of this.descendants()) it.value = '';
-  }
 }
 
 class StubHTMLElement extends StubElement {
@@ -226,6 +223,7 @@ test('what a program put into the hidden field is posted with the rest', async (
   form.field('website').value = 'https://example.test';
   await form.send();
   assert.equal(posted.get('website'), 'https://example.test');
+  assert.deepEqual(form.typed(), ['', '', '', '']);
 });
 
 test('a second click while the first is on its way sends nothing', async () => {
@@ -252,6 +250,33 @@ test('a second click while the first is on its way sends nothing', async () => {
   form.send();
   assert.equal(waiting.length, 2);
   assert.equal(form.said(), '', 'the thanks for the last one are gone');
+});
+
+test('what is typed while a message is on its way stays', async () => {
+  const waiting = [];
+  const form = formOn(page((_url, init) => new Promise((answer) => waiting.push({ sent: init.body, answer }))));
+  for (const [name, more] of [
+    ['name', 'Ann Lee'],
+    ['email', 'ann.lee@example.test'],
+    ['message', 'Hello, and one more thing'],
+  ]) {
+    form.type(...HELLO);
+    const sending = form.send();
+    form.field(name).value = more;
+    const { sent, answer } = waiting.pop();
+    assert.deepEqual(['name', 'email', 'message'].map((it) => sent.get(it)), HELLO);
+    answer(new Response(null, { status: 201 }));
+    await sending;
+    assert.equal(form.said(), SENT);
+    const left = Object.fromEntries(['name', 'email', 'message'].map((it) => [it, form.field(it).value]));
+    assert.deepEqual(left, { name: '', email: '', message: '', [name]: more });
+  }
+
+  // It goes out as a message of its own.
+  form.field('name').value = 'Ann';
+  form.field('email').value = 'ann@example.test';
+  form.send();
+  assert.equal(waiting.pop().sent.get('message'), 'Hello, and one more thing');
 });
 
 test('only a draft says where the message is', async () => {
@@ -291,6 +316,11 @@ test('only a draft says where the message is', async () => {
 test('a field that was refused is named and marked, and the text stays', async () => {
   for (const [typed, fields, said] of [
     [['', 'ann@example.test', 'Hello'], ['name'], 'Please fill in your name.'],
+    [
+      ['n'.repeat(101), 'ann@example.test', 'Hello'],
+      ['name'],
+      'Your name is too long. Please keep it under 100 characters.',
+    ],
     [['Ann', 'a@', 'Hello'], ['email'], 'Please fill in a valid e-mail address.'],
     [['Ann', 'ann@example.test', ' \n '], ['message'], 'Please write a message.'],
     [['Ann', 'ann@example.test', 'm'.repeat(4001)], ['message'], TOO_LONG],
