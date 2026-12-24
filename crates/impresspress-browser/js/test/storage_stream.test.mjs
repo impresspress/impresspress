@@ -4,20 +4,8 @@
 // The chunked OPFS read/write bridge behind `storage.rs`'s `get_streaming` and
 // `put_streaming`. Neither can be exercised from Rust — the bridge functions
 // are wasm-bindgen extern imports and `wasm-pack test --node` has no OPFS — so
-// the File System Access surface bridge.js actually uses is faked here and the
-// real bridge functions are driven against it.
-//
-// What the fake has to be right about is small: directory/file handles that
-// create on demand, `entries()` for the listing walk, `createWritable()`
-// accepting repeated `write()` calls, and `getFile()` answering a `Blob`-shaped
-// object with `size`, `text()` and `stream()`. Node's own `Blob` supplies the
-// last three, so the round trip below reads the same bytes back through a real
-// `ReadableStream`.
-//
-// It also has to be able to FAIL where OPFS fails: `close()` is what commits
-// the swap file, so it is where a quota error surfaces, and the two-file
-// commit (object + metadata sidecar) has no transaction behind it. Both are
-// injectable below.
+// the real bridge functions are driven against the files in memory of
+// `memory_opfs.mjs`, which can also be made to fail where OPFS fails.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -33,128 +21,9 @@ import {
     readerNextChunk,
     readerCancel,
 } from '../bridge.js';
+import { abortedFiles, failCloseOn, goneOnRead, installMemoryOpfs } from './memory_opfs.mjs';
 
-// ─── An in-memory stand-in for OPFS ──────────────────────────────────────────
-
-/** File names whose `close()` rejects, as a quota failure would. */
-let failCloseOn = new Set();
-/** Names whose writable was aborted, in order. */
-let abortedFiles = [];
-
-function makeDir() {
-    const dirs = new Map();
-    const files = new Map();
-    const handle = {
-        kind: 'directory',
-        async getDirectoryHandle(name, opts = {}) {
-            if (!dirs.has(name)) {
-                if (!opts.create) {
-                    throw notFound(name);
-                }
-                dirs.set(name, makeDir());
-            }
-            return dirs.get(name);
-        },
-        async getFileHandle(name, opts = {}) {
-            if (!files.has(name)) {
-                if (!opts.create) {
-                    throw notFound(name);
-                }
-                files.set(name, makeFile(name));
-            }
-            return files.get(name);
-        },
-        async removeEntry(name) {
-            if (!files.delete(name) && !dirs.delete(name)) {
-                throw notFound(name);
-            }
-        },
-        async *entries() {
-            for (const [name, entry] of dirs) yield [name, entry];
-            for (const [name, entry] of files) yield [name, entry];
-        },
-    };
-    return handle;
-}
-
-/** File names whose `getFile()` rejects as if the file had just been removed. */
-let goneOnRead = new Set();
-
-function makeFile(name) {
-    let bytes = new Uint8Array(0);
-    return {
-        kind: 'file',
-        async getFile() {
-            if (goneOnRead.has(name)) {
-                throw notFound(name);
-            }
-            // A `Blob` gives `size`, `text()` and a real `stream()`, which is
-            // what the bridge reads.
-            return new Blob([bytes]);
-        },
-        async createWritable() {
-            const parts = [];
-            let closed = false;
-            return {
-                async write(chunk) {
-                    if (closed) throw new Error('write after close');
-                    parts.push(
-                        typeof chunk === 'string'
-                            ? new TextEncoder().encode(chunk)
-                            : new Uint8Array(chunk),
-                    );
-                },
-                async close() {
-                    // OPFS commits the swap file here, so this is where a
-                    // quota failure lands — and the swap file's contents are
-                    // NOT applied when it does.
-                    if (failCloseOn.has(name)) {
-                        closed = true;
-                        throw quotaExceeded(name);
-                    }
-                    closed = true;
-                    const total = parts.reduce((n, p) => n + p.byteLength, 0);
-                    const out = new Uint8Array(total);
-                    let at = 0;
-                    for (const p of parts) {
-                        out.set(p, at);
-                        at += p.byteLength;
-                    }
-                    bytes = out;
-                },
-                async abort() {
-                    closed = true;
-                    abortedFiles.push(name);
-                },
-            };
-        },
-    };
-}
-
-function notFound(name) {
-    const err = new Error(`no such entry: ${name}`);
-    err.name = 'NotFoundError';
-    return err;
-}
-
-function quotaExceeded(name) {
-    const err = new Error(`quota exceeded writing ${name}`);
-    err.name = 'QuotaExceededError';
-    return err;
-}
-
-beforeEach(() => {
-    failCloseOn = new Set();
-    goneOnRead = new Set();
-    abortedFiles = [];
-    const root = makeDir();
-    // Node defines `navigator` as a getter-only global, so it is redefined
-    // rather than assigned.
-    Object.defineProperty(globalThis, 'navigator', {
-        configurable: true,
-        value: { storage: { getDirectory: async () => root } },
-    });
-});
+beforeEach(installMemoryOpfs);
 
 async function drain(streamId) {
     const chunks = [];
@@ -255,14 +124,14 @@ test('a close that fails aborts the writable and leaves a new key unwritten', as
         name: 'QuotaExceededError',
     });
 
-    // The lock is the point: `close()` is the one step that can fail while the
-    // exclusive writable is still open, so dropping the bookkeeping entry
-    // before it resolves left the caller's abort with nothing to find and the
-    // file locked for the life of the Service Worker.
+    // `close()` is the one step that can fail while the writer is still open,
+    // so dropping the bookkeeping entry before it resolves left the caller's
+    // abort with nothing to find and the writer open for the life of the
+    // Service Worker.
     assert.deepEqual(
         abortedFiles,
         ['quota.bin'],
-        'the writable was never aborted, so its exclusive lock is still held',
+        'the writer was never aborted, so it is still open',
     );
     assert.deepEqual(await listKeys('docs'), []);
     await assert.rejects(() => storageGet('docs', 'quota.bin'), { name: 'NotFoundError' });
@@ -392,6 +261,11 @@ test('a listing reports each object size, for the requested page', async () => {
         await storageList('blobs', '', 1, 1),
         { keys: ['b/two'], sizes: [12], total: 3 },
         'a page carries the sizes of its own keys',
+    );
+    assert.deepEqual(
+        await storageList('blobs', 'b/', 0, 0),
+        { keys: ['b/two'], sizes: [12], total: 1 },
+        'a prefix is matched against the whole key',
     );
 });
 
