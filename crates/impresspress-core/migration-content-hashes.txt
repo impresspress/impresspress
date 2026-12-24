@@ -2,13 +2,15 @@
 # `<block directory>/<basename> <dialect> <migration_helper::content_hash>`.
 #
 # A database records the content hash of each file it applies, and refuses a
-# build that ships the same file with another hash. So a line here never
-# changes: a change to a shipped migration goes in a NEW file, which adds its
-# lines. (The release that introduced the ledger edited auth 016 and admin
-# 009 before any database had recorded a hash; the texts they replaced are
-# pinned by the history table, `src/migration_history/`.) `migration_helper`'s
-# `shipped_migration_content_hashes_match_the_manifest` compares this file
-# with the files on disk and prints the lines that differ.
+# build that ships the same file with another hash. So a change to a shipped
+# migration goes in a NEW file, which adds its lines. A line here changes only
+# when a supported database cannot run the file as it is, only for a text with
+# the same effect, and only with the old hash in `migration_helper`'s
+# `earlier_texts`. (The release that introduced the ledger edited auth 016 and
+# admin 009 before any database had recorded a hash; the texts they replaced
+# are pinned by the history table, `src/migration_history/`.)
+# `migration_helper`'s `shipped_migration_content_hashes_match_the_manifest`
+# compares this file with the files on disk and prints the lines that differ.
 admin/001_admin_schema postgres aaaf28d7d6d0ad5e5db09c08246b7c44ac3493790fc9de7fd935d1a8dc9cf052
 admin/001_admin_schema sqlite aaaf28d7d6d0ad5e5db09c08246b7c44ac3493790fc9de7fd935d1a8dc9cf052
 admin/002_variables_block_column postgres 4ec23c7af68cf0ab002c7afc5475b37ff4adc00d01a2f8a0b62a554ad2074bb4
@@ -58,7 +60,7 @@ auth/013_email_proof sqlite 5425665c81fa4ff3042967336bbedbd91436eb65fd9a177e27a8
 auth/014_clear_provider_access_tokens postgres affdcf2554dce7a5271c884ffae515831f876e2f58e643f0b8b137796ea9e28d
 auth/014_clear_provider_access_tokens sqlite affdcf2554dce7a5271c884ffae515831f876e2f58e643f0b8b137796ea9e28d
 auth/015_api_key_expiry_canonical postgres 5c48c6ed5d9d302779dad06c65ff299a38d4328833c1ce7bfc13d7efd94b6766
-auth/015_api_key_expiry_canonical sqlite 6a15175386166c465e4060541c6e8203dcfabed4dc53a0edcacae54f86905764
+auth/015_api_key_expiry_canonical sqlite 7f7496f6e3a37dba8c10df7d7ca9917722c2fd87436c766ae5871e15599830be
 auth/016_roles_are_grants postgres a53470c2a3f6c7384c15ee6b53631498e47ba16b6cbf5d6a354998fd2b12bce0
 auth/016_roles_are_grants sqlite 65ac8d871c49ce139204a702554a6c5d9e2a4486a2b9d85399da7176803cb01f
 auth/017_reset_token_columns postgres 1a6758f43e0fa664e79150e8ce7dfcbd259e3e28ea8bed99f1d9eaf7f65d0f47
@@ -90,7 +92,7 @@ files/004_object_claim_id sqlite 05653090fcb5ac488a4cf3fcbb33216b8faa6d078b00cb5
 files/005_object_blob_key postgres 80a99b5f3a52259f946782e9aa232837a51f354eca53e3b604133e9e9b225c58
 files/005_object_blob_key sqlite 1c03ab04823f70ee6502bafa291b95f0fa02b04488fa7947df4abab92977800c
 files/006_share_object_id postgres 03fbc827cc3fa70a8b60bae03b5d41e1949a9b8f16d8425e4c21fa08071678c8
-files/006_share_object_id sqlite 76be97fdcf032dd218e1b6d4faf665141b3a4bf86c1b2c16dae6d55fdb0bd0ee
+files/006_share_object_id sqlite 48de0da94d6a1b7800cdd509e8a2344cfd93226f5a132f4cc872645119073fc3
 legalpages/001_legalpages_schema postgres 1c9205269c38e71666f823af35b9d4456eada1ce59f157c3be3f2ef199d8766d
 legalpages/001_legalpages_schema sqlite 1c9205269c38e71666f823af35b9d4456eada1ce59f157c3be3f2ef199d8766d
 legalpages/002_legalpages_version_numbers postgres 732ea2e7da17088903651e72eaa89aba9af76693f2846486782260120d2913f7

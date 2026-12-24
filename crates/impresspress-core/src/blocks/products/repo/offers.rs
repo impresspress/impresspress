@@ -180,8 +180,7 @@ pub(crate) fn validate_imported_variables<'a>(
 
 /// The ids of every offer of the products in `product_ids` that is not
 /// archived — what a data-snapshot import reads to find the offers a product
-/// it carries no longer has. The caller bounds `product_ids` to what one
-/// statement may bind.
+/// it carries no longer has.
 #[cfg(feature = "site-runtime")]
 pub(crate) async fn unarchived_offer_ids(
     ctx: &dyn Context,
@@ -210,8 +209,7 @@ pub(crate) async fn unarchived_offer_ids(
 /// The batch write that archives the offers in `offer_ids` inside a
 /// data-snapshot import's one batch: the columns [`archive`] writes, on every
 /// listed offer that is not archived already (so a row archived since it was
-/// read keeps its own stamp). The caller bounds `offer_ids` to what one
-/// statement may bind.
+/// read keeps its own stamp).
 ///
 /// Only the local half of the products block's archive. Its Stripe half
 /// (`stripe::archive_offer_catalog`: retire the offer's active Payment Links,

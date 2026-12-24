@@ -1310,8 +1310,10 @@ mod tests {
         };
         let db: std::sync::Arc<dyn wafer_core::interfaces::database::service::DatabaseService> =
             std::sync::Arc::new(
-                wafer_block_sqlite::service::SQLiteDatabaseService::open_in_memory()
-                    .expect("open in-memory sqlite"),
+                wafer_block_sqlite::service::SQLiteDatabaseService::open_in_memory_with_limits(
+                    wafer_block_sqlite::service::StatementLimits::D1,
+                )
+                .expect("open in-memory sqlite"),
             );
         let at = |name: &str| {
             SQLITE_MIGRATIONS

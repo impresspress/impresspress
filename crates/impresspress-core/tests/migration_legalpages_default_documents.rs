@@ -11,6 +11,7 @@
 use std::sync::{Arc, Mutex};
 
 use impresspress_core::test_support::legalpages_default_documents;
+use wafer_block_sqlite::service::{SQLiteDatabaseService, StatementLimits};
 use wafer_core::interfaces::database::service::DatabaseService;
 use wafer_sql_utils::Backend;
 
@@ -19,10 +20,12 @@ async fn legalpages_004_removes_the_published_placeholders_and_nothing_else() {
     let dirs = Mutex::new(Vec::new());
     let new_db = || {
         let dir = tempfile::tempdir().expect("tempdir");
-        // File-backed, as native opens one.
+        // File-backed, as native opens one, and held to D1's limits on a
+        // statement.
         let db: Arc<dyn DatabaseService> = Arc::new(
-            wafer_block_sqlite::service::SQLiteDatabaseService::open(
+            SQLiteDatabaseService::open_with_limits(
                 dir.path().join("db.sqlite3").to_str().expect("utf-8 path"),
+                StatementLimits::D1,
             )
             .expect("open sqlite"),
         );

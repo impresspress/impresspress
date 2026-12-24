@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! cargo run -p impresspress-core --example migration-history -- \
-//!     --repo <path> --until <main commit> --write
+//!     --repo <path> --until <main commit> [--base origin/main] --write
 //! cargo run -p impresspress-core --example migration-history -- \
 //!     --repo <path> [--base origin/main] --check
 //! ```
@@ -18,19 +18,22 @@
 //!
 //! Each state gets a verdict by one mechanical rule: today's file F is
 //! applied in a state S when S has a file of F's basename whose
-//! `content_hash` equals F's, or whose exact text `migration-history.toml`
-//! lists under `converges`; the applied files must be a non-empty prefix of
-//! today's list. The generator **refuses to guess**: a state before its
-//! block's horizon is unsupported by the horizon's reason; any other state
-//! that breaks the rule (applied files that are not a prefix, a pending file
-//! the state ran under another text that is not `rerun_safe`, a basename
-//! today's list lacks that is not `superseded_basename`, nothing applied) is
-//! an error unless the config lists it `unsupported`. Every config entry must
-//! be used, so no judgment goes stale.
+//! `content_hash` equals F's or that of an earlier text of F
+//! (`migration_helper::earlier_texts`), or whose exact text
+//! `migration-history.toml` lists under `converges`; the applied files must be
+//! a non-empty prefix of today's list. The generator **refuses to guess**: a
+//! state before its block's horizon is unsupported by the horizon's reason;
+//! any other state that breaks the rule (applied files that are not a prefix,
+//! a pending file the state ran under another text that is not `rerun_safe`, a
+//! basename today's list lacks that is not `superseded_basename`, nothing
+//! applied) is an error unless the config lists it `unsupported`. Every config
+//! entry must be used, so no judgment goes stale.
 //!
 //! Every historical file text that differs from the live file is written,
 //! byte-exact, to `src/blocks/<block>/migrations/history/<basename>.<sha8>.<dialect>.sql`,
-//! so `migration_history_tests` can rebuild each state.
+//! so `migration_history_tests` can rebuild each state. So is every earlier
+//! text a ledger may record: the newest one on `--base` with its
+//! `content_hash`.
 //!
 //! `--check` regenerates in memory and fails on any difference. Until main
 //! carries the table (the ledger's own PR), it also fails unless no commit
@@ -50,7 +53,11 @@ use std::{
 };
 
 use impresspress_core::{
-    migration_helper::{content_hash, migration_set_hash},
+    migration_helper::{
+        backend_name, content_hash,
+        earlier_texts::{EarlierText, EARLIER_TEXTS},
+        migration_set_hash,
+    },
     util::sha256_hex,
 };
 
@@ -239,6 +246,43 @@ fn states(repo: &Path, until: &str, block: &str, dialect: &str) -> Result<Vec<St
     Ok(out)
 }
 
+/// The earlier texts a ledger may record for the files of the block in the
+/// directory `block`, in `dialect`.
+fn earlier_texts<'a>(
+    block: &'a str,
+    dialect: &'a str,
+) -> impl Iterator<Item = &'static EarlierText> + 'a {
+    EARLIER_TEXTS.iter().filter(move |earlier| {
+        earlier.block.rsplit('/').next() == Some(block) && backend_name(earlier.dialect) == dialect
+    })
+}
+
+/// The whole text of `earlier`, a file of the block in the directory `block`,
+/// from the newest commit of `base` that ships it.
+fn shipped_on(
+    repo: &Path,
+    base: &str,
+    block: &str,
+    earlier: &EarlierText,
+) -> Result<String, String> {
+    let path = format!(
+        "{CRATE_DIR}/src/blocks/{block}/migrations/{}.{}.sql",
+        earlier.file,
+        backend_name(earlier.dialect)
+    );
+    let log = git_text(repo, &["log", "--format=%H", base, "--", &path])?;
+    for commit in log.lines() {
+        let text = git_text(repo, &["show", &format!("{commit}:{path}")])?;
+        if content_hash(&text) == earlier.content_sha256 {
+            return Ok(text);
+        }
+    }
+    Err(format!(
+        "{path}: no commit of {base} ships it with content hash {}",
+        earlier.content_sha256
+    ))
+}
+
 /// The live files of `block` in `dialect`, in list order, from the work tree.
 fn live_files(
     crate_dir: &Path,
@@ -374,7 +418,11 @@ fn applied_prefix(
                 .iter()
                 .find(|(n, _)| n == name)
                 .is_some_and(|(_, old)| {
-                    if content_hash(old) == content_hash(text) {
+                    let ran = content_hash(old);
+                    if ran == content_hash(text)
+                        || earlier_texts(block, dialect)
+                            .any(|earlier| earlier.file == name && earlier.content_sha256 == ran)
+                    {
                         return true;
                     }
                     let key = format!("{block}/{name}@{}", sha8(old));
@@ -544,12 +592,22 @@ fn render_mod(blocks: &[String], until: &str) -> String {
     out
 }
 
+/// Where the text of a file that is not the live one is kept, relative to the
+/// crate.
+fn fixture_path(block: &str, basename: &str, dialect: &str, text: &str) -> PathBuf {
+    PathBuf::from(format!(
+        "src/blocks/{block}/migrations/history/{basename}.{}.{dialect}.sql",
+        sha8(text)
+    ))
+}
+
 /// Every file `migration_history` should hold: the generated modules and the
 /// fixtures, by path relative to the crate.
 fn generate(
     repo: &Path,
     crate_dir: &Path,
     until: &str,
+    base: &str,
 ) -> Result<BTreeMap<PathBuf, String>, String> {
     let config_path = crate_dir.join("migration-history.toml");
     let config: Config = toml::from_str(
@@ -592,15 +650,13 @@ fn generate(
                 for (name, text) in &state.files {
                     let is_live = live.iter().any(|(n, t)| n == name && t == text);
                     if !is_live {
-                        files.insert(
-                            PathBuf::from(format!(
-                                "src/blocks/{block}/migrations/history/{name}.{}.{dialect}.sql",
-                                sha8(text)
-                            )),
-                            text.clone(),
-                        );
+                        files.insert(fixture_path(block, name, dialect, text), text.clone());
                     }
                 }
+            }
+            for earlier in earlier_texts(block, dialect) {
+                let text = shipped_on(repo, base, block, earlier)?;
+                files.insert(fixture_path(block, earlier.file, dialect, &text), text);
             }
             per_dialect.push((dialect, states, verdicts));
         }
@@ -678,7 +734,7 @@ fn run() -> Result<(), String> {
         )?
         .trim()
         .to_string();
-        let files = generate(&repo, &crate_dir, &until)?;
+        let files = generate(&repo, &crate_dir, &until, &args.base)?;
         for stale in existing(&crate_dir, &blocks)? {
             if !files.contains_key(&stale) {
                 std::fs::remove_file(crate_dir.join(&stale)).map_err(|e| e.to_string())?;
@@ -730,7 +786,7 @@ fn run() -> Result<(), String> {
              --until {merge_base}:\n{moved}"
         ));
     }
-    let files = generate(&repo, &crate_dir, &until)?;
+    let files = generate(&repo, &crate_dir, &until, &merge_base)?;
     let mut problems = Vec::new();
     for (path, text) in &files {
         match std::fs::read_to_string(crate_dir.join(path)) {

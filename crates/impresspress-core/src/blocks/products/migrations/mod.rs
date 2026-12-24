@@ -178,7 +178,7 @@ mod strict_upgrade_tests {
     use std::{collections::HashMap, sync::Arc};
 
     use serde_json::json;
-    use wafer_block_sqlite::service::SQLiteDatabaseService;
+    use wafer_block_sqlite::service::{SQLiteDatabaseService, StatementLimits};
     use wafer_core::interfaces::database::service::DatabaseService;
 
     use super::{
@@ -263,8 +263,9 @@ mod strict_upgrade_tests {
 
     #[tokio::test]
     async fn strict_stripe_event_write_succeeds_after_004_alter_on_preexisting_table() {
-        let db: Arc<dyn DatabaseService> =
-            Arc::new(SQLiteDatabaseService::open_in_memory().unwrap());
+        let db: Arc<dyn DatabaseService> = Arc::new(
+            SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1).unwrap(),
+        );
 
         // 1. Pre-upgrade schema (001-003), stripe_events WITHOUT updated_at.
         migrate_until(&db, at("004_strict_schema_columns")).await;
@@ -311,8 +312,9 @@ mod strict_upgrade_tests {
 
     #[tokio::test]
     async fn commerce_v2_creates_owned_tables_templates_and_strict_offer_shape() {
-        let db: Arc<dyn DatabaseService> =
-            Arc::new(SQLiteDatabaseService::open_in_memory().unwrap());
+        let db: Arc<dyn DatabaseService> = Arc::new(
+            SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1).unwrap(),
+        );
         migrate_until(&db, SQLITE_MIGRATIONS.len()).await;
 
         for table in [
@@ -379,8 +381,9 @@ mod strict_upgrade_tests {
     /// repair, then the migration.
     #[tokio::test]
     async fn blank_deleted_at_is_normalized_to_null_by_020() {
-        let db: Arc<dyn DatabaseService> =
-            Arc::new(SQLiteDatabaseService::open_in_memory().unwrap());
+        let db: Arc<dyn DatabaseService> = Arc::new(
+            SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1).unwrap(),
+        );
 
         migrate_until(&db, at(NORMALIZE_BLANK)).await;
 
@@ -492,8 +495,9 @@ mod strict_upgrade_tests {
     /// repaired in the same pass — the guard is targeted, not a blanket skip.
     #[tokio::test]
     async fn slug_collision_cannot_fail_020() {
-        let db: Arc<dyn DatabaseService> =
-            Arc::new(SQLiteDatabaseService::open_in_memory().unwrap());
+        let db: Arc<dyn DatabaseService> = Arc::new(
+            SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1).unwrap(),
+        );
         migrate_until(&db, at(NORMALIZE_BLANK)).await;
 
         // (id, slug, deleted_at). `owner_kind`/`owner_id` take their column
@@ -629,8 +633,9 @@ mod strict_upgrade_tests {
 
     #[tokio::test]
     async fn a_stored_cancelled_subscription_is_rewritten_to_canceled_by_022() {
-        let db: Arc<dyn DatabaseService> =
-            Arc::new(SQLiteDatabaseService::open_in_memory().unwrap());
+        let db: Arc<dyn DatabaseService> = Arc::new(
+            SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1).unwrap(),
+        );
         migrate_until(&db, at(CANONICAL_STATUS)).await;
 
         for (id, status) in [
@@ -717,8 +722,9 @@ mod strict_upgrade_tests {
 
     #[tokio::test]
     async fn stored_product_and_order_currencies_are_upper_cased_by_023() {
-        let db: Arc<dyn DatabaseService> =
-            Arc::new(SQLiteDatabaseService::open_in_memory().unwrap());
+        let db: Arc<dyn DatabaseService> = Arc::new(
+            SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1).unwrap(),
+        );
         migrate_until(&db, at(CANONICAL_CURRENCY)).await;
 
         let seeded = [

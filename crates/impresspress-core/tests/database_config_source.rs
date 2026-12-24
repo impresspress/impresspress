@@ -172,11 +172,7 @@ fn counted(inner: Arc<dyn DatabaseService>) -> (Arc<Counting>, Arc<dyn DatabaseS
 /// fails the variables table as D1 would — behind a [`Counting`] decorator,
 /// which counts a failed list too.
 async fn shaped() -> (Arc<Counting>, Arc<D1Shaped>, Arc<dyn DatabaseService>) {
-    let shaped = Arc::new(D1Shaped::new(
-        wafer_block_sqlite::service::SQLiteDatabaseService::open_in_memory()
-            .expect("open in-memory sqlite"),
-        Arc::new(Ledger::default()),
-    ));
+    let shaped = Arc::new(D1Shaped::open_in_memory(Arc::new(Ledger::default())));
     let (counting, db) = counted(shaped.clone());
     migrate(&db).await;
     (counting, shaped, db)
@@ -1259,11 +1255,8 @@ async fn retry_now_reads_a_remembered_failure_again() {
 #[tokio::test]
 async fn check_backend_passes_an_absent_table_and_reports_a_failed_read() {
     let _generation = GENERATION.lock().await;
-    let fresh: Arc<dyn DatabaseService> = Arc::new(D1Shaped::new(
-        wafer_block_sqlite::service::SQLiteDatabaseService::open_in_memory()
-            .expect("open in-memory sqlite"),
-        Arc::new(Ledger::default()),
-    ));
+    let fresh: Arc<dyn DatabaseService> =
+        Arc::new(D1Shaped::open_in_memory(Arc::new(Ledger::default())));
     let snapshot = Clock::default().snapshot(RetryMode::Rebuild);
     snapshot
         .check_backend(&fresh)

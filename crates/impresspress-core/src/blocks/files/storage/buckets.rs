@@ -184,9 +184,12 @@ mod integration_tests {
         },
         *,
     };
-    use crate::test_support::{
-        admin_msg, auth_msg, output_http_status, output_is_error, output_json, FailingDbOpContext,
-        TestContext,
+    use crate::{
+        blocks::files::FilesBlock,
+        test_support::{
+            admin_msg, auth_msg, output_http_status, output_is_error, output_json,
+            FailingDbOpContext, TestContext,
+        },
     };
 
     fn bucket_names(v: &serde_json::Value) -> Vec<String> {
@@ -570,5 +573,43 @@ mod integration_tests {
             };
             assert_eq!(left, expected);
         }
+    }
+
+    /// However many of its files are shared, deleting a bucket removes the
+    /// link of every one of them, and no other. Asked for through the router
+    /// and the block.
+    #[tokio::test]
+    async fn deleting_a_bucket_of_150_shared_files_deletes_every_link() {
+        let mut ctx = ctx_with_storage().await;
+        ctx.register_block(
+            FilesBlock::BLOCK_NAME,
+            std::sync::Arc::new(FilesBlock::new()),
+        );
+        seed_bucket(&ctx, "assets", "alice").await;
+        let files = (0..150).map(|n| ("assets", format!("file-{n}")));
+        for (bucket, id) in files.chain([("other", "elsewhere".to_string())]) {
+            let object = crate::util::json_map(serde_json::json!({
+                "id": id, "bucket": bucket, "key": id, "size": 7,
+                "uploaded_by": "alice", "status": "complete",
+            }));
+            repo::objects::seed(&ctx, object)
+                .await
+                .expect("seed object");
+            let share = crate::util::json_map(serde_json::json!({
+                "token": id, "object_id": id, "bucket": bucket, "key": id,
+                "created_by": "alice",
+            }));
+            repo::shares::seed(&ctx, share).await.expect("seed share");
+        }
+
+        let msg = auth_msg("delete", "/b/storage/api/buckets/assets", "alice");
+        let out = ctx.dispatch_resolved(msg).await;
+
+        assert_eq!(output_json(out).await["deleted"], serde_json::json!(true));
+        let left = repo::shares::list_recent(&ctx, 10, 0)
+            .await
+            .expect("shares");
+        assert_eq!(left.total, 1);
+        assert_eq!(left.rows[0].object_id, "elsewhere");
     }
 }

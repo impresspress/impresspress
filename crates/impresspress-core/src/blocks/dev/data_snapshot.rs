@@ -134,12 +134,6 @@ pub struct DataSnapshot {
 /// identifies it, and two instances never mint the same one.
 pub const BY_ID: &[&str] = &["id"];
 
-/// Ids bound to one statement of an import — a `DeleteWhere` that clears a
-/// [`Mode::OwnedSet`] table, a read of a carried product's offers, an update
-/// that archives offers: under D1's cap of 100 bound parameters per
-/// statement, with room for the statement's other filters.
-const IDS_PER_STATEMENT: usize = 50;
-
 /// How an import applies one allowlisted table's rows ([`import_writes`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -1041,19 +1035,17 @@ pub async fn import_writes(
             .into_iter()
             .chain(owned_by(snapshot.tables.get(table), owner_column))
             .collect();
-        let owners: Vec<String> = owners.into_iter().collect();
-        // One statement per chunk rather than per owner, and chunked because
-        // D1 binds at most 100 parameters to one statement.
-        for chunk in owners.chunks(IDS_PER_STATEMENT) {
-            writes.push(BatchWrite::DeleteWhere {
-                collection: table.to_string(),
-                filters: crate::util::to_wire_filters(&[Filter {
-                    field: owner_column.to_string(),
-                    operator: FilterOp::In,
-                    value: Value::from(chunk.to_vec()),
-                }]),
-            });
+        if owners.is_empty() {
+            continue;
         }
+        writes.push(BatchWrite::DeleteWhere {
+            collection: table.to_string(),
+            filters: crate::util::to_wire_filters(&[Filter {
+                field: owner_column.to_string(),
+                operator: FilterOp::In,
+                value: Value::from_iter(owners),
+            }]),
+        });
     }
     writes.extend(archive_dropped_offers(ctx, snapshot).await?);
     for (table, rows) in &snapshot.tables {
@@ -1097,9 +1089,9 @@ pub async fn import(ctx: &dyn Context, snapshot: &DataSnapshot) -> Result<(), Wa
     db::batch(ctx, writes).await.map(drop)
 }
 
-/// The writes that archive every offer the destination holds for a product
+/// The write that archives every offer the destination holds for a product
 /// `snapshot` carries (a row of the products table) but that `snapshot` does
-/// not carry, and is not archived already.
+/// not carry, and is not archived already. `None` when there is no such offer.
 ///
 /// A product's offers are its set, as an offer's variables are the offer's,
 /// so a re-import of a later export converges on the source's offers. But
@@ -1121,7 +1113,7 @@ pub async fn import(ctx: &dyn Context, snapshot: &DataSnapshot) -> Result<(), Wa
 async fn archive_dropped_offers(
     ctx: &dyn Context,
     snapshot: &DataSnapshot,
-) -> Result<Vec<BatchWrite>, WaferError> {
+) -> Result<Option<BatchWrite>, WaferError> {
     let ids = |table: &str| -> BTreeSet<String> {
         snapshot
             .tables
@@ -1134,20 +1126,13 @@ async fn archive_dropped_offers(
             .collect()
     };
     let products: Vec<String> = ids(PRODUCTS_COLLECTION).into_iter().collect();
-    let carried_offers = ids(OFFERS_TABLE);
-    let mut dropped = Vec::new();
-    for chunk in products.chunks(IDS_PER_STATEMENT) {
-        dropped.extend(
-            unarchived_offer_ids(ctx, chunk)
-                .await?
-                .into_iter()
-                .filter(|id| !carried_offers.contains(id)),
-        );
+    if products.is_empty() {
+        return Ok(None);
     }
-    Ok(dropped
-        .chunks(IDS_PER_STATEMENT)
-        .map(archive_offers_write)
-        .collect())
+    let carried_offers = ids(OFFERS_TABLE);
+    let mut dropped = unarchived_offer_ids(ctx, &products).await?;
+    dropped.retain(|id| !carried_offers.contains(id));
+    Ok((!dropped.is_empty()).then(|| archive_offers_write(&dropped)))
 }
 
 /// A snapshot's grant rows with every repeat of a `(user_id, role)` pair
