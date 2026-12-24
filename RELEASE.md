@@ -197,9 +197,10 @@ is refused without the database until its window ends (each Worker isolate asks
 it once), and `Retry-After` is the time that is left. On D1 a count is one row
 written, and three the first time; it was two and four.
 
-On every site the first counted request of an hour removes the counters that are
-older than a day. The tickets' retention pass, which older entries name for
-this, does not do it any more.
+There the first counted request of an hour removes the counters that are older
+than a day, on every site. The tickets' retention pass, which older entries name
+for this, does not do it any more. The update itself starts all counters anew,
+once.
 
 **Who has to act.**
 

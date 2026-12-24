@@ -50,6 +50,7 @@ pub mod legalpages_default_documents;
 pub mod migration_history;
 #[cfg(test)]
 mod parity_tests;
+pub mod rate_limits_anew;
 pub mod source_scan;
 pub mod stamped_columns;
 

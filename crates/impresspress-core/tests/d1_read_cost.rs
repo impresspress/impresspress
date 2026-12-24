@@ -980,8 +980,6 @@ impl Classifier {
         let is_read = upper.starts_with("SELECT") || upper.starts_with("WITH");
         if !is_read {
             let table = table_after(sql, &["INTO", "UPDATE", "FROM", "TABLE", "ON"])
-                // A `DROP INDEX` names no table.
-                .or_else(|| table_after(sql, &["INDEX"]))
                 .unwrap_or_else(|| "?".to_string());
             return verbatim(table, Class::Write, 0);
         }
@@ -1695,8 +1693,7 @@ const HEADER: &str = "\
 #               looks for.
 #   ID-PROBE    the executor's id-kind probe before a table's first create
 #               (sqlite_master and pragmas), under the table it probes.
-#   WRITE       any write, DDL included; a DROP INDEX under its index, because it
-#               names no table.
+#   WRITE       any write, DDL included.
 #   READ        a read whose plan could not be taken (its table is gone by the end
 #               of the phase); provisioning only.
 # rows≈ is a model, not D1's own rows_read: a SCAN reads every row of its table,
