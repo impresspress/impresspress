@@ -143,6 +143,14 @@ wafer-sql-utils = { workspace = true }
 # cancellation is a `tokio-util` `CancellationToken`.
 futures = "0.3"
 tokio-util = "0.7"
+# `tests/wasm_bundling.rs` validates the baked browser runtime as WebAssembly
+# 2.0 with it. The version is the one wafer-run's `wasmi` brings in.
+wasmparser = { version = "0.228", default-features = false, features = [
+    "features",
+    "simd",
+    "std",
+    "validate",
+] }
 # `test-support` for `bundle::sandbox_mode::fixture`: the fake runtimes the
 # web-flow tests bundle declare a sandbox mode, as every real one does.
 impresspress-bundle = { path = "../impresspress-bundle", features = [

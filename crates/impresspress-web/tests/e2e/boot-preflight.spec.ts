@@ -48,6 +48,20 @@ function noModuleWorkers() {
   };
 }
 
+/** Chrome before 91: `register()` reads `type` and refuses a module. */
+function refusedModuleWorkers() {
+  const register = ServiceWorkerContainer.prototype.register;
+  ServiceWorkerContainer.prototype.register = function (url, options) {
+    if (options?.type !== 'module') return register.call(this, url, options);
+    return Promise.reject(
+      new DOMException(
+        "type 'module' in RegistrationOptions is not implemented yet.",
+        'NotSupportedError',
+      ),
+    );
+  };
+}
+
 /** A private window of Firefox, or one where sites may not store anything. */
 function refusedStorage() {
   const getDirectory = () =>
@@ -91,6 +105,7 @@ for (const { browser, take, reads } of [
   { browser: 'a browser with no service workers', take: noServiceWorkers, reads: CANNOT_START },
   { browser: 'a browser that cannot write files', take: noWritableFiles, reads: NEEDS_NEWER },
   { browser: 'a browser whose service workers cannot be modules', take: noModuleWorkers, reads: NEEDS_NEWER },
+  { browser: 'a browser that refuses a service worker over being a module', take: refusedModuleWorkers, reads: NEEDS_NEWER },
   { browser: 'a window that stores nothing', take: refusedStorage, reads: NOT_IN_THIS_WINDOW },
 ]) {
   test(`${browser} reads what to do, and no worker is registered`, async ({ page, context }) => {
