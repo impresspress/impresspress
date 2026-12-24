@@ -36,9 +36,8 @@ use web_sys::{Headers, ResponseInit};
 /// [`streaming::META_REQ_BODY_TOO_LARGE`] and paired with an empty
 /// `InputStream`, and `impresspress_core::pipeline::handle_request` answers
 /// 413 from inside the flow — where the CORS and security headers and the
-/// `request_logs` row are. An `Err` here becomes the Service Worker's own
-/// failure and the client sees a fetch that died rather than a status; a
-/// `Response` built here would skip the flow.
+/// `request_logs` row are. An `Err` is a request that cannot be read, which
+/// `runtime::dispatch_request` answers 400 without the flow.
 ///
 /// Unlike the Cloudflare adapter there is no pre-read check to make: a
 /// `Request` handed to a Service Worker is read through `array_buffer()`, so

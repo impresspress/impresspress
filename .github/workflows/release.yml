@@ -140,6 +140,7 @@ jobs:
             cross: true
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -173,19 +174,19 @@ jobs:
       # `--locked`: a release must resolve exactly the dependency set CI
       # tested, never a fresh resolution of the git pins.
       - name: Build
-        run: cargo build --locked -p impresspress --release --target ${{ matrix.target }}
+        run: cargo build --locked -p impresspress --profile release-native --target ${{ matrix.target }}
 
       - name: Package (tar.gz)
         if: matrix.ext == 'tar.gz'
         run: |
-          cd target/${{ matrix.target }}/release
+          cd target/${{ matrix.target }}/release-native
           tar czf /tmp/${{ matrix.name }}.tar.gz impresspress
           echo "ASSET=/tmp/${{ matrix.name }}.tar.gz" >> $GITHUB_ENV
 
       - name: Package (zip)
         if: matrix.ext == 'zip'
         run: |
-          cd target/${{ matrix.target }}/release
+          cd target/${{ matrix.target }}/release-native
           zip /tmp/${{ matrix.name }}.zip impresspress.exe
           echo "ASSET=/tmp/${{ matrix.name }}.zip" >> $GITHUB_ENV
 

@@ -18,12 +18,27 @@ export async function stopWorkers(page: Page) {
 
 /**
  * Kill the runtime of the worker now serving `page`, so that the next request
- * it handles throws an `Error` whose message is `cause` — in the one way a
- * test can reach: `sw.js` is a module, so `handle_request` and `poisoned` are not
- * on the worker's global, but the wasm glue writes a response's headers
- * through `Headers.prototype`. Every response the runtime builds has a
- * `Content-Type`, so the next request it handles throws out of
+ * it handles throws an `Error` whose message is `cause` out of
  * `handle_request` — the catch path under test.
+ *
+ * Why this failure and no other: from here on the platform builds the runtime
+ * no response at all, and that is the only `Err` `dispatch_request` returns
+ * (`impresspress-browser`'s `runtime.rs`), so the only one `handle_request`
+ * rejects with. Whatever goes wrong with a single request, the runtime answers
+ * itself, with a 400 or a 500, and serves the next one: breaking anything less
+ * than that answer leaves the runtime alive, and every test that uses this
+ * helper waiting for a death that never comes. Whoever changes what an `Err`
+ * means there has to change this helper with it. The unit test that pins it is
+ * `an_err_means_that_no_response_can_be_built`, in the same file.
+ *
+ * `sw.js` is a module, so `handle_request` and `poisoned` are not on the
+ * worker's global. The two platform classes a response is made of are, and
+ * the wasm glue finds them there. So does `sw.js`, which has to go on building
+ * responses, because it answers for a dead runtime. The two are told apart by
+ * what they hand over, never by who called or how often: the runtime can write
+ * no header any more, and a `Response` without a single header is refused, so
+ * none of the runtime's comes about. Every `new Response` in `sw.js` is given
+ * at least one header; one that is not would fail here.
  *
  * BOTH ways to write a header, `set` and `append`: which one the runtime
  * calls is `impresspress-browser`'s choice (`convert.rs` appends the codec's
@@ -58,6 +73,13 @@ export async function killRuntime(page: Page, cause: string) {
             return write.call(this, name, value);
           };
         }
+        globalThis.Response = new Proxy(Response, {
+          construct(target, args: ConstructorParameters<typeof Response>) {
+            const hasNoHeader = new Headers(args[1]?.headers).keys().next().done;
+            if (hasNoHeader) throw new Error(cause);
+            return new target(...args);
+          },
+        });
       }, cause)
       .catch(() => {});
   }

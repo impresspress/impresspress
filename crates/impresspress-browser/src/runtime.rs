@@ -11,7 +11,7 @@ use std::{cell::RefCell, rc::Rc};
 use impresspress_core::after_response::{self, AfterResponse};
 use wasm_bindgen::prelude::*;
 
-use crate::convert;
+use crate::{bridge, convert};
 
 thread_local! {
     pub(crate) static RUNTIME: RefCell<Option<Rc<wafer_run::Wafer>>> = const { RefCell::new(None) };
@@ -92,8 +92,7 @@ pub fn restore_wafer(previous: Rc<wafer_run::Wafer>) {
 /// Convert a browser `Request` into a WAFER `Message`, dispatch through
 /// the currently active `Wafer`'s `site-main` flow, and return a browser
 /// `Response` together with a promise for the work the request left to run
-/// after it. Answers 503 if called before `store_wafer`; internal errors
-/// answer 500. A request body over
+/// after it. Answers 503 if called before `store_wafer`. A request body over
 /// `impresspress_core::streaming::MAX_REQUEST_BODY_BYTES` is marked by
 /// `convert::request_to_message` and answered 413 by the flow, like any
 /// other refusal.
@@ -101,6 +100,21 @@ pub fn restore_wafer(previous: Rc<wafer_run::Wafer>) {
 /// The `Rc` is cloned synchronously (before the first `.await`), so a
 /// `replace_wafer` that lands mid-dispatch does not affect this call — it
 /// keeps running against the runtime it started on.
+///
+/// ## What fails for one request, and what fails for all
+///
+/// A failure of one request is that request's answer, and the next request
+/// is served as before. A request that cannot be read is answered 400: its
+/// body broke off, for example, or is a file that is gone. It never reaches
+/// the flow, so its answer has none of the headers the flow adds and there is
+/// no `request_logs` row for it. A request whose response cannot be built is
+/// answered 500. The flow has run by then: what it changed stands, and the
+/// `request_logs` row it queued, if any, carries the flow's own status. Both
+/// answers are a fixed text; the cause is in the console (`tracing::error`).
+///
+/// An `Err` therefore means one thing: not even that fixed answer could be
+/// built, so this instance can answer no request at all. The service worker
+/// treats it as a stopped runtime (`selfDestruct` in `sw.js`).
 ///
 /// ## Durability and the work after the reply
 ///
@@ -120,8 +134,8 @@ pub fn restore_wafer(previous: Rc<wafer_run::Wafer>) {
 /// persists it — possibly this request's own after-response flush. A caller
 /// that retries on the 500 therefore repeats a change that did happen (a
 /// retried `dev_write_file` creates another generation). An error answer
-/// goes out as it is: it claims nothing as saved, and it is what says why
-/// the request failed.
+/// goes out as it is, the 400 and the 500 above included: it claims nothing
+/// as saved, and it is what says why the request failed.
 ///
 /// The failed export itself is reported only as this `tracing::error` in the
 /// console: the request's audit row was queued with the flow's own status, so
@@ -146,10 +160,9 @@ pub fn restore_wafer(previous: Rc<wafer_run::Wafer>) {
 /// `event.waitUntil`: nothing else keeps the worker alive until it settles,
 /// and a worker stopped before then loses the audit row, the deferred tasks
 /// and the final writes — never the request's own changes, which were
-/// written above. An `Err` hands back no promise, so none of that work is
-/// waited for: the service worker answers an `Err` by treating the runtime
-/// as stopped (`selfDestruct` in `sw.js`), and a stopped runtime's work is
-/// not kept alive.
+/// written above. Every answer comes with that promise, a failed request's
+/// too. Only an `Err` hands back none: the work of a runtime that has
+/// stopped is not kept alive.
 ///
 /// Both scopes are re-entered on every poll, so requests interleaved on the
 /// service worker's one thread each flush their own mutations at their own
@@ -175,11 +188,7 @@ pub async fn dispatch_request(
     let after = AfterResponse::new();
     let (result, flush) = crate::flush_scope::run(after_response::scope_root(
         Rc::clone(&after),
-        async move {
-            let (msg, input) = convert::request_to_message(&request).await?;
-            let output = wafer.run("site-main", msg, input).await;
-            convert::output_to_response(output).await
-        },
+        answer(wafer, request),
         after_response_found_stale,
     ))
     .await;
@@ -200,6 +209,34 @@ pub async fn dispatch_request(
         }
     }
     Ok((result?, work))
+}
+
+/// What `wafer`'s `site-main` flow answers `request`, or the fixed 400 or 500
+/// of a request that cannot be read or whose response cannot be built. An
+/// `Err` only when that fixed answer cannot be built either. See
+/// [`dispatch_request`].
+async fn answer(
+    wafer: Rc<wafer_run::Wafer>,
+    request: web_sys::Request,
+) -> Result<web_sys::Response, JsValue> {
+    let (msg, input) = match convert::request_to_message(&request).await {
+        Ok(read) => read,
+        Err(cause) => {
+            tracing::error!(cause = %bridge::describe(&cause), "a request could not be read");
+            return build_error_response(
+                400,
+                "impresspress-browser: the request could not be read, so it was not handled",
+            );
+        }
+    };
+    let output = wafer.run("site-main", msg, input).await;
+    convert::output_to_response(output).await.or_else(|cause| {
+        tracing::error!(cause = %bridge::describe(&cause), "a response could not be built");
+        build_error_response(
+            500,
+            "impresspress-browser: the request was handled, but its response could not be built",
+        )
+    })
 }
 
 /// [`dispatch_request`]'s answer as the object a service worker's fetch
@@ -366,12 +403,10 @@ mod tests {
         assert!(replace_wafer(empty_wafer()).is_err());
     }
 
-    /// **Fails on the pre-fix tree**, where an over-cap body left
-    /// `request_to_message` as a `JsValue` error: `dispatch_request` returns
-    /// `Err`, the Service Worker's `respondWith` rejects, and the uploader's
-    /// `fetch` fails with no status at all. The body is now dropped and the
-    /// message marked, and the flow answers 413 — the assertion of the status
-    /// itself lives with the code that builds it
+    /// An over-cap body is dropped and the message marked, so that the flow
+    /// answers 413. An error here would be answered 400 without the flow, and
+    /// the uploader not told that the body is too large. The assertion of the
+    /// status itself lives with the code that builds it
     /// (`impresspress_core::pipeline`'s `oversized_body_tests`), because an
     /// empty `Wafer` has no `site-main` flow to answer through.
     #[wasm_bindgen_test]
@@ -501,6 +536,26 @@ mod tests {
             }
         }
 
+        #[wasm_bindgen(inline_js = r#"
+const PlatformResponse = globalThis.Response;
+export function refuseResponses(count) {
+    globalThis.Response = count === 0 ? PlatformResponse : new Proxy(PlatformResponse, {
+        construct() {
+            count -= 1;
+            if (count === 0) globalThis.Response = PlatformResponse;
+            throw new TypeError(`refused, ${count} to go`);
+        },
+    });
+}
+"#)]
+        extern "C" {
+            /// Make the next `count` constructions of a `Response` throw, as
+            /// on a platform that cannot build one, and all later ones work.
+            /// The error says how many are still to be refused.
+            #[wasm_bindgen(js_name = refuseResponses)]
+            fn refuse_responses(count: u32);
+        }
+
         /// Let every queued microtask run: a JS promise resolved now is
         /// awaited, which settles only after the microtasks queued before it.
         async fn drain_microtasks() {
@@ -515,6 +570,7 @@ mod tests {
         /// runtime whose `site-main` flow is the pipeline, with request-log
         /// policy `policy`.
         async fn install(policy: &str) -> BrowserDatabaseService {
+            refuse_responses(0);
             let db = fresh_db().await;
             db.exec_raw(
                 &format!(
@@ -592,6 +648,44 @@ mod tests {
                 &init,
             )
             .expect("build request")
+        }
+
+        /// A `POST` whose body was read before, so the dispatch cannot read
+        /// it: the read is rejected, as it is for an upload that breaks off.
+        async fn post_that_cannot_be_read() -> web_sys::Request {
+            let init = web_sys::RequestInit::new();
+            init.set_method("POST");
+            init.set_body(&JsValue::from_str("read before"));
+            let request = web_sys::Request::new_with_str_and_init(
+                "https://dev.impresspress.org/b/a2test/write",
+                &init,
+            )
+            .expect("build request");
+            wasm_bindgen_futures::JsFuture::from(request.text().expect("body"))
+                .await
+                .expect("the first read");
+            request
+        }
+
+        async fn text(response: &web_sys::Response) -> String {
+            wasm_bindgen_futures::JsFuture::from(response.text().expect("body"))
+                .await
+                .expect("read body")
+                .as_string()
+                .expect("text")
+        }
+
+        /// The status and the body `request` is answered with, once the work
+        /// it left has run as well.
+        async fn answer(request: web_sys::Request) -> (u16, String) {
+            let (response, after) = dispatch_request(request)
+                .await
+                .expect("the request is answered");
+            let body = text(&response).await;
+            wasm_bindgen_futures::JsFuture::from(after)
+                .await
+                .expect("after-response work");
+            (response.status(), body)
         }
 
         async fn logged(db: &BrowserDatabaseService) -> i64 {
@@ -731,11 +825,7 @@ mod tests {
                 .expect("dispatch");
 
             assert_eq!(response.status(), 500);
-            let body = wasm_bindgen_futures::JsFuture::from(response.text().expect("body"))
-                .await
-                .expect("read body")
-                .as_string()
-                .expect("text");
+            let body = text(&response).await;
             assert!(body.contains(REASON), "the flow's own reason: {body}");
             assert_eq!(opfs_writes(), before, "the request's export failed");
 
@@ -745,6 +835,89 @@ mod tests {
             assert_eq!(opfs_writes() - before, 1, "the after-response flush wrote");
             crate::db_init().await.expect("reopen from OPFS");
             assert_eq!(written(&db).await, 2, "and with it the request's rows");
+        }
+
+        /// **A request that cannot be read fails alone.** It is answered 400
+        /// and does not reach the flow, so it changes nothing and has no audit
+        /// row, and the same runtime serves the next request. Fails if the
+        /// failed read is an `Err`, which stops the runtime for every page.
+        #[wasm_bindgen_test]
+        async fn a_request_that_cannot_be_read_costs_only_itself() {
+            let db = install("all").await;
+
+            let (status, body) = answer(post_that_cannot_be_read().await).await;
+            assert_eq!(status, 400, "{body}");
+            assert!(body.contains("the request could not be read"), "{body}");
+            assert_eq!(written(&db).await, 0, "the flow did not run");
+            assert_eq!(logged(&db).await, 0, "so it queued no audit row");
+
+            let (status, body) = answer(post("/b/a2test/write")).await;
+            assert_eq!(status, 200, "the next request is served: {body}");
+        }
+
+        /// **A response that cannot be built fails alone.** The request is
+        /// answered 500 and the same runtime serves the next one. What the
+        /// flow did stands: its changes are saved, and the work it left (its
+        /// audit row, here) runs. Fails if the failed response is an `Err`,
+        /// which stops the runtime and drops that work.
+        #[wasm_bindgen_test]
+        async fn a_response_that_cannot_be_built_costs_only_itself() {
+            let db = install("all").await;
+
+            refuse_responses(1);
+            let (status, body) = answer(post("/b/a2test/write")).await;
+            assert_eq!(status, 500, "{body}");
+            assert!(body.contains("its response could not be built"), "{body}");
+            crate::db_init().await.expect("reopen from OPFS");
+            assert_eq!(written(&db).await, 2, "the request's rows are saved");
+            assert_eq!(logged(&db).await, 1, "and so is its audit row");
+
+            let (status, body) = answer(post("/b/a2test/next")).await;
+            assert_eq!(status, 200, "the next request is served: {body}");
+        }
+
+        /// **A request's own failure is what its answer names**, also when
+        /// the export at its end fails: neither answer claims anything as
+        /// saved. Fails if the failed export's 500 takes the place of either.
+        #[wasm_bindgen_test]
+        async fn a_requests_own_failure_is_its_answer_when_its_export_fails_too() {
+            let db = install("all").await;
+
+            // A row no export holds yet, so the request that cannot be read
+            // ends with an export although it changes nothing itself.
+            fail_next_opfs_write();
+            let row = HashMap::from([("id".to_string(), serde_json::json!("unexported"))]);
+            db.create(WRITES, row).await.expect_err("its export fails");
+            fail_next_opfs_write();
+            let before = opfs_writes();
+            let (status, body) = answer(post_that_cannot_be_read().await).await;
+            assert_eq!(status, 400, "{body}");
+            assert!(body.contains("the request could not be read"), "{body}");
+            assert_eq!(opfs_writes(), before, "nothing was exported");
+            let (status, body) = answer(post("/b/a2test/write")).await;
+            assert_eq!(status, 200, "the failed export was the 400's: {body}");
+
+            refuse_responses(1);
+            fail_next_opfs_write();
+            let (status, body) = answer(post("/b/a2test/next")).await;
+            assert_eq!(status, 500, "{body}");
+            assert!(body.contains("its response could not be built"), "{body}");
+        }
+
+        /// **What an `Err` means**: the platform builds no response at all,
+        /// so not even a request's failure can be answered. The error is what
+        /// it said to that last attempt. This is the one failure the service
+        /// worker is told of, and the one the browser specs stop a runtime
+        /// with (`killRuntime`).
+        #[wasm_bindgen_test]
+        async fn an_err_means_that_no_response_can_be_built() {
+            install("errors").await;
+
+            refuse_responses(2);
+            let error = dispatch_request(post("/b/a2test/write"))
+                .await
+                .expect_err("nothing can be answered");
+            assert_eq!(crate::bridge::describe(&error), "refused, 0 to go");
         }
 
         /// Under the browser default `errors`, a 200 leaves no row and costs

@@ -70,7 +70,8 @@ site never sends it.
 - Set `IMPRESSPRESS_LISTEN` or `--port` to an address that is free, and let the
   service manager start a server that ended again (`Restart=on-failure` in a
   systemd unit, `--restart on-failure` with Docker).
-- `listen (host:port) is required` means that `IMPRESSPRESS_LISTEN` is empty.
+- An empty `IMPRESSPRESS_LISTEN` counts as not set: the address is that of the
+  `.env` file, or the default one, `0.0.0.0:8090`.
 - Let `Start` fail only when the block is of no use without what it did not get.
 - In code, `Wafer::run_start_lifecycle()` returns a `Result`: on an error call
   `shutdown()`, and do not go on to `bind_all()`. `listen` of
@@ -163,6 +164,72 @@ that sends a body with one of those three.
 
 **What to do.** Answer with a status from 200 to 599, and an answer that has a
 body with another one than 204, 205 or 304.
+
+### Native: an empty folder starts a server, and an empty setting has its default
+
+**What changes.** `impresspress serve` needs nothing in the folder it starts in:
+it creates `data/`, with the database and the storage folder in it. With that,
+how a native server reads its settings, keeps its database and is built:
+
+- A setting that is there but empty (`IMPRESSPRESS_DB_PATH=`) counts as not set.
+  When it is empty in the environment of the process, such as in a service file,
+  the line of the `.env` file applies, and without one the setting has its
+  default. Before, an empty variable kept the `.env` file from setting it, and
+  most empty settings ended the start.
+- `IMPRESSPRESS_PASSWORD_PEPPER_REQUIRED` is the exception. It has to be `true`
+  or `false`, and an empty one still ends the start.
+- A setting whose value is not UTF-8 text ends the start with an error that
+  names the setting and does not show the value. What other programs keep in
+  the environment does not matter.
+- `IMPRESSPRESS_DB_PATH` is a plain path: one that starts with `file:` or `:` is
+  refused. A server never worked with a database in memory (`:memory:`).
+- A relative `IMPRESSPRESS_DB_PATH`, `IMPRESSPRESS_STORAGE_ROOT` or
+  `IMPRESSPRESS_MODEL_CACHE_DIR` starts at the project's folder, and so do their
+  defaults under `data/`. For `impresspress serve` that is the folder it is
+  started in: its data stays where it is.
+- On Linux and macOS the database and the files beside it (`-wal`, `-shm` and
+  `.migrate.lock`) have mode `0600`: only the user the server runs as, and root,
+  can open them. The next start gives an existing database this mode. Where it
+  cannot, because the file belongs to another user or its disk has no
+  permissions (FAT, exFAT), the server starts all the same, and a warning in its
+  log names the file. On Windows they have the access rights of the folder they
+  are in.
+- `just build` puts the program in `target/release-native/`. It is built with
+  the new profile `release-native`, for speed instead of size, and so are the
+  packages of a release.
+
+**Why.** A first start works in any folder, and a setting means the same
+wherever it is read. The server decides who may read the data, so everyone
+reads it through the server.
+
+**Who has to act.** Whoever
+
+- has an app in Rust that gives `impresspress_server::run` another folder than
+  the one the app is started in,
+- writes `file:` before the path of the database,
+- exports an empty variable to keep a line of the `.env` file from applying,
+- has another program read the database file itself, such as a backup,
+- finds the warning "other users of this machine can open this file of the
+  database" in the server's log,
+- starts `target/release/impresspress` after `just build`,
+- or calls `InfraConfig::from_env`, `collect_app_env_vars`,
+  `ListenerEnv::from_vars` or `password_peppers_from_env`.
+
+**What to do.**
+
+- Move `data/` into the folder the app gives to `run`, or set absolute paths.
+- Leave `file:` out: `IMPRESSPRESS_DB_PATH=/srv/site/site.db`.
+- Take the line out of the `.env` file, or export the value you want.
+- Run that program as the server's user or as root.
+- Give the files to the server's user (`chown <user> data/impresspress.db*`), or
+  keep the database on a disk with permissions. The site works without that,
+  too.
+- Start `target/release-native/impresspress`. The one in `target/release/` is
+  from an earlier build.
+- `InfraConfig::from_env` takes the project's folder. The other three return a
+  `Result`, and so does the reader that the last two take. For the process
+  environment that is `impresspress_native::env_value`, and for
+  `password_peppers_from_env` it is `env_text`, which keeps an empty value.
 
 ### Workers: the token secret is required
 
@@ -585,7 +652,26 @@ Each of these ends with an error now.
 **What to do.** Set the limit such a request needs, as a stored variable
 (`POST /b/admin/api/settings`) or in the request config the site's Worker
 passes to `impresspress_cloudflare::run_with_config`. A Worker var that is not
-passed on there is not read. Every value is a whole number from 1 up.
+passed on there is not read. Every value is a whole number from 1 up. A
+buffered request whose answer takes longer than 40 s to begin needs
+`WAFER_RUN__NETWORK__READ_TIMEOUT_SECS` raised as well as
+`WAFER_RUN__NETWORK__REQUEST_TIMEOUT_SECS`.
+
+### Browser: a request that fails is answered, and the site goes on
+
+**What changes.** A site that runs in the browser answers a request it cannot
+read with a 400, for example the upload of a folder, or of a file that was
+deleted after it was picked. A request whose response it cannot build gets a
+500. Both answers are one line of plain text, and the browser's console has the
+cause. Every other request is served as before, in every open tab: the page
+"The app's runtime stopped" is left for a site that can answer nothing any
+more.
+
+To a block that lists stored files with a cursor the store never handed out,
+the browser's storage answers `InvalidArgument`, as the local storage of a
+native server does.
+
+**Who has to act.** Nobody.
 
 ### Cloudflare: `/health` says whether D1 failed the last attempt (`backend`); wafer-run #483
 
@@ -4515,9 +4601,12 @@ Before tagging a release, verify:
 - [ ] No known critical bugs (check [open issues](../../issues))
 - [ ] Test the binary locally:
   ```bash
-  cargo build -p impresspress --release
-  ./target/release/impresspress
+  cargo build -p impresspress --profile release-native
+  ./target/release-native/impresspress --version
+  ./target/release-native/impresspress
   ```
+  `--version` has to print the version you are about to tag:
+  `impresspress 0.2.0` for the tag `v0.2.0`.
 - [ ] If this release changes config variables or CLI flags, update the docs
 - [ ] If this release ships a migration that repairs existing data or changes
       what users see (any auth migration signs everyone out), add an entry to
