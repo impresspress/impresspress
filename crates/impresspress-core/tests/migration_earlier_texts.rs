@@ -99,7 +99,7 @@ fn unlimited() -> Arc<dyn DatabaseService> {
     Arc::new(SQLiteDatabaseService::open_in_memory().expect("open sqlite"))
 }
 
-/// An empty database that takes no more in one statement than D1.
+/// An empty database held to D1's limits on a statement.
 fn limited_as_d1() -> Arc<dyn DatabaseService> {
     Arc::new(
         SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1)

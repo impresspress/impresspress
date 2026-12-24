@@ -822,11 +822,13 @@ mod boot_tests {
     use super::*;
 
     /// Open a fresh in-memory SQLite [`DatabaseService`] with no migrations
-    /// applied.
+    /// applied, held to D1's limits on a statement.
     async fn bare_db() -> Arc<dyn DatabaseService> {
         Arc::new(
-            wafer_block_sqlite::service::SQLiteDatabaseService::open_in_memory()
-                .expect("open in-memory sqlite"),
+            wafer_block_sqlite::service::SQLiteDatabaseService::open_in_memory_with_limits(
+                wafer_block_sqlite::service::StatementLimits::D1,
+            )
+            .expect("open in-memory sqlite"),
         )
     }
 

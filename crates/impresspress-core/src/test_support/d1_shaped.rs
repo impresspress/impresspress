@@ -586,8 +586,8 @@ mod tests {
         (db, ledger)
     }
 
-    /// Every database a fixture opens takes what D1 takes in one statement,
-    /// 100 bound values and a pattern of 50 bytes, and refuses one more.
+    /// Every database a fixture opens takes a statement with 100 bound values
+    /// and one with a pattern of 50 bytes, as D1 does, and refuses one more.
     #[tokio::test]
     async fn every_fixture_database_has_d1s_limits() {
         use serde_json::json;

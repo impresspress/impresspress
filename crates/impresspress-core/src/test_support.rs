@@ -6,9 +6,12 @@
 //! client stack without running a server process. In-memory by default
 //! ([`TestContext::new`]); [`TestContext::new_on_disk`] is the same thing
 //! over a file-backed service, for the tests whose subject is the read/write
-//! connection split only that topology has. Both are held to D1's limits on
-//! a statement ([`StatementLimits::D1`]): a statement that needs more than D1
-//! takes fails here too.
+//! connection split only that topology has. Both hold a statement to four of
+//! D1's limits ([`StatementLimits::D1`]): 100 bound values, 50 bytes in the
+//! pattern of a `LIKE` or `GLOB`, 2,000,000 bytes in a value and 100,000
+//! bytes of SQL. One that goes past any of the four fails here too. What else
+//! D1 limits is not checked here: the depth of an expression, the terms of a
+//! compound `SELECT`, the columns of a table.
 //!
 //! Every `call_block` goes through the runtime's own admission
 //! (`wafer_run::runtime::call_gates::admit_call`: call depth, cancellation,
@@ -275,8 +278,8 @@ impl Drop for TempDbFile {
 }
 
 impl TestContext {
-    /// Construct a `TestContext` with a fresh in-memory SQLite database that
-    /// takes no more in one statement than D1 does ([`StatementLimits::D1`]).
+    /// Construct a `TestContext` with a fresh in-memory SQLite database, held
+    /// to D1's limits on a statement ([`StatementLimits::D1`]).
     pub async fn new() -> Self {
         Self::over(
             Arc::new(
