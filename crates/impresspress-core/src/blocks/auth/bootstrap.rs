@@ -22,8 +22,8 @@
 //!    environment, a native process's own or what a Worker forwards, or from
 //!    a row an earlier version stored: the settings API and the boot seeders
 //!    write none ([`crate::config_vars::ConfigValueRule`]).
-//! 4. Nothing set, or a password without an email — log and do nothing;
-//!    leaves the operator to provision with a token.
+//! 4. Nothing set, or a password without an email — do nothing, and log how
+//!    to get an administrator, with a token.
 //!
 //! 1 and 2 are the only ways an admin is created without an admin: no
 //! signup, login, refresh or OAuth sign-in reads the bootstrap email.
@@ -93,7 +93,8 @@ use wafer_run::{context::Context, ErrorCode, WaferError};
 use super::{
     config::{
         check_bootstrap_admin_token, AuthConfig, BOOTSTRAP_ADMIN_EMAIL_KEY,
-        BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY,
+        BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_HOURS, BOOTSTRAP_ADMIN_TOKEN_KEY,
+        BOOTSTRAP_ADMIN_TOKEN_MIN_LEN,
     },
     repo::{bootstrap_tokens, local_credentials, users},
     service::hash_token,
@@ -157,7 +158,9 @@ pub async fn run(ctx: &dyn Context, cfg: &AuthConfig) -> Result<(), RunError> {
                 .await
                 .map_err(RunError::Failed)?
             {
-                tracing::info!("auth: bootstrap token installed; expires in 24h");
+                tracing::info!(
+                    "auth: bootstrap token installed; expires in {BOOTSTRAP_ADMIN_TOKEN_HOURS}h"
+                );
             } else {
                 tracing::debug!(
                     "auth: bootstrap token already installed; its first install's expiry stands"
@@ -172,7 +175,13 @@ pub async fn run(ctx: &dyn Context, cfg: &AuthConfig) -> Result<(), RunError> {
             return creates_nobody(ctx, &why).await;
         }
         _ => {
-            tracing::info!("auth: the site has no administrator, and none is configured");
+            tracing::info!(
+                "auth: the site has no administrator. To get one, set \
+                 {BOOTSTRAP_ADMIN_TOKEN_KEY} to a random text of at least \
+                 {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters: the next start reads it, and \
+                 whoever enters it at /b/auth/bootstrap within {BOOTSTRAP_ADMIN_TOKEN_HOURS} \
+                 hours becomes the administrator"
+            );
         }
     }
     Ok(())
@@ -305,10 +314,10 @@ pub(crate) async fn create_admin(
     Ok(())
 }
 
-/// Install `token` for 24 hours from now, unless it is installed already.
-/// `true` when this call installed it.
+/// Install `token` for [`BOOTSTRAP_ADMIN_TOKEN_HOURS`] from now, unless it is
+/// installed already. `true` when this call installed it.
 async fn bootstrap_with_token(ctx: &dyn Context, token: &str) -> Result<bool, WaferError> {
-    let expires = chrono::Utc::now() + chrono::Duration::hours(24);
+    let expires = chrono::Utc::now() + chrono::Duration::hours(BOOTSTRAP_ADMIN_TOKEN_HOURS);
     let expires_iso = expires.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     bootstrap_tokens::insert_if_absent(ctx, &hash_token(token), &expires_iso)
         .await
@@ -328,7 +337,6 @@ mod tests {
     use super::*;
     use crate::{
         blocks::auth::{
-            config::BOOTSTRAP_ADMIN_TOKEN_MIN_LEN,
             repo::{
                 local_credentials,
                 test_faults::{drop_trigger, fail_inserts_into, fail_updates_of},
@@ -336,7 +344,10 @@ mod tests {
             service::AuthServiceImpl,
         },
         platform_state::user_roles,
-        test_support::{bootstrap_token, seed_user, AfterDbOpContext, CapturedEvents, TestContext},
+        test_support::{
+            bootstrap_token, seed_user, AfterDbOpContext, CapturedEvent, CapturedEvents,
+            TestContext,
+        },
     };
 
     /// A site in auth's own frame, whose next `Init` is a server's start, with
@@ -453,6 +464,40 @@ mod tests {
             assert_eq!(error_lines(&events), [""; 0], "after the read of {read}");
             assert_eq!(users::count(&ctx).await.expect("count"), 1);
         }
+    }
+
+    /// The lines of a start that name the token setting, which is not set.
+    async fn hints_at_a_start(ctx: &TestContext) -> Vec<CapturedEvent> {
+        let events = CapturedEvents::install();
+        AuthServiceImpl.init(ctx).await.expect("the site starts");
+        let mut hints = events.events();
+        hints.retain(|event| format!("{:?}", event.fields).contains(BOOTSTRAP_ADMIN_TOKEN_KEY));
+        hints
+    }
+
+    /// A site without an administrator says how to get one: which setting, what
+    /// to put there, where it is entered and for how long. A site that has one
+    /// says nothing of it.
+    #[tokio::test]
+    async fn a_site_without_an_administrator_says_how_to_get_one() {
+        let ctx = site(&[]).await;
+        let hints = hints_at_a_start(&ctx).await;
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].level, tracing::Level::INFO);
+        let hint = &hints[0].fields["message"];
+        for part in [
+            format!("at least {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters"),
+            "/b/auth/bootstrap".to_string(),
+            format!("within {BOOTSTRAP_ADMIN_TOKEN_HOURS} hours"),
+        ] {
+            assert!(hint.contains(&part), "{hint}");
+        }
+
+        create_admin(&ctx, "root@x.test", "not used")
+            .await
+            .expect("an administrator");
+        let hints = hints_at_a_start(&ctx).await;
+        assert!(hints.is_empty(), "{hints:?}");
     }
 
     /// What `Init` says about a setting that creates nobody: the refusal of a

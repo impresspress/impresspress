@@ -59,6 +59,11 @@ pub const BOOTSTRAP_ADMIN_TOKEN_KEY: &str = "WAFER_RUN_SHARED__AUTH__BOOTSTRAP_A
 /// takes the number from here; `README.md` and `RELEASE.md` write it out.
 pub const BOOTSTRAP_ADMIN_TOKEN_MIN_LEN: usize = 32;
 
+/// For how many hours a [`BOOTSTRAP_ADMIN_TOKEN_KEY`] value can be redeemed,
+/// from the start that first read it. The texts a site shows take the number
+/// from here; the documentation writes it out.
+pub const BOOTSTRAP_ADMIN_TOKEN_HOURS: i64 = 24;
+
 /// `WAFER_RUN_SHARED__AUTH__PASSWORD_MIN_LENGTH` — minimum password length
 /// enforced at signup. Existing accounts are not re-validated.
 pub const PASSWORD_MIN_LENGTH_KEY: &str = "WAFER_RUN_SHARED__AUTH__PASSWORD_MIN_LENGTH";
@@ -160,7 +165,7 @@ pub fn auth_config_vars() -> Vec<ConfigVar> {
             &format!(
                 "One-time token that creates the first admin at /b/auth/bootstrap while the site \
                  has no administrator. At least {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters; stored \
-                 as its sha256 and redeemable for 24 hours."
+                 as its sha256 and redeemable for {BOOTSTRAP_ADMIN_TOKEN_HOURS} hours."
             ),
             "",
         )
