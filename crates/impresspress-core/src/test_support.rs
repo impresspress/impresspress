@@ -6,12 +6,9 @@
 //! client stack without running a server process. In-memory by default
 //! ([`TestContext::new`]); [`TestContext::new_on_disk`] is the same thing
 //! over a file-backed service, for the tests whose subject is the read/write
-//! connection split only that topology has. Both hold a statement to four of
-//! D1's limits ([`StatementLimits::D1`]): 100 bound values, 50 bytes in the
-//! pattern of a `LIKE` or `GLOB`, 2,000,000 bytes in a value and 100,000
-//! bytes of SQL. One that goes past any of the four fails here too. What else
-//! D1 limits is not checked here: the depth of an expression, the terms of a
-//! compound `SELECT`, the columns of a table.
+//! connection split only that topology has. Both hold a statement to the
+//! limits of D1 that [`StatementLimits::D1`] lists, so one that goes past any
+//! of those fails here too.
 //!
 //! Every `call_block` goes through the runtime's own admission
 //! (`wafer_run::runtime::call_gates::admit_call`: call depth, cancellation,

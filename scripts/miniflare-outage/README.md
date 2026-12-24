@@ -5,8 +5,9 @@ real `worker::Env` path: the fixture Worker (`fixture/`) is built and packaged
 by the CLI's own deploy code (`crates/impresspress/examples/miniflare_deploy.rs`),
 then served by Miniflare over a real local D1 that a control Worker can put into
 an outage. `harness.mjs` says how; each scenario's header says what it covers.
-One of them, `network-limits`, needs no outage: it uses the same deployment to
-check the limits on what the Worker fetches.
+Two of them need no outage: `network-limits` uses the same deployment to check
+the limits on what the Worker fetches, and `d1-conformance` runs wafer-run's
+shared database suite through the D1 adapter, on the same local D1.
 
 What is real and what is not:
 
@@ -75,7 +76,10 @@ A module under `scenarios/` exporting `{ name, shape, run(deployment) }`
   does), so the `init-reset` mode can fail that block alone;
 - `network-limits`: impresspress with the network block's limits set, plus
   `miniflare/limits-probe`, a block that fetches an upstream and reports how
-  much of the body reached it.
+  much of the body reached it;
+- `d1-conformance`: no impresspress runtime. Every request runs the shared
+  database suite on the D1 adapter and answers 200 when every check passed. A
+  check that does not hold ends the request, with its text in the Worker's log.
 
 A scenario that also exports `outbound(request)` answers what the Worker
 fetches: Miniflare hands it each request the Worker sends out and passes its

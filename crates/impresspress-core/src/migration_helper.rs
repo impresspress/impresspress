@@ -191,9 +191,12 @@
 //! and step 4 refuses a database whose recorded hash differs from the code's:
 //! the native server refuses to start, a deploy fails, a browser build stops
 //! with an error its boot shell reports without erasing anything. So a
-//! change to a shipped migration goes in a NEW file
-//! (`migration-content-hashes.txt` records every shipped file's hash, and a
-//! test fails at PR time when one moves). The one exception is a file that a
+//! change to a shipped migration goes in a NEW file, which takes the block's
+//! next number: a file that sorts before a recorded one is a gap, refused as
+//! well. (`migration-content-hashes.txt` records every shipped file's hash. A
+//! test fails at PR time when one moves, and
+//! `examples/migration-history.rs --check` puts every version main has had of
+//! that record to [`plan`].) The one exception is a file that a
 //! supported database cannot run as it is: its text changes to one with the
 //! same effect, with an entry in [`earlier_texts`].
 //!
@@ -674,7 +677,9 @@ pub enum Refusal {
     /// migrated by a newer build.
     DatabaseAhead { files: Vec<String> },
     /// `applied` is recorded although `pending`, which comes before it, is
-    /// not: the ledger is not a prefix of the code's list.
+    /// not: the ledger is not a prefix of the code's list. Either this build
+    /// put `pending` before a file that had shipped, or the ledger lost its
+    /// row.
     Gap { applied: String, pending: String },
     /// The block has no migration record at all, yet `file` met a schema that
     /// already exists.
@@ -858,8 +863,10 @@ impl std::fmt::Display for Refusal {
             Self::Gap { applied, pending } => write!(
                 f,
                 "the migration ledger records `{applied}` but not `{pending}`, which comes \
-                 before it, so it is not a record this runner wrote. Nothing was run. Restore \
-                 {} from a backup",
+                 before it. Nothing was run. If `{pending}` is new in this build, the ledger is \
+                 right and the build is wrong: go back to the build before it until the block's \
+                 author has given `{pending}` the block's next number. If an earlier build \
+                 shipped `{pending}`, the ledger lost its row: restore {} from a backup",
                 applied_migrations::TABLE
             ),
             Self::TrackingLost { file, message } => write!(
@@ -1074,8 +1081,9 @@ fn classify<'h>(
 
 /// Where the code's list for `backend` resumes against the block's ledger
 /// rows: the index of the first file not recorded, or the [`Refusal`] that
-/// stops the block. The one place that judges what a ledger records.
-fn plan(
+/// stops the block. The one place that judges what a ledger records, for the
+/// runner and for `examples/migration-history.rs --check`.
+pub fn plan(
     files: &[MigrationFile<'_>],
     rows: &[AppliedMigration],
     backend: Backend,
@@ -2138,6 +2146,15 @@ INSERT INTO fixture_t (id, name) VALUES ('1', 'x');
         );
         assert_eq!(runs(&ctx, "001").await, 1, "001 did not run again");
         assert_eq!(runs(&ctx, "003").await, 0);
+        // Both ways to a gap, each with its remedy.
+        let text = err.to_string();
+        for part in [
+            "`001_runs` is new in this build",
+            "given `001_runs` the block's next number",
+            "the ledger lost its row: restore",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
     }
 
     /// A file whose third statement fails leaves nothing of itself — its
@@ -2782,6 +2799,38 @@ INSERT INTO fixture_t (id, name) VALUES ('1', 'x');
                     prefix > previous,
                     "{key} does not follow {block}'s {previous:03}"
                 );
+            }
+        }
+    }
+
+    /// A block's list is its files on disk, in the order of their names: what
+    /// `examples/migration-history.rs`, which reads the files, judges is what
+    /// a start runs.
+    #[test]
+    fn every_list_is_the_blocks_files_in_order() {
+        let shipped = shipped_migrations();
+        for migrations in crate::blocks::all_block_migrations() {
+            let dir = crate::test_support::migration_history::block_dir(migrations);
+            for backend in [Backend::Sqlite, Backend::Postgres] {
+                if backend == Backend::Postgres && !cfg!(feature = "postgres") {
+                    // Its lists are empty in this build; the lane with the
+                    // feature checks them.
+                    continue;
+                }
+                let (files, _) = migrations.for_backend(backend);
+                let listed: Vec<(&str, String)> = files
+                    .iter()
+                    .map(|&(name, sql)| (name, content_hash(sql)))
+                    .collect();
+                let on_disk: Vec<(&str, String)> = shipped
+                    .iter()
+                    .filter(|file| file.dialect == backend_name(backend))
+                    .filter_map(|file| {
+                        let (block, name) = file.key.split_once('/')?;
+                        (block == dir).then(|| (name, content_hash(&file.sql)))
+                    })
+                    .collect();
+                assert_eq!(listed, on_disk, "{}", migrations.block);
             }
         }
     }

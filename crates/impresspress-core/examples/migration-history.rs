@@ -45,6 +45,14 @@
 //! state is a ledger-era state and only the regeneration is compared (a
 //! later edit to a live file's comments, say, needs its old text pinned as
 //! a fixture).
+//!
+//! `--check` also fails when a database that ran a build of main would refuse
+//! this one. It reads `migration-content-hashes.txt` at every commit of main
+//! that changed it, up to the merge-base, takes each version for the ledger of
+//! a database, and asks `migration_helper::plan`, as a start of this build
+//! would: a file stays as long as its block migrates, it keeps its statements
+//! (`migration_helper::earlier_texts` lists the exceptions), and a new file
+//! sorts after every file main has had of its block.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -56,17 +64,20 @@ use impresspress_core::{
     migration_helper::{
         backend_name, content_hash,
         earlier_texts::{EarlierText, EARLIER_TEXTS},
-        migration_set_hash,
+        migration_set_hash, parse_backend, plan, MigrationFile, Refusal,
     },
+    platform_state::applied_migrations::AppliedMigration,
     util::sha256_hex,
 };
 
 const CRATE_DIR: &str = "crates/impresspress-core";
 const OLD_CRATE_DIR: &str = "crates/solobase-core";
+/// Every shipped file's content hash, relative to the crate.
+const MANIFEST: &str = "migration-content-hashes.txt";
 const DIALECTS: [&str; 2] = ["sqlite", "postgres"];
 
 fn main() {
-    if let Err(e) = run() {
+    if let Err(e) = args().and_then(run) {
         eprintln!("migration-history: {e}");
         std::process::exit(1);
     }
@@ -507,6 +518,133 @@ fn applied_prefix(
 }
 
 // ---------------------------------------------------------------------------
+// What a ledger already records
+// ---------------------------------------------------------------------------
+
+/// A line of `migration-content-hashes.txt`: a shipped file and what the ledger
+/// of a database that ran it records.
+#[derive(Debug, PartialEq)]
+struct ContentHash {
+    /// The block's directory.
+    block: String,
+    /// The file's basename.
+    file: String,
+    dialect: String,
+    hash: String,
+}
+
+impl ContentHash {
+    fn parse(line: &str) -> Option<Self> {
+        let (path, rest) = line.split_once(' ')?;
+        let (block, file) = path.split_once('/')?;
+        let (dialect, hash) = rest.split_once(' ')?;
+        Some(Self {
+            block: block.to_string(),
+            file: file.to_string(),
+            dialect: dialect.to_string(),
+            hash: hash.to_string(),
+        })
+    }
+}
+
+/// The lines of one version of the manifest.
+fn content_hashes(manifest: &str) -> Result<Vec<ContentHash>, String> {
+    manifest
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            ContentHash::parse(line).ok_or_else(|| format!("{MANIFEST}: unexpected line `{line}`"))
+        })
+        .collect()
+}
+
+/// Every version of the manifest main had up to `base`, newest first. That of
+/// a commit inside a pull request does not count, because no build of main has
+/// it.
+fn shipped_versions(repo: &Path, base: &str) -> Result<Vec<Vec<ContentHash>>, String> {
+    let path = format!("{CRATE_DIR}/{MANIFEST}");
+    let log = git_text(
+        repo,
+        &["log", "--first-parent", "--format=%H", base, "--", &path],
+    )?;
+    let versions = log
+        .lines()
+        .map(|commit| content_hashes(&git_text(repo, &["show", &format!("{commit}:{path}")])?))
+        .collect::<Result<Vec<_>, _>>()?;
+    if versions.is_empty() {
+        return Err(format!("no commit up to {base} has {path}"));
+    }
+    Ok(versions)
+}
+
+/// The ledger of a database that ran the build with the manifest `version`:
+/// its rows for the block in the directory `block`.
+fn ledger(version: &[ContentHash], block: &str, dialect: &str) -> Vec<AppliedMigration> {
+    // A row names its block in full. Only the list of earlier texts is compared
+    // with that name, so without an entry there the directory will do.
+    let name = earlier_texts(block, dialect)
+        .next()
+        .map_or(block, |earlier| earlier.block);
+    version
+        .iter()
+        .filter(|line| line.block == block && line.dialect == dialect)
+        .map(|line| AppliedMigration::ran(name, &line.file, &line.hash))
+        .collect()
+}
+
+/// Why databases that ran the builds with the manifests `versions` would refuse
+/// this one, whose crate is at `crate_dir`; none when they would not. A block
+/// that is gone runs no migrations, so nothing refuses.
+fn refusals(crate_dir: &Path, versions: &[Vec<ContentHash>]) -> Result<BTreeSet<String>, String> {
+    let mut out = BTreeSet::new();
+    for block in blocks(crate_dir)? {
+        for dialect in DIALECTS {
+            let backend = parse_backend(dialect).map_err(|e| e.to_string())?;
+            let live = live_files(crate_dir, &block, dialect)?;
+            let files: Vec<MigrationFile<'_>> = live
+                .iter()
+                .map(|(name, sql)| (name.as_str(), sql.as_str()))
+                .collect();
+            for version in versions {
+                if let Err(refusal) = plan(&files, &ledger(version, &block, dialect), backend) {
+                    out.extend(for_the_author(refusal, &block, dialect));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `refusal` of the block in the directory `block`, told to whoever changed its
+/// migrations.
+fn for_the_author(refusal: Refusal, block: &str, dialect: &str) -> Vec<String> {
+    match refusal {
+        Refusal::DatabaseAhead { files } => files
+            .iter()
+            .map(|file| {
+                format!(
+                    "{block}/{file} ({dialect}) is gone, and {block} still migrates: put the \
+                     file back"
+                )
+            })
+            .collect(),
+        Refusal::ContentChanged {
+            file,
+            recorded,
+            shipped,
+        } => vec![format!(
+            "{block}/{file} ({dialect}) changed from {recorded} to {shipped}: put the change in a \
+             new file, or read `migration_helper::earlier_texts`"
+        )],
+        Refusal::Gap { applied, pending } => vec![format!(
+            "{block}/{pending} ({dialect}) sorts before {block}/{applied}, which main shipped \
+             without it: give it the block's next number"
+        )],
+        other => vec![format!("{block} ({dialect}): {other}")],
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Output
 // ---------------------------------------------------------------------------
 
@@ -722,8 +860,7 @@ fn recorded_until(crate_dir: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("{}: no DERIVED_THROUGH", path.display()))
 }
 
-fn run() -> Result<(), String> {
-    let args = args()?;
+fn run(args: Args) -> Result<(), String> {
     let repo = args.repo;
     let crate_dir = repo.join(CRATE_DIR);
     let blocks = blocks(&crate_dir)?;
@@ -786,6 +923,13 @@ fn run() -> Result<(), String> {
              --until {merge_base}:\n{moved}"
         ));
     }
+    let refused = refusals(&crate_dir, &shipped_versions(&repo, &merge_base)?)?;
+    if !refused.is_empty() {
+        return Err(format!(
+            "a database that ran a build of main would refuse this one:\n  {}",
+            refused.into_iter().collect::<Vec<_>>().join("\n  ")
+        ));
+    }
     let files = generate(&repo, &crate_dir, &until, &merge_base)?;
     let mut problems = Vec::new();
     for (path, text) in &files {
@@ -809,5 +953,246 @@ fn run() -> Result<(), String> {
              --write and review the diff:\n  {}",
             problems.join("\n  ")
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NONE: [&str; 0] = [];
+
+    /// A line of a manifest: `path` is the block's directory and the file.
+    fn line(path: &str, dialect: &str, hash: &str) -> ContentHash {
+        ContentHash::parse(&format!("{path} {dialect} {hash}")).expect("a line")
+    }
+
+    /// A file of a build: `path` as in [`line`], then the dialect and the
+    /// statement.
+    type File<'a> = (&'a str, &'a str, &'a str);
+
+    /// The manifest of the build with `files`.
+    fn manifest(files: &[File<'_>]) -> Vec<ContentHash> {
+        files
+            .iter()
+            .map(|(path, dialect, sql)| line(path, dialect, &content_hash(sql)))
+            .collect()
+    }
+
+    /// What `--check` says about the build with `files` when main had the
+    /// manifests `versions`.
+    fn checked(versions: &[Vec<ContentHash>], files: &[File<'_>]) -> Vec<String> {
+        let folder = tempfile::tempdir().expect("a folder");
+        for file in files {
+            write_migration(folder.path(), file);
+        }
+        let refused = refusals(folder.path(), versions).expect("read the build");
+        refused.into_iter().collect()
+    }
+
+    /// Put `file` where a crate at `crate_dir` has it.
+    fn write_migration(crate_dir: &Path, (path, dialect, sql): &File<'_>) {
+        let (block, file) = path.split_once('/').expect("a block's file");
+        let path = format!("src/blocks/{block}/migrations/{file}.{dialect}.sql");
+        write(crate_dir, &path, sql);
+    }
+
+    fn write(root: &Path, path: &str, text: &str) {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("make the folder");
+        std::fs::write(path, text).expect("write the file");
+    }
+
+    fn run_git(repo: &Path, args: &[&str]) {
+        let identity = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        git(repo, &[&identity, args].concat()).expect("git");
+    }
+
+    fn commit_all(repo: &Path, message: &str) {
+        run_git(repo, &["add", "."]);
+        run_git(repo, &["commit", "-q", "--allow-empty", "-m", message]);
+    }
+
+    /// A repository whose `main` has one empty commit.
+    fn repository() -> tempfile::TempDir {
+        let folder = tempfile::tempdir().expect("a folder");
+        run_git(folder.path(), &["init", "-q", "-b", "main"]);
+        commit_all(folder.path(), "before the manifest");
+        folder
+    }
+
+    /// The first of [`EARLIER_TEXTS`]: its file as the manifest names it, its
+    /// dialect and the hash of its earlier text.
+    fn listed() -> (String, &'static str, &'static str) {
+        let earlier = EARLIER_TEXTS.first().expect("a shipped text has changed");
+        let block = earlier.block.rsplit('/').next().expect("a block's name");
+        (
+            format!("{block}/{}", earlier.file),
+            backend_name(earlier.dialect),
+            earlier.content_sha256,
+        )
+    }
+
+    #[test]
+    fn a_changed_file_needs_its_earlier_text_on_the_list() {
+        let (file, dialect, earlier) = listed();
+        let now = [(file.as_str(), dialect, "SELECT 1")];
+        let shipped = vec![line(&file, dialect, earlier)];
+        assert_eq!(checked(&[shipped], &now), NONE, "it is listed");
+        let shipped = vec![line(&file, dialect, "other")];
+        assert_eq!(
+            checked(&[shipped], &now),
+            [format!(
+                "{file} ({dialect}) changed from other to {}: put the change in a new file, or \
+                 read `migration_helper::earlier_texts`",
+                content_hash("SELECT 1")
+            )],
+            "another text main shipped is not"
+        );
+    }
+
+    /// Every version of the manifest on main counts, not only the newest. One
+    /// that only a commit inside a pull request had does not.
+    #[test]
+    fn every_version_main_had_counts() {
+        let folder = repository();
+        let repo = folder.path();
+        let commit = |hash: &str| {
+            let text = format!("# A comment.\n\na/001_one sqlite {hash}\n");
+            write(repo, &format!("{CRATE_DIR}/{MANIFEST}"), &text);
+            commit_all(repo, hash);
+        };
+        commit("first");
+        run_git(repo, &["checkout", "-q", "-b", "work"]);
+        commit("tried");
+        commit("merged");
+        run_git(repo, &["checkout", "-q", "main"]);
+        run_git(repo, &["merge", "-q", "--no-ff", "--no-edit", "work"]);
+        commit("newest");
+
+        assert_eq!(
+            shipped_versions(repo, "main"),
+            Ok(["newest", "merged", "first"]
+                .map(|hash| vec![line("a/001_one", "sqlite", hash)])
+                .into())
+        );
+        // Nothing to compare with is an error, never a pass.
+        assert_eq!(
+            shipped_versions(repo, "main~3"),
+            Err(format!("no commit up to main~3 has {CRATE_DIR}/{MANIFEST}"))
+        );
+    }
+
+    /// An entry is for one dialect: the file of the other one keeps its text.
+    #[test]
+    fn an_earlier_text_is_listed_for_its_dialect() {
+        let (file, dialect, earlier) = listed();
+        let other = DIALECTS
+            .into_iter()
+            .find(|other| *other != dialect)
+            .expect("two dialects");
+        let refused = checked(
+            &[vec![line(&file, other, earlier)]],
+            &[(file.as_str(), other, "SELECT 1")],
+        );
+        assert_eq!(refused.len(), 1, "{refused:?}");
+    }
+
+    #[test]
+    fn new_files_pass_and_shipped_ones_stay() {
+        let [one, two, only] = [
+            ("a/001_one", "sqlite", "SELECT 1"),
+            ("a/002_two", "sqlite", "SELECT 2"),
+            ("ab/001_only", "sqlite", "SELECT 3"),
+        ];
+        let shipped = [manifest(&[one, two, only])];
+        let three = ("a/003_three", "sqlite", "SELECT 4");
+        assert_eq!(
+            checked(&shipped, &[one, two, three, only]),
+            NONE,
+            "a new file"
+        );
+        assert_eq!(
+            checked(&shipped, &[two, only]),
+            ["a/001_one (sqlite) is gone, and a still migrates: put the file back"]
+        );
+        assert_eq!(checked(&shipped, &[only]), NONE, "a block that is gone");
+        assert_eq!(
+            checked(
+                &[manifest(&[one])],
+                &[("a/001_one", "postgres", "SELECT 1")]
+            ),
+            ["a/001_one (sqlite) is gone, and a still migrates: put the file back"],
+            "a block that has an empty list"
+        );
+    }
+
+    /// A start runs a block's files in the order of their names, so a new one
+    /// comes after every file main has had, whichever version had it.
+    #[test]
+    fn a_new_file_comes_after_the_ones_main_had() {
+        let [one, nineteen, twenty] = [
+            ("a/001_one", "sqlite", "SELECT 1"),
+            ("a/019_x", "sqlite", "SELECT 19"),
+            ("a/020_y", "sqlite", "SELECT 20"),
+        ];
+        let build = [one, nineteen, twenty];
+        let twenty_alone = manifest(&[one, twenty]);
+        assert_eq!(
+            checked(&[manifest(&build), twenty_alone, manifest(&[one])], &build),
+            [
+                "a/019_x (sqlite) sorts before a/020_y, which main shipped without it: give it \
+                 the block's next number"
+            ]
+        );
+        assert_eq!(
+            checked(&[manifest(&build), manifest(&[one])], &build),
+            NONE,
+            "both came at once"
+        );
+    }
+
+    /// `--check` fails on what a database would refuse.
+    #[test]
+    fn a_refusal_fails_the_check() {
+        let folder = repository();
+        let repo = folder.path();
+        let until = git_text(repo, &["rev-parse", "main"]).expect("the commit");
+        let [nineteen, twenty] = [
+            ("a/019_x", "sqlite", "SELECT 19"),
+            ("a/020_y", "sqlite", "SELECT 20"),
+        ];
+        write(
+            repo,
+            &format!("{CRATE_DIR}/src/migration_history/mod.rs"),
+            &format!("pub const DERIVED_THROUGH: &str = \"{}\";\n", until.trim()),
+        );
+        write(
+            repo,
+            &format!("{CRATE_DIR}/{MANIFEST}"),
+            &format!("a/020_y sqlite {}\n", content_hash("SELECT 20")),
+        );
+        commit_all(repo, "main has 020");
+        for file in [nineteen, twenty] {
+            write_migration(&repo.join(CRATE_DIR), &file);
+        }
+        let error = run(Args {
+            repo: repo.to_path_buf(),
+            until: None,
+            base: "main".to_string(),
+            write: false,
+        })
+        .expect_err("019 sorts before 020");
+        assert!(
+            error.contains("would refuse this one:\n  a/019_x (sqlite) sorts before a/020_y"),
+            "{error}"
+        );
     }
 }

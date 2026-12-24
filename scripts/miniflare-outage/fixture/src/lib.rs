@@ -1,8 +1,9 @@
 //! The Worker the Miniflare D1-outage harness (`scripts/miniflare-outage/`)
 //! deploys and drives.
 //!
-//! It is impresspress and nothing else, in one of the shapes below, picked by
-//! the [`SHAPE_VAR`] Worker var, so that one wasm build serves every scenario:
+//! It is impresspress, or in the last of the shapes below its D1 adapter
+//! alone. The [`SHAPE_VAR`] Worker var picks the shape, so that one wasm build
+//! serves every scenario:
 //!
 //! - **`wafer-site`** — shaped as the wafer.run site deploys on Cloudflare
 //!   (`site/src/lib.rs`, `register_post_build_for_site`): a content block
@@ -21,6 +22,9 @@
 //! - **`network-limits`** — impresspress with the network block's five limits
 //!   set, plus one block, [`LimitsProbe`], which fetches an upstream through
 //!   the network block and reports how much of the body reached it.
+//! - **`d1-conformance`** — no runtime: every request runs wafer-run's shared
+//!   database suite on the D1 adapter ([`SuiteDatabase`]) and is answered 200
+//!   once each of its checks has passed.
 //!
 //! The var is read here, before `run_with_config`, and is not part of the
 //! runtime's identity: a harness scenario deploys one shape for its whole
@@ -36,17 +40,32 @@ mod worker_entry {
         },
     };
 
+    use impresspress_cloudflare::{
+        conformance::D1_DIFFERENCES,
+        database::{D1CallCount, D1DatabaseService},
+    };
     use impresspress_core::builder::ImpresspressBuilder;
     use wafer_block::{codec, wire::network::Request, ServiceOp, StreamEvent};
-    use wafer_core::{clients::database as db, interfaces::storage::service::StorageService};
+    use wafer_core::{
+        clients::database as db,
+        interfaces::{
+            database::{
+                conformance::run_conformance_with,
+                exec::DbExec,
+                service::{Column, DatabaseError, DatabaseService, Table},
+            },
+            storage::service::StorageService,
+        },
+    };
     use wafer_run::{
         Block, BlockInfo, Context, ErrorCode, InputStream, LifecycleEvent, LifecycleType, Message,
         MetaEntry, OutputStream, ResourceGrant, ResourceType, Wafer, WaferError,
         META_RESP_CONTENT_TYPE,
     };
+    use wafer_sql_utils::ddl;
 
     /// The Worker var naming the shape: `wafer-site`, `wafer-site-init-reader`,
-    /// `impresspress-site` or `network-limits`.
+    /// `impresspress-site`, `network-limits` or `d1-conformance`.
     pub const SHAPE_VAR: &str = "MINIFLARE_FIXTURE_SHAPE";
 
     /// The release folder the content block serves, as wafer-site's
@@ -305,8 +324,96 @@ mod worker_entry {
         Ok(())
     }
 
+    /// The D1 adapter every deployed Worker uses, for wafer-run's shared
+    /// database suite: each operation goes to the adapter's own
+    /// [`DatabaseService`] implementation, the one production calls, except the
+    /// three that change the schema.
+    ///
+    /// D1's schema belongs to the migrations, so in production the adapter
+    /// refuses those three. The suite needs them, to set up its own `conf_*`
+    /// tables and for nothing else, so they are written out here as the other
+    /// SQL backends write them. Their statements go through the adapter's
+    /// `exec_raw` and primitives, as a migration's do, which also clears what
+    /// its schema cache held.
+    struct SuiteDatabase(D1DatabaseService);
+
+    impl SuiteDatabase {
+        fn d1(&self) -> &dyn DatabaseService {
+            &self.0
+        }
+    }
+
+    wafer_core::forward_database_service! {
+        impl DatabaseService for SuiteDatabase {
+            forward_to d1();
+
+            ops {
+                get: forward,
+                list: forward,
+                create: forward,
+                create_many: forward,
+                update: forward,
+                delete: forward,
+                count: forward,
+                sum: forward,
+                query_raw: forward,
+                exec_raw: forward,
+                exec_raw_transaction: forward,
+                delete_where: forward,
+                delete_where_count: forward,
+                take_where: forward,
+                update_where: forward,
+                update_where_count: forward,
+                increment_field_where: forward,
+                upsert: forward,
+                aggregate: forward,
+                batch: forward,
+                insert_guarded: forward,
+                update_guarded: forward,
+                ensure_schema_table: custom,
+                ensure_schema_tables: inherit,
+                schema_table_exists: forward,
+                schema_columns: forward,
+                schema_drop_table: custom,
+                schema_add_column: custom,
+                catalog_tables: forward,
+                catalog_columns: forward,
+                catalog_row_count: forward,
+            }
+
+            async fn ensure_schema_table(&self, table: &Table) -> Result<(), DatabaseError> {
+                DbExec::ensure_schema_table(&self.0, table).await
+            }
+
+            async fn schema_drop_table(&self, name: &str) -> Result<(), DatabaseError> {
+                let drop = ddl::build_drop_table(name, D1DatabaseService::BACKEND)?;
+                self.d1().exec_raw(&drop.sql, &[]).await.map(|_| ())
+            }
+
+            async fn schema_add_column(
+                &self,
+                table: &str,
+                column: &Column,
+            ) -> Result<(), DatabaseError> {
+                let add = ddl::build_add_column(table, column, D1DatabaseService::BACKEND)?;
+                self.d1().exec_raw(&add.sql, &[]).await.map(|_| ())
+            }
+        }
+    }
+
+    /// Run the shared database suite on `env`'s D1 and answer 200. A check
+    /// that does not hold panics, which ends the request without an answer and
+    /// writes what the check found to the Worker's log.
+    async fn answer_with_the_suite(env: &worker::Env) -> worker::Result<worker::Response> {
+        const BINDING: &str = "DB";
+        // No limit on the calls: the suite sends far more than one request may.
+        let d1 = D1DatabaseService::new(env.d1(BINDING)?, BINDING, D1CallCount::new(), u64::MAX);
+        run_conformance_with(&SuiteDatabase(d1), D1_DIFFERENCES).await;
+        worker::Response::ok("every check of the shared database suite passed")
+    }
+
     /// Cloudflare Worker `fetch` entrypoint: [`impresspress_cloudflare::run`]
-    /// with this fixture's shape.
+    /// with this fixture's shape, or the shared database suite.
     #[worker::event(fetch)]
     async fn fetch_main(
         req: worker::Request,
@@ -337,9 +444,10 @@ mod worker_entry {
                 )
                 .await
             }
+            "d1-conformance" => answer_with_the_suite(&env).await,
             other => Err(worker::Error::RustError(format!(
                 "{SHAPE_VAR} is {other:?}; expected \"wafer-site\", \"wafer-site-init-reader\", \
-                 \"impresspress-site\" or \"network-limits\""
+                 \"impresspress-site\", \"network-limits\" or \"d1-conformance\""
             ))),
         }
     }
