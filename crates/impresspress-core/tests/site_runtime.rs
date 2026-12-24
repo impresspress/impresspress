@@ -24,19 +24,20 @@ use std::sync::Arc;
 
 use impresspress_core::{
     blocks::dev::{
-        self, blobs,
+        self, activation, artifacts, blobs,
         control::{DynamicBlockSpec, DynamicRoute, RouteAccessKind},
         data_snapshot::{self, DataSnapshot},
+        lost_list::{self, Found, Relisted},
         paths,
         seed::{self, Readiness, SandboxSeed, SeedBlock, SeedManifest},
         test_support::{fake_bypass_rules, hello_info, seed_file, FakeControl, MapFetch},
-        DevBlock,
+        workspace, DevBlock,
     },
     test_support::{admin_msg, anon_msg, openapi_document, output_http_status, TestContext},
     util::json_map,
 };
 use serde_json::json;
-use wafer_core::clients::database as db;
+use wafer_core::{clients::database as db, interfaces::storage::service::ListOptions};
 use wafer_run::Block as _;
 
 // ---------------------------------------------------------------------------
@@ -191,6 +192,159 @@ async fn a_seed_boots_into_a_live_site_with_its_block_and_data() {
         .await
         .expect("boot again");
     assert!(again.is_none());
+}
+
+/// Something else in every object of `folder` whose key `chosen` answers
+/// `true` for.
+async fn damage(ctx: &TestContext, folder: &str, chosen: impl Fn(&str) -> bool) {
+    let store = ctx.storage_service();
+    let listed = store
+        .list(folder, &ListOptions::default())
+        .await
+        .expect("list what is stored");
+    let keys: Vec<&str> = listed
+        .objects
+        .iter()
+        .map(|object| object.key.as_str())
+        .filter(|key| chosen(key))
+        .collect();
+    assert!(!keys.is_empty(), "nothing to damage in {folder}");
+    for key in keys {
+        store
+            .put(folder, key, b"something else", "text/plain")
+            .await
+            .expect("replace what is stored");
+    }
+}
+
+/// What a start does first ([`lost_list`]).
+async fn look_at_the_list(ctx: &TestContext, bundle: &MapFetch) -> Found {
+    lost_list::on_boot(ctx, &ctx.dev_shared(), bundle)
+        .await
+        .expect("nothing failed while the start looked")
+}
+
+/// An exported site brings its seed along, so all of it can be fetched again:
+/// the list, the files, the block it runs, and the published site.
+#[tokio::test]
+async fn a_site_of_which_nothing_reads_back_is_put_right_from_its_seed() {
+    let (ctx, _control) = fixture().await;
+    let (_manifest, bundle) = seed_bundle();
+    let shared = ctx.dev_shared();
+    seed::on_boot(&ctx, &shared, &bundle).await.expect("boot");
+    assert_eq!(look_at_the_list(&ctx, &bundle).await, Found::List);
+
+    for folder in [
+        "impresspress/dev",
+        "impresspress/dev/blobs",
+        "impresspress/dev/artifacts",
+        "wafer-run/web/site",
+    ] {
+        damage(&ctx, folder, |_| true).await;
+    }
+    let relisted = Relisted {
+        files: 1,
+        stored_again: 1,
+        lost: Vec::new(),
+        blocks: Vec::new(),
+    };
+    assert_eq!(
+        relisted.to_string(),
+        "the list of this site's files could not be read and was written again from the live \
+         site: 1 file(s), 1 of them stored again"
+    );
+    assert_eq!(
+        look_at_the_list(&ctx, &bundle).await,
+        Found::Relisted(relisted)
+    );
+
+    assert_eq!(
+        ctx.storage_get("wafer-run/web", "site", "index.html")
+            .await
+            .expect("the published index"),
+        INDEX
+    );
+    let running = activation::converge_on_boot(&ctx, &shared)
+        .await
+        .expect("the start goes on");
+    assert_eq!(running, vec![hello_spec()]);
+    assert_eq!(
+        artifacts::get(&ctx, &running[0].artifact_sha256)
+            .await
+            .expect("the artifact"),
+        ARTIFACT
+    );
+    assert_eq!(look_at_the_list(&ctx, &bundle).await, Found::List);
+}
+
+/// Nobody can write a file of an exported site again, so all of them are
+/// needed. When they cannot be had, what is there is left as it is.
+#[tokio::test]
+async fn an_exported_site_needs_all_its_files() {
+    let (ctx, _control) = fixture().await;
+    let site: [(&str, &[u8]); 2] = [("index.html", INDEX), ("style.css", b"h1 {}")];
+    let manifest = SeedManifest {
+        schema_version: seed::SCHEMA_VERSION,
+        source_generation: None,
+        site: site
+            .iter()
+            .map(|(path, content)| seed_file(path, content))
+            .collect(),
+        blocks: Vec::new(),
+        data: None,
+        sandbox: None,
+    };
+    let bundle = site.iter().fold(
+        MapFetch::default().with(
+            seed::MANIFEST_URL,
+            &serde_json::to_vec(&manifest).expect("serialize the manifest"),
+        ),
+        |bundle, (path, content)| bundle.with(&seed::site_url(path), content),
+    );
+    seed::on_boot(&ctx, &ctx.dev_shared(), &bundle)
+        .await
+        .expect("boot");
+
+    // The folder has a good copy of the one that is damaged in the store.
+    let (_, seed_of_another_site) = seed_bundle();
+    let style = blobs::sha256_hex(site[1].1);
+    damage(&ctx, "impresspress/dev", |key| key == workspace::KEY).await;
+    damage(&ctx, "impresspress/dev/blobs", |key| key == style).await;
+    assert_eq!(
+        look_at_the_list(&ctx, &seed_of_another_site).await,
+        Found::Relisted(Relisted {
+            files: 2,
+            stored_again: 1,
+            lost: Vec::new(),
+            blocks: Vec::new(),
+        })
+    );
+    assert_eq!(blobs::get(&ctx, &style).await.expect("the blob"), site[1].1);
+
+    // And now it has not.
+    damage(&ctx, "impresspress/dev", |key| key == workspace::KEY).await;
+    damage(&ctx, "impresspress/dev/blobs", |key| key == style).await;
+    damage(&ctx, "wafer-run/web/site", |key| key == "style.css").await;
+    assert_eq!(
+        look_at_the_list(&ctx, &seed_of_another_site).await,
+        Found::Nothing
+    );
+    for (block, folder, key, content) in [
+        (
+            "impresspress/dev",
+            "",
+            workspace::KEY,
+            &b"something else"[..],
+        ),
+        ("wafer-run/web", "site", "index.html", INDEX),
+        ("wafer-run/web", "site", "style.css", b"something else"),
+    ] {
+        assert_eq!(
+            ctx.storage_get(block, folder, key).await.expect(key),
+            content,
+            "{key}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

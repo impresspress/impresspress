@@ -110,7 +110,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use wafer_block::wire::database::BatchWrite;
-use wafer_run::context::Context;
+use wafer_run::{context::Context, ErrorCode, WaferError};
 
 #[cfg(feature = "block-dev")]
 use super::repo::seed_info;
@@ -1012,6 +1012,79 @@ fn bundle_files(manifest: &SeedManifest) -> Vec<BundleFile<'_>> {
         })
     });
     site.chain(sources).collect()
+}
+
+/// The content of the bundle this origin serves, by its hash: for a start that
+/// has lost some, and whose site may have come from that bundle
+/// ([`super::lost_list`]).
+///
+/// The manifest is fetched when the first content is asked for. An origin that
+/// serves no bundle, or one of other content, has none of it (`None`). One
+/// that does not answer, or answers something else than its manifest says, may
+/// have it the next time (`Err`).
+pub(super) struct ServedContent<'a> {
+    fetch: &'a dyn SeedFetch,
+    /// `None` until it was asked for; then the manifest, if there is one.
+    manifest: Option<Option<SeedManifest>>,
+}
+
+impl<'a> ServedContent<'a> {
+    pub(super) fn new(fetch: &'a dyn SeedFetch) -> Self {
+        Self {
+            fetch,
+            manifest: None,
+        }
+    }
+
+    async fn manifest(&mut self) -> Result<Option<&SeedManifest>, WaferError> {
+        if self.manifest.is_none() {
+            let served = self
+                .fetch
+                .try_get(MANIFEST_URL)
+                .await
+                .map_err(unavailable)?;
+            self.manifest = Some(served.as_deref().and_then(parse_manifest));
+        }
+        Ok(self.manifest.as_ref().and_then(Option::as_ref))
+    }
+
+    /// The content of the workspace file that hashes to `sha256`.
+    pub(super) async fn file(&mut self, sha256: &str) -> Result<Option<Vec<u8>>, WaferError> {
+        let fetch = self.fetch;
+        let files = self.manifest().await?.map(bundle_files).unwrap_or_default();
+        let Some(file) = files.iter().find(|file| file.declared.sha256 == sha256) else {
+            return Ok(None);
+        };
+        fetch_and_verify(fetch, &file.url, file.declared, paths::MAX_FILE_BYTES)
+            .await
+            .map(Some)
+            .map_err(unavailable)
+    }
+
+    /// The artifact that hashes to `sha256`.
+    pub(super) async fn artifact(&mut self, sha256: &str) -> Result<Option<Vec<u8>>, WaferError> {
+        let fetch = self.fetch;
+        let blocks = self.manifest().await?.map(|m| m.blocks.as_slice());
+        let block = blocks
+            .unwrap_or_default()
+            .iter()
+            .find(|block| block.spec.artifact_sha256 == sha256);
+        let Some(block) = block else {
+            return Ok(None);
+        };
+        let url = artifact_url(short_name(&block.spec.name));
+        let bytes = fetch.get(&url).await.map_err(unavailable)?;
+        if blobs::sha256_hex(&bytes) != sha256 {
+            return Err(unavailable(format!(
+                "{url}: not the artifact its manifest names"
+            )));
+        }
+        Ok(Some(bytes))
+    }
+}
+
+fn unavailable(message: String) -> WaferError {
+    WaferError::new(ErrorCode::Unavailable, message)
 }
 
 /// The workspace a bundle's manifest describes: every file at its path, with

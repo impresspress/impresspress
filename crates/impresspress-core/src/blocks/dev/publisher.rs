@@ -110,7 +110,8 @@
 //! it is. Whoever has a reason to look asks [`as_published`] first, and
 //! publishes from its answer: a copy that is not what the manifest says is
 //! then written again like any changed file. An edit asks for the files it
-//! was given, which costs a look at those.
+//! was given, which costs a look at those, and a start that has lost the list
+//! of the files asks for all of them (`super::lost_list`).
 //!
 //! # What cannot be read is never published
 //!

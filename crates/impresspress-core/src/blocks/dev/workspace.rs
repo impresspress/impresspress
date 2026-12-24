@@ -382,14 +382,20 @@ fn block_name_of(path: &str) -> Option<&str> {
 /// workspace: answering "no files" for a workspace that has some would let the
 /// next write save a manifest that had dropped every existing entry. It is
 /// [`ErrorCode::DataLoss`], like other content that was read and is not what
-/// it should be ([`super::content`]).
+/// it should be ([`super::content`]); the next start deals with it
+/// (`super::lost_list`).
 pub async fn load(ctx: &dyn Context) -> Result<Workspace, WaferError> {
     let bytes = match storage::get(ctx, FOLDER, KEY).await {
         Ok((bytes, _info)) => bytes,
         Err(e) if e.code == ErrorCode::NotFound => return Ok(Workspace::default()),
         Err(e) => return Err(e),
     };
-    serde_json::from_slice(&bytes).map_err(|e| {
+    parse(&bytes)
+}
+
+/// The workspace in `bytes`, which were read from [`KEY`].
+pub(super) fn parse(bytes: &[u8]) -> Result<Workspace, WaferError> {
+    serde_json::from_slice(bytes).map_err(|e| {
         WaferError::new(
             ErrorCode::DataLoss,
             format!("dev workspace manifest ({KEY}) did not parse: {e}"),

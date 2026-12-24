@@ -1685,6 +1685,39 @@ pub async fn converge_on_boot(
         .unwrap_or_default())
 }
 
+/// The generations the journal names when a process starts. One that cannot be
+/// loaded is none.
+pub(super) struct AtBoot {
+    /// The one that is live. The published folder holds its site, up to what
+    /// an activation that was cut off has changed.
+    pub live: Option<(GenerationRow, GenerationManifest)>,
+    /// The one [`converge_on_boot`] brings live, unless it cannot.
+    pub in_flight: Option<(GenerationRow, GenerationManifest)>,
+}
+
+/// What [`converge_on_boot`] will find, for [`super::lost_list`], which runs
+/// before it.
+pub(super) async fn at_boot(ctx: &dyn Context) -> Result<AtBoot, WaferError> {
+    async fn load(
+        ctx: &dyn Context,
+        id: Option<String>,
+    ) -> Result<Option<(GenerationRow, GenerationManifest)>, WaferError> {
+        let Some(id) = id else { return Ok(None) };
+        Ok(match load_journalled(ctx, &id).await? {
+            Journalled::Loaded(loaded) => Some(*loaded),
+            Journalled::Dangling(_) => None,
+        })
+    }
+    let state = repo::runtime_state::read(ctx).await?;
+    let in_flight = state
+        .desired_generation_id
+        .filter(|_| state.activation_phase != ActivationPhase::Failed);
+    Ok(AtBoot {
+        live: load(ctx, state.active_generation_id).await?,
+        in_flight: load(ctx, in_flight).await?,
+    })
+}
+
 /// The message an abandoned row is closed with.
 const ABANDONED_AT_BOOT: &str =
     "abandoned at boot: the process ended before this activation finished";

@@ -57,6 +57,7 @@ pub mod control;
 pub mod data_snapshot;
 pub mod gc;
 pub mod generation;
+pub mod lost_list;
 pub mod migrations;
 pub mod offer;
 pub mod paths;
