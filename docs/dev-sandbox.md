@@ -435,9 +435,6 @@ sentence comes a little later, on the screen that says the app couldn't start.
 in-browser Rust compiler — available. The workspace and its database live
 in OPFS.
 
-That is for the compiler. A sandbox of [pages only](#a-sandbox-of-pages-only)
-has none and is not isolated.
-
 In practice that means a **Chromium-based browser** — with WebMCP support
 for an agent to call the tools directly, or without it through the
 [Tool console](#without-webmcp). Safari does not implement the `credentialless` cross-origin-embedder-policy
@@ -445,6 +442,9 @@ mode the sandbox relies on, so it gets no cross-origin isolation and no
 in-browser compiler. In Firefox only an app without the sandbox has been
 tried, and version 148 starts it; the workspace and its compiler are untested
 there.
+
+The isolation is for the compiler. A sandbox of
+[pages only](#a-sandbox-of-pages-only) has none and is not isolated.
 
 ## Resetting
 
