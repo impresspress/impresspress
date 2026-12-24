@@ -4873,11 +4873,10 @@ A dry run executes, for real:
    `build-wasm.yml` every CI run uses.
 3. **`build`** — all five cross-compile targets, packaged as `.tar.gz`/`.zip`
    and uploaded as run artifacts, which GitHub keeps for 90 days. To try one:
-   `gh run download <run-id> -n impresspress-linux-amd64`. The Linux amd64
-   program and both Mac programs are started from their package first
-   (`--version`), and one that does not start is not uploaded. The Linux arm64
-   and the Windows program cannot run on the machines that build them, so a
-   green run does not say whether they start.
+   `gh run download <run-id> -n impresspress-linux-amd64`.
+4. **`start`** — each package on a machine of its kind, unpacked in an empty
+   folder and started, until its site answers on `/health`. The Intel program
+   for macOS runs with Rosetta there.
 
 It does **not** run `publish`, so no draft, no GitHub Release and no tag is created.
 A skipped `publish` does not turn a red run green: a run's conclusion is
@@ -4891,17 +4890,17 @@ otherwise.
 
 GitHub is short of Mac machines at times. A Mac job then ends "cancelled" after
 15 minutes, with "The job was not acquired by Runner of type hosted", and in a
-release `publish` does not run, because it waits for all five packages. When the
-other jobs have ended, take the same run further:
+release `publish` does not run, because it waits for every job before it. When
+the other jobs have ended, take the same run further:
 
 ```bash
 gh run rerun <run-id> --failed
 ```
 
-That builds only what is missing and keeps the packages of the other jobs. It
-works for one day: a build starts from the run's `impresspress-web-pkg`, which
-GitHub keeps no longer than that. Later, `gh run rerun <run-id>` builds
-everything again.
+That runs only what is missing and keeps the packages that are there. When a
+build is missing, it works for one day: a build starts from the run's
+`impresspress-web-pkg`, which GitHub keeps no longer than that. Later,
+`gh run rerun <run-id>` builds everything again.
 
 ## Creating a Release
 
@@ -4926,12 +4925,13 @@ The [Release workflow](../../actions/workflows/release.yml) is intended to:
 1. Check the tag against `Cargo.toml`'s workspace version, and that
    `docs/releases/<tag>.md` has text, and stop if either is wrong
 2. Build binaries for all 5 platforms (Linux amd64/arm64, macOS amd64/arm64, Windows amd64)
-3. Make a **draft** (`gh release create --draft --verify-tag`, so the tag must
+3. Start each of them on a machine of its kind, and stop if one does not serve its site
+4. Make a **draft** (`gh release create --draft --verify-tag`, so the tag must
    already exist — the command will not invent one) with the five packages and
    the text of `docs/releases/<tag>.md`. A draft has no public page: only people
    who can write to this repository see it, on the [Releases page](../../releases)
 
-Step 3 has never executed. If it fails, delete the draft it may have left, which
+Step 4 has never executed. If it fails, delete the draft it may have left, which
 can lack some of the packages, and run it again:
 
 ```bash

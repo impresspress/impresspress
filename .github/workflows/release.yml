@@ -5,9 +5,10 @@ name: Release
 # below has never executed — every line here is untested-by-history rather than
 # proven-by-baseline. The `workflow_dispatch` `dry_run` input exists for
 # exactly that reason: it runs every job this workflow has except
-# `gh release create`, so the version guard, the wasm build and all five
-# cross-compile targets can be exercised on a branch before a tag is ever
-# pushed. Those dry runs are the only runs this workflow has.
+# `gh release create`, so the version guard, the wasm build, all five
+# cross-compile targets and the start of each program can be exercised on a
+# branch before a tag is ever pushed. Those dry runs are the only runs this
+# workflow has.
 #
 # A run on a tag ends with a DRAFT, which has no public page. Publishing it is
 # a step by hand. See `RELEASE.md`.
@@ -201,28 +202,75 @@ jobs:
           zip /tmp/${{ matrix.name }}.zip impresspress.exe
           echo "ASSET=/tmp/${{ matrix.name }}.zip" >> $GITHUB_ENV
 
-      # A package is uploaded only when the program in it starts. The targets
-      # marked `cross` are left out: the machine that builds them cannot run
-      # them. A Mac runs the Intel program with Rosetta.
-      - name: Start the program from its package
-        if: ${{ !matrix.cross }}
-        run: |
-          mkdir "$RUNNER_TEMP/package"
-          cd "$RUNNER_TEMP/package"
-          tar xzf "$ASSET"
-          ./impresspress --version
-
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
           path: ${{ env.ASSET }}
 
+  # Every package, used the way somebody who downloads it uses it: unpacked in
+  # an empty folder on a machine of its kind, and started. That a program was
+  # built, or prints its version, does not say that it serves a site.
+  start:
+    name: Start (${{ matrix.packages }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            packages: impresspress-linux-amd64
+          - os: ubuntu-24.04-arm
+            packages: impresspress-linux-arm64
+          # Both on one machine, which runs the Intel program with Rosetta:
+          # GitHub is short of Mac machines at times.
+          - os: macos-latest
+            packages: impresspress-darwin-*
+          - os: windows-latest
+            packages: impresspress-windows-amd64
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ matrix.packages }}
+          merge-multiple: true
+
+      - name: Unpack, start and ask for /health (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          for package in "$PWD"/*.tar.gz; do
+            echo "=== $package"
+            cd "$(mktemp -d)"
+            tar xz < "$package"
+            file impresspress
+            ./impresspress &
+            curl --no-progress-meter --fail --retry 60 --retry-delay 1 --retry-connrefused http://localhost:8090/health
+            test -s data/impresspress.db
+            kill $!
+            wait $!
+          done
+
+      # `powershell` is the one that comes with Windows; `pwsh` is not.
+      - name: Unpack, start and ask for /health (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $package = Resolve-Path impresspress-windows-amd64.zip
+          Set-Location (New-Item -ItemType Directory "$env:RUNNER_TEMP\site")
+          Expand-Archive $package -DestinationPath .
+          $program = Start-Process .\impresspress.exe -NoNewWindow -PassThru
+          curl.exe --no-progress-meter --fail --retry 60 --retry-delay 1 --retry-connrefused http://localhost:8090/health
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Test-Path data\impresspress.db)) { throw "data\impresspress.db is missing" }
+          Stop-Process $program
+
   # The only job a dry run skips. Everything above it — the guard, the wasm,
-  # all five targets and their packaging — runs identically either way, which
-  # is what makes the dry run worth anything.
+  # all five targets, their packaging and their start — runs identically either
+  # way, which is what makes the dry run worth anything.
   publish:
     name: Make the draft release
-    needs: build
+    needs: [build, start]
     # `inputs` exists only for `workflow_dispatch`, so on a tag push
     # `inputs.dry_run` is null and `null != true` is already true. The explicit
     # `push` arm makes that independent of how the null coerces rather than
