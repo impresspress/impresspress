@@ -46,6 +46,11 @@ pub(crate) fn coerce_param(v: &serde_json::Value) -> serde_json::Value {
 /// Each value is `coerce_param`'d first so arrays/objects still bind as JSON
 /// text.
 ///
+/// sql.js binds a whole number as an integer when it fits 32 bits, and any
+/// other as floating point. A number column stores a whole one as a whole
+/// number either way, exact up to 2^53; a text column stores `1766000000000`
+/// as `1766000000000.0`.
+///
 /// Uses an explicit `Serializer` with `serialize_missing_as_null(true)`
 /// rather than the bare `serde_wasm_bindgen::to_value` free function: the
 /// default serializer maps `serde_json::Value::Null` (any nullable column,
