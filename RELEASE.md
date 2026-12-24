@@ -19,6 +19,17 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Browser: an app starts in Chrome and Edge from version 96
+
+**What changes.** The runtime of an app in the browser is WebAssembly 2.0. A
+release build starts in Chrome and Edge from version 96; until now it took 119.
+Firefox 147 and Safari 26 stay the oldest of theirs, for other reasons
+("Browser requirements" in `docs/dev-sandbox.md`).
+
+**Who has to act.** Nobody. Whoever builds a browser runtime of their own and
+gives `wasm-opt` the switch `--all-features`, as `examples/minimal-browser` did,
+gets the same from the list of switches that is there now.
+
 ### Contact form: a new block and table
 
 **What changes.** Every site has a contact form under `/b/contact/`, and a table

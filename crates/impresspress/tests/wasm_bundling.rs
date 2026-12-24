@@ -30,3 +30,18 @@ fn bundled_wasm_declares_no_sandbox() {
         Ok(impresspress_bundle::bundle::SandboxShell::None)
     );
 }
+
+/// The baked wasm is WebAssembly 2.0 and nothing newer: what every browser in
+/// "Browser requirements" (`docs/dev-sandbox.md`) can compile. rustc writes no
+/// more than that; `wasm-opt` writes whatever its switches in
+/// `crates/impresspress-web/Cargo.toml` allow. If this fails, one of the two
+/// has begun to use something newer, and the browsers without it no longer
+/// start any app this CLI bundles.
+#[test]
+fn bundled_wasm_is_webassembly_2() {
+    if let Err(newer) = wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::WASM2)
+        .validate_all(impresspress::IMPRESSPRESS_WEB_WASM)
+    {
+        panic!("the bundled wasm is not WebAssembly 2.0: {newer}");
+    }
+}
