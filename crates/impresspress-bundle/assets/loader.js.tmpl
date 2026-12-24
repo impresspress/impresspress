@@ -133,6 +133,8 @@ const OPFS_WIPE_ON_RECOVERY = __OPFS_WIPE_ON_RECOVERY__;
 // Each is recovered from as any failure that keeps the data is: one restart,
 // then the stopped screen with the cause, which for 'build' says to rebuild.
 const STAGE_INITIALIZE = 'initialize';
+// And the one the stopped screen adds a sentence for (`renderStoppedUI`).
+const STAGE_OPEN = 'open';
 // How long the shell waits for the app to answer, each time it asks
 // (`askApp`) — however many probes that takes. A pending Service Worker
 // response has no browser-level deadline, and a probe that could not be made
@@ -951,6 +953,10 @@ function renderChoices({ title, said, next, buttons }) {
 // (`dropCaches` says why). Worded for an app that has none as well.
 const MODELS_KEPT = 'Any AI models already downloaded are kept.';
 
+// What to do about a window that keeps nothing. Nothing tells the page that it
+// is in one, so this is worded for a window that is not one as well.
+const LEAVE_PRIVATE_WINDOW = 'If this is a private window, open the page in a normal one.';
+
 // "Reset local data and reload", on both screens below: erase the app's
 // local data — OPFS, whatever the build and whatever the failure — and its
 // own caches (`dropCaches`), clear `localStorage` and `sessionStorage`, and
@@ -979,6 +985,12 @@ function resetButton(failure, status, busy = 'Resetting…') {
 // erasing, not offered as the harmless option. `spent` is the recovery that
 // did not help (RECOVERY_DONE_KEY's value), so the first sentence is about
 // what was actually done.
+//
+// Where the database could not be read, the person is told about private
+// windows too. In Safari's, `getDirectory()` fails with the `UnknownError` that
+// a failing disk gives as well, so `whatIsMissing` cannot say it up front: it
+// would send somebody whose disk fails to another window, and keep these two
+// buttons from them.
 function renderStoppedUI(failure, spent, status) {
     // Read before the card is replaced: the title lives inside it.
     const name = appTitle();
@@ -989,13 +1001,14 @@ function renderStoppedUI(failure, spent, status) {
     } else if (spent === RECOVERY_ERASE_FAILED) {
         tried = "The data stored locally in this browser could not be erased, and restarting didn't help.";
     }
+    const elsewhere = failure.stage === STAGE_OPEN ? `${LEAVE_PRIVATE_WINDOW} ` : '';
     const offered = erases
         ? `You can erase the data stored locally in this browser and try again, or reset, which also clears the app's other settings in this browser. Both start the app from its first page. ${MODELS_KEPT}`
         : `You can try again, which keeps the data stored locally in this browser, or reset, which erases it. Both start the app from its first page. ${MODELS_KEPT}`;
     renderChoices({
         title: `${name} couldn't start`,
         said: stoppedText(failure.cause),
-        next: `${tried} ${offered}`,
+        next: `${tried} ${elsewhere}${offered}`,
         buttons: [
             {
                 id: 'impresspress-retry',
@@ -1381,24 +1394,100 @@ async function enterApp(target, worker, status, waitedMs) {
     }
 }
 
-async function boot() {
-    const status = document.getElementById('status');
+// Whether this browser runs a service worker that is a module, as sw.js is.
+// Firefox before 147 does not, and all that shows it here is that `register()`
+// never reads `type`; asked with an address that is none, it fetches nothing
+// and leaves every registration as it is.
+function runsModuleWorkers() {
+    let read = false;
+    const options = {
+        get type() {
+            read = true;
+            return 'module';
+        },
+    };
+    // It rejects either way, over the address.
+    navigator.serviceWorker.register('http://[', options).catch(() => {});
+    return read;
+}
+
+// How long `whatIsMissing` waits to hear whether this window may store
+// anything. A browser that is well answers within milliseconds.
+const STORAGE_ANSWER_MS = 3_000;
+
+// What this browser lacks, or this window refuses, that the app needs: the
+// sentence `#status` shows, or `null`. `boot` asks before it registers,
+// recovers or erases anything, so somebody who comes back in a window that
+// allows less than the last one keeps the worker and the data that visit left.
+//
+// The questions are about what the WORKER needs: to be a module, and to keep
+// the database and every file with `getDirectory()` and `createWritable()`
+// (`js/bridge.js` in impresspress-browser). The page can answer for it: a
+// browser has these calls in both places or in neither.
+//
+// What the browser lacks comes before what this window refuses: in a browser
+// that is too old, a normal window would be no help.
+async function whatIsMissing() {
     // A service worker (and WebMCP) needs a secure page: https, localhost or
     // 127.0.0.1. On plain http anywhere else the browser has no
-    // `navigator.serviceWorker` at all, and "not supported in this browser"
-    // would blame the wrong thing.
+    // `navigator.serviceWorker` at all, and the next sentence would blame the
+    // wrong thing.
     if (!window.isSecureContext) {
-        status.textContent =
+        return (
             'This site only runs over https or on localhost: browsers start its ' +
-            'service worker only on a secure page, and ' + window.location.origin + ' is not one.';
-        return;
+            'service worker only on a secure page, and ' + window.location.origin + ' is not one.'
+        );
     }
+    const name = appTitle();
     if (!('serviceWorker' in navigator)) {
-        status.textContent = 'Service Workers not supported in this browser.';
-        return;
+        return (
+            `${name} cannot start in this browser. Open this page in Chrome, Edge, Firefox or ` +
+            'Safari itself, not inside another app and not in a private window.'
+        );
     }
-
+    // Safari has had `getDirectory()` since 15.2 and `createWritable()` since 26.
+    const keepsFiles =
+        typeof navigator.storage?.getDirectory === 'function' &&
+        typeof FileSystemFileHandle === 'function' &&
+        'createWritable' in FileSystemFileHandle.prototype;
+    if (!keepsFiles || !runsModuleWorkers()) {
+        return (
+            `${name} needs a newer browser. On an iPhone or iPad, update to iOS 26 or newer. ` +
+            'Anywhere else, update your browser.'
+        );
+    }
+    // A SecurityError is a refusal: a private window of Firefox, or a person
+    // who has switched off what sites may store. Any other error may be a
+    // fault, such as a failing disk's, so the page goes on: the worker meets
+    // it too and reports it, and the recovery ends on the buttons for it. It
+    // goes on as well when no answer comes within STORAGE_ANSWER_MS: only with
+    // a worker to ask can it say that the app takes long (`renderWaitingUI`).
     try {
+        await Promise.race([
+            navigator.storage.getDirectory(),
+            new Promise((goOn) => setTimeout(goOn, STORAGE_ANSWER_MS)),
+        ]);
+    } catch (e) {
+        if (e?.name === 'SecurityError') {
+            console.warn('[__APP_NAME__] this window refuses the storage the app needs:', e);
+            return (
+                `${name} keeps its data in your browser, and this window does not allow that. ` +
+                LEAVE_PRIVATE_WINDOW
+            );
+        }
+    }
+    return null;
+}
+
+async function boot() {
+    const status = document.getElementById('status');
+    try {
+        const missing = await whatIsMissing();
+        if (missing !== null) {
+            status.textContent = missing;
+            return;
+        }
+
         // Recovery path: a SW self-destructed and left its cause, for this
         // page (the breaker) or for whichever boot shell loaded next (the
         // cache entry). Replace the worker in place and drop the app's own

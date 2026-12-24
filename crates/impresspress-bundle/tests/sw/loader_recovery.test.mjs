@@ -410,6 +410,9 @@ const OFFER_KEEPS =
   'You can try again, which keeps the data stored locally in this browser, or reset, which erases it. Both start the app from its first page. Any AI models already downloaded are kept.';
 const OFFER_ERASES =
   "You can erase the data stored locally in this browser and try again, or reset, which also clears the app's other settings in this browser. Both start the app from its first page. Any AI models already downloaded are kept.";
+// Said where the database could not be read, before what the buttons do:
+// that is what a private window of Safari ends on.
+const NORMAL_WINDOW = 'If this is a private window, open the page in a normal one.';
 
 // Every combination of what was spent and what the retry would do. The first
 // sentence is about what was actually done; the second and the button's label
@@ -419,7 +422,7 @@ for (const { spent, stage, wipe, tried, offer, label, erases } of [
   { spent: 'restarted', stage: 'request', wipe: true, tried: RESTART_FAILED, offer: OFFER_KEEPS, label: 'Try again', erases: false },
   { spent: 'restarted', stage: 'load', wipe: true, tried: RESTART_FAILED, offer: OFFER_KEEPS, label: 'Try again', erases: false },
   { spent: 'restarted', stage: 'build', wipe: true, tried: RESTART_FAILED, offer: OFFER_KEEPS, label: 'Try again', erases: false },
-  { spent: 'restarted', stage: 'open', wipe: true, tried: RESTART_FAILED, offer: OFFER_KEEPS, label: 'Try again', erases: false },
+  { spent: 'restarted', stage: 'open', wipe: true, tried: RESTART_FAILED, offer: `${NORMAL_WINDOW} ${OFFER_KEEPS}`, label: 'Try again', erases: false },
   // A refused migration: the cause and "Reset" are shown, and nothing is
   // erased unless the person resets.
   { spent: 'restarted', stage: 'migration', wipe: true, tried: RESTART_FAILED, offer: OFFER_KEEPS, label: 'Try again', erases: false },
