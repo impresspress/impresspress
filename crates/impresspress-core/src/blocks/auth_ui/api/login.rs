@@ -167,6 +167,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
     };
     let issued = match issue_tokens_and_cookie(
         ctx,
+        msg,
         issuance,
         &lifetime,
         &user.id,
@@ -238,7 +239,7 @@ mod tests {
             },
             auth_ui::api::signup,
         },
-        config_vars::POST_LOGIN_REDIRECT_KEY,
+        config_vars::{FRONTEND_URL_KEY, POST_LOGIN_REDIRECT_KEY},
         test_support::{collect_or_panic, output_http_status, output_json, TestContext},
     };
 
@@ -856,5 +857,171 @@ mod tests {
             retry["refresh_token"].is_string(),
             "the next sign-in succeeds: {retry}"
         );
+    }
+
+    // -- The session cookie and the site's address --------------------------
+
+    const MEMBER: &str = "member@example.com";
+    const PASSWORD: &str = "correct-horse-battery";
+
+    /// A site with one account and the sign-in route.
+    async fn site_with_a_member() -> TestContext {
+        let site = TestContext::with_auth().await.with_sign_in_added();
+        site.seed_account(MEMBER, PASSWORD, InitialRole::User).await;
+        site
+    }
+
+    /// The request [`MEMBER`]'s browser sends to sign in at a site it reached
+    /// as `host`, from a page at `origin`.
+    fn sign_in_msg(host: &str, origin: &str) -> Message {
+        let mut msg = crate::test_support::json_post_msg("/b/auth/api/login");
+        msg.set_meta("http.header.host", host);
+        msg.set_meta("http.header.origin", origin);
+        msg
+    }
+
+    /// The `Set-Cookie` that carries the session, from a sign-in through the
+    /// router at `host`, on a page at `origin`.
+    async fn session_cookie(site: &TestContext, host: &str, origin: &str) -> String {
+        let credentials = serde_json::json!({ "email": MEMBER, "password": PASSWORD });
+        let out = site
+            .request_json(sign_in_msg(host, origin), &credentials)
+            .await;
+        let answer = wafer_block::http_codec::collect_http_response(out).await;
+        let body = String::from_utf8_lossy(&answer.body);
+        assert_eq!(answer.status, 200, "{host}, {origin}: {body}");
+        answer
+            .headers
+            .into_iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, value)| value)
+            .find(|value| value.starts_with("auth_token="))
+            .unwrap_or_else(|| panic!("{host}, {origin}: no session cookie"))
+    }
+
+    /// The spellings of a host that names the visitor's own machine.
+    const OWN_MACHINE: [&str; 7] = [
+        "localhost:8090",
+        "127.0.0.1:8090",
+        "[::1]:8090",
+        "LOCALHOST:8090",
+        "localhost.:8090",
+        "0.0.0.0:8090",
+        "[::]:8090",
+    ];
+
+    /// Save `address` as the site's address through the settings API.
+    async fn save_address(site: &mut TestContext, address: &str) {
+        let saved = site.save_setting(FRONTEND_URL_KEY, address).await;
+        let answer = wafer_block::http_codec::collect_http_response(saved).await;
+        let body = String::from_utf8_lossy(&answer.body);
+        assert_eq!(answer.status, 200, "saving {address}: {body}");
+    }
+
+    /// With no address set, the session cookie is `Secure` for every visitor
+    /// but the one on the server's own machine, who opened it over http.
+    #[tokio::test]
+    async fn without_an_address_the_cookie_is_secure_except_on_the_own_machine() {
+        let site = site_with_a_member().await;
+
+        let cookie = session_cookie(&site, "app.example", "https://app.example").await;
+        assert!(cookie.contains("; Secure"), "{cookie}");
+
+        for host in OWN_MACHINE {
+            let cookie = session_cookie(&site, host, &format!("http://{host}")).await;
+            assert!(!cookie.contains("Secure"), "{host}: {cookie}");
+        }
+    }
+
+    /// `http://localhost:5173` is what every site that set no address has
+    /// stored. It describes the own machine only.
+    #[tokio::test]
+    async fn an_address_on_the_own_machine_says_nothing_about_other_hosts() {
+        let site = site_with_a_member().await;
+        site.store_variable(FRONTEND_URL_KEY, "http://localhost:5173", false)
+            .await;
+
+        let cookie = session_cookie(&site, "app.example", "https://app.example").await;
+        assert!(cookie.contains("; Secure"), "{cookie}");
+        let cookie = session_cookie(&site, "localhost:8090", "http://localhost:8090").await;
+        assert!(!cookie.contains("Secure"), "{cookie}");
+    }
+
+    /// A site on plain http in a home or office network signs people in once
+    /// its own address is saved.
+    #[tokio::test]
+    async fn a_saved_http_address_signs_people_in_over_http() {
+        let mut site = site_with_a_member().await;
+        save_address(&mut site, "http://192.168.1.5:8090").await;
+
+        let cookie = session_cookie(&site, "192.168.1.5:8090", "http://192.168.1.5:8090").await;
+        assert!(!cookie.contains("Secure"), "{cookie}");
+    }
+
+    /// An `https` address makes the cookie `Secure` however the request came
+    /// in, behind a proxy that rewrites `Host` as well.
+    #[tokio::test]
+    async fn an_https_address_makes_the_cookie_secure_at_every_host() {
+        let mut site = site_with_a_member().await;
+        save_address(&mut site, "https://app.example").await;
+
+        for host in ["app.example", "127.0.0.1:8090", "localhost:8090"] {
+            let cookie = session_cookie(&site, host, &format!("https://{host}")).await;
+            assert!(cookie.contains("; Secure"), "{host}: {cookie}");
+        }
+    }
+
+    /// A browser drops a `Secure` cookie that comes over plain http, so
+    /// signing in there would look right and leave nobody signed in. It is
+    /// refused before the password is looked at, and the answer says what to
+    /// do: set the address, where it is one that may be set, or use https, at
+    /// the site's address where it has one.
+    #[tokio::test]
+    async fn signing_in_over_http_without_the_address_says_what_to_do() {
+        for (address, host, says) in [
+            (
+                None,
+                "192.168.1.5:8090",
+                "Signing in over http needs this site's address. Set \
+                 WAFER_RUN_SHARED__FRONTEND_URL=http://192.168.1.5:8090 in the server's \
+                 environment and start it again, or open the site over https.",
+            ),
+            (None, "app.example", "Open this site over https to sign in."),
+            (
+                Some("https://app.example"),
+                "192.168.1.5:8090",
+                "Open https://app.example to sign in.",
+            ),
+        ] {
+            let mut site = site_with_a_member().await;
+            if let Some(address) = address {
+                site.set_config(FRONTEND_URL_KEY, address);
+            }
+            let site = crate::blocks::auth_ui::api::CallLog::new(
+                site.running_as(crate::blocks::auth_ui::AUTH_UI_BLOCK_ID),
+            );
+            let msg = sign_in_msg(host, &format!("http://{host}"));
+            let out = handle(&site, &msg, credentials(MEMBER, PASSWORD)).await;
+            let answer = wafer_block::http_codec::collect_http_response(out).await;
+            let body: serde_json::Value =
+                serde_json::from_slice(&answer.body).expect("a JSON answer");
+
+            assert_eq!(answer.status, 400, "{host}: {body}");
+            assert_eq!(body["message"], says, "{host}");
+            assert!(
+                !answer
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("set-cookie")),
+                "{host}: a refused sign-in sets no cookie"
+            );
+            let calls = site.take();
+            assert!(
+                calls
+                    .iter()
+                    .all(|call| call.starts_with("wafer-run/config ")),
+                "{host}: only the settings are read: {calls:?}"
+            );
+        }
     }
 }

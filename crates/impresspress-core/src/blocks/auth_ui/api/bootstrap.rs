@@ -198,6 +198,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
     };
     let issued = match issue_tokens_and_cookie(
         ctx,
+        msg,
         issuance,
         &lifetime,
         &user.id,
@@ -274,6 +275,7 @@ mod tests {
             repo::test_faults::{drop_trigger, fail_inserts_into},
             service::AuthServiceImpl,
         },
+        config_vars::FRONTEND_URL_KEY,
         db_read::{self, Bound},
         platform_state::user_roles,
         test_support::{
@@ -355,15 +357,39 @@ mod tests {
     /// and the body.
     async fn redeem(ctx: &dyn Context, csrf: &str, raw: &str, email: &str) -> (u16, String) {
         let form = format!("token={raw}&email={email}&password=test1234&{csrf}");
-        let out = handle(
-            ctx,
-            &bootstrap_msg(),
-            InputStream::from_bytes(form.into_bytes()),
-        )
-        .await;
-        let response = wafer_block::http_codec::collect_http_response(out).await;
+        let response = post(ctx, &bootstrap_msg(), form).await;
         let body = String::from_utf8(response.body).expect("UTF-8 body");
         (response.status, body)
+    }
+
+    /// The answer to the filled-in form, posted as `msg`.
+    async fn post(
+        ctx: &dyn Context,
+        msg: &Message,
+        form: String,
+    ) -> wafer_block::http_codec::HttpResponseParts {
+        let out = handle(ctx, msg, InputStream::from_bytes(form.into_bytes())).await;
+        wafer_block::http_codec::collect_http_response(out).await
+    }
+
+    /// Redeem `raw` for `admin@example.com` from a browser that has the site
+    /// open at `http://{host}`, and answer the status, the body and the
+    /// cookie it sets, empty for none.
+    async fn redeem_over_http(ctx: &TestContext, host: &str, raw: &str) -> (u16, String, String) {
+        let mut msg = bootstrap_msg();
+        msg.set_meta("http.header.host", host);
+        msg.set_meta("http.header.origin", format!("http://{host}"));
+        let csrf = csrf_field(ctx, &msg);
+        let form = format!("token={raw}&email=admin@example.com&password=test1234&{csrf}");
+        let response = post(ctx, &msg, form).await;
+        let cookie = response
+            .headers
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, value)| value)
+            .unwrap_or_default();
+        let body = String::from_utf8(response.body).expect("UTF-8 body");
+        (response.status, body, cookie)
     }
 
     /// Create an account through the sign-up route's handler.
@@ -430,6 +456,54 @@ mod tests {
         let (status, body) = redeem(&ctx, &csrf, &raw, "b@x.test").await;
         assert_eq!(status, 302, "{body}");
         assert_eq!(roles_of(&ctx, "b@x.test").await.unwrap(), ["admin"]);
+    }
+
+    /// A browser drops the session cookie of a site it has open over http,
+    /// unless the site's address says so. The holder is told what to set
+    /// before the token is spent, and it works there once that is done.
+    #[tokio::test]
+    async fn over_http_a_token_waits_for_the_sites_address() {
+        let ctx = site_on_disk().await;
+        let (raw, hash) = install_token(&ctx, "over-http").await;
+
+        let (status, body, cookie) = redeem_over_http(&ctx, "192.168.1.5:8090", &raw).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            body.contains("Set WAFER_RUN_SHARED__FRONTEND_URL=http://192.168.1.5:8090"),
+            "{body}"
+        );
+        assert_eq!(cookie, "");
+        assert!(bootstrap_tokens::is_valid(&ctx, &hash).await.unwrap());
+
+        ctx.seed_env_vars(&[(FRONTEND_URL_KEY, "http://192.168.1.5:8090")])
+            .await;
+        let (status, body, cookie) = redeem_over_http(&ctx, "192.168.1.5:8090", &raw).await;
+        assert_eq!(status, 302, "{body}");
+        assert!(cookie.starts_with("auth_token="), "{cookie}");
+        assert!(!cookie.contains("Secure"), "{cookie}");
+        assert_eq!(
+            roles_of(&ctx, "admin@example.com").await.unwrap(),
+            ["admin"]
+        );
+    }
+
+    /// The same token also works on the server's own machine, which needs no
+    /// address.
+    #[tokio::test]
+    async fn a_token_refused_over_http_works_on_the_own_machine() {
+        let ctx = site_on_disk().await;
+        let (raw, _) = install_token(&ctx, "own-machine").await;
+
+        let (status, body, _) = redeem_over_http(&ctx, "192.168.1.5:8090", &raw).await;
+        assert_eq!(status, 400, "{body}");
+
+        let (status, body, cookie) = redeem_over_http(&ctx, "localhost:8090", &raw).await;
+        assert_eq!(status, 302, "{body}");
+        assert!(!cookie.contains("Secure"), "{cookie}");
+        assert_eq!(
+            roles_of(&ctx, "admin@example.com").await.unwrap(),
+            ["admin"]
+        );
     }
 
     /// A token makes the first administrator, so one that is still installed

@@ -19,7 +19,7 @@ use wafer_run::{
 
 use crate::{
     capability,
-    config_vars::{APP_NAME_KEY, DEFAULT_APP_NAME, ENVIRONMENT_KEY},
+    config_vars::{APP_NAME_KEY, DEFAULT_APP_NAME},
     crypto::JwtSecret,
     endpoint_match,
     features::FeatureConfig,
@@ -369,31 +369,30 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
             )
         };
 
-        // [SEC-073] Only emit `Access-Control-Allow-Origin: *` in dev.
-        // Advertising `*` to every cross-origin caller in production lets
-        // unauthenticated browser code at any site map the API surface —
-        // now the Public subset, but still reconnaissance. In prod we just
-        // omit the header; non-browser clients (curl, the agent runtime,
-        // server-side fetchers) don't care about CORS so they still see the
-        // body.
-        let environment =
-            match config_client::get_default(ctx, ENVIRONMENT_KEY, "development").await {
-                Ok(environment) => environment,
-                Err(e) => {
-                    return crate::blocks::crud::db_error_internal(
-                        e,
-                        "discovery: environment read failed",
-                    )
-                }
-            };
-        let is_dev = environment.eq_ignore_ascii_case("development");
+        // [SEC-073] Only emit `Access-Control-Allow-Origin: *` on plain HTTP:
+        // on a developer's own machine, and where a site in a home or office
+        // network says so in its address. Advertising `*` to every
+        // cross-origin caller of a public site lets unauthenticated browser
+        // code at any site map the API surface — now the Public subset, but
+        // still reconnaissance. There we just omit the header; non-browser
+        // clients (curl, the agent runtime, server-side fetchers) don't care
+        // about CORS so they still see the body.
+        let on_https = match crate::site_address::cookies_are_secure(ctx, &msg).await {
+            Ok(secure) => secure,
+            Err(e) => {
+                return crate::blocks::crud::db_error_internal(
+                    e,
+                    "discovery: site address read failed",
+                )
+            }
+        };
 
         // Per-caller by construction, like the manifest: a shared cache
         // serving one visitor's document to another would leak the
         // privileged surface. Was `public, max-age=3600` while the document
         // was the same for everyone.
         let mut resp = ResponseBuilder::new().set_header("Cache-Control", "no-store");
-        if is_dev {
+        if !on_https {
             resp = resp.set_header("Access-Control-Allow-Origin", "*");
         }
         return resp.json(&body);
@@ -1337,7 +1336,7 @@ mod discovery_tests {
 
     use super::handle_request;
     use crate::{
-        config_vars::{APP_NAME_KEY, DEFAULT_APP_NAME},
+        config_vars::{APP_NAME_KEY, DEFAULT_APP_NAME, FRONTEND_URL_KEY},
         features::{AllEnabled, FeatureConfig},
         routing,
         test_support::{
@@ -2169,6 +2168,40 @@ mod discovery_tests {
                 cache_control.contains("no-store"),
                 "{path} is per-caller and must not be cached, got: {cache_control:?}"
             );
+        }
+    }
+
+    /// Where the site is on plain HTTP, which is where somebody develops
+    /// against it, a page of any origin may read the documents. On an https
+    /// site no other page's script may.
+    #[tokio::test]
+    async fn other_pages_may_read_the_discovery_documents_on_http_only() {
+        for (address, host, allowed) in [
+            (None, "localhost:8090", Some("*")),
+            (
+                Some("http://192.168.1.5:8090"),
+                "192.168.1.5:8090",
+                Some("*"),
+            ),
+            (None, "app.example", None),
+            (Some("https://app.example"), "localhost:8090", None),
+        ] {
+            let mut ctx = TestContext::new()
+                .await
+                .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
+            if let Some(address) = address {
+                ctx.set_config(FRONTEND_URL_KEY, address);
+            }
+            for path in ["/openapi.json", "/.well-known/agent.json"] {
+                let headers = discovery_headers(&ctx, path, host).await;
+                assert_eq!(
+                    headers
+                        .get("Access-Control-Allow-Origin")
+                        .map(String::as_str),
+                    allowed,
+                    "{address:?}, {host}, {path}"
+                );
+            }
         }
     }
 
@@ -5468,9 +5501,8 @@ mod credential_check_tests {
     //! key) in the `Authorization` header, so step 2 is what resolves it; the
     //! database fault is injected at the wire op the credential check sends.
 
-    use std::{collections::BTreeMap, sync::Arc, time::Duration};
+    use std::sync::Arc;
 
-    use wafer_block_crypto::primitives;
     use wafer_run::{ErrorCode, InputStream, OutputStream, WaferError};
 
     use super::handle_request;
@@ -5479,7 +5511,6 @@ mod credential_check_tests {
         features::AllEnabled,
         test_support::{
             anon_msg, real_block_infos, test_jwt_secret, FailingDbOpContext, TestContext,
-            TEST_JWT_SECRET,
         },
     };
 
@@ -5495,28 +5526,10 @@ mod credential_check_tests {
             .id
     }
 
-    /// An access token for `sub`, signed and issued the way
-    /// `test_support::access_token_for` signs one, so step 2 reads the login
-    /// family's session row as well as `auth_version`. The family is given
-    /// its row, as a sign-in would.
+    /// An access token for `sub`. Its login family has a session row, as
+    /// after a sign-in, so step 2 reads that row as well as `auth_version`.
     async fn bearer(ctx: &TestContext, sub: &str) -> String {
-        let family = uuid::Uuid::new_v4().to_string();
-        crate::test_support::seed_login_family(ctx, sub, &family).await;
-        let derived = primitives::derive_block_key(
-            TEST_JWT_SECRET.as_bytes(),
-            crate::blocks::auth_ui::AUTH_UI_BLOCK_ID,
-        );
-        let mut claims = BTreeMap::new();
-        claims.insert("sub".to_string(), serde_json::json!(sub));
-        claims.insert("type".to_string(), serde_json::json!("access"));
-        claims.insert(
-            "iss".to_string(),
-            serde_json::json!("http://localhost:5173"),
-        );
-        claims.insert("roles".to_string(), serde_json::json!(["user"]));
-        claims.insert("family".to_string(), serde_json::json!(family));
-        let token = primitives::jwt_sign(claims, Duration::from_secs(3600), derived.as_bytes())
-            .expect("test jwt_sign");
+        let token = crate::test_support::access_token_for(ctx, sub, &["user"]).await;
         format!("Bearer {token}")
     }
 

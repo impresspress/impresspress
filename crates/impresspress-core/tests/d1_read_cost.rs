@@ -107,7 +107,7 @@ use impresspress_core::{
         PREPARE_RUNTIME_PLAN_KEY,
     },
     config_source::{RetryMode, VariablesSnapshot},
-    crypto::JwtSecret,
+    crypto::{JwtSecret, ISSUER_WITHOUT_ADDRESS},
     deferred::{self, DeferMode},
     features::BlockSettings,
     platform_state::{block_settings, user_roles, variables, wrap_grants},
@@ -649,7 +649,7 @@ fn access_token(sub: &str) -> String {
     let claims = BTreeMap::from([
         ("sub".to_string(), json!(sub)),
         ("type".to_string(), json!("access")),
-        ("iss".to_string(), json!("http://localhost:5173")),
+        ("iss".to_string(), json!(ISSUER_WITHOUT_ADDRESS)),
         ("roles".to_string(), json!(["admin"])),
         ("family".to_string(), json!(ADMIN_FAMILY)),
     ]);

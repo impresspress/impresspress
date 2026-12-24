@@ -239,7 +239,7 @@ pub async fn handle_revoke(ctx: &dyn Context, msg: &Message) -> OutputStream {
     // live family, `crypto::verify_access_token`). The cookie is cleared and
     // the page sent to sign in (`HX-Redirect`, a full navigation).
     if current_session_family(msg) == Some(family.as_str()) {
-        let cookie = match clear_auth_cookie(ctx).await {
+        let cookie = match clear_auth_cookie(ctx, msg).await {
             Ok(cookie) => cookie,
             Err(e) => return crud::db_error_internal(e, "Could not clear the session cookie"),
         };

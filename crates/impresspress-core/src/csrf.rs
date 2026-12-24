@@ -33,7 +33,10 @@
 //!    browser signal at all — and [`SessionIssuance::oauth_callback`], whose
 //!    cross-site navigation is defended by the single-use PKCE state it
 //!    consumed. The password-path handlers obtain it before any side effect;
-//!    the callback builds it from the state it has just consumed.
+//!    the callback builds it from the state it has just consumed. `verify`
+//!    also refuses a page whose browser would not keep the cookie
+//!    ([`crate::site_address::sign_in_needs_https`]), so nobody signs in and
+//!    finds themselves signed out.
 //!
 //! 2. [`token`] / [`hidden_field`] / [`verify`] — a stateless synchronizer
 //!    token for the plain (non-JS, non-`htmx`) SSR `<form>` POSTs in this
@@ -240,18 +243,29 @@ impl SessionIssuance {
     /// responses, but no origin other than this one may obtain this site's
     /// session cookie.
     ///
+    /// A page on plain HTTP whose browser would drop the session cookie is
+    /// refused with a 400 that says what to do
+    /// ([`crate::site_address::sign_in_needs_https`]).
+    ///
     /// Callers check this before any side effect, so a refused request has
     /// created no account, spent no token and checked no password.
     pub async fn verify(ctx: &dyn Context, msg: &Message) -> Result<Self, OutputStream> {
-        match request_origin(msg) {
-            Origin::SameOrigin | Origin::NoBrowserSignal => Ok(Self { _proof: () }),
-            Origin::CrossOrigin => Err(crate::ui::forbidden_response(
+        if request_origin(msg) == Origin::CrossOrigin {
+            return Err(crate::ui::forbidden_response(
                 ctx,
                 msg,
                 ORIGIN_BLOCKED_REASON,
                 crate::ui::SignedOutAction::SignIn,
             )
-            .await),
+            .await);
+        }
+        match crate::site_address::sign_in_needs_https(ctx, msg).await {
+            Ok(None) => Ok(Self { _proof: () }),
+            Ok(Some(what_to_do)) => Err(crate::http::err_bad_request(&what_to_do)),
+            Err(e) => Err(crate::blocks::crud::db_error_internal(
+                e,
+                "Could not read the site's address",
+            )),
         }
     }
 

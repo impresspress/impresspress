@@ -103,7 +103,7 @@ pub async fn handle(
     // for a database call WRAP refused or a quota stopped: the flow is
     // unfinished rather than concluded, and the cookie expires on its own
     // with the state it names.
-    let clear_binding = match super::state_binding::clear(ctx, state).await {
+    let clear_binding = match super::state_binding::clear(ctx, msg, state).await {
         Ok(clear_binding) => clear_binding,
         Err(e) => return crud::db_error_internal(e, "Could not build the OAuth binding cookie"),
     };
@@ -240,6 +240,7 @@ pub async fn handle(
     // that by construction.
     let issued = match issue_tokens_and_cookie(
         ctx,
+        msg,
         issuance,
         &lifetime,
         &user_id,
@@ -1227,9 +1228,9 @@ mod security_regression_tests {
         set_cookie.split(';').next().unwrap_or("")
     }
 
-    /// The cookie the start endpoint sets for a flow.
-    async fn binding_cookie(ctx: &TestContext, state_id: &str) -> String {
-        crate::blocks::auth_ui::oauth::state_binding::issue(ctx, state_id, 600)
+    /// The cookie the start endpoint sets for the browser that sent `msg`.
+    async fn binding_cookie(ctx: &TestContext, msg: &Message, state_id: &str) -> String {
+        crate::blocks::auth_ui::oauth::state_binding::issue(ctx, msg, state_id, 600)
             .await
             .expect("binding cookie")
     }
@@ -1412,7 +1413,7 @@ mod security_regression_tests {
     async fn callback_msg_at(ctx: &TestContext, host: &str) -> Message {
         let mut msg = callback_msg_unbound();
         msg.set_meta("http.header.host", host);
-        let set_cookie = binding_cookie(ctx, STATE_ID).await;
+        let set_cookie = binding_cookie(ctx, &msg, STATE_ID).await;
         msg.set_meta("http.header.cookie", cookie_header_for(&set_cookie));
         msg
     }
@@ -1518,7 +1519,7 @@ mod security_regression_tests {
         let ctx = OauthFlow::google("csrf-victim2@example.com").ctx().await;
 
         let mut msg = callback_msg_unbound();
-        let foreign = binding_cookie(&ctx, "some-other-state").await;
+        let foreign = binding_cookie(&ctx, &msg, "some-other-state").await;
         msg.set_meta("http.header.cookie", cookie_header_for(&foreign));
 
         assert!(

@@ -162,7 +162,8 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
     // Bind the flow to this browser. The provider echoes `state_id` back to
     // whichever browser follows the callback URL; only the browser holding
     // this cookie may redeem it (see `state_binding`).
-    let binding = match super::state_binding::issue(ctx, &state_id, PKCE_STATE_TTL_SECS).await {
+    let binding = super::state_binding::issue(ctx, msg, &state_id, PKCE_STATE_TTL_SECS).await;
+    let binding = match binding {
         Ok(binding) => binding,
         Err(e) => return crud::db_error_internal(e, "Could not build the OAuth binding cookie"),
     };

@@ -5225,7 +5225,7 @@ pub async fn seed_login_family(ctx: &TestContext, user_id: &str, family: &str) {
 
 /// An access token for the account `sub` carrying `roles`, signed the way
 /// `auth_ui` signs one: the block-derived key from [`TEST_JWT_SECRET`] and
-/// `expected_issuer`'s default issuer. Both `crate::crypto::verify_access_token`
+/// this site's issuer. Both `crate::crypto::verify_access_token`
 /// (and so `pipeline::handle_request`'s step 2 and `AuthServiceImpl`) accept
 /// it. Its `family` is a fresh one, given its session row through
 /// [`seed_login_family`], so `sub` must be an existing account.
@@ -5253,13 +5253,10 @@ pub async fn access_token_signed_with(
     let mut claims = BTreeMap::new();
     claims.insert("sub".to_string(), serde_json::json!(sub));
     claims.insert("type".to_string(), serde_json::json!("access"));
-    // Must match `expected_issuer`'s default
-    // (`crate::crypto::expected_issuer`): a `TestContext` has
-    // no `WAFER_RUN_SHARED__FRONTEND_URL` configured.
-    claims.insert(
-        "iss".to_string(),
-        serde_json::json!("http://localhost:5173"),
-    );
+    let issuer = crate::crypto::expected_issuer(&ctx.fixture())
+        .await
+        .expect("this site's issuer");
+    claims.insert("iss".to_string(), serde_json::json!(issuer));
     claims.insert("roles".to_string(), serde_json::json!(roles));
     claims.insert("family".to_string(), serde_json::json!(family));
     primitives::jwt_sign(claims, Duration::from_secs(3600), derived.as_bytes())

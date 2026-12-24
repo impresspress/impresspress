@@ -9,6 +9,8 @@
 	border-radius: var(--radius-md);
 	margin-bottom: var(--space-4);
 	font-size: var(--text-sm);
+	/* A message may name a setting with its value, which is one long word. */
+	overflow-wrap: anywhere;
 }
 
 /* --accent-danger is 3.76:1 on this tint -- below the 4.5:1 AA floor;

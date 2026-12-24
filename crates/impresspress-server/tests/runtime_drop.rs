@@ -28,12 +28,15 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use impresspress_core::blocks::{
-    auth::{
-        config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
-        JWT_SECRET_KEY,
+use impresspress_core::{
+    blocks::{
+        auth::{
+            config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
+            JWT_SECRET_KEY,
+        },
+        auth_ui::AUTH_UI_BLOCK_ID,
     },
-    auth_ui::AUTH_UI_BLOCK_ID,
+    crypto::ISSUER_WITHOUT_ADDRESS,
 };
 use impresspress_native::{InfraConfig, ListenerEnv};
 use impresspress_server::{boot_native, build_native_runtime, AppHooks};
@@ -125,11 +128,7 @@ fn access_token(master_secret: &str, sub: &str) -> String {
     let claims = std::collections::BTreeMap::from([
         ("sub".to_string(), serde_json::json!(sub)),
         ("type".to_string(), serde_json::json!("access")),
-        // `crypto::expected_issuer`'s default: no frontend URL is configured.
-        (
-            "iss".to_string(),
-            serde_json::json!("http://localhost:5173"),
-        ),
+        ("iss".to_string(), serde_json::json!(ISSUER_WITHOUT_ADDRESS)),
         ("roles".to_string(), serde_json::json!(["admin"])),
         ("family".to_string(), serde_json::json!(FAMILY)),
     ]);

@@ -251,6 +251,7 @@ pub async fn handle(
     // response reaches the browser, no separate login step needed.
     let issued = match issue_tokens_and_cookie(
         ctx,
+        msg,
         issuance,
         &lifetime,
         &user.id,
@@ -368,6 +369,41 @@ mod tests {
             ["user"],
             "signup writes the `user` grant and no other"
         );
+    }
+
+    /// A sign-up signs its browser in, so it needs the site's address over
+    /// http as a sign-in does. It is refused before anything is written, and
+    /// the same address can sign up once the site has one.
+    #[tokio::test]
+    async fn signing_up_over_http_without_the_address_creates_no_account() {
+        let ctx = ctx_with_crypto().await;
+        let (limiter, mut msg) = crate::blocks::auth_ui::api::test_mail_request();
+        msg.set_meta("http.header.host", "192.168.1.5:8090");
+        msg.set_meta("http.header.origin", "http://192.168.1.5:8090");
+        let body = serde_json::json!({
+            "email": "newuser@example.com",
+            "password": "correct-horse-battery",
+        })
+        .to_string();
+        let out = handle(
+            &limiter,
+            &ctx,
+            &msg,
+            InputStream::from_bytes(body.into_bytes()),
+        )
+        .await;
+        let answer = wafer_block::http_codec::collect_http_response(out).await;
+        let answered = String::from_utf8_lossy(&answer.body);
+
+        assert_eq!(answer.status, 400, "{answered}");
+        assert!(
+            answered.contains("Set WAFER_RUN_SHARED__FRONTEND_URL=http://192.168.1.5:8090"),
+            "{answered}"
+        );
+        assert!(users::find_by_email(&ctx, "newuser@example.com")
+            .await
+            .expect("read the accounts")
+            .is_none());
     }
 
     #[tokio::test]

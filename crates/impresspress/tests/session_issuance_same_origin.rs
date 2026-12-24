@@ -22,8 +22,9 @@ use impresspress_core::{
         repo::{sessions, users},
     },
     builder::{boot, GrantSource, InitPolicy},
-    config_vars::CORS_ALLOWED_ORIGINS_KEY,
+    config_vars::{CORS_ALLOWED_ORIGINS_KEY, FRONTEND_URL_KEY},
     csrf::ORIGIN_BLOCKED_REASON,
+    platform_state::variables,
 };
 use impresspress_native::InfraConfig;
 use impresspress_password::pepper::PasswordPeppers;
@@ -61,11 +62,27 @@ fn infra_for(db_path: &Path, storage_root: &Path) -> InfraConfig {
 struct Site {
     wafer: Arc<Wafer>,
     database: Arc<dyn DatabaseService>,
-    _tmp: tempfile::TempDir,
+    files: tempfile::TempDir,
 }
 
 async fn start() -> Site {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    start_over(tempfile::tempdir().expect("tempdir"), &[]).await
+}
+
+/// Start `site` again on the files it left, with `env` exported as well.
+async fn restart(site: Site, env: &[(&str, &str)]) -> Site {
+    let Site {
+        wafer,
+        database,
+        files,
+    } = site;
+    drop((wafer, database));
+    start_over(files, env).await
+}
+
+/// Start the site whose files are in `tmp`, with `env` exported on top of
+/// what every site here exports.
+async fn start_over(tmp: tempfile::TempDir, env: &[(&str, &str)]) -> Site {
     let db_path = tmp.path().join("session_issuance.sqlite3");
     let storage_root = tmp.path().join("storage");
     std::fs::create_dir_all(&storage_root).expect("create storage root");
@@ -74,7 +91,7 @@ async fn start() -> Site {
     let database = impresspress_native::make_database_service(infra.db_type, &infra.db_path, None)
         .await
         .expect("construct sqlite database service");
-    let app_env = HashMap::from([
+    let mut app_env = HashMap::from([
         (
             BOOTSTRAP_ADMIN_EMAIL_KEY.to_string(),
             ADMIN_EMAIL.to_string(),
@@ -88,6 +105,10 @@ async fn start() -> Site {
             PARTNER_ORIGIN.to_string(),
         ),
     ]);
+    app_env.extend(
+        env.iter()
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+    );
     let mut wafer = build_native_runtime(
         &infra,
         database.clone(),
@@ -116,7 +137,7 @@ async fn start() -> Site {
     Site {
         wafer: wafer.bind_all(),
         database,
-        _tmp: tmp,
+        files: tmp,
     }
 }
 
@@ -129,9 +150,15 @@ struct Answer {
 
 impl Answer {
     fn sets_session_cookie(&self) -> bool {
+        self.session_cookie().is_some()
+    }
+
+    fn session_cookie(&self) -> Option<&str> {
         self.headers
             .iter()
-            .any(|(name, value)| name == "set-cookie" && value.starts_with("auth_token="))
+            .filter(|(name, _)| name == "set-cookie")
+            .map(|(_, value)| value.as_str())
+            .find(|value| value.starts_with("auth_token="))
     }
 
     fn header(&self, wanted: &str) -> Option<&str> {
@@ -181,7 +208,18 @@ const CROSS_SITE_FORM: &[(&str, &str)] = &[
 /// POST `body` to `path` through `site-main`, from `127.0.0.1` to `localhost`,
 /// with `headers` on top of `Host` and `Accept: application/json`.
 async fn post(site: &Site, path: &str, headers: &[(&str, &str)], body: &str) -> Answer {
-    let mut all: Vec<(&str, &str)> = vec![("host", "localhost"), ("accept", "application/json")];
+    post_to("localhost", site, path, headers, body).await
+}
+
+/// [`post`] to the site as `host`.
+async fn post_to(
+    host: &str,
+    site: &Site,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Answer {
+    let mut all: Vec<(&str, &str)> = vec![("host", host), ("accept", "application/json")];
     all.extend_from_slice(headers);
     let msg = http_codec::build_http_message("POST", path, "", "127.0.0.1", all);
     let parts = http_codec::collect_http_response(
@@ -397,4 +435,85 @@ async fn a_cross_site_refresh_leaves_the_presented_token_live() {
         rotated.body
     );
     assert!(rotated.sets_session_cookie(), "{:?}", rotated.headers);
+}
+
+/// What an older release stored as the address of every site that set none.
+const OLD_DEFAULT_ADDRESS: &str = "http://localhost:5173";
+
+/// Leave `site` as one that an older release ran: with [`OLD_DEFAULT_ADDRESS`]
+/// stored and marked `updated_by`, and, for a site whose environment has never
+/// named a setting, without the record that one has.
+async fn store_the_old_default(site: &Site, updated_by: &str) {
+    let database = &site.database;
+    variables::set(
+        database,
+        FRONTEND_URL_KEY,
+        OLD_DEFAULT_ADDRESS,
+        "Frontend URL",
+        "",
+        None,
+    )
+    .await
+    .expect("store the old default");
+    let row = variables::find_by_key(database, FRONTEND_URL_KEY)
+        .await
+        .expect("read the address")
+        .expect("the address is stored");
+    let marked = HashMap::from([("updated_by".to_string(), serde_json::json!(updated_by))]);
+    database
+        .update(variables::TABLE, &row.id, marked)
+        .await
+        .expect("mark the address");
+    if updated_by.is_empty() {
+        let record = variables::find_by_key(database, variables::ENV_PRECEDENCE_TRANSITION_KEY)
+            .await
+            .expect("read the record")
+            .expect("the first start had an environment");
+        database
+            .delete(variables::TABLE, &record.id)
+            .await
+            .expect("remove the record");
+    }
+}
+
+/// A site in a home or office network sets its address in the environment and
+/// starts again. The address takes the place of the old default, which nobody
+/// chose, and people sign in over plain http. An administrator's own choice
+/// stays, the same value included.
+#[tokio::test]
+async fn an_address_from_the_environment_replaces_the_old_default() {
+    const ADDRESS: &str = "http://192.168.1.5:8090";
+    for (updated_by, replaced) in [
+        ("", true),
+        (variables::PRE_UPGRADE_SENTINEL, true),
+        ("the-administrators-id", false),
+    ] {
+        let site = start().await;
+        store_the_old_default(&site, updated_by).await;
+        let site = restart(site, &[(FRONTEND_URL_KEY, ADDRESS)]).await;
+
+        let answer = post_to(
+            "192.168.1.5:8090",
+            &site,
+            "/b/auth/api/login",
+            &[("origin", ADDRESS), ("content-type", "application/json")],
+            &admin_credentials(),
+        )
+        .await;
+        let stored = variables::find_by_key(&site.database, FRONTEND_URL_KEY)
+            .await
+            .expect("read the address")
+            .expect("the address is stored");
+
+        if replaced {
+            assert_eq!(answer.status, 200, "{updated_by:?}: {}", answer.body);
+            let cookie = answer.session_cookie().expect("a session cookie");
+            assert!(!cookie.contains("Secure"), "{updated_by:?}: {cookie}");
+            assert_eq!(stored.value, ADDRESS, "{updated_by:?}");
+            assert!(!variables::is_pinned(&stored), "{updated_by:?}");
+        } else {
+            assert_eq!(answer.status, 400, "{updated_by:?}: {}", answer.body);
+            assert_eq!(stored.value, OLD_DEFAULT_ADDRESS, "{updated_by:?}");
+        }
+    }
 }
