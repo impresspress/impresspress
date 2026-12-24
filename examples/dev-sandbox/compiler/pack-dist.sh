@@ -64,8 +64,13 @@ cat <<EOF
 Publish it with:
 
   gh release create $TAG '$TARBALL' \\
+    --latest=false \\
     --title 'Compiler dist $VERSION' \\
     --notes 'Packaged Rubrc toolchain for compiler/PIN.json version $VERSION, built by build-compiler.sh without --fast. Fetched by examples/dev-sandbox/compiler/fetch-dist.sh; nothing else consumes this release.'
+
+--latest=false because the download links on impresspress.org are
+releases/latest/download/...: the label "Latest" belongs to releases of the
+program.
 
 An existing release for this pin takes an upload instead:
 
