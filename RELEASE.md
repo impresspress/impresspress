@@ -44,9 +44,9 @@ that they are elsewhere.
   an export that is left does nothing.
 - **Signing in over plain http** from another machine answers a 400 that says
   what to do, until the site's address is that `http://` address. On the
-  server's own machine it works whatever the address is. With an https address
-  that takes `http://localhost:<port>`, not `http://0.0.0.0:<port>`, and a
-  Safari of version 27 or later.
+  server's own machine it works whatever the address is. On a site with an https
+  address, sign in on the server's own machine at `http://localhost:<port>`, not
+  `http://0.0.0.0:<port>`; in Safari from version 27.
 - **A page at the site's address** is the site's own, whatever a proxy puts in
   `Host`: people sign in, save, sign out and send the contact form there, over
   plain http as well.
