@@ -199,6 +199,25 @@ fn a_short_exported_token_secret_stops_both_deploy_commands_before_they_run_anyt
     );
 }
 
+/// Only a Cloudflare site is deployed. For another target, both deploy commands
+/// say the whole command that does it.
+#[test]
+fn a_deploy_to_another_target_names_the_command_for_cloudflare() {
+    for (action, whole) in [
+        (&[][..], "impresspress deploy --target cloudflare\n"),
+        (
+            &["secret"][..],
+            "impresspress deploy --target cloudflare secret\n",
+        ),
+    ] {
+        let command = [&["deploy", "--target", "native"][..], action].concat();
+        let (ok, said, commands) = run_cli(stand_ins().path(), "", &command, &[]);
+        assert!(!ok, "{said}");
+        assert!(said.contains(whole), "{whole} missing from: {said}");
+        assert_eq!(commands, [] as [&str; 0]);
+    }
+}
+
 /// `deploy secret` sets the secrets in the account the project was built for,
 /// and needs none of the project's other settings.
 #[test]

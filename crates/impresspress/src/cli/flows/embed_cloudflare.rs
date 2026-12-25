@@ -31,7 +31,7 @@ pub async fn build(repo_root: &Path) -> Result<()> {
 async fn build_artifacts(repo_root: &Path, password_hasher: PasswordHasherMode) -> Result<()> {
     let cfg = env::load(repo_root)?;
 
-    let out_dir = repo_root.join("target/impresspress-cloudflare");
+    let out_dir = wrangler::out_dir(repo_root);
     if out_dir.exists() {
         std::fs::remove_dir_all(&out_dir)?;
     }
@@ -114,7 +114,7 @@ pub async fn serve(repo_root: &Path, port: Option<u16>) -> Result<()> {
     let wrangler = first_create::Wrangler::default();
     build_artifacts(repo_root, PasswordHasherMode::Deploy).await?;
 
-    let out_dir = repo_root.join("target/impresspress-cloudflare");
+    let out_dir = wrangler::out_dir(repo_root);
     run_wrangler_dev(&wrangler, &out_dir, port.unwrap_or(8787)).await
 }
 
@@ -312,7 +312,7 @@ async fn run_deploy(
 
     build_artifacts(repo_root, password_hasher_mode).await?;
 
-    let out_dir = repo_root.join("target/impresspress-cloudflare");
+    let out_dir = wrangler::out_dir(repo_root);
     let wrangler_toml = out_dir.join("wrangler.toml");
     // `build()` emits a developer config with a Wrangler build hook for
     // `wrangler dev`. A deploy consumes the artifact already produced by
@@ -392,15 +392,16 @@ async fn run_deploy(
     let leftovers = password_hasher::check_pepper_placement(
         &cf_deploy::wrangler_secret_names(&wrangler_cli, &wrangler_toml)?,
         &cf_deploy::wrangler_secret_names(&wrangler_cli, &hasher_toml)?,
-        &cfg.worker_name,
-        &cfg.password_hasher.worker_name,
+        &wrangler_toml,
+        &hasher_toml,
     )?;
     deployment_gate.pepper_placement_checked()?;
     for name in leftovers {
         eprintln!(
             "-> note: {name} is on the password-hasher Worker and still on {} too, which no \
-             longer reads it; delete it there: npx wrangler secret delete {name} --name {}",
-            cfg.worker_name, cfg.worker_name
+             longer reads it; delete it there: {}",
+            cfg.worker_name,
+            password_hasher::delete_leftover_command(name, &wrangler_toml)
         );
     }
 
@@ -645,8 +646,8 @@ async fn run_deploy(
     Ok(())
 }
 
-/// `impresspress deploy secret`: set the worker secrets the deploy funnel
-/// needs (`IMPRESSPRESS_DEPLOY_TOKEN` + the auth JWT secret) via `wrangler
+/// `impresspress deploy --target cloudflare secret`: set the worker secrets the
+/// deploy funnel needs (`IMPRESSPRESS_DEPLOY_TOKEN` + the auth JWT secret) via `wrangler
 /// secret put`. Each value is taken from the same-named env var when set
 /// (a JWT secret of fewer than 32 bytes is refused), otherwise a fresh 32-byte
 /// hex token is generated — for the JWT secret that signs every user out.
@@ -655,7 +656,7 @@ async fn run_deploy(
 /// `impresspress build --target cloudflare` first), and works in the account
 /// that names; another one in the environment is refused.
 pub async fn deploy_secret(repo_root: &Path) -> Result<()> {
-    let out_dir = repo_root.join("target/impresspress-cloudflare");
+    let out_dir = wrangler::out_dir(repo_root);
     let wrangler_toml = out_dir.join("wrangler.toml");
     if !wrangler_toml.exists() {
         bail!(

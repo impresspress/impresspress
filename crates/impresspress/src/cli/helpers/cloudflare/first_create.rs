@@ -119,6 +119,24 @@ impl Wrangler {
     }
 }
 
+/// `wrangler {arguments}` for a person to copy: with `config`, which names the
+/// Worker and its account, so that it works there from any folder.
+pub fn command_to_copy(arguments: &str, config: &Path) -> String {
+    let path = config.display().to_string();
+    let plain = |c: char| c.is_alphanumeric() || "/._-+:@%,=".contains(c);
+    let path = if path
+        .chars()
+        .all(|c| plain(c) || (cfg!(windows) && c == '\\'))
+    {
+        path
+    } else if cfg!(windows) {
+        format!("\"{path}\"")
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    };
+    format!("wrangler {arguments} --config {path}")
+}
+
 impl WorkerCommands for Wrangler {
     fn worker_exists(&self, config: &Path) -> Result<bool> {
         let output = self
@@ -338,8 +356,8 @@ pub fn plan_main_worker(
         None => bail!(
             "{token_key} is not set. The Worker {worker_name} exists, so this deploy needs the \
              token its /_deploy endpoints were given: export {token_key}=<that value>. If it is \
-             lost, set a new one on the Worker and export the same value: \
-             npx wrangler secret put {token_key} --name {worker_name}"
+             lost, set a new one on the Worker and export the same value: {}",
+            command_to_copy(&format!("secret put {token_key}"), placeholder_config)
         ),
     }
 }
@@ -374,9 +392,9 @@ pub fn resolve_worker_secrets(
                 if let Err(unusable) = JwtSecret::new(value.clone()) {
                     bail!(
                         "{unusable}. It comes from the environment. Unset it, and `impresspress \
-                         deploy` makes one for a Worker that has none (`impresspress deploy \
-                         secret` always sets a new one, which signs everyone out), or export a \
-                         longer one."
+                         deploy --target cloudflare` makes one for a Worker that has none \
+                         (`impresspress deploy --target cloudflare secret` always sets a new \
+                         one, which signs everyone out), or export a longer one."
                     );
                 }
             }
@@ -399,31 +417,34 @@ pub fn put_worker_secrets(
 ) -> Result<()> {
     for secret in secrets {
         commands.secret_put(config, secret.name, &secret.value)?;
-        report_worker_secret(secret);
+        print!("{}", worker_secret_report(secret, config));
     }
     Ok(())
 }
 
-/// Tell the operator what was set. A generated deploy token is printed, with
-/// the export every later deploy needs; no other value is printed.
-fn report_worker_secret(secret: &WorkerSecret) {
+/// What the operator reads once `secret` is set on `config`'s Worker. A
+/// generated deploy token is in it, with the export every later deploy needs;
+/// no other value is.
+fn worker_secret_report(secret: &WorkerSecret, config: &Path) -> String {
     let name = secret.name;
     if !secret.generated {
-        println!("-> set worker secret {name} (from env {name})");
-        return;
+        return format!("-> set worker secret {name} (from env {name})\n");
     }
-    println!("-> generated and set worker secret {name}");
+    let mut report = format!("-> generated and set worker secret {name}\n");
     if name == DEPLOY_TOKEN_KEY {
-        println!(
-            "   IMPORTANT: export this for future `impresspress deploy` runs:\n     \
+        report += &format!(
+            "   IMPORTANT: export this for future `impresspress deploy --target cloudflare` \
+             runs:\n     \
              export {name}={}\n   \
              It is printed here once. If this output is a CI log others can read, rotate it \
-             (npx wrangler secret put {name} --name <worker_name>) and store the \
+             ({}) and store the \
              new value as a CI secret; a first deploy with {name} already exported uses that \
-             value and prints nothing.",
-            secret.value
+             value and prints nothing.\n",
+            secret.value,
+            command_to_copy(&format!("secret put {name}"), config)
         );
     }
+    report
 }
 
 /// Create the main Worker as a placeholder and give it `secrets`, returning
@@ -447,8 +468,8 @@ pub fn create_main_worker(
     if commands.worker_exists(placeholder_config)? {
         bail!(
             "the Worker {worker_name} was absent when this deploy started and exists now; \
-             nothing was deployed over it. Rerun `impresspress deploy` with {token_key} set to \
-             the token that Worker was given."
+             nothing was deployed over it. Rerun `impresspress deploy --target cloudflare` with \
+             {token_key} set to the token that Worker was given."
         );
     }
     commands.deploy(placeholder_config)?;
@@ -605,11 +626,57 @@ mod tests {
             .unwrap_err()
             .to_string();
             assert!(
-                err.contains("npx wrangler secret put IMPRESSPRESS_DEPLOY_TOKEN --name site"),
+                err.ends_with(": wrangler secret put IMPRESSPRESS_DEPLOY_TOKEN --config p.toml"),
                 "{err}"
             );
             assert_eq!(commands.calls(), ["exists p.toml", "list p.toml"]);
         }
+    }
+
+    /// A generated deploy token is shown with the command that replaces it.
+    #[test]
+    fn a_generated_deploy_token_comes_with_the_command_that_replaces_it() {
+        let [token, jwt] = &secrets("new")[..] else {
+            panic!("two secrets");
+        };
+        let report = |secret: &WorkerSecret, generated| {
+            let secret = WorkerSecret {
+                generated,
+                ..secret.clone()
+            };
+            worker_secret_report(&secret, Path::new("p.toml"))
+        };
+        let command = "(wrangler secret put IMPRESSPRESS_DEPLOY_TOKEN --config p.toml)";
+        let shown = report(token, true);
+        assert!(shown.contains(command), "{shown}");
+        assert!(shown.contains(&token.value), "{shown}");
+        for other in [report(token, false), report(jwt, true)] {
+            assert_eq!(other.lines().count(), 1, "{other}");
+            assert!(!other.contains(&token.value) && !other.contains(&jwt.value));
+        }
+    }
+
+    /// The shell reads the config's path as one word, whatever is in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_to_copy_gives_wrangler_the_path_of_the_config() {
+        for path in [
+            "/a/wrangler.toml",
+            "/it's a $HOME/w (1).toml",
+            "/a;b/*.toml",
+        ] {
+            let command = command_to_copy("secret list", Path::new(path));
+            let words = Command::new("sh")
+                .args(["-c", &format!("printf '%s\n' {command}")])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(words.stdout).unwrap(),
+                format!("wrangler\nsecret\nlist\n--config\n{path}\n")
+            );
+        }
+        let plain = command_to_copy("secret list", Path::new("/a/wrangler.toml"));
+        assert_eq!(plain, "wrangler secret list --config /a/wrangler.toml");
     }
 
     /// An absent Worker needs no token up front, whether or not one is set.
@@ -803,8 +870,8 @@ mod tests {
             "31 bytes, need at least 32",
             "comes from the environment",
             "Unset it",
-            "`impresspress deploy` makes one for a Worker that has none",
-            "`impresspress deploy secret` always sets a new one",
+            "`impresspress deploy --target cloudflare` makes one for a Worker that has none",
+            "`impresspress deploy --target cloudflare secret` always sets a new one",
         ] {
             assert!(err.contains(expected), "no {expected:?} in: {err}");
         }

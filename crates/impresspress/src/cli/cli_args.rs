@@ -83,8 +83,9 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = PasswordHasherMode::Deploy)]
         password_hasher: PasswordHasherMode,
 
-        /// Optional subaction. Bare `impresspress deploy` runs the full deploy;
-        /// `impresspress deploy secret` provisions worker secrets instead.
+        /// Optional subaction. Without one, the full deploy runs;
+        /// `impresspress deploy --target cloudflare secret` provisions worker
+        /// secrets instead.
         #[command(subcommand)]
         action: Option<DeployAction>,
     },

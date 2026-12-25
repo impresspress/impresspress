@@ -176,7 +176,8 @@ fn deploy_with(
 ) -> (bool, String, Vec<String>) {
     fs::write(
         answers.join("secrets"),
-        "IMPRESSPRESS_DEPLOY_TOKEN\nWAFER_RUN__AUTH__JWT_SECRET\n",
+        "IMPRESSPRESS_DEPLOY_TOKEN\nWAFER_RUN__AUTH__JWT_SECRET\n\
+         IMPRESSPRESS_PASSWORD_PEPPER_KEY\n",
     )
     .unwrap();
     fs::write(answers.join("preview"), spawn_preview(prepare)).unwrap();
@@ -251,6 +252,22 @@ fn every_wrangler_command_of_a_deploy_works_in_the_projects_account() {
             );
         }
     }
+}
+
+/// Both Workers of these deploys hold a password pepper, which only the
+/// password hasher reads. The deploy goes on, and says how to delete the main
+/// Worker's: with the config it asked for that Worker's secrets.
+#[test]
+fn a_deploy_names_the_command_that_deletes_a_pepper_nothing_reads() {
+    let (_, said, commands) = deploy(prepared(), Some("/wrangler-candidate.toml"));
+    let config = commands
+        .iter()
+        .filter_map(|run| run.strip_prefix("secret list --format json --config "))
+        .find(|config| config.ends_with("impresspress-cloudflare/wrangler.toml"))
+        .unwrap_or_else(|| panic!("{commands:?}\n{said}"));
+    let command =
+        format!("wrangler secret delete IMPRESSPRESS_PASSWORD_PEPPER_KEY --config {config}\n");
+    assert_says(&said, &[&command]);
 }
 
 /// Every one of `parts` is in `said`.

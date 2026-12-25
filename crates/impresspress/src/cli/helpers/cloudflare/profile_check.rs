@@ -36,6 +36,7 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
+use impresspress_core::release_inventory::MAIN_WORKER_CONFIG;
 
 /// Warn if the WASM exceeds this size. At the slow end of Liftoff's cited
 /// range (~10 MB/sec), the real 1000ms startup budget buys about 10 MB
@@ -118,6 +119,13 @@ fn workspace_manifest(repo_root: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(path.trim_end_matches(['\n', '\r'])))
 }
 
+/// The command that profiles the start of the main Worker, from the project's
+/// folder. `check startup` hands `--args` to the `wrangler deploy --dry-run`
+/// that bundles the Worker, and splits it at each space.
+fn startup_profile_command() -> String {
+    format!("wrangler check startup --args \"--config {MAIN_WORKER_CONFIG}\"")
+}
+
 /// Measure the produced WASM and warn if it's likely to exceed the
 /// startup-CPU cap. Called after `worker-build` finishes.
 pub fn check_wasm_size(wasm_path: &Path) -> Result<()> {
@@ -143,10 +151,12 @@ pub fn check_wasm_size(wasm_path: &Path) -> Result<()> {
     eprintln!("    `1102`/`exceededCpu`, which is a separate, much larger budget.");
     eprintln!();
     eprintln!("    This byte count is a heuristic. For an authoritative answer:");
-    eprintln!("      - `wrangler check startup` profiles real startup CPU time");
-    eprintln!("        (locally — your machine, not Cloudflare's edge hardware).");
-    eprintln!("      - `wrangler deploy --dry-run` / `versions upload` re-validates");
-    eprintln!("        against the real 1000ms cap before anything goes live.");
+    eprintln!("      - `{}`", startup_profile_command());
+    eprintln!("        profiles real startup CPU time (locally — your machine, not");
+    eprintln!("        Cloudflare's edge hardware).");
+    eprintln!("      - `impresspress deploy --target cloudflare` uploads a version first,");
+    eprintln!("        which Cloudflare checks against the real 1000ms cap before");
+    eprintln!("        anything goes live.");
     eprintln!();
     eprintln!("    Levers, in priority order:");
     eprintln!("      1. Verify [profile.release] in Cargo.toml is set for size:");
@@ -454,6 +464,17 @@ panic = "abort"
         );
         assert_eq!(issues.len(), 1, "{issues:?}");
         assert!(issues[0].contains("[profile.release] is missing"));
+    }
+
+    /// The profile is of this project's Worker: a deploy without a config takes
+    /// the first one that wrangler finds.
+    #[test]
+    fn the_profile_command_names_the_generated_config() {
+        assert_eq!(
+            startup_profile_command(),
+            "wrangler check startup --args \
+             \"--config target/impresspress-cloudflare/wrangler.toml\""
+        );
     }
 
     #[test]

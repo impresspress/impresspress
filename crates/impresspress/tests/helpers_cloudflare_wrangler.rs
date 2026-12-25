@@ -474,7 +474,10 @@ fn a_bootstrap_admin_credential_in_the_main_workers_vars_is_refused() {
                     err.contains(var)
                         && err.contains(table)
                         && err.contains(why)
-                        && err.contains(&format!("wrangler secret put {var} --name wafer-site`")),
+                        && err.contains(&format!(
+                            "`wrangler secret put {var} --config {}`",
+                            out.join("wrangler.toml").display()
+                        )),
                     "{err}"
                 );
                 assert!(!err.contains(value), "the error echoed the value: {err}");
@@ -550,8 +553,10 @@ fn a_pepper_setting_in_the_main_workers_vars_is_refused() {
             let err = format!("{:#}", result.expect_err(var));
             assert!(
                 err.contains(var)
-                    && err.contains("wrangler secret put")
-                    && err.contains("--name wafer-site-password-hasher"),
+                    && err.contains(&format!(
+                        "`wrangler secret put {var} --config {}`",
+                        out.join(PASSWORD_HASHER_CONFIG_FILE).display()
+                    )),
                 "{err}"
             );
             assert!(!err.contains(key), "the error echoed the key: {err}");
@@ -592,9 +597,10 @@ fn a_pepper_setting_in_the_main_workers_vars_is_refused() {
     cfg.wrangler_overrides_path = None;
     let body = fs::read_to_string(generate(&cfg, repo_root, &out).unwrap()).unwrap();
     assert!(
-        body.contains(
-            "wrangler secret put IMPRESSPRESS_PASSWORD_PEPPER_KEY --name wafer-site-password-hasher"
-        ),
+        body.contains(&format!(
+            "`wrangler secret put {PASSWORD_PEPPER_KEY_VAR} --config {}`",
+            out.join(PASSWORD_HASHER_CONFIG_FILE).display()
+        )),
         "the generated file says where the key goes:\n{body}"
     );
 }
@@ -721,7 +727,10 @@ head_sampling_rate = 0.25
     .unwrap();
     assert_eq!(parsed, expected, "{body}");
     assert!(
-        body.contains("--name wafer-site-password-hasher"),
+        body.contains(&format!(
+            "--config {}`",
+            out.join(PASSWORD_HASHER_CONFIG_FILE).display()
+        )),
         "the file says where the pepper secrets go:\n{body}"
     );
 }
