@@ -278,14 +278,13 @@ mod tests {
         let mut msg = anon_msg("retrieve", "/b/x/page");
         msg.set_meta("http.header.accept", "text/html");
         msg.set_meta(META_CSP, SITE);
-        let msg = match step
+        let Err(TerminalNotResponse::Continue(msg)) = step
             .handle(&ctx, msg, InputStream::empty())
             .await
             .collect_buffered()
             .await
-        {
-            Err(TerminalNotResponse::Continue(msg)) => msg,
-            _ => panic!("the step continues"),
+        else {
+            panic!("the step continues")
         };
         assert_ne!(msg.get_meta(META_CSP), SITE);
 
