@@ -57,13 +57,16 @@ A `metadata` that is already stored and was only `true` or `false` comes back as
 crash of the browser is there at every later start, in every Chromium too: the
 database, the stored files and the folders they are in. For that, each start of
 the app's worker makes and removes sixty empty files before it writes anything
-else. That takes some milliseconds and leaves nothing.
+else. That takes some milliseconds and leaves nothing. While the browser has no
+room left for the app, this can fail. It is tried again before every write, and
+what is stored before it succeeds may still be lost after a crash.
 
 An empty file `impresspress.saved` now lies beside `impresspress.db`. It says
 that a database was saved here. A start that finds it, or a stored file, but no
 database does not begin with an empty one: the app stops, says what is missing,
 and offers "Try again" and "Reset local data and reload". It erases nothing by
-itself.
+itself. A reset that was cut short, because the page was closed say, is finished
+by the next start.
 
 **Why.** Chromium up to 160 can lose what is written after a crash.
 

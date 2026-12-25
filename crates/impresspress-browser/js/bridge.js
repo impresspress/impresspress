@@ -18,6 +18,13 @@ const DB_FILENAME = 'impresspress.db';
  */
 const SAVED_MARK = 'impresspress.saved';
 
+/**
+ * An empty file that says an erase of the app's data was begun: `eraseData` in
+ * `loader.js.tmpl` (the same name there) makes it, removes the database before
+ * anything else, and this file last.
+ */
+const ERASE_MARK = 'impresspress.erasing';
+
 // ─── Database (sql.js) ────────────────────────────────────────────────────────
 
 /**
@@ -25,15 +32,21 @@ const SAVED_MARK = 'impresspress.saved';
  * or an empty one on a first run. Then sets the connection up — see
  * `configureConnection`.
  *
- * Opening has four outcomes, and only the first starts empty:
+ * Opening has five outcomes, and only the first two start empty:
  * - **First run.** `getFileHandle` rejects with `NotFoundError` and nothing
- *   says that a database was ever saved here (`wasSavedBefore`), so it is new.
- *   The same with a zero-length file. `createWritable()`
+ *   says that a database was ever saved here (`SAVED_MARK`, `hasStoredFiles`),
+ *   so it is new. The same with a zero-length file. `createWritable()`
  *   writes a swap file that replaces the original only on `close()`, so a
  *   flush killed halfway never leaves an empty file behind; the only
  *   zero-length one is the file `exportToOpfs`'s `getFileHandle(…,
  *   {create: true})` made before its first write was committed, which never
  *   held data.
+ * - **Erased.** There is no file, or an empty one, and an erase was begun and
+ *   did not get to its end (`ERASE_MARK`): what is left was to go as well, so
+ *   what can be removed is, and the app starts as on a first run. A database
+ *   that is there is opened, whatever the mark says: the erase did not get to
+ *   it, or could not remove it and the person went on without erasing, or it
+ *   was saved since.
  * - **Missing.** There is no file, or an empty one, and a database was saved
  *   here before: the browser has lost it. Rejects with an `Error` whose `name`
  *   is `'DatabaseMissing'` and whose message is for the person who opened the
@@ -70,6 +83,7 @@ export async function dbInit() {
     _db = null;
     let SQL;
     let existingData;
+    let erasing;
     let missing;
     _newBlock = null;
     try {
@@ -77,8 +91,11 @@ export async function dbInit() {
             locateFile: () => SQL_WASM_PATH,
         });
         existingData = await readDatabaseFile();
-        _markedSaved = await isMarkedSaved();
-        missing = !existingData && (_markedSaved || (await hasStoredFiles()));
+        erasing = await isInRoot(ERASE_MARK);
+        if (!existingData && erasing) await removeLeftovers();
+        const marked = await isInRoot(SAVED_MARK);
+        missing = !existingData && !erasing && (marked || (await hasStoredFiles()));
+        _markedSaved = marked && existingData !== null;
     } catch (cause) {
         throw databaseUnreadable(cause);
     }
@@ -94,6 +111,15 @@ export async function dbInit() {
             await dbFlush();
         } catch (e) {
             console.warn('impresspress: could not save the database at the start; the next save tries again:', e);
+        }
+    }
+    // Only beside a saved database: without one, the next start needs it. One
+    // that stays is removed by the next start.
+    if (erasing && _markedSaved) {
+        try {
+            await (await navigator.storage.getDirectory()).removeEntry(ERASE_MARK);
+        } catch (e) {
+            console.warn('impresspress: could not note that the erase is done; the next start tries again:', e);
         }
     }
 }
@@ -120,14 +146,29 @@ async function readDatabaseFile() {
 /** Whether `SAVED_MARK` is there, as far as this worker knows. */
 let _markedSaved = false;
 
-async function isMarkedSaved() {
+/** Whether there is a file of this name beside the database. */
+async function isInRoot(name) {
     const root = await navigator.storage.getDirectory();
     try {
-        await root.getFileHandle(SAVED_MARK);
+        await root.getFileHandle(name);
         return true;
     } catch (e) {
         if (e && e.name === 'NotFoundError') return false;
         throw e;
+    }
+}
+
+/** Remove what an erase that did not get to its end has left, as far as that can be done. */
+async function removeLeftovers() {
+    const root = await navigator.storage.getDirectory();
+    const names = [];
+    for await (const [name] of root.entries()) if (name !== ERASE_MARK) names.push(name);
+    for (const name of names) {
+        try {
+            await root.removeEntry(name, { recursive: true });
+        } catch (e) {
+            console.warn('impresspress: could not remove what an erase has left:', e);
+        }
     }
 }
 

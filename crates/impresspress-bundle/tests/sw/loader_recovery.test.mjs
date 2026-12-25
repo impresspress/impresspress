@@ -71,6 +71,8 @@ const KEEPING = `${STOPPED} — restarting it; the data stored locally in this b
 const REPLACEMENT = `/sw.js?recovery=${NOW}`;
 const DEATH = { id: '0f8fad5b-d9cb-469f-a165-70867728950e' };
 
+// The steps of an erase of the one file there is.
+const ERASED = ['create impresspress.erasing', 'erase app.sqlite', 'erase impresspress.erasing'];
 // The breaker as the loader writes it: what the worker reported, and when
 // this page was told. A report with no death id is held as `''`.
 const breaker = (cause, stage, { id = '', at = NOW } = {}) =>
@@ -898,7 +900,7 @@ for (const [branch, search, destination] of [
       assert.deepEqual(resetting.events, [
         'register /sw.js',
         `register ${REPLACEMENT}`,
-        'erase app.sqlite'
+        ...ERASED
       ]);
       assert.equal(resetting.probes[2].url, `${ORIGIN}/`);
     });
@@ -1398,7 +1400,7 @@ test('an erase is recorded as done only once it is', async () => {
   });
   await shell.booted;
 
-  assert.deepEqual(shell.opfs(), ['app.sqlite'], 'what could be removed was');
+  assert.deepEqual(shell.opfs(), ['app.sqlite', 'impresspress.erasing'], 'what could be removed was');
   assert.deepEqual(shell.written(RECOVERY_DONE), ['restarted', 'erase-failed']);
   assert.deepEqual(shell.registeredUrls, [REPLACEMENT], 'the restart still happens');
 
@@ -1424,7 +1426,7 @@ test('the automatic recovery erases once its replacement is registered', async (
   const shell = loadShell({ stop: left('initialize'), now: NOW, wipe: true });
   await shell.booted;
 
-  assert.deepEqual(shell.events, [`register ${REPLACEMENT}`, 'erase app.sqlite']);
+  assert.deepEqual(shell.events, [`register ${REPLACEMENT}`, ...ERASED]);
 });
 
 test('a replacement that cannot be registered erases nothing, even where the failure would erase', async () => {
@@ -1473,7 +1475,7 @@ test('a button’s erase that does not complete is shown, and the app is not ent
     assert.equal(shell.probes.length, 0);
     assert.deepEqual(shell.location.replaced, []);
     assert.equal(shell.session.getItem(RECOVERY_DONE), 'erase-failed');
-    assert.deepEqual(shell.opfs(), ['app.sqlite']);
+    assert.deepEqual(shell.opfs(), ['app.sqlite', 'impresspress.erasing']);
 
     // Trying again tries the erase again, on another replacement…
     await shell.stuck('impresspress-retry').click();
@@ -1482,8 +1484,40 @@ test('a button’s erase that does not complete is shown, and the app is not ent
     // …and going on without it is the person's to choose.
     await shell.stuck('impresspress-continue').click();
     assert.deepEqual(shell.location.replaced, [`${ORIGIN}/`]);
-    assert.deepEqual(shell.opfs(), ['app.sqlite']);
+    assert.deepEqual(shell.opfs(), ['app.sqlite', 'impresspress.erasing']);
   }
+});
+
+// The page can be closed after any step. bridge.js's `dbInit` starts anew where
+// it finds the mark and no database, and keeps a database it finds: its test
+// (`js/test/db_init.test.mjs`) ends an erase after each of these steps.
+test('an erase says that it has begun, removes the database first, and last what it said', async () => {
+  const erase = async (options) => {
+    const shell = loadShell({
+      stop: left('initialize'),
+      now: NOW,
+      wipe: true,
+      opfsFiles: ['a', 'impresspress.saved', 'impresspress.db', 'storage'],
+      ...options
+    });
+    await shell.booted;
+    return shell;
+  };
+  const steps = ['impresspress.db', 'a', 'impresspress.saved', 'storage'].map((name) => `erase ${name}`);
+  const whole = await erase({});
+  assert.deepEqual(whole.events.slice(1), ['create impresspress.erasing', ...steps, 'erase impresspress.erasing']);
+  assert.deepEqual(whole.opfs(), []);
+
+  const part = await erase({ eraseFails: ['storage'] });
+  assert.deepEqual(part.events.slice(1), ['create impresspress.erasing', ...steps]);
+  assert.deepEqual(part.opfs(), ['storage', 'impresspress.erasing']);
+
+  // One that was begun before is not listed twice, and a full disk stops none.
+  const again = await erase({ opfsFiles: ['impresspress.erasing', 'storage'] });
+  assert.deepEqual(again.opfs(), []);
+  const full = await erase({ eraseFails: ['impresspress.erasing'] });
+  assert.deepEqual(full.opfs(), []);
+  assert.deepEqual(full.written(RECOVERY_DONE), ['restarted', 'erased']);
 });
 
 test('a recovery that erases nothing never says it erased', async () => {
@@ -1749,7 +1783,7 @@ test('a reset completes in its order: replacement in, then the erase, then the a
 
   await shell.stuck('impresspress-reset').click();
 
-  assert.deepEqual(shell.events, [`register ${REPLACEMENT}`, 'erase app.sqlite']);
+  assert.deepEqual(shell.events, [`register ${REPLACEMENT}`, ...ERASED]);
   assert.deepEqual(shell.opfs(), []);
   assert.equal(shell.probes.length, 1);
   assert.equal(shell.location.reloads, 1);
@@ -1875,7 +1909,7 @@ test('the automatic erase holds the erase lock from before the replacement is re
   const shell = loadShell({ stop: left('initialize'), now: NOW, wipe: true });
   await shell.booted;
 
-  assert.deepEqual(shell.events, [`register ${REPLACEMENT}`, 'erase app.sqlite']);
+  assert.deepEqual(shell.events, [`register ${REPLACEMENT}`, ...ERASED]);
   assert.ok(shell.registeredHolding[0].includes('__impresspress_erase'), shell.registeredHolding);
   assert.ok(shell.erasedHolding[0].includes('__impresspress_erase'), shell.erasedHolding);
   assert.deepEqual(shell.heldNow(), [], 'and let go once the erase is done');
@@ -1909,7 +1943,7 @@ test('a reset holds the erase lock from before registering until its erase, afte
 
   await shell.stuck('impresspress-reset').click();
 
-  assert.deepEqual(shell.events, [`register ${REPLACEMENT}`, 'erase app.sqlite']);
+  assert.deepEqual(shell.events, [`register ${REPLACEMENT}`, ...ERASED]);
   for (const locks of [shell.registeredHolding[0], shell.erasedHolding[0]]) {
     assert.ok(locks.includes('__impresspress_erase') && locks.includes('__impresspress_reset'), locks);
   }
@@ -1998,7 +2032,7 @@ test('a reset whose replacement activates after the choice is shown carries on b
   await shown(shell, 'impresspress-wait');
   while (shell.location.reloads === 0) await new Promise((resolve) => setTimeout(resolve, 5));
 
-  assert.deepEqual(shell.events, [`register ${REPLACEMENT}`, 'activated late', 'erase app.sqlite']);
+  assert.deepEqual(shell.events, [`register ${REPLACEMENT}`, 'activated late', ...ERASED]);
   assert.deepEqual(shell.opfs(), []);
   assert.deepEqual(shell.heldNow(), []);
 });
@@ -2048,7 +2082,7 @@ test('the automatic erase waits for the replacement to activate, holding the loc
   assert.deepEqual(shell.lockRequests.length, 1, 'the recovery lock was let go meanwhile');
 
   while (shell.location.reloads === 0) await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.deepEqual(shell.events, [`register ${REPLACEMENT}`, 'activated late', 'erase app.sqlite']);
+  assert.deepEqual(shell.events, [`register ${REPLACEMENT}`, 'activated late', ...ERASED]);
   assert.deepEqual(shell.opfs(), []);
   assert.deepEqual(shell.heldNow(), []);
   assert.deepEqual(shell.written(RECOVERY_DONE).slice(-1), ['erased']);

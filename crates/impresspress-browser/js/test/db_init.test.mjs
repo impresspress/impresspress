@@ -164,6 +164,80 @@ test('reading makes no folder', async () => {
     await assert.rejects((await root()).getDirectoryHandle('storage'), missing);
 });
 
+// The steps of `eraseData` in the boot shell (`loader.js.tmpl`; its own tests
+// pin their order): the mark, the database, the rest in any order, the mark.
+const ERASING = 'impresspress.erasing';
+const REST = ['storage', SAVED_MARK, 'of-another-app.txt'];
+const ERASES = [REST, [...REST].reverse()].map((rest) => [`+${ERASING}`, DB_FILENAME, ...rest, ERASING]);
+for (const steps of ERASES) {
+    for (let done = 0; done <= steps.length; done++) {
+        const last = done ? steps[done - 1] : 'nothing';
+        test(`an erase that ends after "${last}" (${steps[2]} first) is followed by a start without a question`, async () => {
+            await saved();
+            await bridge.storagePut('site', 'blog/a', text('a'), 'text/plain');
+            await (await root()).getFileHandle('of-another-app.txt', { create: true });
+            for (const step of steps.slice(0, done)) {
+                if (step.startsWith('+')) await (await root()).getFileHandle(step.slice(1), { create: true });
+                else await remove(step);
+            }
+
+            await dbInit();
+            // Before the database is gone nothing is, and it all stays.
+            const kept = done < 2;
+            assert.deepEqual(tables().flat(), kept ? ['t'] : []);
+            assert.deepEqual(await bridge.storageListFolders(), kept ? ['site'] : []);
+            assert.deepEqual(await names(), [DB_FILENAME, SAVED_MARK, ...(kept ? ['of-another-app.txt'] : [])].sort());
+
+            // What is stored from now on is nobody's to erase.
+            dbExecRaw('CREATE TABLE since (id TEXT)', []);
+            await dbFlush();
+            await bridge.storagePut('site', 'since', text('b'), 'text/plain');
+            await (await start()).dbInit();
+            await dbInit();
+            assert.ok(tables().flat().includes('since'));
+            assert.ok((await bridge.storageList('site', '', 0, 0)).keys.includes('since'));
+        });
+    }
+}
+
+test('a database that an erase could not remove, or that was saved since, is kept', async () => {
+    await saved();
+    await remove(SAVED_MARK);
+    await (await root()).getFileHandle(ERASING, { create: true });
+    await dbInit();
+    assert.deepEqual(rows(bridge), ['kept']);
+    assert.deepEqual(await names(), [DB_FILENAME, SAVED_MARK]);
+});
+
+test('a file that an erase could not remove does not stop the app, now or later', async () => {
+    await saved();
+    await bridge.storagePut('site', 'open', text('a'), 'text/plain');
+    await (await root()).getFileHandle(ERASING, { create: true });
+    await remove(DB_FILENAME);
+    const folder = await (await (await root()).getDirectoryHandle('storage')).getDirectoryHandle('site');
+    const writable = await (await folder.getFileHandle('open')).createWritable();
+    await dbInit();
+    assert.deepEqual(tables(), []);
+    assert.deepEqual(await names(), [DB_FILENAME, SAVED_MARK]);
+    await writable.abort();
+    await dbInit();
+    assert.deepEqual(tables(), []);
+});
+
+test('an erase stays unfinished until the new database is saved', async () => {
+    await saved();
+    await bridge.storagePut('site', 'a', text('a'), 'text/plain');
+    await (await root()).getFileHandle(ERASING, { create: true });
+    await remove(DB_FILENAME);
+    failCloseOn.add(DB_FILENAME);
+    await dbInit();
+    assert.ok((await names()).includes(ERASING));
+    failCloseOn.clear();
+    await dbInit();
+    assert.deepEqual(tables(), []);
+    assert.deepEqual(await names(), [DB_FILENAME, SAVED_MARK]);
+});
+
 test('after everything is erased the next start is a first run', async () => {
     await saved();
     await remove(DB_FILENAME);

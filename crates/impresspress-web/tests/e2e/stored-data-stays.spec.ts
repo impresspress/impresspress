@@ -111,6 +111,39 @@ test('a start without the database it saved asks, keeps what is left, and starts
   expect(anew).not.toContain(WITNESS);
 });
 
+for (const [how, held] of [
+  ['the page was closed in the middle of', false],
+  ['could not remove everything, and the person goes on', true],
+] as const) {
+  test(`an erase that ${how} is followed by a start as on a first visit`, async ({ page }) => {
+    await boot(page);
+    await stopWorkers(page);
+    // `eraseData` in the boot shell, as far as it has got: its mark, then the
+    // database. A file under `storage/` is left, in the second test for as long
+    // as another tab has it open.
+    const other = await page.context().newPage();
+    await other.goto('/manifest.json');
+    await other.evaluate(
+      async ({ database, held }) => {
+        const root = await navigator.storage.getDirectory();
+        await root.getFileHandle('impresspress.erasing', { create: true });
+        const folder = await root.getDirectoryHandle('storage', { create: true });
+        const file = await folder.getFileHandle('left.txt', { create: true });
+        if (held) (window as any).__held = await file.createWritable();
+        await root.removeEntry(database);
+      },
+      { database: DATABASE, held },
+    );
+
+    await page.goto('/b/auth/login', { waitUntil: 'commit' });
+    await expect(page.locator('input#email')).toBeVisible({ timeout: 60_000 });
+    const names = await stored(page);
+    expect(names).toEqual(expect.arrayContaining([DATABASE, SAVED_MARK]));
+    expect(names).not.toContain('impresspress.erasing');
+    expect(names.includes('storage')).toBe(held);
+  });
+}
+
 /** The folder in which Chromium keeps the names of this profile's stored files, as a LevelDB. */
 const namesOf = (profile: string) => path.join(profile, 'Default', 'File System', '000', 't', 'Paths');
 
@@ -145,6 +178,8 @@ test('what is saved and stored after a crash of the browser is there at its next
       await context.close();
     }
   };
+  /** Whether this Chromium writes on in the log that the crash has cut short. */
+  let wroteOn = false;
   const signIn = async (page: Page) => {
     await page.goto('/b/auth/login', { waitUntil: 'commit' });
     await expect(page.locator('input#email')).toBeVisible({ timeout: 30_000 });
@@ -155,11 +190,12 @@ test('what is saved and stored after a crash of the browser is there at its next
   };
   try {
     await visit(boot);
-    const log = await logOf(profile);
-    await endInTheMiddleOfARecord(log);
+    await endInTheMiddleOfARecord(await logOf(profile));
 
     await visit(async (page) => {
       await boot(page);
+      // Chromium from 161 has begun a new one by now, and removed the other.
+      const log = await logOf(profile);
       // Written before the app writes anything: what this browser loses.
       const before = (await stat(log)).size;
       await page.evaluate(async (name) => {
@@ -170,9 +206,9 @@ test('what is saved and stored after a crash of the browser is there at its next
 
       await signIn(page);
       expect(await page.evaluate(storeAFile, API)).toEqual([200, 200]);
-      expect.soft((await stat(log)).size - after).toBeGreaterThan(40 * 1024);
+      wroteOn = /Reusing old log/.test(await readFile(path.join(namesOf(profile), 'LOG'), 'utf8'));
+      if (wroteOn) expect.soft((await stat(log)).size - after).toBeGreaterThan(40 * 1024);
     });
-    const wroteOn = /Reusing old log/.test(await readFile(path.join(namesOf(profile), 'LOG'), 'utf8'));
 
     await visit(async (page) => {
       await signIn(page);
