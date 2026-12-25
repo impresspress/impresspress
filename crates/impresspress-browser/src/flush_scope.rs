@@ -437,10 +437,17 @@ mod tests {
 
     /// After `prepare_worker`, a block that asks its host to store the
     /// database gets this export, and the scope owes nothing more.
+    ///
+    /// The deferral mode is put back. The rest of `prepare_worker` stays in
+    /// force for the tests after this one: the tracing subscriber, and that the
+    /// database is in memory, which it is for every test of this crate.
     #[wasm_bindgen_test]
     async fn a_block_that_asks_for_a_stored_database_gets_this_export() {
+        use impresspress_core::deferred::{set_mode, DeferMode};
+        // The mode before, which only setting one tells.
+        let mode = set_mode(DeferMode::Queued);
         crate::boot::prepare_worker();
-        assert!(impresspress_core::host_database::only_since().is_some());
+        assert!(impresspress_core::host_database::only_writer());
         let db = fresh().await;
         let before = opfs_writes();
         let ((), flush) = run(async {
@@ -465,6 +472,7 @@ mod tests {
         })
         .await;
         flush.expect("the scope tries again");
+        set_mode(mode);
     }
 
     /// What a scope changes after [`persist_now`] is exported at its end, as

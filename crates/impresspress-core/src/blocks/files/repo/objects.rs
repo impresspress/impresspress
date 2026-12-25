@@ -26,7 +26,10 @@
 //! shares after it, once the delete is known to have removed it
 //! ([`delete_shares_of`]).
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
 
 use wafer_block::{
     db::{Filter, FilterOp, ListOptions, SortField},
@@ -69,7 +72,7 @@ pub struct ObjectRow {
     /// the admin stats see only `complete`.
     pub status: ObjectStatus,
     pub uploaded_by: String,
-    // The timestamp `list_stale_pending` compares.
+    // The timestamp `list_maybe_stale` compares.
     /// When the upload was reserved — the timestamp the object browser
     /// renders as "modified".
     pub uploaded_at: String,
@@ -207,10 +210,9 @@ fn bucket_key_filters(bucket: &str, key: &str) -> Vec<Filter> {
 }
 
 /// How long a [`ObjectStatus::Pending`] row is taken to belong to an upload
-/// still in flight, in seconds — at most, see [`pending_reservation_cutoff`].
-/// Past it the row is an orphan: an upload whose
-/// request died between claiming the key and settling it. The largest
-/// realistic upload finishes well inside an hour.
+/// still in flight, in seconds — at most, see [`StoredRow::is_stale`]. Past it
+/// the row is an orphan: an upload whose request died between claiming the key
+/// and settling it. The largest realistic upload finishes well inside an hour.
 ///
 /// Two readers, one policy: [`reserve_upload`] refuses a key whose `Pending`
 /// row is not stale yet and takes over one that is, and
@@ -218,19 +220,28 @@ fn bucket_key_filters(bucket: &str, key: &str) -> Vec<Filter> {
 /// never held an object ([`StoredRow::is_unfinished_first_upload`]).
 pub const PENDING_RESERVATION_TTL_SECONDS: i64 = 3600;
 
-/// The RFC 3339 instant before which a `Pending` row's `uploaded_at` makes it
-/// stale — compared as a string, the way the column is written and the way
-/// [`list_stale_pending`] compares it.
-///
-/// That is [`PENDING_RESERVATION_TTL_SECONDS`] ago, or, where one worker at a
-/// time has the database, the moment this one got it, if that is later: an
-/// upload from before then ended with its worker.
-pub fn pending_reservation_cutoff() -> String {
-    let ttl = chrono::Duration::seconds(PENDING_RESERVATION_TTL_SECONDS);
-    let expired = chrono::Utc::now() - ttl;
-    crate::host_database::only_since()
-        .map_or(expired, |since| since.max(expired))
-        .to_rfc3339()
+/// The RFC 3339 instant [`PENDING_RESERVATION_TTL_SECONDS`] ago — compared as
+/// a string, the way `uploaded_at` is written.
+fn pending_reservation_cutoff() -> String {
+    (chrono::Utc::now() - chrono::Duration::seconds(PENDING_RESERVATION_TTL_SECONDS)).to_rfc3339()
+}
+
+thread_local! {
+    /// The claims this worker has given out, where it is the only one that
+    /// writes ([`crate::host_database::only_writer`]); empty elsewhere.
+    /// [`release_reservation`] takes its claim out, as a row it puts back
+    /// keeps it. The others stay: they are few and small, and end with the
+    /// worker.
+    static GIVEN_OUT: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+/// A fresh random `claim_id` for a reservation.
+fn new_claim_id() -> String {
+    let claim_id = uuid::Uuid::new_v4().to_string();
+    if crate::host_database::only_writer() {
+        GIVEN_OUT.with_borrow_mut(|claims| claims.insert(claim_id.clone()));
+    }
+    claim_id
 }
 
 /// The row of the stored object a [`Reservation`] took the place of, as it
@@ -246,9 +257,6 @@ pub struct ReplacedObject {
     pub status: ObjectStatus,
     pub uploaded_by: String,
     pub uploaded_at: String,
-    /// Written back too, so that the row goes on naming the blob the
-    /// unfinished replacement may have stored ([`StoredRow::blobs`]).
-    pub claim_id: Option<String>,
 }
 
 /// A claim on `(bucket, key)` held while a storage upload is in flight, taken
@@ -277,28 +285,17 @@ pub struct Reservation {
     /// ([`claim_blob_key`]) — the row's `blob_key` once [`mark_complete`]
     /// settles it.
     pub blob_key: String,
-    /// Blobs no row names once this reservation's bytes are the row's: the
-    /// object it replaces, and whatever an orphaned reservation it took over
-    /// had stored. Deleted after [`mark_complete`] points the row at
-    /// [`Self::blob_key`], or after [`release_reservation`] deletes the row —
-    /// see [`Self::blobs_released_by_rollback`].
+    /// The blob of the claim this reservation took the row from, unless the
+    /// row's object is served from it: whatever an upload that broke off had
+    /// stored. No row names it from here on, and none will: that claim is
+    /// never written to the row again, so its upload, if it still runs, cannot
+    /// complete. Deleted at once.
+    pub abandoned_blob: Option<String>,
+    /// The other blobs of the row it took over, the replaced object's among
+    /// them: named by no row once [`mark_complete`] points the row at
+    /// [`Self::blob_key`], or [`release_reservation`] deletes the row, and
+    /// deleted then.
     pub superseded_blobs: Vec<String>,
-}
-
-impl Reservation {
-    /// What a failed upload deletes from storage once [`release_reservation`]
-    /// has settled the row: always its own blob (a `put` that failed may
-    /// still have written part of it), and — when the row was deleted rather
-    /// than put back — every blob the row named, since no row names them
-    /// now. When the reservation put a replaced object back, that object's
-    /// blob is served again and is kept.
-    pub fn blobs_released_by_rollback(&self) -> Vec<&str> {
-        let mut blobs = vec![self.blob_key.as_str()];
-        if self.replaced.is_none() {
-            blobs.extend(self.superseded_blobs.iter().map(String::as_str));
-        }
-        blobs
-    }
 }
 
 /// Why [`reserve_upload`] did not claim the key.
@@ -361,21 +358,21 @@ impl From<WaferError> for ReserveError {
 ///   and charges the new size to the new uploader, so a user replacing their
 ///   own object is charged the difference and adds no file.
 ///   [`release_reservation`] puts the old values back if the upload fails.
-/// - **`Pending`, younger than [`pending_reservation_cutoff`]**: an
+/// - **`Pending`, not stale ([`StoredRow::is_stale`])**: an
 ///   upload of the key is in flight, or was and could not be recorded.
 ///   Refused: the row records one upload in flight, and taking it over
 ///   would leave that upload's completion nothing to settle. [`ReserveError::HeldByOwnEarlierUpload`] when that reservation is
 ///   this uploader's own, [`ReserveError::Held`] otherwise.
-/// - **`Pending`, older**: an orphan. The orphan of a first upload
+/// - **`Pending`, stale**: an orphan. The orphan of a first upload
 ///   ([`StoredRow::is_unfinished_first_upload`]) held no object and is taken
 ///   over as a fresh claim, with nothing to put back. Any other was replacing
 ///   an object that is still stored, and is taken over like a `Complete` row:
 ///   the object is served until this upload completes, and
-///   [`release_reservation`] puts the row back as it was read.
+///   [`release_reservation`] puts the row back.
 ///
 /// Also [`ReserveError::Held`] when another upload claimed the row between
 /// this one's read and its write (every take-over is conditional on the row
-/// still carrying the `claim_id` it was read with), or when the insert lost
+/// still carrying the `claim_id` and the status it was read with), or when the insert lost
 /// to another upload whose row is gone again by the read-back — that upload
 /// failed and released the key, which is free to retry.
 pub async fn reserve_upload(
@@ -388,7 +385,7 @@ pub async fn reserve_upload(
     quota: &QuotaConfig,
 ) -> Result<Reservation, ReserveError> {
     let uploaded_at = crate::util::now_rfc3339();
-    let claim_id = uuid::Uuid::new_v4().to_string();
+    let claim_id = new_claim_id();
     let claim = PendingClaim {
         bucket,
         key,
@@ -412,6 +409,7 @@ pub async fn reserve_upload(
                 blob_key: claim.blob_key(),
                 claim_id,
                 replaced: None,
+                abandoned_blob: None,
                 superseded_blobs: Vec::new(),
             })
         }
@@ -561,6 +559,25 @@ impl StoredRow {
                 .is_some_and(|claim_id| self.blob_key() == claim_blob_key(&self.row.key, claim_id))
     }
 
+    /// Whether this row's upload is over without having settled it.
+    ///
+    /// A `Pending` row says so by its age ([`PENDING_RESERVATION_TTL_SECONDS`]).
+    /// Where one worker at a time has the database, it is over as well when
+    /// its claim is not one this worker gave out: it ended with the worker that
+    /// did. By the claim and not by the time, as the device's clock may have
+    /// been set since.
+    pub fn is_stale(&self) -> bool {
+        let of_an_ended_worker = || {
+            crate::host_database::only_writer()
+                && !self
+                    .claim_id
+                    .as_ref()
+                    .is_some_and(|id| GIVEN_OUT.with_borrow(|claims| claims.contains(id)))
+        };
+        self.row.status == ObjectStatus::Pending
+            && (self.row.uploaded_at < pending_reservation_cutoff() || of_an_ended_worker())
+    }
+
     /// Every blob this row may have caused to be stored — what must be
     /// deleted from storage once the row is gone: the one it serves; its
     /// object key, where a row from before migration 005 kept its bytes and
@@ -687,14 +704,22 @@ async fn claim_existing(
     existing: StoredRow,
     claim: &PendingClaim<'_>,
 ) -> Result<Reservation, ReserveError> {
-    let superseded_blobs = existing.blobs();
     let holds_an_object = !existing.is_unfinished_first_upload();
+    let is_stale = existing.is_stale();
+    let served = holds_an_object.then(|| existing.blob_key());
+    let abandoned_blob = existing
+        .claim_id
+        .as_deref()
+        .map(|claim_id| claim_blob_key(&existing.row.key, claim_id))
+        .filter(|blob| Some(blob) != served.as_ref());
+    let mut superseded_blobs = existing.blobs();
+    superseded_blobs.retain(|blob| Some(blob) != abandoned_blob.as_ref());
     let StoredRow { row, claim_id, .. } = existing;
     // Before `row`'s fields move into `replaced`.
     let guards = quota_guards(claim, Some(&row));
     match row.status {
         ObjectStatus::Complete => {}
-        ObjectStatus::Pending if row.uploaded_at < pending_reservation_cutoff() => {}
+        ObjectStatus::Pending if is_stale => {}
         ObjectStatus::Pending if row.uploaded_by == claim.uploaded_by => {
             return Err(ReserveError::HeldByOwnEarlierUpload {
                 since: row.uploaded_at,
@@ -702,13 +727,12 @@ async fn claim_existing(
         }
         ObjectStatus::Pending => return Err(ReserveError::Held),
     }
-    let replaced = holds_an_object.then(|| ReplacedObject {
+    let replaced = holds_an_object.then_some(ReplacedObject {
         size: row.size,
         content_type: row.content_type,
         status: row.status,
         uploaded_by: row.uploaded_by,
         uploaded_at: row.uploaded_at,
-        claim_id: claim_id.clone(),
     });
     let mut data = crate::util::json_map(serde_json::json!({
         "size": claim.size,
@@ -732,9 +756,12 @@ async fn claim_existing(
     // last while the other's failure puts values back over an upload in
     // flight. Every reservation writes a fresh random `claim_id`, so the first
     // take-over changes it and the second matches nothing — whatever the two
-    // clocks said. And conditional on the caps, with this row left out of
-    // them: what it held is replaced by what this claim writes.
-    let unchanged = still_claimed_by(&row.id, claim_id.as_deref());
+    // clocks said. On the status it was read with as well: a stale upload that
+    // completes after all keeps its claim on the row, whose blob is then the
+    // object and not an abandoned one. And conditional on the caps, with this
+    // row left out of them: what it held is replaced by what this claim writes.
+    let mut unchanged = still_claimed_by(&row.id, claim_id.as_deref());
+    unchanged.push(status_is(row.status));
     match db::update_guarded(ctx, TABLE, &unchanged, data, &guards).await? {
         UpdateGuardedResponse::Updated { .. } => {}
         // The guards are checked before the claim filter, so a refusal does
@@ -744,7 +771,9 @@ async fn claim_existing(
         UpdateGuardedResponse::Refused { guard } => {
             let still_as_read = find_stored(ctx, claim.bucket, claim.key)
                 .await?
-                .is_some_and(|now| now.row.id == row.id && now.claim_id == claim_id);
+                .is_some_and(|now| {
+                    now.row.id == row.id && now.claim_id == claim_id && now.row.status == row.status
+                });
             return Err(if still_as_read {
                 refused_by(guard)
             } else {
@@ -760,6 +789,7 @@ async fn claim_existing(
         claim_id: claim.claim_id.to_string(),
         blob_key: claim.blob_key(),
         replaced,
+        abandoned_blob,
         superseded_blobs,
     })
 }
@@ -808,7 +838,7 @@ async fn insert_reservation(
 
 /// The refusal [`release_reservation`] answers when the row no longer carries
 /// the reservation's `claim_id`: another upload took the key over after the
-/// reservation went stale ([`pending_reservation_cutoff`]), the uploader's
+/// reservation went stale ([`StoredRow::is_stale`]), the uploader's
 /// sweep removed it, or the object or its bucket was deleted meanwhile.
 /// Whichever it was, the row is not this reservation's to put back or delete.
 fn claim_lost() -> WaferError {
@@ -823,6 +853,10 @@ fn claim_lost() -> WaferError {
 /// (`put` failed, so the old blob is in place) — put that row back as it was
 /// read, so the blob keeps being described and charged as it was. A stale
 /// `Pending` row is as stale again, and the next upload takes it over.
+///
+/// Only the `claim_id` stays this reservation's. The claim it took the row from
+/// is over ([`Reservation::abandoned_blob`]), and this one's blob, which the
+/// failed upload may have written, is still named if it could not be deleted.
 ///
 /// Only while the row still carries this reservation's `claim_id`; otherwise
 /// [`ErrorCode::Aborted`] and nothing is written, because the row now belongs
@@ -840,6 +874,7 @@ pub async fn release_reservation(
     ctx: &dyn Context,
     reservation: &Reservation,
 ) -> Result<(), WaferError> {
+    GIVEN_OUT.with_borrow_mut(|claims| claims.remove(&reservation.claim_id));
     let mine = still_claimed_by(&reservation.id, Some(&reservation.claim_id));
     let touched = match &reservation.replaced {
         None => {
@@ -856,7 +891,6 @@ pub async fn release_reservation(
                 "status": previous.status,
                 "uploaded_by": previous.uploaded_by,
                 "uploaded_at": previous.uploaded_at,
-                "claim_id": previous.claim_id,
             }));
             db::update_by_filters_count(ctx, TABLE, mine, data).await?
         }
@@ -993,31 +1027,33 @@ pub async fn delete_by_bucket_key(
     db::delete_by_filters_count(ctx, TABLE, bucket_key_filters(bucket, key)).await
 }
 
-/// Up to `limit` from `offset` of `user_id`'s `pending`-status rows with `uploaded_at`
-/// strictly before `cutoff` (an RFC 3339 timestamp, string-compared the same
-/// way the column is written), oldest first. Both kinds of `pending` row are
-/// among them ([`StoredRow::is_unfinished_first_upload`]);
+/// Up to `limit` from `offset` of the `pending`-status rows of `user_id` that
+/// may be stale, oldest first: those older than
+/// [`PENDING_RESERVATION_TTL_SECONDS`], or, where a row's claim says it
+/// ([`StoredRow::is_stale`]), all of them. Both kinds of `pending` row are among
+/// them ([`StoredRow::is_unfinished_first_upload`]);
 /// `quota::sweep_stale_pending` says which it deletes.
-pub async fn list_stale_pending(
+pub async fn list_maybe_stale(
     ctx: &dyn Context,
     user_id: &str,
-    cutoff: &str,
     limit: u32,
     offset: i64,
 ) -> Result<Vec<StoredRow>, WaferError> {
-    let filters = vec![
+    let mut filters = vec![
         Filter {
             field: "uploaded_by".to_string(),
             operator: FilterOp::Equal,
             value: serde_json::Value::String(user_id.to_string()),
         },
         status_is(ObjectStatus::Pending),
-        Filter {
+    ];
+    if !crate::host_database::only_writer() {
+        filters.push(Filter {
             field: "uploaded_at".to_string(),
             operator: FilterOp::LessThan,
-            value: serde_json::Value::String(cutoff.to_string()),
-        },
-    ];
+            value: serde_json::Value::String(pending_reservation_cutoff()),
+        });
+    }
     let opts = ListOptions {
         filters,
         // The id settles ties, so consecutive pages neither repeat nor skip.
@@ -1487,6 +1523,50 @@ mod tests {
             (row.row.size, row.claim_id.as_deref()),
             (5, Some("claim-a")),
             "the row still describes the first claim"
+        );
+    }
+
+    /// A stale upload that completes between another's read of the row and its
+    /// take-over keeps the key: the blob of its claim is the object by then.
+    #[tokio::test]
+    async fn a_stale_upload_that_completes_after_all_is_not_taken_over() {
+        let ctx = crate::test_support::TestContext::with_files().await;
+        let quota = QuotaConfig::effective_default();
+        let slow = reserve_upload(&ctx, "assets", "a.txt", 5, "text/plain", "alice", &quota)
+            .await
+            .expect("the slow upload's");
+        backdate_upload(&ctx, "assets", "a.txt", "2026-01-01T00:00:00Z")
+            .await
+            .expect("age it");
+        let stored = || async {
+            find_stored(&ctx, "assets", "a.txt")
+                .await
+                .expect("read")
+                .expect("the row")
+        };
+        let read_before = stored().await;
+        assert_eq!(
+            mark_complete(&ctx, &slow).await.expect("complete"),
+            Completion::Completed
+        );
+
+        let claim = PendingClaim {
+            bucket: "assets",
+            key: "a.txt",
+            size: 9,
+            content_type: "text/plain",
+            uploaded_by: "alice",
+            uploaded_at: &crate::util::now_rfc3339(),
+            claim_id: "later-claim",
+            quota: &quota,
+        };
+        let taken = claim_existing(&ctx, read_before, &claim).await;
+
+        assert!(matches!(taken, Err(ReserveError::Held)), "{taken:?}");
+        let now = stored().await;
+        assert_eq!(
+            (now.row.status, now.blob_key()),
+            (ObjectStatus::Complete, slow.blob_key)
         );
     }
 

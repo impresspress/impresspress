@@ -70,9 +70,8 @@ use wasm_bindgen::JsValue;
 ///
 /// And the database: every write is in memory until it is exported, which
 /// [`crate::flush_scope::persist_now`] does at once for a caller that must know
-/// its row is on disk. Before `db_init()`, so that every upload the loaded
-/// database holds as under way began before the time this sets. The browser
-/// ends an app's old worker before the new one answers a request. See
+/// its row is on disk. And it is this worker's alone: the browser ends an app's
+/// old worker before the new one answers a request. See
 /// `impresspress_core::host_database`.
 pub fn prepare_worker() {
     let _ = crate::init_console_tracing();
