@@ -1116,13 +1116,27 @@ pub(super) mod tests {
 
         let exported = plan.structure.routes.last().expect("the route");
         assert_eq!(exported.sign_in_page.as_deref(), Some("/app/enter"));
-        assert!(apply(source(), &plan, &lock).is_ok());
+        let applied = apply(source(), &plan, &lock).expect("the plan applies");
+        let kept = applied.builder.extra_routes.last().expect("the route");
+        assert_eq!(kept.sign_in_page(), Some("/app/enter"));
         assert!(apply(
             ImpresspressBuilder::new().add_extra_route(route()),
             &plan,
             &lock
         )
         .is_err());
+    }
+
+    /// A plan written before routes could name such a page has no word of one.
+    #[test]
+    fn a_plan_says_nothing_of_a_page_no_route_signs_in_at() {
+        let source =
+            || ImpresspressBuilder::new().add_route("/app/", "example/app", RouteAccess::Public);
+        let lock = WaferLockIdentity::from_digest(2, hash('a')).unwrap();
+        let written = serde_json::to_value(plan(source(), &lock)).expect("the plan is written");
+        assert!(!written.to_string().contains("sign_in_page"), "{written}");
+        let read: PreparedRuntimePlan = serde_json::from_value(written).expect("the plan is read");
+        assert!(apply(source(), &read, &lock).is_ok());
     }
 
     #[test]

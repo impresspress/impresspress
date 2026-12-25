@@ -677,7 +677,7 @@ mod worker_tests {
     use wafer_block::Message;
     use wasm_bindgen_test::wasm_bindgen_test;
 
-    use super::request_to_message;
+    use super::{request_to_message, JsValue};
 
     /// While this lives, the global is that of a worker at `origin`.
     struct Worker;
@@ -722,6 +722,18 @@ mod worker_tests {
             assert_eq!(msg.header("sec-fetch-site"), "same-origin");
             // What `fetch` asks for goes to a script.
             assert_eq!(msg.header("sec-fetch-dest"), "empty");
+
+            // The page of a frame says so. Only a browser makes such a
+            // request, so its word is put on one here.
+            let framed = web_sys::Request::new_with_str(origin).expect("a request");
+            Function::new_with_args(
+                "request",
+                "Object.defineProperty(request, 'destination', { value: 'iframe' });",
+            )
+            .call1(&JsValue::NULL, &framed)
+            .expect("the request's destination");
+            let (msg, _) = request_to_message(&framed).await.expect("a message");
+            assert_eq!(msg.header("sec-fetch-dest"), "iframe");
         }
         // Outside a worker nobody knows.
         assert_eq!(message("https://bakery.example/").await.header("host"), "");

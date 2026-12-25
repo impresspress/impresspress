@@ -84,6 +84,8 @@ test('a message shows who wrote it, when, and what', async () => {
   );
   assert.equal(asked.length, 1);
   assert.equal(asked[0][0], '/b/contact/api/messages?limit=100');
+  // A message sent since the last look is there after a reload.
+  assert.equal(asked[0][1].cache, 'no-store');
   assert.equal(said, '');
 
   assert.deepEqual(list.children.map((it) => it.tag), ['li', 'li']);

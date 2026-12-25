@@ -707,6 +707,9 @@ mod tests {
                 offer == Offer::Pages
             );
         }
+        // And is not seen until `dev.js` shows it.
+        let notice = r#"<div class="dev-signed-out" id="dev-signed-out" role="alert" hidden>"#;
+        assert!(body_of(Offer::Pages).contains(notice));
         // And there is no other id it looks up.
         let known: std::collections::BTreeSet<&str> = everywhere
             .iter()

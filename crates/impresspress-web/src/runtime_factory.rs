@@ -640,6 +640,23 @@ mod tests {
         }
     }
 
+    /// **Without a session, the pages of a sandbox of pages lead to the page
+    /// that signs in by itself**, and those of any other to the login.
+    #[wasm_bindgen_test]
+    async fn a_visit_without_a_session_goes_where_the_sandbox_signs_in() {
+        for (offer, to) in [
+            (Offer::Everything, "/b/auth/login?redirect=%2Fb%2Fdev"),
+            (Offer::Pages, "/b/dev/enter"),
+        ] {
+            let wafer = sandbox(offer).await;
+            let (mut msg, input) = get(ROUTE_PREFIX).await;
+            msg.set_meta("http.header.accept", "text/html");
+            let answer = collect_http_response(wafer.run("site-main", msg, input).await).await;
+            assert_eq!(answer.status, 302, "{offer:?}");
+            assert_eq!(header(&answer, "Location"), Some(to), "{offer:?}");
+        }
+    }
+
     /// **A policy is widened for the compiler where there is one, and for the
     /// preview wherever there is a page that shows it.** The site has a second
     /// one where it is made of pages, which nothing widens.

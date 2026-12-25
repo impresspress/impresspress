@@ -106,7 +106,7 @@ test('an address that names a pane shows it once the panes above are filled', as
 });
 
 /** The page after its session has ended, and what the next answers are. */
-const signedOutPage = async () => {
+const signedOutPage = async (options = {}) => {
   const alerts = [];
   let status = 200;
   const opened = pagesPage({
@@ -117,6 +117,7 @@ const signedOutPage = async () => {
           ? { status, body: { error: 'Unauthenticated', message: 'authentication required' } }
           : { body: { path: 'site/index.html', sha256: 'b'.repeat(64), generation: null } }
         : undefined,
+    ...options,
   });
   const notice = opened.elements.get('dev-signed-out');
   notice.hidden = true;
@@ -143,4 +144,32 @@ test('a save after the session has ended says how to go on, and loses nothing', 
   assert.equal(alerts.length, 1);
   assert.equal(elements.get('dev-editor-text').value, 'what was typed');
   assert.match(elements.get('dev-log').textContent, /saved site\/index\.html/);
+});
+
+test('a tool call that finds the session ended shows the same notice', async () => {
+  const { handle, elements, notice, answer } = await signedOutPage({
+    toolsManifest: {
+      tools: [
+        {
+          name: 'dev_write_file',
+          description: 'Write a file.',
+          inputSchema: { type: 'object', properties: {} },
+          invocation: {
+            method: 'post',
+            path: '/b/dev/api/files/write',
+            path_params: [],
+            query_params: [],
+            body_params: [],
+          },
+        },
+      ],
+    },
+  });
+  answer(401);
+  elements.get('dev-console-tool').value = 'dev_write_file';
+  handle.showConsoleTool();
+  await handle.runConsoleTool();
+  assert.equal(JSON.parse(elements.get('dev-console-result').textContent).isError, true);
+  assert.equal(notice.hidden, false);
+  assert.equal(elements.get('dev-editor-text').value, 'what was typed');
 });
