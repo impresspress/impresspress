@@ -50,12 +50,14 @@ pub fn without_page_policy(msg: &Message, answer: ResponseBuilder) -> ResponseBu
 ///   so it gets the sources of `script-src` too. It is not added: its
 ///   presence would end what `script-src` allows script files.
 /// - a directive `site` lacks starts with the sources of the one that governs
-///   in its place, which a browser no longer reads for it.
+///   in its place, which a browser no longer reads for it. Where none does,
+///   everything is allowed, and it is not added.
 fn with_directives(site: &str, directives: &str) -> String {
     let mut added = Vec::new();
     for (name, sources) in parse(directives) {
-        let before = governing(site, name).unwrap_or("");
-        added.push(format!("{name} {before} {sources}"));
+        if let Some(before) = governing(site, name) {
+            added.push(format!("{name} {before} {sources}"));
+        }
         if name == "script-src" && sources_of(site, "script-src-elem").is_some() {
             added.push(format!("script-src-elem {sources}"));
         }
@@ -222,6 +224,11 @@ mod tests {
                 "default-src 'self' https://d.test; \
                  frame-src 'self' https://d.test https://c.test; \
                  script-src 'self' https://d.test https://c.test",
+            ),
+            ("img-src 'self'", "img-src 'self'"),
+            (
+                "script-src-elem 'self'",
+                "script-src-elem 'self' https://c.test",
             ),
         ] {
             assert_eq!(with_directives(site, PAGE), page, "{site}");
