@@ -42,6 +42,10 @@ pages by `impresspress serve`, also with S3.
 - Whoever embeds a server of their own, not `impresspress_server::run`: put
   the pages in its storage yourself.
 
+For an app with its own binary, `impresspress serve` becomes that binary once
+it is built (not on Windows): a SIGTERM stops the server, and its exit code is
+the one you get.
+
 A page that was removed from the project before this version stays in the
 storage. Delete it there, under `wafer-run/web/site/`.
 

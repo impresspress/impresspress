@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+#[cfg(unix)]
+use anyhow::Context;
 use anyhow::{anyhow, bail, Result};
 
 use crate::cli::{cmd, config, helpers::blocks};
@@ -72,22 +74,29 @@ pub async fn serve(repo_root: &Path, release: bool, port: Option<u16>) -> Result
     if !bin.is_file() {
         return Err(anyhow!("expected binary at {bin:?} after cargo build"));
     }
-    // Embed flow exec's the user's bin as a subprocess; it applies its
-    // database's pending migrations and puts the project's pages in its
-    // storage itself, at boot.
-    //
-    // Use `tokio::process::Command` because the child is long-running
-    // (it's the actual impresspress server) and blocking on `wait` from a
-    // sync `std::process::Command` would freeze the tokio worker thread
-    // this async fn is parked on.
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.current_dir(repo_root);
-    let mut child = cmd.spawn()?;
-    let status = child.wait().await?;
+    // The app applies its database's pending migrations and puts the
+    // project's pages in its storage itself, at boot.
+    let mut app = tokio::process::Command::new(&bin);
+    app.current_dir(repo_root);
+    run_app(app).await
+}
+
+/// Become the app: what is sent to this process, as the SIGTERM of a service
+/// manager, reaches the server, and its exit code is this one's.
+#[cfg(unix)]
+async fn run_app(mut app: tokio::process::Command) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let error = app.as_std_mut().exec();
+    Err(error).with_context(|| format!("start {:?}", app.as_std().get_program()))
+}
+
+/// Run the app and wait for it. Windows cannot replace a process; a Ctrl+C in
+/// the console reaches both.
+#[cfg(not(unix))]
+async fn run_app(mut app: tokio::process::Command) -> Result<()> {
+    let status = app.status().await?;
     if !status.success() {
-        // Propagate the child's exit code via `Result` rather than calling
-        // `std::process::exit` directly, which would bypass tokio runtime
-        // drop and skip any in-flight async cleanup.
         bail!(
             "embedded impresspress binary exited with status {:?}",
             status.code()
