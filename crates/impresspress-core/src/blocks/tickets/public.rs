@@ -17,6 +17,7 @@ use crate::{
     blocks::{
         crud,
         form_trap::{self, HIDDEN_FIELD},
+        page_policy::without_page_policy,
         rate_limit::{CountOutcome, UserRateLimiter},
     },
     csrf::{request_origin, Origin},
@@ -80,12 +81,19 @@ pub async fn form(ctx: &dyn Context, msg: &Message) -> OutputStream {
         back_url,
         support_email,
     } = chrome;
+    // Without the form there is no challenge to load.
+    let answer = if readiness.ready {
+        ResponseBuilder::new()
+    } else {
+        without_page_policy(msg, ResponseBuilder::new())
+    };
     let body = if readiness.ready {
         let types = match repo::list_types(ctx, true, 100, 0).await {
             Ok(rows) => rows.records,
             Err(error) => {
                 tracing::warn!(error = %error, "public ticket type list failed");
                 return unavailable_page(
+                    msg,
                     &site,
                     &back_url,
                     &support_email,
@@ -137,7 +145,6 @@ pub async fn form(ctx: &dyn Context, msg: &Message) -> OutputStream {
     } else {
         unavailable_markup(&readiness.reasons, &support_email)
     };
-    let answer = ResponseBuilder::new();
     public_page_response(answer, &site, "Report a problem", &back_url, body)
 }
 
@@ -475,6 +482,7 @@ fn unavailable_markup(reasons: &[String], support_email: &str) -> Markup {
 }
 
 fn unavailable_page(
+    msg: &Message,
     site: &SiteConfig,
     back_url: &str,
     support_email: &str,
@@ -485,7 +493,7 @@ fn unavailable_page(
         .map(|value| (*value).to_string())
         .collect::<Vec<_>>();
     public_page_response(
-        ResponseBuilder::new(),
+        without_page_policy(msg, ResponseBuilder::new()),
         site,
         "Reporting unavailable",
         back_url,

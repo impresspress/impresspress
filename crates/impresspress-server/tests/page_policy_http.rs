@@ -1,0 +1,250 @@
+//! The content policy the ticket form's page is served under, over HTTP and
+//! the `site-main` flow: what every page has, plus the challenge's host.
+
+use std::{collections::HashMap, path::Path, sync::Arc};
+
+use impresspress_core::{
+    blocks::{
+        auth::config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
+        tickets::config as tickets,
+    },
+    config_vars::CSP_DIRECTIVES_KEY,
+    test_support::CapturedEvents,
+};
+use impresspress_native::InfraConfig;
+use impresspress_server::{start_native, AppHooks, IMPRESSPRESS_LISTENER_FLOW};
+use reqwest::Method;
+use serde_json::{json, Value};
+use wafer_run::Wafer;
+
+const FORM: &str = "/b/tickets/submit";
+const CHALLENGE: &str = "https://challenges.cloudflare.com";
+const EMAIL: &str = "admin@example.com";
+const PASSWORD: &str = "correct-horse-battery-staple";
+
+struct Site {
+    wafer: Arc<Wafer>,
+    logged: CapturedEvents,
+    address: String,
+    client: reqwest::Client,
+    token: String,
+}
+
+impl Site {
+    /// A new site with the tickets block on.
+    async fn start(folder: &Path, settings: &[(&str, &str)]) -> Self {
+        let storage_root = folder.join("storage");
+        std::fs::create_dir_all(&storage_root).expect("create storage root");
+        let infra = InfraConfig {
+            listen: "127.0.0.1:0".to_string(),
+            db_type: wafer_sql_utils::Backend::Sqlite,
+            db_path: folder.join("site.sqlite3").display().to_string(),
+            db_url: None,
+            storage_type: "local".to_string(),
+            storage_root: storage_root.display().to_string(),
+            model_cache_dir: "data/models".to_string(),
+            listener: Default::default(),
+        };
+        let database =
+            impresspress_native::make_database_service(infra.db_type, &infra.db_path, None)
+                .await
+                .expect("construct sqlite database service");
+        let app_env: HashMap<String, String> = [
+            (BOOTSTRAP_ADMIN_EMAIL_KEY, EMAIL),
+            (BOOTSTRAP_ADMIN_PASSWORD_KEY, PASSWORD),
+        ]
+        .iter()
+        .chain(settings)
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        let logged = CapturedEvents::install();
+        let wafer = start_native(
+            &infra,
+            database,
+            &app_env,
+            Default::default(),
+            IMPRESSPRESS_LISTENER_FLOW,
+            AppHooks::none(),
+        )
+        .await
+        .expect("the server starts");
+        let mut site = Self {
+            wafer,
+            address: format!(
+                "http://{}",
+                logged.listening_address().expect("the server listens")
+            ),
+            logged,
+            client: reqwest::Client::new(),
+            token: String::new(),
+        };
+        let session = site
+            .send(
+                Method::POST,
+                "/b/auth/api/login",
+                json!({ "email": EMAIL, "password": PASSWORD }),
+            )
+            .await;
+        site.token = session["access_token"]
+            .as_str()
+            .expect("an access token")
+            .to_string();
+        site.send(
+            Method::POST,
+            "/b/admin/blocks/impresspress--tickets/toggle",
+            Value::Null,
+        )
+        .await;
+        site
+    }
+
+    /// Send `body` as the admin; the answer, `Null` when it is not JSON.
+    async fn send(&self, method: Method, path: &str, body: Value) -> Value {
+        let answer = self
+            .client
+            .request(method, format!("{}{path}", self.address))
+            .bearer_auth(&self.token)
+            .json(&body)
+            .send()
+            .await
+            .expect("the server answers");
+        let status = answer.status();
+        let text = answer.text().await.expect("read the answer");
+        assert!(status.is_success(), "{path}: {status} {text}");
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    /// Everything the form needs to take reports.
+    async fn open_the_form(&self) {
+        for (key, value) in [
+            (tickets::PUBLIC_ENABLED, "true"),
+            (tickets::TURNSTILE_SITE_KEY, "site-key"),
+            (tickets::TURNSTILE_SECRET_KEY, "turnstile-secret"),
+            (tickets::IDENTITY_SECRET, "independent-identity-secret"),
+        ] {
+            self.send(
+                Method::PATCH,
+                &format!("/b/admin/api/settings/{key}"),
+                json!({ "value": value }),
+            )
+            .await;
+        }
+        self.send(
+            Method::POST,
+            "/b/tickets/api/admin/types",
+            json!({ "key": "content", "title": "Content issue", "sort_order": 1, "public_visible": true }),
+        )
+        .await;
+    }
+
+    /// The policy `path` is served under, and its body.
+    async fn policy(&self, method: Method, path: &str) -> (String, String) {
+        let answer = self
+            .client
+            .request(method, format!("{}{path}", self.address))
+            .header("accept", "text/html")
+            .send()
+            .await
+            .expect("the server answers");
+        let policies: Vec<_> = answer
+            .headers()
+            .get_all("content-security-policy")
+            .iter()
+            .map(|value| value.to_str().expect("a text").to_string())
+            .collect();
+        (
+            policies.join(", "),
+            answer.text().await.expect("read the answer"),
+        )
+    }
+
+    /// The policy of a page that declares nothing.
+    async fn site_policy(&self) -> String {
+        self.policy(Method::GET, "/b/auth/login").await.0
+    }
+}
+
+/// `policy`'s directives by name.
+fn directives(policy: &str) -> HashMap<&str, Vec<&str>> {
+    policy
+        .split(';')
+        .filter_map(|directive| {
+            let mut words = directive.split_ascii_whitespace();
+            Some((words.next()?, words.collect()))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_ticket_form_alone_may_load_its_challenge() {
+    let folder = tempfile::tempdir().expect("tempdir");
+    let site = Site::start(folder.path(), &[]).await;
+    let everywhere = site.site_policy().await;
+    assert!(
+        !everywhere.is_empty() && !everywhere.contains(CHALLENGE),
+        "{everywhere}"
+    );
+
+    // Without the form the policy of every page is enforced as well.
+    let (policy, page) = site.policy(Method::GET, FORM).await;
+    assert!(
+        page.contains("Reporting is temporarily unavailable"),
+        "{page}"
+    );
+    assert!(
+        policy.split(", ").any(|enforced| enforced == everywhere),
+        "{policy}"
+    );
+
+    site.open_the_form().await;
+    let mut expected = directives(&everywhere);
+    for name in ["script-src", "frame-src"] {
+        expected
+            .get_mut(name)
+            .unwrap_or_else(|| panic!("{name} in {everywhere}"))
+            .push(CHALLENGE);
+    }
+    let (policy, page) = site.policy(Method::GET, FORM).await;
+    assert!(page.contains("cf-turnstile"), "{page}");
+    assert!(!policy.contains(','), "one policy: {policy}");
+    assert_eq!(directives(&policy), expected);
+    assert_eq!(site.policy(Method::HEAD, FORM).await.0, policy);
+
+    for (method, path) in [
+        (Method::GET, "/b/tickets/submit/"),
+        (Method::GET, "/b/tickets/Submit"),
+        (Method::GET, "/b/tickets/submitted"),
+        (Method::POST, FORM),
+        (Method::POST, "/b/tickets/api/submissions"),
+        (Method::GET, "/b/auth/login"),
+        (Method::GET, "/"),
+    ] {
+        let (policy, page) = site.policy(method.clone(), path).await;
+        assert_eq!(policy, everywhere, "{method} {path}");
+        assert!(!page.contains("cf-turnstile"), "{method} {path}: {page}");
+    }
+
+    let complained = site.logged.events().iter().any(|event| {
+        event
+            .fields
+            .get("message")
+            .is_some_and(|message| message.contains("has no step"))
+    });
+    assert!(!complained, "the flow has the step");
+    site.wafer.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_site_that_allows_the_challenge_everywhere_names_it_once() {
+    let folder = tempfile::tempdir().expect("tempdir");
+    let by_hand = format!("script-src {CHALLENGE}; frame-src {CHALLENGE}");
+    let site = Site::start(folder.path(), &[(CSP_DIRECTIVES_KEY, &by_hand)]).await;
+    site.open_the_form().await;
+
+    let everywhere = site.site_policy().await;
+    assert_eq!(everywhere.matches(CHALLENGE).count(), 2, "{everywhere}");
+    let (policy, page) = site.policy(Method::GET, FORM).await;
+    assert!(page.contains("cf-turnstile"), "{page}");
+    assert_eq!(policy, everywhere);
+    site.wafer.shutdown().await;
+}

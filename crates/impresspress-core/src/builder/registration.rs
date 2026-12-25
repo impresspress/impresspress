@@ -109,9 +109,9 @@ impl ImpresspressBuilder {
     /// `register` also registers blocks that are not application blocks,
     /// and the inventory leaves them out:
     ///
-    /// - the runtime's own service, middleware, router, body-limit and
-    ///   framework-auth blocks, which every build of this crate registers the
-    ///   same way;
+    /// - the runtime's own service, middleware, router, body-limit,
+    ///   page-policy and framework-auth blocks, which every build of this
+    ///   crate registers the same way;
     /// - `impresspress/transformers-embed`, registered over an embedding
     ///   service the browser injects (`Self::embedding_service`), and the
     ///   blocks discovered under the working directory's `blocks/` (the
@@ -522,6 +522,14 @@ impl ImpresspressBuilder {
             Arc::new(crate::blocks::body_limit::BodyLimitBlock::new(
                 Arc::clone(&block_infos),
                 extra_routes,
+            )),
+        )?;
+
+        // A step of the site-main flow as well.
+        wafer.register_block(
+            crate::blocks::page_policy::BLOCK_NAME,
+            Arc::new(crate::blocks::page_policy::PagePolicyBlock::new(
+                crate::blocks::all_page_policies(),
             )),
         )?;
 

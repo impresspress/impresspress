@@ -17,7 +17,7 @@ pub mod turnstile;
 use wafer_run::{BlockInfo, HttpMethod, InstanceMode};
 
 use crate::{
-    blocks::rate_limit::UserRateLimiter,
+    blocks::{page_policy::PagePolicy, rate_limit::UserRateLimiter},
     endpoint_match::{self, request_schema_of, response_schema_of, EndpointRoute},
     http::{ok_json, redirect},
 };
@@ -52,6 +52,16 @@ pub(crate) enum Route {
     ApiPrune,
 }
 
+/// The page with the report form.
+const SUBMIT_PAGE: &str = "/b/tickets/submit";
+
+/// The form's challenge: a script, and the frame it opens.
+pub(crate) const PAGE_POLICIES: &[PagePolicy] = &[EndpointRoute::public(
+    HttpMethod::Get,
+    SUBMIT_PAGE,
+    "script-src https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com",
+)];
+
 /// The block's HTTP surface: what `handle()` dispatches on and what
 /// `info().endpoints` is generated from. Sub-resource templates
 /// (`.../{id}/notes`, `.../{id}/analyses`) precede the generic `.../{id}`
@@ -65,7 +75,7 @@ pub(crate) enum Route {
 /// becomes a tool; the twelve admin JSON endpoints carry theirs.
 pub(crate) const ROUTES: &[EndpointRoute<Route>] = &[
     // Public reporting
-    EndpointRoute::public(HttpMethod::Get, "/b/tickets/submit", Route::PublicSubmit)
+    EndpointRoute::public(HttpMethod::Get, SUBMIT_PAGE, Route::PublicSubmit)
         .summary("Public ticket submission form"),
     EndpointRoute::public(
         HttpMethod::Get,
