@@ -16,6 +16,9 @@
 //! - **Auth 018** drops the JWT blocklist and nothing else, and on a
 //!   database without the table fails whole with PostgreSQL's own error,
 //!   recording nothing (`impresspress_core::test_support::jwt_blocklist_drop`).
+//! - **Auth 019** starts the rate-limit counters anew: an updated site has the
+//!   table a new site gets, empty
+//!   (`impresspress_core::test_support::rate_limits_anew`).
 //! - **Legalpages 003 and 004** leave no document on a fresh install, delete
 //!   the placeholders an existing table publishes and nothing else, and once
 //!   recorded leave an emptied table empty
@@ -50,7 +53,7 @@ use std::{
 
 use impresspress_core::test_support::{
     admin_default_roles, jwt_blocklist_drop, legalpages_default_documents,
-    migration_history as history, stamped_columns,
+    migration_history as history, rate_limits_anew, stamped_columns,
 };
 use wafer_core::interfaces::database::service::DatabaseService;
 use wafer_sql_utils::Backend;
@@ -228,6 +231,19 @@ async fn auth_018_drops_the_blocklist_and_nothing_else_on_postgres() {
     };
     let problems = jwt_blocklist_drop::check(Backend::Postgres, &new_db).await;
     server.drop_all().await;
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a PostgreSQL server named by IMPRESSPRESS_TEST_POSTGRES_URL"]
+async fn auth_019_starts_the_rate_limit_counters_anew_on_postgres() {
+    let server = Server::connect("impresspress_auth_019").await;
+    let new_db = || {
+        Box::pin(server.database()) as Pin<Box<dyn Future<Output = Arc<dyn DatabaseService>> + '_>>
+    };
+    let problems = rate_limits_anew::check(Backend::Postgres, &new_db).await;
+    server.drop_all().await;
+    let problems = problems.expect("the two sites are set up");
     assert!(problems.is_empty(), "{problems:#?}");
 }
 

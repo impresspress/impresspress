@@ -1,17 +1,15 @@
 //! Row-level access over `wafer_run__auth__rate_limits`.
 //!
-//! Fixed-window counters keyed by user/IP, written on the Cloudflare
-//! (`wasm32`) path only — the native `UserRateLimiter` keeps its counters in
-//! an in-memory `Mutex<HashMap>` and never touches the database.
+//! Fixed-window counters keyed by user/IP, written on `wasm32` (Cloudflare and
+//! the browser) only — the native `UserRateLimiter` keeps its counters in an
+//! in-memory `Mutex<HashMap>` and never touches the database.
 //!
-//! [`windowed_increment`] is the one fixed-window upsert, shared by the
-//! request limiter in `blocks/rate_limit.rs` and the ticket abuse limiter in
-//! `blocks/tickets/abuse.rs`. It takes `now` from the caller rather than
-//! reading a clock, because both call sites are `cfg(target_arch = "wasm32")`
-//! (`std::time` panics there and `js_sys` does not exist on the host) — a
-//! parameter is what lets the shared upsert be compiled, and tested, on the
-//! host.
-use serde_json::{json, Value};
+//! The request limiter in `blocks/rate_limit.rs` is the one caller: it counts
+//! with [`windowed_increment`], and has old counters removed with
+//! [`clean_up_if_due`]. Both take `now`, in seconds since 1970, from it.
+use std::time::Duration;
+
+use serde_json::json;
 use wafer_block::{
     db::{Filter, FilterOp},
     wire::database::OnConflict,
@@ -20,34 +18,53 @@ use wafer_core::clients::database as db;
 use wafer_run::{context::Context, WaferError};
 
 use super::internal_error;
-use crate::blocks::errors::db_failed;
+use crate::{blocks::errors::db_failed, util::sha256_hex};
 
 pub const TABLE: &str = "wafer_run__auth__rate_limits";
 
-/// Increment `key`'s counter inside the fixed window that ends at `now`, and
-/// return the counter's value afterwards.
+/// How long a counter is kept after its window began, and so the longest a
+/// window can be. A key can hold a visitor's address, so that is no longer than
+/// it is needed: the longest window we declare is an hour.
+const KEPT: Duration = Duration::from_secs(86_400);
+
+/// How often old counters are removed.
+pub const CLEAN_UP_EVERY: Duration = Duration::from_secs(3_600);
+
+/// The counter of the clean-ups themselves. The limiter's keys are all
+/// `{identity}:{category}`, so none is spelled like this one.
+const CLEAN_UP_KEY: &str = "clean-up";
+
+/// A counter as one count left it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Counter {
+    /// The requests counted in this window, the last one included.
+    pub count: i64,
+    /// The first second after this window.
+    pub window_ends: i64,
+}
+
+/// Count a request on `key` in the window that is open at `now`, or in a new
+/// one, and return the counter as this call left it. A window is `window` long,
+/// at most [`KEPT`].
 ///
 /// One statement, so one D1 round trip: an atomic `INSERT … ON CONFLICT DO
 /// UPDATE … RETURNING *` (the server renders the dialect-portable `CASE WHEN`
-/// from `OnConflict::WindowedCounter`) that answers the row as it left it. A
-/// window older than `window_cutoff` resets the counter to one instead of
-/// incrementing it. The count is the one this call's own statement produced,
-/// so concurrent calls on one key each see a different value.
-///
-/// `id` is the caller's row id for a brand-new counter; on conflict the
-/// existing row's id wins, so it only has to be unique, and the two callers
-/// derive it from their own key namespace.
+/// from `OnConflict::WindowedCounter`) that answers the row as it left it. The
+/// count is the one this call's own statement produced, so concurrent calls on
+/// one key each see a different value.
 ///
 /// The statement always inserts or updates, so its row carries a count of at
 /// least one. A failure, or an answer without that row, surfaces as `Err`,
 /// and the caller decides whether to fail open.
 pub async fn windowed_increment(
     ctx: &dyn Context,
-    id: &str,
     key: &str,
     now: i64,
-    window_cutoff: i64,
-) -> Result<i64, WaferError> {
+    window: Duration,
+) -> Result<Counter, WaferError> {
+    let window_secs = window.min(KEPT).as_secs() as i64;
+    // Taken for a new counter only: on conflict the row keeps the id it has.
+    let id = sha256_hex(format!("rl:{key}:{now}").as_bytes());
     let row = db::upsert_returning(
         ctx,
         TABLE,
@@ -60,7 +77,8 @@ pub async fn windowed_increment(
             count_field: "count".to_string(),
             window_field: "window_start".to_string(),
             now,
-            window_cutoff,
+            // The earliest start of a window that is still open.
+            window_cutoff: now - window_secs + 1,
             created_fields: vec!["created_at".to_string()],
             updated_fields: vec!["updated_at".to_string()],
         },
@@ -68,38 +86,46 @@ pub async fn windowed_increment(
     .await
     .map_err(|e| db_failed("rate_limits windowed upsert", e))?;
 
-    row.as_ref()
-        .and_then(|r| r.data.get("count"))
-        .and_then(Value::as_i64)
-        .ok_or_else(|| {
-            internal_error(format!(
-                "rate_limits windowed upsert answered no counter row: {row:?}"
-            ))
-        })
+    let field = |name: &str| row.as_ref()?.data.get(name)?.as_i64();
+    match (field("count"), field("window_start")) {
+        (Some(count), Some(window_start)) => Ok(Counter {
+            count,
+            window_ends: window_start + window_secs,
+        }),
+        _ => Err(internal_error(format!(
+            "rate_limits windowed upsert answered no counter row: {row:?}"
+        ))),
+    }
 }
 
-/// Drop counter rows whose `updated_at` is strictly before `cutoff`, and
-/// report how many went. The retention sweep behind ticket maintenance.
-pub async fn delete_updated_before(ctx: &dyn Context, cutoff: &str) -> Result<i64, WaferError> {
+/// Remove the counters whose window began more than [`KEPT`] before `now`.
+/// Returns how many went, or `None` when it was not due: the first caller in
+/// each [`CLEAN_UP_EVERY`] removes them, whichever block or isolate it is.
+///
+/// A counter of its own says who was first, so a block that can count needs no
+/// further right to ask.
+pub async fn clean_up_if_due(ctx: &dyn Context, now: i64) -> Result<Option<i64>, WaferError> {
+    let asked = windowed_increment(ctx, CLEAN_UP_KEY, now, CLEAN_UP_EVERY).await?;
+    if asked.count > 1 {
+        return Ok(None);
+    }
     db::delete_by_filters_count(
         ctx,
         TABLE,
         vec![Filter {
-            field: "updated_at".to_string(),
+            field: "window_start".to_string(),
             operator: FilterOp::LessThan,
-            value: json!(cutoff),
+            value: json!(now - KEPT.as_secs() as i64),
         }],
     )
     .await
-    .map_err(|e| db_failed("rate_limits prune", e))
+    .map(Some)
+    .map_err(|e| db_failed("rate_limits clean-up", e))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap,
-        sync::{Arc, Mutex},
-    };
+    use std::sync::{Arc, Mutex};
 
     use wafer_block::{BlockInfo, InputStream, Message, OutputStream};
 
@@ -108,6 +134,8 @@ mod tests {
         db_read,
         test_support::{AfterDbOpContext, TestContext},
     };
+
+    const MINUTE: Duration = Duration::from_secs(60);
 
     /// Wraps a [`TestContext`] and records the op of every call it makes to
     /// the database block, so a test can count what one repository call
@@ -173,44 +201,42 @@ mod tests {
             .running_as(crate::blocks::auth::AUTH_BLOCK_ID)
     }
 
-    /// The behaviour both call sites depend on and neither could test:
-    /// repeated hits inside one window accumulate, and a hit whose window
-    /// has rolled over starts again from one.
+    /// Requests inside one window accumulate, and all of them see the same end
+    /// of it. The window is over after exactly its length, and the next request
+    /// starts another one from one.
     #[tokio::test]
     async fn increments_within_the_window_and_resets_after_it() {
         let ctx = ctx().await;
+        let begin = 1_000_000i64;
+
+        for (now, count, window_ends) in [
+            (begin, 1, begin + 60),
+            (begin + 1, 2, begin + 60),
+            (begin + 59, 3, begin + 60),
+            (begin + 60, 1, begin + 120),
+            (begin + 61, 2, begin + 120),
+        ] {
+            assert_eq!(
+                windowed_increment(&ctx, "k", now, MINUTE).await.unwrap(),
+                Counter { count, window_ends },
+                "{} seconds after the first request",
+                now - begin
+            );
+        }
+    }
+
+    /// A counter is not kept for longer than [`KEPT`], so a window is not
+    /// longer either, whatever the setting says.
+    #[tokio::test]
+    async fn a_window_is_at_most_as_long_as_a_counter_is_kept() {
+        let ctx = ctx().await;
         let now = 1_000_000i64;
-        let window = 60i64;
-
-        assert_eq!(
-            windowed_increment(&ctx, "id-1", "k", now, now - window)
+        for window in [KEPT, KEPT * 7, Duration::MAX] {
+            let counter = windowed_increment(&ctx, &format!("{window:?}"), now, window)
                 .await
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            windowed_increment(&ctx, "id-2", "k", now + 1, now + 1 - window)
-                .await
-                .unwrap(),
-            2
-        );
-        assert_eq!(
-            windowed_increment(&ctx, "id-3", "k", now + 5, now + 5 - window)
-                .await
-                .unwrap(),
-            3
-        );
-
-        // Same key, a window that started after the stored `window_start`:
-        // the counter resets rather than carrying the old total forward.
-        let later = now + 10 * window;
-        assert_eq!(
-            windowed_increment(&ctx, "id-4", "k", later, later - window)
-                .await
-                .unwrap(),
-            1,
-            "a hit past the window cutoff must reset the counter"
-        );
+                .unwrap();
+            assert_eq!(counter.window_ends - now, 86_400, "{window:?}");
+        }
     }
 
     /// An increment, and the read of the count it produced, is one call to
@@ -222,18 +248,16 @@ mod tests {
         let now = 3_000_000i64;
         // A warm counter: the increment under test finds the row and updates
         // it, the path every request after a key's first takes.
-        windowed_increment(&ctx, "w1", "warm", now, now - 60)
-            .await
-            .unwrap();
+        windowed_increment(&ctx, "warm", now, MINUTE).await.unwrap();
 
         let log = DbOpLog {
             inner: ctx,
             ops: Arc::new(Mutex::new(Vec::new())),
         };
-        let count = windowed_increment(&log, "w2", "warm", now + 1, now + 1 - 60)
+        let counter = windowed_increment(&log, "warm", now + 1, MINUTE)
             .await
             .unwrap();
-        assert_eq!(count, 2);
+        assert_eq!(counter.count, 2);
         assert_eq!(
             *log.ops.lock().unwrap(),
             vec!["database.upsert".to_string()],
@@ -251,20 +275,20 @@ mod tests {
     async fn back_to_back_increments_each_see_their_own_count() {
         let ctx = ctx().await;
         let now = 4_000_000i64;
-        let cutoff = now - 60;
 
         let second = Arc::new(Mutex::new(None));
         let (racer, seen) = (ctx.clone(), second.clone());
         let first = AfterDbOpContext::new(ctx.clone(), "database.upsert", TABLE, async move {
-            let count = windowed_increment(&racer, "r2", "raced", now, cutoff)
+            let counter = windowed_increment(&racer, "raced", now, MINUTE)
                 .await
                 .expect("the second increment");
-            *seen.lock().unwrap() = Some(count);
+            *seen.lock().unwrap() = Some(counter.count);
         });
 
-        let first_count = windowed_increment(&first, "r1", "raced", now, cutoff)
+        let first_count = windowed_increment(&first, "raced", now, MINUTE)
             .await
-            .unwrap();
+            .unwrap()
+            .count;
         assert!(
             first.fired(),
             "the second increment must land inside the first"
@@ -275,9 +299,10 @@ mod tests {
             "each request reports the count its own hit produced"
         );
         assert_eq!(
-            windowed_increment(&ctx, "r3", "raced", now, cutoff)
+            windowed_increment(&ctx, "raced", now, MINUTE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .count,
             3,
             "both hits were charged"
         );
@@ -289,15 +314,15 @@ mod tests {
     async fn concurrent_increments_count_every_hit_once() {
         let ctx = ctx().await;
         let now = 5_000_000i64;
-        let cutoff = now - 60;
         let hits = 16usize;
 
-        let mut counts = futures::future::join_all((0..hits).map(|i| {
+        let mut counts = futures::future::join_all((0..hits).map(|_| {
             let ctx = ctx.clone();
             async move {
-                windowed_increment(&ctx, &format!("c{i}"), "crowd", now, cutoff)
+                windowed_increment(&ctx, "crowd", now, MINUTE)
                     .await
                     .unwrap()
+                    .count
             }
         }))
         .await;
@@ -311,8 +336,8 @@ mod tests {
     async fn a_rolled_window_restarts_the_count_in_one_call() {
         let ctx = ctx().await;
         let now = 6_000_000i64;
-        for id in ["o1", "o2", "o3"] {
-            windowed_increment(&ctx, id, "rolled", now, now - 60)
+        for _ in 0..3 {
+            windowed_increment(&ctx, "rolled", now, MINUTE)
                 .await
                 .unwrap();
         }
@@ -323,9 +348,10 @@ mod tests {
             ops: Arc::new(Mutex::new(Vec::new())),
         };
         assert_eq!(
-            windowed_increment(&log, "n1", "rolled", later, later - 60)
+            windowed_increment(&log, "rolled", later, MINUTE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .count,
             1
         );
         assert_eq!(
@@ -333,9 +359,10 @@ mod tests {
             vec!["database.upsert".to_string()]
         );
         assert_eq!(
-            windowed_increment(&ctx, "n2", "rolled", later + 1, later + 1 - 60)
+            windowed_increment(&ctx, "rolled", later + 1, MINUTE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .count,
             2
         );
     }
@@ -344,50 +371,51 @@ mod tests {
     async fn keys_are_counted_independently() {
         let ctx = ctx().await;
         let now = 2_000_000i64;
-        let cutoff = now - 60;
-        windowed_increment(&ctx, "a1", "a", now, cutoff)
-            .await
-            .unwrap();
-        windowed_increment(&ctx, "a2", "a", now, cutoff)
-            .await
-            .unwrap();
+        windowed_increment(&ctx, "a", now, MINUTE).await.unwrap();
+        windowed_increment(&ctx, "a", now, MINUTE).await.unwrap();
         assert_eq!(
-            windowed_increment(&ctx, "b1", "b", now, cutoff)
+            windowed_increment(&ctx, "b", now, MINUTE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .count,
             1
         );
     }
 
+    /// The first caller in an hour removes the counters whose window began more
+    /// than a day ago. Until the hour is over nobody else does.
     #[tokio::test]
-    async fn prune_deletes_only_rows_older_than_the_cutoff() {
+    async fn counters_go_a_day_after_their_window_began() {
         let ctx = ctx().await;
-        let mut old: HashMap<String, Value> = HashMap::new();
-        old.insert("id".into(), json!("old"));
-        old.insert("key".into(), json!("old-key"));
-        old.insert("count".into(), json!(1));
-        old.insert("window_start".into(), json!(0));
-        old.insert("created_at".into(), json!("2026-01-01T00:00:00Z"));
-        old.insert("updated_at".into(), json!("2026-01-01T00:00:00Z"));
-        db::create(&ctx, TABLE, old).await.unwrap();
+        let begin = 7_000_000i64;
+        for (key, now) in [("older", begin), ("younger", begin + 1)] {
+            windowed_increment(&ctx, key, now, MINUTE).await.unwrap();
+        }
 
-        let mut fresh: HashMap<String, Value> = HashMap::new();
-        fresh.insert("id".into(), json!("fresh"));
-        fresh.insert("key".into(), json!("fresh-key"));
-        fresh.insert("count".into(), json!(1));
-        fresh.insert("window_start".into(), json!(0));
-        fresh.insert("created_at".into(), json!("2026-06-01T00:00:00Z"));
-        fresh.insert("updated_at".into(), json!("2026-06-01T00:00:00Z"));
-        db::create(&ctx, TABLE, fresh).await.unwrap();
-
-        assert_eq!(
-            delete_updated_before(&ctx, "2026-03-01T00:00:00Z")
+        let (hour, day) = (3_600i64, 86_400i64);
+        let first = begin + day + 1;
+        for (now, removed, left) in [
+            (first, Some(1), vec!["clean-up", "younger"]),
+            (first + 1, None, vec!["clean-up", "younger"]),
+            (first + hour - 1, None, vec!["clean-up", "younger"]),
+            (first + hour, Some(1), vec!["clean-up"]),
+            // Its own counter is in use, however long nobody has asked.
+            (first + 9 * day, Some(0), vec!["clean-up"]),
+        ] {
+            assert_eq!(
+                clean_up_if_due(&ctx, now).await.unwrap(),
+                removed,
+                "{} seconds after the first time",
+                now - first
+            );
+            let mut keys: Vec<String> = db_read::list_every(&ctx, TABLE, vec![])
                 .await
-                .unwrap(),
-            1
-        );
-        let left = db_read::list_every(&ctx, TABLE, vec![]).await.unwrap();
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0].id, "fresh");
+                .unwrap()
+                .into_iter()
+                .map(|row| row.data["key"].as_str().unwrap().to_string())
+                .collect();
+            keys.sort();
+            assert_eq!(keys, left);
+        }
     }
 }

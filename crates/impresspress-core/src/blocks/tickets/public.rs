@@ -7,14 +7,17 @@ use wafer_core::clients::config as config_client;
 use wafer_run::{context::Context, InputStream, Message, OutputStream};
 
 use super::{
-    abuse::{self, AbuseDecision},
+    abuse,
     config::{self, SecurityReadiness},
     contracts::{PublicSubmissionRequest, SubmissionAck},
     models::{ActorType, CreateTicketInput, TicketSource},
     repo, service, turnstile,
 };
 use crate::{
-    blocks::{crud, rate_limit::UserRateLimiter},
+    blocks::{
+        crud,
+        rate_limit::{CountOutcome, UserRateLimiter},
+    },
     csrf::{request_origin, Origin},
     http::ResponseBuilder,
     ui::{
@@ -259,14 +262,10 @@ pub async fn submit(
     // Workers, burns the per-request subrequest budget). The global limit
     // stays AFTER verification so unverified spam cannot consume the shared
     // bucket and lock out legitimate reporters.
-    if let Some(response) = enforce_limit(
-        limiter,
-        ctx,
-        &format!("tickets:identity:{identity}"),
-        identity_limit,
-    )
-    .await
-    {
+    let counted = limiter
+        .count(ctx, &identity, "tickets", identity_limit)
+        .await;
+    if let Some(response) = limit_refusal(counted) {
         return response;
     }
 
@@ -286,7 +285,10 @@ pub async fn submit(
         };
     }
 
-    if let Some(response) = enforce_limit(limiter, ctx, "tickets:global", global_limit).await {
+    let counted = limiter
+        .count(ctx, "site", "tickets_site", global_limit)
+        .await;
+    if let Some(response) = limit_refusal(counted) {
         return response;
     }
 
@@ -607,15 +609,12 @@ fn parse_submission(content_type: &str, raw: &[u8]) -> Result<Submission, String
     })
 }
 
-async fn enforce_limit(
-    limiter: &UserRateLimiter,
-    ctx: &dyn Context,
-    key: &str,
-    limit: crate::blocks::rate_limit::RateLimit,
-) -> Option<OutputStream> {
-    match abuse::check_durable(limiter, ctx, key, limit).await {
-        AbuseDecision::Allowed { .. } => None,
-        AbuseDecision::Limited { retry_after } => Some(
+/// The answer to a report that is not taken because of a limit. One that could
+/// not be counted is not taken either.
+fn limit_refusal(outcome: CountOutcome) -> Option<OutputStream> {
+    match outcome {
+        CountOutcome::Allowed(_) => None,
+        CountOutcome::Limited(retry_after) => Some(
             public_headers(ResponseBuilder::new())
                 .status(429)
                 .set_header("Retry-After", &retry_after.to_string())
@@ -624,7 +623,7 @@ async fn enforce_limit(
                     "text/plain; charset=utf-8",
                 ),
         ),
-        AbuseDecision::Unavailable => Some(public_error(
+        CountOutcome::NotCounted => Some(public_error(
             503,
             "Submission limits are temporarily unavailable",
         )),
@@ -702,7 +701,30 @@ fn sanitize_reference(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use wafer_block::http_codec::collect_http_response;
+
     use super::*;
+
+    /// A report is taken when it was counted and is within its limit, and only
+    /// then.
+    #[tokio::test]
+    async fn a_report_that_was_not_counted_is_not_taken() {
+        assert!(limit_refusal(CountOutcome::Allowed(0)).is_none());
+        for (outcome, status, retry_after) in [
+            (CountOutcome::Limited(7), 429, Some("7")),
+            (CountOutcome::NotCounted, 503, None),
+        ] {
+            let response = limit_refusal(outcome).expect("not taken");
+            let response = collect_http_response(response).await;
+            assert_eq!(response.status, status, "{outcome:?}");
+            let header = response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+                .map(|(_, value)| value.as_str());
+            assert_eq!(header, retry_after, "{outcome:?}");
+        }
+    }
 
     /// The honeypot works because a bot that fills every field it can see
     /// also fills `website`. That needs two things of the JSON path: unknown
