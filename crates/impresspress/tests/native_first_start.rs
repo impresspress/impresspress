@@ -369,8 +369,9 @@ async fn the_database_belongs_to_the_server_alone() {
     );
 }
 
-/// Whoever copies the database of a stopped server copies one file: SQLite's
-/// other two are gone, and what they held is in it.
+/// Whoever copies the database of a stopped server copies one file, if no other
+/// program has it open: SQLite's other two are gone, and what they held is in
+/// it.
 ///
 /// That needs every connection closed before the program ends, so it fails for
 /// whatever keeps the database's service, or another connection to the file,

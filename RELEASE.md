@@ -53,14 +53,25 @@ A `metadata` that is already stored and was only `true` or `false` comes back as
 
 ### Native: a stopped server leaves its SQLite database in one file
 
-**What changes.** When a server is stopped with Ctrl+C or SIGTERM, everything is
-in `data/impresspress.db`, and the files `impresspress.db-wal` and
-`impresspress.db-shm` beside it are gone. While the server runs, and after it was
-ended by force, all three belong together, as before.
+**What changes.** When a server is stopped with Ctrl+C or SIGTERM and no other
+program has the database open, everything is in `data/impresspress.db`, and the
+files `impresspress.db-wal` and `impresspress.db-shm` beside it are gone. While
+the server runs, and after it was ended by force, all three belong together, as
+before.
 
-For that a stop finishes what is still being written, and takes at most 10
-seconds longer than `IMPRESSPRESS_SHUTDOWN_GRACE_SECS`, 20 in all by default. A
-stop with nothing left to do takes no longer than before.
+SQLite puts everything in the one file when the last program closes it. While a
+backup tool, a `sqlite3` shell or a second server has the database open,
+`impresspress.db-wal` stays and holds the newest rows.
+
+A stop gives a write to the database that is still running 5 seconds. One that
+takes longer is rolled back, and the writes that wait behind it are dropped. The
+vector store has 5 seconds of its own. So a stop takes at most 10 seconds longer
+than `IMPRESSPRESS_SHUTDOWN_GRACE_SECS`, 20 in all by default. A stop with
+nothing left to do takes no longer than before.
+
+**Who copies the file of a stopped server.** Look whether `impresspress.db-wal`
+is still there. If it is, close the other program first, or copy all the files
+together.
 
 **Who has to act.** Whoever stops the server through something that ends it by
 force after a time. That time has to be more than 20 seconds, or than your own
@@ -68,8 +79,8 @@ force after a time. That time has to be more than 20 seconds, or than your own
 `docker stop --time 30`, or `stop_grace_period: 30s` in a Compose file. systemd's
 is 90, which is enough.
 
-A server that was ended by force has lost nothing: the next start reads all three
-files.
+A server that was ended by force keeps every write it had finished: the next
+start reads all three files.
 
 ### HTTPS: `Strict-Transport-Security` is for the site's own host
 
@@ -3780,7 +3791,8 @@ listener; each is unset by default, which keeps the listener's own default.
 - `IMPRESSPRESS_SHUTDOWN_GRACE_SECS` — how long a stopping server lets open
   requests finish, 10 by default. Shutdown may now wait up to this long, and
   after it up to 10 seconds more for SQLite: 5 for the database, 5 for the
-  vector store. Whatever stops the server by force after a time of its own has
+  vector store. A write that takes longer is rolled back, and those that wait
+  behind it are dropped. Whatever stops the server by force after a time of its own has
   to allow more than the sum, 20 seconds by default. Docker allows 10
   (`docker stop --time`, `stop_grace_period` in a Compose file), systemd 90.
 
