@@ -954,7 +954,9 @@ it, which is why the cause behind all four refs is gone.
   to `StorageError::Internal`. So "the read lost a race with a save" arrives as
   an INTERNAL error, and any handler trying to turn that race into a retry-able
   conflict by keying on `NotFound` will not catch it — the fix is to hold the
-  lock over the read, not to remap the code.
+  lock over the read, not to remap the code. (`storageGet` cannot lose that race
+  any more: `bridge.js` lets its storage calls take turns. A body that
+  `storageGetStream` has opened still can.)
 - **The dev block now holds two deliberate and opposite strategies for one
   race, cross-referenced from both sides.** Manifest reads are always locked;
   content reads are locked when bounded (`files::handle_read`, capped at

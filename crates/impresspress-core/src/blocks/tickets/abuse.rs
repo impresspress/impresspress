@@ -1,68 +1,10 @@
-//! Privacy-preserving submission identities, form tokens and fail-closed limits.
+//! Privacy-preserving submission identities, form tokens and limits.
 
 use std::time::Duration;
 
 use wafer_block_crypto::primitives;
-use wafer_run::context::Context;
 
-use crate::blocks::rate_limit::{ip_bucket, RateLimit, UserRateLimiter};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AbuseDecision {
-    Allowed { remaining: u32 },
-    Limited { retry_after: u64 },
-    Unavailable,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn check_durable(
-    limiter: &UserRateLimiter,
-    ctx: &dyn Context,
-    key: &str,
-    limit: RateLimit,
-) -> AbuseDecision {
-    match limiter.check(ctx, key, limit).await {
-        Ok(remaining) => AbuseDecision::Allowed { remaining },
-        Err(retry_after) => AbuseDecision::Limited { retry_after },
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-pub async fn check_durable(
-    _limiter: &UserRateLimiter,
-    ctx: &dyn Context,
-    key: &str,
-    limit: RateLimit,
-) -> AbuseDecision {
-    let now = (js_sys::Date::now() / 1000.0) as i64;
-    let window_secs = limit.window.as_secs() as i64;
-    let window_cutoff = now - window_secs;
-    let id = crate::util::sha256_hex(format!("tickets-rl:{key}:{now}").as_bytes());
-    let count = crate::blocks::auth::repo::rate_limits::windowed_increment(
-        ctx,
-        &id,
-        key,
-        now,
-        window_cutoff,
-    )
-    .await;
-    match crate::blocks::rate_limit::decide_rate_limit(
-        count,
-        "<redacted-ticket-identity>",
-        limit.max_requests,
-        window_secs as u64,
-    ) {
-        crate::blocks::rate_limit::BackendCheckOutcome::Allowed(remaining) => {
-            AbuseDecision::Allowed { remaining }
-        }
-        crate::blocks::rate_limit::BackendCheckOutcome::Limited(retry_after) => {
-            AbuseDecision::Limited { retry_after }
-        }
-        crate::blocks::rate_limit::BackendCheckOutcome::FailedOpen { .. } => {
-            AbuseDecision::Unavailable
-        }
-    }
-}
+use crate::blocks::rate_limit::{ip_bucket, RateLimit};
 
 pub fn limit(max_requests: u32, window_secs: u64) -> Option<RateLimit> {
     (max_requests > 0 && window_secs > 0).then_some(RateLimit {

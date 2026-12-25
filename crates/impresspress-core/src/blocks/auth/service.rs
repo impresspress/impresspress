@@ -301,29 +301,25 @@ pub fn auth_grants() -> Vec<wafer_block::types::ResourceGrant> {
         ),
         wafer_run::ResourceGrant::read_write("impresspress/userportal", "wafer_run__auth__users"),
         wafer_run::ResourceGrant::read("impresspress/products", "wafer_run__auth__users"),
-        // Wave 3: rate_limit.rs (called from products + files blocks) writes to
-        // wafer_run__auth__rate_limits on the wasm32 (Cloudflare Workers) path.
-        // Native uses an in-memory Mutex<HashMap> counter and never touches the DB.
-        // auth-ui is already covered by the wildcard grant above.
+        // The counters of the rate limits (`blocks::rate_limit`). On wasm32 each
+        // block that has a limit writes them itself; natively they are in
+        // memory. `read_write` is the least an upsert can use, and it lets a
+        // block read and reset the counters of every other block: the price of
+        // one table. auth-ui is already covered by the wildcard grant above.
         wafer_run::ResourceGrant::read_write(
             "impresspress/products",
             "wafer_run__auth__rate_limits",
         ),
         wafer_run::ResourceGrant::read_write("impresspress/files", "wafer_run__auth__rate_limits"),
-        // Public ticket submissions fail closed around this durable counter;
-        // maintenance also prunes rows older than the bounded retention window.
         wafer_run::ResourceGrant::read_write(
             "impresspress/tickets",
             "wafer_run__auth__rate_limits",
         ),
-        // The contact form's limits, counted in the same table on wasm32.
         wafer_run::ResourceGrant::read_write(
             "impresspress/contact",
             "wafer_run__auth__rate_limits",
         ),
-        // The two limits on outgoing mail, counted in the same table on wasm32.
         wafer_run::ResourceGrant::read_write("impresspress/email", "wafer_run__auth__rate_limits"),
-        // Signalling's limit, counted in the same table on wasm32.
         wafer_run::ResourceGrant::read_write("impresspress/signal", "wafer_run__auth__rate_limits"),
         // auth-ui's login / signup / refresh handlers read the auth-policy
         // config vars declared by `auth::config` (owned by this block). These

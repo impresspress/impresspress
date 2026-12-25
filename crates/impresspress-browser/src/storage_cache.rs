@@ -2,9 +2,10 @@
 //! recently read or written.
 //!
 //! **Why it cannot go stale.** The Service Worker is the only writer of the
-//! OPFS `storage` directory — the page never opens it, and `loader.js`'s wipe
-//! runs only after the workers are unregistered — and every write the worker
-//! makes goes through `BrowserStorageService`, which reports each one here
+//! OPFS `storage` directory — the page never opens it, and `loader.js` erases
+//! it only between two workers: once the old one is done with its events, and
+//! before the new one loads anything (`ERASE_LOCK` there) — and every write the
+//! worker makes goes through `BrowserStorageService`, which reports each one here
 //! (`put`, `put_streaming`, `delete`, `delete_folder`). "Only writer" holds
 //! per worker, not across a worker update: `skipWaiting` + `clients.claim`
 //! (`sw.js.tmpl`) let the old worker finish its in-flight fetches and
@@ -12,15 +13,9 @@
 //! write by the old worker in that window can leave the new worker's cache
 //! stale, `workspace.json` included. The in-memory sql.js database has the same
 //! exposure; this cache rests on the same premise, with the same limit.
-//! Unregistering does not
-//! terminate a worker that is already running, so the wipe alone does not
-//! guarantee no worker (and no cache) outlives it: that rests on the recovery
-//! flow navigating the page away right after the wipe, which leaves the old
-//! worker with no client to serve, and the next page load starting a fresh
-//! worker with an empty cache. There is one cache per
-//! worker (see `storage::READ_CACHE`), not one per service instance, because
-//! the runtime builds a fresh service for every runtime it builds while the
-//! OPFS they all write is the same.
+//! There is one cache per worker (see `storage::READ_CACHE`), not one per
+//! service instance, because the runtime builds a fresh service for every
+//! runtime it builds while the OPFS they all write is the same.
 //!
 //! **What it serves.** The dev sandbox re-reading `workspace.json` several
 //! times per site write, the published blobs it reads back while publishing,

@@ -229,7 +229,7 @@ Anonymous commerce traffic is limited independently by client IP before any auth
 | `WAFER_RUN_SHARED__RATE_LIMIT_PRODUCTS_CHECKOUT` | `30/60` | Checkout Session and reusable Payment Link creation. |
 | `WAFER_RUN_SHARED__RATE_LIMIT_PRODUCTS_RECEIPT` | `120/60` | Guest receipt/status polling. |
 
-Values use `requests/seconds`; for example, `60/60` allows 60 requests per minute per IP. A bare number changes the request count while retaining the default window. `0` disables that category, which is not recommended for an internet-facing deployment. Rate-limit responses include `Retry-After`; signed Stripe webhooks are protected separately by signature verification, event claims, and idempotent retry handling.
+Values use `requests/seconds`; for example, `60/60` allows 60 requests per minute per IP. A bare number changes the request count while retaining the default window. On Cloudflare and in a browser site the window is a day at most. `0` disables that category, which is not recommended for an internet-facing deployment. Rate-limit responses include `Retry-After`; signed Stripe webhooks are protected separately by signature verification, event claims, and idempotent retry handling.
 
 ## Stripe webhook destination
 

@@ -20,7 +20,6 @@
 1	crates/impresspress-core/src/blocks/admin/pages/settings.rs
 2	crates/impresspress-core/src/blocks/admin/settings.rs
 1	crates/impresspress-core/src/blocks/auth/mod.rs
-1	crates/impresspress-core/src/blocks/auth/service.rs
 1	crates/impresspress-core/src/blocks/auth_ui/api/api_keys.rs
 1	crates/impresspress-core/src/blocks/auth_ui/mod.rs
 1	crates/impresspress-core/src/blocks/auth_ui/oauth/callback.rs

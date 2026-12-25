@@ -36,7 +36,7 @@ use crate::{
         migrations::{DEFAULT_ROLES, MIGRATIONS},
         ROLES_TABLE,
     },
-    migration_helper::{self, content_hash},
+    migration_helper::content_hash,
     platform_state::applied_migrations::Origin,
 };
 
@@ -84,25 +84,6 @@ async fn rows(db: &Arc<dyn DatabaseService>) -> Result<Vec<Vec<Value>>, String> 
                 .collect()
         })
         .collect())
-}
-
-/// Admin's list up to (not including) 010, through the real runner: the
-/// database a release before this one left.
-async fn before_010(db: &Arc<dyn DatabaseService>, backend: Backend) -> Result<(), String> {
-    let (files, history_rows) = MIGRATIONS.for_backend(backend);
-    let at = files
-        .iter()
-        .position(|(name, _)| *name == DEFAULT_ROLES)
-        .ok_or_else(|| format!("admin does not ship {DEFAULT_ROLES}"))?;
-    migration_helper::apply_pending_via_service(
-        db,
-        backend,
-        MIGRATIONS.block,
-        &files[..at],
-        history_rows,
-    )
-    .await
-    .map_err(|e| format!("admin before {DEFAULT_ROLES}: {e}"))
 }
 
 async fn upgrade(db: &Arc<dyn DatabaseService>, backend: Backend) -> Result<(), String> {
@@ -297,7 +278,7 @@ async fn existing_roles_are_kept_as_they_are(
     problems: &mut Vec<String>,
 ) -> Result<(), String> {
     let db = new_db().await;
-    before_010(&db, backend).await?;
+    history::before_file(&db, backend, &MIGRATIONS, DEFAULT_ROLES).await?;
     // The system roles as the `Init` seed wrote them (executor ids and
     // stamps), and an admin's role beside them.
     for (_, name, description) in DEFAULTS {
@@ -333,7 +314,7 @@ async fn any_role_skips_the_seed(
     problems: &mut Vec<String>,
 ) -> Result<(), String> {
     let db = new_db().await;
-    before_010(&db, backend).await?;
+    history::before_file(&db, backend, &MIGRATIONS, DEFAULT_ROLES).await?;
     for (name, description, is_system) in roles {
         write_role(&db, name, description, *is_system).await?;
     }
@@ -356,7 +337,7 @@ async fn an_empty_table_is_seeded_once(
     problems: &mut Vec<String>,
 ) -> Result<(), String> {
     let db = new_db().await;
-    before_010(&db, backend).await?;
+    history::before_file(&db, backend, &MIGRATIONS, DEFAULT_ROLES).await?;
 
     // An empty table before this release: the upgrade seeds it, as the next
     // boot's `Init` did.

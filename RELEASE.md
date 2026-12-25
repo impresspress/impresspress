@@ -230,6 +230,28 @@ request once. On D1 a count is two rows written, and four the first time.
 **Who has to act.** Nobody. A site that sends more mail than that raises the
 limits, or sets them to 0 to have none.
 
+### Rate limits: a refused request writes no count, and old counters are deleted
+
+**What changes.** On Cloudflare and in a browser site, the limit refuses a
+client without the database until its window ends (each Worker isolate asks it
+once), and `Retry-After` is the time that is left. On D1 a count is one row
+written, and three the first time; it was two and four. The request log keeps
+its row for a refused request, as for every other, unless
+`IMPRESSPRESS_REQUEST_LOG` is `errors` or `off`.
+
+There the first counted request of an hour deletes the counters that are older
+than a day, on every site. The tickets' retention pass, which older entries name
+for this, does not do it any more. The update itself starts all counters anew,
+once.
+
+**Who has to act.**
+
+- Whoever set a window longer than a day: there it is a day at most.
+- Whoever reads `rate_counters_deleted` from the answer of
+  `POST /b/tickets/api/admin/retention/prune`: the field is gone.
+- Whoever counts with `UserRateLimiter` in Rust: `check` takes the identity and
+  the category apart, and `key`, which joined them, is gone.
+
 ### Cloudflare: an update goes through with API keys and shared files
 
 **What changes.** Auth's migration `015_api_key_expiry_canonical` and files'
