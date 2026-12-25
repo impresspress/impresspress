@@ -989,63 +989,41 @@ pub fn is_instance_owned_key(key: &str) -> bool {
     key == crate::blocks::auth::JWT_SECRET_KEY || is_runtime_owned_key(key)
 }
 
-/// Whether `key` holds a credential that is consumed ONCE at provisioning and
-/// is inert afterwards, so clearing it cannot break anything that is running.
+/// Whether `key` is a secret for the first administrator: the bootstrap
+/// password or the bootstrap token.
 ///
-/// **Exactly one key: the bootstrap admin password.** The distinction is not
-/// about who reads these values but about which branch inside
-/// `auth::bootstrap::run` creates an administrator, because having one is the
-/// early-return that makes a value spent
-/// (`platform_state::user_roles::admin_exists`). `run` is called from
-/// `AuthServiceImpl::init` on every provisioning build, on an `Init` whose
-/// auth migrations ran (no recorded migration state, even on Cloudflare's
-/// request path), and on every build while an email and a password, or a
-/// token, is configured (`auth::bootstrap::should_run`); on a site without an
-/// administrator it has four branches:
+/// Such a value is used once, by the start that sets the administrator up
+/// (`auth::bootstrap`), and it is never stored. It comes from the environment
+/// of a start (`impresspress_server::build_native_runtime`), from the request
+/// config a Worker forwards, or from the app a browser build ships, and each
+/// of them hands it to the running program alone. So a start that was cut off
+/// has it again the next time, and no table, export or backup holds it.
 ///
-/// 1. email + password → `bootstrap_with_email_password` inserts a `users` row
-///    (with its address proof), its `admin` grant and a `local_credentials`
-///    row. From the next boot on, `run` returns early and never reads the
-///    password again: it survives as an argon2 hash, and the plaintext row is
-///    a spent copy no login consults. Clearable.
-/// 2. token only → `bootstrap_with_token` installs the token's
-///    `bootstrap_tokens` row and **creates no user at all**. The row is
-///    installed once: every later boot finds it and leaves it as it is
-///    (`bootstrap_tokens::insert_if_absent`), expiry included. The site has no
-///    administrator until someone redeems the token, so until then the stored
-///    value is a LIVE credential, not a spent copy.
-/// 3. a value that creates nobody (an email alone, a token its rule refuses)
-///    → reported, and nothing is written: `Init` fails on a site without any
-///    account and logs an error on one that has some.
-/// 4. neither → nothing.
+/// Whoever writes a variable refuses these keys ([`refuse_first_admin_secret`]
+/// says why): `admin::ops`, `blocks::config`'s `CONFIG_SET`, the environment
+/// loop of `platform_state::variables::seed_and_load`, and a data snapshot's
+/// import. A row that is there all the same, from an earlier version or put in
+/// by hand, is still read while the site has no administrator, and
+/// `platform_state::variables::remove_first_admin_secrets` takes it out.
 ///
-/// So `BOOTSTRAP_ADMIN_TOKEN` is deliberately NOT here. This predicate
-/// answers from the key alone, and only a token of a site that has an
-/// administrator is spent; nothing in the key or its row says whether it has.
-/// `admin::ops::is_clearable_provisioning_credential` answers that with
-/// `admin_exists`, on the one surface with a `Context` to ask through.
-///
-/// `BOOTSTRAP_ADMIN_EMAIL` is not here either, though it is spent in the same
-/// way as the password: `run` reads it only while the site has no
-/// administrator, and no sign-in reads it — signup, login, refresh and OAuth
-/// grant no role from it. It needs no exemption because it is not a
-/// credential: it is stored unflagged (unless an admin marks the row sensitive
-/// by hand, and can unmark it again), so the sensitive-empty guard this
-/// predicate exempts from does not refuse clearing it. Listing it would change
-/// nothing, and would call an address a credential. The dev sandbox's
-/// one-click entry (`dev::enter`) still reads it at request time, and offers
-/// the login page once it is cleared.
-///
-/// Exists because `admin::ops::update_variable` refuses to clear a sensitive
-/// value ("would break auth"), and that reasoning does not reach a spent
-/// password. Once `is_sensitive_for_storage` started flagging it — it is
-/// declared `InputType::Password` — the guard began refusing the clear, while
-/// `delete_variable` and the Variables page's `key_is_deletable` already refuse
-/// to delete a declared `WAFER_RUN_SHARED__*` row. A bootstrapped deployment
-/// would have been left holding a plaintext admin password it no longer needs
-/// and cannot remove by any route.
-pub fn is_provisioning_only_key(key: &str) -> bool {
-    key == crate::blocks::auth::config::BOOTSTRAP_ADMIN_PASSWORD_KEY
+/// The address beside them, `BOOTSTRAP_ADMIN_EMAIL`, is no secret and is
+/// stored like any other setting.
+pub fn is_first_admin_secret(key: &str) -> bool {
+    use crate::blocks::auth::config::{BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY};
+
+    [BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY].contains(&key)
+}
+
+/// `Err` for a key [`is_first_admin_secret`] names, with the sentence every
+/// surface that refuses to store one shows.
+pub fn refuse_first_admin_secret(key: &str) -> Result<(), String> {
+    if !is_first_admin_secret(key) {
+        return Ok(());
+    }
+    Err(format!(
+        "{key} is used once, by the start that sets up the first administrator, and is never \
+         stored: set it in the environment of that start"
+    ))
 }
 
 #[cfg(test)]

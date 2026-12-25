@@ -19,6 +19,29 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### The password for the first administrator is used once and not kept
+
+**What changes.** `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD` and
+`..._BOOTSTRAP_ADMIN_TOKEN` are used by the start that sets up the first
+administrator, and are not stored as settings. A start takes them from its
+environment or its `.env` file, a Worker from its secrets. A value that an
+earlier version stored is still used while the site has no administrator. The
+first start or deploy that finds one removes it. Of a token only its sha256 is
+kept, as before.
+
+Settings no longer has a field for the password, and the Variables page, the
+settings API and the import of a site's data refuse both names with a sentence
+that says where to set them. The address,
+`..._BOOTSTRAP_ADMIN_EMAIL`, is a setting as before.
+
+**Who has to act.** Nobody whose site has its administrator. Whoever stored one
+of the two through the settings API sets it in the environment instead.
+
+**What you may do.** Take the line out of `.env`, or delete the Worker secret,
+once you have signed in. It may also stay: it does nothing while there is an
+administrator. If the first start was cut off before there was one, start again
+with the same line.
+
 ### Messages, permissions: the JSON that was sent is the JSON that is read
 
 **What changes.** `metadata` of a context and of an entry

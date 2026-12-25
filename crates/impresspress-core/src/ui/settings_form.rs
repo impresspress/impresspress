@@ -611,8 +611,8 @@ pub async fn save_settings(
     // A declared-sensitive field submitted blank means "unchanged" and never
     // reaches the writer; a declared-PLAIN field whose row an operator flagged
     // does. So an empty submission for a plain field is checked here against
-    // the stored row's flag — the same flag and the same provisioning-only
-    // exemption the writer applies — and refused before any write. With that,
+    // the stored row's flag — the same flag the writer
+    // applies — and refused before any write. With that,
     // every refusal the writer can give this form is given first by this pass,
     // and a save is whole or not at all.
     let masked: Vec<&ConfigVar> = allowed
@@ -634,10 +634,7 @@ pub async fn save_settings(
         let Some(value) = body.get(&var.key) else {
             continue;
         };
-        if value.is_empty()
-            && !is_sensitive_key(&var.key, var.is_sensitive() as i64)
-            && !crate::config_vars::is_provisioning_only_key(&var.key)
-        {
+        if value.is_empty() && !is_sensitive_key(&var.key, var.is_sensitive() as i64) {
             match crate::platform_state::variables::get_by_key(ctx, &var.key).await {
                 Ok(Some(row)) if is_sensitive_key(&var.key, i64::from(row.sensitive)) => {
                     return err_bad_request(&format!(

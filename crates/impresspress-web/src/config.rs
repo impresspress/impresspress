@@ -36,20 +36,14 @@ pub struct WebSeeds;
 #[wafer_block::wafer_async_trait]
 impl AppSeed for WebSeeds {
     async fn seed(&self, db: &Arc<dyn DatabaseService>) -> Result<(), String> {
-        // Browser-only defaults. Both keys ARE declared, by
-        // `auth::config::auth_config_vars`, but each declares an EMPTY default,
-        // so nothing else supplies a value: `admin::settings::seed_defaults` skips
-        // an empty declared default, `seed_auto_generated` seeds only
-        // `auto_generate` vars, and the browser has no process environment to
-        // source one from. It ships a self-contained local admin instead, so it
-        // seeds those values here. (The page-side engine scripts are not seeded
+        // The address of the self-contained local admin this build ships; the
+        // password beside it is `first_admin_secrets`'. The key IS declared, by
+        // `auth::config::auth_config_vars`, but with an EMPTY default, so
+        // nothing else supplies a value: `admin::settings::seed_defaults` skips
+        // an empty declared default, and the browser has no process environment
+        // to source one from. (The page-side engine scripts are not seeded
         // config: the boot funnel publishes them as the runtime-owned
         // `ui::PAGE_ENGINE_SCRIPTS_CONFIG_KEY`.)
-        //
-        // A stated flag rather than the create default, and the declarations are
-        // why that is safe: `seed_if_absent` builds the `NewVariable` itself, and
-        // `into_row` raises the password's flag from its `InputType::Password`
-        // declaration whatever is passed.
         //
         // `INSERT OR IGNORE`: a prior boot or admin-UI edit always wins.
         impresspress_core::platform_state::variables::seed_if_absent(
@@ -59,15 +53,6 @@ impl AppSeed for WebSeeds {
             "Admin Email",
             "Admin account email",
             false,
-        )
-        .await?;
-        impresspress_core::platform_state::variables::seed_if_absent(
-            db,
-            BOOTSTRAP_ADMIN_PASSWORD_KEY,
-            "admin123",
-            "Admin Password",
-            "Admin account password",
-            true,
         )
         .await?;
 
@@ -127,6 +112,10 @@ impl AppSeed for WebSeeds {
 
         Ok(())
     }
+
+    fn first_admin_secrets(&self) -> Vec<(&'static str, String)> {
+        vec![(BOOTSTRAP_ADMIN_PASSWORD_KEY, "admin123".to_string())]
+    }
 }
 
 /// [`WebSeeds`] through the real boot: the runtime factory booted on a fresh
@@ -152,6 +141,20 @@ mod tests {
             BrowserServices::new(Vec::new()).expect("the browser services construct"),
         );
         factory.build(&[]).await.expect("the runtime boots");
+        let has_admin = impresspress_core::platform_state::user_roles::admin_exists_via_service;
+        assert!(has_admin(&db).await.expect("the grants load"));
+        // What an earlier version stored is gone after the next boot.
+        impresspress_core::platform_state::variables::seed_if_absent(
+            &db,
+            BOOTSTRAP_ADMIN_PASSWORD_KEY,
+            "admin123",
+            "",
+            "",
+            true,
+        )
+        .await
+        .expect("store the older row");
+        factory.build(&[]).await.expect("the runtime boots again");
 
         let vars = impresspress_core::platform_state::variables::load_all(&db)
             .await
@@ -160,10 +163,7 @@ mod tests {
             vars.get(BOOTSTRAP_ADMIN_EMAIL_KEY).map(String::as_str),
             Some("admin@example.com"),
         );
-        assert_eq!(
-            vars.get(BOOTSTRAP_ADMIN_PASSWORD_KEY).map(String::as_str),
-            Some("admin123"),
-        );
+        assert_eq!(vars.get(BOOTSTRAP_ADMIN_PASSWORD_KEY), None,);
         // Stated from the cargo feature rather than from
         // `SandboxMode::COMPILED`, which the seed itself reads.
         let expected = if cfg!(feature = "browser-site-runtime") {
