@@ -1,8 +1,8 @@
 //! Sealed × native: prebuilt server bin already on PATH (this CLI binary).
 //! `build` builds the project's blocks. `serve` does the same, then boots the
 //! in-process server using cwd's .env via `impresspress_server::run`, which
-//! puts the project's pages in its storage; `--port` replaces the port of its
-//! `IMPRESSPRESS_LISTEN` address.
+//! serves the project's pages from their folder; `--port` replaces the port of
+//! its `IMPRESSPRESS_LISTEN` address.
 
 use std::path::{Path, PathBuf};
 
@@ -41,13 +41,13 @@ async fn prepare(repo_root: &Path) -> Result<Vec<(PathBuf, String)>> {
 }
 
 pub async fn serve(repo_root: &Path, _release: bool, port: Option<u16>) -> Result<()> {
-    let mut hooks = impresspress_server::AppHooks::none();
-    hooks.pages.overlays = prepare(repo_root).await?;
-    impresspress_server::run(
+    let overlays = prepare(repo_root).await?;
+    impresspress_server::run_with_overlays(
         repo_root,
         impresspress_server::IMPRESSPRESS_LISTENER_FLOW,
-        hooks,
+        impresspress_server::AppHooks::none(),
         port,
+        overlays,
     )
     .await
 }

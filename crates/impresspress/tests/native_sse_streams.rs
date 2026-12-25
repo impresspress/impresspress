@@ -187,7 +187,6 @@ async fn serve(backend: Gated) -> Server {
         ),
     ]);
     let hooks = AppHooks {
-        pages: Default::default(),
         register_blocks: Box::new(move |builder| {
             Ok(builder.llm_service(BACKEND, Arc::new(backend)))
         }),

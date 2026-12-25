@@ -63,7 +63,6 @@ async fn the_consumers_hooks_and_listener_flow_serve_requests() {
         .expect("construct sqlite database service");
 
     let hooks = AppHooks {
-        pages: Default::default(),
         register_blocks: Box::new(|builder| Ok(builder.extra_block(PROBE, Arc::new(Probe)))),
         register_post_build: Box::new(|wafer, _storage| {
             wafer.add_flow_json(&format!(

@@ -146,7 +146,6 @@ async fn refused_start(listen: &str, start: Result<(), WaferError>) -> String {
         events: Arc::clone(&events),
     });
     let hooks = AppHooks {
-        pages: Default::default(),
         register_blocks: Box::new(move |builder| Ok(builder.extra_block(RECORDER, recorder))),
         register_post_build: Box::new(|_, _| Ok(())),
     };

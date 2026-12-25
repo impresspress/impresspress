@@ -188,8 +188,8 @@ pub fn stage(
 
     let mut report = StageReport::default();
     // The site lands where `wafer-run/web` serves it from, the same folder
-    // a native server puts it in: both take the directory from `page_folder`
-    // and the destination from `SITE_STORAGE_FOLDER`.
+    // a native server answers for from the directory itself: both take it from
+    // `page_folder`.
     if let Some(src) = page_folder(repo_root) {
         let dst = assets_dir.join(SITE_STORAGE_FOLDER);
         copy_dir_recursive(&src, &dst, SITE_STORAGE_FOLDER, exclude, &mut report)?;

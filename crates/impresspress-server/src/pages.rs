@@ -1,33 +1,28 @@
-//! The project's own pages, put where the server reads them.
+//! The project's own pages, read where they are.
 //!
 //! `wafer-run/web` serves them from the storage folder
-//! [`SITE_STORAGE_FOLDER`], so every start brings that folder up to date with
-//! the project's pages before the server takes a request. It does so through
-//! the storage the server has opened: a folder on this disk and an S3 bucket
-//! get them alike.
+//! [`SITE_STORAGE_FOLDER`]. On a native server that folder is not in the
+//! storage: a service in front of it ([`in_front_of`]) answers for the folder
+//! from the project's files, and hands every other request on.
 
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{bail, Context, Result};
-use futures::{stream, StreamExt, TryStreamExt};
-use impresspress_core::{flows::SITE_STORAGE_FOLDER, util::sha256_hex};
+use impresspress_core::flows::SITE_STORAGE_FOLDER;
+use wafer_block::{wafer_async_trait, InputStream, OutputStream};
 use wafer_core::interfaces::storage::service::{
-    ListOptions, ObjectInfo, StorageError, StorageService,
+    FolderInfo, ListOptions, ObjectInfo, ObjectList, StorageError, StorageService,
+    DEFAULT_MAX_OBJECT_BYTES,
 };
 
 /// The folders a project can have its pages in, in the order they are looked
 /// for.
 pub const PAGE_FOLDERS: &[&str] = &["frontend/build", "public"];
-
-/// Where [`stage`] keeps what it stored: each page's key and its SHA-256.
-const RECORD_FOLDER: &str = "impresspress/server/pages";
-const RECORD_KEY: &str = "stored.json";
-
-/// Pages read, compared and stored at a time.
-const AT_A_TIME: usize = 8;
 
 /// The folder of `project`'s own pages: the first of [`PAGE_FOLDERS`] it has.
 pub fn page_folder(project: &Path) -> Option<PathBuf> {
@@ -37,234 +32,451 @@ pub fn page_folder(project: &Path) -> Option<PathBuf> {
         .find(|folder| folder.is_dir())
 }
 
-/// The pages a start puts in the site's storage folder.
-#[derive(Debug, Default)]
-pub struct Pages {
-    /// The folder of the project's own pages ([`page_folder`]). Without one,
-    /// no page is removed: a project that is run on another machine may have
-    /// its pages only in its storage.
-    pub folder: Option<PathBuf>,
-    /// Files and folders laid over them, in this order, each at a path from
+/// The pages a native server serves.
+#[derive(Default)]
+pub(crate) struct Pages {
+    /// The folder of the project's own pages ([`page_folder`]). It is then the
+    /// whole site, with the overlays: what the storage has in the site's
+    /// folder is not served, and nothing can be stored there. Without one,
+    /// the storage has the pages.
+    folder: Option<PathBuf>,
+    /// That folder, and the overlays, each with its path in the site. A later
+    /// one lies over an earlier one.
+    sources: Vec<(PathBuf, String)>,
+}
+
+impl Pages {
+    /// The pages in `folder` under `overlays`, each of which has a path from
     /// the site's root.
-    pub overlays: Vec<(PathBuf, String)>,
-}
-
-/// Bring the site's storage folder up to date with `pages`: store the ones
-/// that are new or changed, and remove the ones an earlier start stored that
-/// are gone. Files that something else put there stay, unless a page has the
-/// same path. `on_disk` is the storage's folder, if it is on this disk.
-pub(crate) async fn stage(
-    pages: &Pages,
-    storage: &dyn StorageService,
-    on_disk: Option<&Path>,
-) -> Result<()> {
-    if pages.folder.is_none() && pages.overlays.is_empty() {
-        return Ok(());
-    }
-    if let Some(root) = on_disk {
-        refuse_overlap(pages, root)?;
-    }
-    let sources = sources(pages)?;
-
-    let (recorded, recorded_at) = match storage.get(RECORD_FOLDER, RECORD_KEY).await {
-        Ok((bytes, info)) => {
-            // Without a record it can read, a start stores every page again.
-            let recorded: BTreeMap<String, String> = serde_json::from_slice(&bytes)
-                .inspect_err(|error| tracing::warn!("{RECORD_FOLDER}/{RECORD_KEY}: {error}"))
-                .unwrap_or_default();
-            (recorded, Some(info.last_modified))
-        }
-        Err(StorageError::NotFound) => Default::default(),
-        Err(error) => return Err(error).context("read which pages are stored"),
-    };
-    let stored = stored(storage).await?;
-    // The page as a start stored it: the record is written after the pages,
-    // so what is newer than the record was put there by something else.
-    let as_recorded = |key: &str| {
-        let stored = stored.get(key)?;
-        (Some(stored.last_modified) <= recorded_at)
-            .then(|| recorded.get(key))
-            .flatten()
-    };
-
-    let current: BTreeMap<String, (String, bool)> = stream::iter(sources)
-        .map(|(key, path)| async move {
-            let read = path.clone();
-            let (bytes, sha256) = tokio::task::spawn_blocking(move || {
-                std::fs::read(read).map(|bytes| {
-                    let sha256 = sha256_hex(&bytes);
-                    (bytes, sha256)
-                })
-            })
-            .await?
-            .with_context(|| format!("read the page {}", path.display()))?;
-            let changed = as_recorded(&key) != Some(&sha256);
-            if changed {
-                let content_type = wafer_core::mime::mime_for_ext(&path);
-                storage
-                    .put(SITE_STORAGE_FOLDER, &key, &bytes, content_type)
-                    .await
-                    .with_context(|| format!("store the page {}", path.display()))?;
+    pub(crate) fn new(folder: Option<PathBuf>, overlays: Vec<(PathBuf, String)>) -> Result<Self> {
+        let mut sources: Vec<(PathBuf, String)> = Vec::new();
+        sources.extend(folder.iter().map(|folder| (folder.clone(), String::new())));
+        for (from, to) in overlays {
+            let lay = || format!("lay {} over the pages at {to:?}", from.display());
+            let is_folder = std::fs::metadata(&from).with_context(lay)?.is_dir();
+            if to.starts_with('/') {
+                bail!("{}: write the path without the first `/`", lay());
             }
-            anyhow::Ok((key, (sha256, changed)))
-        })
-        .buffer_unordered(AT_A_TIME)
-        .try_collect()
-        .await?;
-
-    let mut removed = 0;
-    if pages.folder.is_some() {
-        for key in recorded.keys().filter(|key| !current.contains_key(*key)) {
-            if as_recorded(key).is_some() {
-                storage
-                    .delete(SITE_STORAGE_FOLDER, key)
-                    .await
-                    .with_context(|| format!("remove the page {key}"))?;
-                removed += 1;
+            let names: Vec<&str> = to
+                .split('/')
+                .filter(|name| !matches!(*name, "" | "."))
+                .collect();
+            if !names.iter().all(|name| is_servable(name)) {
+                bail!("{}: no page can have that path", lay());
             }
+            let page = names.join("/");
+            if page.is_empty() && !is_folder {
+                bail!("{}: a file needs a path of its own", lay());
+            }
+            for (below, at) in &sources {
+                let there = below_path(&page, at).and_then(|rest| find(below, rest));
+                if there.is_some_and(|there| there.is_dir() != is_folder) {
+                    bail!("{}: a file and a folder cannot have the same path", lay());
+                }
+            }
+            sources.push((from, page));
         }
+        Ok(Self { folder, sources })
     }
 
-    let changed = current.values().filter(|(_, changed)| *changed).count();
-    let mut record: BTreeMap<String, String> = current
-        .into_iter()
-        .map(|(key, (sha256, _))| (key, sha256))
-        .collect();
-    if pages.folder.is_none() {
-        for (key, sha256) in &recorded {
-            record.entry(key.clone()).or_insert_with(|| sha256.clone());
-        }
-    }
-    if changed > 0 || record != recorded {
-        let bytes = serde_json::to_vec(&record)?;
-        storage
-            .put(RECORD_FOLDER, RECORD_KEY, &bytes, "application/json")
-            .await
-            .context("record which pages are stored")?;
-        tracing::info!(
-            changed,
-            removed,
-            "the project's pages are up to date in the storage"
-        );
-    }
-    Ok(())
-}
-
-/// Every object in the site's storage folder, by its key.
-async fn stored(storage: &dyn StorageService) -> Result<BTreeMap<String, ObjectInfo>> {
-    let mut stored = BTreeMap::new();
-    let mut cursor = Some(String::new());
-    while cursor.is_some() {
-        let page = ListOptions {
-            limit: 1000,
-            cursor,
-            ..Default::default()
-        };
-        let list = storage
-            .list(SITE_STORAGE_FOLDER, &page)
-            .await
-            .context("list the pages in the storage")?;
-        stored.extend(
-            list.objects
-                .into_iter()
-                .map(|info| (info.key.clone(), info)),
-        );
-        cursor = list.next_cursor;
-    }
-    Ok(stored)
-}
-
-/// The file behind each page, by the page's key. A later overlay wins.
-fn sources(pages: &Pages) -> Result<BTreeMap<String, PathBuf>> {
-    let mut sources = BTreeMap::new();
-    if let Some(folder) = &pages.folder {
-        add(folder, "", &mut sources)?;
-    }
-    for (from, to) in &pages.overlays {
-        let to: Vec<&str> = to
-            .split('/')
-            .filter(|part| !matches!(*part, "" | "."))
-            .collect();
-        add(from, &to.join("/"), &mut sources)?;
-    }
-    Ok(sources)
-}
-
-/// Add the file `from`, or every file in the folder `from`, at `key`.
-fn add(from: &Path, key: &str, sources: &mut BTreeMap<String, PathBuf>) -> Result<()> {
-    if !from.is_dir() {
-        sources.insert(key.to_owned(), from.to_owned());
-        return Ok(());
-    }
-    let read = || format!("read the folder {}", from.display());
-    for entry in std::fs::read_dir(from).with_context(read)? {
-        let entry = entry.with_context(read)?;
-        let path = entry.path();
-        // Not followed: such a link can lead anywhere, also back to here.
-        if entry.file_type().with_context(read)?.is_symlink() && path.is_dir() {
-            bail!(
-                "{} is a link to a folder, and pages have to be in the folder itself: \
-                 copy them there, or remove the link",
-                path.display()
+    /// `storage` with these pages in front of it. `private` are the server's
+    /// own files and folders, which may not lie among the pages.
+    pub(crate) fn in_front_of(
+        self,
+        storage: Arc<dyn StorageService>,
+        private: &[&str],
+    ) -> Result<Arc<dyn StorageService>> {
+        if self.sources.is_empty() {
+            tracing::info!(
+                "the project has no pages' folder; its pages are the ones in the storage"
             );
+            return Ok(storage);
         }
+        for (source, _) in &self.sources {
+            let real = source
+                .canonicalize()
+                .with_context(|| format!("find {}", source.display()))?;
+            for private in private {
+                // One that does not exist holds nothing.
+                if Path::new(private)
+                    .canonicalize()
+                    .is_ok_and(|private| private.starts_with(&real))
+                {
+                    bail!(
+                        "{private} is in {}, whose files anybody can read as pages: move it out \
+                         of there",
+                        source.display()
+                    );
+                }
+            }
+        }
+        let sources: Vec<_> = self.sources.iter().map(|(from, _)| from).collect();
+        tracing::info!(folders = ?sources, "the project's pages are served from their files");
+        Ok(Arc::new(PagesInFront {
+            pages: self,
+            storage,
+        }))
+    }
+}
+
+struct PagesInFront {
+    pages: Pages,
+    storage: Arc<dyn StorageService>,
+}
+
+/// The part of `path` below the folder `at`: empty for the folder itself,
+/// `None` for a path outside it.
+fn below_path<'a>(path: &'a str, at: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(at)?;
+    if at.is_empty() || rest.is_empty() {
+        Some(rest)
+    } else {
+        rest.strip_prefix('/')
+    }
+}
+
+/// The part of the storage path `path` in the site.
+fn in_site(path: &str) -> Option<&str> {
+    below_path(path, SITE_STORAGE_FOLDER)
+}
+
+/// Whether the storage folder `folder` has the site, or a part of it, in it.
+fn has_site(folder: &str) -> bool {
+    in_site(folder).is_some() || below_path(SITE_STORAGE_FOLDER, folder).is_some()
+}
+
+/// Whether a page can have `name` in its path: the plain name of one file or
+/// folder, and not a hidden one like `.env` or `.git`.
+fn is_servable(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    parts.next() == Some(Component::Normal(name.as_ref()))
+        && parts.next().is_none()
+        && !name.contains('\\')
+        // Windows opens `a.txt` under these names too.
+        && !(cfg!(windows) && (name.ends_with(['.', ' ']) || name.contains(':')))
+        && (!name.starts_with('.') || name == ".well-known")
+}
+
+/// The file or folder of the page path `page` in `source`. Links in it are
+/// passed over, as in a Cloudflare deploy: they can lead out of the project.
+fn find(source: &Path, page: &str) -> Option<PathBuf> {
+    let mut path = source.to_owned();
+    if page.is_empty() {
+        return Some(path);
+    }
+    for name in page.split('/') {
+        if !is_servable(name) {
+            return None;
+        }
+        path.push(name);
+        if std::fs::symlink_metadata(&path).ok()?.is_symlink() {
+            return None;
+        }
+    }
+    Some(path)
+}
+
+/// Whether `error` says that there is no such file.
+fn is_absent(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename
+    )
+}
+
+/// The error of a read of `path`. The path is for the log alone: a visitor can
+/// see an error's text.
+fn failed(path: &Path, error: impl std::fmt::Display) -> StorageError {
+    tracing::error!(path = %path.display(), %error, "could not read the project's pages");
+    StorageError::Internal("the page could not be read".into())
+}
+
+fn info(key: &str, metadata: &std::fs::Metadata) -> ObjectInfo {
+    ObjectInfo {
+        key: key.to_owned(),
+        size: metadata.len() as i64,
+        content_type: wafer_core::mime::mime_for_ext(Path::new(key)).to_owned(),
+        last_modified: metadata.modified().unwrap_or(std::time::UNIX_EPOCH).into(),
+    }
+}
+
+/// The file at `path` as the object `key`, if there still is one.
+async fn read(path: &Path, key: &str) -> Result<Option<(Vec<u8>, ObjectInfo)>, StorageError> {
+    let read = async {
+        let metadata = tokio::fs::metadata(path).await?;
+        if metadata.len() > DEFAULT_MAX_OBJECT_BYTES {
+            return Ok(Err(StorageError::TooLarge(format!(
+                "{key} is over {DEFAULT_MAX_OBJECT_BYTES} bytes"
+            ))));
+        }
+        let bytes = tokio::fs::read(path).await?;
+        let mut info = info(key, &metadata);
+        info.size = bytes.len() as i64;
+        Ok(Ok((bytes, info)))
+    };
+    match read.await {
+        Ok(page) => page.map(Some),
+        Err(error) if is_absent(&error) => Ok(None),
+        Err(error) => Err(failed(path, error)),
+    }
+}
+
+/// Add every file in the folder `from`, or the file `from` itself, at `key`.
+fn add(from: &Path, key: &str, found: &mut BTreeMap<String, ObjectInfo>) -> std::io::Result<()> {
+    let metadata = std::fs::metadata(from)?;
+    if metadata.is_file() {
+        found.insert(key.to_owned(), info(key, &metadata));
+    }
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
         let name = entry.file_name();
-        let name = name
-            .to_str()
-            .with_context(|| format!("the name of {} is not UTF-8", path.display()))?;
+        let Some(name) = name.to_str().filter(|name| is_servable(name)) else {
+            continue;
+        };
+        if entry.file_type()?.is_symlink() {
+            continue;
+        }
         let key = match key {
             "" => name.to_owned(),
             folder => format!("{folder}/{name}"),
         };
-        add(&path, &key, sources)?;
-    }
-    Ok(())
-}
-
-/// Refuse pages in the storage folder, and a storage folder among the pages:
-/// the server's files would become pages, or the pages its files.
-fn refuse_overlap(pages: &Pages, storage_root: &Path) -> Result<()> {
-    let real = |path: &Path| {
-        path.canonicalize()
-            .with_context(|| format!("find {}", path.display()))
-    };
-    let root = real(storage_root)?;
-    for from in pages
-        .folder
-        .iter()
-        .chain(pages.overlays.iter().map(|(from, _)| from))
-    {
-        let from = real(from)?;
-        if from.starts_with(&root) || root.starts_with(&from) {
-            bail!(
-                "the pages in {} and the storage folder {} (IMPRESSPRESS_STORAGE_ROOT) lie in \
-                 one another: move one of them out of the other",
-                from.display(),
-                root.display()
-            );
+        match add(&entry.path(), &key, found) {
+            Err(error) if !is_absent(&error) => return Err(error),
+            _ => {}
         }
     }
     Ok(())
 }
 
+impl PagesInFront {
+    /// The project's file for the storage path `path`.
+    fn file(&self, path: &str) -> Option<PathBuf> {
+        let page = in_site(path)?;
+        self.pages
+            .sources
+            .iter()
+            .rev()
+            .filter_map(|(from, at)| find(from, below_path(page, at)?))
+            .find(|file| file.is_file())
+    }
+
+    /// The object `key` in `folder` if it is a page of the project's, and
+    /// `None` if the storage is the one to ask.
+    async fn page(
+        &self,
+        folder: &str,
+        key: &str,
+    ) -> Result<Option<(Vec<u8>, ObjectInfo)>, StorageError> {
+        let path = format!("{folder}/{key}");
+        if let Some(file) = self.file(&path) {
+            if let Some(page) = read(&file, key).await? {
+                return Ok(Some(page));
+            }
+        }
+        if self.pages.folder.is_some() && in_site(&path).is_some() {
+            return Err(StorageError::NotFound);
+        }
+        Ok(None)
+    }
+
+    /// Refuse to change the storage path `path` where the project has the page.
+    fn refuse_change(&self, path: &str) -> Result<(), StorageError> {
+        let its = self.pages.folder.is_some() && in_site(path).is_some();
+        if its || self.file(path).is_some() {
+            return Err(files_of_the_project());
+        }
+        Ok(())
+    }
+
+    /// Every object in the storage folder `folder`, which has the site or a
+    /// part of it, by its key there.
+    async fn objects(&self, folder: &str) -> Result<BTreeMap<String, ObjectInfo>, StorageError> {
+        let mut found = BTreeMap::new();
+        let only_pages = self.pages.folder.is_some();
+        let mut cursor = Some(String::new()).filter(|_| !(only_pages && in_site(folder).is_some()));
+        while cursor.is_some() {
+            let page = ListOptions {
+                limit: 1000,
+                cursor,
+                ..Default::default()
+            };
+            let list = self.storage.list(folder, &page).await?;
+            for info in list.objects {
+                if !(only_pages && in_site(&format!("{folder}/{}", info.key)).is_some()) {
+                    found.insert(info.key.clone(), info);
+                }
+            }
+            cursor = list.next_cursor;
+        }
+        for (page, mut info) in self.own().await? {
+            let path = format!("{SITE_STORAGE_FOLDER}/{page}");
+            if let Some(key) = below_path(&path, folder) {
+                info.key = key.to_owned();
+                found.insert(key.to_owned(), info);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Every page of the project's, by its path in the site.
+    async fn own(&self) -> Result<BTreeMap<String, ObjectInfo>, StorageError> {
+        let sources = self.pages.sources.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut found = BTreeMap::new();
+            for (from, at) in sources {
+                match add(&from, &at, &mut found) {
+                    Err(error) if !is_absent(&error) => return Err(failed(&from, error)),
+                    _ => {}
+                }
+            }
+            Ok(found)
+        })
+        .await
+        .map_err(|error| StorageError::Internal(error.to_string()))?
+    }
+}
+
+fn files_of_the_project() -> StorageError {
+    StorageError::InvalidArgument(
+        "this page is a file of the project's: change it there, not in the storage".into(),
+    )
+}
+
+#[wafer_async_trait]
+impl StorageService for PagesInFront {
+    async fn put(
+        &self,
+        folder: &str,
+        key: &str,
+        data: &[u8],
+        content_type: &str,
+    ) -> Result<(), StorageError> {
+        self.refuse_change(&format!("{folder}/{key}"))?;
+        self.storage.put(folder, key, data, content_type).await
+    }
+
+    async fn put_streaming(
+        &self,
+        folder: &str,
+        key: &str,
+        data: InputStream,
+        content_type: &str,
+    ) -> Result<(), StorageError> {
+        self.refuse_change(&format!("{folder}/{key}"))?;
+        self.storage
+            .put_streaming(folder, key, data, content_type)
+            .await
+    }
+
+    async fn get(&self, folder: &str, key: &str) -> Result<(Vec<u8>, ObjectInfo), StorageError> {
+        match self.page(folder, key).await? {
+            Some(page) => Ok(page),
+            None => self.storage.get(folder, key).await,
+        }
+    }
+
+    async fn get_streaming(
+        &self,
+        folder: &str,
+        key: &str,
+    ) -> Result<(OutputStream, ObjectInfo), StorageError> {
+        match self.page(folder, key).await? {
+            Some((bytes, info)) => Ok((OutputStream::respond(bytes), info)),
+            None => self.storage.get_streaming(folder, key).await,
+        }
+    }
+
+    async fn delete(&self, folder: &str, key: &str) -> Result<(), StorageError> {
+        self.refuse_change(&format!("{folder}/{key}"))?;
+        self.storage.delete(folder, key).await
+    }
+
+    async fn list(&self, folder: &str, opts: &ListOptions) -> Result<ObjectList, StorageError> {
+        if !has_site(folder) {
+            return self.storage.list(folder, opts).await;
+        }
+        let mut objects: Vec<ObjectInfo> = self.objects(folder).await?.into_values().collect();
+        objects.retain(|info| info.key.starts_with(&opts.prefix));
+        let total_count = objects.len() as i64;
+        // The cursor is the last key of the page before.
+        let start = match &opts.cursor {
+            Some(last) => objects.partition_point(|info| info.key <= *last),
+            None => usize::try_from(opts.offset).unwrap_or(0),
+        };
+        let mut objects = objects.split_off(start.min(objects.len()));
+        let mut next_cursor = None;
+        if let Some(limit) = usize::try_from(opts.limit).ok().filter(|limit| *limit > 0) {
+            if objects.len() > limit {
+                objects.truncate(limit);
+                if opts.cursor.is_some() {
+                    next_cursor = objects.last().map(|info| info.key.clone());
+                }
+            }
+        }
+        Ok(ObjectList {
+            objects,
+            total_count,
+            next_cursor,
+        })
+    }
+
+    async fn create_folder(&self, name: &str, public: bool) -> Result<(), StorageError> {
+        self.refuse_change(name)?;
+        self.storage.create_folder(name, public).await
+    }
+
+    async fn delete_folder(&self, name: &str) -> Result<(), StorageError> {
+        if has_site(name) {
+            let own = self.own().await?.into_keys();
+            let mut own = own.map(|page| format!("{SITE_STORAGE_FOLDER}/{page}"));
+            if own.any(|path| below_path(&path, name).is_some()) {
+                return Err(files_of_the_project());
+            }
+        }
+        self.storage.delete_folder(name).await
+    }
+
+    async fn list_folders(&self) -> Result<Vec<FolderInfo>, StorageError> {
+        let mut folders = self.storage.list_folders().await?;
+        // The site's is in it whether or not the storage has one.
+        let first = SITE_STORAGE_FOLDER.split('/').next().unwrap_or_default();
+        if folders.iter().all(|folder| folder.name != first) {
+            folders.push(FolderInfo {
+                name: first.to_owned(),
+                public: false,
+                created_at: std::time::UNIX_EPOCH.into(),
+            });
+        }
+        Ok(folders)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, fs, sync::Arc, time::SystemTime};
+    use std::fs;
 
     use super::*;
 
-    /// A project with a storage folder beside it.
+    /// A project with a storage folder beside it, in which an earlier version
+    /// left a page.
     struct Site {
         around: tempfile::TempDir,
         storage: Arc<dyn StorageService>,
     }
 
     impl Site {
-        fn new() -> Self {
+        async fn new() -> Self {
             let around = tempfile::tempdir().unwrap();
             let root = around.path().join("storage");
             let storage =
                 impresspress_native::make_local_storage_service(root.to_str().unwrap()).unwrap();
+            storage
+                .put(SITE_STORAGE_FOLDER, "stored.html", b"stored", "text/html")
+                .await
+                .unwrap();
             Self { around, storage }
         }
 
@@ -275,43 +487,37 @@ mod tests {
             fs::write(path, text).unwrap();
         }
 
-        /// What a start of the project does, with these overlays.
-        async fn start(&self, overlays: &[(&str, &str)]) -> Result<()> {
-            let pages = Pages {
-                folder: page_folder(self.around.path()),
-                overlays: overlays
-                    .iter()
-                    .map(|(from, to)| (self.around.path().join(from), (*to).to_owned()))
-                    .collect(),
-            };
+        /// What a start of the project gives the server, with these overlays.
+        fn start(&self, overlays: &[(&str, &str)]) -> Result<Arc<dyn StorageService>> {
+            let overlays = overlays
+                .iter()
+                .map(|(from, to)| (self.around.path().join(from), (*to).to_owned()))
+                .collect();
             let root = self.around.path().join("storage");
-            stage(&pages, self.storage.as_ref(), Some(&root)).await
-        }
-
-        /// The site's stored files with their text.
-        async fn served(&self) -> BTreeMap<String, String> {
-            let mut served = BTreeMap::new();
-            for key in stored(self.storage.as_ref()).await.unwrap().into_keys() {
-                let (bytes, _) = self.storage.get(SITE_STORAGE_FOLDER, &key).await.unwrap();
-                served.insert(key, String::from_utf8(bytes).unwrap());
-            }
-            served
-        }
-
-        /// When each stored file, and the record, was written.
-        async fn written(&self) -> HashMap<String, SystemTime> {
-            let stored = stored(self.storage.as_ref()).await.unwrap();
-            let (_, record) = self.storage.get(RECORD_FOLDER, RECORD_KEY).await.unwrap();
-            let files = stored.into_values().chain([record]);
-            files
-                .map(|info| (info.key, info.last_modified.into()))
-                .collect()
+            Pages::new(page_folder(self.around.path()), overlays)?
+                .in_front_of(self.storage.clone(), &[root.to_str().unwrap()])
         }
     }
 
-    fn files(files: &[(&str, &str)]) -> BTreeMap<String, String> {
-        let owned = |(key, text): &(&str, &str)| ((*key).to_owned(), (*text).to_owned());
-        files.iter().map(owned).collect()
+    /// The page `key`, `None` when there is none.
+    async fn page(server: &Arc<dyn StorageService>, key: &str) -> Option<String> {
+        match server.get(SITE_STORAGE_FOLDER, key).await {
+            Ok((bytes, info)) => {
+                assert_eq!((info.key.as_str(), info.size), (key, bytes.len() as i64));
+                Some(String::from_utf8(bytes).unwrap())
+            }
+            Err(StorageError::NotFound) => None,
+            Err(error) => panic!("{key}: {error}"),
+        }
+    }
+
+    async fn keys(
+        server: &Arc<dyn StorageService>,
+        folder: &str,
+        opts: ListOptions,
+    ) -> Vec<String> {
+        let list = server.list(folder, &opts).await.unwrap();
+        list.objects.into_iter().map(|info| info.key).collect()
     }
 
     #[test]
@@ -325,126 +531,263 @@ mod tests {
         }
     }
 
-    /// A start writes the pages that changed, in the project or in the
-    /// storage, and leaves the others alone.
+    /// A page is what its file is at that moment, and what the storage has in
+    /// the site's folder is not served. An emptied folder has no pages, until
+    /// it is filled again.
     #[tokio::test]
-    async fn a_start_stores_only_the_pages_that_changed() {
-        let site = Site::new();
+    async fn a_page_is_what_its_file_is_now() {
+        let site = Site::new().await;
         site.write("public/index.html", "home");
-        site.write("public/css/site.css", "blue");
-        site.write("public/about.html", "about");
-        site.start(&[]).await.unwrap();
-        let first = site.written().await;
-        assert_eq!(first.len(), 4);
+        site.write("public/docs/index.html", "docs");
+        let server = site.start(&[]).unwrap();
+        assert_eq!(page(&server, "index.html").await.unwrap(), "home");
+        assert_eq!(page(&server, "docs/index.html").await.unwrap(), "docs");
+        for absent in ["stored.html", "docs", "index.html/more", "docs/none.html"] {
+            assert_eq!(page(&server, absent).await, None, "{absent}");
+        }
 
-        site.start(&[]).await.unwrap();
-        assert_eq!(site.written().await, first);
-
-        // Past the clock's step between two writes.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        site.write("public/css/site.css", "teal");
-        let changed_there = (SITE_STORAGE_FOLDER, "about.html");
-        site.storage
-            .put(changed_there.0, changed_there.1, b"other", "text/html")
+        site.write("public/index.html", "new");
+        assert_eq!(page(&server, "index.html").await.unwrap(), "new");
+        fs::remove_dir_all(site.around.path().join("public")).unwrap();
+        assert_eq!(page(&server, "index.html").await, None);
+        assert!(keys(&server, SITE_STORAGE_FOLDER, ListOptions::default())
             .await
-            .unwrap();
-        site.start(&[]).await.unwrap();
-        let pages = [
-            ("index.html", "home"),
-            ("css/site.css", "teal"),
-            ("about.html", "about"),
-        ];
-        assert_eq!(site.served().await, files(&pages));
-        let second = site.written().await;
-        assert_eq!(second["index.html"], first["index.html"]);
-        assert!(second["css/site.css"] > first["css/site.css"]);
+            .is_empty());
+        site.write("public/index.html", "back");
+        assert_eq!(page(&server, "index.html").await.unwrap(), "back");
     }
 
-    /// A page that is no longer in the project's folder goes at the next
-    /// start. What something else stored stays, and so does everything when
-    /// the project comes without its folder.
+    /// A project without a folder has its pages in the storage, also under
+    /// its overlays.
     #[tokio::test]
-    async fn a_page_that_is_gone_from_the_project_goes_from_the_storage() {
-        let site = Site::new();
-        site.write("public/index.html", "home");
-        site.write("public/old.html", "old");
-        site.start(&[]).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        site.storage
-            .put(SITE_STORAGE_FOLDER, "upload.txt", b"mine", "text/plain")
-            .await
-            .unwrap();
-
-        let public = site.around.path().join("public");
-        fs::rename(&public, site.around.path().join("elsewhere")).unwrap();
+    async fn without_a_folder_the_storage_has_the_pages() {
+        let site = Site::new().await;
         site.write("banner.txt", "hello");
-        site.start(&[("banner.txt", "banner.txt")]).await.unwrap();
-        assert_eq!(site.served().await.len(), 4);
-
-        fs::rename(site.around.path().join("elsewhere"), &public).unwrap();
-        fs::remove_file(public.join("old.html")).unwrap();
-        site.start(&[]).await.unwrap();
-        let left = [("index.html", "home"), ("upload.txt", "mine")];
-        assert_eq!(site.served().await, files(&left));
+        for overlays in [&[][..], &[("banner.txt", "banner.txt")][..]] {
+            let server = site.start(overlays).unwrap();
+            assert_eq!(page(&server, "stored.html").await.unwrap(), "stored");
+            let mut expected = vec!["stored.html"];
+            if !overlays.is_empty() {
+                expected.insert(0, "banner.txt");
+                assert_eq!(page(&server, "banner.txt").await.unwrap(), "hello");
+                let change = server.delete(SITE_STORAGE_FOLDER, "banner.txt").await;
+                assert!(matches!(change, Err(StorageError::InvalidArgument(_))));
+                let change = server.delete_folder("wafer-run/web").await;
+                assert!(matches!(change, Err(StorageError::InvalidArgument(_))));
+            }
+            let listed = keys(&server, SITE_STORAGE_FOLDER, ListOptions::default()).await;
+            assert_eq!(listed, expected);
+            server
+                .put(SITE_STORAGE_FOLDER, "stored.html", b"stored", "text/html")
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
     async fn overlays_lie_over_the_pages_at_their_paths() {
-        let site = Site::new();
+        let site = Site::new().await;
         site.write("public/index.html", "home");
+        site.write("public/files/own.txt", "own");
         site.write("brand/home.html", "branded");
         site.write("media/a/b.txt", "deep");
-        let overlays = [("brand/home.html", "/index.html"), ("media", "./files/")];
-        site.start(&overlays).await.unwrap();
-        let pages = [("index.html", "branded"), ("files/a/b.txt", "deep")];
-        assert_eq!(site.served().await, files(&pages));
+        site.write("late/files/a/b.txt", "late");
+        let overlays = [("brand/home.html", "index.html"), ("media", "./files/")];
+        let server = site.start(&overlays).unwrap();
+        for (key, text) in [
+            ("index.html", "branded"),
+            ("files/a/b.txt", "deep"),
+            ("files/own.txt", "own"),
+        ] {
+            assert_eq!(page(&server, key).await.unwrap(), text);
+        }
+        assert_eq!(page(&server, "filesa/b.txt").await, None);
+        let server = site
+            .start(&[overlays[0], overlays[1], ("late", "")])
+            .unwrap();
+        assert_eq!(page(&server, "files/a/b.txt").await.unwrap(), "late");
+
+        for (from, to) in [
+            ("none.txt", "none.txt"),
+            ("brand/home.html", ""),
+            ("brand/home.html", "/index.html"),
+            ("brand/home.html", "../index.html"),
+            ("brand/home.html", ".env"),
+            ("brand/home.html", "files"),
+            ("media", "index.html"),
+        ] {
+            assert!(site.start(&[(from, to)]).is_err(), "{from} at {to:?}");
+        }
+        assert!(site
+            .start(&[overlays[1], ("brand/home.html", "files/a")])
+            .is_err());
     }
 
-    /// Pages and storage in one another are refused, also through a link, and
-    /// no file is touched.
+    /// Only plain names below the folder are pages, and hidden files are not.
+    #[tokio::test]
+    async fn only_plain_names_that_are_not_hidden_are_pages() {
+        let site = Site::new().await;
+        site.write("secret.txt", "secret");
+        for file in [".env", ".git/config", "docs/.draft", ".well-known/a.txt"] {
+            site.write(&format!("public/{file}"), file);
+        }
+        site.write("public/docs/index.html", "docs");
+        let server = site.start(&[]).unwrap();
+        let absolute = site.around.path().join("secret.txt");
+        for refused in [
+            ".env",
+            ".git/config",
+            "docs/.draft",
+            "../secret.txt",
+            "docs/../../secret.txt",
+            "./docs/index.html",
+            "docs//index.html",
+            "docs\\index.html",
+            "",
+            absolute.to_str().unwrap(),
+        ] {
+            assert_eq!(page(&server, refused).await, None, "{refused}");
+        }
+        assert_eq!(
+            keys(&server, SITE_STORAGE_FOLDER, ListOptions::default()).await,
+            [".well-known/a.txt", "docs/index.html"]
+        );
+        assert!(page(&server, ".well-known/a.txt").await.is_some());
+    }
+
+    /// A link among the pages is no page, and neither is what it leads to. The
+    /// folder itself can be one.
     #[cfg(unix)]
     #[tokio::test]
-    async fn pages_and_storage_in_one_another_are_refused() {
+    async fn links_among_the_pages_are_passed_over() {
         use std::os::unix::fs::symlink;
 
-        // The folder `public` links to, from the project.
-        for target in ["storage", "storage/wafer-run/web/site", "."] {
-            let site = Site::new();
-            site.storage
-                .put(SITE_STORAGE_FOLDER, "index.html", b"home", "text/html")
-                .await
-                .unwrap();
-            let around = site.around.path();
-            symlink(around.join(target), around.join("public")).unwrap();
-            let error = format!("{:#}", site.start(&[]).await.unwrap_err());
-            assert!(error.contains("IMPRESSPRESS_STORAGE_ROOT"), "{error}");
-            assert_eq!(site.served().await, files(&[("index.html", "home")]));
+        let site = Site::new().await;
+        site.write("built/index.html", "home");
+        site.write("elsewhere/a.txt", "a");
+        let around = site.around.path();
+        symlink("built", around.join("public")).unwrap();
+        for (target, link) in [("../elsewhere/a.txt", "a.txt"), ("../elsewhere", "folder")] {
+            symlink(target, around.join("built").join(link)).unwrap();
         }
-
-        let site = Site::new();
-        site.write("public/index.html", "home");
-        let link = site.around.path().join("public/files");
-        symlink(site.around.path().join("storage"), link).unwrap();
-        let error = format!("{:#}", site.start(&[]).await.unwrap_err());
-        assert!(error.contains("public/files is a link"), "{error}");
-        assert_eq!(site.served().await, files(&[]));
+        let server = site.start(&[]).unwrap();
+        assert_eq!(page(&server, "index.html").await.unwrap(), "home");
+        for link in ["a.txt", "folder/a.txt"] {
+            assert_eq!(page(&server, link).await, None, "{link}");
+        }
+        assert_eq!(
+            keys(&server, SITE_STORAGE_FOLDER, ListOptions::default()).await,
+            ["index.html"]
+        );
     }
 
-    /// How long a start takes over many pages.
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "a measurement"]
-    async fn time_of_many_pages() {
-        let site = Site::new();
-        for page in 0..10_000 {
-            site.write(
-                &format!("public/{}/{page}.html", page % 100),
-                &"x".repeat(20_000),
+    #[tokio::test]
+    async fn a_list_has_pages_a_prefix_and_folders() {
+        let site = Site::new().await;
+        for file in ["a.txt", "b/c.txt", "b/d.txt", "bb.txt"] {
+            site.write(&format!("public/{file}"), file);
+        }
+        let server = site.start(&[]).unwrap();
+        let mut cursor = Some(String::new());
+        let mut seen = Vec::new();
+        while cursor.is_some() {
+            let opts = ListOptions {
+                limit: 3,
+                cursor,
+                ..Default::default()
+            };
+            let list = server.list(SITE_STORAGE_FOLDER, &opts).await.unwrap();
+            seen.push(list.objects.len());
+            cursor = list.next_cursor;
+        }
+        assert_eq!(seen, [3, 1]);
+        let opts = ListOptions {
+            prefix: "b".into(),
+            offset: 1,
+            limit: 1,
+            ..Default::default()
+        };
+        assert_eq!(keys(&server, SITE_STORAGE_FOLDER, opts).await, ["b/d.txt"]);
+        let below = format!("{SITE_STORAGE_FOLDER}/b");
+        let listed = keys(&server, &below, ListOptions::default()).await;
+        assert_eq!(listed, ["c.txt", "d.txt"]);
+        let (bytes, _) = server.get(&below, "c.txt").await.unwrap();
+        assert_eq!(bytes, b"b/c.txt");
+    }
+
+    /// With a folder of pages nothing can be stored among them, however the
+    /// path is divided. Everything else is the storage's.
+    #[tokio::test]
+    async fn the_projects_pages_cannot_be_changed_through_the_storage() {
+        let site = Site::new().await;
+        site.write("public/docs/index.html", "home");
+        let server = site.start(&[]).unwrap();
+        let refused = |result: Result<(), StorageError>| {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("change it there"), "{error}");
+        };
+        for (folder, key) in [
+            (SITE_STORAGE_FOLDER, "docs/index.html"),
+            ("wafer-run/web", "site/docs/index.html"),
+            ("wafer-run/web/site/docs", "index.html"),
+        ] {
+            refused(server.put(folder, key, b"x", "text/html").await);
+            let body = InputStream::from_bytes(b"x".to_vec());
+            refused(server.put_streaming(folder, key, body, "text/html").await);
+            refused(server.delete(folder, key).await);
+            assert_eq!(server.get(folder, key).await.unwrap().0, b"home");
+        }
+        refused(server.create_folder(SITE_STORAGE_FOLDER, false).await);
+        for folder in [
+            SITE_STORAGE_FOLDER,
+            "wafer-run/web",
+            "wafer-run/web/site/docs",
+        ] {
+            refused(server.delete_folder(folder).await);
+        }
+        server
+            .put("wafer-run/web/other", "a.txt", b"a", "text/plain")
+            .await
+            .unwrap();
+        assert_eq!(
+            keys(&server, "wafer-run/web", ListOptions::default()).await,
+            ["other/a.txt", "site/docs/index.html"]
+        );
+        let folders = server.list_folders().await.unwrap();
+        assert_eq!(folders.len(), 1);
+
+        for folder in ["wafer-run/web/sites", "impresspress/files"] {
+            server
+                .put(folder, "a.txt", b"a", "text/plain")
+                .await
+                .unwrap();
+            assert_eq!(site.storage.get(folder, "a.txt").await.unwrap().0, b"a");
+            assert_eq!(
+                keys(&server, folder, ListOptions::default()).await,
+                ["a.txt"]
             );
         }
-        for start in ["first", "second"] {
-            let began = std::time::Instant::now();
-            site.start(&[]).await.unwrap();
-            println!("{start} start: {:?}", began.elapsed());
+    }
+
+    /// The server's own files do not lie among the pages, also through a link.
+    /// Pages in the storage folder are pages like any other.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_servers_files_among_the_pages_are_refused() {
+        use std::os::unix::fs::symlink;
+
+        for target in ["storage", "."] {
+            let site = Site::new().await;
+            let around = site.around.path();
+            symlink(around.join(target), around.join("public")).unwrap();
+            let error = site.start(&[]).err().unwrap().to_string();
+            assert!(error.contains("storage is in "), "{error}");
         }
+        let site = Site::new().await;
+        site.write("storage/pages/index.html", "home");
+        let around = site.around.path();
+        symlink(around.join("storage/pages"), around.join("public")).unwrap();
+        let server = site.start(&[]).unwrap();
+        assert_eq!(page(&server, "index.html").await.unwrap(), "home");
     }
 }

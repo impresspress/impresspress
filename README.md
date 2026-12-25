@@ -49,13 +49,11 @@ git config core.hooksPath .githooks
 ### Serving your own site
 
 A repo's own static site is `frontend/build/` if it exists, else `public/`.
-Every server target puts it in the storage folder `wafer-run/web/site`, which
-the `wafer-run/web` block serves for any path no block claims: a native server
-brings that folder up to date with it at every start, wherever its storage is
-(`IMPRESSPRESS_STORAGE_ROOT`, or an S3 bucket), and `--target cloudflare`
-uploads it to R2 under that folder. A page that you remove from the repo goes
-from a native server at its next start; without the folder in the repo, the
-stored pages stay.
+The `wafer-run/web` block serves it for any path no block claims. A native
+server reads the files where they are, so it needs that folder beside it, and
+serves a changed page without a restart; it chooses between the two folders
+when it starts. `--target cloudflare` uploads the site to R2, under
+`wafer-run/web/site`.
 
 `/` itself is the router's, not the site's: it redirects to the login page
 (or the user portal when signed in) unless `WAFER_RUN_SHARED__HAS_LANDING_PAGE`

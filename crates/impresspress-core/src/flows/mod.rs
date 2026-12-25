@@ -26,10 +26,11 @@ pub const SITE_WEB_ROOT: &str = "site";
 /// block's name joined with its root; a test below resolves it the way the
 /// storage handler does.
 ///
-/// Every writer of the site writes here:
+/// Every target has the site here:
 ///
-/// * the native CLI flows (`sealed × native`, `embed × native`) copy the site
-///   directory into `<storage root>/` + this;
+/// * a native server answers for this folder from the project's own files
+///   (`impresspress_server::run`), and its storage has the site only for a
+///   project without them;
 /// * the Cloudflare deploy stages it under this logical key prefix in the R2
 ///   release set;
 /// * the dev block's publisher (`blocks::dev::publisher`) writes each

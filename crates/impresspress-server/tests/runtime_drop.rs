@@ -184,7 +184,6 @@ async fn a_runtime_that_served_auth_checks_is_freed_when_dropped() {
         ),
     ]);
     let hooks = AppHooks {
-        pages: Default::default(),
         register_blocks: Box::new(|builder| Ok(builder.extra_block(CALLER, Arc::new(WhoAmI)))),
         register_post_build: Box::new(|_, _| Ok(())),
     };

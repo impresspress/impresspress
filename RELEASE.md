@@ -19,35 +19,43 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
-### Your own pages: the server puts them in its storage
+### Your own pages: a native server serves them from their folder
 
-**What changes.** A native server puts the project's pages (`frontend/build/`,
-or else `public/`) in its storage itself, each time it starts and before it
-takes a request: in the folder `IMPRESSPRESS_STORAGE_ROOT` names, or in the S3
-bucket. It stores the pages that changed, and removes a page that is no longer
-in the project. `impresspress build` makes no storage folder and reads no
-`.env`. An app's own binary, started without `impresspress serve`, serves the
-same pages.
+**What changes.** A native server reads the project's pages in
+`frontend/build/`, or else `public/`, where they are, whatever storage it is
+set up with. Nothing is copied: a changed page is there at the next request,
+and a removed one is gone. The server chooses the folder when it starts, in the
+folder it is given (for an app that passes `.`, the one it is started in), and
+logs it. `impresspress build` makes no storage folder and reads no `.env`. An
+app's own binary, started without `impresspress serve`, serves the same pages.
 
-The files of `[[assets.overlay]]` in `impresspress.toml` are laid over the
-pages by `impresspress serve`, also with S3.
+The files of `[[assets.overlay]]` in `impresspress.toml` lie over the pages,
+also with S3. Only the downloaded program reads that file, not an app's own
+binary. A `to` that is absolute, has `..` or a hidden name, or puts a file where
+there is a folder, stops the start.
+
+As in a Cloudflare deploy, links among the pages are passed over. Hidden files
+(`.env`, `.git`) are not pages; `.well-known` is. `/docs` serves
+`docs/index.html`, and `/blog` serves `blog.html` also beside a folder `blog`.
 
 **Who has to act.**
-- Whoever deploys `data/storage` after `impresspress build`: take the pages'
-  folder along instead, or start the server once where the folder is.
-- Whoever has the storage folder in the pages' folder, or the other way round:
-  the server does not start until one of them is moved.
-- Whoever embeds the server and builds `AppHooks` field by field: add
-  `pages: Default::default()`.
+- Whoever deploys `data/storage` after `impresspress build`, or a binary on its
+  own: take the pages' folder along, next to where the server starts. Without
+  one of the two folders, a server serves the pages that are in its storage, as
+  before.
+- Whoever put files into `wafer-run/web/site/` in the storage by hand, and has a
+  pages' folder too: move them to that folder, which is now the whole site.
+- Whoever ran an earlier build: delete `wafer-run/web/site/` in the storage
+  folder. The copies there are no longer used.
+- Whoever has links among the pages: put the files themselves there.
+- Whoever has the storage folder or the database in the pages' folder: the
+  server does not start until it is moved out.
 - Whoever embeds a server of their own, not `impresspress_server::run`: put
   the pages in its storage yourself.
 
 For an app with its own binary, `impresspress serve` becomes that binary once
 it is built (not on Windows): a SIGTERM stops the server, and its exit code is
 the one you get.
-
-A page that was removed from the project before this version stays in the
-storage. Delete it there, under `wafer-run/web/site/`.
 
 ### Messages, permissions: the JSON that was sent is the JSON that is read
 

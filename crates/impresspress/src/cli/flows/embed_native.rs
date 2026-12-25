@@ -74,8 +74,8 @@ pub async fn serve(repo_root: &Path, release: bool, port: Option<u16>) -> Result
     if !bin.is_file() {
         return Err(anyhow!("expected binary at {bin:?} after cargo build"));
     }
-    // The app applies its database's pending migrations and puts the
-    // project's pages in its storage itself, at boot.
+    // The app applies its database's pending migrations itself, at boot, and
+    // serves the project's pages from their folder.
     let mut app = tokio::process::Command::new(&bin);
     app.current_dir(repo_root);
     run_app(app).await

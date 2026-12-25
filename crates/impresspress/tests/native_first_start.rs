@@ -178,11 +178,11 @@ async fn healthy(mut program: tokio::process::Command, port: u16) -> Child {
 }
 
 /// The pages in `public`, and what `impresspress.toml` lays over them, are
-/// served from the storage folder the `.env` file names. It reads the setting
-/// once, so `${NAME}` in it is what a start makes of it, and the folder is
-/// the server's own: nobody else on the machine can look into it.
+/// served as they are at that moment, and none is stored. The storage is in
+/// the folder the `.env` file names, which nobody else on the machine can look
+/// into.
 #[tokio::test]
-async fn the_projects_pages_are_served_from_the_configured_storage_root() {
+async fn the_projects_pages_are_served_from_their_folder() {
     let project = Project::new();
     std::fs::create_dir(project.path("public")).expect("create public");
     for (file, text) in [
@@ -201,8 +201,11 @@ async fn the_projects_pages_are_served_from_the_configured_storage_root() {
     let mut program = project.serve(&[]);
     program.env("IMPRESSPRESS_LISTEN", format!("127.0.0.1:{port}"));
     let _server = healthy(program, port).await;
+    std::fs::write(project.path("public/late.html"), "a new page").expect("add a page");
     for (page, text) in [
         ("about.html", "about these pages"),
+        ("about", "about these pages"),
+        ("late.html", "a new page"),
         ("lines/top.txt", "hello"),
     ] {
         let answer = reqwest::get(format!("http://127.0.0.1:{port}/{page}"))
@@ -212,6 +215,7 @@ async fn the_projects_pages_are_served_from_the_configured_storage_root() {
         assert_eq!(answer.text().await.expect("the page"), text);
     }
     assert!(!project.path("data/storage").exists());
+    assert!(!project.path("kept/files/wafer-run/web/site").exists());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -231,15 +235,21 @@ from = "banner.txt"
 to = "lines/top.txt"
 "#;
 
-/// A storage folder in `public` would make the server's files pages.
+/// A storage folder or a database in `public` would make the server's files
+/// pages.
 #[tokio::test]
-async fn a_storage_folder_in_public_is_refused() {
-    let project = Project::new();
-    std::fs::create_dir(project.path("public")).expect("create public");
-    let printed = project
-        .refused(&[("IMPRESSPRESS_STORAGE_ROOT", OsStr::new("public/files"))])
-        .await;
-    assert!(printed.contains("lie in one another"), "{printed}");
+async fn the_servers_files_in_public_are_refused() {
+    for (setting, place) in [
+        ("IMPRESSPRESS_STORAGE_ROOT", "public/files"),
+        ("IMPRESSPRESS_DB_PATH", "public/site.db"),
+    ] {
+        let project = Project::new();
+        std::fs::create_dir(project.path("public")).expect("create public");
+        let printed = project.refused(&[(setting, OsStr::new(place))]).await;
+        for part in [place, "anybody can read as pages"] {
+            assert!(printed.contains(part), "{part} missing from: {printed}");
+        }
+    }
 }
 
 /// The first start of a new site: an empty folder, and only an address to
