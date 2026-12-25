@@ -22,6 +22,7 @@ use impresspress_core::{
         ALLOW_SIGNUP_KEY, APP_NAME_KEY, DEFAULT_APP_NAME, FRONTEND_URL_KEY, HAS_LANDING_PAGE_KEY,
     },
     crypto::JwtSecret,
+    platform_state::variables,
     test_support::{
         migration_history::build_admin_before_edit_tracking, CapturedEvent, CapturedEvents,
     },
@@ -803,6 +804,8 @@ async fn a_setting_given_after_the_first_start_counts() {
             assert_eq!(*logged_at, level, "{lines:#?}");
             assert!(message.contains(said), "{lines:#?}");
         }
+        let record = stored(&db, variables::ENV_PRECEDENCE_TRANSITION_KEY).await;
+        assert_eq!(record, None, "a new database needs no transition");
     }
 }
 
@@ -856,8 +859,6 @@ async fn an_administrators_edit_outranks_a_setting_given_afterwards() {
 /// whether or not it has started without settings since the upgrade.
 #[tokio::test]
 async fn a_site_from_before_edit_tracking_keeps_what_differs() {
-    use impresspress_core::platform_state::variables;
-
     const SETTINGS: &[(&str, &str)] = &[(ALLOW_SIGNUP_KEY, "true")];
     for starts_without_settings in [0, 1] {
         let files = tempfile::tempdir().expect("tempdir");

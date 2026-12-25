@@ -288,8 +288,8 @@ fn decode_error(e: String) -> WaferError {
 
 /// The row for `key`, if any, read the way every boot function reads it.
 ///
-/// `DatabaseService::list` tolerates a missing table (it returns empty), so
-/// on a fresh database this is a clean "absent" rather than an error.
+/// `None` is a table without the row. `DatabaseService::list` answers a missing
+/// table with an error, and so does this.
 pub async fn find_by_key(
     db: &Arc<dyn DatabaseService>,
     key: &str,

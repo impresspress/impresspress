@@ -1189,8 +1189,8 @@ pub(super) async fn create_variable(
 
     // A sensitive variable may not be created holding nothing: a secret with
     // no value is a secret nobody entered. For a key something MASKS, such a
-    // row is also a trap: `seed_and_load` seeds through `insert_if_absent`,
-    // which skips any key that already has a row, and `delete_variable` refuses
+    // row is also a trap: `seed_and_load` leaves a row that carries an
+    // administrator's mark alone, even an empty one, and `delete_variable` refuses
     // a declared `WAFER_RUN_SHARED__*` row. The deployment is then wedged with
     // no bootstrap path and no way to remove the row that took it away.
     if value.is_empty() && !is_clearable_provisioning_credential(ctx, key).await {
