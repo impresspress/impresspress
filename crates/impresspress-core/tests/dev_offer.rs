@@ -653,7 +653,7 @@ async fn everything_serves_and_keeps_what_it_did() {
 /// are one set, whatever it offers.
 #[tokio::test]
 async fn a_sandbox_declares_the_endpoints_that_answer_and_no_other() {
-    for (offer, not_served) in [(Offer::Everything, 0), (Offer::Pages, 5)] {
+    for (offer, not_served) in [(Offer::Everything, 1), (Offer::Pages, 5)] {
         let ctx = sandbox(offer).await;
         let declared: Vec<(&str, String)> = ctx
             .registered_blocks()

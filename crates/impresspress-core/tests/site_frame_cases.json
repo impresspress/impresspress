@@ -1,0 +1,36 @@
+{
+  "content_security_policy": "default-src 'none'; script-src {scripts}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; media-src 'self'; connect-src {connect}; manifest-src 'self'; form-action 'none'; base-uri 'self'; frame-ancestors 'self'",
+  "hosts": [
+    { "what": "a name and a port", "host": "localhost:8788", "scripts": "localhost:8788/b/contact/form.js localhost:8788/b/dev/static/bar.js localhost:8788/sw.js", "connect": "localhost:8788/b/contact/api/messages localhost:8788/sw.js" },
+    { "what": "a name", "host": "bakery.example", "scripts": "bakery.example/b/contact/form.js bakery.example/b/dev/static/bar.js bakery.example/sw.js", "connect": "bakery.example/b/contact/api/messages bakery.example/sw.js" },
+    { "what": "four numbers and a port", "host": "127.0.0.1:8788", "scripts": "127.0.0.1:8788/b/contact/form.js 127.0.0.1:8788/b/dev/static/bar.js 127.0.0.1:8788/sw.js", "connect": "127.0.0.1:8788/b/contact/api/messages 127.0.0.1:8788/sw.js" },
+    { "what": "no host", "host": "", "scripts": "'none'", "connect": "'none'" },
+    { "what": "an IPv6 address", "host": "[::1]:8788", "scripts": "'none'", "connect": "'none'" },
+    { "what": "a wildcard", "host": "*.example", "scripts": "'none'", "connect": "'none'" },
+    { "what": "two hosts", "host": "bakery.example, elsewhere.example", "scripts": "'none'", "connect": "'none'" },
+    { "what": "a directive after the name", "host": "bakery.example; script-src *", "scripts": "'none'", "connect": "'none'" },
+    { "what": "a path after the name", "host": "bakery.example/files", "scripts": "'none'", "connect": "'none'" }
+  ],
+  "bar": "\n<script src=\"/b/dev/static/bar.js\" defer></script>\n",
+  "cases": [
+    { "what": "the first page", "method": "GET", "path": "/", "status": 200, "type": "text/html; charset=utf-8", "body": "<h1>Home</h1>", "bar": true },
+    { "what": "a page whose type names no charset", "method": "GET", "path": "/about.html", "status": 200, "type": "text/html", "body": "<h1>About</h1>", "bar": true },
+    { "what": "a page of no bytes", "method": "GET", "path": "/empty.html", "status": 200, "type": "text/html; charset=utf-8", "body": "", "bar": true },
+    { "what": "a page that ends in an open comment", "method": "GET", "path": "/draft.html", "status": 200, "type": "text/html; charset=utf-8", "body": "<h1>Draft</h1>\n<!-- the prices", "bar": true },
+    { "what": "a page that ends in an open script", "method": "GET", "path": "/half.html", "status": 200, "type": "text/html; charset=utf-8", "body": "<h1>Half</h1>\n<script>let a =", "bar": true },
+    { "what": "a page that is not UTF-8", "method": "GET", "path": "/old.html", "status": 200, "type": "text/html; charset=utf-8", "body_base64": "PGgxPkNhZuk8L2gxPg==", "bar": true },
+
+    { "what": "a stylesheet", "method": "GET", "path": "/css/style.css", "status": 200, "type": "text/css; charset=utf-8", "body": "h1 { color: teal }", "bar": false },
+    { "what": "a picture", "method": "GET", "path": "/images/hut.png", "status": 200, "type": "image/png", "body_base64": "iVBORw0KGgo=", "bar": false },
+    { "what": "a drawing with a script in it", "method": "GET", "path": "/images/logo.svg", "status": 200, "type": "image/svg+xml; charset=utf-8", "body": "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>", "bar": false },
+    { "what": "an XML file", "method": "GET", "path": "/feed.xml", "status": 200, "type": "application/xml; charset=utf-8", "body": "<rss/>", "bar": false },
+    { "what": "a PDF file", "method": "GET", "path": "/menu.pdf", "status": 200, "type": "application/pdf", "body": "%PDF-1.7", "bar": false },
+    { "what": "a text file", "method": "GET", "path": "/robots.txt", "status": 200, "type": "text/plain; charset=utf-8", "body": "User-agent: *", "bar": false },
+
+    { "what": "the page for an address the site does not have", "method": "GET", "path": "/nowhere", "status": 404, "type": "text/html; charset=utf-8", "body": "<h1>Not here</h1>", "bar": false },
+    { "what": "a page the browser has already", "method": "GET", "path": "/", "status": 304, "type": "text/html; charset=utf-8", "body": "", "bar": false },
+    { "what": "a part of a page", "method": "GET", "path": "/", "status": 206, "type": "text/html; charset=utf-8", "body": "<h1>", "bar": false },
+    { "what": "the headers of a page", "method": "HEAD", "path": "/", "status": 200, "type": "text/html; charset=utf-8", "body": "", "bar": false },
+    { "what": "a page in answer to a form", "method": "POST", "path": "/", "status": 200, "type": "text/html; charset=utf-8", "body": "<h1>Thanks</h1>", "bar": false }
+  ]
+}
