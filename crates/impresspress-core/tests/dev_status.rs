@@ -20,8 +20,9 @@ use impresspress_core::{
                 runtime_state::{self, ActivationPhase, RuntimeState},
                 seed_info::{self, SeedInfo},
             },
+            site_frame::BAR_SCRIPT_PATH,
             test_support::{dev_status, dev_with_accounts, fake_shared, signed_in_as, FakeControl},
-            DevBlock, Offer, RuntimeControl, ROUTES, WAFER_GUEST_VERSION,
+            DevBlock, Offer, RuntimeControl, ENTER_PATH, ROUTES, WAFER_GUEST_VERSION,
         },
     },
     test_support::{
@@ -285,15 +286,23 @@ async fn every_response_is_never_cached() {
 /// endpoint falls back to the router's fail-closed tier and never gets an
 /// `AuthLevel`, and a declared endpoint with no route is published in
 /// `/openapi.json` (and registered as an agent tool) while 404-ing.
+///
+/// No sandbox offers every route, so what is declared is what they declare
+/// together. Which of them declares which is `dev_offer.rs`'s to show.
 #[test]
 fn routes_and_endpoints_stay_in_lockstep() {
-    let info = DevBlock::new(fake_shared(FakeControl::new(), Offer::Everything)).info();
-
-    assert_eq!(ROUTES.len(), info.endpoints.len());
+    let endpoints: Vec<_> = Offer::ALL
+        .into_iter()
+        .flat_map(|offer| {
+            DevBlock::new(fake_shared(FakeControl::new(), offer))
+                .info()
+                .endpoints
+        })
+        .collect();
 
     for route in ROUTES {
         assert!(
-            info.endpoints
+            endpoints
                 .iter()
                 .any(|e| e.method == route.method && e.path == route.template),
             "route missing from BlockInfo: {:?} {}",
@@ -301,7 +310,7 @@ fn routes_and_endpoints_stay_in_lockstep() {
             route.template,
         );
     }
-    for endpoint in &info.endpoints {
+    for endpoint in &endpoints {
         assert!(
             ROUTES
                 .iter()
@@ -320,12 +329,14 @@ fn routes_and_endpoints_stay_in_lockstep() {
     assert_eq!(before, seen.len(), "duplicate route in the dispatch table");
 
     // Every `/b/dev` route is Admin (design §13); the router is the sole gate,
-    // so a route that slipped in at a weaker tier would be reachable. The one
-    // exception is named, not allowed for by a looser check: the one-click
+    // so a route that slipped in at a weaker tier would be reachable. The two
+    // exceptions are named, not allowed for by a looser check. The one-click
     // entry page is `Public` because signing the visitor in is its job
     // (design amendment 21), and `dev_enter.rs` pins what it does with that.
-    for endpoint in &info.endpoints {
-        let expected = if endpoint.path == impresspress_core::blocks::dev::ENTER_PATH {
+    // The bar's script is because the pages of the site ask for it
+    // (`dev_site_frame.rs`).
+    for endpoint in &endpoints {
+        let expected = if [ENTER_PATH, BAR_SCRIPT_PATH].contains(&endpoint.path.as_str()) {
             wafer_run::AuthLevel::Public
         } else {
             wafer_run::AuthLevel::Admin

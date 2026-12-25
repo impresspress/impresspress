@@ -58,16 +58,26 @@ export default defineConfig({
   },
   projects: [
     { name: 'desktop-chrome', use: { ...devices['Desktop Chrome'] } },
-    // The boot shell in WebKit (`boot-navigation.spec.ts` says why), run
-    // locally only: CI installs Chromium alone. Opt in with `E2E_WEBKIT=1`
-    // after `npx playwright install webkit --with-deps`. The launch options
-    // are its own: the suite's are Chromium flags.
+    // The boot shell in WebKit (`boot-navigation.spec.ts` says why) and the bar
+    // over a draft site in WebKit and Firefox, run locally only: CI installs
+    // Chromium alone. Opt in with `E2E_WEBKIT=1` or `E2E_FIREFOX=1` after
+    // `npx playwright install webkit firefox --with-deps`. The launch options
+    // are their own: the suite's are Chromium flags.
     ...(process.env.E2E_WEBKIT
       ? [
           {
             name: 'webkit',
-            testMatch: /boot-navigation\.spec\.ts$/,
+            testMatch: /(boot-navigation|draft-bar)\.spec\.ts$/,
             use: { ...devices['Desktop Safari'], launchOptions: {} },
+          },
+        ]
+      : []),
+    ...(process.env.E2E_FIREFOX
+      ? [
+          {
+            name: 'firefox',
+            testMatch: /draft-bar\.spec\.ts$/,
+            use: { ...devices['Desktop Firefox'], launchOptions: {} },
           },
         ]
       : []),

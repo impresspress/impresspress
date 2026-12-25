@@ -1268,10 +1268,12 @@ jobs:
       # half is local-only (`E2E_WEBKIT`), since this job installs Chromium
       # alone. `page-engines.spec.ts` is the worker's model requests reaching
       # (or being refused by) the page-side engine scripts, which every browser
-      # bundle ships, so it runs against the ordinary one.
+      # bundle ships, so it runs against the ordinary one. `draft-bar.spec.ts`
+      # answers its own pages and needs no server; its WebKit and Firefox halves
+      # are local-only too (`E2E_WEBKIT`, `E2E_FIREFOX`).
       - name: Run smoke tests (browser WASM, port 8080)
         working-directory: crates/impresspress-web
-        run: npx playwright test --config=tests/playwright.config.ts tests/e2e/smoke.spec.ts tests/e2e/insecure-origin.spec.ts tests/e2e/boot-preflight.spec.ts tests/e2e/recovery-wipe.spec.ts tests/e2e/boot-navigation.spec.ts tests/e2e/page-engines.spec.ts
+        run: npx playwright test --config=tests/playwright.config.ts tests/e2e/smoke.spec.ts tests/e2e/insecure-origin.spec.ts tests/e2e/boot-preflight.spec.ts tests/e2e/recovery-wipe.spec.ts tests/e2e/boot-navigation.spec.ts tests/e2e/page-engines.spec.ts tests/e2e/draft-bar.spec.ts
 
       - name: Stop server
         if: always()

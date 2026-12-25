@@ -17,7 +17,7 @@
   const SEND = 'Send message';
   const SENT = 'Thank you. Your message was sent.';
   const SENT_ON_DRAFT =
-    'This site is a draft, so the message stayed in this browser. Open Messages in the bar at the top to read it.';
+    'This site is a draft, so the message stayed in this browser.';
   const NOT_SENT = 'Your message was not sent. Please check your connection and try again.';
   const ENOUGH = 'That is enough messages for now. Please try again in an hour.';
   const TOO_LONG = 'Your message is too long. Please keep it under 4,000 characters.';
@@ -148,9 +148,13 @@
             if (field.value === typed[name]) field.value = '';
           }
         }
-        const draft = document.documentElement.hasAttribute('data-impresspress-draft');
+        // The bar over a draft defines this name. A mark in the page itself would
+        // go online with a copy of it.
+        const draft = customElements.get('impresspress-draft-bar');
         status.textContent = taken && draft ? `${say} ${SENT_ON_DRAFT}` : say;
-        status.scrollIntoView({ block: 'nearest' });
+        // In the next frame: Firefox first scrolls back to a field that has the
+        // focus and was emptied.
+        requestAnimationFrame(() => status.scrollIntoView({ block: 'nearest' }));
         for (const name of wrong) {
           fields[name].setAttribute('aria-invalid', 'true');
           fields[name].setAttribute('aria-describedby', 'status');
