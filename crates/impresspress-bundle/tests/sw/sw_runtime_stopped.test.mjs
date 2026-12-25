@@ -51,6 +51,15 @@ const refusedMigration = () => async () => {
 };
 const REFUSED = `runtime initialize() failed: MigrationRefused: ${REFUSED_MESSAGE}`;
 
+// What `initialize()` rejects with when the database this browser saved is not
+// there any more: the error `dbInit` makes, its message shortened here.
+const DATABASE_GONE = "The app's database is no longer in this browser's storage";
+const databaseGone = () => async () => {
+  const error = new Error(DATABASE_GONE);
+  error.name = 'DatabaseMissing';
+  throw error;
+};
+
 // What `initialize()` rejects with when the bundle offers what this runtime
 // does not know (`[sandbox] offer`): the error impresspress-web makes before
 // it opens the database.
@@ -340,26 +349,31 @@ test('a database that could not be read stops the worker at stage `open`, and er
   }
 });
 
-// The one failure whose cause is a sentence for the person who opened the
+// The two failures whose cause is a sentence for the person who opened the
 // site. It is passed on as it is, on every road, and a reload is said to lead
 // to a choice: it neither restarts nor erases anything, whatever the build.
-test('files that can no longer be read stop the worker at stage `content`, in words for the person', async (t) => {
-  captureConsole(t);
-  for (const wipe of [false, true]) {
-    const worker = await loadWorker({ initialize: filesLost() }, { wipe });
+for (const [what, initialize, sentence] of [
+  ['files that can no longer be read', filesLost, FILES_LOST],
+  ['a database that is gone', databaseGone, DATABASE_GONE]
+]) {
+  test(`${what}: the worker stops at stage \`content\`, in words for the person`, async (t) => {
+    captureConsole(t);
+    for (const wipe of [false, true]) {
+      const worker = await loadWorker({ initialize: initialize() }, { wipe });
 
-    const { response } = await worker.request('/', { method: 'GET' });
+      const { response } = await worker.request('/', { method: 'GET' });
 
-    assert.equal(response.status, 503);
-    const { message, code, cause, stage } = await response.json();
-    assert.equal(
-      message,
-      `${FILES_LOST}. Reload the page to see what you can do; the data this browser stores for the app is kept.`
-    );
-    assert.deepEqual({ code, cause, stage }, { code: 'runtime_stopped', cause: FILES_LOST, stage: 'content' });
-    assertSentToBootShell(worker, FILES_LOST, 'content');
-  }
-});
+      assert.equal(response.status, 503);
+      const { message, code, cause, stage } = await response.json();
+      assert.equal(
+        message,
+        `${sentence}. Reload the page to see what you can do; the data this browser stores for the app is kept.`
+      );
+      assert.deepEqual({ code, cause, stage }, { code: 'runtime_stopped', cause: sentence, stage: 'content' });
+      assertSentToBootShell(worker, sentence, 'content');
+    }
+  });
+}
 
 // The `open` stage rests on the error's `name`, which `dbInit` sets, not on
 // its text: an initialize() failure whose message happens to say

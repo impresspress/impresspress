@@ -137,13 +137,13 @@ const STAGE_INITIALIZE = 'initialize';
 // And the one the stopped screen adds a sentence for (`renderStoppedUI`).
 const STAGE_OPEN = 'open';
 // The one stage that does say something about the stored data, and is not
-// recovered from: the files of the site this browser keeps are not what was
-// stored, and there is nothing left to put them right from (`STAGE_CONTENT` in
-// sw.js). A restart would find the same, so none is made, and the stopped
-// screen comes at once. What else is stored may well be good, so it is not
-// erased either: that is the person's to say, with "Reset". The cause is a
-// sentence for them, shown without the words around it that every other cause
-// needs (`stoppedText`).
+// recovered from: the database this browser kept is gone, or the files of the
+// site it keeps are not what was stored, and there is nothing left to put them
+// right from (`STAGE_CONTENT` in sw.js). A restart would find the same, so
+// none is made, and the stopped screen comes at once. What else is stored may
+// well be good, so it is not erased either: that is the person's to say, with
+// "Reset". The cause is a sentence for them, shown without the words around it
+// that every other cause needs (`stoppedText`).
 const STAGE_CONTENT = 'content';
 // How long the shell waits for the app to answer, each time it asks
 // (`askApp`) — however many probes that takes. A pending Service Worker

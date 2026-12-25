@@ -10,6 +10,14 @@ let _db = null;
 const SQL_WASM_PATH = '/vendor/sql-wasm.wasm';
 const DB_FILENAME = 'impresspress.db';
 
+/**
+ * An empty file that says a database was saved in this browser, to stay. Made
+ * once, after the first save that followed `startNewBlock`, and never written
+ * again; an erase of the app's data takes it along with everything else
+ * (`eraseData` in `loader.js.tmpl`).
+ */
+const SAVED_MARK = 'impresspress.saved';
+
 // ─── Database (sql.js) ────────────────────────────────────────────────────────
 
 /**
@@ -17,14 +25,21 @@ const DB_FILENAME = 'impresspress.db';
  * or an empty one on a first run. Then sets the connection up — see
  * `configureConnection`.
  *
- * Opening has three outcomes, and only the first starts empty:
- * - **First run.** `getFileHandle` rejects with `NotFoundError`: there is no
- *   file, so the database is new. So is a zero-length file. `createWritable()`
+ * Opening has four outcomes, and only the first starts empty:
+ * - **First run.** `getFileHandle` rejects with `NotFoundError` and nothing
+ *   says that a database was ever saved here (`wasSavedBefore`), so it is new.
+ *   The same with a zero-length file. `createWritable()`
  *   writes a swap file that replaces the original only on `close()`, so a
  *   flush killed halfway never leaves an empty file behind; the only
  *   zero-length one is the file `exportToOpfs`'s `getFileHandle(…,
  *   {create: true})` made before its first write was committed, which never
  *   held data.
+ * - **Missing.** There is no file, or an empty one, and a database was saved
+ *   here before: the browser has lost it. Rejects with an `Error` whose `name`
+ *   is `'DatabaseMissing'` and whose message is for the person who opened the
+ *   app. A new database would hide the loss, and be saved over what may be left
+ *   to look at. sw.js reports it as the non-erasing stage `content`, keyed on
+ *   that `name`, where the person decides (`STAGE_CONTENT` in `sw.js.tmpl`).
  * - **Unreadable.** Anything else that fails before the bytes reach sql.js:
  *   loading sql.js, `navigator.storage.getDirectory()`, any other
  *   `getFileHandle` rejection, `getFile()`, `arrayBuffer()`. Rejects with an
@@ -43,6 +58,10 @@ const DB_FILENAME = 'impresspress.db';
  *   `initialize()`, which sw.js reports as stage `initialize`: the one failure
  *   that is evidence the stored data is unusable.
  *
+ * Where the database is not marked as saved yet (`SAVED_MARK`), it is saved
+ * before this resolves: a new one, so that no file is ever stored without a
+ * database beside it, and one from a version that made no mark.
+ *
  * `_db` is cleared first and set only once the connection is set up, so after
  * any failed call it is `null` and `exportToOpfs` writes nothing: no flush
  * can replace the file this call could not open.
@@ -51,18 +70,32 @@ export async function dbInit() {
     _db = null;
     let SQL;
     let existingData;
+    let missing;
+    _newBlock = null;
     try {
         SQL = await initSqlJs({
             locateFile: () => SQL_WASM_PATH,
         });
         existingData = await readDatabaseFile();
+        _markedSaved = await isMarkedSaved();
+        missing = !existingData && (_markedSaved || (await hasStoredFiles()));
     } catch (cause) {
         throw databaseUnreadable(cause);
     }
+    if (missing) throw databaseMissing();
 
     const db = existingData ? new SQL.Database(existingData) : new SQL.Database();
+    // Writes the header: a new database is a file of no bytes until something does.
+    if (!existingData) db.run('PRAGMA user_version = 0;');
     configureConnection(db);
     _db = db;
+    if (!_markedSaved) {
+        try {
+            await dbFlush();
+        } catch (e) {
+            console.warn('impresspress: could not save the database at the start; the next save tries again:', e);
+        }
+    }
 }
 
 /**
@@ -82,6 +115,140 @@ async function readDatabaseFile() {
     const file = await fileHandle.getFile();
     const buffer = await file.arrayBuffer();
     return buffer.byteLength > 0 ? new Uint8Array(buffer) : null;
+}
+
+/** Whether `SAVED_MARK` is there, as far as this worker knows. */
+let _markedSaved = false;
+
+async function isMarkedSaved() {
+    const root = await navigator.storage.getDirectory();
+    try {
+        await root.getFileHandle(SAVED_MARK);
+        return true;
+    } catch (e) {
+        if (e && e.name === 'NotFoundError') return false;
+        throw e;
+    }
+}
+
+/**
+ * Whether a file is stored under `storage/`. The database was saved before the
+ * first of them was. Folders say nothing: an erase can leave empty ones. Nor
+ * does the rest of OPFS, which another app of this origin may use.
+ */
+async function hasStoredFiles() {
+    const holdsFile = async (folder) => {
+        for await (const [, entry] of folder.entries()) {
+            if (entry.kind === 'file' || (await holdsFile(entry))) return true;
+        }
+        return false;
+    };
+    try {
+        return await holdsFile(await getStorageRoot());
+    } catch (e) {
+        if (e && e.name === 'NotFoundError') return false;
+        throw e;
+    }
+}
+
+/**
+ * Make `SAVED_MARK`, once there is a saved database. One that cannot be made is
+ * no reason to fail the start or the save: the next save tries again.
+ */
+async function markSaved() {
+    if (_markedSaved) return;
+    try {
+        const root = await navigator.storage.getDirectory();
+        await root.getFileHandle(SAVED_MARK, { create: true });
+        _markedSaved = true;
+    } catch (e) {
+        console.warn('impresspress: could not note that the database is saved:', e);
+    }
+}
+
+// ─── After a crash of the browser ────────────────────────────────────────────
+//
+// Chromium keeps the names of an origin's files in a LevelDB log, in blocks of
+// 32 KB, and writes on in that log after a crash. When the crash cut its last
+// record short, the browser reads the names written behind it in the same block
+// only until it opens the log again: at its next start, or after ten idle
+// minutes. So the first thing this worker writes is a block's worth of names
+// nobody needs, and everything it stores after that is in a sound block.
+//
+// Chromium 161 no longer writes on in a log it finds ("LevelDB: disable
+// reuse_logs", 2026-12-11). This section can go when no browser built on
+// Chromium 160 or older has to be supported any more; `SAVED_MARK` stays.
+// Firefox and WebKit do not need it, and spend some milliseconds on it.
+
+const FILL_PREFIX = 'impresspress.fill-';
+/** Making and removing a name of this length writes about 870 bytes: 38 pass a whole block. */
+const FILL_NAME_LENGTH = 200;
+/** More than 38, as one that another worker removes first writes less. */
+const FILL_NAMES = 60;
+
+/** This worker's `fillBlock`, running or done; `null` before it and after one that failed. */
+let _newBlock = null;
+
+/**
+ * Awaited before everything this worker writes to OPFS. Never rejects: a write
+ * goes on after a failed fill (a removal may be what makes room for the next),
+ * and the next write tries to fill again.
+ *
+ * @returns {Promise<boolean>} whether what is written now is in a sound block
+ */
+function startNewBlock() {
+    _newBlock ??= fillBlock().then(
+        () => true,
+        (e) => {
+            _newBlock = null;
+            console.warn('impresspress: could not prepare the storage for writing; the next write tries again:', e);
+            return false;
+        }
+    );
+    return _newBlock;
+}
+
+async function fillBlock() {
+    const root = await navigator.storage.getDirectory();
+    // Names of its own: two workers may start at once, and a browser refuses
+    // to make a file that is just being removed.
+    const own = `${FILL_PREFIX}${crypto.randomUUID()}-`;
+    for (let i = 0; i < FILL_NAMES; i++) {
+        const name = `${own}${i}-`.padEnd(FILL_NAME_LENGTH, 'x');
+        await root.getFileHandle(name, { create: true });
+        await removeFillName(root, name);
+    }
+    // What a fill that was cut short left.
+    const left = [];
+    for await (const [name] of root.entries()) if (name.startsWith(FILL_PREFIX)) left.push(name);
+    for (const name of left) {
+        try {
+            await removeFillName(root, name);
+        } catch (e) {
+            console.warn('impresspress: could not remove an empty file:', e);
+        }
+    }
+}
+
+/** Remove a name, unless another worker has done so already. */
+async function removeFillName(root, name) {
+    try {
+        await root.removeEntry(name);
+    } catch (e) {
+        if (!e || e.name !== 'NotFoundError') throw e;
+    }
+}
+
+/** The error `dbInit` rejects with when a database saved before is not there. */
+function databaseMissing() {
+    const error = new Error(
+        // sw.js passes on 300 characters, and adds the full stop.
+        "The app's database is no longer in this browser's storage. The accounts, the settings and the " +
+            'lists of stored files were in it. Nothing has been changed or erased: files stored beside it ' +
+            'may still be there, and a reset erases those as well'
+    );
+    error.name = 'DatabaseMissing';
+    return error;
 }
 
 /** The error `dbInit` rejects with when the stored database could not be read. */
@@ -225,6 +392,7 @@ let _flushTail = Promise.resolve();
  */
 async function exportToOpfs() {
     if (!_db) return;
+    const stays = await startNewBlock();
     // A copy with its buffer to itself, as every write to a file needs
     // (`src/bridge.rs` says why).
     const data = _db.export();
@@ -236,6 +404,7 @@ async function exportToOpfs() {
     const writable = await fileHandle.createWritable();
     await writable.write(data);
     await writable.close();
+    if (stays) await markSaved();
 }
 
 // ─── Storage (OPFS) ──────────────────────────────────────────────────────────
@@ -318,9 +487,10 @@ export function isMetaName(name) {
 
 const STORAGE_DIR = 'storage';
 
-async function getStorageRoot() {
+/** The folder all others are in. Only what writes creates it. */
+async function getStorageRoot(create = false) {
     const root = await navigator.storage.getDirectory();
-    return root.getDirectoryHandle(STORAGE_DIR, { create: true });
+    return root.getDirectoryHandle(STORAGE_DIR, { create });
 }
 
 function storageFolderSegments(folder) {
@@ -426,12 +596,12 @@ function reading(folder, key, work) {
 
 /** Write a file and its metadata. */
 function writing(folder, key, work) {
-    return inTurn(WHOLE_STORAGE, true, () => inTurn(`${folder}/${key}`, false, work));
+    return inTurn(WHOLE_STORAGE, true, () => inTurn(`${folder}/${key}`, false, () => startNewBlock().then(work)));
 }
 
 /** Remove a file or a folder. */
 function removing(work) {
-    return inTurn(WHOLE_STORAGE, false, work);
+    return inTurn(WHOLE_STORAGE, false, () => startNewBlock().then(work));
 }
 
 /**
@@ -446,7 +616,7 @@ export function storagePut(folder, key, data, contentType) {
 }
 
 async function putObject(folder, key, data, contentType) {
-    const storageRoot = await getStorageRoot();
+    const storageRoot = await getStorageRoot(true);
     const folderHandle = await getFolderHandle(storageRoot, folder, true);
     const { dirs, leaf } = splitKey(key);
     const parent = await getKeyParent(folderHandle, dirs, true);
@@ -703,7 +873,8 @@ export function storageCreateFolder(name) {
 }
 
 async function createFolder(name) {
-    const storageRoot = await getStorageRoot();
+    await startNewBlock();
+    const storageRoot = await getStorageRoot(true);
     await getFolderHandle(storageRoot, name, true);
 }
 
@@ -736,8 +907,15 @@ export function storageListFolders() {
 }
 
 async function listFolders() {
-    const storageRoot = await getStorageRoot();
     const folders = [];
+    let storageRoot;
+    try {
+        storageRoot = await getStorageRoot();
+    } catch (e) {
+        // Nothing has been stored yet.
+        if (e && e.name === 'NotFoundError') return folders;
+        throw e;
+    }
     for await (const [name, handle] of storageRoot.entries()) {
         if (handle.kind === 'directory') {
             folders.push(name);
@@ -1701,7 +1879,7 @@ export function storagePutStreamStart(folder, key) {
 }
 
 async function startUpload(folder, key) {
-    const storageRoot = await getStorageRoot();
+    const storageRoot = await getStorageRoot(true);
     const folderHandle = await getFolderHandle(storageRoot, folder, true);
     const { dirs, leaf } = splitKey(key);
     const parent = await getKeyParent(folderHandle, dirs, true);

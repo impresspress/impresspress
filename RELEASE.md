@@ -51,6 +51,27 @@ nor on the database.
 A `metadata` that is already stored and was only `true` or `false` comes back as
 `1` or `0`, except on PostgreSQL, and one that is deeper than 64 as a text.
 
+### Browser: a site survives a crash of the browser
+
+**What changes.** What an app that runs in the browser saves and stores after a
+crash of the browser is there at every later start, in every Chromium too: the
+database, the stored files and the folders they are in. For that, each start of
+the app's worker makes and removes sixty empty files before it writes anything
+else. That takes some milliseconds and leaves nothing.
+
+An empty file `impresspress.saved` now lies beside `impresspress.db`. It says
+that a database was saved here. A start that finds it, or a stored file, but no
+database does not begin with an empty one: the app stops, says what is missing,
+and offers "Try again" and "Reset local data and reload". It erases nothing by
+itself.
+
+**Why.** Chromium up to 160 can lose what is written after a crash.
+
+**Who has to act.** Nobody, once the new build is online: a visitor's browser
+gets both at the next start of the app. Data that was lost before cannot come
+back. A browser that has stored files but had lost its database shows the screen
+above; the reset removes those files too, and the app starts as on a first visit.
+
 ### Browser: a stored file holds the bytes it was given
 
 **What changes.** An app that runs in the browser keeps its files there: what

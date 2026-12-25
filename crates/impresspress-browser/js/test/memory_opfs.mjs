@@ -10,6 +10,10 @@
 // that name is taken, and it stays when the browser ends in the middle of the
 // write. And it fails where OPFS fails: `close()` is what commits a write, so it
 // is where a quota error surfaces.
+//
+// It also loses what Chromium up to 160 loses after a crash (`startNewBlock` in
+// bridge.js): it keeps a log of its names, `crash()` damages the end of it, and
+// `openAgain()` reads it, without what follows the damage in its block.
 
 /** File names whose `close()` rejects, as a quota failure would. */
 export let failCloseOn = new Set();
@@ -17,6 +21,53 @@ export let failCloseOn = new Set();
 export let abortedFiles = [];
 /** File names whose `getFile()` rejects as if the file had just been removed. */
 export let goneOnRead = new Set();
+
+/** The error `getFile()` of a name rejects with, once. */
+export let failNextRead = new Map();
+/** Set to a function: the names it answers `true` for cannot be made, as on a full disk. */
+export const full = { refuses: null };
+
+/** Every change of a name: where it lies in the log, and what it did. */
+let log = [];
+let logSize = 0;
+/** Where a crash has damaged the log. */
+let damaged = [];
+const BLOCK = 32 * 1024;
+
+/** `entry` is what `name` stands for from now on, `null` for nothing. */
+function note(entries, name, entry, size) {
+    log.push({ at: logSize, entries, name, entry, version: entry?.version() });
+    logSize += size;
+}
+
+/** The sizes Chromium writes, measured. */
+const making = (name) => 182 + 2 * name.length;
+const removing = (name) => 90 + name.length;
+
+/** How much has been written to the log of names. */
+export const logged = () => logSize;
+
+/** Crash the browser in the middle of a change of a name. */
+export function crash() {
+    endBrowser();
+    damaged.push(logSize);
+    logSize += 7;
+}
+
+/** Start the browser again: its files are those its log names, as far as it can be read. */
+export function openAgain() {
+    endBrowser();
+    const lost = ({ at }) => damaged.some((from) => at >= from && at < (Math.floor(from / BLOCK) + 1) * BLOCK);
+    for (const { entries } of log) entries.clear();
+    for (const change of log) {
+        if (lost(change)) continue;
+        const { entries, name, entry, version } = change;
+        // The bytes of an older version are gone, and Chromium does not name
+        // a file without bytes.
+        if (entry && entry.restore(version)) entries.set(name, entry);
+        else entries.delete(name);
+    }
+}
 
 /** Steps that wait, by `<step> <name>`. */
 let held = new Map();
@@ -72,6 +123,7 @@ function makeDir(dirName) {
             if (!own(name, 'directory')) {
                 if (!create) throw notFound(name);
                 entries.set(name, makeDir(name));
+                note(entries, name, entries.get(name), making(name));
             }
             return entries.get(name).handle;
         },
@@ -79,7 +131,9 @@ function makeDir(dirName) {
             if (create) await pass('open', name);
             if (!own(name, 'file')) {
                 if (!create) throw notFound(name);
+                if (full.refuses?.(name)) throw failure('QuotaExceededError', `no room for ${name}`);
                 entries.set(name, makeFile(name, entries));
+                note(entries, name, entries.get(name), making(name));
             }
             return entries.get(name).handle;
         },
@@ -91,6 +145,7 @@ function makeDir(dirName) {
             if (entry.size?.() && !recursive) throw failure('InvalidModificationError', `not empty: ${name}`);
             entry.remove();
             entries.delete(name);
+            note(entries, name, null, removing(name));
         },
         async *entries() {
             await pass('list', dirName);
@@ -104,7 +159,15 @@ function makeDir(dirName) {
         written: () => [...entries.values()].some((entry) => entry.written()),
         remove: () => {
             gone = true;
-            for (const entry of entries.values()) entry.remove();
+            for (const [name, entry] of entries) {
+                entry.remove();
+                note(entries, name, null, removing(name));
+            }
+        },
+        version: () => 0,
+        restore: () => {
+            gone = false;
+            return true;
         },
     };
 }
@@ -114,9 +177,13 @@ function makeFile(name, beside) {
     let writers = 0;
     let committing = false;
     let gone = false;
+    let version = 0;
     const handle = {
         kind: 'file',
         async getFile() {
+            const error = failNextRead.get(name);
+            failNextRead.delete(name);
+            if (error) throw failure(error, `could not be read: ${name}`);
             if (gone || committing || goneOnRead.has(name)) throw notFound(name);
             const file = new Blob([bytes]);
             const arrayBuffer = file.arrayBuffer.bind(file);
@@ -137,6 +204,7 @@ function makeFile(name, beside) {
             for (let n = 1; beside.has(swap); n++) swap = `${name}.${n}.crswap`;
             const swapFile = makeFile(swap, beside);
             beside.set(swap, swapFile);
+            note(beside, swap, swapFile, making(swap));
             const parts = [];
             let closed = false;
             const letGo = () => {
@@ -153,6 +221,7 @@ function makeFile(name, beside) {
                 openWriters.delete(end);
                 swapFile.remove();
                 beside.delete(swap);
+                note(beside, swap, null, removing(swap));
             };
             return {
                 async write(chunk) {
@@ -169,6 +238,8 @@ function makeFile(name, beside) {
                     // applied when it does.
                     if (failCloseOn.has(name)) throw failure('QuotaExceededError', `quota exceeded writing ${name}`);
                     bytes = new Uint8Array(await new Blob(parts).arrayBuffer());
+                    version += 1;
+                    note(beside, name, entry, making(name));
                 },
                 async abort() {
                     if (!closed) close();
@@ -177,13 +248,25 @@ function makeFile(name, beside) {
             };
         },
     };
-    return { handle, written: () => writers > 0, remove: () => { gone = true; } };
+    const entry = {
+        handle,
+        written: () => writers > 0,
+        remove: () => { gone = true; },
+        version: () => version,
+        restore: (named) => !gone && named === version,
+    };
+    return entry;
 }
 
 /** A fresh, empty OPFS behind `navigator.storage`, with nothing failing or held. */
 export function installMemoryOpfs() {
     failCloseOn = new Set();
     goneOnRead = new Set();
+    failNextRead = new Map();
+    full.refuses = null;
+    log = [];
+    logSize = 0;
+    damaged = [];
     abortedFiles = [];
     held = new Map();
     openWriters = new Set();

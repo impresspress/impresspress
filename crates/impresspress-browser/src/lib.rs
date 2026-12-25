@@ -110,7 +110,9 @@ pub use storage::make_storage_service;
 /// `js/bridge.js`), and `sw.js` keys on that `name` to report the failure as
 /// its non-erasing `open` stage rather than `initialize` (`STAGE_OPEN` in
 /// `impresspress-bundle`'s `sw.js.tmpl`), so it must reach `initialize()`'s
-/// caller as the same object, never re-wrapped or turned into a string.
+/// caller as the same object, never re-wrapped or turned into a string. The
+/// same holds for a database that was saved before and is gone, an `Error`
+/// named `DatabaseMissing` (its stage `content`).
 #[cfg(target_arch = "wasm32")]
 pub async fn db_init() -> Result<(), wasm_bindgen::JsValue> {
     let opened = bridge::dbInit().await;
