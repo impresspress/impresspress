@@ -177,6 +177,71 @@ async fn healthy(mut program: tokio::process::Command, port: u16) -> Child {
     .expect("the server did not answer")
 }
 
+/// The pages in `public`, and what `impresspress.toml` lays over them, are
+/// served from the storage folder the `.env` file names. It reads the setting
+/// once, so `${NAME}` in it is what a start makes of it, and the folder is
+/// the server's own: nobody else on the machine can look into it.
+#[tokio::test]
+async fn the_projects_pages_are_served_from_the_configured_storage_root() {
+    let project = Project::new();
+    std::fs::create_dir(project.path("public")).expect("create public");
+    for (file, text) in [
+        ("public/about.html", "about these pages"),
+        ("banner.txt", "hello"),
+        ("impresspress.toml", OVERLAY),
+        (
+            ".env",
+            "KEPT=kept\nIMPRESSPRESS_STORAGE_ROOT=${KEPT}/files\nKEPT=later\n",
+        ),
+    ] {
+        std::fs::write(project.path(file), text).expect("write a file of the project");
+    }
+
+    let port = free_port();
+    let mut program = project.serve(&[]);
+    program.env("IMPRESSPRESS_LISTEN", format!("127.0.0.1:{port}"));
+    let _server = healthy(program, port).await;
+    for (page, text) in [
+        ("about.html", "about these pages"),
+        ("lines/top.txt", "hello"),
+    ] {
+        let answer = reqwest::get(format!("http://127.0.0.1:{port}/{page}"))
+            .await
+            .expect("ask for the page");
+        assert_eq!(answer.status(), 200, "{page}");
+        assert_eq!(answer.text().await.expect("the page"), text);
+    }
+    assert!(!project.path("data/storage").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::fs::metadata(project.path("kept/files")).expect("the storage folder");
+        assert_eq!(root.permissions().mode() & 0o777, 0o700);
+    }
+}
+
+const OVERLAY: &str = r#"
+[app]
+name = "x"
+title = "X"
+boot_redirect = "/"
+
+[[assets.overlay]]
+from = "banner.txt"
+to = "lines/top.txt"
+"#;
+
+/// A storage folder in `public` would make the server's files pages.
+#[tokio::test]
+async fn a_storage_folder_in_public_is_refused() {
+    let project = Project::new();
+    std::fs::create_dir(project.path("public")).expect("create public");
+    let printed = project
+        .refused(&[("IMPRESSPRESS_STORAGE_ROOT", OsStr::new("public/files"))])
+        .await;
+    assert!(printed.contains("lie in one another"), "{printed}");
+}
+
 /// The first start of a new site: an empty folder, and only an address to
 /// listen on.
 #[tokio::test]

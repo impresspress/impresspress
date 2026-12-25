@@ -64,6 +64,7 @@ async fn boot(infra: &InfraConfig, token: Option<&str>) {
         .into_iter()
         .collect();
     let hooks = AppHooks {
+        pages: Default::default(),
         register_blocks: Box::new(Ok),
         register_post_build: Box::new(|_, _| Ok(())),
     };

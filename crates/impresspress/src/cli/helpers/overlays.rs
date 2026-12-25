@@ -1,4 +1,5 @@
-//! Asset-overlay logic shared by the four flow quadrants. Reads
+//! Asset-overlay logic of the web flows; a native server lays them over its
+//! pages itself (`impresspress_server::Pages`). Reads
 //! `[[assets.overlay]]` entries from `impresspress.toml` and copies each
 //! `from` (relative to repo root) to `to` (relative to the dist dir). An
 //! entry may name either a file or a directory — a directory is copied

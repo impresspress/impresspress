@@ -2718,6 +2718,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "futures",
  "impresspress-core",
  "impresspress-native",
  "impresspress-password",

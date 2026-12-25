@@ -4,10 +4,7 @@ use std::path::Path;
 
 use anyhow::{anyhow, bail, Result};
 
-use crate::cli::{
-    cmd, config,
-    helpers::{blocks, frontend},
-};
+use crate::cli::{cmd, config, helpers::blocks};
 
 pub async fn build(repo_root: &Path, release: bool) -> Result<()> {
     // A malformed `impresspress.toml` fails the build here, before any work;
@@ -17,10 +14,7 @@ pub async fn build(repo_root: &Path, release: bool) -> Result<()> {
     // 1. wafer build per block.
     blocks::build_all(repo_root).await?;
 
-    // 2. Frontend copy (if any).
-    frontend::stage_native_site(repo_root).map_err(|e| anyhow!("copy frontend: {e}"))?;
-
-    // 3. cargo build the user's bin crate.
+    // 2. cargo build the user's bin crate.
     let mut cargo = tokio::process::Command::new("cargo");
     cargo.arg("build");
     if release {
@@ -79,7 +73,8 @@ pub async fn serve(repo_root: &Path, release: bool, port: Option<u16>) -> Result
         return Err(anyhow!("expected binary at {bin:?} after cargo build"));
     }
     // Embed flow exec's the user's bin as a subprocess; it applies its
-    // database's pending migrations itself, at boot.
+    // database's pending migrations and puts the project's pages in its
+    // storage itself, at boot.
     //
     // Use `tokio::process::Command` because the child is long-running
     // (it's the actual impresspress server) and blocking on `wait` from a

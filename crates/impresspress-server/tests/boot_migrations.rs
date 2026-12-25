@@ -226,6 +226,7 @@ async fn boot_block(
 ) -> Boot {
     let infra = database.infra(storage_root);
     let hooks = AppHooks {
+        pages: Default::default(),
         register_blocks: Box::new(move |builder| Ok(builder.extra_block(BLOCK, block))),
         register_post_build: Box::new(|wafer, _storage| {
             wafer.add_flow_json(&format!(

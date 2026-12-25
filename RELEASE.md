@@ -19,6 +19,32 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Your own pages: the server puts them in its storage
+
+**What changes.** A native server puts the project's pages (`frontend/build/`,
+or else `public/`) in its storage itself, each time it starts and before it
+takes a request: in the folder `IMPRESSPRESS_STORAGE_ROOT` names, or in the S3
+bucket. It stores the pages that changed, and removes a page that is no longer
+in the project. `impresspress build` makes no storage folder and reads no
+`.env`. An app's own binary, started without `impresspress serve`, serves the
+same pages.
+
+The files of `[[assets.overlay]]` in `impresspress.toml` are laid over the
+pages by `impresspress serve`, also with S3.
+
+**Who has to act.**
+- Whoever deploys `data/storage` after `impresspress build`: take the pages'
+  folder along instead, or start the server once where the folder is.
+- Whoever has the storage folder in the pages' folder, or the other way round:
+  the server does not start until one of them is moved.
+- Whoever embeds the server and builds `AppHooks` field by field: add
+  `pages: Default::default()`.
+- Whoever embeds a server of their own, not `impresspress_server::run`: put
+  the pages in its storage yourself.
+
+A page that was removed from the project before this version stays in the
+storage. Delete it there, under `wafer-run/web/site/`.
+
 ### Messages, permissions: the JSON that was sent is the JSON that is read
 
 **What changes.** `metadata` of a context and of an entry

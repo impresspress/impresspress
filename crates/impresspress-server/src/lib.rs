@@ -54,6 +54,8 @@ pub struct AppHooks {
     /// Runs on the built runtime, before the listener is registered and the
     /// runtime boots.
     pub register_post_build: RegisterPostBuild,
+    /// The pages to serve. [`run`] sets their folder to the project's own.
+    pub pages: Pages,
 }
 
 impl AppHooks {
@@ -62,6 +64,7 @@ impl AppHooks {
         Self {
             register_blocks: Box::new(Ok),
             register_post_build: Box::new(|_, _| Ok(())),
+            pages: Pages::default(),
         }
     }
 }
@@ -72,6 +75,8 @@ pub const IMPRESSPRESS_LISTENER_FLOW: &str = "site-main";
 
 mod declared_keys;
 pub use declared_keys::filter_to_declared_keys;
+mod pages;
+pub use pages::{page_folder, Pages, PAGE_FOLDERS};
 
 /// Boot the native server end-to-end and serve until shutdown.
 ///
@@ -81,6 +86,9 @@ pub use declared_keys::filter_to_declared_keys;
 /// defaults are, whatever folder the process was started in. A relative
 /// `IMPRESSPRESS_ENV_FILE`, which names another env file, starts at the
 /// process's current directory.
+///
+/// The project's own pages, in `frontend/build` or else `public`, are put in
+/// the server's storage before it takes a request ([`Pages`]).
 ///
 /// `listener_flow` is the flow the HTTP listener dispatches every request to
 /// ([`IMPRESSPRESS_LISTENER_FLOW`] for impresspress itself); `hooks` add the
@@ -102,7 +110,7 @@ pub use declared_keys::filter_to_declared_keys;
 pub async fn run(
     repo_root: &Path,
     listener_flow: &str,
-    hooks: AppHooks,
+    mut hooks: AppHooks,
     port: Option<u16>,
 ) -> anyhow::Result<()> {
     // 1. Load .env file (before reading any env vars). Anchored to
@@ -155,6 +163,8 @@ pub async fn run(
     )
     .await
     .context("construct database service")?;
+
+    hooks.pages.folder = page_folder(repo_root);
 
     // 5b-7b. Seed, load, and build the runtime (shared with the tests).
     let wafer = start_native(
@@ -299,7 +309,8 @@ async fn build_and_boot(
 ///
 /// `hooks.register_blocks` runs on the builder once the platform services,
 /// config and block settings are installed, and `hooks.register_post_build`
-/// on the built runtime, with the platform storage service.
+/// on the built runtime, with the platform storage service. `hooks.pages` are
+/// put in that storage.
 ///
 /// `run()` calls this with the service it built from `infra`; the integration
 /// tests call it with a service they seeded first, so what they exercise is
@@ -443,6 +454,10 @@ pub async fn build_native_runtime(
         impresspress_native::make_storage_service(&infra.storage_type, &infra.storage_root)
             .await
             .context("construct storage service")?;
+    let on_disk = (infra.storage_type == "local").then(|| Path::new(&infra.storage_root));
+    pages::stage(&hooks.pages, storage.as_ref(), on_disk)
+        .await
+        .context("refusing to start: the project's pages cannot be put in its storage")?;
 
     // 10. Load admin-created WRAP grants through the platform database
     //     service — the same reader the Cloudflare target uses — so every

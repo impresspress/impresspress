@@ -50,9 +50,12 @@ git config core.hooksPath .githooks
 
 A repo's own static site is `frontend/build/` if it exists, else `public/`.
 Every server target puts it in the storage folder `wafer-run/web/site`, which
-the `wafer-run/web` block serves for any path no block claims: `impresspress
-build`/`serve --target native` copy it to `data/storage/wafer-run/web/site/`,
-and `--target cloudflare` uploads it to R2 under that folder.
+the `wafer-run/web` block serves for any path no block claims: a native server
+brings that folder up to date with it at every start, wherever its storage is
+(`IMPRESSPRESS_STORAGE_ROOT`, or an S3 bucket), and `--target cloudflare`
+uploads it to R2 under that folder. A page that you remove from the repo goes
+from a native server at its next start; without the folder in the repo, the
+stored pages stay.
 
 `/` itself is the router's, not the site's: it redirects to the login page
 (or the user portal when signed in) unless `WAFER_RUN_SHARED__HAS_LANDING_PAGE`
