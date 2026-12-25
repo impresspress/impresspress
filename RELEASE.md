@@ -38,6 +38,24 @@ every other page stays as it is.
   once after the upgrade and look at the log: it says so when the step is
   missing.
 
+### Cloudflare: a deploy works in one account
+
+**What changes.** `impresspress deploy --target cloudflare` works in one
+Cloudflare account from beginning to end, also when your login has several: the
+one in `CLOUDFLARE_ACCOUNT_ID` if that is set and not empty, or else
+`account_id` in `impresspress.toml`. It prints that account before it changes
+anything.
+
+`impresspress deploy --target cloudflare secret` works in the account that the
+project was built for, and prints it. If `CLOUDFLARE_ACCOUNT_ID` is another one,
+it stops: build again first.
+
+**Who has to act.** Whoever sets `account_id` in the file that
+`wrangler_overrides_path` names. If it is another account than that one, the
+build stops and names both.
+
+**What to do.** Keep the account in one place: take it out of that file.
+
 ### Messages, permissions: the JSON that was sent is the JSON that is read
 
 **What changes.** `metadata` of a context and of an entry

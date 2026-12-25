@@ -14,7 +14,7 @@ mod cloudflare_cli;
 
 use std::fs;
 
-use cloudflare_cli::{calls, fake_wrangler, run_cli, stand_ins};
+use cloudflare_cli::{calls, fake_wrangler, project, run_cli, run_in, stand_ins};
 use impresspress::cli::helpers::cloudflare::{
     first_create::{
         create_main_worker, generate_placeholder, plan_main_worker, resolve_worker_secrets,
@@ -197,6 +197,66 @@ fn a_short_exported_token_secret_stops_both_deploy_commands_before_they_run_anyt
             && commands[1].ends_with(&format!(" <- {SECRET}")),
         "{commands:?}"
     );
+}
+
+/// `deploy secret` sets the secrets in the account the project was built for,
+/// and needs none of the project's other settings.
+#[test]
+fn deploy_secret_needs_only_the_account_of_the_built_config() {
+    let programs = stand_ins();
+    let project = project("");
+    fs::write(
+        project.path().join("impresspress.toml"),
+        "[cloudflare]\nd1.binding = \"DB\"\nr2.binding = \"STORAGE\"\n",
+    )
+    .unwrap();
+    let command = ["deploy", "--target", "cloudflare", "secret"];
+    let (ok, said, commands) = run_in(project.path(), programs.path(), &command, &[]);
+    assert!(ok, "{said}");
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    let accounts = fs::read_to_string(programs.path().join("accounts")).unwrap();
+    assert!(
+        accounts.lines().all(|line| line.starts_with("acct ")),
+        "{accounts}"
+    );
+    assert!(said.contains("-> Cloudflare account acct\n"), "{said}");
+}
+
+/// `deploy secret` works in the account of the built config. An exported other
+/// account stops it before it sets anything, and it names both; the same one,
+/// and an empty value, do not.
+#[test]
+fn deploy_secret_stops_when_another_account_is_exported() {
+    let command = ["deploy", "--target", "cloudflare", "secret"];
+    for (exported, stops) in [("acct-other", true), ("acct", false), ("", false)] {
+        let exports = [("CLOUDFLARE_ACCOUNT_ID", exported)];
+        let (ok, said, commands) = run_cli(stand_ins().path(), "", &command, &exports);
+        assert_eq!(ok, !stops, "{exported:?}: {said}");
+        assert_eq!(commands.len(), if stops { 0 } else { 2 }, "{commands:?}");
+        if stops {
+            for part in ["is acct-other,", "account acct.", "impresspress build"] {
+                assert!(said.contains(part), "{part} missing from: {said}");
+            }
+        }
+    }
+}
+
+/// Wrangler overrides that name another account than the project stop a deploy
+/// before it asks either anything. The same account may stand in both places.
+#[test]
+fn overrides_for_another_account_stop_the_deploy_before_it_runs_anything() {
+    let deploy = ["deploy", "--target", "cloudflare"];
+    let other = "account_id = \"acct-other\"\n";
+    let (ok, said, commands) = run_cli(stand_ins().path(), other, &deploy, &[]);
+    assert!(!ok, "{said}");
+    assert_eq!(commands, [] as [&str; 0], "{said}");
+    for part in ["\"acct-other\"", "\"acct\"", "wrangler.overrides.toml"] {
+        assert!(said.contains(part), "{part} missing from: {said}");
+    }
+
+    let exported = [("CLOUDFLARE_ACCOUNT_ID", "acct-other")];
+    let (_, said, commands) = run_cli(stand_ins().path(), other, &deploy, &exported);
+    assert!(!commands.is_empty(), "{said}");
 }
 
 /// The placeholder names the main Worker and its account, serves the module
