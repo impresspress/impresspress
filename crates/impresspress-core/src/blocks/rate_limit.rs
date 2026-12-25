@@ -337,8 +337,8 @@ pub enum CountOutcome {
 /// the table once itself.
 #[derive(Default)]
 pub struct SharedCounters {
-    /// The map hashes a key between `take` and `set`, which [`IsolateCell`]'s
-    /// rule leaves out: a hard stop there only empties this memory, and the
+    /// The map hashes a key between `take` and `set`, which the rule in
+    /// `isolate_cell.rs` rules out: a hard stop there only empties this memory, and the
     /// table is asked again.
     refused: IsolateCell<HashMap<String, Refused>>,
     /// When this isolate last asked for old counters to be removed.

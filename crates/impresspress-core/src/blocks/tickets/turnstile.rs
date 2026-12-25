@@ -218,5 +218,22 @@ mod tests {
             "",
             "production-secret",
         ));
+        for (action, hostname) in [("", "godosomething.fun"), ("ticket_submit", "")] {
+            let incomplete = SiteverifyResponse {
+                success: true,
+                action: action.into(),
+                hostname: hostname.into(),
+                error_codes: vec![],
+            };
+            assert!(
+                !valid_siteverify_response(
+                    &incomplete,
+                    "godosomething.fun",
+                    "",
+                    "production-secret",
+                ),
+                "action {action:?}, hostname {hostname:?}"
+            );
+        }
     }
 }

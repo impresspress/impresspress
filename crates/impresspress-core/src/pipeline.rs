@@ -2220,62 +2220,72 @@ mod discovery_tests {
         const PROXY: &str = "http.header.x-forwarded-proto";
         let app = "app.example";
         let lan = "nas.lan:8090";
-        for (address, host, said, server, card) in [
+        type Case<'a> = (
+            &'a str,
+            &'a str,
+            &'a [(&'a str, &'a str)],
+            &'a str,
+            Option<&'a str>,
+        );
+        let cases: &[Case] = &[
             (
                 "https://app.example",
                 "127.0.0.1:8090",
-                None,
+                &[],
                 "https://app.example",
                 None,
             ),
             (
                 "http://nas.lan:8090",
                 lan,
-                Some((PROXY, "https")),
+                &[(PROXY, "https")],
                 "http://nas.lan:8090",
                 None,
             ),
-            ("", "localhost:8090", None, "http://localhost:8090", None),
+            ("", "localhost:8090", &[], "http://localhost:8090", None),
             // An address on loopback says nothing about anybody else.
             (
                 "http://localhost:8090",
                 app,
-                Some((SCHEME, "https")),
+                &[(SCHEME, "https")],
                 "https://app.example",
                 None,
             ),
-            (
-                "",
-                app,
-                Some((SCHEME, "https")),
-                "https://app.example",
-                None,
-            ),
+            ("", app, &[(SCHEME, "https")], "https://app.example", None),
             (
                 "",
                 "localhost",
-                Some((SCHEME, "https")),
+                &[(SCHEME, "https")],
                 "https://localhost",
                 None,
             ),
-            ("", lan, Some((SCHEME, "http")), "http://nas.lan:8090", None),
-            ("", app, Some((PROXY, "https")), "https://app.example", None),
+            ("", lan, &[(SCHEME, "http")], "http://nas.lan:8090", None),
+            ("", app, &[(PROXY, "https")], "https://app.example", None),
             (
                 "",
                 app,
-                Some((PROXY, "HTTPS, http")),
+                &[(PROXY, "HTTPS, http")],
+                "https://app.example",
+                None,
+            ),
+            // The URL the adapter was called with, whatever the visitor sends.
+            (
+                "",
+                app,
+                &[(SCHEME, "https"), (PROXY, "http")],
                 "https://app.example",
                 None,
             ),
             (
                 "",
                 app,
-                Some((PROXY, "javascript")),
+                &[(PROXY, "javascript")],
                 "/",
                 Some("http://app.example"),
             ),
-            ("", lan, None, "/", Some("http://nas.lan:8090")),
-        ] {
+            ("", lan, &[], "/", Some("http://nas.lan:8090")),
+        ];
+        for &(address, host, said, server, card) in cases {
             let mut ctx = TestContext::new()
                 .await
                 .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
@@ -2283,7 +2293,7 @@ mod discovery_tests {
             let document = async |path: &str| {
                 let mut msg = anon_msg("retrieve", path);
                 msg.set_meta("http.header.host", host);
-                if let Some((key, scheme)) = said {
+                for &(key, scheme) in said {
                     msg.set_meta(key, scheme);
                 }
                 let out = handle_request(
