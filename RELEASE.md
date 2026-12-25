@@ -42,21 +42,26 @@ As in a Cloudflare deploy, links among the pages are passed over. Hidden files
 - Whoever deploys `data/storage` after `impresspress build`, or a binary on its
   own: take the pages' folder along, next to where the server starts. Without
   one of the two folders, a server serves the pages that are in its storage, as
-  before.
+  before. With copies of an earlier build there, these are also the pages that
+  the project no longer has.
 - Whoever put files into `wafer-run/web/site/` in the storage by hand, and has a
-  pages' folder too: move them to that folder, which is now the whole site.
-- Whoever ran an earlier build: delete `wafer-run/web/site/` in the storage
-  folder. The copies there are no longer used.
-- Whoever has links among the pages: put the files themselves there.
+  pages' folder too: move them to that folder, which is now the whole site. If
+  your build makes that folder anew, put them where the build takes them from.
+- Whoever ran an earlier build and has a pages' folder where the server starts:
+  you can then delete `wafer-run/web/site/` in the storage folder, whose copies
+  are no longer used. Do not delete it on a server without a pages' folder:
+  there it is the site.
+- Whoever has pages that are links: put the files themselves there.
 - Whoever has a file of the server's own in the pages' folder: the storage
   folder, the database, the model cache, the file that `IMPRESSPRESS_ENV_FILE`
   names, wafer's lock file, a file with AWS credentials, or the one that
   `PGPASSFILE` names. The server does not start, and makes nothing there. It
   does not know the key files of a PostgreSQL connection (`sslkey`): keep them
-  out of there yourself. Move the file itself out of the folder, or
-  delete it, and then change the setting. With only the setting changed, the
-  file that stays there is a page like any other. A database can have files
-  beside it whose names begin with its own: `-wal`, `-shm`, `.migrate.lock`.
+  out of there yourself. Move the file itself out of the folder, and
+  then change the setting. With only the setting changed, the file that stays
+  there is a page like any other. Move a database together with the files beside
+  it whose names begin with its own (`-wal`, `-shm`): they can hold its latest
+  changes.
 - Whoever has the project's own folder as the pages' folder, through a link:
   give the pages a folder of their own.
 - Whoever runs the server as a user that may not read the pages' folder: the

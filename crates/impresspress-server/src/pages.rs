@@ -120,7 +120,8 @@ impl Pages {
                 {
                     bail!(
                         "{} is in {}, whose files anybody can read as pages: move it out of \
-                         there, and change the setting that names it",
+                         there, a database with the files beside it whose names begin with its \
+                         own, and change the setting that names it",
                         private.display(),
                         source.display()
                     );
@@ -272,7 +273,11 @@ fn find(source: &Path, page: &str) -> std::io::Result<Option<(PathBuf, Metadata)
 fn is_absent(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
-        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename
+        ErrorKind::NotFound
+            | ErrorKind::NotADirectory
+            // A name that no file can have: too long, or with a NUL in it.
+            | ErrorKind::InvalidFilename
+            | ErrorKind::InvalidInput
     )
 }
 
@@ -738,6 +743,8 @@ mod tests {
             site.write(&format!("public/{file}"), file);
         }
         site.write("public/guide/index.html", "guide");
+        // One name on Unix, and a path on Windows.
+        site.write("public/guide\\index.html", "guide");
         let server = site.start(&[]).unwrap();
         let absolute = site.around.path().join("secret.txt");
         for refused in [
@@ -785,6 +792,74 @@ mod tests {
             keys(&server, SITE_STORAGE_FOLDER, ListOptions::default()).await,
             ["index.html"]
         );
+    }
+
+    /// A page has the type of its name and the time of its file, read alone and
+    /// in a list.
+    #[tokio::test]
+    async fn a_page_has_the_type_and_the_time_of_its_file() {
+        let site = Site::new().await;
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        for (file, content_type) in [("index.html", "text/html"), ("site.css", "text/css")] {
+            site.write("public/page", "text");
+            let path = site.around.path().join("public").join(file);
+            fs::rename(site.around.path().join("public/page"), &path).unwrap();
+            let opened = fs::File::options().write(true).open(&path).unwrap();
+            opened.set_modified(time).unwrap();
+            let server = site.start(&[]).unwrap();
+            let alone = server.get(SITE_STORAGE_FOLDER, file).await.unwrap().1;
+            let all = ListOptions::default();
+            let list = server.list(SITE_STORAGE_FOLDER, &all).await.unwrap();
+            let listed = list.objects.into_iter().find(|info| info.key == file);
+            for info in [alone, listed.unwrap()] {
+                assert!(info.content_type.starts_with(content_type), "{info:?}");
+                assert_eq!(std::time::SystemTime::from(info.last_modified), time);
+            }
+        }
+    }
+
+    /// A page is read into memory whole, so one over the limit is refused.
+    #[tokio::test]
+    async fn a_page_over_the_limit_is_refused() {
+        let site = Site::new().await;
+        site.write("public/big.bin", "");
+        let big = site.around.path().join("public/big.bin");
+        let big = fs::File::options().write(true).open(big).unwrap();
+        big.set_len(DEFAULT_MAX_OBJECT_BYTES + 1).unwrap();
+        let server = site.start(&[]).unwrap();
+        let error = server.get(SITE_STORAGE_FOLDER, "big.bin").await.err();
+        assert!(
+            matches!(error, Some(StorageError::TooLarge(_))),
+            "{error:?}"
+        );
+    }
+
+    /// An address that no file can have is a missing page, not an error.
+    #[tokio::test]
+    async fn an_address_that_no_file_can_have_is_a_missing_page() {
+        let site = Site::new().await;
+        site.write("public/index.html", "home");
+        let server = site.start(&[]).unwrap();
+        for key in ["a".repeat(300), "a\0b".to_owned()] {
+            assert_eq!(page(&server, &key).await, None, "{key:?}");
+        }
+    }
+
+    /// The site is a folder of the storage also when the storage has none.
+    #[tokio::test]
+    async fn the_folders_have_the_sites_once() {
+        let site = Site::new().await;
+        site.write("public/index.html", "home");
+        let server = site.start(&[]).unwrap();
+        for stored in [true, false] {
+            let first = SITE_STORAGE_FOLDER.split('/').next().unwrap();
+            if !stored {
+                site.storage.delete_folder(first).await.unwrap();
+            }
+            let folders = server.list_folders().await.unwrap();
+            let names: Vec<_> = folders.iter().map(|folder| folder.name.as_str()).collect();
+            assert_eq!(names, [first], "stored: {stored}");
+        }
     }
 
     #[tokio::test]
@@ -968,7 +1043,18 @@ mod tests {
             assert!(error.contains("the page could not be read"), "{error}");
         };
         for key in ["closed/a.html", "index.html"] {
+            let logged = impresspress_core::test_support::CapturedEvents::install();
             captured(server.get(SITE_STORAGE_FOLDER, key).await.err().unwrap());
+            let file = site.around.path().join("public").join(key);
+            assert!(
+                logged.events().iter().any(|event| {
+                    event.level == tracing::Level::ERROR
+                        && event.fields["path"] == file.display().to_string()
+                        && event.fields["error"].contains("denied")
+                }),
+                "{key}: {:?}",
+                logged.events()
+            );
         }
         let all = ListOptions::default();
         captured(server.list(SITE_STORAGE_FOLDER, &all).await.err().unwrap());
