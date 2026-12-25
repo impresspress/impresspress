@@ -6,8 +6,8 @@
 //! framework auth block reads these rows on every token mint, role check and
 //! API-key authentication, and admin's IAM surface manages them.
 //!
-//! Runtime flavour only (spec 2.1.2): nothing reads these rows before WRAP.
-//! Two writers:
+//! Runtime flavour (spec 2.1.2), but for one question a start asks before WRAP:
+//! [`admin_exists_via_service`]. Two writers:
 //!
 //! - [`create_op`]: the grant an account is created with, in the same atomic
 //!   batch as the account row (`repo::users::insert_with_ops`) — `user` for
@@ -21,14 +21,17 @@
 //! `users.role` column and a row here meant "granted beyond it"; 016 copied
 //! every inline role into a row and dropped the column.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use serde_json::{json, Value};
 use wafer_block::{
     db::{Filter, FilterOp, ListOptions},
     wire::database::BatchWrite,
 };
-use wafer_core::clients::database::{self as db, RecordData};
+use wafer_core::{
+    clients::database::{self as db, RecordData},
+    interfaces::database::service::{DatabaseError, DatabaseService},
+};
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
 use crate::{
@@ -282,22 +285,40 @@ pub async fn count_all(ctx: &dyn Context) -> Result<i64, WaferError> {
 /// This is the one question that decides whether a first administrator can
 /// still be set up, and everything that depends on the answer asks it here:
 /// `auth::bootstrap::run` on `Init`, the redemption of a bootstrap token
-/// (`auth_ui::api::bootstrap`), and the rule that says when a stored
-/// bootstrap token may be cleared (`admin::ops`). Ordinary accounts do not
-/// answer it.
+/// (`auth_ui::api::bootstrap`), and, through [`admin_exists_via_service`], the
+/// start that removes what earlier versions stored for the first one. Ordinary
+/// accounts do not answer it.
 pub async fn admin_exists(ctx: &dyn Context) -> Result<bool, WaferError> {
-    let page = db::list(
-        ctx,
-        TABLE,
-        &ListOptions {
-            filters: vec![eq("role", "admin")],
-            limit: Some(1),
-            skip_count: true,
-            ..Default::default()
-        },
-    )
-    .await?;
+    let page = db::list(ctx, TABLE, &one_admin_grant()).await?;
     Ok(!page.records.is_empty())
+}
+
+/// [`admin_exists`] over the platform database itself, for a start that asks
+/// before there is a runtime.
+pub async fn admin_exists_via_service(
+    db: &Arc<dyn DatabaseService>,
+) -> Result<bool, DatabaseError> {
+    let page = db.list(TABLE, &one_admin_grant()).await?;
+    Ok(!page.records.is_empty())
+}
+
+/// Give a database the grant that [`admin_exists_via_service`] finds.
+#[cfg(test)]
+pub(crate) async fn grant_admin_via_service(db: &Arc<dyn DatabaseService>) {
+    let grant = HashMap::from([
+        ("user_id".to_string(), serde_json::json!("admin_1")),
+        ("role".to_string(), serde_json::json!("admin")),
+    ]);
+    db.create(TABLE, grant).await.expect("store the grant");
+}
+
+fn one_admin_grant() -> ListOptions {
+    ListOptions {
+        filters: vec![eq("role", "admin")],
+        limit: Some(1),
+        skip_count: true,
+        ..Default::default()
+    }
 }
 
 /// EVERY grant of `role`, for a rename to carry along or a delete to revoke.

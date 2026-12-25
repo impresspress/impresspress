@@ -479,7 +479,7 @@ fn variable_cell(
             @if !warning.is_empty() {
                 span .var-warning-note { "Warning: " (warning) }
             }
-            @if !editable(key) {
+            @if crate::config_vars::check_variable_key(key).is_err() {
                 span .var-warning-note {
                     "Not a valid variable key, so no block reads it and it cannot be edited. \
                      Delete it, and add the setting again under a valid key."
@@ -489,13 +489,16 @@ fn variable_cell(
     }
 }
 
-/// Whether a stored row's key may be edited: whether it passes the key rule
-/// ([`crate::config_vars::check_variable_key`]) every writer applies. A row
-/// stored under a malformed key before that rule existed is listed, with
-/// [`variable_cell`]'s note saying why, and deletable, but offers no Edit
-/// control — `ops::update_variable` would refuse the save.
+/// Whether a key may be edited: whether every writer accepts it. Two kinds are
+/// listed and deletable, but offer no Edit control, because
+/// `ops::update_variable` would refuse the save: a row stored under a
+/// malformed key before the key rule existed
+/// ([`crate::config_vars::check_variable_key`]; [`variable_cell`]'s note says
+/// so), and a secret for the first administrator, which is never stored
+/// ([`crate::config_vars::is_first_admin_secret`]; its description says so).
 fn editable(key: &str) -> bool {
     crate::config_vars::check_variable_key(key).is_ok()
+        && !crate::config_vars::is_first_admin_secret(key)
 }
 
 /// What the per-block tables need from a stored row: the columns they render
@@ -815,10 +818,12 @@ fn pin_badge(pin: variables::Pin) -> Markup {
 ///
 /// Mirrors `ops::delete_variable`'s refusals exactly, so the page never
 /// renders a button that could only produce an error: the JWT signing secret
-/// is never deletable, and a shared var is deletable only once it is no longer
-/// declared (nothing re-seeds a stale row).
+/// is never deletable, and a shared var is deletable only when nothing seeds it
+/// again: once it is no longer declared, or as a secret for the first
+/// administrator.
 fn key_is_deletable(key: &str, declared_shared: &std::collections::HashSet<String>) -> bool {
-    key != crate::blocks::auth::JWT_SECRET_KEY && !declared_shared.contains(key)
+    key != crate::blocks::auth::JWT_SECRET_KEY
+        && (!declared_shared.contains(key) || crate::config_vars::is_first_admin_secret(key))
 }
 
 /// The shared keys this build declares, for [`key_is_deletable`]. Built once
@@ -1665,7 +1670,7 @@ mod tests {
     async fn a_required_sensitive_variable_can_be_edited_through_the_modal() {
         for key in [
             crate::blocks::auth::JWT_SECRET_KEY,
-            crate::blocks::auth::config::BOOTSTRAP_ADMIN_PASSWORD_KEY,
+            crate::blocks::auth_ui::OAUTH_GITHUB_CLIENT_SECRET_KEY,
         ] {
             let ctx = TestContext::with_admin()
                 .await
@@ -2110,6 +2115,25 @@ mod tests {
             valid.contains(r#"hx-get="/b/admin/variables/WAFER_RUN_SHARED__LEGACY_THING/edit""#)
         );
         assert!(!valid.contains("Not a valid variable key"), "{valid}");
+    }
+
+    /// A secret for the first administrator is never stored: its row offers no
+    /// Edit control, and a delete when an earlier version stored one.
+    #[test]
+    fn a_secret_for_the_first_administrator_is_deletable_but_not_editable() {
+        use crate::blocks::auth::config::{
+            BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY,
+        };
+
+        let declared = declared_shared_keys();
+        for (key, stored) in [
+            (BOOTSTRAP_ADMIN_EMAIL_KEY, true),
+            (BOOTSTRAP_ADMIN_PASSWORD_KEY, false),
+            (BOOTSTRAP_ADMIN_TOKEN_KEY, false),
+        ] {
+            assert_eq!(editable(key), stored, "{key}");
+            assert_eq!(key_is_deletable(key, &declared), !stored, "{key}");
+        }
     }
 
     /// The edit modal's form PUTs to the key percent-encoded.
@@ -2891,6 +2915,13 @@ mod tests {
             !key_can_be_seeded_from_env(key),
             "the fixture's key must be one no env batch can carry, or this proves nothing"
         );
+        // Declared, and never stored from the environment either.
+        for secret in crate::config_vars::shared_config_vars()
+            .into_iter()
+            .filter(|var| crate::config_vars::is_first_admin_secret(&var.key))
+        {
+            assert!(!key_can_be_seeded_from_env(&secret.key), "{}", secret.key);
+        }
         let mut ctx = TestContext::with_admin()
             .await
             .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
@@ -3091,7 +3122,8 @@ mod unset_variable_tests {
             declared > crate::config_vars::shared_config_vars().len(),
             "blocks' own declarations too: {declared}"
         );
-        assert_eq!(urls.len(), declared + 1, "one control per variable");
+        // The two secrets for the first administrator have none.
+        assert_eq!(urls.len(), declared + 1 - 2, "one control per variable");
 
         let mut refused = Vec::new();
         for url in urls {

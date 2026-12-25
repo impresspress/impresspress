@@ -36,7 +36,7 @@ test.describe('admin variables', () => {
     // rule must reach the same verdict as the server's on both sides of it.
     const valid = [
       'WAFER_RUN_SHARED__APP_NAME',
-      'WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD',
+      'WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL',
       'WAFER_RUN__AUTH__JWT_SECRET',
       'IMPRESSPRESS__EMAIL__MAILGUN_API_KEY',
       'MY_ORG__MY_BLOCK__SETTING_2',

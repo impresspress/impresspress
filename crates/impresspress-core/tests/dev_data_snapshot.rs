@@ -708,10 +708,7 @@ async fn import_refuses_a_schema_version_this_build_does_not_read() {
 /// import would make every such bundle unusable.
 #[tokio::test]
 async fn import_raises_a_sensitive_flag_the_bundle_understated() {
-    // A declared `InputType::Password` var, spelled with neither `_SECRET` nor
-    // `_KEY` — so only its declaration knows it holds a credential, and only
-    // the stored `sensitive` flag can carry that to the read path.
-    let key = "WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD";
+    let key = "IMPRESSPRESS__PRODUCTS__STRIPE_SECRET_KEY";
     let ctx = TestContext::with_products().await.fixture();
     let mut tables = std::collections::BTreeMap::new();
     tables.insert(
@@ -749,6 +746,32 @@ async fn import_raises_a_sensitive_flag_the_bundle_understated() {
         "import is the one write that bypasses `NewVariable::into_row`, so it has to \
          apply the same rule itself: {row:?}"
     );
+}
+
+/// A bundle with a secret for the first administrator, which is never stored,
+/// imports nothing.
+#[tokio::test]
+async fn import_refuses_a_secret_for_the_first_administrator() {
+    let ctx = TestContext::with_products().await.fixture();
+    for name in ["PASSWORD", "TOKEN"] {
+        let key = format!("WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_{name}");
+        let row = json!({ "id": "var_1", "key": key, "value": "hunter2", "sensitive": true });
+        let snap = DataSnapshot {
+            schema_version: data_snapshot::SCHEMA_VERSION,
+            tables: [(
+                variables::TABLE.to_string(),
+                vec![json_map(row).into_iter().collect()],
+            )]
+            .into(),
+        };
+
+        let refused = data_snapshot::import(&as_dev(&ctx), &snap)
+            .await
+            .expect_err("not stored");
+        assert!(refused.message.contains(&key), "{}", refused.message);
+        assert!(!refused.message.contains("hunter2"), "{}", refused.message);
+        assert_eq!(variables::get_by_key(&ctx, &key).await.unwrap(), None);
+    }
 }
 
 /// An imported row must not arrive claiming to be an admin edit of THIS

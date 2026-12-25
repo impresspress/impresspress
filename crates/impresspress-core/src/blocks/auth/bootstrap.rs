@@ -20,8 +20,8 @@
 //!    account and says which keys to set. A site that has accounts starts,
 //!    and logs the same text as an error. Such a token gets here from the
 //!    environment, a native process's own or what a Worker forwards, or from
-//!    a row an earlier version stored: the settings API and the boot seeders
-//!    write none ([`crate::config_vars::ConfigValueRule`]).
+//!    a row an earlier version stored: nothing stores one now
+//!    ([`crate::config_vars::is_first_admin_secret`]).
 //! 4. Nothing set, or a password without an email — do nothing, and log how
 //!    to get an administrator, with a token.
 //!
@@ -46,7 +46,10 @@
 //!   accepts ([`AuthConfig::can_bootstrap_an_admin`]). That is how a
 //!   credential configured after the first deploy still bootstraps. A key
 //!   counts wherever `CONFIG_GET` finds it:
-//!   - a row in the variables table (the settings API writes one);
+//!   - the map native fills from its environment, and the browser from the app
+//!     it ships ([`crate::config_vars::is_first_admin_secret`]);
+//!   - a row of the variables table: the email's, or a secret's that an earlier
+//!     version or a hand put there;
 //!   - on Cloudflare, a consumer's forwarded `request_config`
 //!     (`builder::request_path::add_request_config`), which lands on the
 //!     request's boot map: the Worker captures no bootstrap key of its own,
@@ -57,10 +60,9 @@
 //!   a cold schema cache) for as long as the credential stays configured.
 //!   While the site has no administrator it costs, on top of that, the token
 //!   row's `INSERT … ON CONFLICT DO NOTHING`, or the lookup of an address
-//!   that somebody else has. So clear a spent credential where it lives:
-//!   through the settings API for a stored row (which clears the password,
-//!   and the token once there is an administrator), with
-//!   `wrangler secret delete` on the consumer for a forwarded one.
+//!   that somebody else has. The next deploy takes a stored secret out
+//!   ([`crate::builder::DeployBootHooks`]); remove a
+//!   forwarded one with `wrangler secret delete` on the consumer.
 //!
 //! An email alone is not such a credential, and neither is a token that is
 //! too short. While the site has no administrator each is a misconfiguration
