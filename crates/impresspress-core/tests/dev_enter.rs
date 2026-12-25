@@ -299,3 +299,38 @@ async fn without_a_password_the_login_page_still_leads_to_the_place_asked_for() 
         "{html}"
     );
 }
+
+/// Whoever opens a page of a sandbox of pages after the session has ended is
+/// signed in again on the way, and asked for no password. An API caller is
+/// told so, and a sandbox that offers everything has the login page.
+#[tokio::test]
+async fn without_a_session_the_pages_of_a_pages_sandbox_lead_through_the_entry_page() {
+    let open = |path: &str| {
+        let mut msg = anon_msg("retrieve", path);
+        msg.set_meta("http.header.accept", "text/html");
+        msg
+    };
+    let pages = sandbox_offering(Offer::Pages).await;
+    let everything = sandbox().await;
+    for (path, entry_page, login_page) in [
+        (
+            "/b/dev",
+            "/b/dev/enter",
+            "/b/auth/login?redirect=%2Fb%2Fdev",
+        ),
+        (
+            "/b/dev/messages",
+            "/b/dev/enter?to=messages",
+            "/b/auth/login?redirect=%2Fb%2Fdev%2Fmessages",
+        ),
+    ] {
+        for (ctx, target) in [(&pages, entry_page), (&everything, login_page)] {
+            let location = output_http_header(ctx.request(open(path)).await, "Location").await;
+            assert_eq!(location.as_deref(), Some(target), "{path}");
+        }
+    }
+    let refused = pages
+        .request(anon_msg("retrieve", "/b/dev/api/files"))
+        .await;
+    assert_eq!(output_http_status(refused).await, 401);
+}

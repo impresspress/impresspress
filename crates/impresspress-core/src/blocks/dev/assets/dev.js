@@ -40,9 +40,30 @@ var abort = new AbortController();
 // cannot answer, and the human would see no reason why.
 function check(response) {
   if (response.status === 401 || response.status === 403) {
-    abort.abort();
+    sessionGone(response.status);
+  } else if (signedOut) {
+    signedOut.hidden = true;
   }
   return response;
+}
+
+// What a sandbox of pages says about it, with the way back (`page.rs`): nobody
+// there was told a password. The way opens another tab, because the text in
+// the editor is only in this one. A session begun there is this page's too, so
+// Save works again; the tools come back with a reload.
+var signedOut = document.getElementById('dev-signed-out');
+
+function sessionGone(status) {
+  if (signedOut && status === 401) {
+    signedOut.hidden = false;
+  }
+  abort.abort();
+}
+
+// Tell the human how what they just clicked was answered. Without a session
+// that is the same for every click, and the notice has the words.
+function tell(words) {
+  window.alert(signedOut && !signedOut.hidden ? signedOut.textContent : words);
 }
 
 var api = {
@@ -669,8 +690,9 @@ function withSessionCheck(execute) {
   return async function (args) {
     var result = await execute(args);
     var first = result && result.isError && result.content && result.content[0];
-    if (first && typeof first.text === 'string' && SESSION_GONE.test(first.text)) {
-      abort.abort();
+    var gone = first && typeof first.text === 'string' && SESSION_GONE.exec(first.text);
+    if (gone) {
+      sessionGone(Number(gone[1]));
     }
     return result;
   };
@@ -1141,8 +1163,13 @@ abort.signal.addEventListener('abort', function () {
   // of them would now be refused.
   pageTools = [];
   renderConsole();
-  webmcpStatus.textContent = 'The session expired and the workspace tools were removed. Sign in again.';
-  log('session expired — workspace tools removed; sign in again');
+  webmcpStatus.textContent =
+    'The session expired and the workspace tools were removed. ' +
+    (signedOut ? 'Open /b/dev/enter: the tools are there again.' : 'Sign in again.');
+  log(
+    'session expired — workspace tools removed; ' +
+      (signedOut ? 'open /b/dev/enter for a new one' : 'sign in again')
+  );
 });
 
 // ---- files and the editor -------------------------------------------------
@@ -1228,7 +1255,7 @@ async function damagedFile(entry, response) {
   if (!body || body.error !== 'DataLoss') {
     throw new Error(said);
   }
-  window.alert(said);
+  tell(said);
   return { path: entry.path, sha256: entry.sha256, encoding: 'utf8', content: '' };
 }
 
@@ -1311,11 +1338,11 @@ var writeOpenFile = withProgress(async function () {
   if (!response.ok) {
     var body = await refusalBody(response);
     if (isFileConflict(body)) {
-      window.alert('Changed elsewhere (now ' + body.current_sha256 + '). Reopen the file.');
+      tell('Changed elsewhere (now ' + body.current_sha256 + '). Reopen the file.');
     } else {
       // Not a hash conflict — show the server's own explanation rather
       // than a `current_sha256` this body never carries.
-      window.alert(refusalMessage(body, 'Save refused (' + response.status + ').'));
+      tell(refusalMessage(body, 'Save refused (' + response.status + ').'));
     }
     return;
   }
@@ -1359,9 +1386,9 @@ var deleteOpenFile = withProgress(async function () {
   if (!response.ok) {
     var body = await refusalBody(response);
     if (isFileConflict(body)) {
-      window.alert('Changed elsewhere since it was opened. Reopen ' + path + ' before deleting.');
+      tell('Changed elsewhere since it was opened. Reopen ' + path + ' before deleting.');
     } else {
-      window.alert(
+      tell(
         refusalMessage(body, 'Delete of ' + path + ' was refused (' + response.status + ').')
       );
     }
@@ -1412,9 +1439,9 @@ var createFile = withProgress(async function (path) {
   if (!response.ok) {
     var body = await refusalBody(response);
     if (isFileConflict(body)) {
-      window.alert(path + ' already exists. Open it from the file list instead.');
+      tell(path + ' already exists. Open it from the file list instead.');
     } else {
-      window.alert(
+      tell(
         refusalMessage(body, path + ' was refused (' + response.status + ').')
       );
     }

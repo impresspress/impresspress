@@ -135,7 +135,9 @@ own.
 - **Its workspace is a plain page** for whoever has the site made, with the way
   back to the site: how it works, the Tool console, the files with their editor,
   the site as it is now, the download, and a log. It is no page of the
-  administration and shows no password.
+  administration and shows no password. After its session has ended, opening the
+  workspace or the messages again signs in again through `/b/dev/enter`. A page
+  that was open says so, and keeps what was typed in the editor.
 - **It has a page with the site's messages**, `/b/dev/messages`: the newest 100
   that were sent with the contact form in this browser. An agent reads the same
   list with `site_read_messages`.

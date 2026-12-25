@@ -81,6 +81,7 @@ pub async fn request_to_message(
     let mut header_pairs: Vec<(String, String)> = Vec::new();
     let mut saw_host = false;
     let mut saw_fetch_site = false;
+    let mut saw_fetch_dest = false;
     let headers: Headers = request.headers();
     let iter =
         js_sys::try_iter(&headers)?.ok_or_else(|| JsValue::from_str("headers not iterable"))?;
@@ -93,6 +94,7 @@ pub async fn request_to_message(
         let lower = key.to_ascii_lowercase();
         saw_host |= lower == "host";
         saw_fetch_site |= lower == "sec-fetch-site";
+        saw_fetch_dest |= lower == "sec-fetch-dest";
         header_pairs.push((key, val));
     }
 
@@ -165,6 +167,15 @@ pub async fn request_to_message(
                 )
                 .to_string(),
             ));
+        }
+        // What the answer is for: a page of its own, one in a frame, a picture.
+        // The request says it itself, in the words of the header.
+        if !saw_fetch_dest {
+            let dest = js_sys::Reflect::get(request, &"destination".into())?
+                .as_string()
+                .filter(|dest| !dest.is_empty())
+                .unwrap_or_else(|| "empty".to_string());
+            header_pairs.push(("sec-fetch-dest".to_string(), dest));
         }
     }
 
@@ -709,6 +720,8 @@ mod worker_tests {
             let msg = message(&format!("{origin}/about.html")).await;
             assert_eq!(msg.header("host"), host);
             assert_eq!(msg.header("sec-fetch-site"), "same-origin");
+            // What `fetch` asks for goes to a script.
+            assert_eq!(msg.header("sec-fetch-dest"), "empty");
         }
         // Outside a worker nobody knows.
         assert_eq!(message("https://bakery.example/").await.header("host"), "");

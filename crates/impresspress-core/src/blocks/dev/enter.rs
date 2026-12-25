@@ -32,7 +32,8 @@
 //!
 //! To the workspace, or to one of the two places the bar over a site of pages
 //! has a link to ([`Place`]). `?to=` names the place and is no address, so
-//! nobody can send a visitor anywhere else with it.
+//! nobody can send a visitor anywhere else with it. Whoever opens one of these
+//! without a session comes here first ([`page_for`]).
 //!
 //! # When it does not work
 //!
@@ -58,7 +59,9 @@ use maud::{html, Markup, PreEscaped};
 use wafer_core::clients::config;
 use wafer_run::{context::Context, Message, OutputStream, WaferError};
 
-use super::{messages, no_store, no_store_db_error_internal, page, Offer, ROUTE_PREFIX};
+use super::{
+    messages, no_store, no_store_db_error_internal, page, Offer, ENTER_PATH, ROUTE_PREFIX,
+};
 use crate::{
     blocks::auth::config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
     ui::{
@@ -120,6 +123,24 @@ impl Place {
     fn login_page(self) -> String {
         let address = self.address().replace('#', "%23");
         format!("/b/auth/login?redirect={address}")
+    }
+}
+
+/// The entry page for whoever opens `path` without a session, in a sandbox that
+/// offers `offer`.
+///
+/// A session ends after a while, and the page that is open is opened again. In
+/// a sandbox of pages nobody was told a password, so the login page is no way
+/// back: this one signs in again. Where everything is offered the workspace
+/// says which password it is, and the login page is what it was.
+pub fn page_for(path: &str, offer: Offer) -> Option<String> {
+    if !offer.frames_site() {
+        return None;
+    }
+    match path {
+        ROUTE_PREFIX => Some(ENTER_PATH.to_string()),
+        messages::PATH => Some(format!("{ENTER_PATH}?to=messages")),
+        _ => None,
     }
 }
 

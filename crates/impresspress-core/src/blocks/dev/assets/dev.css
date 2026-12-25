@@ -228,6 +228,27 @@
 	padding: 0 0 var(--space-6);
 }
 
+/* Over whatever part of the page is on the screen. */
+.dev-signed-out {
+	position: sticky;
+	top: 0;
+	z-index: 1;
+	margin-bottom: var(--space-4);
+	padding: var(--space-4);
+	border: 1px solid var(--border-color);
+	border-radius: var(--radius-md);
+	background: var(--surface-1);
+	box-shadow: var(--shadow-md);
+}
+
+.dev-signed-out[hidden] {
+	display: none;
+}
+
+.dev-signed-out a {
+	color: var(--primary-button);
+}
+
 /* ---- the messages ------------------------------------------------------- */
 
 .dev-messages p:empty {

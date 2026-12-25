@@ -390,6 +390,13 @@ pub(super) const DOWNLOAD_PANE_ID: &str = "dev-download";
 /// that is not here would hold.
 fn pages_body(seed: Option<&SeedInfo>) -> Markup {
     html! {
+        // Shown by `dev.js` when the session has ended.
+        div #dev-signed-out .dev-signed-out role="alert" hidden {
+            "You were signed out because this page was open for a while. What you typed is still \
+             here. "
+            a href=(super::ENTER_PATH) target="_blank" { "Open the workspace in a new tab" }
+            ", then come back to this one and press Save. After that, reload this page."
+        }
         div .dev-workspace {
             (Card::titled("How this works", html! {
                 p {
@@ -405,7 +412,14 @@ fn pages_body(seed: Option<&SeedInfo>) -> Markup {
                     }
                     li {
                         strong { "With an agent: " }
-                        "let it open this page in its browser, and tell it what the site is for."
+                        "the site is in this browser only, so the agent has to work in this same \
+                         browser. Let it open " code { (super::ENTER_PATH) } " on this site, and \
+                         tell it what the site is for."
+                    }
+                    li {
+                        strong { "What visitors wrote " }
+                        "with the contact form is under "
+                        a href=(super::messages::PATH) { "Messages" } "."
                     }
                     li {
                         strong { "For the agent: " }
@@ -679,12 +693,20 @@ mod tests {
                 );
             }
         }
+        // The notice of a sandbox of pages stands over the panes.
+        for offer in Offer::ALL {
+            assert_eq!(
+                body_of(offer).contains(r#"id="dev-signed-out""#),
+                offer == Offer::Pages
+            );
+        }
         // And there is no other id it looks up.
         let known: std::collections::BTreeSet<&str> = everywhere
             .iter()
             .chain(&everything)
             .chain(&pages)
             .flat_map(|(_, ids)| ids.iter().copied())
+            .chain(["dev-signed-out"])
             .collect();
         let looked_up = regex::Regex::new(r"document\.getElementById\('([^']+)'\)").unwrap();
         let js = assets::dev_js(Offer::Everything);

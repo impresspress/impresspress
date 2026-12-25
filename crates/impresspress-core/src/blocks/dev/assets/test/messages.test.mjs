@@ -74,7 +74,8 @@ async function page(answer) {
   vm.runInContext(source, world);
   await new Promise(setImmediate);
   assert.deepEqual(Object.getOwnPropertyNames(world), names, 'nothing is left on the window');
-  return { said: elements['dev-messages-status'].textContent, list: elements['dev-messages'], asked };
+  const status = elements['dev-messages-status'];
+  return { said: status.textContent, status, list: elements['dev-messages'], asked };
 }
 
 test('a message shows who wrote it, when, and what', async () => {
@@ -134,11 +135,19 @@ test('with more than a hundred it says how many there are', async () => {
   assert.equal((await page(() => listed(newest))).said, '');
 });
 
+test('when the session has ended there is a way back that needs no password', async () => {
+  const { status, list } = await page(() => ({ ok: false, status: 401, json: async () => ({}) }));
+  assert.match(status.children[0], /^You were signed out/);
+  const [again] = status.find('a');
+  assert.equal(again.href, '/b/dev/enter?to=messages');
+  assert.deepEqual(list.children, []);
+});
+
 test('a list that cannot be read is said to be that, however it fails', async () => {
   for (const answer of [
     // The form's block is switched off.
     () => ({ ok: false, status: 404, json: async () => ({ error: 'NotFound' }) }),
-    () => ({ ok: false, status: 401, json: async () => ({}) }),
+    () => ({ ok: false, status: 500, json: async () => ({}) }),
     () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('not JSON'); } }),
     () => ({ ok: true, status: 200, json: async () => ({}) }),
     () => { throw new TypeError('Failed to fetch'); },

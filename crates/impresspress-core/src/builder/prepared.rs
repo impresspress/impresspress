@@ -383,6 +383,7 @@ impl ImpresspressBuilder {
                 // policy for them is `declared_access`'s own fail-closed
                 // default.
                 refine_undeclared: false,
+                sign_in_page: None,
             })
             .chain(self.extra_routes.iter().map(|route| PreparedRoute {
                 prefix: route.prefix.clone(),
@@ -390,6 +391,7 @@ impl ImpresspressBuilder {
                 block: route.block_name.clone(),
                 dispatch_to: route.block_name.clone(),
                 refine_undeclared: route.refines_undeclared(),
+                sign_in_page: route.sign_in_page().map(str::to_string),
             }))
             .collect()
     }
@@ -481,7 +483,7 @@ impl ImpresspressBuilder {
         self.extra_routes = plan.structure.routes[plan.structure.built_in_route_count..]
             .iter()
             .map(|route| {
-                if route.refine_undeclared {
+                let restored = if route.refine_undeclared {
                     ExtraRoute::refined(
                         route.prefix.clone(),
                         route.block.clone(),
@@ -493,6 +495,10 @@ impl ImpresspressBuilder {
                         route.block.clone(),
                         route.access.into(),
                     )
+                };
+                match &route.sign_in_page {
+                    Some(page) => restored.signing_in_at(page.clone()),
+                    None => restored,
                 }
             })
             .collect();
@@ -1098,6 +1104,25 @@ pub(super) mod tests {
             panic!("route drift should fail plan import");
         };
         assert!(matches!(error, PreparedPlanError::StructureMismatch(_)));
+    }
+
+    #[test]
+    fn a_plan_keeps_the_page_a_route_signs_in_at() {
+        let route = || ExtraRoute::new("/app/", "example/app", RouteAccess::Admin);
+        let source =
+            || ImpresspressBuilder::new().add_extra_route(route().signing_in_at("/app/enter"));
+        let lock = WaferLockIdentity::from_digest(2, hash('a')).unwrap();
+        let plan = plan(source(), &lock);
+
+        let exported = plan.structure.routes.last().expect("the route");
+        assert_eq!(exported.sign_in_page.as_deref(), Some("/app/enter"));
+        assert!(apply(source(), &plan, &lock).is_ok());
+        assert!(apply(
+            ImpresspressBuilder::new().add_extra_route(route()),
+            &plan,
+            &lock
+        )
+        .is_err());
     }
 
     #[test]

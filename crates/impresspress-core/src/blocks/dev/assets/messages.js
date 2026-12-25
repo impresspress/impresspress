@@ -10,6 +10,9 @@
   const NONE = 'No messages yet. Send one with the form on the contact page, then come back here.';
   const NOT_READ = 'The messages could not be read. Reload this page to try again.';
 
+  const SIGNED_OUT = 'You were signed out because this page was open for a while. ';
+  const AGAIN = 'Open the messages again';
+
   const status = document.getElementById('dev-messages-status');
   const list = document.getElementById('dev-messages');
 
@@ -52,6 +55,15 @@
 
   const read = async () => {
     const answer = await fetch('/b/contact/api/messages?limit=100', { cache: 'no-store' });
+    // The page was opened with a session, so it ended since. Nobody was told a
+    // password: the way back is the page that signs in by itself.
+    if (answer.status === 401) {
+      const again = element('a', '', AGAIN);
+      again.href = '/b/dev/enter?to=messages';
+      status.textContent = SIGNED_OUT;
+      status.append(again);
+      return;
+    }
     if (!answer.ok) throw new Error(`HTTP ${answer.status}`);
     const { messages, total } = await answer.json();
     list.append(...messages.map(shown));

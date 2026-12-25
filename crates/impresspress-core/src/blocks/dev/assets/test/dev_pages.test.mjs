@@ -104,3 +104,43 @@ test('an address that names a pane shows it once the panes above are filled', as
     assert.ok([...others.values()].every((element) => element.scrolledTo.length === 0));
   }
 });
+
+/** The page after its session has ended, and what the next answers are. */
+const signedOutPage = async () => {
+  const alerts = [];
+  let status = 200;
+  const opened = pagesPage({
+    alert: (words) => alerts.push(words),
+    endpoint: (url) =>
+      url === '/b/dev/api/files/write'
+        ? status === 401
+          ? { status, body: { error: 'Unauthenticated', message: 'authentication required' } }
+          : { body: { path: 'site/index.html', sha256: 'b'.repeat(64), generation: null } }
+        : undefined,
+  });
+  const notice = opened.elements.get('dev-signed-out');
+  notice.hidden = true;
+  notice.textContent = 'You were signed out.';
+  await settled();
+  await opened.handle.openFile(FILES[1]);
+  opened.elements.get('dev-editor-text').value = 'what was typed';
+  return { ...opened, notice, alerts: opened.alerts ?? alerts, answer: (next) => { status = next; } };
+};
+
+test('a save after the session has ended says how to go on, and loses nothing', async () => {
+  const { handle, elements, notice, alerts, answer } = await signedOutPage();
+  answer(401);
+  await handle.save();
+  assert.equal(notice.hidden, false);
+  assert.deepEqual(alerts, ['You were signed out.']);
+  assert.equal(elements.get('dev-editor-text').value, 'what was typed');
+  assert.match(elements.get('dev-webmcp-status').textContent, /Open \/b\/dev\/enter/);
+
+  // Signed in again in another tab, which has the same cookies.
+  answer(200);
+  await handle.save();
+  assert.equal(notice.hidden, true);
+  assert.equal(alerts.length, 1);
+  assert.equal(elements.get('dev-editor-text').value, 'what was typed');
+  assert.match(elements.get('dev-log').textContent, /saved site\/index\.html/);
+});

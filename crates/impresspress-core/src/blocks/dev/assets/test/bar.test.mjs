@@ -263,6 +263,15 @@ test('nothing sticks out of a body that scrolls by itself, or where it cannot be
   assert.equal(page({ ...inside, mode: 'BackCompat' }).space.style.marginTop, '0px');
 });
 
+test('the name says whether a bar is drawn', () => {
+  assert.equal(page().defined.get(NAME).drawn, true);
+  assert.equal(page({ framed: true }).defined.get(NAME).drawn, false);
+  const early = page({ state: 'loading' });
+  assert.equal(early.defined.get(NAME).drawn, false);
+  early.read();
+  assert.equal(early.defined.get(NAME).drawn, true);
+});
+
 test('the bar can be folded to its words for this visit, and opened again', () => {
   const store = new Map();
   const { root, details, nav } = page({ store });

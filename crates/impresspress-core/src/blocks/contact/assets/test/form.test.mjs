@@ -297,12 +297,17 @@ test('only a draft says where the message is', async () => {
     return form.said();
   };
   // The bar over a draft defines its element after the form has defined its own.
-  const asDraft = (on) => {
-    on.defined.set('impresspress-draft-bar', class {});
+  const asDraft = (on, drawn = true) => {
+    on.defined.set('impresspress-draft-bar', class { static drawn = drawn; });
     return on;
   };
   assert.equal(await send(asDraft(page(taken))), `${SENT} ${ON_DRAFT}`);
   assert.equal(await send(page(taken)), SENT);
+  // In the workspace's preview there is no bar to lead to.
+  assert.equal(
+    await send(asDraft(page(taken), false)),
+    `${SENT} This site is a draft, so the message stayed in this browser.`
+  );
 
   // A page that was copied with the bar's element in it, and is online.
   const copied = page(taken);

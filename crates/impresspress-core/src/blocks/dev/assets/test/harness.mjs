@@ -184,7 +184,8 @@ export function instantiate({
   toolsFailure = null,
   endpoint = () => undefined,
   statusGate = null,
-  absent = [],
+  // Only a sandbox of pages has the notice of an ended session.
+  absent = ['dev-signed-out'],
   hash = '',
   exportManifest = null,
   exportZip = { status: 200, body: 'PK\u0003\u0004zip' },

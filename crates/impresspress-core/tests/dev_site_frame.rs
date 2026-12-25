@@ -142,7 +142,16 @@ async fn ask(wafer: &Wafer, method: &str, path: &str) -> HttpResponseParts {
 }
 
 async fn ask_at(wafer: &Wafer, host: &str, method: &str, path: &str) -> HttpResponseParts {
-    let msg = build_http_message(method, path, "", "127.0.0.1", [("Host", host)]);
+    ask_with(wafer, method, path, &[("Host", host)]).await
+}
+
+async fn ask_with(
+    wafer: &Wafer,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> HttpResponseParts {
+    let msg = build_http_message(method, path, "", "127.0.0.1", headers.iter().copied());
     collect_http_response(wafer.run("site-main", msg, InputStream::empty()).await).await
 }
 
@@ -271,6 +280,18 @@ async fn a_site_without_a_start_page_says_so_and_leads_to_the_workspace() {
         "{page}"
     );
     assert!(!page.contains("<script"), "{page}");
+
+    // In the workspace's preview the way would open the workspace inside itself.
+    let framed = ask_with(
+        &wafer,
+        "GET",
+        "/",
+        &[("Host", HOST), ("Sec-Fetch-Dest", "iframe")],
+    )
+    .await;
+    let framed = String::from_utf8(framed.body).expect("text");
+    assert!(framed.contains("no start page yet"), "{framed}");
+    assert!(!framed.contains("<a "), "{framed}");
 
     // Any other address that has nothing is what it was, and so is the rest
     // of the site.

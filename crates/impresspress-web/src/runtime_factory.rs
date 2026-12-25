@@ -292,8 +292,9 @@ impl RuntimeFactory {
             // `workspace_routes` is the one place that decides whether this
             // runtime gets it — the function the const assertions above check
             // in this configuration.
-            for (prefix, access) in workspace_routes() {
-                builder = builder.add_route(*prefix, dev::BLOCK_NAME, *access);
+            #[cfg(feature = "browser-devtools")]
+            for row in workspace_routes() {
+                builder = builder.add_extra_route(dev::workspace_route(row, dev.workspace.offer));
             }
 
             // A site of pages is shown with a bar at the end of each and under

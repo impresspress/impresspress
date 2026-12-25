@@ -118,6 +118,7 @@ impl Block for SiteFrameBlock {
         let method = msg.get_meta(http_codec::META_HTTP_METHOD).to_string();
         let host = msg.header("host").to_string();
         let start = msg.path() == "/";
+        let in_a_frame = msg.header("sec-fetch-dest") == "iframe";
         let answer = ctx.call_block(SITE_BLOCK, msg, input).await;
         match answer.collect_buffered().await {
             Ok(answer) | Err(TerminalNotResponse::Halt(answer)) => {
@@ -130,7 +131,7 @@ impl Block for SiteFrameBlock {
                     return ResponseBuilder::new()
                         .status(404)
                         .set_header("Content-Security-Policy", &content_security_policy(&host))
-                        .body(no_start_page(), "text/html; charset=utf-8");
+                        .body(no_start_page(in_a_frame), "text/html; charset=utf-8");
                 }
                 error.meta.push(policy(&host));
                 OutputStream::error(error)
@@ -150,7 +151,10 @@ impl Block for SiteFrameBlock {
 /// What is at `/` in a site that has no `index.html`: that it has none, and
 /// the way to where one is made. A page of the sandbox's own, with a style of
 /// its own and no script, so that it holds to the policy it is answered with.
-fn no_start_page() -> Vec<u8> {
+///
+/// `in_a_frame` it is the workspace's preview, and the way leads to where the
+/// reader is: it would open the workspace inside itself.
+fn no_start_page(in_a_frame: bool) -> Vec<u8> {
     let page = maud::html! {
         (maud::DOCTYPE)
         html lang="en" {
@@ -167,7 +171,9 @@ fn no_start_page() -> Vec<u8> {
             body {
                 h1 { "This site has no start page yet" }
                 p { "The start page is the file " code { "site/index.html" } ". Once it is there, it opens here." }
-                p { a href=(super::ENTER_PATH) { "Change this site" } }
+                @if !in_a_frame {
+                    p { a href=(super::ENTER_PATH) { "Change this site" } }
+                }
             }
         }
     };
