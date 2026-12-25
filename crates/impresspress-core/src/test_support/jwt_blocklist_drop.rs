@@ -11,9 +11,9 @@
 //!   has, [`history::seed`]; a table the migrations already filled keeps its
 //!   rows as the ones to find again); then today's auth list. 018 is
 //!   recorded `ran` with its content hash, the table and its index are gone,
-//!   every other seeded row is where it was with every value it was written
-//!   with, the schema is a fresh install's, and auth's record is today's
-//!   list.
+//!   every other seeded row (but for the rate-limit counter, which 019 starts
+//!   anew) is where it was with every value it was written with, the schema is
+//!   a fresh install's, and auth's record is today's list.
 //! - **fails whole without the table:** the same database, the table dropped
 //!   by hand before the upgrade. The upgrade fails, not as a refusal, naming
 //!   018 and carrying the backend's own missing-table error (`no such table:
@@ -27,8 +27,11 @@ use wafer_sql_utils::Backend;
 
 use super::migration_history::{self as history, NewDatabase, Schema};
 use crate::{
-    blocks::auth::migrations::{JWT_BLOCKLIST_DROPPED, MIGRATIONS},
-    migration_helper::{self, content_hash, migration_set_hash},
+    blocks::auth::{
+        migrations::{JWT_BLOCKLIST_DROPPED, MIGRATIONS},
+        repo::rate_limits,
+    },
+    migration_helper::content_hash,
     platform_state::applied_migrations::Origin,
 };
 
@@ -89,27 +92,6 @@ async fn blocklist_objects(
         .collect())
 }
 
-/// Admin's list, then auth's up to (not including) 018, through the real
-/// runner: the database 018 meets. Returns that list's hash.
-async fn before_018(db: &Arc<dyn DatabaseService>, backend: Backend) -> Result<String, String> {
-    history::fresh_admin(db, backend).await?;
-    let (files, history_rows) = MIGRATIONS.for_backend(backend);
-    let at = files
-        .iter()
-        .position(|(name, _)| *name == JWT_BLOCKLIST_DROPPED)
-        .ok_or_else(|| format!("auth does not ship {JWT_BLOCKLIST_DROPPED}"))?;
-    migration_helper::apply_pending_via_service(
-        db,
-        backend,
-        MIGRATIONS.block,
-        &files[..at],
-        history_rows,
-    )
-    .await
-    .map_err(|e| format!("auth before {JWT_BLOCKLIST_DROPPED}: {e}"))?;
-    Ok(migration_set_hash(&files[..at]))
-}
-
 /// The two cases of the module docs, each on a database `new_db` hands back
 /// empty: what is wrong, if anything.
 pub async fn check(backend: Backend, new_db: NewDatabase<'_>) -> Vec<String> {
@@ -131,7 +113,7 @@ async fn drops_the_table_and_nothing_else(
     let fresh = history::fresh_install(&new_db().await, backend, &MIGRATIONS).await?;
 
     let db = new_db().await;
-    before_018(&db, backend).await?;
+    history::before_file(&db, backend, &MIGRATIONS, JWT_BLOCKLIST_DROPPED).await?;
     let objects = blocklist_objects(&db, backend).await?;
     if objects != blocklist_objects_005_creates(backend) {
         return Err(format!(
@@ -153,10 +135,12 @@ async fn drops_the_table_and_nothing_else(
     if !objects.is_empty() {
         problems.push(format!("drop: {objects:?} survived the upgrade"));
     }
+    // 019, further down in today's list, starts the rate-limit counters anew.
     let lost = history::lost(&db, &seeded).await?;
-    if lost != [BLOCKLIST] {
+    if lost != [BLOCKLIST, rate_limits::TABLE] {
         problems.push(format!(
-            "drop: the seeded rows lost or changed are {lost:?}, not the blocklist's alone"
+            "drop: the seeded rows lost or changed are {lost:?}, not the blocklist's and the \
+             counters' alone"
         ));
     }
     let after = Schema::read(&db, backend).await?;
@@ -198,7 +182,7 @@ async fn fails_whole_without_the_table(
     problems: &mut Vec<String>,
 ) -> Result<(), String> {
     let db = new_db().await;
-    let recorded = before_018(&db, backend).await?;
+    let recorded = history::before_file(&db, backend, &MIGRATIONS, JWT_BLOCKLIST_DROPPED).await?;
     // Test-fixture setup: the hand edit 018 must refuse to paper over.
     db.exec_raw(&format!("DROP TABLE {BLOCKLIST}"), &[])
         .await

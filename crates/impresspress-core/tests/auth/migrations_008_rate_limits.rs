@@ -8,6 +8,8 @@
 //! missing table, the caller's `let _ =` swallowed the error, and rate
 //! limiting silently never triggered.
 
+use std::time::Duration;
+
 use impresspress_core::{
     blocks::auth::{migrations, repo::rate_limits},
     test_support::TestContext,
@@ -18,13 +20,12 @@ use wafer_core::clients::database as db;
 
 use crate::common::auth_fixture;
 
-/// Drive the production upsert; the row id is only used for a brand-new
-/// counter, so it just has to be unique per call.
-async fn hit(ctx: &TestContext, key: &str, now: i64, window_cutoff: i64) -> i64 {
-    let id = format!("rl-test-{key}-{now}");
-    rate_limits::windowed_increment(ctx, &id, key, now, window_cutoff)
+/// Drive the production upsert, in a window of a minute.
+async fn hit(ctx: &TestContext, key: &str, now: i64) -> i64 {
+    rate_limits::windowed_increment(ctx, key, now, Duration::from_secs(60))
         .await
         .expect("windowed_increment must succeed against the migrated table")
+        .count
 }
 
 /// The stored `(count, window_start)` for `key`, read independently of the
@@ -66,17 +67,17 @@ async fn migration_008_rate_limits_supports_windowed_counter_upsert() {
 
     // Two hits inside the same window increment the counter and keep the
     // original window_start; the returned value is the post-hit count.
-    assert_eq!(hit(&ctx, "user-1", 1_000, 940).await, 1);
-    assert_eq!(hit(&ctx, "user-1", 1_010, 950).await, 2);
+    assert_eq!(hit(&ctx, "user-1", 1_000).await, 1);
+    assert_eq!(hit(&ctx, "user-1", 1_010).await, 2);
     assert_eq!(read_counter(&ctx, "user-1").await, (2, 1_000));
 
-    // A hit after the window expired (window_start < cutoff) resets the
-    // counter and starts a new window.
-    assert_eq!(hit(&ctx, "user-1", 2_000, 1_940).await, 1);
+    // A hit after the window expired resets the counter and starts a new
+    // window.
+    assert_eq!(hit(&ctx, "user-1", 2_000).await, 1);
     assert_eq!(read_counter(&ctx, "user-1").await, (1, 2_000));
 
     // Independent keys do not interfere.
-    assert_eq!(hit(&ctx, "user-2", 2_000, 1_940).await, 1);
+    assert_eq!(hit(&ctx, "user-2", 2_000).await, 1);
     assert_eq!(read_counter(&ctx, "user-1").await, (1, 2_000));
     assert_eq!(read_counter(&ctx, "user-2").await, (1, 2_000));
 }

@@ -62,6 +62,9 @@ const SQL_017_POSTGRES: &str = include_str!("017_reset_token_columns.postgres.sq
 const SQL_018_SQLITE: &str = include_str!("018_drop_jwt_blocklist.sqlite.sql");
 #[cfg(feature = "postgres")]
 const SQL_018_POSTGRES: &str = include_str!("018_drop_jwt_blocklist.postgres.sql");
+const SQL_019_SQLITE: &str = include_str!("019_rate_limits_anew.sqlite.sql");
+#[cfg(feature = "postgres")]
+const SQL_019_POSTGRES: &str = include_str!("019_rate_limits_anew.postgres.sql");
 
 /// Basename of the API-key expiry repair, named once so the migration list
 /// and the test that drives it cannot drift apart.
@@ -207,6 +210,17 @@ pub const RESET_TOKEN_COLUMNS: &str = "017_reset_token_columns";
 /// Tested on both dialects by `test_support::jwt_blocklist_drop`.
 pub const JWT_BLOCKLIST_DROPPED: &str = "018_drop_jwt_blocklist";
 
+/// Basename of the migration that gives the rate-limit counters a new table.
+/// The file says why it is a new one. Nothing but `repo::rate_limits` writes
+/// there, so only counters go.
+///
+/// A file is one transaction, on D1 one `db.batch()`. The program of the release
+/// before, which counts on while a deploy runs this, never meets a missing
+/// table, and its statements fit the new one.
+///
+/// Tested on both dialects by `test_support::rate_limits_anew`.
+pub const RATE_LIMITS_ANEW: &str = "019_rate_limits_anew";
+
 /// Ordered SQLite migration scripts for this block, as `(basename, content)`
 /// pairs. Feeds the runtime `lifecycle(Init)` apply path (auth's `init`).
 /// Order here is the apply order.
@@ -229,6 +243,7 @@ pub const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
     (ROLES_ARE_GRANTS, SQL_016_SQLITE),
     (RESET_TOKEN_COLUMNS, SQL_017_SQLITE),
     (JWT_BLOCKLIST_DROPPED, SQL_018_SQLITE),
+    (RATE_LIMITS_ANEW, SQL_019_SQLITE),
 ];
 
 /// Ordered PostgreSQL migration scripts, matching [`SQLITE_MIGRATIONS`] one
@@ -255,6 +270,7 @@ pub const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (ROLES_ARE_GRANTS, SQL_016_POSTGRES),
     (RESET_TOKEN_COLUMNS, SQL_017_POSTGRES),
     (JWT_BLOCKLIST_DROPPED, SQL_018_POSTGRES),
+    (RATE_LIMITS_ANEW, SQL_019_POSTGRES),
 ];
 #[cfg(not(feature = "postgres"))]
 pub const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[];

@@ -34,9 +34,10 @@
 //!
 //! A task can also be dropped before it finishes: a native process shutting
 //! down drops every task its runtime still holds, a service worker stopped
-//! before its `waitUntil` settles drops its request's tasks, and a task
-//! deferred under [`DeferMode::Queued`]
-//! outside any request scope has nowhere to wait and is dropped at once. Each task carries a guard that logs a warning when that happens
+//! before its `waitUntil` settles drops its request's tasks, and a task given
+//! to [`defer`] under [`DeferMode::Queued`] outside any request scope has
+//! nowhere to wait and is dropped at once ([`defer_or_run`] runs it instead).
+//! Each task carries a guard that logs a warning when that happens
 //! ([`Unfinished`]), so a mail lost to a restart leaves a line. A Cloudflare
 //! hard stop is the exception: it runs no destructors at all.
 
@@ -80,21 +81,41 @@ pub fn defer<F>(task: F)
 where
     F: Future<Output = ()> + MaybeSend + 'static,
 {
+    if hand_off(task).is_err() {
+        // Dropping it runs the task's `Unfinished` warning too.
+        tracing::error!("a task was deferred outside any request scope; nothing would run it");
+    }
+}
+
+/// [`defer`], for a caller that may itself run after the response, where
+/// [`DeferMode::Queued`] has no request to queue on: `task` runs right there
+/// then, and this returns when it is done.
+pub async fn defer_or_run<F>(task: F)
+where
+    F: Future<Output = ()> + MaybeSend + 'static,
+{
+    if let Err(task) = hand_off(task) {
+        task.await;
+    }
+}
+
+/// Spawn or queue `task`, as this thread's [`DeferMode`] says. Hands it back
+/// when there is no request to queue it on.
+fn hand_off<F>(task: F) -> Result<(), DeferredTask>
+where
+    F: Future<Output = ()> + MaybeSend + 'static,
+{
     let unfinished = Unfinished;
     let task = async move {
         task.await;
         std::mem::forget(unfinished);
     };
     match MODE.with(Cell::get) {
-        DeferMode::Spawn => wafer_block::spawn_producer(task),
-        DeferMode::Queued => {
-            if crate::after_response::queue_task(Box::pin(task)).is_err() {
-                // Dropping it runs the task's `Unfinished` warning too.
-                tracing::error!(
-                    "a task was deferred outside any request scope; nothing would run it"
-                );
-            }
+        DeferMode::Spawn => {
+            wafer_block::spawn_producer(task);
+            Ok(())
         }
+        DeferMode::Queued => crate::after_response::queue_task(Box::pin(task)),
     }
 }
 
@@ -201,6 +222,34 @@ mod tests {
             before + 1,
             "a task dropped before it finished is reported"
         );
+        set_mode(DeferMode::Spawn);
+    }
+
+    /// A caller with a request queues its task there. One without, such as
+    /// another deferred task, has it done when the call returns.
+    #[tokio::test]
+    async fn a_task_that_cannot_wait_for_a_request_runs_at_once() {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let task = || {
+            let ran = Arc::clone(&ran);
+            async move {
+                ran.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        let before = DROPPED_UNFINISHED.with(Cell::get);
+
+        set_mode(DeferMode::Queued);
+        defer_or_run(task()).await;
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "no request: run at once");
+
+        queue_for_test();
+        defer_or_run(task()).await;
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "a request: queued on it");
+        for task in take_for_test() {
+            task.await;
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), 2);
+        assert_eq!(DROPPED_UNFINISHED.with(Cell::get), before);
         set_mode(DeferMode::Spawn);
     }
 
