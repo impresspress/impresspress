@@ -7,7 +7,7 @@
 //! defect `impresspress_core::builder::boot` exists to remove.
 //!
 //! ```text
-//! prepare_worker()                       tracing + queued deferral, once
+//! prepare_worker()                       tracing, deferral, where the database is
 //! db_init()                              sql.js + OPFS
 //! BrowserServices::new(page_engines)     the services every runtime shares
 //! ┌ services.builder().await?            pre-configured ImpresspressBuilder
@@ -52,8 +52,8 @@ use wafer_core::interfaces::{
 use wasm_bindgen::JsValue;
 
 /// What every service-worker boot sets before anything else, and before its
-/// `is_initialized()` check: the console tracing subscriber and the queued
-/// deferral mode.
+/// `is_initialized()` check: the console tracing subscriber, the queued
+/// deferral mode, and that the database is in memory.
 ///
 /// Tracing first: `tracing`'s default dispatcher discards every event, so
 /// until the subscriber is installed each `warn!`/`error!` in
@@ -67,9 +67,18 @@ use wasm_bindgen::JsValue;
 /// worker as `after` to keep alive with `event.waitUntil`. The default, a
 /// bare `spawn_local`, is tied to no event, so nothing kept the worker alive
 /// for it. See `impresspress_core::deferred`.
+///
+/// And the database: every write is in memory until it is exported, which
+/// [`crate::flush_scope::persist_now`] does at once for a caller that must know
+/// its row is on disk. And it is this worker's alone: the browser ends an app's
+/// old worker before the new one answers a request. See
+/// `impresspress_core::host_database`.
 pub fn prepare_worker() {
     let _ = crate::init_console_tracing();
     impresspress_core::deferred::set_mode(impresspress_core::deferred::DeferMode::Queued);
+    impresspress_core::host_database::kept_in_memory(
+        || Box::pin(crate::flush_scope::persist_now()),
+    );
 }
 
 /// The `pageEngines` option of `initialize()`: the page-side model engines the

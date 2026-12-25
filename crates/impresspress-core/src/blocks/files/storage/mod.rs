@@ -117,6 +117,10 @@ mod test_helpers {
         refused: Mutex<HashSet<&'static str>>,
     }
 
+    /// An op to [`MemStorage::refuse`]: a `put` that fails after it has
+    /// written the bytes.
+    pub(super) const PUT_ONCE_STORED: &str = "put, once stored";
+
     impl MemStorage {
         /// Make every later call to `op` — `"put"`, `"create_folder"` — fail
         /// with a backend-internal error.
@@ -172,7 +176,7 @@ mod test_helpers {
                 (folder.to_string(), key.to_string()),
                 (data.to_vec(), content_type.to_string()),
             );
-            Ok(())
+            self.refusal(PUT_ONCE_STORED).map_or(Ok(()), Err)
         }
 
         async fn get(
@@ -197,6 +201,9 @@ mod test_helpers {
         }
 
         async fn delete(&self, folder: &str, key: &str) -> Result<(), StorageError> {
+            if let Some(refusal) = self.refusal("delete") {
+                return Err(refusal);
+            }
             self.objects
                 .lock()
                 .unwrap()
