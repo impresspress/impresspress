@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 
 import { test, expect, type Browser, type BrowserContext, type Page } from '@playwright/test';
 import { serveGated, type GatedServer } from './fixtures/gated-server';
+import { DATABASE, databaseBytes, onTheDatabase } from './fixtures/stored-database';
 import {
   holdLoader,
   killRuntime,
@@ -14,33 +15,25 @@ import {
 } from './fixtures/stopped-runtime';
 
 /**
- * What a recovery does to the data this browser stores for the app, in a
- * bundle that is ALLOWED to erase it.
+ * What a start of the app, and a recovery, do to the data this browser stores
+ * for it: nothing. Only the person erases it, with "Reset".
  *
- * `impresspress-web` is built with `opfs_wipe_on_recovery = true`
- * (`impresspress.toml`): a demo whose local data is throwaway, so that a
- * database an older build left behind does not trap a visitor in a boot that
- * can never succeed. That permission is the dangerous half of the recovery,
- * and the rule for using it is narrow: **only a failure of the runtime's
- * `initialize()` on the data it read erases** — the one failure that can mean
- * the stored data is not what this build can use. A database that could not
- * be read at all (stage `open`) and everything else that goes wrong keep it:
- *
- *  1. `initialize()` fails on the stored database → the boot shell says so,
- *     erases, and the app starts clean on the page the person was on.
+ *  1. The start fails on what is stored, and whatever the reason: the app
+ *     restarts once, and then either runs with everything there, or the
+ *     stopped screen says why, and everything is still there. "Reset" from
+ *     that screen starts clean.
  *  2. A started runtime dies on a navigation → the shell says why and
  *     replaces the worker; the data is still there.
  *  3. The app does not answer in time → nothing is restarted and nothing is
  *     erased; the shell waits, then asks, and "Keep waiting" is how a slow
  *     start gets to finish.
- *  4. Two tabs are told of the one `initialize()` failure → one of them
- *     erases, once; the other joins the app the first one's recovery left,
- *     and what was written there in between is still there.
+ *  4. Two tabs are told of one death → one of them replaces the worker, once;
+ *     the other joins the app the first one's recovery left.
  *  5. "Reset" while the worker is still starting → the data is really gone
  *     afterwards; and an erase the browser refuses is said, not assumed.
  *
- * Neither the erase in 1 nor the reset in 5 touches the model weights the
- * page engines keep in Cache Storage (`MODEL_WEIGHTS`).
+ * Neither a recovery nor a reset touches the model weights the page engines
+ * keep in Cache Storage (`MODEL_WEIGHTS`).
  *
  * `impresspress-bundle`'s `tests/sw/loader_recovery.test.mjs` drives every
  * road through the rendered loader against stubs. This is the real worker,
@@ -49,15 +42,13 @@ import {
  * `python3 -m http.server` is.
  *
  * The witness is a file of the test's own beside the app's database in OPFS.
- * The recovery's wipe removes every entry of the origin's root, so the
- * witness is gone exactly when the data is.
+ * An erase removes every entry of the origin's root, so the witness is gone
+ * exactly when the data is.
  */
 
 const WITNESS = 'e2e-recovery-witness.txt';
-const DATABASE = 'impresspress.db';
 const LOGIN = '/b/auth/login';
 const KEPT = 'restarting it; the data stored locally in this browser is kept…';
-const ERASED = 'recovering; the data stored locally in this browser is being erased…';
 
 /** Load the app and wait for the page its boot lands on. */
 async function boot(page: Page) {
@@ -72,7 +63,7 @@ async function plantWitness(page: Page) {
     const root = await navigator.storage.getDirectory();
     const handle = await root.getFileHandle(name, { create: true });
     const writable = await handle.createWritable();
-    await writable.write('data the recovery must not touch unless it erases');
+    await writable.write('data that only a reset may touch');
     await writable.close();
   }, WITNESS);
   expect(await stored(page)).toEqual(expect.arrayContaining([DATABASE, WITNESS]));
@@ -138,49 +129,119 @@ async function corruptDatabase(page: Page) {
   }, DATABASE);
 }
 
-test('an initialize() failure erases the local data and the app starts clean', async ({ page }) => {
-  await boot(page);
-  await plantWitness(page);
-  await plantModelWeights(page);
-
-  await corruptDatabase(page);
-
-  // The erase happens under the dead worker, which is still registered (it
-  // is replaced, not unregistered). If that worker held the database open
-  // the erase could not complete, and the loader would say so here.
-  const eraseFailures: string[] = [];
-  page.on('console', (message) => {
-    if (message.text().includes('OPFS wipe failed')) eraseFailures.push(message.text());
+/** The stopped screen, after the one restart. */
+async function expectStopped(page: Page, cause: RegExp) {
+  await expect(page.locator('#impresspress-stopped-title')).toHaveText(/couldn't start$/, {
+    timeout: 60_000,
   });
-  const statusLines = await recordShellStatus(page);
-  await page.reload({ waitUntil: 'commit' });
+  await expect(page.locator('#impresspress-stopped-next')).toHaveText(
+    /^Restarting it didn't help\. You can try again, which keeps the data/,
+  );
+  await expect(page.locator('#impresspress-stopped-cause')).toHaveText(cause);
+}
 
-  // The shell says what failed and what it is doing about it…
-  await expect
-    .poll(() => statusLines.find((line) => line.endsWith(ERASED)) ?? null, {
-      message: 'the boot shell said it was erasing',
-      timeout: 60_000,
-    })
-    .toContain("The app's runtime stopped: runtime initialize() failed:");
-  expect(statusLines.filter((line) => line.endsWith(KEPT))).toEqual([]);
+/** Everything a start may not touch, to compare before and after. */
+async function everything(page: Page) {
+  const names = (await stored(page)).filter((name) => !name.endsWith('.crswap'));
+  return { names, database: await databaseBytes(page), models: await modelWeights(page) };
+}
 
-  // …and the app comes back, on the page the person was on, with a database
-  // of its own making and without the witness.
-  await served(page);
-  await expect(page.locator('input#email')).toBeVisible({ timeout: 60_000 });
-  expect(new URL(page.url()).pathname).toBe(LOGIN);
+/** "Reset", from the stopped screen: the app starts as on a first visit. */
+async function resetStartsClean(page: Page) {
+  await page.getByRole('button', { name: 'Reset local data and reload' }).click();
+  await page.waitForURL(/\/b\/auth\/login/, { timeout: 60_000 });
+  await expect(page.locator('input#email')).toBeVisible();
   const after = await stored(page);
   expect(after).toContain(DATABASE);
   expect(after).not.toContain(WITNESS);
-  expect(eraseFailures, 'every entry was removed').toEqual([]);
-  // The erase took the app's data, and none of the model weights.
-  expect(await modelWeights(page), 'the model weights survived the recovery').toEqual(
+  expect(await modelWeights(page), 'the model weights survived the reset').toEqual(
     MODEL_WEIGHTS.map(({ url }) => url),
   );
-  // The worker serving it is the replacement, registered in place.
-  expect(
-    await page.evaluate(async () => (await navigator.serviceWorker.getRegistration())!.active!.scriptURL),
-  ).toMatch(/\/sw\.js\?recovery=\d+$/);
+}
+
+// A row of the test's own in the app's database, and a database a build from
+// before the newest migrations left: the next start has something to apply,
+// and to write.
+const A_ROW = `CREATE TABLE e2e_kept (words TEXT); INSERT INTO e2e_kept VALUES ('still here');`;
+const EARLIER = `
+  DELETE FROM impresspress__admin__applied_migrations
+    WHERE block_name = 'wafer-run/auth' AND file_name >= '019';
+  UPDATE impresspress__admin__block_settings SET current_hash = ''
+    WHERE block_name = 'wafer-run/auth';`;
+/** The row, and how many of the migrations `EARLIER` took back are recorded. */
+const READ_BACK = `
+  SELECT words, (SELECT count(*) FROM impresspress__admin__applied_migrations
+    WHERE block_name = 'wafer-run/auth' AND file_name >= '019') > 0 FROM e2e_kept`;
+
+test('a start on a file that is no database keeps everything, and a reset starts clean', async ({
+  page,
+}) => {
+  await boot(page);
+  await plantWitness(page);
+  await plantModelWeights(page);
+  await corruptDatabase(page);
+  const before = await everything(page);
+
+  const statusLines = await recordShellStatus(page);
+  await page.reload({ waitUntil: 'commit' });
+  await expectStopped(page, /runtime initialize\(\) failed:/);
+  expect(statusLines.filter((line) => line.endsWith(KEPT)).length, 'one restart').toBe(1);
+  expect(await everything(page)).toEqual(before);
+
+  // Another start finds the same. (On a new document: the screen that was there
+  // says the same words.)
+  const again = page.waitForEvent('framenavigated');
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await again;
+  await expectStopped(page, /runtime initialize\(\) failed:/);
+  expect(await everything(page)).toEqual(before);
+
+  await resetStartsClean(page);
+});
+
+test('a start whose migration fails on what is stored keeps everything, and a reset starts clean', async ({
+  page,
+}) => {
+  await boot(page);
+  await plantWitness(page);
+  await plantModelWeights(page);
+  await stopWorkers(page);
+  // 018 drops a table that is not there: its statements fail.
+  await onTheDatabase(page, A_ROW + EARLIER.replaceAll("'019'", "'018'"));
+  const before = await everything(page);
+
+  await page.reload({ waitUntil: 'commit' });
+  await expectStopped(page, /018_drop_jwt_blocklist/);
+  expect(await everything(page)).toEqual(before);
+
+  await resetStartsClean(page);
+});
+
+test('a start that cannot save because the storage is full keeps everything, and goes on once there is room', async ({
+  page,
+}) => {
+  await boot(page);
+  await plantWitness(page);
+  await plantModelWeights(page);
+  await stopWorkers(page);
+  await onTheDatabase(page, A_ROW + EARLIER);
+  const before = await everything(page);
+
+  const cdp = await page.context().newCDPSession(page);
+  const { origin } = new URL(page.url());
+  await cdp.send('Storage.overrideQuotaForOrigin', { origin, quotaSize: 1000 });
+  await page.reload({ waitUntil: 'commit' });
+  await expectStopped(page, /runtime initialize\(\) failed:/);
+  expect(await everything(page)).toEqual(before);
+
+  await cdp.send('Storage.overrideQuotaForOrigin', { origin });
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await page.waitForURL(/\/b\/auth\/login/, { timeout: 60_000 });
+  await expect(page.locator('input#email')).toBeVisible();
+  await stopWorkers(page);
+  expect(await onTheDatabase(page, READ_BACK)).toEqual([['still here', 1]]);
+  expect((await everything(page)).names).toEqual(before.names);
+  expect(await modelWeights(page)).toEqual(before.models);
 });
 
 test('a navigation the runtime dies on shows the cause and keeps the local data', async ({
@@ -194,7 +255,7 @@ test('a navigation the runtime dies on shows the cause and keeps the local data'
   await boot(page);
   await plantWitness(page);
 
-  const cause = 'injected by recovery-wipe.spec.ts';
+  const cause = 'injected by recovery.spec.ts';
   const statusLines = await recordShellStatus(page);
   await killRuntime(page, cause);
   const answer = await page.goto(LOGIN, { waitUntil: 'commit' });
@@ -204,7 +265,6 @@ test('a navigation the runtime dies on shows the cause and keeps the local data'
   await expect
     .poll(() => statusLines, { message: 'the boot shell said why, and that the data is kept' })
     .toContain(`The app's runtime stopped: error handling request: Error: ${cause} — ${KEPT}`);
-  expect(statusLines.filter((line) => line.endsWith(ERASED))).toEqual([]);
 
   await served(page);
   await expect(page.locator('input#email')).toBeVisible({ timeout: 60_000 });
@@ -215,9 +275,9 @@ test('a navigation the runtime dies on shows the cause and keeps the local data'
 // Every tab of an origin shares the worker and the data, and a dead worker
 // answers each of them with the shell and the cause. Uncoordinated, the
 // second tab to act would replace the worker the first one's recovery
-// brought in and erase what the person has done since — here, in a tab held
+// brought in, under what the person has done since — here, in a tab held
 // back the way a throttled background tab is, well after the first is done.
-test('two tabs told of one initialize() failure erase once, and what the first then writes survives the second', async ({
+test('two tabs told of one death restart the app once, and what the first then writes survives the second', async ({
   context,
 }) => {
   const first = await context.newPage();
@@ -230,26 +290,29 @@ test('two tabs told of one initialize() failure erase once, and what the first t
   const releaseSecond = await holdLoader(second);
   const firstLines = await recordShellStatus(first);
   const secondLines = await recordShellStatus(second);
-  await corruptDatabase(first);
+  await killRuntime(first, 'injected by recovery.spec.ts for two tabs');
 
-  // Both tabs get the shell from the worker that failed to start, and both
+  // Both tabs get the shell from the worker whose runtime died, and both
   // sit there: neither loader has run.
   await first.reload({ waitUntil: 'commit' });
   await expect(first.locator('#status')).toHaveText('Loading...');
   await second.reload({ waitUntil: 'commit' });
   await expect(second.locator('#status')).toHaveText('Loading...');
   const death = await leftCause(second);
-  expect(death.stage).toBe('initialize');
+  expect(death.stage).toBe('request');
   expect(death.id).toMatch(/^[0-9a-f-]{36}$/);
 
-  // The first tab recovers: erases, restarts, and the app is back.
+  // The first tab recovers: it restarts the app, and the app is back.
   releaseFirst();
   await expect
-    .poll(() => firstLines.filter((line) => line.endsWith(ERASED)).length, { timeout: 60_000 })
+    .poll(() => firstLines.filter((line) => line.endsWith(KEPT)).length, { timeout: 60_000 })
     .toBe(1);
   await served(first);
   await expect(first.locator('input#email')).toBeVisible({ timeout: 60_000 });
-  expect(await stored(first)).not.toContain(WITNESS);
+  const workerOf = (page: Page) =>
+    page.evaluate(async () => (await navigator.serviceWorker.getRegistration())!.active!.scriptURL);
+  const replacement = await workerOf(first);
+  expect(replacement).toMatch(/\/sw\.js\?recovery=\d+$/);
 
   // The person carries on there: data written AFTER the recovery.
   const AFTER = 'e2e-written-after-the-recovery.txt';
@@ -271,13 +334,13 @@ test('two tabs told of one initialize() failure erase once, and what the first t
   await expect(second.locator('input#email')).toBeVisible({ timeout: 60_000 });
   expect(new URL(second.url()).pathname).toBe(LOGIN);
 
-  // Exactly one erase, by the first tab; the second erased and restarted
-  // nothing — and it did act on what it was told: the breaker is consumed.
-  expect(secondLines.filter((line) => line.endsWith(ERASED) || line.endsWith(KEPT))).toEqual([]);
+  // Exactly one restart, by the first tab; the second restarted nothing — and it did act on what it was told: the breaker is consumed.
+  expect(secondLines.filter((line) => line.endsWith(KEPT))).toEqual([]);
   expect(secondLines.length, 'the second tab booted through the shell').toBeGreaterThan(0);
-  expect(firstLines.filter((line) => line.endsWith(ERASED)).length).toBe(1);
-  expect(await stored(first)).toEqual(expect.arrayContaining([DATABASE, AFTER]));
-  // And the first tab's app is still the app: its worker answers.
+  expect(firstLines.filter((line) => line.endsWith(KEPT)).length).toBe(1);
+  expect(await stored(first)).toEqual(expect.arrayContaining([DATABASE, WITNESS, AFTER]));
+  // And the first tab's app is still the app: its worker is there and answers.
+  expect(await workerOf(second)).toBe(replacement);
   expect(await first.evaluate(async () => (await fetch('/b/auth/login')).status)).toBe(200);
 });
 
@@ -294,7 +357,7 @@ test('a tab under a dead worker that was left no cause still gets the app back, 
 
   const release = await holdLoader(page);
   const statusLines = await recordShellStatus(page);
-  const cause = 'injected by recovery-wipe.spec.ts with no cause left';
+  const cause = 'injected by recovery.spec.ts with no cause left';
   await killRuntime(page, cause);
   await page.goto(LOGIN, { waitUntil: 'commit' });
   await expect(page.locator('#status')).toHaveText('Loading...');
@@ -306,7 +369,6 @@ test('a tab under a dead worker that was left no cause still gets the app back, 
   await expect
     .poll(() => statusLines, { timeout: 60_000 })
     .toContain(`The app's runtime stopped: error handling request: Error: ${cause} — ${KEPT}`);
-  expect(statusLines.filter((line) => line.endsWith(ERASED))).toEqual([]);
   await served(page);
   await expect(page.locator('input#email')).toBeVisible({ timeout: 60_000 });
   expect(new URL(page.url()).pathname).toBe(LOGIN);
@@ -332,7 +394,7 @@ test('two tabs recovering at the same moment both end in the app, on one replace
   const releaseSecond = await holdLoader(second);
   const firstLines = await recordShellStatus(first);
   const secondLines = await recordShellStatus(second);
-  await corruptDatabase(first);
+  await killRuntime(first, 'injected by recovery.spec.ts for two tabs at once');
   await first.reload({ waitUntil: 'commit' });
   await expect(first.locator('#status')).toHaveText('Loading...');
   await second.reload({ waitUntil: 'commit' });
@@ -347,8 +409,8 @@ test('two tabs recovering at the same moment both end in the app, on one replace
     expect(new URL(page.url()).pathname).toBe(LOGIN);
   }
   const lines = [...firstLines, ...secondLines];
-  // One erase between them, no replacement discarded, nobody left waiting.
-  expect(lines.filter((line) => line.endsWith(ERASED)).length).toBe(1);
+  // One restart between them, no replacement discarded, nobody left waiting.
+  expect(lines.filter((line) => line.endsWith(KEPT)).length).toBe(1);
   expect(lines.filter((line) => line.startsWith('Error:'))).toEqual([]);
   expect(lines.filter((line) => line.includes('has not answered'))).toEqual([]);
   // Both are on the same worker: the one replacement.
@@ -356,13 +418,54 @@ test('two tabs recovering at the same moment both end in the app, on one replace
     page.evaluate(async () => (await navigator.serviceWorker.getRegistration())!.active!.scriptURL);
   expect(await workerOf(first)).toMatch(/\/sw\.js\?recovery=\d+$/);
   expect(await workerOf(second)).toBe(await workerOf(first));
-  expect(await stored(first)).not.toContain(WITNESS);
+  expect(await stored(first)).toEqual(expect.arrayContaining([DATABASE, WITNESS]));
 });
 
-// Its own host, because the job's cannot be made slow: the worker's first act
-// is to fetch the wasm module, and holding that answer is a start that has
-// not finished — with the worker untouched.
-const SLOW_PORT = 8094;
+// Its own host, for a browser that fails at one write: the job's cannot put a
+// script before the worker's. The write that fails is the next one after the
+// test asks for it, once, so the restart finds a browser that writes again.
+test('a start whose one write fails restarts, and everything is there', async ({ browser }) => {
+  const server = await serveGated(PKG, OWN_PORT);
+  server.before(
+    'sw.js',
+    `const write = FileSystemWritableFileStream.prototype.write;
+     FileSystemWritableFileStream.prototype.write = async function (...args) {
+       if (await caches.delete('e2e-fail-one-write')) throw new Error('one write failed');
+       return write.apply(this, args);
+     };`,
+  );
+  const context = await browser.newContext({ baseURL: `http://127.0.0.1:${OWN_PORT}` });
+  try {
+    const page = await context.newPage();
+    await boot(page);
+    await plantWitness(page);
+    await plantModelWeights(page);
+    await stopWorkers(page);
+    await onTheDatabase(page, A_ROW + EARLIER);
+    const { names, models } = await everything(page);
+    await page.evaluate(() => caches.open('e2e-fail-one-write').then(() => undefined));
+
+    const statusLines = await recordShellStatus(page);
+    await page.reload({ waitUntil: 'commit' });
+    await expect
+      .poll(() => statusLines.find((line) => line.endsWith(KEPT)) ?? null, { timeout: 60_000 })
+      .toContain('one write failed');
+    await served(page);
+    await expect(page.locator('input#email')).toBeVisible({ timeout: 60_000 });
+    await stopWorkers(page);
+    expect(await onTheDatabase(page, READ_BACK)).toEqual([['still here', 1]]);
+    expect((await everything(page)).names).toEqual(names);
+    expect(await modelWeights(page)).toEqual(models);
+  } finally {
+    await context.close();
+    await server.close();
+  }
+});
+
+// Its own host again, because the job's cannot be made slow: the worker's
+// first act is to fetch the wasm module, and holding that answer is a start
+// that has not finished — with the worker untouched.
+const OWN_PORT = 8094;
 const PKG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../pkg');
 
 /**
@@ -379,8 +482,8 @@ async function withSlowStart(
     statusLines: string[];
   }) => Promise<void>,
 ) {
-  const server = await serveGated(PKG, SLOW_PORT);
-  const context = await browser.newContext({ baseURL: `http://127.0.0.1:${SLOW_PORT}` });
+  const server = await serveGated(PKG, OWN_PORT);
+  const context = await browser.newContext({ baseURL: `http://127.0.0.1:${OWN_PORT}` });
   try {
     const page = await context.newPage();
     await boot(page);

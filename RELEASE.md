@@ -19,6 +19,21 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### A start never erases what the app stored in a browser
+
+**What changes.** A start of the app never erases what is stored; only the
+person does. When the app cannot start in a browser, it restarts once. If that
+does not help, its page says why and offers two things: "Try again", which keeps
+everything, and "Reset local data and reload", which starts anew. This is the
+same in every build.
+
+The setting `opfs_wipe_on_recovery` under `[assets]` in `impresspress.toml` is
+gone, whatever its value.
+
+**Who has to act.** Whoever has `opfs_wipe_on_recovery` in an
+`impresspress.toml`: take the line out. `impresspress build` stops at it and
+says so. Visitors of an app: nobody.
+
 ### The password for the first administrator is used once and not kept
 
 **What changes.** `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD` and
@@ -1544,11 +1559,10 @@ the seed is left unrecorded so the next provisioning build runs it again:
   not promoted;
 - a native server refuses to start;
 - a browser build stops: `initialize()` fails with the error, at the same
-  stage as a migration file that fails on the data (`initialize`), and the
+  stage as a migration file that fails on the data (`start`), and the
   boot shell shows the cause. Any failed admin `Init` now stops a browser
   boot; before, the runtime booted on with the admin block failed for its
-  lifetime. A bundle built with `opfs_wipe_on_recovery` offers to erase the
-  local data for it, as it does for that stage.
+  lifetime.
 
 Before, the failure was only logged, and the deploy promoted a version with
 the row missing. The next Cloudflare cold isolate retried it, which is gone
@@ -1963,9 +1977,9 @@ wafer_run__auth__jwt_blocklist` on SQLite and D1, `table
 "wafer_run__auth__jwt_blocklist" does not exist` on PostgreSQL; D1 does not
 say which statement failed). A native server refuses to start and a
 Cloudflare deploy stops before promotion. In the browser it is the
-`initialize` stage, which erases and starts afresh in a build rendered to
-erase on recovery (the demo), as for any migration that fails ("Migrations:
-recorded per file", below). The remedy is that entry's: restore a backup
+`start` stage, as for any migration that fails ("Migrations: recorded per
+file", below): the app does not start, its page says why, and what is stored is
+kept. The remedy is that entry's: restore a backup
 taken before the upgrade, or recreate the database.
 
 **Rollback.** A build from before 018 sees a record it does not know and
@@ -2401,16 +2415,14 @@ migrating run after the upgrade decides from what the block recorded:
   deploy report. Remedy as native.
 - **Browser:** `initialize()` rejects with an error named
   `MigrationRefused`; the boot shell shows the cause and **Reset local data
-  and reload**, which erases only when the person chooses it, even in a
-  build that erases on recovery.
+  and reload**, which erases only when the person chooses it.
 
 A migration that **fails** rather than being refused — a statement the
 database rejects on the data it holds — is the ordinary error it always was:
 the file rolls back and runs again next time. In the browser it is the
-`initialize` stage, and a build rendered to erase on recovery (the demo, with
-`OPFS_WIPE_ON_RECOVERY`) erases the local database and starts afresh, by
-design; every block's list now runs before the runtime is built, so this
-applies to every block, not only admin.
+`start` stage, and the boot shell offers the same as for a refusal; every
+block's list now runs before the runtime is built, so this applies to every
+block, not only admin.
 
 **Rollback.**
 
@@ -2790,13 +2802,11 @@ removed by this change.
 (OPFS unavailable, or the file's read failed) used to start on an empty
 database, and its first flush wrote that empty database over the stored one.
 It now stops with a visible error at the new stage `open`, keeps the file,
-and offers "Try again". Builds rendered with `--opfs-wipe-on-recovery` do not
-erase for it either: only a database that was read and found unusable
-(stage `initialize`) is erased there.
+and offers "Try again".
 
 **Who has to act.** Nobody. The runtime and its `sw.js` must come from the same
 release, which `impresspress build` guarantees: an older `sw.js` reports the
-new error as stage `initialize`.
+new error as a failed `initialize()`.
 
 ### Cloudflare: `--password-hasher keep`, and verify probes the hasher
 

@@ -17,10 +17,10 @@ const RUNTIME_CACHE = '__impresspress_runtime';
 // A cause older than this was left for a navigation that never reached a
 // boot shell (the tab was closed first, or the static host could not be
 // reached for the shell). It is not about THIS load, and acting on it would
-// run a recovery — which may wipe local data — for a failure that is not
-// happening. An entry is acted on only if its age is between zero and this:
-// one with no timestamp, or one from the future (a clock that moved), cannot
-// be shown to be about this load either. (The same number as
+// restart the app for a failure that is not happening. An entry is acted on
+// only if its age is between zero and this: one with no timestamp, or one from
+// the future (a clock that moved), cannot be shown to be about this load
+// either. (The same number as
 // BOOT_PROBE_TIMEOUT_MS below by coincidence; neither is derived from the
 // other.)
 const STOP_CAUSE_MAX_AGE_MS = 60_000;
@@ -32,11 +32,9 @@ const STOP_CAUSE_MAX_AGE_MS = 60_000;
 // waits for the person.
 //
 // Its value is WHICH recovery was spent, because the screen that follows
-// says what did not help, and "the data was erased" must only be said where
-// it was: RECOVERY_ERASED once an erase has completed, RECOVERY_ERASE_FAILED
-// when one was tried and did not, RECOVERY_RESTARTED when none was.
+// says what did not help: RECOVERY_ERASE_FAILED when a reset was tried and
+// could not erase, RECOVERY_RESTARTED otherwise.
 const RECOVERY_DONE_KEY = '__impresspress_recovery_done';
-const RECOVERY_ERASED = 'erased';
 const RECOVERY_ERASE_FAILED = 'erase-failed';
 const RECOVERY_RESTARTED = 'restarted';
 // Every tab of this origin shares one worker and one set of local data, and
@@ -50,15 +48,11 @@ const RECOVERY_RESTARTED = 'restarted';
 //   sw.js gives each death an id; the tab that recovers writes it here
 //   before letting the lock go, and a tab that then finds its cause is for a
 //   recorded death does NOT replace or erase anything — the worker and the
-//   data now there are the ones the first tab's recovery made. It boots onto
-//   them like any other load.
+//   data now there are what the first tab's recovery, or its reset, left. It
+//   boots onto them like any other load.
 //
 // A death is forgotten after RECOVERED_MAX_AGE_MS; nothing can still hold
 // its cause by then (a cause is acted on for STOP_CAUSE_MAX_AGE_MS).
-//
-// Where the browser has no Web Locks the tabs cannot be kept apart, so the
-// AUTOMATIC recovery never erases there: it restarts, and erasing is left to
-// the person, on the stopped screen (`mayEraseAutomatically`).
 const RECOVERY_LOCK = '__impresspress_recovery';
 const RECOVERED_CACHE = '__impresspress_recovered';
 const RECOVERED_KEY = '/__impresspress_recovered';
@@ -103,47 +97,18 @@ const CONTROL_WAIT_MS = 10_000;
 // cause (`recoveryFailed`), whose "Try again" registers under another new
 // URL, one the CDN has never cached. Nothing is erased.
 const WORKER_URL = '/sw.js';
-// Whether the recovery may wipe OPFS. Set per-build via the
-// `opfs_wipe_on_recovery` field on the bundle config (CLI flag
-// `--opfs-wipe-on-recovery`). Demo builds set it true so a schema-drift
-// loop self-resolves; production apps whose OPFS holds user data leave
-// it false and surface the error instead. Even where it is true, only a
-// failure of the runtime's `initialize()` on the data it read is recovered
-// from by wiping — `erasesFor` is the one place that decides.
-const OPFS_WIPE_ON_RECOVERY = __OPFS_WIPE_ON_RECOVERY__;
-// The stage sw.js reports for a failure of the runtime's `initialize()` on
-// the data it read (`STAGE_INITIALIZE` there): bytes that are not a database,
-// migrating it, importing the seed. Its other stages, `STAGE_CONTENT` apart,
-// say nothing about the stored data:
-//   'load'    the wasm module could not be loaded;
-//   'build'   the runtime is not one the worker was built for: it was
-//             compiled for another sandbox mode, or does not know what the
-//             bundle offers. A bundle assembled from the wrong runtime,
-//             found before the database was opened, which only a rebuild of
-//             the bundle fixes;
-//   'open'    the database could not be read at all (sql.js would not load,
-//             OPFS was unavailable, the file's read failed), so nothing was
-//             learned about it;
-//   'migration' the database was read and its migration record disagrees
-//             with this bundle (an applied migration edited, a database a
-//             newer bundle migrated, a record from before the ledger that
-//             the history table marks unsupported or does not know, a schema
-//             that drifted): the code's refusal, which erasing would only
-//             hide. The stopped screen says it; "Reset" is the person's;
-//   'request' a started runtime died on a request.
-// Each is recovered from as any failure that keeps the data is: one restart,
-// then the stopped screen with the cause, which for 'build' says to rebuild.
-const STAGE_INITIALIZE = 'initialize';
-// And the one the stopped screen adds a sentence for (`renderStoppedUI`).
+// The stages of a failure (`STAGE_…` in sw.js) that this script tells apart.
+// None is a reason to erase what this browser stores for the app: a recovery
+// restarts and keeps it, and only the person erases, with "Reset".
+//
+// The database could not be read at all: the stopped screen adds a sentence
+// for it (`renderStoppedUI`).
 const STAGE_OPEN = 'open';
-// The one stage that does say something about the stored data, and is not
-// recovered from: the database this browser kept is gone, or the files of the
-// site it keeps are not what was stored, and there is nothing left to put them
-// right from (`STAGE_CONTENT` in sw.js). A restart would find the same, so
-// none is made, and the stopped screen comes at once. What else is stored may
-// well be good, so it is not erased either: that is the person's to say, with
-// "Reset". The cause is a sentence for them, shown without the words around it
-// that every other cause needs (`stoppedText`).
+// The database this browser kept is gone, or the files of the site it keeps
+// are not what was stored, and there is nothing left to put them right from. A
+// restart would find the same, so none is made, and the stopped screen comes
+// at once. The cause is a sentence for the person, shown without the words
+// around it that every other cause needs (`stoppedText`).
 const STAGE_CONTENT = 'content';
 // How long the shell waits for the app to answer, each time it asks
 // (`askApp`) — however many probes that takes. A pending Service Worker
@@ -279,58 +244,17 @@ async function dropCaches() {
 // taken before registering is held before any loader of the data could look
 // at it.
 const ERASE_LOCK = '__impresspress_erase';
-// Held by whoever is erasing, for as long as its erase is pending — a
-// button's reset or an automatic recovery, each across the wait for its
-// replacement to activate. It is how an automatic recovery that would erase
-// sees, without waiting, that another tab is already doing it
-// (`holdIfFree`) — and the order of the three locks is what keeps them from
-// waiting on each other: a button takes RESET_LOCK and ERASE_LOCK before
-// RECOVERY_LOCK; an automatic recovery takes RECOVERY_LOCK, then RESET_LOCK
-// only if it is free, then ERASE_LOCK, which only a holder of RESET_LOCK
-// ever takes (workers only look at it); and RECOVERY_LOCK is never held
-// while waiting for an activation.
-const RESET_LOCK = '__impresspress_reset';
 
-// Take `names`, one after another, and keep them until the returned
-// `release()` is called — a lock request whose callback would otherwise
-// have to span a wait for activation and a person's choice. Resolves once
-// all are held. In a browser with no Web Locks there is nothing to take.
-function holdLocks(names) {
+// Take ERASE_LOCK, and keep it until the returned `release()` is called: a lock
+// request whose callback would otherwise have to span a wait for activation and
+// a person's choice. In a browser with no Web Locks there is nothing to take.
+//
+// It is taken before RECOVERY_LOCK, and RECOVERY_LOCK is never held while
+// waiting for it or for an activation, so the two do not wait on each other.
+function holdEraseLock() {
     if (!(navigator.locks && navigator.locks.request)) return Promise.resolve(() => {});
-    const releases = [];
-    const take = (name) =>
-        new Promise((held) => {
-            navigator.locks.request(name, () => new Promise((release) => held(release)));
-        });
-    return (async () => {
-        for (const name of names) releases.push(await take(name));
-        return () => {
-            for (const release of releases.reverse()) release();
-            releases.length = 0;
-        };
-    })();
-}
-
-// Take `names` as `holdLocks` does — but the first only if it is free now:
-// `null`, without waiting, when another tab holds it (an erase is under way
-// there, RESET_LOCK says).
-function holdIfFree(names) {
-    if (!(navigator.locks && navigator.locks.request)) return Promise.resolve(() => {});
-    return new Promise((done) => {
-        navigator.locks.request(names[0], { ifAvailable: true }, (lock) => {
-            if (lock === null) {
-                done(null);
-                return null;
-            }
-            return new Promise((releaseFirst) => {
-                holdLocks(names.slice(1)).then((releaseRest) =>
-                    done(() => {
-                        releaseRest();
-                        releaseFirst();
-                    }),
-                );
-            });
-        });
+    return new Promise((held) => {
+        navigator.locks.request(ERASE_LOCK, () => new Promise((release) => held(release)));
     });
 }
 
@@ -396,13 +320,6 @@ async function eraseData() {
     }
 }
 
-// Note in RECOVERY_DONE_KEY that an erase was tried, and whether it
-// completed — "erased" only once it has, so what the stopped screen later
-// says was done is what was done.
-function noteErase(erased) {
-    sessionStorage.setItem(RECOVERY_DONE_KEY, erased ? RECOVERY_ERASED : RECOVERY_ERASE_FAILED);
-}
-
 // Run `act` holding RECOVERY_LOCK, where the browser has Web Locks; without
 // them, just run it (RECOVERY_LOCK says what is given up then).
 function underRecoveryLock(act) {
@@ -410,12 +327,6 @@ function underRecoveryLock(act) {
         return navigator.locks.request(RECOVERY_LOCK, act);
     }
     return act();
-}
-
-// Whether the automatic recovery may erase at all in this browser: only
-// where tabs can be kept from doing it twice.
-function mayEraseAutomatically() {
-    return Boolean(navigator.locks && navigator.locks.request);
 }
 
 // The deaths recovered from on this origin, most recent last, without the
@@ -472,10 +383,8 @@ function stoppedText(failure) {
 // What sw.js reported, as this shell holds it: `cause` is its reason,
 // `stage` where it failed, `id` which death it was, `runtime` which version
 // died (the runtime binary it was built for, `RUNTIME_URL` there). Each is
-// whatever arrived, held as the type it should be; a stage that is missing
-// or unknown (a worker from an older build) is one that does not erase,
-// because `erasesFor` asks for exactly one value, and a missing id is one
-// that matches no recorded death.
+// whatever arrived, held as the type it should be; a missing id is one that
+// matches no recorded death.
 function reported(cause, stage, id, runtime) {
     return {
         cause: String(cause),
@@ -483,20 +392,6 @@ function reported(cause, stage, id, runtime) {
         id: typeof id === 'string' ? id : '',
         runtime: typeof runtime === 'string' ? runtime : '',
     };
-}
-
-// Whether recovering from `failure` — automatically, or from the retry
-// button — erases the data this browser stores for the app. The only gate in
-// front of the OPFS wipe a recovery does: the build must allow it AND the
-// failure must be the runtime's `initialize()` on the data it read (stage
-// `initialize`), the one failure that can mean the stored data is not what
-// this build can use. A module that could not be loaded, a database that
-// could not be read at all (`open`), a migration the runtime refused
-// (`migration`), a request the runtime died on and a probe that ran out of
-// time are not evidence of that, and the wipe cannot be undone. (sw.js states the same
-// rule as `recoveryErases`, to word its 503.)
-function erasesFor(failure) {
-    return OPFS_WIPE_ON_RECOVERY && failure.stage === STAGE_INITIALIZE;
 }
 
 // Whether something stamped `at` is about the load in progress: its age is
@@ -843,13 +738,12 @@ async function replaceWorker({ failure }) {
 }
 
 // A recovery started from a button, then the app from its boot URL — on this
-// same document. `erase` says whether it takes the local data with it;
-// `forget` (the reset) also clears what else this browser keeps for the
-// app; `notStarting` is the version a button on the not-started screen was
-// pressed about, which is replaced, never waited for again
-// (`updateUnderway`). If another tab has meanwhile recovered from the same
-// death, nothing is replaced or erased again: this tab boots onto what that
-// tab left.
+// same document. `erase` (the reset) says whether it takes the local data
+// with it, and what else this browser keeps for the app; `notStarting` is the
+// version a button on the not-started screen was pressed about, which is
+// replaced, never waited for again (`updateUnderway`). If another tab has
+// meanwhile recovered from the same death, nothing is replaced or erased
+// again: this tab boots onto what that tab left.
 //
 // When it erases, the erase has two runtimes to stay clear of, and each
 // holds the database in memory and writes it back when it flushes:
@@ -860,9 +754,8 @@ async function replaceWorker({ failure }) {
 //   activates a new version only once the old one is between events, and
 //   sends it none after — which is when the old worker is done writing.
 // - the REPLACEMENT, which must not load the data before it is erased. So
-//   ERASE_LOCK (and RESET_LOCK, which tells other tabs a reset is under
-//   way) is taken BEFORE the replacement is registered — and before
-//   RECOVERY_LOCK, as RESET_LOCK explains — and held across the
+//   ERASE_LOCK is taken BEFORE the replacement is registered — and before
+//   RECOVERY_LOCK, as `holdEraseLock` explains — and held across the
 //   wait for it to activate, until the erase is done; no worker loads the
 //   data while the lock is held.
 //
@@ -874,11 +767,9 @@ async function replaceWorker({ failure }) {
 // not activate a new version while the old one is in the middle of an event
 // (measured in Chromium — `skipWaiting()` notwithstanding). Until then
 // nothing has been erased; after CONTROL_WAIT_MS the person is asked
-// (`renderNotStartedUI`), and the locks are let go only if they start over.
-// Holding them blocks no other tab's boot: an automatic recovery that would
-// erase sees RESET_LOCK held and leaves the transition to this reset.
-async function recoverFromButton({ erase, forget, failure, notStarting = null }, status) {
-    // The erase's locks, while this button holds them (see below).
+// (`renderNotStartedUI`), and the lock is let go only if they start over.
+async function recoverFromButton({ erase, failure, notStarting = null }, status) {
+    // The erase's lock, while this button holds it (see below).
     let release = () => {};
     const letGo = () => {
         release();
@@ -888,8 +779,8 @@ async function recoverFromButton({ erase, forget, failure, notStarting = null },
         let replaced = false;
         // Before any replacement exists — this button's own, or an update's
         // — so none can load the data before the erase; and before
-        // RECOVERY_LOCK (RESET_LOCK says why).
-        if (erase) release = await holdLocks([RESET_LOCK, ERASE_LOCK]);
+        // RECOVERY_LOCK (`holdEraseLock` says why).
+        if (erase) release = await holdEraseLock();
         const registration = await underRecoveryLock(async () => {
             if (failure !== null && (await recoveryOf(failure)) !== null) {
                 letGo();
@@ -916,13 +807,13 @@ async function recoverFromButton({ erase, forget, failure, notStarting = null },
                 if (erase && replaced) {
                     const erased = await eraseData();
                     letGo();
-                    noteErase(erased);
                     if (!erased) {
-                        renderEraseFailedUI({ erase, forget, failure }, worker, status);
+                        sessionStorage.setItem(RECOVERY_DONE_KEY, RECOVERY_ERASE_FAILED);
+                        renderEraseFailedUI(worker, status);
                         return;
                     }
                 }
-                if (forget) {
+                if (erase) {
                     try { localStorage.clear(); } catch (_) {}
                     try { sessionStorage.clear(); } catch (_) {}
                 }
@@ -1006,7 +897,7 @@ const MODELS_KEPT = 'Any AI models already downloaded are kept.';
 const LEAVE_PRIVATE_WINDOW = 'If this is a private window, open the page in a normal one.';
 
 // "Reset local data and reload", on both screens below: erase the app's
-// local data — OPFS, whatever the build and whatever the failure — and its
+// local data — OPFS, whatever the failure — and its
 // own caches (`dropCaches`), clear `localStorage` and `sessionStorage`, and
 // start the app from its boot URL on a new worker. IndexedDB is not
 // touched, and neither are the model weights the page engines downloaded:
@@ -1019,7 +910,7 @@ function resetButton(failure, status, busy = 'Resetting…') {
         label: 'Reset local data and reload',
         busy,
         style: 'danger',
-        act: () => recoverFromButton({ erase: true, forget: true, failure }, status),
+        act: () => recoverFromButton({ erase: true, failure }, status),
     };
 }
 
@@ -1029,11 +920,9 @@ function resetButton(failure, status, busy = 'Resetting…') {
 //
 // The retry is `recoverFromButton` for this failure — what the automatic
 // recovery would do for it, except that it starts the app from its boot URL
-// and not from this page, which one return to has already failed on — and
-// where that erases local data (`erasesFor`) the button is labelled as
-// erasing, not offered as the harmless option. `spent` is the recovery that
-// did not help (RECOVERY_DONE_KEY's value), so the first sentence is about
-// what was actually done; `null`, and it says nothing, when nothing was.
+// and not from this page, which one return to has already failed on. `spent`
+// is the recovery that did not help (RECOVERY_DONE_KEY's value), so the first
+// sentence is about what was actually done; `null`, and it says nothing, when nothing was.
 //
 // Where the database could not be read, the person is told about private
 // windows too. In Safari's, `getDirectory()` fails with the `UnknownError` that
@@ -1043,19 +932,14 @@ function resetButton(failure, status, busy = 'Resetting…') {
 function renderStoppedUI(failure, spent, status) {
     // Read before the card is replaced: the title lives inside it.
     const name = appTitle();
-    const erases = erasesFor(failure);
     let tried = "Restarting it didn't help. ";
     if (spent === null) {
         tried = '';
-    } else if (spent === RECOVERY_ERASED) {
-        tried = "Erasing the data stored locally in this browser and restarting didn't resolve it. ";
     } else if (spent === RECOVERY_ERASE_FAILED) {
         tried = "The data stored locally in this browser could not be erased, and restarting didn't help. ";
     }
     const elsewhere = failure.stage === STAGE_OPEN ? `${LEAVE_PRIVATE_WINDOW} ` : '';
-    const offered = erases
-        ? `You can erase the data stored locally in this browser and try again, or reset, which also clears the app's other settings in this browser. Both start the app from its first page. ${MODELS_KEPT}`
-        : `You can try again, which keeps the data stored locally in this browser, or reset, which erases it. Both start the app from its first page. ${MODELS_KEPT}`;
+    const offered = `You can try again, which keeps the data stored locally in this browser, or reset, which erases it. Both start the app from its first page. ${MODELS_KEPT}`;
     renderChoices({
         title: `${name} couldn't start`,
         said: stoppedText(failure) + (failure.stage === STAGE_CONTENT ? '.' : ''),
@@ -1063,10 +947,10 @@ function renderStoppedUI(failure, spent, status) {
         buttons: [
             {
                 id: 'impresspress-retry',
-                label: erases ? 'Erase local data and try again' : 'Try again',
+                label: 'Try again',
                 busy: 'Trying again…',
                 style: 'primary',
-                act: () => recoverFromButton({ erase: erases, forget: false, failure }, status),
+                act: () => recoverFromButton({ erase: false, failure }, status),
             },
             resetButton(failure, status),
         ],
@@ -1076,9 +960,8 @@ function renderStoppedUI(failure, spent, status) {
 // Shown when a button was to erase the local data and the erase did not
 // complete. The app is not entered as though it had: the person is told, and
 // chooses between trying the erase again and going on with the data as it
-// is. `request` is what the button asked for; `worker` is the replacement
-// already in place.
-function renderEraseFailedUI(request, worker, status) {
+// is. `worker` is the replacement already in place.
+function renderEraseFailedUI(worker, status) {
     const name = appTitle();
     renderChoices({
         title: `${name}'s local data could not be erased`,
@@ -1092,7 +975,7 @@ function renderEraseFailedUI(request, worker, status) {
                 style: 'primary',
                 // The death, if there was one, is on record by now: what is
                 // left to do is the erase.
-                act: () => recoverFromButton({ ...request, failure: null }, status),
+                act: () => recoverFromButton({ erase: true, failure: null }, status),
             },
             {
                 id: 'impresspress-continue',
@@ -1138,7 +1021,7 @@ function renderWaitingUI(target, worker, status, waitedMs) {
                 label: 'Restart it',
                 busy: STOPPING,
                 style: 'plain',
-                act: () => recoverFromButton({ erase: false, forget: false, failure: null }, status),
+                act: () => recoverFromButton({ erase: false, failure: null }, status),
             },
             resetButton(null, status, STOPPING),
         ],
@@ -1156,9 +1039,9 @@ function renderWaitingUI(target, worker, status, waitedMs) {
 // of is what they are the way out of.
 //
 // `leave` ends the wait and lets go of what it was holding — a reset's erase
-// locks — before "Restart it" or the reset starts over: a reset held up
-// behind its own predecessor's locks would wait for ever. "Keep waiting"
-// keeps them.
+// lock — before "Restart it" or the reset starts over: a reset held up
+// behind its own predecessor's lock would wait for ever. "Keep waiting"
+// keeps it.
 function renderNotStartedUI(status, waitedMs, notStarting, resume, leave) {
     const name = appTitle();
     const STOPPING = 'Waiting for the app to stop…';
@@ -1182,7 +1065,7 @@ function renderNotStartedUI(status, waitedMs, notStarting, resume, leave) {
                 act: () => {
                     leave();
                     return recoverFromButton(
-                        { erase: false, forget: false, failure: null, notStarting },
+                        { erase: false, failure: null, notStarting },
                         status,
                     );
                 },
@@ -1192,7 +1075,7 @@ function renderNotStartedUI(status, waitedMs, notStarting, resume, leave) {
                 act: () => {
                     leave();
                     return recoverFromButton(
-                        { erase: true, forget: true, failure: null, notStarting },
+                        { erase: true, failure: null, notStarting },
                         status,
                     );
                 },
@@ -1219,8 +1102,7 @@ function renderNotStartedUI(status, waitedMs, notStarting, resume, leave) {
 //               start on the data the dead one could not — and the death is
 //               recorded as recovered from, so other tabs join it.
 //               `registration` is bringing that version in.
-// - `recovered` the worker was replaced (and the data erased, where
-//               `erasesFor` and `mayEraseAutomatically` allow).
+// - `recovered` the worker was replaced; the data stored here is kept.
 //               `registration` is bringing the replacement in.
 // - `unreplaced` the replacement could not be registered (`error`): the
 //               stopped screen is shown, `recoveryFailed`.
@@ -1241,30 +1123,13 @@ async function recoverIfStopped(status) {
             return { kind: 'updating', registration: current };
         }
         if (failure.stage === STAGE_CONTENT) return { kind: 'stopped', failure, spent };
-        const erase = erasesFor(failure) && mayEraseAutomatically();
-        // To erase, RESET_LOCK and ERASE_LOCK are taken before the
-        // replacement is registered and kept — past RECOVERY_LOCK — until the
-        // erase, which `boot` does once the replacement has activated
-        // (`replaceWorker` says why). If a reset in another tab already holds
-        // RESET_LOCK it owns this transition: it is bringing in a replacement
-        // and will erase before that replacement loads anything. Replacing
-        // over it would discard its replacement; this tab boots onto what
-        // that reset brings in.
-        let eraseAfter = null;
-        if (erase) {
-            eraseAfter = await holdIfFree([RESET_LOCK, ERASE_LOCK]);
-            if (eraseAfter === null) return { kind: 'joined', failure };
-        }
         status.textContent =
             stoppedText(failure) +
-            (erase
-                ? ' — recovering; the data stored locally in this browser is being erased…'
-                : ' — restarting it; the data stored locally in this browser is kept…');
+            ' — restarting it; the data stored locally in this browser is kept…';
         try {
             const registration = await replaceWorker({ failure });
-            return { kind: 'recovered', registration, failure, eraseAfter };
+            return { kind: 'recovered', registration, failure };
         } catch (error) {
-            if (eraseAfter) eraseAfter();
             return { kind: 'unreplaced', failure, error };
         }
     });
@@ -1555,15 +1420,8 @@ async function boot() {
         // Recovery path: a SW self-destructed and left its cause, for this
         // page (the breaker) or for whichever boot shell loaded next (the
         // cache entry). Replace the worker in place and drop the app's own
-        // caches (`dropCaches`) — and OPFS too, where `erasesFor` allows it.
-        //
-        // The OPFS wipe is for the schema-drift class of bug: if the OPFS DB
-        // was written by a prior build with an incompatible schema, a fresh
-        // worker against the same OPFS will keep failing `initialize()` and
-        // re-entering recovery (caches + SW are already innocent in that
-        // scenario). For a browser-local demo this costs the user's local
-        // rows but breaks the loop; that trade-off is what
-        // OPFS_WIPE_ON_RECOVERY opts into.
+        // caches (`dropCaches`). What the app stored in this browser is
+        // kept: only the person erases it, with "Reset".
         const recovery = await recoverIfStopped(status);
         if (recovery.kind === 'stopped') {
             renderStoppedUI(recovery.failure, recovery.spent, status);
@@ -1602,28 +1460,14 @@ async function boot() {
                 console.warn('[__APP_NAME__] SW update check failed:', e);
             }
         }
-        // The erase an automatic recovery holds the locks for, if any: it
-        // runs once the replacement has activated (`replaceWorker` says why),
-        // and lets the locks go — as does anything that ends the wait.
-        const letGo = () => {
-            const release = recovery.eraseAfter;
-            recovery.eraseAfter = null;
-            if (release) release();
-        };
         await whenActivated(
             registration,
             status,
             async (worker) => {
-                if (recovery.eraseAfter) {
-                    const erased = await eraseData();
-                    letGo();
-                    noteErase(erased);
-                }
                 status.textContent = `Loading ${appTitle()}...`;
                 await enterApp(destination(), worker, status, 0);
             },
             (error) => {
-                letGo();
                 if (recovery.kind === 'recovered') {
                     recoveryFailed(recovery.failure, error, status);
                     return;
@@ -1631,7 +1475,6 @@ async function boot() {
                 status.textContent = 'Error: ' + error.message;
                 console.error('[__APP_NAME__] Boot error:', error);
             },
-            letGo,
         );
     } catch (error) {
         status.textContent = 'Error: ' + error.message;

@@ -2,9 +2,7 @@
 // (`loader_recovery.test.mjs`, `loader_preflight.test.mjs`). The counterpart
 // of `harness.mjs`, and run the same way: the tests in
 // `tests/bundle_integration.rs` that name the two files render the shipped
-// `loader.js.tmpl` with the real bundler — once per value of
-// `opfs_wipe_on_recovery` — and pass the two paths in `LOADER_JS` and
-// `LOADER_JS_WIPE`.
+// `loader.js.tmpl` with the real bundler and pass the path in `LOADER_JS`.
 //
 // `loader.js` is a classic script whose last statement is `boot();`. One
 // substitution is made: that statement becomes `return boot();`, so a test can
@@ -27,7 +25,7 @@ function source(variable) {
   return rendered.replace(/\nboot\(\);\n$/, '\nreturn boot();\n');
 }
 
-const SOURCES = { plain: source('LOADER_JS'), wipe: source('LOADER_JS_WIPE') };
+const SOURCE = source('LOADER_JS');
 // The rendering with a shell path of its own (`[app] shell_path`), read the
 // first time a test asks for it — see `NON_ROOT_SHELL`.
 let nonRootShellSource;
@@ -108,7 +106,7 @@ function setTimeoutDelays(source) {
   return delays;
 }
 
-const DELAYS = timerDelays(SOURCES.plain);
+const DELAYS = timerDelays(SOURCE);
 
 export const ORIGIN = 'https://app.example';
 export const STOP_CACHE = '__impresspress_sw_stopped';
@@ -181,7 +179,6 @@ function element() {
 ///                 the browser would not make or finish: WebKit rejects every
 ///                 request a document makes once a navigation away from it
 ///                 has begun, the request under way included
-/// - `wipe`      — the `opfs_wipe_on_recovery` rendering
 /// - `nonRootShell` — the rendering whose shell is not at `/`
 ///                 (`NON_ROOT_SHELL`)
 /// - `shellIsBoot` — the rendering whose shell is not at `/` and is its boot
@@ -232,8 +229,6 @@ function element() {
 ///                 shell's question about its version; `false` is a worker
 ///                 from before the question existed, and the wait for its
 ///                 answer runs out at once
-/// - `heldElsewhere` — the Web Locks another tab holds: a request for one
-///                 asked only if available gets `null`
 /// - `installs: 'stalls'` — a newly registered worker that installs and then
 ///                 never activates (as Chromium has been seen to leave one);
 ///                 the wait for it runs out at once. Where the origin has a
@@ -275,7 +270,6 @@ export function loadShell({
   session = {},
   stop,
   probe,
-  wipe = false,
   nonRootShell: atNonRootShell = false,
   shellIsBoot: atShellIsBoot = false,
   now = 1_000_000,
@@ -293,7 +287,6 @@ export function loadShell({
   installs = true,
   update,
   answersRuntime = true,
-  heldElsewhere = [],
   opfsFiles = ['app.sqlite'],
   title = 'Kiln & Co',
   documentTitle = title,
@@ -646,13 +639,8 @@ export function loadShell({
     // work was done holding it. The recovery lock's requests are recorded
     // with the state they were made in.
     navigator.locks = {
-      request: async (name, options, callback) => {
-        const act = typeof options === 'function' ? options : callback;
-        const ifAvailable = typeof options === 'object' && options.ifAvailable;
-        if (heldElsewhere.includes(name) || held.has(name)) {
-          if (ifAvailable) return act(null);
-          throw new Error(`the lock ${name} was requested while held`);
-        }
+      request: async (name, act) => {
+        if (held.has(name)) throw new Error(`the lock ${name} was requested while held`);
         if (name === RECOVERY_LOCK) {
           lockRequests.push({ name, registrations: registered, unregistered, opfs: [...opfs] });
         }
@@ -750,7 +738,7 @@ export function loadShell({
       ? shellIsBoot()
       : atNonRootShell
         ? nonRootShell()
-        : SOURCES[wipe ? 'wipe' : 'plain']
+        : SOURCE
   );
   const booted = run(
     window,

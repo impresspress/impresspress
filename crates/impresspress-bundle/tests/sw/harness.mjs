@@ -46,8 +46,7 @@ function source(variable) {
 
 // Each rendering, read the first time a worker asks for it, so a test file
 // needs only the variables it uses. `SW_JS` is the default rendering;
-// `SW_JS_WIPE` the one with `opfs_wipe_on_recovery`, whose answers say what a
-// reload erases; `sw_sandbox_mode.test.mjs` adds one per sandbox mode, one for
+// `sw_sandbox_mode.test.mjs` adds one per sandbox mode, one for
 // a workspace that offers pages only and one
 // for a workspace built with an export shell.
 const SOURCES = new Map();
@@ -109,8 +108,7 @@ function sandboxOf(rendered) {
 /// the rendering's shell path (`/` but where `shell_path` says otherwise,
 /// and then LANDING_HTML at `/`) and nothing else — a plain file server,
 /// with no fallback for the paths only the runtime serves, and the runtime
-/// binary at RUNTIME_URL. `wipe`
-/// picks the `opfs_wipe_on_recovery` rendering; `variable` names any other
+/// binary at RUNTIME_URL. `variable` names another
 /// rendering by the environment variable it was passed in.
 ///
 /// The worker starts as an INSTALLED one: its runtime binary is already kept
@@ -119,8 +117,8 @@ function sandboxOf(rendered) {
 /// promise: an erase another tab holds ERASE_LOCK for until it settles.
 /// `runtime.superseded` gives the registration a newer version waiting. `runtime.quotaFull` makes
 /// every put into the runtime cache fail as a full quota does.
-export async function loadWorker(runtime = {}, { wipe = false, variable } = {}) {
-  const source = rendering(variable ?? (wipe ? 'SW_JS_WIPE' : 'SW_JS'));
+export async function loadWorker(runtime = {}, { variable } = {}) {
+  const source = rendering(variable ?? 'SW_JS');
   const shellUrl = shellUrlOf(source);
   const listeners = {};
   const network = [];

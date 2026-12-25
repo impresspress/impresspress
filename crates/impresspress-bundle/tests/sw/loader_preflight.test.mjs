@@ -70,20 +70,19 @@ for (const { what, browser, reads } of LACKING) {
   });
 
   // Somebody who comes back: an earlier visit left a worker and data, and what
-  // that worker last reported is the one failure a build like this one erases
-  // the data for. This page neither acts on the report nor uses it up.
+  // that worker last reported is a failure to recover from. This page neither
+  // acts on the report nor uses it up.
   test(`${what} keeps the worker and the data an earlier visit left`, async () => {
     const now = 1_000_000;
     const session = {
-      [BREAKER]: JSON.stringify({ cause: 'it stopped', stage: 'initialize', id: '', runtime: '', at: now })
+      [BREAKER]: JSON.stringify({ cause: 'it stopped', stage: 'start', id: '', runtime: '', at: now })
     };
     const shell = loadShell({
       ...browser,
       registeredUrl: '/sw.js',
-      stop: { reason: 'it stopped', stage: 'initialize', at: now - 1_000 },
+      stop: { reason: 'it stopped', stage: 'start', at: now - 1_000 },
       session,
-      now,
-      wipe: true
+      now
     });
     await shell.booted;
 
@@ -138,8 +137,7 @@ test('storage that goes on failing ends on the two buttons, with the data kept',
   const visit = {
     directory: 'fails',
     registeredUrl: '/sw.js',
-    probe: () => stoppedResponse('the stored database could not be read', 'open'),
-    wipe: true
+    probe: () => stoppedResponse('the stored database could not be read', 'open')
   };
   const loads = [];
   for (let load = 0; load < 3; load += 1) {

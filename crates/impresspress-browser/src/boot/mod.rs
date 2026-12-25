@@ -358,10 +358,9 @@ impl BrowserServices {
 /// (`impresspress_core::migration_helper::Refusal`): an edited migration, a
 /// database a newer bundle migrated, a record the history table marks
 /// unsupported or does not know, a schema that drifted. `sw.js` keys its
-/// non-erasing `migration` stage on it (`STAGE_MIGRATION` in
+/// `migration` stage on it (`STAGE_MIGRATION` in
 /// `impresspress-bundle`'s `sw.js.tmpl`): the refusal is about the code
-/// against the record, not about the data, and a wipe would hide the very
-/// error it reports.
+/// against the record, not about the data.
 pub const MIGRATION_REFUSED: &str = "MigrationRefused";
 
 /// Apply every block's pending migrations
@@ -375,7 +374,7 @@ pub const MIGRATION_REFUSED: &str = "MigrationRefused";
 ///
 /// Any other failure — a file whose statements fail on the data, a database
 /// that cannot be read — is a plain error, which `sw.js` reports as its
-/// `initialize` stage ([`migration_error`]).
+/// `start` stage ([`migration_error`]).
 async fn apply_block_migrations(
     db: &std::sync::Arc<dyn wafer_core::interfaces::database::service::DatabaseService>,
 ) -> Result<(), JsValue> {

@@ -2,11 +2,10 @@
 // has not answered.
 //
 // Five things here guard something that cannot be taken back or that never
-// ends: a recovery may ERASE the app's local data (so it must only do that
-// for a failure of the runtime's `initialize()` on the data it read, never
-// for a database it could not read, and one that is about this load); it
-// must run automatically at most once per failure (so the cause
-// stays on screen instead of looping) and once per death across tabs (so one
+// ends: nothing ERASES the app's local data but a button a person presses; a
+// recovery acts only on a cause that is about this load, and runs by itself at
+// most once per failure (so the cause stays on screen instead of looping) and
+// once per death across tabs (so one
 // tab does not undo another's); a boot probe the runtime dies on must not be
 // mistaken for a boot that worked; and a start that is only slow must not be
 // killed by the page waiting for it.
@@ -16,15 +15,12 @@
 // document. Nothing is unregistered and nothing navigates until the app has
 // answered a probe.
 //
-// Every road into a recovery, and what it does to local data (OPFS) in a
-// build rendered with `opfs_wipe_on_recovery` (in a default build nothing
-// but "Reset" ever erases):
+// Every road into a recovery, and what it does to local data (OPFS):
 //
 //   reported by the worker — its `sw-self-destruct` message (the breaker),
 //   the cause it left in Cache Storage, or its 503 to the boot probe —
-//     with stage `initialize`                   recovers once, ERASES
-//     with stage `load`, `build`, `open`
-//       or `request`                            restarts once, keeps data
+//     with stage `load`, `build`, `open`,
+//       `migration`, `start` or `request`       restarts once, keeps data
 //     with stage `content`                      the stopped screen, keeps data
 //     with no stage, or one not known           restarts once, keeps data
 //     for a death another tab recovered from    nothing replaced or erased
@@ -33,13 +29,12 @@
 //                                               the update owns it
 //     while an update's install fails           restarts once, as above
 //     and the replacement cannot be brought in  the stopped screen
-//     in a browser with no Web Locks            restarts once, keeps data
 //   a cause entry or breaker that is stale, undated or malformed   no recovery
 //   the boot probe ran out of time (either branch)       waits; asks; keeps data
 //   the worker does not take the page                    asks; keeps data
 //   the boot probe could not be made (it threw)          no recovery; asks again
 //   the worker could not be registered                   no recovery
-//   the retry button on the stopped screen               as the failure shown
+//   "Try again" on the stopped screen                    keeps data
 //   "Keep waiting" / "Restart it" on the waiting screen  keep data
 //   "Reset local data and reload"                        the person's choice: erases
 import test from 'node:test';
@@ -65,7 +60,6 @@ import {
 const NOW = 1_000_000;
 const CAUSE = 'runtime initialize() failed: Error: migration 0007 failed';
 const STOPPED = `The app's runtime stopped: ${CAUSE}`;
-const ERASING = `${STOPPED} — recovering; the data stored locally in this browser is being erased…`;
 const KEEPING = `${STOPPED} — restarting it; the data stored locally in this browser is kept…`;
 // The script URL a recovery registers its replacement under.
 const REPLACEMENT = `/sw.js?recovery=${NOW}`;
@@ -84,14 +78,14 @@ const sessionOf = (shell) => Object.fromEntries(shell.session.map);
 /// button: nothing unregistered, the app's own caches dropped and every other
 /// cache left (`caches`: the model weights the engines keep, and the record
 /// of deaths), the replacement registered under a new script URL, and what
-/// was done noted. `erased` is whether it took the local data with it.
-function assertReplaced(shell, { erased, automatic = true, caches = MODEL_CACHES }) {
-  if (automatic) assert.ok(shell.statusLines.includes(erased ? ERASING : KEEPING), shell.statusLines);
-  assert.deepEqual(shell.written(RECOVERY_DONE).slice(-1), [erased ? 'erased' : 'restarted']);
+/// was done noted. The local data is kept.
+function assertReplaced(shell, { automatic = true, caches = MODEL_CACHES } = {}) {
+  if (automatic) assert.ok(shell.statusLines.includes(KEEPING), shell.statusLines);
+  assert.deepEqual(shell.written(RECOVERY_DONE).slice(-1), ['restarted']);
   assert.equal(shell.unregistered(), 0, 'a dead worker is replaced, never unregistered');
   assert.deepEqual(shell.cacheNames(), caches);
   assert.equal(shell.registeredUrls.filter((url) => url === REPLACEMENT).length, 1);
-  assert.deepEqual(shell.opfs(), erased ? [] : ['app.sqlite']);
+  assert.deepEqual(shell.opfs(), ['app.sqlite']);
 }
 
 /// …and, the app having answered the probe that follows on the same
@@ -140,7 +134,7 @@ test('an insecure page says to use https or localhost, and touches nothing', asy
   // A browser offers no service worker to a page that is not a secure
   // context, so the shell must say that rather than blame the browser — and
   // must not reach for a worker, a cause or the local data on the way.
-  const shell = loadShell({ stop: left('initialize'), now: NOW, wipe: true, secure: false });
+  const shell = loadShell({ stop: left('start'), now: NOW, secure: false });
   await shell.booted;
 
   assert.equal(shell.statusLines.length, 1, String(shell.statusLines));
@@ -153,30 +147,22 @@ test('an insecure page says to use https or localhost, and touches nothing', asy
 });
 
 // ---------------------------------------------------------------------------
-// The wipe gate
+// No start erases
 // ---------------------------------------------------------------------------
-
-test('an initialize() failure is recovered from by erasing, in a build rendered to', async () => {
-  const shell = loadShell({ stop: left('initialize'), now: NOW, wipe: true });
-  await shell.booted;
-
-  assertReplaced(shell, { erased: true });
-  assertEntered(shell);
-});
 
 // A recovery drops the caches that are the app's — the runtime binary the
 // worker kept, any stop cause still left — BY NAME, and nothing else: the
 // model weights the page engines' libraries keep in Cache Storage (WebLLM,
 // transformers.js) are hundreds of MB to several GB, and no runtime failure
-// is fixed by downloading them again. Checked on the recovery that erases
-// most. (The cause this load acted on is gone before `dropCaches` runs —
+// is fixed by downloading them again. (The cause this load
+// acted on is gone before `dropCaches` runs —
 // `takeStopCause` deletes it as it reads it — so the stop-cause drop is
 // checked by the next test.)
-test('a recovery that erases drops the app’s own caches by name and keeps the model weights', async () => {
-  const shell = loadShell({ stop: left('initialize'), now: NOW, wipe: true });
+test('a recovery drops the app’s own caches by name and keeps the model weights', async () => {
+  const shell = loadShell({ stop: left('start'), now: NOW });
   await shell.booted;
 
-  assert.deepEqual(shell.opfs(), [], 'the erase ran');
+  assertReplaced(shell);
   for (const name of MODEL_CACHES) {
     assert.ok(shell.cacheNames().includes(name), `${name} survived the recovery`);
   }
@@ -208,79 +194,67 @@ test('a recovery drops a stop cause the dead worker left after this load read it
   }
 });
 
-test('the same failure in a default build restarts and keeps the data', async () => {
-  const shell = loadShell({ stop: left('initialize'), now: NOW });
-  await shell.booted;
-
-  assertReplaced(shell, { erased: false });
-  assertEntered(shell);
-});
-
-// None says anything about the stored data: a module that could not be
+// Whatever stopped the runtime, a start keeps what is stored. Most of these
+// say nothing about it: a module that could not be
 // fetched is a network blip or a deploy in progress, a runtime compiled for
 // another sandbox mode than its worker is a build defect found before
 // `initialize()` opened anything, a database that could not be read was never
 // looked at, a migration the runtime refused is the code's verdict against
 // the record of what ran, and a runtime that died on a request had started on
-// that data. Nor does a stage this script does
-// not know, or none at all (a worker from before stages existed).
+// that data. A start that failed on the data
+// (`start`; `initialize` from a worker of an earlier build) can mean that it is
+// not what this build can use, and as well that the build is wrong or the
+// storage full. Whether it goes is the person's to say.
 for (const [name, stage] of [
   ['the wasm module could not be loaded (`load`)', 'load'],
   ['the runtime was compiled for another sandbox mode (`build`)', 'build'],
   ['the database could not be read (`open`)', 'open'],
   ['the runtime refused a migration (`migration`)', 'migration'],
   ['a started runtime died on a request (`request`)', 'request'],
+  ['the start failed after the database was read (`start`)', 'start'],
+  ['a worker of an earlier build says the same (`initialize`)', 'initialize'],
   ['the worker gave no stage', undefined],
   ['the worker gave a stage this build does not know', 'INITIALIZE'],
   ['the stage is not a string', { initialize: true }]
 ]) {
-  test(`a wipe-enabled build keeps the data when ${name} — on every road`, async () => {
-    const viaEntry = loadShell({ stop: left(stage), now: NOW, wipe: true });
+  test(`the data is kept when ${name} — on every road`, async () => {
+    const viaEntry = loadShell({ stop: left(stage), now: NOW });
     await viaEntry.booted;
-    assertReplaced(viaEntry, { erased: false });
+    assertReplaced(viaEntry);
 
     const viaBreaker = loadShell({
       session: { [BREAKER]: breaker(CAUSE, stage) },
-      now: NOW,
-      wipe: true
+      now: NOW
     });
     await viaBreaker.booted;
-    assertReplaced(viaBreaker, { erased: false });
+    assertReplaced(viaBreaker);
 
     // The 503 to the boot probe: this load sets the breaker, the next acts.
-    const probing = loadShell({ probe: stoppedResponse(CAUSE, stage), now: NOW, wipe: true });
+    const probing = loadShell({ probe: stoppedResponse(CAUSE, stage), now: NOW });
     await probing.booted;
     assert.deepEqual(probing.opfs(), ['app.sqlite']);
     assert.deepEqual(probing.registeredUrls, ['/sw.js']);
-    const viaProbe = loadShell({ session: sessionOf(probing), now: NOW, wipe: true });
+    const viaProbe = loadShell({ session: sessionOf(probing), now: NOW });
     await viaProbe.booted;
-    assertReplaced(viaProbe, { erased: false });
+    assertReplaced(viaProbe);
   });
 }
-
-test('the stage is a field, not the wording of the cause', async () => {
-  // CAUSE reads "runtime initialize() failed"; the worker says `request`.
-  const shell = loadShell({ stop: left('request'), now: NOW, wipe: true });
-  await shell.booted;
-
-  assertReplaced(shell, { erased: false });
-});
 
 // ---------------------------------------------------------------------------
 // The cause entry and the breaker: about this load, read once
 // ---------------------------------------------------------------------------
 
 // Each of these is an entry that cannot be shown to be about THIS load; each
-// must leave a wipe-enabled build untouched.
+// must leave everything untouched.
 for (const [name, stop] of [
-  ['older than a minute', { reason: CAUSE, stage: 'initialize', at: NOW - 60_001 }],
-  ['with no timestamp', { reason: CAUSE, stage: 'initialize' }],
-  ['with a timestamp that is not a number', { reason: CAUSE, stage: 'initialize', at: String(NOW) }],
-  ['from the future', { reason: CAUSE, stage: 'initialize', at: NOW + 1 }],
+  ['older than a minute', { reason: CAUSE, stage: 'start', at: NOW - 60_001 }],
+  ['with no timestamp', { reason: CAUSE, stage: 'start' }],
+  ['with a timestamp that is not a number', { reason: CAUSE, stage: 'start', at: String(NOW) }],
+  ['from the future', { reason: CAUSE, stage: 'start', at: NOW + 1 }],
   ['that is not an object', null]
 ]) {
   test(`a cause ${name} is discarded, not acted on`, async () => {
-    const shell = loadShell({ stop, now: NOW, wipe: true });
+    const shell = loadShell({ stop, now: NOW });
     await shell.booted;
 
     assertBootedNormally(shell);
@@ -291,16 +265,16 @@ for (const [name, stop] of [
 
 test('the age window is inclusive at both ends', async () => {
   for (const at of [NOW, NOW - 60_000]) {
-    const shell = loadShell({ stop: left('initialize', at), now: NOW });
+    const shell = loadShell({ stop: left('start', at), now: NOW });
     await shell.booted;
-    assertReplaced(shell, { erased: false });
+    assertReplaced(shell);
   }
 });
 
 test('a cause is read once: the entry is gone after the load that took it', async () => {
   // On the stopped screen, which deletes nothing else.
   const shell = loadShell({
-    stop: left('initialize', NOW),
+    stop: left('start', NOW),
     now: NOW,
     session: { [RECOVERY_DONE]: 'restarted' }
   });
@@ -315,12 +289,12 @@ test('a cause is read once: the entry is gone after the load that took it', asyn
 // load hours later.
 for (const [name, value] of [
   ['that this script did not write', 'not json'],
-  ['from before breakers were dated', JSON.stringify({ cause: CAUSE, stage: 'initialize' })],
-  ['older than a minute', breaker(CAUSE, 'initialize', { at: NOW - 60_001 })],
-  ['from the future', breaker(CAUSE, 'initialize', { at: NOW + 1 })]
+  ['from before breakers were dated', JSON.stringify({ cause: CAUSE, stage: 'start' })],
+  ['older than a minute', breaker(CAUSE, 'start', { at: NOW - 60_001 })],
+  ['from the future', breaker(CAUSE, 'start', { at: NOW + 1 })]
 ]) {
   test(`a breaker ${name} is discarded, not acted on`, async () => {
-    const shell = loadShell({ session: { [BREAKER]: value }, now: NOW, wipe: true });
+    const shell = loadShell({ session: { [BREAKER]: value }, now: NOW });
     await shell.booted;
 
     assertBootedNormally(shell);
@@ -336,22 +310,22 @@ test('what the worker posts to a listening shell is what the next load acts on',
   const first = loadShell({ probe: () => new Promise(() => {}) });
   // Registered before the probe; give boot() the turns to get there.
   await new Promise((resolve) => setImmediate(resolve));
-  first.post({ type: 'sw-self-destruct', reason: CAUSE, stage: 'initialize' });
-  assert.equal(first.session.getItem(BREAKER), breaker(CAUSE, 'initialize'));
+  first.post({ type: 'sw-self-destruct', reason: CAUSE, stage: 'start' });
+  assert.equal(first.session.getItem(BREAKER), breaker(CAUSE, 'start'));
 
-  const next = loadShell({ session: sessionOf(first), now: NOW, wipe: true });
+  const next = loadShell({ session: sessionOf(first), now: NOW });
   await next.booted;
-  assertReplaced(next, { erased: true });
+  assertReplaced(next);
   assert.equal(next.session.getItem(BREAKER), null, 'the breaker is consumed');
 });
 
 test('a probe the runtime dies on is not a boot that worked', async () => {
   // sw.js answers the probe 503 and navigates nobody. Going on as if it had
   // worked would land on the shell, probe and get the same answer — forever.
-  const shell = loadShell({ probe: stoppedResponse(CAUSE, 'initialize'), now: NOW, wipe: true });
+  const shell = loadShell({ probe: stoppedResponse(CAUSE, 'start'), now: NOW });
   await shell.booted;
 
-  assert.equal(shell.session.getItem(BREAKER), breaker(CAUSE, 'initialize'));
+  assert.equal(shell.session.getItem(BREAKER), breaker(CAUSE, 'start'));
   // A reload: the dead worker is still registered and answers it with this
   // shell, whatever the static host has at this address.
   assert.equal(shell.location.reloads, 1);
@@ -364,17 +338,16 @@ test('a probe the runtime dies on is not a boot that worked', async () => {
   // dies the same way, the recovery stays spent…
   const second = loadShell({
     session: sessionOf(shell),
-    probe: stoppedResponse(CAUSE, 'initialize'),
-    now: NOW,
-    wipe: true
+    probe: stoppedResponse(CAUSE, 'start'),
+    now: NOW
   });
   await second.booted;
-  assertReplaced(second, { erased: true });
-  assert.equal(second.session.getItem(RECOVERY_DONE), 'erased', 'a dead probe does not reset the guard');
+  assertReplaced(second);
+  assert.equal(second.session.getItem(RECOVERY_DONE), 'restarted', 'a dead probe does not reset the guard');
   assert.equal(second.location.reloads, 1);
 
   // …so the third load stops with the cause instead of going round.
-  const third = loadShell({ session: sessionOf(second), now: NOW, wipe: true });
+  const third = loadShell({ session: sessionOf(second), now: NOW });
   await third.booted;
   assert.equal(third.stuck('impresspress-stopped-cause').textContent, STOPPED);
   assert.deepEqual(third.location.replaced, []);
@@ -405,44 +378,32 @@ test('once the app answers a probe, the next failure gets its own recovery', asy
 // ---------------------------------------------------------------------------
 
 const RESTART_FAILED = "Restarting it didn't help.";
-const ERASE_FAILED =
-  "Erasing the data stored locally in this browser and restarting didn't resolve it.";
 const ERASE_NOT_DONE =
   "The data stored locally in this browser could not be erased, and restarting didn't help.";
 const OFFER_KEEPS =
   'You can try again, which keeps the data stored locally in this browser, or reset, which erases it. Both start the app from its first page. Any AI models already downloaded are kept.';
-const OFFER_ERASES =
-  "You can erase the data stored locally in this browser and try again, or reset, which also clears the app's other settings in this browser. Both start the app from its first page. Any AI models already downloaded are kept.";
 // Said where the database could not be read, before what the buttons do:
 // that is what a private window of Safari ends on.
 const NORMAL_WINDOW = 'If this is a private window, open the page in a normal one.';
 
-// Every combination of what was spent and what the retry would do. The first
-// sentence is about what was actually done; the second and the button's label
-// are about what the retry costs.
-for (const { spent, stage, wipe, tried, offer, label, erases } of [
-  { spent: 'restarted', stage: 'request', wipe: false, tried: RESTART_FAILED, offer: OFFER_KEEPS, label: 'Try again', erases: false },
-  { spent: 'restarted', stage: 'request', wipe: true, tried: RESTART_FAILED, offer: OFFER_KEEPS, label: 'Try again', erases: false },
-  { spent: 'restarted', stage: 'load', wipe: true, tried: RESTART_FAILED, offer: OFFER_KEEPS, label: 'Try again', erases: false },
-  { spent: 'restarted', stage: 'build', wipe: true, tried: RESTART_FAILED, offer: OFFER_KEEPS, label: 'Try again', erases: false },
-  { spent: 'restarted', stage: 'open', wipe: true, tried: RESTART_FAILED, offer: `${NORMAL_WINDOW} ${OFFER_KEEPS}`, label: 'Try again', erases: false },
-  // A refused migration: the cause and "Reset" are shown, and nothing is
-  // erased unless the person resets.
-  { spent: 'restarted', stage: 'migration', wipe: true, tried: RESTART_FAILED, offer: OFFER_KEEPS, label: 'Try again', erases: false },
-  { spent: 'restarted', stage: 'initialize', wipe: false, tried: RESTART_FAILED, offer: OFFER_KEEPS, label: 'Try again', erases: false },
-  { spent: 'restarted', stage: 'initialize', wipe: true, tried: RESTART_FAILED, offer: OFFER_ERASES, label: 'Erase local data and try again', erases: true },
-  { spent: 'erased', stage: 'initialize', wipe: true, tried: ERASE_FAILED, offer: OFFER_ERASES, label: 'Erase local data and try again', erases: true },
-  { spent: 'erase-failed', stage: 'initialize', wipe: true, tried: ERASE_NOT_DONE, offer: OFFER_ERASES, label: 'Erase local data and try again', erases: true },
-  { spent: 'erased', stage: 'request', wipe: true, tried: ERASE_FAILED, offer: OFFER_KEEPS, label: 'Try again', erases: false }
+// Every stage, and each recovery that can have been spent. The first sentence is
+// about what was actually done; the second about what the buttons do.
+for (const { spent, stage, tried, offer = OFFER_KEEPS } of [
+  { spent: 'restarted', stage: 'request', tried: RESTART_FAILED },
+  { spent: 'restarted', stage: 'load', tried: RESTART_FAILED },
+  { spent: 'restarted', stage: 'build', tried: RESTART_FAILED },
+  { spent: 'restarted', stage: 'open', tried: RESTART_FAILED, offer: `${NORMAL_WINDOW} ${OFFER_KEEPS}` },
+  { spent: 'restarted', stage: 'migration', tried: RESTART_FAILED },
+  { spent: 'restarted', stage: 'start', tried: RESTART_FAILED },
+  { spent: 'restarted', stage: 'initialize', tried: RESTART_FAILED },
+  { spent: 'erase-failed', stage: 'start', tried: ERASE_NOT_DONE }
 ]) {
-  const rendering = wipe ? 'wipe-enabled' : 'default';
-  test(`a second failure stops on the cause and waits (${stage} after ${spent}, ${rendering} build)`, async () => {
+  test(`a second failure stops on the cause and waits (${stage} after ${spent})`, async () => {
     const stuck = () =>
       loadShell({
         path: '/b/auth/login',
         stop: left(stage, NOW),
         now: NOW,
-        wipe,
         session: { [RECOVERY_DONE]: spent }
       });
 
@@ -451,9 +412,9 @@ for (const { spent, stage, wipe, tried, offer, label, erases } of [
     assert.equal(shell.stuck('impresspress-stopped-title').textContent, "Kiln & Co couldn't start");
     assert.equal(shell.stuck('impresspress-stopped-cause').textContent, STOPPED);
     assert.equal(shell.stuck('impresspress-stopped-next').textContent, `${tried} ${offer}`);
-    assert.equal(shell.stuck('impresspress-retry').textContent, label);
+    assert.equal(shell.stuck('impresspress-retry').textContent, 'Try again');
     assert.equal(shell.stuck('impresspress-reset').textContent, 'Reset local data and reload');
-    // Nothing happens by itself: no reload, no wipe, no registration.
+    // Nothing happens by itself: no reload, no erase, no registration.
     assertUntouched(shell);
     assert.deepEqual(shell.registeredUrls, []);
 
@@ -461,10 +422,10 @@ for (const { spent, stage, wipe, tried, offer, label, erases } of [
     // it goes on to the app's boot URL, not back to this page: one return to
     // it has already failed.
     await shell.stuck('impresspress-retry').click();
-    assertReplaced(shell, { erased: erases, automatic: false });
+    assertReplaced(shell, { automatic: false });
     assertEntered(shell, `${ORIGIN}/`);
 
-    // "Reset" erases whatever the build and the failure, and keeps nothing
+    // "Reset" erases whatever the failure, and keeps nothing
     // of this tab's state — but the model weights are not the app's state,
     // and stay.
     const other = stuck();
@@ -482,57 +443,53 @@ for (const { spent, stage, wipe, tried, offer, label, erases } of [
 
 // The files of the site this browser keeps are not what was stored, and there
 // is nothing left to put them right from. A restart would find the same, so
-// the person is asked at once, in the worker's own words and in both builds:
+// the person is asked at once, in the worker's own words:
 // what else is stored may well be good, so nothing is erased unless they reset.
 const FILES_LOST = 'The files of this site can no longer be read in this browser';
-for (const wipe of [false, true]) {
-  test(`files that can no longer be read are shown at once (${wipe ? 'wipe-enabled' : 'default'} build)`, async () => {
-    const lost = (session = {}) =>
-      loadShell({
-        path: '/b/dev',
-        stop: { ...left('content', NOW), reason: FILES_LOST },
-        now: NOW,
-        wipe,
-        session
-      });
-    const assertAsked = (shell, next) => {
-      assert.equal(shell.stuck('impresspress-stopped-title').textContent, "Kiln & Co couldn't start");
-      assert.equal(shell.stuck('impresspress-stopped-cause').textContent, `${FILES_LOST}.`);
-      assert.equal(shell.stuck('impresspress-stopped-next').textContent, next);
-      assert.equal(shell.stuck('impresspress-retry').textContent, 'Try again');
-      assert.equal(shell.stuck('impresspress-reset').textContent, 'Reset local data and reload');
-      assertUntouched(shell);
-      assert.deepEqual(shell.registeredUrls, []);
-      assert.deepEqual(shell.written(RECOVERY_DONE), []);
-    };
-
-    // Nothing has been tried, so nothing is said to have been.
-    const shell = lost();
-    await shell.booted;
-    assertAsked(shell, OFFER_KEEPS);
-    // The same by the breaker, the road of a page that was listening.
-    const listening = loadShell({
-      session: { [BREAKER]: breaker(FILES_LOST, 'content') },
+test('files that can no longer be read are shown at once', async () => {
+  const lost = (session = {}) =>
+    loadShell({
+      path: '/b/dev',
+      stop: { ...left('content', NOW), reason: FILES_LOST },
       now: NOW,
-      wipe
+      session
     });
-    await listening.booted;
-    assertAsked(listening, OFFER_KEEPS);
+  const assertAsked = (shell, next) => {
+    assert.equal(shell.stuck('impresspress-stopped-title').textContent, "Kiln & Co couldn't start");
+    assert.equal(shell.stuck('impresspress-stopped-cause').textContent, `${FILES_LOST}.`);
+    assert.equal(shell.stuck('impresspress-stopped-next').textContent, next);
+    assert.equal(shell.stuck('impresspress-retry').textContent, 'Try again');
+    assert.equal(shell.stuck('impresspress-reset').textContent, 'Reset local data and reload');
+    assertUntouched(shell);
+    assert.deepEqual(shell.registeredUrls, []);
+    assert.deepEqual(shell.written(RECOVERY_DONE), []);
+  };
 
-    // "Try again" is one new start on the same data. When that finds the
-    // same, the screen says that it did not help.
-    await shell.stuck('impresspress-retry').click();
-    assertReplaced(shell, { erased: false, automatic: false });
-    assertEntered(shell, `${ORIGIN}/`);
-    const again = lost({ [RECOVERY_DONE]: 'restarted' });
-    await again.booted;
-    assertAsked(again, `${RESTART_FAILED} ${OFFER_KEEPS}`);
-
-    await again.stuck('impresspress-reset').click();
-    assert.deepEqual(again.opfs(), []);
-    assert.deepEqual(again.location.replaced, [`${ORIGIN}/`]);
+  // Nothing has been tried, so nothing is said to have been.
+  const shell = lost();
+  await shell.booted;
+  assertAsked(shell, OFFER_KEEPS);
+  // The same by the breaker, the road of a page that was listening.
+  const listening = loadShell({
+    session: { [BREAKER]: breaker(FILES_LOST, 'content') },
+    now: NOW
   });
-}
+  await listening.booted;
+  assertAsked(listening, OFFER_KEEPS);
+
+  // "Try again" is one new start on the same data. When that finds the
+  // same, the screen says that it did not help.
+  await shell.stuck('impresspress-retry').click();
+  assertReplaced(shell, { automatic: false });
+  assertEntered(shell, `${ORIGIN}/`);
+  const again = lost({ [RECOVERY_DONE]: 'restarted' });
+  await again.booted;
+  assertAsked(again, `${RESTART_FAILED} ${OFFER_KEEPS}`);
+
+  await again.stuck('impresspress-reset').click();
+  assert.deepEqual(again.opfs(), []);
+  assert.deepEqual(again.location.replaced, [`${ORIGIN}/`]);
+});
 
 // ---------------------------------------------------------------------------
 // Where a boot goes
@@ -552,7 +509,7 @@ test('a recovery on a page of the app goes on to that page', async () => {
   });
   await shell.booted;
 
-  assertReplaced(shell, { erased: false });
+  assertReplaced(shell);
   assert.equal(shell.probes[0].url, `${ORIGIN}/b/auth/login?redirect=%2Fb%2Fadmin`);
   assertEntered(shell);
 });
@@ -593,7 +550,7 @@ test('a recovery on a shell at its configured path goes on to the boot URL', asy
   });
   await shell.booted;
 
-  assertReplaced(shell, { erased: false });
+  assertReplaced(shell);
   assertEntered(shell, boot);
 });
 
@@ -633,7 +590,7 @@ test('where the boot URL is the shell at its configured path, a recovery there s
   });
   await shell.booted;
 
-  assertReplaced(shell, { erased: false });
+  assertReplaced(shell);
   assert.equal(shell.probes[0].url, `${ORIGIN}/chat`);
   assertEntered(shell);
 });
@@ -667,12 +624,12 @@ test('a navigation that began while the app was starting is left to finish', asy
 test('a navigation that began as the probe met a dead runtime still carries the breaker', async () => {
   const shell = loadShell({
     onProbe: ({ leave }) => leave(),
-    probe: stoppedResponse(CAUSE, 'initialize'),
+    probe: stoppedResponse(CAUSE, 'start'),
     now: NOW
   });
   await shell.booted;
 
-  assert.equal(shell.session.getItem(BREAKER), breaker(CAUSE, 'initialize'));
+  assert.equal(shell.session.getItem(BREAKER), breaker(CAUSE, 'start'));
   assert.equal(shell.location.reloads, 0);
   assert.deepEqual(shell.location.replaced, []);
 });
@@ -688,8 +645,7 @@ test('a page that traps the replacement as well ends on the stopped screen, not 
     path: '/b/trap',
     stop: { reason: TRAP, stage: 'request', at: NOW },
     probe: stoppedResponse(TRAP, 'request'),
-    now: NOW,
-    wipe: true
+    now: NOW
   });
   await first.booted;
   assert.deepEqual(first.registeredUrls, [REPLACEMENT]);
@@ -699,7 +655,7 @@ test('a page that traps the replacement as well ends on the stopped screen, not 
   assert.deepEqual(first.opfs(), ['app.sqlite']);
 
   // 2. The reload finds the breaker with the recovery spent: it stops.
-  const second = loadShell({ path: '/b/trap', session: sessionOf(first), now: NOW, wipe: true });
+  const second = loadShell({ path: '/b/trap', session: sessionOf(first), now: NOW });
   await second.booted;
   assert.equal(
     second.stuck('impresspress-stopped-cause').textContent,
@@ -793,137 +749,132 @@ for (const [branch, search, destination] of [
   ['reload', '', null],
   ['reload with a query', '?utm=1', null]
 ]) {
-  for (const wipe of [false, true]) {
-    const rendering = wipe ? 'wipe-enabled' : 'default';
+  test(`a probe that runs out of time is waited for, not recovered from (${branch} branch)`, async () => {
+    // One timeout, then the app answers: the boot simply completes.
+    const slow = loadShell({ timesOut: 1, search, now: NOW });
+    await slow.booted;
+    assert.equal(slow.probes.length, 2);
+    assert.equal(slow.probes[1].url, slow.probes[0].url);
+    assert.equal(
+      slow.status.textContent,
+      'The app has not answered for 60 seconds. Still waiting — it may only be slow…'
+    );
+    assert.equal(slow.stuck('impresspress-stopped-cause'), null);
+    assert.deepEqual(slow.registeredUrls, ['/sw.js'], 'the worker that is starting is left alone');
+    assert.deepEqual(slow.cacheNames(), SEEDED_CACHES);
+    assert.deepEqual(slow.opfs(), ['app.sqlite']);
+    assert.deepEqual(slow.written(RECOVERY_DONE), []);
+    if (destination === null) {
+      assert.equal(slow.location.reloads, 1);
+      assert.deepEqual(slow.location.replaced, []);
+    } else {
+      assert.deepEqual(slow.location.replaced, [destination]);
+    }
+  });
 
-    test(`a probe that runs out of time is waited for, not recovered from (${branch} branch, ${rendering} build)`, async () => {
-      // One timeout, then the app answers: the boot simply completes.
-      const slow = loadShell({ timesOut: 1, search, now: NOW, wipe });
-      await slow.booted;
-      assert.equal(slow.probes.length, 2);
-      assert.equal(slow.probes[1].url, slow.probes[0].url);
-      assert.equal(
-        slow.status.textContent,
-        'The app has not answered for 60 seconds. Still waiting — it may only be slow…'
-      );
-      assert.equal(slow.stuck('impresspress-stopped-cause'), null);
-      assert.deepEqual(slow.registeredUrls, ['/sw.js'], 'the worker that is starting is left alone');
-      assert.deepEqual(slow.cacheNames(), SEEDED_CACHES);
-      assert.deepEqual(slow.opfs(), ['app.sqlite']);
-      assert.deepEqual(slow.written(RECOVERY_DONE), []);
-      if (destination === null) {
-        assert.equal(slow.location.reloads, 1);
-        assert.deepEqual(slow.location.replaced, []);
-      } else {
-        assert.deepEqual(slow.location.replaced, [destination]);
-      }
-    });
+  test(`a second timeout asks, and every choice does what it says (${branch} branch)`, async () => {
+    const waiting = (timesOut) => loadShell({ timesOut, search, now: NOW });
 
-    test(`a second timeout asks, and every choice does what it says (${branch} branch, ${rendering} build)`, async () => {
-      const waiting = (timesOut) => loadShell({ timesOut, search, now: NOW, wipe });
+    const shell = waiting(true);
+    await shell.booted;
+    assert.equal(shell.probes.length, 2);
+    // Said as what it is: not "the runtime stopped", which nothing reported.
+    assert.equal(
+      shell.stuck('impresspress-stopped-title').textContent,
+      'Kiln & Co is taking a long time to start'
+    );
+    assert.equal(
+      shell.stuck('impresspress-stopped-cause').textContent,
+      'The app has not answered for 120 seconds.'
+    );
+    assert.equal(shell.stuck('impresspress-stopped-next').textContent, WAITING_NEXT);
+    assert.equal(shell.stuck('impresspress-wait').textContent, 'Keep waiting');
+    assert.equal(shell.stuck('impresspress-restart').textContent, 'Restart it');
+    assert.equal(shell.stuck('impresspress-reset').textContent, 'Reset local data and reload');
+    assert.equal(shell.stuck('impresspress-retry'), null);
+    // Nothing happens by itself, and nothing was spent.
+    assertUntouched(shell);
+    assert.deepEqual(shell.written(RECOVERY_DONE), []);
 
-      const shell = waiting(true);
-      await shell.booted;
-      assert.equal(shell.probes.length, 2);
-      // Said as what it is: not "the runtime stopped", which nothing reported.
-      assert.equal(
-        shell.stuck('impresspress-stopped-title').textContent,
-        'Kiln & Co is taking a long time to start'
-      );
-      assert.equal(
-        shell.stuck('impresspress-stopped-cause').textContent,
-        'The app has not answered for 120 seconds.'
-      );
-      assert.equal(shell.stuck('impresspress-stopped-next').textContent, WAITING_NEXT);
-      assert.equal(shell.stuck('impresspress-wait').textContent, 'Keep waiting');
-      assert.equal(shell.stuck('impresspress-restart').textContent, 'Restart it');
-      assert.equal(shell.stuck('impresspress-reset').textContent, 'Reset local data and reload');
-      assert.equal(shell.stuck('impresspress-retry'), null);
-      // Nothing happens by itself, and nothing was spent.
-      assertUntouched(shell);
-      assert.deepEqual(shell.written(RECOVERY_DONE), []);
+    // "Keep waiting" asks the SAME worker again; still nothing, so it says
+    // how long it has been and offers the choice again.
+    await shell.stuck('impresspress-wait').click();
+    assert.equal(shell.probes.length, 3);
+    assert.equal(
+      shell.stuck('impresspress-stopped-cause').textContent,
+      'The app has not answered for 180 seconds.'
+    );
+    assertUntouched(shell);
 
-      // "Keep waiting" asks the SAME worker again; still nothing, so it says
-      // how long it has been and offers the choice again.
-      await shell.stuck('impresspress-wait').click();
-      assert.equal(shell.probes.length, 3);
-      assert.equal(
-        shell.stuck('impresspress-stopped-cause').textContent,
-        'The app has not answered for 180 seconds.'
-      );
-      assertUntouched(shell);
+    // "Keep waiting" on an app that then answers is how a slow start ends:
+    // the boot completes, with the worker it started with.
+    const patient = waiting(2);
+    await patient.booted;
+    await patient.stuck('impresspress-wait').click();
+    assert.equal(patient.probes.length, 3);
+    assert.deepEqual(patient.registeredUrls, ['/sw.js']);
+    assert.deepEqual(patient.opfs(), ['app.sqlite']);
+    if (destination === null) {
+      assert.equal(patient.location.reloads, 1);
+    } else {
+      assert.deepEqual(patient.location.replaced, [destination]);
+    }
 
-      // "Keep waiting" on an app that then answers is how a slow start ends:
-      // the boot completes, with the worker it started with.
-      const patient = waiting(2);
-      await patient.booted;
-      await patient.stuck('impresspress-wait').click();
-      assert.equal(patient.probes.length, 3);
-      assert.deepEqual(patient.registeredUrls, ['/sw.js']);
-      assert.deepEqual(patient.opfs(), ['app.sqlite']);
-      if (destination === null) {
-        assert.equal(patient.location.reloads, 1);
-      } else {
-        assert.deepEqual(patient.location.replaced, [destination]);
-      }
+    // "Restart it" replaces the worker, keeps the data, and starts the
+    // app from its boot URL once the replacement answers.
+    const restarting = waiting(2);
+    await restarting.booted;
+    await restarting.stuck('impresspress-restart').click();
+    // What the button says meanwhile is what is happening: the replacement
+    // waits for the worker it replaces to stop.
+    assert.equal(
+      restarting.stuck('impresspress-restart').textContent,
+      'Waiting for the app to stop…'
+    );
+    assert.deepEqual(restarting.registeredUrls, ['/sw.js', REPLACEMENT]);
+    assert.deepEqual(restarting.written(RECOVERY_DONE), ['restarted']);
+    assert.deepEqual(restarting.opfs(), ['app.sqlite']);
+    assert.equal(restarting.unregistered(), 0);
+    assert.equal(restarting.probes[2].url, `${ORIGIN}/`);
+    assert.equal(restarting.session.getItem(RECOVERY_DONE), null);
 
-      // "Restart it" replaces the worker, keeps the data, and starts the
-      // app from its boot URL once the replacement answers.
-      const restarting = waiting(2);
-      await restarting.booted;
-      await restarting.stuck('impresspress-restart').click();
-      // What the button says meanwhile is what is happening: the replacement
-      // waits for the worker it replaces to stop.
-      assert.equal(
-        restarting.stuck('impresspress-restart').textContent,
-        'Waiting for the app to stop…'
-      );
-      assert.deepEqual(restarting.registeredUrls, ['/sw.js', REPLACEMENT]);
-      assert.deepEqual(restarting.written(RECOVERY_DONE), ['restarted']);
-      assert.deepEqual(restarting.opfs(), ['app.sqlite']);
-      assert.equal(restarting.unregistered(), 0);
-      assert.equal(restarting.probes[2].url, `${ORIGIN}/`);
-      assert.equal(restarting.session.getItem(RECOVERY_DONE), null);
-
-      // "Reset" erases — the person's choice. The worker it was waiting on
-      // may well be running, so the replacement is brought in FIRST and the
-      // data erased after: erased under a running worker, it could be
-      // written straight back.
-      const resetting = waiting(2);
-      await resetting.booted;
-      await resetting.stuck('impresspress-reset').click();
-      assert.equal(
-        resetting.stuck('impresspress-reset').textContent,
-        'Waiting for the app to stop…'
-      );
-      assert.deepEqual(resetting.opfs(), []);
-      assert.deepEqual(resetting.events, [
-        'register /sw.js',
-        `register ${REPLACEMENT}`,
-        ...ERASED
-      ]);
-      assert.equal(resetting.probes[2].url, `${ORIGIN}/`);
-    });
-  }
+    // "Reset" erases — the person's choice. The worker it was waiting on
+    // may well be running, so the replacement is brought in FIRST and the
+    // data erased after: erased under a running worker, it could be
+    // written straight back.
+    const resetting = waiting(2);
+    await resetting.booted;
+    await resetting.stuck('impresspress-reset').click();
+    assert.equal(
+      resetting.stuck('impresspress-reset').textContent,
+      'Waiting for the app to stop…'
+    );
+    assert.deepEqual(resetting.opfs(), []);
+    assert.deepEqual(resetting.events, [
+      'register /sw.js',
+      `register ${REPLACEMENT}`,
+      ...ERASED
+    ]);
+    assert.equal(resetting.probes[2].url, `${ORIGIN}/`);
+  });
 }
 
 test('a timeout after a recovery is still only a timeout', async () => {
-  // The replacement a wiping recovery brought in is slow to start (it is
-  // rebuilding everything): that is not a second failure.
+  // The replacement a recovery brought in is slow to start: that is not a
+  // second failure.
   const shell = loadShell({
-    stop: left('initialize'),
+    stop: left('start'),
     timesOut: true,
-    now: NOW,
-    wipe: true
+    now: NOW
   });
   await shell.booted;
 
-  assertReplaced(shell, { erased: true });
+  assertReplaced(shell);
   assert.equal(
     shell.stuck('impresspress-stopped-title').textContent,
     'Kiln & Co is taking a long time to start'
   );
-  assert.equal(shell.session.getItem(RECOVERY_DONE), 'erased');
+  assert.equal(shell.session.getItem(RECOVERY_DONE), 'restarted');
   assert.deepEqual(shell.registeredUrls, [REPLACEMENT], 'and it is not replaced again');
 });
 
@@ -933,12 +884,11 @@ test('a worker that reports a failure as the probe times out is what is acted on
   const shell = loadShell({
     timesOut: true,
     now: NOW,
-    wipe: true,
-    onProbe: ({ post }) => post({ type: 'sw-self-destruct', reason: CAUSE, stage: 'initialize' })
+    onProbe: ({ post }) => post({ type: 'sw-self-destruct', reason: CAUSE, stage: 'start' })
   });
   await shell.booted;
 
-  assert.equal(shell.session.getItem(BREAKER), breaker(CAUSE, 'initialize'));
+  assert.equal(shell.session.getItem(BREAKER), breaker(CAUSE, 'start'));
   assert.equal(shell.probes.length, 1, 'it does not probe again either');
   assert.equal(shell.stuck('impresspress-stopped-cause'), null);
   assert.deepEqual(shell.written(RECOVERY_DONE), []);
@@ -960,7 +910,6 @@ async function until(done, what) {
 test('a probe that threw proves nothing, clears nothing and erases nothing', async () => {
   const shell = loadShell({
     session: { [RECOVERY_DONE]: 'restarted' },
-    wipe: true,
     probe: () => {
       throw new TypeError('Failed to fetch');
     }
@@ -1083,14 +1032,14 @@ test('a probe asked again that meets a dead runtime sets the breaker', async () 
     probe: () => {
       calls += 1;
       if (calls === 1) throw new TypeError('Failed to fetch');
-      return stoppedResponse(CAUSE, 'initialize');
+      return stoppedResponse(CAUSE, 'start');
     },
     now: NOW
   });
   await shell.booted;
 
   assert.equal(shell.probes.length, 2);
-  assert.equal(shell.session.getItem(BREAKER), breaker(CAUSE, 'initialize'));
+  assert.equal(shell.session.getItem(BREAKER), breaker(CAUSE, 'start'));
   assert.equal(shell.location.reloads, 1);
 });
 
@@ -1102,14 +1051,14 @@ test('a worker that reports its death during the pause is not asked again', asyn
     probe: () => {
       // Delivered in the next turn: after the shell has looked once, during
       // its pause.
-      setTimeout(() => shell.post({ type: 'sw-self-destruct', reason: CAUSE, stage: 'initialize' }), 0);
+      setTimeout(() => shell.post({ type: 'sw-self-destruct', reason: CAUSE, stage: 'start' }), 0);
       throw new TypeError('Failed to fetch');
     }
   });
   await shell.booted;
 
   assert.equal(shell.probes.length, 1);
-  assert.equal(shell.session.getItem(BREAKER), breaker(CAUSE, 'initialize'));
+  assert.equal(shell.session.getItem(BREAKER), breaker(CAUSE, 'start'));
   assertUntouched(shell);
 });
 
@@ -1118,7 +1067,7 @@ test('a worker that reports its death during the pause is not asked again', asyn
 test('a probe that threw as the worker reported its death is not asked again', async () => {
   const shell = loadShell({
     now: NOW,
-    onProbe: ({ post }) => post({ type: 'sw-self-destruct', reason: CAUSE, stage: 'initialize' }),
+    onProbe: ({ post }) => post({ type: 'sw-self-destruct', reason: CAUSE, stage: 'start' }),
     probe: () => {
       throw new TypeError('Failed to fetch');
     }
@@ -1126,12 +1075,12 @@ test('a probe that threw as the worker reported its death is not asked again', a
   await shell.booted;
 
   assert.equal(shell.probes.length, 1);
-  assert.equal(shell.session.getItem(BREAKER), breaker(CAUSE, 'initialize'));
+  assert.equal(shell.session.getItem(BREAKER), breaker(CAUSE, 'start'));
   assertUntouched(shell);
 });
 
 test('a worker that cannot be registered is said, and nothing is recovered or erased', async () => {
-  const shell = loadShell({ wipe: true, registerFails: new Error('script evaluation failed') });
+  const shell = loadShell({ registerFails: new Error('script evaluation failed') });
   await shell.booted;
 
   assert.equal(shell.status.textContent, 'Error: script evaluation failed');
@@ -1149,8 +1098,8 @@ test('a worker that cannot be registered is said, and nothing is recovered or er
 // a lock, and records the death it recovered from; a tab that comes to the
 // same death afterwards must not replace the worker that recovery brought
 // in, nor erase the data written since.
-test('a recovery reads, decides, wipes and registers holding the lock, and records the death', async () => {
-  const shell = loadShell({ stop: left('initialize', NOW, DEATH), now: NOW, wipe: true });
+test('a recovery reads, decides and registers holding the lock, and records the death', async () => {
+  const shell = loadShell({ stop: left('start', NOW, DEATH), now: NOW });
   await shell.booted;
 
   // One request, made before anything was touched…
@@ -1158,7 +1107,7 @@ test('a recovery reads, decides, wipes and registers holding the lock, and recor
     { name: RECOVERY_LOCK, registrations: 0, unregistered: 0, opfs: ['app.sqlite'] }
   ]);
   // …and everything was done under it.
-  assertReplaced(shell, { erased: true, caches: [...MODEL_CACHES, RECOVERED_CACHE] });
+  assertReplaced(shell, { caches: [...MODEL_CACHES, RECOVERED_CACHE] });
   assert.deepEqual(shell.recoveryRecord(), [{ id: DEATH.id, at: NOW }]);
 });
 
@@ -1171,8 +1120,8 @@ test('an ordinary boot takes the lock too, and finds nothing to do', async () =>
 });
 
 for (const [road, source] of [
-  ['the breaker', { session: { [BREAKER]: breaker(CAUSE, 'initialize', DEATH) } }],
-  ['the cache entry', { stop: left('initialize', NOW, DEATH) }]
+  ['the breaker', { session: { [BREAKER]: breaker(CAUSE, 'start', DEATH) } }],
+  ['the cache entry', { stop: left('start', NOW, DEATH) }]
 ]) {
   test(`a tab told of a death another tab recovered from joins it, erasing nothing (${road})`, async () => {
     // Tab B: a shell at the person's page. Tab A replaced the worker and
@@ -1184,8 +1133,7 @@ for (const [road, source] of [
       search: '?next=1',
       registeredUrl: registered,
       recovered: [{ id: DEATH.id, at: NOW - 1_000 }],
-      now: NOW,
-      wipe: true
+      now: NOW
     });
     await shell.booted;
 
@@ -1203,21 +1151,20 @@ for (const [road, source] of [
 
 test('a different death is recovered from, and both are on record', async () => {
   const shell = loadShell({
-    stop: left('initialize', NOW, DEATH),
+    stop: left('start', NOW, DEATH),
     recovered: [{ id: 'another-death', at: NOW - 1_000 }],
-    now: NOW,
-    wipe: true
+    now: NOW
   });
   await shell.booted;
 
-  assertReplaced(shell, { erased: true, caches: [...MODEL_CACHES, RECOVERED_CACHE] });
+  assertReplaced(shell, { caches: [...MODEL_CACHES, RECOVERED_CACHE] });
   assert.deepEqual(shell.recovered(), ['another-death', DEATH.id]);
 });
 
 test('a death recorded long ago is forgotten, and a cause with no id matches none', async () => {
   const day = 24 * 60 * 60 * 1000;
   const old = loadShell({
-    stop: left('initialize', NOW, DEATH),
+    stop: left('start', NOW, DEATH),
     recovered: [{ id: DEATH.id, at: NOW - day - 1 }],
     now: NOW
   });
@@ -1226,7 +1173,7 @@ test('a death recorded long ago is forgotten, and a cause with no id matches non
   assert.deepEqual(old.recoveryRecord(), [{ id: DEATH.id, at: NOW }]);
 
   const anonymous = loadShell({
-    stop: left('initialize', NOW),
+    stop: left('start', NOW),
     recovered: [{ id: '', at: NOW }],
     now: NOW
   });
@@ -1240,27 +1187,24 @@ test('the buttons do not redo a recovery another tab has done', async () => {
   // tab's record is written into it between the screen and the click.
   const shell = loadShell({
     path: '/b/auth/login',
-    stop: left('initialize', NOW, DEATH),
+    stop: left('start', NOW, DEATH),
     registeredUrl: `${ORIGIN}/sw.js?recovery=77`,
     now: NOW,
-    wipe: true,
     session: { [RECOVERY_DONE]: 'restarted' }
   });
   await shell.booted;
-  assert.equal(shell.stuck('impresspress-retry').textContent, 'Erase local data and try again');
   await shell.recordElsewhere(DEATH.id);
 
   await shell.stuck('impresspress-retry').click();
-  assert.deepEqual(shell.opfs(), ['app.sqlite'], 'nothing is erased again');
+  assert.deepEqual(shell.opfs(), ['app.sqlite']);
   assert.deepEqual(shell.registeredUrls, [`${ORIGIN}/sw.js?recovery=77`], 'nothing is replaced again');
   assert.deepEqual(shell.location.replaced, [`${ORIGIN}/`], 'it boots onto what the other tab left');
   assert.equal(shell.lockRequests.length, 2, 'the button took the lock');
 
   // With no such record the button does the recovery, and records it.
   const alone = loadShell({
-    stop: left('initialize', NOW, DEATH),
+    stop: left('start', NOW, DEATH),
     now: NOW,
-    wipe: true,
     session: { [RECOVERY_DONE]: 'restarted' }
   });
   await alone.booted;
@@ -1272,31 +1216,21 @@ test('the buttons do not redo a recovery another tab has done', async () => {
   assert.ok(alone.erasedHolding[0].includes('__impresspress_erase'));
 });
 
-// Without Web Locks two tabs cannot be kept from recovering at once, so the
-// one thing that cannot be undone is not done automatically.
-test('a browser with no Web Locks never erases automatically', async () => {
-  const shell = loadShell({
-    stop: left('initialize', NOW, DEATH),
-    now: NOW,
-    wipe: true,
-    locks: false
-  });
+test('a browser with no Web Locks recovers and resets the same', async () => {
+  const shell = loadShell({ stop: left('start', NOW, DEATH), now: NOW, locks: false });
   await shell.booted;
 
-  assertReplaced(shell, { erased: false, caches: [...MODEL_CACHES, RECOVERED_CACHE] });
+  assertReplaced(shell, { caches: [...MODEL_CACHES, RECOVERED_CACHE] });
   assert.deepEqual(shell.lockRequests, []);
 
-  // The person still can, from the stopped screen: the button says it erases.
   const stuck = loadShell({
-    stop: left('initialize', NOW, DEATH),
+    stop: left('start', NOW, DEATH),
     now: NOW,
-    wipe: true,
     locks: false,
     session: { [RECOVERY_DONE]: 'restarted' }
   });
   await stuck.booted;
-  assert.equal(stuck.stuck('impresspress-retry').textContent, 'Erase local data and try again');
-  await stuck.stuck('impresspress-retry').click();
+  await stuck.stuck('impresspress-reset').click();
   assert.deepEqual(stuck.opfs(), []);
 });
 
@@ -1331,11 +1265,10 @@ test('a boot that meets a replacement still installing registers that replacemen
 
   // A tab that was told of the death and finds it recorded…
   const joining = loadShell({
-    session: { [BREAKER]: breaker(CAUSE, 'initialize', DEATH) },
+    session: { [BREAKER]: breaker(CAUSE, 'start', DEATH) },
     recovered: [{ id: DEATH.id, at: NOW }],
     registeredUrl: replacing,
-    now: NOW,
-    wipe: true
+    now: NOW
   });
   await joining.booted;
   assert.deepEqual(joining.registeredUrls, [`${ORIGIN}${REPLACEMENT}`]);
@@ -1347,7 +1280,7 @@ test('a boot that meets a replacement still installing registers that replacemen
 
   // …and a button pressed on a death that has since been recovered from.
   const stuck = loadShell({
-    stop: left('initialize', NOW, DEATH),
+    stop: left('start', NOW, DEATH),
     registeredUrl: replacing,
     now: NOW,
     session: { [RECOVERY_DONE]: 'restarted' }
@@ -1387,105 +1320,46 @@ test('every other boot registers the script URL the origin already has', async (
 // An erase that did not complete
 // ---------------------------------------------------------------------------
 
-test('an erase is recorded as done only once it is', async () => {
-  // The database cannot be removed (a worker still holds it open); the other
-  // file goes. The replacement then dies the same way.
-  const shell = loadShell({
-    stop: left('initialize'),
-    probe: stoppedResponse(CAUSE, 'initialize'),
-    now: NOW,
-    wipe: true,
-    opfsFiles: ['app.sqlite', 'uploads'],
-    eraseFails: ['app.sqlite']
-  });
-  await shell.booted;
-
-  assert.deepEqual(shell.opfs(), ['app.sqlite', 'impresspress.erasing'], 'what could be removed was');
-  assert.deepEqual(shell.written(RECOVERY_DONE), ['restarted', 'erase-failed']);
-  assert.deepEqual(shell.registeredUrls, [REPLACEMENT], 'the restart still happens');
-
-  // The screen that follows says what happened — not that the data was
-  // erased.
-  const stuck = loadShell({ session: sessionOf(shell), now: NOW, wipe: true });
-  await stuck.booted;
-  assert.equal(
-    stuck.stuck('impresspress-stopped-next').textContent,
-    `${ERASE_NOT_DONE} ${OFFER_ERASES}`
-  );
-});
-
-// The automatic recovery erases under a worker that is DEAD, and before its
-// replacement exists, so that the replacement never starts on what is being
-// erased. (The buttons' order is the other way round — the waiting screen's
-// test above says why.)
-// The worker is dead, so nothing can write the data back while it is
-// erased; but the replacement is registered first, so that one that cannot
-// be registered — a CDN serving a stale worker under the new URL — has
-// replaced nothing and erases nothing.
-test('the automatic recovery erases once its replacement is registered', async () => {
-  const shell = loadShell({ stop: left('initialize'), now: NOW, wipe: true });
-  await shell.booted;
-
-  assert.deepEqual(shell.events, [`register ${REPLACEMENT}`, ...ERASED]);
-});
-
-test('a replacement that cannot be registered erases nothing, even where the failure would erase', async () => {
-  const shell = loadShell({
-    stop: left('initialize'),
-    now: NOW,
-    wipe: true,
-    registerFails: new TypeError('Failed to register a ServiceWorker: ServiceWorker script evaluation failed')
-  });
-  await shell.booted;
-
-  assert.deepEqual(shell.opfs(), ['app.sqlite']);
-  assert.deepEqual(shell.events, []);
-  assert.ok(shell.stuck('impresspress-retry'));
-});
-
 test('a button’s erase that does not complete is shown, and the app is not entered as though it had', async () => {
   const failing = () =>
     loadShell({
       path: '/b/auth/login',
-      stop: left('initialize', NOW, DEATH),
+      stop: left('start', NOW, DEATH),
       now: NOW,
-      wipe: true,
       session: { [RECOVERY_DONE]: 'restarted' },
       opfsFiles: ['app.sqlite', 'uploads'],
       eraseFails: ['app.sqlite']
     });
 
-  for (const button of ['impresspress-reset', 'impresspress-retry']) {
-    const shell = failing();
-    await shell.booted;
-    await shell.stuck(button).click();
+  const shell = failing();
+  await shell.booted;
+  await shell.stuck('impresspress-reset').click();
 
-    assert.equal(
-      shell.stuck('impresspress-stopped-title').textContent,
-      "Kiln & Co's local data could not be erased"
-    );
-    assert.equal(
-      shell.stuck('impresspress-stopped-cause').textContent,
-      'The data stored locally in this browser could not be erased.'
-    );
-    assert.equal(shell.stuck('impresspress-retry').textContent, 'Erase local data and try again');
-    assert.equal(shell.stuck('impresspress-continue').textContent, 'Continue without erasing');
-    assert.equal(shell.stuck('impresspress-reset'), null);
-    // Not entered, and — on the reset too — the note of what happened kept.
-    assert.equal(shell.probes.length, 0);
-    assert.deepEqual(shell.location.replaced, []);
-    assert.equal(shell.session.getItem(RECOVERY_DONE), 'erase-failed');
-    assert.deepEqual(shell.opfs(), ['app.sqlite', 'impresspress.erasing']);
+  assert.equal(
+    shell.stuck('impresspress-stopped-title').textContent,
+    "Kiln & Co's local data could not be erased"
+  );
+  assert.equal(
+    shell.stuck('impresspress-stopped-cause').textContent,
+    'The data stored locally in this browser could not be erased.'
+  );
+  assert.equal(shell.stuck('impresspress-retry').textContent, 'Erase local data and try again');
+  assert.equal(shell.stuck('impresspress-continue').textContent, 'Continue without erasing');
+  assert.equal(shell.stuck('impresspress-reset'), null);
+  // Not entered, and the note of what happened kept.
+  assert.equal(shell.probes.length, 0);
+  assert.deepEqual(shell.location.replaced, []);
+  assert.equal(shell.session.getItem(RECOVERY_DONE), 'erase-failed');
+  assert.deepEqual(shell.opfs(), ['app.sqlite', 'impresspress.erasing']);
 
-    // Trying again tries the erase again, on another replacement…
-    await shell.stuck('impresspress-retry').click();
-    assert.equal(shell.events.filter((event) => event === 'erase app.sqlite').length, 2);
-    assert.equal(shell.probes.length, 0);
-    // …and going on without it is the person's to choose.
-    await shell.stuck('impresspress-continue').click();
-    assert.deepEqual(shell.location.replaced, [`${ORIGIN}/`]);
-    assert.deepEqual(shell.opfs(), ['app.sqlite', 'impresspress.erasing']);
-  }
+  // Trying again tries the erase again, on another replacement…
+  await shell.stuck('impresspress-retry').click();
+  assert.equal(shell.events.filter((event) => event === 'erase app.sqlite').length, 2);
+  assert.equal(shell.probes.length, 0);
+  // …and going on without it is the person's to choose.
+  await shell.stuck('impresspress-continue').click();
+  assert.deepEqual(shell.location.replaced, [`${ORIGIN}/`]);
+  assert.deepEqual(shell.opfs(), ['app.sqlite', 'impresspress.erasing']);
 });
 
 // The page can be closed after any step. bridge.js's `dbInit` starts anew where
@@ -1494,13 +1368,14 @@ test('a button’s erase that does not complete is shown, and the app is not ent
 test('an erase says that it has begun, removes the database first, and last what it said', async () => {
   const erase = async (options) => {
     const shell = loadShell({
-      stop: left('initialize'),
+      stop: left('start'),
       now: NOW,
-      wipe: true,
+      session: { [RECOVERY_DONE]: 'restarted' },
       opfsFiles: ['a', 'impresspress.saved', 'impresspress.db', 'storage'],
       ...options
     });
     await shell.booted;
+    await shell.stuck('impresspress-reset').click();
     return shell;
   };
   const steps = ['impresspress.db', 'a', 'impresspress.saved', 'storage'].map((name) => `erase ${name}`);
@@ -1523,14 +1398,7 @@ test('an erase says that it has begun, removes the database first, and last what
   assert.deepEqual(again.opfs(), []);
   const full = await erase({ eraseFails: ['impresspress.erasing'] });
   assert.deepEqual(full.opfs(), []);
-  assert.deepEqual(full.written(RECOVERY_DONE), ['restarted', 'erased']);
-});
-
-test('a recovery that erases nothing never says it erased', async () => {
-  const shell = loadShell({ stop: left('request'), now: NOW, wipe: true, eraseFails: ['app.sqlite'] });
-  await shell.booted;
-
-  assert.deepEqual(shell.written(RECOVERY_DONE), ['restarted']);
+  assert.deepEqual(full.location.replaced.length + full.location.reloads, 1, 'and the app is entered');
 });
 
 // The dead worker is still the one in place when its replacement cannot be
@@ -1574,11 +1442,10 @@ test('a replacement that cannot be registered ends on the stopped screen too', a
 // start on the data the dead one could not).
 test('a dead worker an update is replacing is left to the update: nothing replaced or erased', async () => {
   const shell = loadShell({
-    stop: left('initialize', NOW, DEATH),
+    stop: left('start', NOW, DEATH),
     registeredUrl: `${ORIGIN}/sw.js`,
     update: 'installs',
-    now: NOW,
-    wipe: true
+    now: NOW
   });
   await shell.booted;
 
@@ -1629,10 +1496,9 @@ test('…on the probe road too: a 503 to the boot probe ends in the update, not 
   // The probe of an ordinary boot meets the dead worker: the breaker is set
   // and the page reloads, which is all the probe road does by itself…
   const probed = loadShell({
-    probe: () => stoppedResponse(CAUSE, 'initialize'),
+    probe: () => stoppedResponse(CAUSE, 'start'),
     registeredUrl: `${ORIGIN}/sw.js`,
-    now: NOW,
-    wipe: true
+    now: NOW
   });
   await probed.booted;
   assert.equal(probed.location.reloads, 1);
@@ -1643,8 +1509,7 @@ test('…on the probe road too: a 503 to the boot probe ends in the update, not 
     session: sessionOf(probed),
     registeredUrl: `${ORIGIN}/sw.js`,
     update: 'installs',
-    now: NOW,
-    wipe: true
+    now: NOW
   });
   await next.booted;
   assert.deepEqual(next.registeredUrls, []);
@@ -1665,12 +1530,11 @@ for (const [how, controlled] of [
 ]) {
   test(`an update already in place owns it as well — ${how}`, async () => {
     const shell = loadShell({
-      stop: left('initialize', NOW, { ...DEATH, runtime: OLD_RUNTIME }),
+      stop: left('start', NOW, { ...DEATH, runtime: OLD_RUNTIME }),
       registeredUrl: `${ORIGIN}/sw.js`,
       update: 'active',
       controlled,
-      now: NOW,
-      wipe: true
+      now: NOW
     });
     await shell.booted;
 
@@ -1712,7 +1576,7 @@ test('an update that fails to install leaves the recovery to run', async () => {
   await shell.booted;
 
   assert.deepEqual(shell.events, ['update discarded', `register ${REPLACEMENT}`]);
-  assertReplaced(shell, { erased: false, caches: [...MODEL_CACHES, RECOVERED_CACHE] });
+  assertReplaced(shell, { caches: [...MODEL_CACHES, RECOVERED_CACHE] });
   assertEntered(shell);
 });
 
@@ -1805,11 +1669,10 @@ test('a reset completes in its order: replacement in, then the erase, then the a
 // the version that died is not that version.
 test('an active worker that never says its version is another version than the one that died', async () => {
   const shell = loadShell({
-    stop: left('initialize', NOW, { ...DEATH, runtime: NEW_RUNTIME }),
+    stop: left('start', NOW, { ...DEATH, runtime: NEW_RUNTIME }),
     registeredUrl: `${ORIGIN}/sw.js`,
     answersRuntime: false,
-    now: NOW,
-    wipe: true
+    now: NOW
   });
   await shell.booted;
 
@@ -1821,12 +1684,7 @@ test('an active worker that never says its version is another version than the o
 
 // The erase and the start of a worker that would open the data take turns
 // on one Web Lock (`ERASE_LOCK`; sw.js takes it around `initialize()`).
-test('every erase holds the erase lock — the automatic one and the reset', async () => {
-  const automatic = loadShell({ stop: left('initialize'), now: NOW, wipe: true });
-  await automatic.booted;
-  assert.ok(automatic.erasedHolding.length > 0);
-  for (const locks of automatic.erasedHolding) assert.ok(locks.includes('__impresspress_erase'), locks);
-
+test('the erase holds the erase lock', async () => {
   const reset = loadShell({
     stop: left('request', NOW, DEATH),
     session: { [RECOVERY_DONE]: 'restarted' },
@@ -1911,24 +1769,15 @@ for (const [button, label] of [
 // replacement is registered (no worker that could load the data exists
 // before then) and let go once the erase is done; sw.js waits for it before
 // loading.
-test('the automatic erase holds the erase lock from before the replacement is registered', async () => {
-  const shell = loadShell({ stop: left('initialize'), now: NOW, wipe: true });
-  await shell.booted;
-
-  assert.deepEqual(shell.events, [`register ${REPLACEMENT}`, ...ERASED]);
-  assert.ok(shell.registeredHolding[0].includes('__impresspress_erase'), shell.registeredHolding);
-  assert.ok(shell.erasedHolding[0].includes('__impresspress_erase'), shell.erasedHolding);
-  assert.deepEqual(shell.heldNow(), [], 'and let go once the erase is done');
-});
-
-test('a replacement that cannot be registered erases nothing and lets the lock go', async () => {
+test('a reset whose replacement cannot be registered erases nothing and lets the lock go', async () => {
   const shell = loadShell({
-    stop: left('initialize'),
+    stop: left('start'),
     now: NOW,
-    wipe: true,
+    session: { [RECOVERY_DONE]: 'restarted' },
     registerFails: new TypeError('Failed to register a ServiceWorker: ServiceWorker script evaluation failed')
   });
   await shell.booted;
+  await shell.stuck('impresspress-reset').click();
 
   assert.ok(shell.registeredHolding[0].includes('__impresspress_erase'));
   assert.deepEqual(shell.opfs(), ['app.sqlite']);
@@ -1951,7 +1800,7 @@ test('a reset holds the erase lock from before registering until its erase, afte
 
   assert.deepEqual(shell.events, [`register ${REPLACEMENT}`, ...ERASED]);
   for (const locks of [shell.registeredHolding[0], shell.erasedHolding[0]]) {
-    assert.ok(locks.includes('__impresspress_erase') && locks.includes('__impresspress_reset'), locks);
+    assert.ok(locks.includes('__impresspress_erase'), locks);
   }
   assert.deepEqual(shell.heldNow(), []);
   assert.deepEqual(shell.opfs(), []);
@@ -1967,39 +1816,21 @@ test('"Restart it" takes no erase lock', async () => {
   assert.ok(shell.registeredHolding.slice(1).every((locks) => !locks.includes('__impresspress_erase')));
 });
 
-// A reset under way in another tab owns the transition: an automatic
-// recovery that would erase leaves it to that reset — no replacement over
-// the reset's, no second erase, and no wait holding the recovery lock.
-test('an automatic erase leaves the transition to a reset under way in another tab', async () => {
-  const shell = loadShell({
-    stop: left('initialize', NOW, DEATH),
-    now: NOW,
-    wipe: true,
-    heldElsewhere: ['__impresspress_reset']
-  });
-  await shell.booted;
-
-  assert.ok(!shell.registeredUrls.includes(REPLACEMENT));
-  assert.deepEqual(shell.opfs(), ['app.sqlite']);
-});
-
 // A button that ERASES does not leave the transition to a version already
 // in place: that version may have loaded the data — into memory, written
 // back on its next flush — and the erase after it would be undone. It brings
 // in its own replacement, which waits for the erase before it loads.
-test('an erasing button registers its own replacement even over a version already in place', async () => {
+test('a reset registers its own replacement even over a version already in place', async () => {
   const shell = loadShell({
-    stop: left('initialize', NOW, { ...DEATH, runtime: OLD_RUNTIME }),
+    stop: left('start', NOW, { ...DEATH, runtime: OLD_RUNTIME }),
     session: { [RECOVERY_DONE]: 'restarted' },
     registeredUrl: `${ORIGIN}/sw.js`,
     update: 'active',
-    now: NOW,
-    wipe: true
+    now: NOW
   });
   await shell.booted;
-  assert.equal(shell.stuck('impresspress-retry').textContent, 'Erase local data and try again');
 
-  await shell.stuck('impresspress-retry').click();
+  await shell.stuck('impresspress-reset').click();
 
   assert.deepEqual(shell.registeredUrls, [REPLACEMENT]);
   assert.deepEqual(shell.opfs(), []);
@@ -2073,32 +1904,4 @@ test('a probe told the app is being reset waits and asks again, leaving the reco
   assert.equal(flagAtSecondProbe, 'restarted', 'the flag was left alone by the first answer');
   assert.equal(shell.session.getItem(RECOVERY_DONE), null, 'and cleared by the real one');
   assert.equal(shell.location.reloads, 1);
-});
-
-// The automatic recovery erases only once its replacement has ACTIVATED,
-// holding the erase lock from before registering until then: the version
-// that died can be started again by the browser, unpoisoned, for some tab's
-// request, load the data and write it back at its next flush — and
-// activation is when the old version is done with events for good.
-test('the automatic erase waits for the replacement to activate, holding the locks until then', async () => {
-  const shell = loadShell({ stop: left('initialize', NOW, DEATH), now: NOW, wipe: true, installs: 'late' });
-  await shown(shell, 'impresspress-wait');
-  assert.deepEqual(shell.opfs(), ['app.sqlite'], 'nothing erased before activation');
-  assert.ok(shell.heldNow().includes('__impresspress_erase') && shell.heldNow().includes('__impresspress_reset'));
-  assert.deepEqual(shell.lockRequests.length, 1, 'the recovery lock was let go meanwhile');
-
-  while (shell.location.reloads === 0) await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.deepEqual(shell.events, [`register ${REPLACEMENT}`, 'activated late', ...ERASED]);
-  assert.deepEqual(shell.opfs(), []);
-  assert.deepEqual(shell.heldNow(), []);
-  assert.deepEqual(shell.written(RECOVERY_DONE).slice(-1), ['erased']);
-});
-
-test('an automatic replacement that is discarded erases nothing and lets the locks go', async () => {
-  const shell = loadShell({ stop: left('initialize'), now: NOW, wipe: true, installs: false });
-  await shell.booted;
-
-  assert.deepEqual(shell.opfs(), ['app.sqlite']);
-  assert.deepEqual(shell.heldNow(), []);
-  assert.ok(shell.stuck('impresspress-retry'));
 });
