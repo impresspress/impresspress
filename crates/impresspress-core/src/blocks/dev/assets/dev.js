@@ -127,7 +127,13 @@ var lastActiveGeneration = null;
 // (`idle`, `failed`) leaves every step `pending` — what happened to the
 // activation as a whole is stated on the list's own `data-phase`, which is
 // what the stylesheet's `[data-phase='failed']` rule reads.
+//
+// A sandbox of pages has no ladder: a change there is live before one could be
+// read, and the log says when it was.
 function drawLadder(phase, finished) {
+  if (!steps) {
+    return;
+  }
   var reached = -1;
   PHASES.forEach(function (entry, index) {
     if (entry[0] === phase) {
@@ -1062,8 +1068,9 @@ window.addEventListener('impresspress:webmcp-loaded', function () {
 });
 
 // The tools are fetched whether or not the browser has WebMCP: the console
-// needs them either way.
-api
+// needs them either way. Settles once they, or why there are none, are on the
+// page.
+var toolsShown = api
   .get('/b/dev/api/tools.json')
   .then(json)
   .then(function (manifest) {
@@ -1376,7 +1383,12 @@ var deleteOpenFile = withProgress(async function () {
 });
 
 function create() {
-  var path = window.prompt('New file path (site/... or blocks/<name>/...)');
+  // Without the compiler's pane there are no blocks, only the site's files.
+  var path = window.prompt(
+    compileSelect
+      ? 'New file path (site/... or blocks/<name>/...)'
+      : 'Name of the new file, for example site/news.html'
+  );
   if (!path) {
     return Promise.resolve();
   }
@@ -1429,6 +1441,8 @@ var createFile = withProgress(async function (path) {
 // compiler overlay simply 404s.
 var COMPILER_MANIFEST_URL = '/__impresspress_dev/compiler/manifest.json';
 
+// The compiler's pane is there only where blocks are compiled. In a sandbox of
+// pages it is not, and nothing below asks for a toolchain or draws one.
 var compileButton = document.getElementById('dev-compile');
 var compilerVersionEl = document.getElementById('dev-compiler-version');
 
@@ -1556,6 +1570,9 @@ function updateCompileButton() {
 // listing arrives in path order, so the names come out sorted without
 // sorting.
 function renderBlockChoices(files) {
+  if (!compileSelect) {
+    return;
+  }
   var names = [];
   files.forEach(function (file) {
     if (file.path.indexOf(BLOCKS_PREFIX) !== 0) {
@@ -2548,7 +2565,17 @@ document.addEventListener('click', function (event) {
 
 // ---- first paint ----------------------------------------------------------
 
-loadFiles().catch(logError);
+// An address can name a pane, as the bar's Download does. The browser went
+// there before the panes above it were filled and pushed it down, so the page
+// goes there once more when they are.
+function showNamedPane() {
+  var pane = window.location.hash && document.getElementById(window.location.hash.slice(1));
+  if (pane) {
+    pane.scrollIntoView();
+  }
+}
+
+Promise.all([toolsShown, loadFiles().catch(logError)]).then(showNamedPane);
 api.get('/b/dev/api/status').then(json).then(observe).catch(logError);
 // The adapter is imported ahead of this file only in a sandbox that compiles
 // blocks (`assets.rs`). In one that does not, the name does not exist and

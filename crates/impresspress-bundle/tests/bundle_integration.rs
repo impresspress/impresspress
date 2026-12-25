@@ -707,6 +707,23 @@ fn a_site_or_workspace_bundle_bypasses_the_seed_prefix() {
     }
 }
 
+/// A sandbox of pages holds everything a visitor can ask it for to the site's
+/// policy, so the seed's files have no address of their own there: `/seed/` is
+/// the site's like any other. The worker fetches the seed itself, and what a
+/// worker fetches does not come back to it.
+#[test]
+fn a_sandbox_of_pages_answers_for_the_seed_prefix_itself() {
+    let app = AppConfig {
+        offer: SandboxOffer::Pages,
+        ..AppConfig::default()
+    };
+    let sw = rendered_sw(SandboxShell::Workspace, app);
+    assert!(!bypasses(&sw, "/seed/manifest.json"), "sw.js = {sw}");
+    assert!(!bypasses(&sw, "/seed/site/index.html"), "sw.js = {sw}");
+    // The reader sees the rules that are there.
+    assert!(bypasses(&sw, "/sw.js"), "sw.js = {sw}");
+}
+
 /// And only then: a bundle with no sandbox serves no seed, so intercepting
 /// `/seed/` is the correct (and unchanged) behaviour.
 #[test]

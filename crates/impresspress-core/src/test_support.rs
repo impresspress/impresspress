@@ -939,14 +939,24 @@ impl TestContext {
     /// Auth's, because its table counts the block's limits on wasm32.
     #[cfg(feature = "block-contact")]
     pub async fn with_contact() -> Self {
-        let mut ctx = Self::with_auth().await;
-        ctx.apply_block_migrations(&crate::blocks::contact::migrations::MIGRATIONS)
+        Self::with_auth()
+            .await
+            .with_contact_added()
+            .await
+            .running_as("impresspress/contact")
+    }
+
+    /// Add the contact block and its migrations to an EXISTING fixture, as
+    /// every runtime has it beside the others.
+    #[cfg(feature = "block-contact")]
+    pub async fn with_contact_added(mut self) -> Self {
+        self.apply_block_migrations(&crate::blocks::contact::migrations::MIGRATIONS)
             .await;
-        ctx.register_block(
+        self.register_block(
             "impresspress/contact",
             Arc::new(crate::blocks::contact::ContactBlock::new()),
         );
-        ctx.running_as("impresspress/contact")
+        self
     }
 
     /// Build a `TestContext` with admin + dev-sandbox migrations applied, the

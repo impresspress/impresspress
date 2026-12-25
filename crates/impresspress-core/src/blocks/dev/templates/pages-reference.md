@@ -17,6 +17,9 @@ documents, which is what can go online. Write them under `site/`, with
 - 100 files at most.
 - 10 MB at most in all of them together.
 - 512 KB at most in one file. Make a large picture smaller before you write it.
+- The last 20 versions of the site are kept as well, for `dev_rollback`. Together
+  they have room for 64 MB, so do not write large pictures again with every
+  change.
 
 A write of anything else, or of more, is refused with a sentence that says why,
 and nothing is written. `dev_status` has these limits as numbers.

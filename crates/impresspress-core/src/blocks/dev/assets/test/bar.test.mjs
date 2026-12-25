@@ -2,7 +2,7 @@
 // with `node --test crates/impresspress-core/src/blocks/dev/assets/test/*.test.mjs`.
 //
 // What these pin is what somebody who looks at their site meets: the words, the
-// two links, and that the page under the bar is left as it is. The page has
+// three links, and that the page under the bar is left as it is. The page has
 // nothing but what is named below, so a request, a store or a second listener
 // would be an error here.
 import test from 'node:test';
@@ -183,7 +183,7 @@ test('a page that was copied with its bar shows one bar here, and none elsewhere
   assert.match(root.adoptedStyleSheets[0].text, /\n\s*section \{ display: block; \}/);
 });
 
-test('the bar says where the site is, and leads to two places', () => {
+test('the bar says where the site is, and leads to three places', () => {
   const { root } = page();
   const words = root.innerHTML.match(/<details open>\s*<summary title="([^"]*)">([^<]*)<\/summary>\s*<\/details>/);
   assert.equal(words[1], 'This site is stored in this browser only. Nobody else can see it.');
@@ -193,9 +193,10 @@ test('the bar says where the site is, and leads to two places', () => {
   const links = [...root.innerHTML.matchAll(/<a href="([^"]*)">(.*?)<\/a>/g)].map(([, to, name]) => [text(name), to]);
   assert.deepEqual(links, [
     ['Change this site', '/b/dev/enter'],
+    ['Messages', '/b/dev/enter?to=messages'],
     ['Download', '/b/dev/enter?to=download'],
   ]);
-  assert.equal(root.innerHTML.match(/<a[ >]/g).length, 2);
+  assert.equal(root.innerHTML.match(/<a[ >]/g).length, 3);
 });
 
 test('the page gets as much room at its end as the bar covers, and scrolling stops above it', () => {

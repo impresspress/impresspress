@@ -1,7 +1,8 @@
 /* dev.css — the `/b/dev` workspace layout.
  *
- * Served only on this page, so it is scoped to `.dev-workspace` and its
- * panes and adds no rule that could reach another page's markup. Every
+ * Served only on this page and, in a sandbox of pages, on the one with the
+ * site's messages, so it is scoped to `.dev-*` and adds no rule that could
+ * reach another page's markup. Every
  * colour, radius and space is a custom property from the shared
  * `ui/styles/tokens.css` bundle the page already links — the workspace is
  * part of the admin, not a second theme. `ui/assets.rs`'s token and contrast
@@ -35,7 +36,9 @@
 #dev-console,
 #dev-preview,
 #dev-progress,
-#dev-actions {
+#dev-actions,
+#dev-download,
+#dev-log-pane {
 	grid-column: 1 / -1;
 }
 
@@ -179,6 +182,84 @@
 
 #dev-console-result[data-is-error='true'] {
 	border-color: var(--accent-danger-text);
+}
+
+/* ---- a sandbox of pages ------------------------------------------------- */
+
+/* There the workspace and the messages are plain pages (`page.rs`'s `plain`):
+   the way back to the site stands over the title. */
+.dev-plain__head p {
+	margin: 0 0 var(--space-4);
+}
+
+/* As high as what is on it: these pages are longer than a screen, and below
+   the first one the document's own, darker background would show. */
+.public-page-body:has(.dev-plain__head) {
+	height: auto;
+	min-height: 100%;
+}
+
+.public-page #dev-guide a {
+	color: var(--primary-button);
+}
+
+.dev-plain__head a {
+	display: inline-flex;
+	align-items: center;
+	min-height: var(--target-min);
+	color: var(--primary-button);
+	text-decoration: underline;
+	text-underline-offset: 2px;
+}
+
+/* The workspace's panes are cards of their own, so the page's one card draws
+   nothing here, and is as wide as an editor beside a list needs. */
+.public-page:has(.dev-workspace) {
+	max-width: 1200px;
+}
+
+.public-page__card:has(.dev-workspace) {
+	overflow: visible;
+	background: none;
+	box-shadow: none;
+}
+
+.public-page__card:has(.dev-workspace) .public-page__head {
+	padding: 0 0 var(--space-6);
+}
+
+/* ---- the messages ------------------------------------------------------- */
+
+.dev-messages p:empty {
+	display: none;
+}
+
+#dev-messages {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+}
+
+.dev-message {
+	padding: var(--space-4) 0;
+	border-top: 1px solid var(--border-color);
+}
+
+.dev-message__from,
+.dev-message__text {
+	margin: 0;
+	overflow-wrap: anywhere;
+}
+
+.dev-message__time {
+	color: var(--text-secondary);
+	font-size: var(--text-sm);
+	white-space: nowrap;
+}
+
+/* The lines are the ones that were written. */
+.dev-message__text {
+	white-space: pre-wrap;
 }
 
 /* ---- files ------------------------------------------------------------- */

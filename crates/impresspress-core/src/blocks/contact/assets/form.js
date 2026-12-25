@@ -17,7 +17,8 @@
   const SEND = 'Send message';
   const SENT = 'Thank you. Your message was sent.';
   const SENT_ON_DRAFT =
-    'This site is a draft, so the message stayed in this browser.';
+    'This site is a draft, so the message stayed in this browser. ' +
+    'Open Messages in the bar at the bottom to read it.';
   const NOT_SENT = 'Your message was not sent. Please check your connection and try again.';
   const ENOUGH = 'That is enough messages for now. Please try again in an hour.';
   const TOO_LONG = 'Your message is too long. Please keep it under 4,000 characters.';

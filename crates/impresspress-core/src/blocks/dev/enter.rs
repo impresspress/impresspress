@@ -28,6 +28,12 @@
 //! is one request path and one cookie writer, and a sign-in that fails here
 //! says why in the words the login form would use.
 //!
+//! # Where it leads
+//!
+//! To the workspace, or to one of the two places the bar over a site of pages
+//! has a link to ([`Place`]). `?to=` names the place and is no address, so
+//! nobody can send a visitor anywhere else with it.
+//!
 //! # When it does not work
 //!
 //! The seeded password stops opening the account the moment somebody changes
@@ -50,9 +56,9 @@
 
 use maud::{html, Markup, PreEscaped};
 use wafer_core::clients::config;
-use wafer_run::{context::Context, OutputStream, WaferError};
+use wafer_run::{context::Context, Message, OutputStream, WaferError};
 
-use super::{no_store, no_store_db_error_internal, ROUTE_PREFIX};
+use super::{messages, no_store, no_store_db_error_internal, page, Offer, ROUTE_PREFIX};
 use crate::{
     blocks::auth::config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
     ui::{
@@ -72,9 +78,49 @@ const SESSION_PROBE: &str = "/b/dev/api/status";
 /// The page's script: `assets/enter.js`, inlined.
 const ENTER_JS: &str = include_str!("assets/enter.js");
 
-/// The normal login page, returning to the workspace afterwards.
-fn login_page_url() -> String {
-    format!("/b/auth/login?redirect={ROUTE_PREFIX}")
+/// Where the page leads once the visitor is signed in.
+#[derive(Clone, Copy)]
+enum Place {
+    Workspace,
+    Messages,
+    Download,
+}
+
+impl Place {
+    /// The place `to` names in a sandbox that offers `offer`: the workspace,
+    /// unless it is one of the other two and the sandbox has that.
+    fn named(to: &str, offer: Offer) -> Self {
+        match to {
+            "messages" if offer.frames_site() => Self::Messages,
+            "download" if offer.frames_site() => Self::Download,
+            _ => Self::Workspace,
+        }
+    }
+
+    /// What the page says it is doing.
+    const fn heading(self) -> &'static str {
+        match self {
+            Self::Workspace => "Opening your workspace",
+            Self::Messages => "Opening the messages",
+            Self::Download => "Opening the download",
+        }
+    }
+
+    /// The address of the place.
+    fn address(self) -> String {
+        match self {
+            Self::Workspace => ROUTE_PREFIX.to_string(),
+            Self::Messages => messages::PATH.to_string(),
+            Self::Download => format!("{ROUTE_PREFIX}#{}", page::DOWNLOAD_PANE_ID),
+        }
+    }
+
+    /// The normal login page, leading to the place afterwards. The `#` of an
+    /// address would end this one's query.
+    fn login_page(self) -> String {
+        let address = self.address().replace('#', "%23");
+        format!("/b/auth/login?redirect={address}")
+    }
 }
 
 /// The bootstrap admin's email and password, when this instance has both
@@ -92,8 +138,9 @@ pub(super) async fn bootstrap_credentials(
     Ok((!email.is_empty() && !password.is_empty()).then_some((email, password)))
 }
 
-/// Serve the entry page.
-pub async fn handle(ctx: &dyn Context) -> OutputStream {
+/// Serve the entry page of a sandbox that offers `offer`.
+pub async fn handle(ctx: &dyn Context, offer: Offer, msg: &Message) -> OutputStream {
+    let place = Place::named(msg.query("to"), offer);
     let site = match ui::SiteConfig::load(ctx).await {
         Ok(site) => site,
         Err(e) => return no_store_db_error_internal(e, "entry page: site config read failed"),
@@ -113,6 +160,7 @@ pub async fn handle(ctx: &dyn Context) -> OutputStream {
                 credentials
                     .as_ref()
                     .map(|(email, password)| (email.as_str(), password.as_str())),
+                place,
             ),
         ),
     );
@@ -129,18 +177,18 @@ pub async fn handle(ctx: &dyn Context) -> OutputStream {
 /// no script: there is nothing to try.
 ///
 /// The ids are the contract with `assets/enter.js` and the end-to-end test.
-fn body(credentials: Option<(&str, &str)>) -> Markup {
-    let login_page = login_page_url();
+fn body(credentials: Option<(&str, &str)>, place: Place) -> Markup {
+    let login_page = place.login_page();
     html! {
         div .auth-form {
-            h2 .auth-form__title { "Opening your workspace" }
+            h2 .auth-form__title { (place.heading()) }
             @if let Some((email, password)) = credentials {
                 div #dev-enter
                     data-login=(LOGIN_API)
                     data-session-probe=(SESSION_PROBE)
                     data-email=(email)
                     data-password=(password)
-                    data-workspace=(ROUTE_PREFIX) {
+                    data-workspace=(place.address()) {
                     p #dev-enter-status .auth-form__subtitle { "Signing in as this sandbox's admin…" }
                     p #dev-enter-fallback hidden {
                         (Action::primary("Sign in", ActionTarget::Link(&login_page)).id("dev-enter-login").render())
@@ -176,7 +224,11 @@ mod tests {
     /// into.
     #[test]
     fn the_script_and_the_markup_agree() {
-        let html = body(Some(("someone@example.com", "a-password"))).into_string();
+        let html = body(
+            Some(("someone@example.com", "a-password")),
+            Place::Workspace,
+        )
+        .into_string();
         for id in ["dev-enter", "dev-enter-status", "dev-enter-fallback"] {
             assert!(ENTER_JS.contains(&format!("'{id}'")), "{id} unused");
             assert!(html.contains(&format!("id=\"{id}\"")), "{id} missing");
@@ -212,7 +264,7 @@ mod tests {
     fn the_script_uses_the_login_endpoint_and_the_login_pages_cookie() {
         assert!(ENTER_JS.contains("apiPost(root.getAttribute('data-login')"));
         // The helpers it calls are on the page, ahead of it.
-        let html = body(Some(("a@b.c", "pw"))).into_string();
+        let html = body(Some(("a@b.c", "pw")), Place::Workspace).into_string();
         let helpers = html
             .find("async function apiPost(path,body){")
             .expect("the page emits the shared auth helpers");
@@ -244,7 +296,11 @@ mod tests {
     /// rather than allowed to close the attribute.
     #[test]
     fn a_credential_cannot_break_out_of_its_attribute() {
-        let html = body(Some(("a@b.c", r#"p"><script>alert(1)</script>"#))).into_string();
+        let html = body(
+            Some(("a@b.c", r#"p"><script>alert(1)</script>"#)),
+            Place::Workspace,
+        )
+        .into_string();
         assert!(!html.contains("<script>alert(1)"), "{html}");
         assert!(html.contains("&quot;&gt;&lt;script&gt;"), "{html}");
     }
@@ -253,7 +309,7 @@ mod tests {
     /// credential attributes, and the fallback visible from the start.
     #[test]
     fn without_credentials_the_page_is_the_fallback_alone() {
-        let html = body(None).into_string();
+        let html = body(None, Place::Workspace).into_string();
         assert!(!html.contains("<script"), "{html}");
         assert!(!html.contains("data-password"), "{html}");
         assert!(html.contains(r#"<p id="dev-enter-fallback">"#), "{html}");

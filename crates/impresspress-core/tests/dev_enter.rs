@@ -17,7 +17,8 @@ use impresspress_core::{
         },
         dev::{
             self,
-            test_support::{dev_with_accounts, FakeControl},
+            test_support::{dev_with_accounts, dev_with_accounts_offering, FakeControl},
+            Offer,
         },
     },
     test_support::{anon_msg, output_html, output_http_header, output_http_status, TestContext},
@@ -42,7 +43,11 @@ fn navigation(mut msg: Message) -> Message {
 /// A workspace whose bootstrap admin exists and is configured, as a booted
 /// sandbox's is: the two config keys, and the account they created.
 async fn sandbox() -> TestContext {
-    let mut ctx = dev_with_accounts(FakeControl::new()).await;
+    sandbox_offering(Offer::Everything).await
+}
+
+async fn sandbox_offering(offer: Offer) -> TestContext {
+    let mut ctx = dev_with_accounts_offering(FakeControl::new(), offer).await;
     ctx.set_config(BOOTSTRAP_ADMIN_EMAIL_KEY, EMAIL);
     ctx.set_config(BOOTSTRAP_ADMIN_PASSWORD_KEY, PASSWORD);
     ctx.seed_account(EMAIL, PASSWORD, InitialRole::Admin).await;
@@ -217,4 +222,80 @@ async fn without_a_configured_password_the_page_only_offers_the_login_page() {
     assert!(!html.contains("data-email"), "{html}");
     assert!(html.contains("One-click entry is off"), "{html}");
     assert!(html.contains("/b/auth/login?redirect=/b/dev"), "{html}");
+}
+
+/// The entry page as `ctx` answers it, asked with `to` where there is one.
+async fn entry(ctx: &TestContext, to: Option<&str>) -> String {
+    let mut msg = navigation(anon_msg("retrieve", dev::ENTER_PATH));
+    if let Some(to) = to {
+        msg.set_meta("req.query.to", to);
+    }
+    output_html(ctx.request(msg).await).await
+}
+
+/// The links of the bar over a draft site lead through this page to three
+/// places. Anything else in `to` is not an address to go to.
+#[tokio::test]
+async fn to_names_one_of_two_places_and_nothing_else() {
+    const WORKSPACE: (&str, &str, &str) = (
+        "Opening your workspace",
+        "/b/dev",
+        "/b/auth/login?redirect=/b/dev",
+    );
+    let messages = (
+        "Opening the messages",
+        "/b/dev/messages",
+        "/b/auth/login?redirect=/b/dev/messages",
+    );
+    let download = (
+        "Opening the download",
+        "/b/dev#dev-download",
+        // A `#` in an address ends what is sent to the server.
+        "/b/auth/login?redirect=/b/dev%23dev-download",
+    );
+
+    let pages = sandbox_offering(Offer::Pages).await;
+    for (to, (heading, place, sign_in)) in [
+        (Some("messages"), messages),
+        (Some("download"), download),
+        (None, WORKSPACE),
+        (Some(""), WORKSPACE),
+        (Some("//evil.example"), WORKSPACE),
+        (Some("/b/admin"), WORKSPACE),
+        (Some("Messages"), WORKSPACE),
+    ] {
+        let html = entry(&pages, to).await;
+        assert!(html.contains(&format!(">{heading}</h2>")), "{to:?}: {html}");
+        assert_eq!(attribute(&html, "data-workspace"), place, "{to:?}");
+        // The page that asks for a password leads to the same place, with
+        // and without a script.
+        assert_eq!(
+            html.matches(&format!("href=\"{sign_in}\"")).count(),
+            2,
+            "{to:?}: {html}"
+        );
+        assert!(!html.contains("evil.example"), "{to:?}: {html}");
+        assert!(!html.contains("/b/admin"), "{to:?}: {html}");
+    }
+
+    // A sandbox that offers everything has neither place.
+    let everything = sandbox().await;
+    let plain = entry(&everything, None).await;
+    for to in ["messages", "download"] {
+        assert_eq!(entry(&everything, Some(to)).await, plain, "{to}");
+    }
+}
+
+/// Where one-click entry is off, the link to sign in is all there is. It too
+/// leads to what was asked for.
+#[tokio::test]
+async fn without_a_password_the_login_page_still_leads_to_the_place_asked_for() {
+    let mut ctx = sandbox_offering(Offer::Pages).await;
+    ctx.set_config(BOOTSTRAP_ADMIN_PASSWORD_KEY, "");
+    let html = entry(&ctx, Some("messages")).await;
+    assert!(html.contains("One-click entry is off"), "{html}");
+    assert!(
+        html.contains("href=\"/b/auth/login?redirect=/b/dev/messages\""),
+        "{html}"
+    );
 }

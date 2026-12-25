@@ -24,7 +24,7 @@ use impresspress_core::{
         dev::{
             activation, assets, blobs,
             control::{DynamicBlockSpec, DynamicRoute, RouteAccessKind},
-            scaffold, seed,
+            repo, scaffold, seed,
             test_support::{
                 dev_get, dev_post, dev_status, hello_info, seed_file, FakeControl, MapFetch,
             },
@@ -165,6 +165,50 @@ async fn fill_to_the_byte(ctx: &TestContext) {
         .collect();
     let written = write_batch(ctx, site).await;
     assert_eq!(written.status, 200, "{}", body(&written));
+}
+
+/// The versions of the site that are kept can fill the room there is, where
+/// large files are changed again and again. Then it says what still works.
+#[tokio::test]
+async fn a_store_full_of_earlier_versions_says_what_still_fits() {
+    let ctx = sandbox(Offer::Pages).await;
+    let site = |fill: char| -> Vec<(String, String)> {
+        (0..FILES_IN_A_FULL_SITE)
+            .map(|i| {
+                // No two files alike, and no two versions of one.
+                let mut content = format!("{fill}{i:02}");
+                content.extend(std::iter::repeat_n(fill, LARGEST_FILE - content.len()));
+                (format!("site/{i:02}.txt"), content)
+            })
+            .collect()
+    };
+    let first = site('a')
+        .iter()
+        .map(|(path, content)| new_file(path, content))
+        .collect();
+    assert_eq!(write_batch(&ctx, first).await.status, 200);
+
+    let mut refused = None;
+    for fill in 'b'..='h' {
+        let mut changed = Vec::new();
+        for (path, content) in site(fill) {
+            changed.push(replacement(&ctx, &path, &content).await);
+        }
+        let answer = write_batch(&ctx, changed).await;
+        if answer.status != 200 {
+            refused = Some(answer);
+            break;
+        }
+    }
+    let refused = refused.expect("seven versions of a full site do not fit");
+    assert_eq!(refused.status, 413);
+    assert_eq!(
+        message(&refused),
+        "The earlier versions of the site leave no room for a change of this size. The last 20 \
+         are kept, and the oldest goes with each change after that. Smaller changes still fit."
+    );
+    let small = replace(&ctx, "site/00.txt", "a small file").await;
+    assert_eq!(small.status, 200, "{}", body(&small));
 }
 
 /// Writes `count` small files, in as few calls as the batch size allows.
@@ -653,7 +697,7 @@ async fn everything_serves_and_keeps_what_it_did() {
 /// are one set, whatever it offers.
 #[tokio::test]
 async fn a_sandbox_declares_the_endpoints_that_answer_and_no_other() {
-    for (offer, not_served) in [(Offer::Everything, 1), (Offer::Pages, 5)] {
+    for (offer, not_served) in [(Offer::Everything, 3), (Offer::Pages, 5)] {
         let ctx = sandbox(offer).await;
         let declared: Vec<(&str, String)> = ctx
             .registered_blocks()
@@ -693,7 +737,7 @@ async fn a_sandbox_declares_the_endpoints_that_answer_and_no_other() {
 // ---------------------------------------------------------------------------
 
 /// What an agent is offered in a sandbox of pages, from `tools.json`.
-const PAGES_TOOLS: [&str; 11] = [
+const PAGES_TOOLS: [&str; 12] = [
     "dev_delete_file",
     "dev_export_manifest",
     "dev_get_generation",
@@ -705,12 +749,15 @@ const PAGES_TOOLS: [&str; 11] = [
     "dev_status",
     "dev_write_file",
     "dev_write_files",
+    "site_read_messages",
 ];
 
-/// `tools.json` of a sandbox that offers `offer`, with the shop's block
-/// registered beside it as every sandbox has it.
+/// `tools.json` of a sandbox that offers `offer`, with the shop's block and
+/// the contact form's registered beside it as every sandbox has them.
 async fn tools(offer: Offer) -> Value {
     let ctx = TestContext::with_products()
+        .await
+        .with_contact_added()
         .await
         .with_dev_added_offering(FakeControl::new(), offer)
         .await;
@@ -765,18 +812,33 @@ async fn the_tools_follow_the_offer() {
     );
 }
 
+/// What an answer has as a field or as the cause of a generation, and is no
+/// tool.
+const NO_TOOLS: [&str; 5] = [
+    "site_bytes",
+    "site_delete",
+    "site_files",
+    "site_markdown",
+    "site_write",
+];
+
 /// Every word in `text` that is the name of a tool, or looks like one.
 fn tool_names_in(text: &str) -> BTreeSet<String> {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|word| word.starts_with("dev_") || word.starts_with("shop_"))
+        .filter(|word| {
+            ["dev_", "shop_", "site_"]
+                .iter()
+                .any(|prefix| word.starts_with(prefix))
+        })
+        .filter(|word| !NO_TOOLS.contains(word))
         .map(str::to_string)
         .collect()
 }
 
 /// An agent does what it reads. Nothing a sandbox of pages tells it — the
-/// tools, every field of what they take and answer, the guide — may send it
-/// to a tool that is not there, and what a tool says of itself is about a
-/// site and not about blocks, a compiler or a shop.
+/// tools, every field of what they take and answer, the guide, the page it
+/// works on — may send it to a tool that is not there, and what a tool says of
+/// itself is about a site and not about blocks, a compiler or a shop.
 #[tokio::test]
 async fn nothing_a_sandbox_of_pages_says_leads_to_what_it_does_not_offer() {
     let doc = tools(Offer::Pages).await;
@@ -788,10 +850,28 @@ async fn nothing_a_sandbox_of_pages_says_leads_to_what_it_does_not_offer() {
 
     let reference = reference(Offer::Pages).await;
     let guide = reference["markdown"].as_str().expect("markdown");
-    for text in [&doc.to_string(), guide] {
+    let page = page(Offer::Pages).await;
+    for text in [&doc.to_string(), guide, &page] {
         let named = tool_names_in(text);
         assert!(!named.is_empty());
         assert_eq!(named.difference(&offered).collect::<Vec<_>>(), [""; 0]);
+    }
+
+    // The page says it to a person first, who knows none of these words. The
+    // sandbox's own name is in an address.
+    let words = regex::Regex::new("<[^>]*>")
+        .expect("a pattern")
+        .replace_all(&page, " ")
+        .to_lowercase();
+    for elsewhere in [
+        "block",
+        "compile",
+        "rust",
+        "shop",
+        "webmcp.js",
+        "generation",
+    ] {
+        assert!(!words.contains(elsewhere), "{elsewhere}: {words}");
     }
 
     let entries = [&doc["tools"], &doc["page_tools"]]
@@ -809,6 +889,23 @@ async fn nothing_a_sandbox_of_pages_says_leads_to_what_it_does_not_offer() {
             );
         }
     }
+}
+
+/// The workspace page of a sandbox that came with a site and a suggestion.
+async fn page(offer: Offer) -> String {
+    let ctx = sandbox(offer).await;
+    repo::seed_info::write(
+        &ctx,
+        &repo::seed_info::SeedInfo {
+            template: "bakery".into(),
+            suggested_prompt: "Make it mine.".into(),
+            guide_markdown: "# Your example site".into(),
+            llms_text: None,
+        },
+    )
+    .await
+    .expect("write what the seed says");
+    String::from_utf8(get(&ctx, "/b/dev").await.body).expect("text")
 }
 
 // ---------------------------------------------------------------------------

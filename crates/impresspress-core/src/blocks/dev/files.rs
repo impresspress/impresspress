@@ -1045,12 +1045,7 @@ impl QuotaError {
         let limits = offer.limits();
         match self {
             Self::TooManyFiles => too_large(&offer.too_many_files()),
-            Self::WorkspaceFull { would_be } => too_large(&format!(
-                "the write would take the workspace's stored blobs to {would_be} bytes; the \
-                 limit is {} bytes. Superseded and deleted content still counts until it is \
-                 collected.",
-                limits.max_stored_bytes
-            )),
+            Self::WorkspaceFull { would_be } => too_large(&offer.store_full(would_be)),
             Self::SiteTooLarge { would_be } => too_large(&pages_site::too_large(would_be)),
             Self::TooManyBlocks => no_store_error(
                 ErrorCode::AlreadyExists,

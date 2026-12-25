@@ -11,7 +11,9 @@ use impresspress_core::{
         dev::{
             assets,
             repo::seed_info::{self, SeedInfo},
-            test_support::{dev_with_accounts, signed_in_as, FakeControl},
+            test_support::{
+                dev_with_accounts, dev_with_accounts_offering, signed_in_as, FakeControl,
+            },
             validation::MAX_ARTIFACT_BYTES,
             Offer,
         },
@@ -143,6 +145,133 @@ async fn dev_page_is_admin_only_cross_origin_isolated_and_uncached() {
         "the guide shows the configured password: {html}"
     );
     assert!(!html.contains("admin123"), "{html}");
+}
+
+/// A page of the workspace as the administrator of a sandbox that offers
+/// pages gets it, with an account whose e-mail and password are configured.
+async fn page_of_a_pages_sandbox(path: &str) -> String {
+    let mut ctx = dev_with_accounts_offering(FakeControl::new(), Offer::Pages).await;
+    ctx.set_config(
+        impresspress_core::blocks::auth::config::BOOTSTRAP_ADMIN_EMAIL_KEY,
+        "guide-owner@example.com",
+    );
+    ctx.set_config(
+        impresspress_core::blocks::auth::config::BOOTSTRAP_ADMIN_PASSWORD_KEY,
+        "guide-seeded-password",
+    );
+    // Nobody but the administrator gets it.
+    assert_eq!(
+        output_http_status(ctx.request(navigation(anon_msg("retrieve", path))).await).await,
+        302,
+        "{path}"
+    );
+    let operator = signed_in_as(&ctx, InitialRole::Admin).await;
+    let ask = || navigation(operator.cookie(anon_msg("retrieve", path)));
+    assert_eq!(
+        output_http_header(ctx.request(ask()).await, "cache-control")
+            .await
+            .as_deref(),
+        Some("no-store"),
+        "{path}"
+    );
+    output_html(ctx.request(ask()).await).await
+}
+
+/// Neither page of a sandbox of pages is a page of the administration, or
+/// leads to one.
+fn assert_plain(html: &str) {
+    for admin in ["/b/admin", "sidebar", "id=\"cmdk\"", "<nav"] {
+        assert!(!html.contains(admin), "{admin}: {html}");
+    }
+    assert!(html.contains("class=\"public-page-body\""), "{html}");
+    assert!(
+        html.contains("<a href=\"/\">Back to the site</a>"),
+        "{html}"
+    );
+}
+
+/// Somebody who came to change three pages of text gets a page about that:
+/// no navigation of an administration, nothing to compile, no password.
+#[tokio::test]
+async fn a_pages_workspace_is_a_plain_page() {
+    let html = page_of_a_pages_sandbox("/b/dev").await;
+    assert_plain(&html);
+    assert!(html.contains("<h1>Change this site</h1>"), "{html}");
+
+    // The panes, in the order they are read.
+    let id = regex::Regex::new(r#"<section class="card" id="([^"]*)">"#).expect("a pattern");
+    let panes: Vec<String> = id.captures_iter(&html).map(|c| c[1].to_string()).collect();
+    assert_eq!(
+        panes,
+        [
+            "dev-guide",
+            "dev-console",
+            "dev-files",
+            "dev-editor",
+            "dev-preview",
+            "dev-download",
+            "dev-log-pane"
+        ]
+    );
+    for absent in [
+        "dev-compile",
+        "dev-compiler-version",
+        "dev-credentials",
+        "guide-owner@example.com",
+        "guide-seeded-password",
+    ] {
+        assert!(!html.contains(absent), "{absent}: {html}");
+    }
+
+    for said in [
+        ">Download</h2>",
+        "A zip file with your site's pages, styles and pictures as they are now.",
+        ">Download the site</button>",
+        "<script type=\"module\" src=\"/b/dev/static/dev.js\">",
+    ] {
+        assert!(html.contains(said), "{said}: {html}");
+    }
+    // Delete asks in the shared dialog, which is not part of a plain page.
+    assert!(html.contains("id=\"confirm-dialog\""), "{html}");
+}
+
+/// The page is filled in by its script, from the list the contact form's
+/// block gives an administrator.
+#[tokio::test]
+async fn the_messages_page_names_its_script_and_its_list() {
+    let html = page_of_a_pages_sandbox("/b/dev/messages").await;
+    assert_plain(&html);
+    for said in [
+        "<h1>Messages</h1>",
+        "Messages sent with this site's contact form. This site is a draft, so they are kept \
+         only in this browser.",
+        "<script src=\"/b/dev/static/messages.js\" defer>",
+    ] {
+        assert!(html.contains(said), "{said}: {html}");
+    }
+
+    let ctx = dev_with_accounts_offering(FakeControl::new(), Offer::Pages).await;
+    let operator = signed_in_as(&ctx, InitialRole::Admin).await;
+    let script = output_html(
+        ctx.request(operator.cookie(anon_msg("retrieve", "/b/dev/static/messages.js")))
+            .await,
+    )
+    .await;
+    assert_eq!(script, assets::messages_js());
+    assert!(script.contains("'/b/contact/api/messages?limit=100'"));
+}
+
+/// Neither address exists where no bar leads to it.
+#[tokio::test]
+async fn a_sandbox_that_offers_everything_has_no_messages_page() {
+    let ctx = dev_with_accounts(FakeControl::new()).await;
+    let operator = signed_in_as(&ctx, InitialRole::Admin).await;
+    for path in ["/b/dev/messages", "/b/dev/static/messages.js"] {
+        let answer = ctx
+            .request(operator.cookie(anon_msg("retrieve", path)))
+            .await;
+        assert_eq!(output_http_status(answer).await, 404, "{path}");
+    }
 }
 
 /// COOP/COEP are deployment-wide now (amendment 14: the browser runtime sets

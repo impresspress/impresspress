@@ -68,6 +68,7 @@
         </details>
         <div>
           <a href="/b/dev/enter">Change this site</a>
+          <a href="/b/dev/enter?to=messages">Messages</a>
           <a href="/b/dev/enter?to=download">Download</a>
         </div>
       </nav>

@@ -26,12 +26,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::AppConfig;
+use super::{AppConfig, SandboxOffer};
 
 /// URL prefix the sandbox's seed bundle is served under, added to the service
 /// worker's bypass list whenever [`AppConfig::sandbox`] runs the sandbox's
 /// runtime half ([`super::SandboxShell::runs_the_site_runtime`]: `site` and
-/// `workspace`).
+/// `workspace`) and offers more than pages.
 ///
 /// The same value as `impresspress_core::blocks::dev::seed::ROOT`. It is
 /// restated rather than imported because this crate deliberately depends on no
@@ -104,7 +104,14 @@ impl BypassRules {
     /// asking for the same files must reach the host too. A runtime that
     /// intercepted the prefix would answer from the published site, which on
     /// the boot that needs the seed is empty. Added here rather than by every
-    /// consumer, so `[sandbox] mode` is the only thing an app has to say.
+    /// consumer, so `[sandbox]` is the only thing an app has to say.
+    ///
+    /// Not in a workspace that offers pages only ([`SandboxOffer::Pages`]).
+    /// Everything a visitor can open there is answered by the runtime, under
+    /// the policy for a site of pages, so `/seed/` is an address of the site
+    /// like any other. The import does not need the rule: what a worker
+    /// fetches itself goes to the network and never comes back to its own
+    /// fetch handler.
     ///
     /// A path an app lists that is already a rule is not listed twice.
     pub fn for_bundle(wasm_js_prefix: &str, app: &AppConfig) -> Self {
@@ -122,8 +129,7 @@ impl BypassRules {
             .chain(BASE_PREFIXES.iter().map(|prefix| (*prefix).to_string()))
             .chain(app.extra_bypass_prefix.iter().cloned())
             .chain(
-                app.sandbox
-                    .runs_the_site_runtime()
+                (app.sandbox.runs_the_site_runtime() && app.offer != SandboxOffer::Pages)
                     .then(|| SEED_BYPASS_PREFIX.to_string()),
             );
         for prefix in prefixes {
