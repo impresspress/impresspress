@@ -8,7 +8,7 @@
 use std::{
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 use anyhow::{bail, Context, Result};
@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     assets::ReleaseManifest,
+    first_create::Wrangler,
     prepared::{
         parse_prepare_response, parse_verify_response, PrepareResponse, VerifyResponse,
         PREPARE_ENDPOINT, VERIFY_ENDPOINT,
@@ -83,9 +84,10 @@ pub fn verify_artifact_sha256(path: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
-fn versions_upload_once(wrangler_toml: &Path) -> Result<UploadAttempt> {
+fn versions_upload_once(wrangler: &Wrangler, wrangler_toml: &Path) -> Result<UploadAttempt> {
     let run = |config: &Path| {
-        Command::new("wrangler")
+        wrangler
+            .command()
             .args(["versions", "upload", "--config"])
             .arg(config)
             .output()
@@ -213,12 +215,13 @@ fn free_plan_ten_ms_compatible_config(
 ///
 /// An error names the whole command: when it is all that is left of a deploy,
 /// it can be run by hand ([`super::prepared::TwoStageDeploymentGate::explain`]).
-pub fn wrangler_triggers_deploy(wrangler_toml: &Path) -> Result<()> {
+pub fn wrangler_triggers_deploy(wrangler: &Wrangler, wrangler_toml: &Path) -> Result<()> {
     let command = format!(
         "wrangler triggers deploy --config {}",
         wrangler_toml.display()
     );
-    let status = Command::new("wrangler")
+    let status = wrangler
+        .command()
         .args(["triggers", "deploy", "--config"])
         .arg(wrangler_toml)
         .status()
@@ -237,8 +240,11 @@ pub fn wrangler_triggers_deploy(wrangler_toml: &Path) -> Result<()> {
 /// worker-level setting; the first upload after enabling it prints no
 /// preview URL until a one-time `wrangler triggers deploy` applies it.
 /// Detect that, apply settings, and retry the upload once.
-pub fn wrangler_versions_upload(wrangler_toml: &Path) -> Result<VersionUpload> {
-    let attempt = versions_upload_once(wrangler_toml)?;
+pub fn wrangler_versions_upload(
+    wrangler: &Wrangler,
+    wrangler_toml: &Path,
+) -> Result<VersionUpload> {
+    let attempt = versions_upload_once(wrangler, wrangler_toml)?;
     let attempt = match attempt.preview_url {
         Some(preview_url) => {
             return Ok(VersionUpload {
@@ -254,8 +260,8 @@ pub fn wrangler_versions_upload(wrangler_toml: &Path) -> Result<VersionUpload> {
                  enabling preview_urls; applying worker settings via \
                  `wrangler triggers deploy` and retrying the upload once"
             );
-            wrangler_triggers_deploy(&attempt.wrangler_toml)?;
-            versions_upload_once(&attempt.wrangler_toml)?
+            wrangler_triggers_deploy(wrangler, &attempt.wrangler_toml)?;
+            versions_upload_once(wrangler, &attempt.wrangler_toml)?
         }
     };
     let preview_url = attempt.preview_url.with_context(|| {
@@ -283,8 +289,13 @@ fn parse_labeled_line(stdout: &str, label: &str) -> Option<String> {
 
 /// Promote an uploaded version to 100% of traffic. Wrangler can fail after it
 /// has done so, so the error names the command that says which version is live.
-pub fn wrangler_versions_promote(version_id: &str, wrangler_toml: &Path) -> Result<()> {
-    let status = Command::new("wrangler")
+pub fn wrangler_versions_promote(
+    wrangler: &Wrangler,
+    version_id: &str,
+    wrangler_toml: &Path,
+) -> Result<()> {
+    let status = wrangler
+        .command()
         .args([
             "versions",
             "deploy",
@@ -720,8 +731,9 @@ pub async fn smoke_preview_lockdown(preview_url: &str) -> Result<()> {
 /// The NAMES of a Worker's secrets, via `wrangler secret list --format json`
 /// against `wrangler_toml`'s Worker. Wrangler prints names and types only;
 /// no value is ever read.
-pub fn wrangler_secret_names(wrangler_toml: &Path) -> Result<Vec<String>> {
-    let output = Command::new("wrangler")
+pub fn wrangler_secret_names(wrangler: &Wrangler, wrangler_toml: &Path) -> Result<Vec<String>> {
+    let output = wrangler
+        .command()
         .args(["secret", "list", "--format", "json", "--config"])
         .arg(wrangler_toml)
         .output()
@@ -816,8 +828,16 @@ pub struct UiAssetUploadReport {
 /// See the call site in `cli::flows::embed_cloudflare::deploy` for what
 /// happens when the CLI is built without this feature.
 #[cfg(feature = "embed-assets")]
-pub fn r2_upload_ui_assets(bucket: &str) -> Result<UiAssetUploadReport> {
-    let mut client = WranglerR2Client { bucket };
+pub fn r2_upload_ui_assets(
+    wrangler: &Wrangler,
+    config: &Path,
+    bucket: &str,
+) -> Result<UiAssetUploadReport> {
+    let mut client = WranglerR2Client {
+        wrangler,
+        config,
+        bucket,
+    };
     r2_upload_ui_assets_with_client(&mut client, OBJECT_RETRY_SECS)
 }
 
@@ -860,13 +880,19 @@ pub fn r2_upload_ui_assets_with_client<C: R2ObjectClient>(
 /// Existing legacy logical objects therefore remain unchanged until a
 /// version-aware Worker is promoted.
 pub fn r2_upload_release(
+    wrangler: &Wrangler,
+    config: &Path,
     bucket: &str,
     assets_root: &Path,
     release: &ReleaseManifest,
     worker_version_id: &str,
     wasm_sha256: &str,
 ) -> Result<R2ReleaseUploadReport> {
-    let mut client = WranglerR2Client { bucket };
+    let mut client = WranglerR2Client {
+        wrangler,
+        config,
+        bucket,
+    };
     r2_upload_release_with_client(
         &mut client,
         assets_root,
@@ -887,13 +913,19 @@ const OBJECT_RETRY_SECS: &[u64] = &[2, 5, 15];
 /// This is separate from [`r2_upload_release`] so immutable files and their
 /// release manifest are not redundantly uploaded twice.
 pub fn r2_upload_final_deployment_record(
+    wrangler: &Wrangler,
+    config: &Path,
     bucket: &str,
     release: &ReleaseManifest,
     worker_version_id: &str,
     wasm_sha256: &str,
     prepared_plan_hash: &str,
 ) -> Result<String> {
-    let mut client = WranglerR2Client { bucket };
+    let mut client = WranglerR2Client {
+        wrangler,
+        config,
+        bucket,
+    };
     // Retries matter here too: the database is already migrated, and nothing
     // is promoted yet, so a lone spurious wrangler failure would stop the
     // deploy between the two.
@@ -927,7 +959,11 @@ pub trait R2ObjectClient {
     fn get_bytes(&mut self, key: &str) -> Result<Vec<u8>>;
 }
 
+/// R2 through `wrangler r2 object`, given the Worker's own config: without one
+/// it takes the account of a `wrangler.toml` it finds in the project's folder.
 struct WranglerR2Client<'a> {
+    wrangler: &'a Wrangler,
+    config: &'a Path,
     bucket: &'a str,
 }
 
@@ -939,10 +975,13 @@ impl WranglerR2Client<'_> {
 
 impl R2ObjectClient for WranglerR2Client<'_> {
     fn put_file(&mut self, key: &str, path: &Path, content_type: &str) -> Result<()> {
-        let status = Command::new("wrangler")
+        let status = self
+            .wrangler
+            .command()
             .args(["r2", "object", "put", &self.object_path(key), "--file"])
             .arg(path)
-            .args(["--content-type", content_type, "--remote"])
+            .args(["--content-type", content_type, "--remote", "--config"])
+            .arg(self.config)
             .status()
             .context("run wrangler r2 object put")?;
         if !status.success() {
@@ -952,7 +991,9 @@ impl R2ObjectClient for WranglerR2Client<'_> {
     }
 
     fn put_bytes(&mut self, key: &str, bytes: &[u8], content_type: &str) -> Result<()> {
-        let mut child = Command::new("wrangler")
+        let mut child = self
+            .wrangler
+            .command()
             .args([
                 "r2",
                 "object",
@@ -962,7 +1003,9 @@ impl R2ObjectClient for WranglerR2Client<'_> {
                 "--content-type",
                 content_type,
                 "--remote",
+                "--config",
             ])
+            .arg(self.config)
             .stdin(Stdio::piped())
             .spawn()
             .context("spawn wrangler r2 object put")?;
@@ -980,7 +1023,9 @@ impl R2ObjectClient for WranglerR2Client<'_> {
     }
 
     fn get_bytes(&mut self, key: &str) -> Result<Vec<u8>> {
-        let output = Command::new("wrangler")
+        let output = self
+            .wrangler
+            .command()
             .args([
                 "r2",
                 "object",
@@ -988,7 +1033,9 @@ impl R2ObjectClient for WranglerR2Client<'_> {
                 &self.object_path(key),
                 "--pipe",
                 "--remote",
+                "--config",
             ])
+            .arg(self.config)
             .output()
             .context("run wrangler r2 object get")?;
         if !output.status.success() {
