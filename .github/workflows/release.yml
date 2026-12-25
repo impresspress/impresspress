@@ -278,6 +278,11 @@ jobs:
     # five targets green and silently publishes nothing.
     if: github.event_name == 'push' || inputs.dry_run != true
     runs-on: ubuntu-latest
+    # Two runs of one tag make their drafts one after the other, so the second
+    # finds the first one's draft and stops.
+    concurrency:
+      group: release-publish-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:

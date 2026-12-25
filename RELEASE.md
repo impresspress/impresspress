@@ -4969,8 +4969,9 @@ which rebuilds all five targets. Either way, do not retag.
 
 ## After Release
 
-The run leaves a draft. Apart from the tag, nothing is public yet. Look at the
-draft first:
+The run leaves a draft, which only the maintainers see. The tag is public, and so
+is the page of the run: it lists the packages, and anyone signed in to GitHub can
+download them there for 90 days. Look at the draft first:
 
 - [ ] `gh release view v0.1.0` says it is a draft and lists all 5 packages
 - [ ] Download and smoke-test at least one:
@@ -5032,6 +5033,15 @@ gh release delete v0.1.0 --cleanup-tag
 Do not start with the tag. A draft whose tag is gone can still be published, and
 GitHub then makes the tag anew at whatever `main` is by then, under packages
 that were built from another commit.
+
+Only when the run stopped before it made a draft (`gh release view v0.1.0` says
+`release not found`) is there no release to delete, and the command above does
+nothing. Then delete the tag itself, locally and on GitHub:
+
+```bash
+git tag -d v0.1.0
+git push origin --delete v0.1.0
+```
 
 If the release was public, users who already downloaded the binary still have it,
 and the download links on impresspress.org need another release to lead to: give
