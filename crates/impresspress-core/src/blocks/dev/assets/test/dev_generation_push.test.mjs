@@ -305,7 +305,7 @@ test('a Save, Delete or New file that does nothing neither reloads the preview n
 
   // Save with no file open.
   await handle.save();
-  await handle.openFile('site/index.html');
+  await handle.openFile({ path: 'site/index.html', sha256: 'aa' });
   const before = fetchCalls.length;
   // A cancelled Delete confirm, and a cancelled New-file prompt.
   await handle.remove();

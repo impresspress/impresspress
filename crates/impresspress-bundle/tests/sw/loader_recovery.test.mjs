@@ -25,6 +25,7 @@
 //     with stage `initialize`                   recovers once, ERASES
 //     with stage `load`, `build`, `open`
 //       or `request`                            restarts once, keeps data
+//     with stage `content`                      the stopped screen, keeps data
 //     with no stage, or one not known           restarts once, keeps data
 //     for a death another tab recovered from    nothing replaced or erased
 //     while an update has installed a newer version, or already put one in
@@ -474,6 +475,60 @@ for (const { spent, stage, wipe, tried, offer, label, erases } of [
     assert.deepEqual(other.registeredUrls, [REPLACEMENT]);
     assert.deepEqual(other.location.replaced, [`${ORIGIN}/`]);
     assert.equal(other.session.map.size, 0);
+  });
+}
+
+// The files of the site this browser keeps are not what was stored, and there
+// is nothing left to put them right from. A restart would find the same, so
+// the person is asked at once, in the worker's own words and in both builds:
+// what else is stored may well be good, so nothing is erased unless they reset.
+const FILES_LOST = 'The files of this site can no longer be read in this browser';
+for (const wipe of [false, true]) {
+  test(`files that can no longer be read are shown at once (${wipe ? 'wipe-enabled' : 'default'} build)`, async () => {
+    const lost = (session = {}) =>
+      loadShell({
+        path: '/b/dev',
+        stop: { ...left('content', NOW), reason: FILES_LOST },
+        now: NOW,
+        wipe,
+        session
+      });
+    const assertAsked = (shell, next) => {
+      assert.equal(shell.stuck('impresspress-stopped-title').textContent, "Kiln & Co couldn't start");
+      assert.equal(shell.stuck('impresspress-stopped-cause').textContent, `${FILES_LOST}.`);
+      assert.equal(shell.stuck('impresspress-stopped-next').textContent, next);
+      assert.equal(shell.stuck('impresspress-retry').textContent, 'Try again');
+      assert.equal(shell.stuck('impresspress-reset').textContent, 'Reset local data and reload');
+      assertUntouched(shell);
+      assert.deepEqual(shell.registeredUrls, []);
+      assert.deepEqual(shell.written(RECOVERY_DONE), []);
+    };
+
+    // Nothing has been tried, so nothing is said to have been.
+    const shell = lost();
+    await shell.booted;
+    assertAsked(shell, OFFER_KEEPS);
+    // The same by the breaker, the road of a page that was listening.
+    const listening = loadShell({
+      session: { [BREAKER]: breaker(FILES_LOST, 'content') },
+      now: NOW,
+      wipe
+    });
+    await listening.booted;
+    assertAsked(listening, OFFER_KEEPS);
+
+    // "Try again" is one new start on the same data. When that finds the
+    // same, the screen says that it did not help.
+    await shell.stuck('impresspress-retry').click();
+    assertReplaced(shell, { erased: false, automatic: false });
+    assertEntered(shell, `${ORIGIN}/`);
+    const again = lost({ [RECOVERY_DONE]: 'restarted' });
+    await again.booted;
+    assertAsked(again, `${RESTART_FAILED} ${OFFER_KEEPS}`);
+
+    await again.stuck('impresspress-reset').click();
+    assert.deepEqual(again.opfs(), []);
+    assert.deepEqual(again.location.replaced, [`${ORIGIN}/`]);
   });
 }
 
@@ -1497,7 +1552,7 @@ test('a dead worker an update is replacing is left to the update: nothing replac
   assert.deepEqual(waits.slice(0, 2), ['Checking for a new version…', 'Updating the app…']);
   assert.ok(
     shell.statusLines.includes(
-      `${STOPPED} — a new version is replacing it; the data stored locally in this browser is kept…`
+      `${STOPPED} — a new version of the app is starting; the data stored locally in this browser is kept…`
     ),
     shell.statusLines
   );
@@ -1506,6 +1561,27 @@ test('a dead worker an update is replacing is left to the update: nothing replac
   // The page is the new version's, and was entered.
   assert.equal(shell.controller().scriptURL, `${ORIGIN}/sw.js`);
   assert.equal(shell.controller().state, 'activated');
+  assertEntered(shell);
+});
+
+// Files that can no longer be read are the update's as well: a newer version
+// may have a way to put them right.
+test('a new version is waited for before the person is asked about files that cannot be read', async () => {
+  const shell = loadShell({
+    stop: { ...left('content', NOW, DEATH), reason: FILES_LOST },
+    registeredUrl: `${ORIGIN}/sw.js`,
+    update: 'installs',
+    now: NOW
+  });
+  await shell.booted;
+
+  assert.deepEqual(shell.registeredUrls, []);
+  assert.ok(
+    shell.statusLines.includes(
+      `${FILES_LOST} — a new version of the app is starting; the data stored locally in this browser is kept…`
+    ),
+    shell.statusLines
+  );
   assertEntered(shell);
 });
 

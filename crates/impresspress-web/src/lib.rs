@@ -187,7 +187,13 @@ pub async fn initialize(options: JsValue) -> Result<(), JsValue> {
         },
     );
 
-    let wafer = factory.build(&[]).await?;
+    let wafer = std::rc::Rc::new(factory.build(&[]).await?);
+
+    // The one step of the sandbox that can stop a start, and so ahead of
+    // storing the runtime: a start that stops leaves none behind. Its error
+    // is an `Error` named `SiteUnreadable` (the worker's stage `content`).
+    #[cfg(feature = "browser-site-runtime")]
+    site_runtime::check_files(&wafer, &sandbox).await?;
 
     web_sys::console::log_1(&"impresspress: WAFER runtime started".into());
 
@@ -336,7 +342,7 @@ pub async fn handle_request(request: web_sys::Request) -> Result<JsValue, JsValu
 /// and cannot be read this time.
 #[cfg(all(test, target_arch = "wasm32"))]
 mod initialize_tests {
-    use impresspress_browser::database::test_support::{fail_next_opfs_read, fresh_db};
+    use impresspress_browser::database::test_support::{fail_next_opfs_read, fresh_db, DB_FILE};
     use wafer_core::interfaces::database::service::DatabaseService;
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -353,7 +359,7 @@ mod initialize_tests {
             .await
             .expect("a file with data in it");
 
-        fail_next_opfs_read("NotReadableError");
+        fail_next_opfs_read(DB_FILE, "NotReadableError");
         let err = initialize(JsValue::UNDEFINED)
             .await
             .expect_err("an unreadable database fails initialize()");
@@ -438,7 +444,7 @@ mod initialize_tests {
         db.exec_raw("CREATE TABLE unknown_offer_t (id TEXT)", &[])
             .await
             .expect("a file with data in it");
-        fail_next_opfs_read("NotReadableError");
+        fail_next_opfs_read(DB_FILE, "NotReadableError");
 
         for (offer, named) in [
             (JsValue::from_str("shop"), "\"shop\""),
@@ -467,6 +473,170 @@ mod initialize_tests {
             .expect_err("an unreadable database fails initialize()");
         let name = js_sys::Reflect::get(&err, &"name".into()).expect("an Error");
         assert_eq!(name.as_string().as_deref(), Some("DatabaseUnreadable"));
+    }
+
+    /// **A sandbox whose files do not read back.** What a start does then is
+    /// tested in `impresspress-core` (`blocks::dev::lost_list`). These are the
+    /// starts of a real worker: with the database and the files in the one
+    /// place a browser has for both, and an origin that serves the seed or
+    /// does not.
+    #[cfg(feature = "browser-site-runtime")]
+    mod unreadable_files {
+        use impresspress_browser::{
+            forget_wafer, is_initialized, make_storage_service, storage::forget_cache,
+        };
+        use impresspress_core::blocks::dev::{blobs, seed, workspace};
+
+        use super::*;
+        use crate::site_runtime::{SITE_UNREADABLE, SITE_UNREADABLE_MESSAGE};
+
+        #[wasm_bindgen(inline_js = r#"
+export function serveOnly(files) {
+    globalThis.ServiceWorkerGlobalScope ??= class {
+        static [Symbol.hasInstance]() { return true; }
+    };
+    globalThis.clients ??= { matchAll: async () => [] };
+    globalThis.fetch = async (path) => files.has(path)
+        ? new Response(files.get(path))
+        : new Response(null, { status: 404 });
+}
+"#)]
+        extern "C" {
+            /// Node as a worker with no window open, whose origin serves
+            /// `files`, by their paths, and answers 404 for everything else.
+            #[wasm_bindgen(js_name = serveOnly)]
+            fn serve_only(files: &js_sys::Map);
+        }
+
+        const PAGE: &[u8] = b"<h1>Kiln Street</h1>";
+        const DAMAGED: &[u8] = b"something else";
+        const SITE: &str = "wafer-run/web/site";
+        const DEV: &str = "impresspress/dev";
+
+        /// The origin serves a seed of one page.
+        fn serve_a_seed() {
+            let manifest = seed::SeedManifest {
+                schema_version: seed::SCHEMA_VERSION,
+                source_generation: None,
+                site: vec![seed::SeedFile {
+                    path: "index.html".to_string(),
+                    sha256: blobs::sha256_hex(PAGE),
+                    size: PAGE.len() as u64,
+                }],
+                blocks: Vec::new(),
+                data: None,
+                sandbox: None,
+            };
+            let manifest = serde_json::to_vec(&manifest).expect("a manifest is JSON");
+            let files = js_sys::Map::new();
+            for (path, content) in [
+                (seed::MANIFEST_URL.to_string(), manifest.as_slice()),
+                (seed::site_url("index.html"), PAGE),
+            ] {
+                files.set(&path.into(), &js_sys::Uint8Array::from(content).into());
+            }
+            serve_only(&files);
+        }
+
+        /// A visit: a start with nothing in memory from the one before.
+        async fn visit() -> Result<(), JsValue> {
+            forget_wafer();
+            forget_cache();
+            initialize(JsValue::UNDEFINED).await
+        }
+
+        async fn stored(folder: &str, key: &str) -> Vec<u8> {
+            forget_cache();
+            let (bytes, _) = make_storage_service().get(folder, key).await.expect(key);
+            bytes
+        }
+
+        /// Something else where `key` is stored.
+        async fn damage(folder: &str, key: &str) {
+            make_storage_service()
+                .put(folder, key, DAMAGED, "application/octet-stream")
+                .await
+                .expect(key);
+        }
+
+        /// The paths the stored list has, or `None` when it is no list.
+        async fn listed() -> Option<Vec<String>> {
+            let list = stored(DEV, workspace::KEY).await;
+            let list: workspace::Workspace = serde_json::from_slice(&list).ok()?;
+            Some(list.files.into_keys().collect())
+        }
+
+        /// **With nothing to go on, the start stops by name, and says it in
+        /// words for the person in front of it.** The worker reports the name
+        /// as its stage `content`, which erases nothing, and nothing has been
+        /// changed by then. Asked again, as by "Try again", it says the same;
+        /// once the origin has the files, they are all put right.
+        #[wasm_bindgen_test]
+        async fn files_that_can_no_longer_be_read_stop_the_start() {
+            let _db = fresh_db().await;
+            serve_a_seed();
+            visit().await.expect("the first visit");
+            assert!(is_initialized());
+            assert_eq!(stored(SITE, "index.html").await, PAGE);
+
+            let blob = blobs::sha256_hex(PAGE);
+            let blobs_folder = format!("{DEV}/{}", blobs::FOLDER);
+            let files = [
+                (DEV, workspace::KEY),
+                (blobs_folder.as_str(), blob.as_str()),
+                (SITE, "index.html"),
+            ];
+            for (folder, key) in files {
+                damage(folder, key).await;
+            }
+            serve_only(&js_sys::Map::new());
+            for _ in 0..2 {
+                let err = visit().await.expect_err("nothing reads back");
+                let text = |key: &str| {
+                    let value = js_sys::Reflect::get(&err, &key.into()).expect("an Error");
+                    value.as_string().expect("text")
+                };
+                assert_eq!(text("name"), SITE_UNREADABLE);
+                assert_eq!(text("message"), SITE_UNREADABLE_MESSAGE);
+                assert!(!is_initialized());
+                for (folder, key) in files {
+                    assert_eq!(stored(folder, key).await, DAMAGED, "{key}");
+                }
+            }
+            assert!(
+                include_str!("../../impresspress-bundle/assets/sw.js.tmpl")
+                    .contains(&format!("['{SITE_UNREADABLE}', STAGE_CONTENT]")),
+                "the worker knows the name"
+            );
+
+            serve_a_seed();
+            visit().await.expect("the seed has every file");
+            assert_eq!(stored(SITE, "index.html").await, PAGE);
+            assert_eq!(stored(&blobs_folder, &blob).await, PAGE);
+            assert_eq!(listed().await, Some(vec!["site/index.html".to_string()]));
+            forget_wafer();
+        }
+
+        /// **A read that fails stops nothing, and nothing is written for
+        /// it**: it says nothing about the files. The next start looks again,
+        /// and has the list from the live site.
+        #[wasm_bindgen_test]
+        async fn a_list_that_is_not_answered_stops_nothing() {
+            let _db = fresh_db().await;
+            serve_a_seed();
+            visit().await.expect("the first visit");
+            serve_only(&js_sys::Map::new());
+            damage(DEV, workspace::KEY).await;
+
+            fail_next_opfs_read(workspace::KEY, "NotReadableError");
+            visit().await.expect("the start goes on");
+            assert!(is_initialized());
+            assert_eq!(listed().await, None);
+
+            visit().await.expect("the next start");
+            assert_eq!(listed().await, Some(vec!["site/index.html".to_string()]));
+            forget_wafer();
+        }
     }
 
     /// **A worker that hands over no offer offers everything**: it was

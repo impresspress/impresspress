@@ -759,7 +759,7 @@ test('a navigation to a dead worker after a deployment is the update’s, not a 
     // recovered the worker itself.
     const said = shellSaid.filter((line) => line.includes('runtime stopped'));
     expect(said.length, JSON.stringify(shellSaid)).toBeGreaterThan(0);
-    for (const line of said) expect(line).toContain('a new version is replacing it');
+    for (const line of said) expect(line).toContain('a new version of the app is starting');
   } finally {
     await context.close();
     await stop(server);

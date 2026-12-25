@@ -69,16 +69,28 @@ there.
 on, and to upload the originals again. A file stored again is right from then
 on. In another browser, only a file that is empty has to be uploaded again.
 
-**A development sandbox** keeps the pages of its site in such files, and they
-cannot be stored again over the old ones. Do not download a site that was made
-in Safari with an earlier version, and do not put it online. Clear the website's
-data in Safari's settings instead. The app then starts as on a first visit: the
-pages it came with are there, and what was in its database is gone. Somebody who
-used Safari to open a site that was made with a sandbox does the same.
+**A development sandbox** needs nobody to act. Before it opens, publishes or
+downloads a file of its site, it compares the file with what was written. Where
+the two differ, it stops and names the file. Somebody who used a sandbox in Safari
+with an earlier version sees one of two things on the next visit:
 
-In another browser, a page of a sandbox can be empty. Save it again with a change
-in it, because saving it as it was writes nothing, or clear the website's data
-there, too.
+- The site as it was, when they had not changed it and your address still serves
+  the pages it came with. The source of a block they wrote is listed under its own
+  names. Only when the list of files was lost too, what this browser still has of
+  that source is in `blocks/recovered/`, without the names of its files.
+- Otherwise a page that says "The files of this site can no longer be read in
+  this browser". "Try again" there keeps everything. The reset erases what this
+  browser stores for the app, and the app then starts as on a first visit: the
+  pages it comes with are there, and what was in its database is gone.
+
+The same is true of a site that was made with a sandbox, from the next time you
+download it and put it online. A visitor who opened that site in Safari before may
+then be asked once, although there is nothing of theirs to keep. The reset brings
+them the site as it is now.
+
+In another browser, a page of a sandbox can be empty. Save it again, as it was or
+changed. When the workspace page opens such a file without its content, or the
+download names it, write the content again or delete the file.
 
 ### Site address: mailed links, checkout and provider sign-in need it
 
