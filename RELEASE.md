@@ -19,6 +19,38 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Messages, permissions: the JSON that was sent is the JSON that is read
+
+**What changes.** `metadata` of a context and of an entry
+(`/b/messages/api/...`), and `actions` of a permission
+(`/b/admin/api/iam/permissions`), are JSON in every answer. Only the answer to
+the request that created the thing had JSON; every other one had a text with
+JSON in it, `"{\"a\":1}"` for `{"a":1}`.
+
+A `metadata` has at most 64 lists and objects in one another. A request with a
+deeper one gets a 400 that says so.
+
+`/openapi.json`, and with it the types of the SDK, now describe every answer
+with a context or an entry, and say that a setting's `value`
+(`GET /b/admin/api/settings`) is a string, which it is in every answer.
+
+**Why.** What a program reads does not depend on which request it comes from,
+nor on the database.
+
+**Who has to act.** Whoever, in a page or a program of their own,
+
+- parses that text,
+- or sends `metadata` as a text with JSON in it.
+
+**What to do.**
+
+- Take the `JSON.parse` out. What is already stored needs none either.
+- Send the value itself. A text with JSON in it comes back as that text from now
+  on, but one that is already stored comes back as the JSON in it.
+
+A `metadata` that is already stored and was only `true` or `false` comes back as
+`1` or `0`, except on PostgreSQL, and one that is deeper than 64 as a text.
+
 ### Browser: a stored file holds the bytes it was given
 
 **What changes.** An app that runs in the browser keeps its files there: what

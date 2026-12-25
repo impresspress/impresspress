@@ -344,17 +344,9 @@ pub struct AdminRoleDeleteResponse {
 pub struct AdminSettingView {
     /// Variable name, e.g. `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL`.
     pub key: String,
-    // Typed as `any` rather than `string` because the stored column is text
-    // that the SQLite and D1 backends decode back into JSON when it looks like
-    // an object or an array.
-    /// The stored value. When `sensitive` is true, `"********"` instead, or
+    /// The stored text. When `sensitive` is true, `"********"` instead, or
     /// an empty string if nothing is stored in it.
-    ///
-    /// Usually a string, but not always: on SQLite and D1 deployments a value
-    /// that is a JSON object or array is answered as that JSON — a variable
-    /// holding `["a","b"]` reads back as an array, one holding `on` as a
-    /// string.
-    pub value: serde_json::Value,
+    pub value: String,
     /// Whether the variable is sensitive, so that a value it holds is masked.
     /// True when the variable is flagged sensitive, or the key is one this
     /// build knows to hold a secret: it ends in `_SECRET` or `_KEY`, or its
