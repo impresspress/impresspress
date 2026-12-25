@@ -346,7 +346,9 @@ const DATABASE = 'impresspress.db';
 // still holds open) does not stop the others being tried.
 //
 // The database goes first, and ERASE_MARK stands from before that until
-// everything is gone. So a start that finds the mark and no database knows
+// everything is gone. One that cannot be removed ends the erase, with nothing
+// else touched: the files belong to it, and "Continue without erasing" goes on
+// with both. So a start that finds the mark and no database knows
 // that the rest was to go as well, removes it and starts anew. And one that
 // finds a database keeps it (`dbInit` in bridge.js): with the mark or without,
 // it is the data somebody goes on with ("Continue without erasing").
@@ -362,6 +364,16 @@ async function eraseData() {
             // No room for it, say. What makes room is the erase.
             console.warn('[__APP_NAME__] could not note that an erase has begun:', e);
         }
+        const removeMark = async () => {
+            try {
+                await root.removeEntry(ERASE_MARK);
+            } catch (e) {
+                // The next start does it.
+                if (e?.name !== 'NotFoundError') {
+                    console.warn('[__APP_NAME__] could not note that no erase is under way:', e);
+                }
+            }
+        };
         let left = 0;
         for (const name of names) {
             try {
@@ -369,17 +381,14 @@ async function eraseData() {
             } catch (e) {
                 left += 1;
                 console.error('[__APP_NAME__] OPFS wipe failed:', e);
+                if (name === DATABASE) {
+                    await removeMark();
+                    return false;
+                }
             }
         }
         if (left > 0) return false;
-        try {
-            await root.removeEntry(ERASE_MARK);
-        } catch (e) {
-            // The next start does it.
-            if (e?.name !== 'NotFoundError') {
-                console.warn('[__APP_NAME__] could not note that the erase is done:', e);
-            }
-        }
+        await removeMark();
         return true;
     } catch (e) {
         console.error('[__APP_NAME__] OPFS wipe failed:', e);

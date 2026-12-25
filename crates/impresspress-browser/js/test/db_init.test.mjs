@@ -14,6 +14,7 @@
 // (`startNewBlock`): the second half of this file.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import initSqlJs from '/vendor/sql-wasm-esm.js';
 import * as bridge from '../bridge.js';
 import { crash, failCloseOn, failNextRead, full, installMemoryOpfs, logged, openAgain, settled } from './memory_opfs.mjs';
 
@@ -382,6 +383,46 @@ async function interleave(n, other, startIt) {
     await running;
     return running !== null;
 }
+
+test('a start that is refused its turn is unreadable, and opens nothing', async () => {
+    await saved();
+    navigator.locks = {
+        async request() { throw new DOMException('the locks are not available', 'InvalidStateError'); },
+    };
+    const next = await start();
+    const failure = await rejection(next.dbInit());
+    assert.equal(failure.name, 'DatabaseUnreadable');
+    assert.equal(failure.cause.name, 'InvalidStateError');
+    const at = logged();
+    await next.dbFlush();
+    assert.equal(logged(), at, 'nothing is written');
+});
+
+test('what stops a start in its turn is reported by its own name', async () => {
+    await saved();
+    installLocks();
+    failNextRead.set(DB_FILENAME, 'NotReadableError');
+    const unreadable = await rejection(dbInit());
+    assert.equal(unreadable.name, 'DatabaseUnreadable');
+    assert.equal(unreadable.cause.name, 'NotReadableError');
+    await remove(DB_FILENAME);
+    assert.equal((await rejection(dbInit())).name, 'DatabaseMissing');
+});
+
+test('a database that sql.js has no memory for is unreadable', async (t) => {
+    await saved();
+    // The one that bridge.js gets: sql.js loads once.
+    const { Database } = await initSqlJs();
+    const run = t.mock.method(Database.prototype, 'create_function', () => {
+        throw new RangeError('Array buffer allocation failed');
+    });
+    const failure = await rejection(dbInit());
+    run.mock.restore();
+    assert.equal(failure.name, 'DatabaseUnreadable');
+    assert.equal(failure.cause.name, 'RangeError');
+    await dbInit();
+    assert.deepEqual(rows(bridge), ['kept']);
+});
 
 for (const [what, before] of [
     ['with nothing stored', async () => {}],

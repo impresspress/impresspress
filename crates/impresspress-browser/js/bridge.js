@@ -53,9 +53,10 @@ const ERASE_MARK = 'impresspress.erasing';
  *   app. A new database would hide the loss, and be saved over what may be left
  *   to look at. sw.js reports it as the non-erasing stage `content`, keyed on
  *   that `name`, where the person decides (`STAGE_CONTENT` in `sw.js.tmpl`).
- * - **Unreadable.** Anything else that fails before the bytes reach sql.js:
- *   loading sql.js, `navigator.storage.getDirectory()`, any other
- *   `getFileHandle` rejection, `getFile()`, `arrayBuffer()`. Rejects with an
+ * - **Unreadable.** Anything else that fails before a statement reads the bytes:
+ *   loading sql.js, the turn (`oneStartAtATime`),
+ *   `navigator.storage.getDirectory()`, any other `getFileHandle` rejection,
+ *   `getFile()`, `arrayBuffer()`, handing the bytes to sql.js. Rejects with an
  *   `Error` whose `name` is `'DatabaseUnreadable'` and whose `cause` is the
  *   original. This says nothing about the data — the file may be whole and
  *   readable next time — so the database is neither opened empty nor ever
@@ -98,10 +99,24 @@ export async function dbInit() {
  * that finds no database must not take it for lost, or begin with a new one,
  * while another is saving the first. A browser without Web Locks runs it as it
  * is; none that runs the app is without.
+ *
+ * What `work` rejects with goes through as it is. A turn that the browser
+ * refuses says nothing about the data, so that is `DatabaseUnreadable`.
  */
-function oneStartAtATime(work) {
+async function oneStartAtATime(work) {
     const locks = globalThis.navigator?.locks;
-    return locks ? locks.request('__impresspress_database_start', work) : work();
+    if (!locks) return work();
+    let itsOwn;
+    try {
+        return await locks.request('__impresspress_database_start', () =>
+            work().catch((e) => {
+                itsOwn = e;
+                throw e;
+            })
+        );
+    } catch (e) {
+        throw e === itsOwn ? e : databaseUnreadable(e);
+    }
 }
 
 /** `dbInit`, from the look at what is stored to the first save. */
@@ -124,11 +139,17 @@ async function openDatabase(SQL) {
     }
     if (!existingData && !erasing && saidSaved) throw databaseMissing();
 
-    const db = existingData ? new SQL.Database(existingData) : new SQL.Database();
-    // Writes the header: a new database is a file of no bytes until something does.
-    if (!existingData) db.run('PRAGMA user_version = 0;');
-    configureConnection(db);
-    _db = db;
+    try {
+        const db = existingData ? new SQL.Database(existingData) : new SQL.Database();
+        // Writes the header: a new database is a file of no bytes until something does.
+        if (!existingData) db.run('PRAGMA user_version = 0;');
+        configureConnection(db);
+        _db = db;
+    } catch (cause) {
+        // No statement has read the bytes yet, so this says nothing about them:
+        // no memory for the copy, say.
+        throw databaseUnreadable(cause);
+    }
     if (!_markedSaved) {
         try {
             await dbFlush();

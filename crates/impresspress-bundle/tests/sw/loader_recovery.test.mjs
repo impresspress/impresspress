@@ -1512,6 +1512,12 @@ test('an erase says that it has begun, removes the database first, and last what
   assert.deepEqual(part.events.slice(1), ['create impresspress.erasing', ...steps]);
   assert.deepEqual(part.opfs(), ['storage', 'impresspress.erasing']);
 
+  // A database that something holds open stays with all that belongs to it.
+  const held = await erase({ eraseFails: ['impresspress.db'] });
+  assert.deepEqual(held.events.slice(1), ['create impresspress.erasing', steps[0], 'erase impresspress.erasing']);
+  assert.deepEqual(held.opfs(), ['a', 'impresspress.saved', 'impresspress.db', 'storage']);
+  assert.deepEqual(held.written(RECOVERY_DONE), ['restarted', 'erase-failed']);
+
   // One that was begun before is not listed twice, and a full disk stops none.
   const again = await erase({ opfsFiles: ['impresspress.erasing', 'storage'] });
   assert.deepEqual(again.opfs(), []);
