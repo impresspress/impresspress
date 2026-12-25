@@ -21,10 +21,12 @@
 //! * The published folder has the files that have their content, each checked,
 //!   and none of the others: what was there under their names is not theirs.
 //! * The blocks run on, where their artifact is in the store or in the seed.
-//!   Their sources had their paths in the list alone. What the store still
-//!   has of those, and of the sources of blocks that never were compiled, is
-//!   listed under paths of its own ([`RECOVERED`]), so that nobody's work is
-//!   collected.
+//!   Their sources had their paths in the list alone. Where blocks are
+//!   offered, what the store still has of those, and of the sources of blocks
+//!   that never were compiled, is listed under paths of its own
+//!   ([`RECOVERED`]), so that the collector keeps it. That is content which no
+//!   kept generation names. What one does name, also one that failed, is not
+//!   listed, and is stored for as long as that generation is kept.
 //!
 //! The list is saved last. A start that ends before that finds no list again,
 //! and does all of it over.

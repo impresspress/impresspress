@@ -168,8 +168,9 @@ was written is neither published nor exported: the answer names it, and writing
 it again or deleting it puts that right.
 
 When the list of the workspace's files is lost, a start writes it again from the
-live site. What the browser still has besides that, such as the sources of a
-block, is under `blocks/recovered/` then, without the names it had.
+live site. Files the browser still has and no kept generation names, such as the
+sources of a block, are under `blocks/recovered/` then, without the names they
+had. A file that another generation names, also one that failed, is not listed.
 
 ### Generations, rollback and retention
 

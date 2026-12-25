@@ -14,8 +14,9 @@
 //! what reading cannot: the published folder still holds every file with
 //! the stored type, and the stores still carry a key that means nothing.
 //!
-//! [`upgrade`] runs on every boot, before anything reads either store, and
-//! leaves no copy behind. It runs in three steps, ordered so that an upgrade
+//! [`upgrade`] runs on every boot, after [`super::lost_list`] has looked at the
+//! list of files and before anything else reads either store, and leaves no
+//! copy behind. It runs in three steps, ordered so that an upgrade
 //! interrupted at any point is finished by the next boot:
 //!
 //! 1. `workspace.json` is rewritten without the key. This step depends on
