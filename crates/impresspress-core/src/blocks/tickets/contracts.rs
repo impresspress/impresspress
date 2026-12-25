@@ -663,12 +663,10 @@ impl TicketTypeListQuery {
 /// public form at `/b/tickets/submit`, which is where a browser obtains the
 /// two tokens below. Both are minted server-side; neither can be constructed
 /// by a caller.
-// No `deny_unknown_fields`, deliberately. The public form carries a honeypot
-// field that `public::parse_submission` reads from the raw body, and a
-// honeypot only works if a bot's extra keys are accepted rather than refused
-// before the trap can fire. Declaring the trap on this contract instead
-// published it: the schema told every caller "website — Must be left empty".
-// Unknown keys are ignored, not rejected.
+// No `deny_unknown_fields`, deliberately: a form of somebody's own may send
+// more than this, and its report is taken. The hidden field of the plain form
+// (`form_trap::HIDDEN_FIELD`) means nothing in JSON, so it is not declared
+// here either.
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct PublicSubmissionRequest {
     /// Id of an active, publicly visible ticket type.

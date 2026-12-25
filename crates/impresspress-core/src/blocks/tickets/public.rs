@@ -16,6 +16,7 @@ use super::{
 use crate::{
     blocks::{
         crud,
+        form_trap::{self, HIDDEN_FIELD},
         rate_limit::{CountOutcome, UserRateLimiter},
     },
     csrf::{request_origin, Origin},
@@ -33,7 +34,8 @@ struct Submission {
     ticket: CreateTicketInput,
     form_token: String,
     turnstile_token: String,
-    website: String,
+    /// Whether the plain form's hidden field was filled in.
+    trapped: bool,
 }
 
 /// What every public page reads before it renders: the site chrome, the
@@ -135,7 +137,8 @@ pub async fn form(ctx: &dyn Context, msg: &Message) -> OutputStream {
     } else {
         unavailable_markup(&readiness.reasons, &support_email)
     };
-    public_page_response(&site, "Report a problem", &back_url, body)
+    let answer = ResponseBuilder::new();
+    public_page_response(answer, &site, "Report a problem", &back_url, body)
 }
 
 pub async fn submitted(ctx: &dyn Context, msg: &Message) -> OutputStream {
@@ -164,7 +167,9 @@ pub async fn submitted(ctx: &dyn Context, msg: &Message) -> OutputStream {
             }
         }
     };
-    public_page_response(&site, "Report received", &back_url, body)
+    // This page's address holds the reference, and it has no form.
+    let answer = ResponseBuilder::new().set_header("Referrer-Policy", "no-referrer");
+    public_page_response(answer, &site, "Report received", &back_url, body)
 }
 
 /// The settings a submission is checked against, read together so one
@@ -209,7 +214,7 @@ pub async fn submit(
         Ok(value) => value,
         Err(error) => return public_error(400, &error),
     };
-    if !submission.website.trim().is_empty() {
+    if submission.trapped {
         return success_response(msg, "");
     }
     match request_origin(ctx, msg).await {
@@ -345,10 +350,7 @@ fn form_markup(
                 input type="hidden" name="source_path" value=(source_path);
                 input type="hidden" name="subject_type" value=(subject_type);
                 input type="hidden" name="subject_id" value=(subject_id);
-                div .honeypot aria-hidden="true" {
-                    label for="website" { "Website" }
-                    input #website type="text" name="website" tabindex="-1" autocomplete="off";
-                }
+                (form_trap::hidden_field())
                 div .form-group {
                     label .form-label for="ticket-type" { "What kind of report is this?" }
                     select #ticket-type .form-input name="type_id" required {
@@ -483,6 +485,7 @@ fn unavailable_page(
         .map(|value| (*value).to_string())
         .collect::<Vec<_>>();
     public_page_response(
+        ResponseBuilder::new(),
         site,
         "Reporting unavailable",
         back_url,
@@ -515,7 +518,9 @@ fn support_email_link(address: &str) -> Markup {
     html! { a href=(format!("mailto:{address}")) { (address) } }
 }
 
+/// `body` as one of the site's public pages, sent with `answer`.
 fn public_page_response(
+    answer: ResponseBuilder,
     site: &SiteConfig,
     title: &str,
     back_url: &str,
@@ -533,8 +538,7 @@ fn public_page_response(
         },
         body,
     );
-    public_headers(ResponseBuilder::new())
-        .body(page.into_string().into_bytes(), "text/html; charset=utf-8")
+    public_headers(answer).body(page.into_string().into_bytes(), "text/html; charset=utf-8")
 }
 
 fn parse_submission(content_type: &str, raw: &[u8]) -> Result<Submission, String> {
@@ -542,25 +546,8 @@ fn parse_submission(content_type: &str, raw: &[u8]) -> Result<Submission, String
         .to_ascii_lowercase()
         .starts_with("application/json")
     {
-        let raw_value: serde_json::Value =
-            serde_json::from_slice(raw).map_err(|_| "Invalid JSON submission".to_string())?;
-        // The honeypot is read from the raw body, not from the contract —
-        // see `PublicSubmissionRequest`'s derive comment for why it must not
-        // be declared there.
-        //
-        // The trap fires on PRESENCE, not on the value being a string. Reading
-        // it with `as_str` meant `{"website": 12345}` yielded `None` and read
-        // as "not filled"; because the field is deliberately undeclared, the
-        // typed deserialize below tolerates it too, so such a body passed
-        // straight through. A real browser submits either nothing or a string,
-        // so any other JSON type is already a bot.
-        let website = match raw_value.get("website") {
-            None | Some(serde_json::Value::Null) => String::new(),
-            Some(serde_json::Value::String(filled)) => filled.clone(),
-            Some(other) => other.to_string(),
-        };
         let value: PublicSubmissionRequest =
-            serde_json::from_value(raw_value).map_err(|_| "Invalid JSON submission".to_string())?;
+            serde_json::from_slice(raw).map_err(|_| "Invalid JSON submission".to_string())?;
         return Ok(Submission {
             ticket: CreateTicketInput {
                 type_id: value.type_id,
@@ -576,7 +563,8 @@ fn parse_submission(content_type: &str, raw: &[u8]) -> Result<Submission, String
             },
             form_token: value.form_token,
             turnstile_token: value.turnstile_token,
-            website,
+            // No field of a JSON body is hidden.
+            trapped: false,
         });
     }
     let form = crate::util::parse_form_body(raw);
@@ -605,7 +593,7 @@ fn parse_submission(content_type: &str, raw: &[u8]) -> Result<Submission, String
             .or_else(|| form.get("turnstile_token"))
             .cloned()
             .unwrap_or_default(),
-        website: form_value(&form, "website"),
+        trapped: form_trap::is_filled_in(&form_value(&form, HIDDEN_FIELD)),
     })
 }
 
@@ -661,11 +649,13 @@ fn public_error(status: u16, message: &str) -> OutputStream {
         .body(message.as_bytes().to_vec(), "text/plain; charset=utf-8")
 }
 
+/// The headers of every answer here. There is no `Referrer-Policy` among them:
+/// under `no-referrer` a browser posts the form as from nowhere, which is
+/// refused.
 fn public_headers(builder: ResponseBuilder) -> ResponseBuilder {
     builder
         .set_header("Cache-Control", "no-store")
         .set_header("X-Robots-Tag", "noindex, nofollow")
-        .set_header("Referrer-Policy", "no-referrer")
 }
 
 fn form_value(form: &HashMap<String, String>, key: &str) -> String {
@@ -724,82 +714,6 @@ mod tests {
                 .map(|(_, value)| value.as_str());
             assert_eq!(header, retry_after, "{outcome:?}");
         }
-    }
-
-    /// The honeypot works because a bot that fills every field it can see
-    /// also fills `website`. That needs two things of the JSON path: unknown
-    /// keys are tolerated (a `deny_unknown_fields` contract would reject the
-    /// bot's post before the trap could fire), and the trap is read from the
-    /// raw body rather than declared on the contract — declaring it published
-    /// "website — Must be left empty" to every schema-reading caller.
-    #[test]
-    fn json_parser_reads_the_honeypot_without_declaring_it() {
-        let raw = br#"{
-            "type_id":"type","subject":"valid subject","description":"a sufficiently long description",
-            "form_token":"token","turnstile_token":"challenge",
-            "website":"http://spam.example","unexpected":"value"
-        }"#;
-        let submission =
-            parse_submission("application/json", raw).expect("unknown keys are tolerated");
-        assert_eq!(submission.website, "http://spam.example");
-    }
-
-    /// Reading the trap with `as_str` meant any non-string JSON type fell
-    /// through as "not filled". The contract no longer declares `website`, so
-    /// a typed deserializer no longer rejects those bodies either — the bot
-    /// simply passed. The trap fires on presence, not on being a string.
-    #[test]
-    fn json_parser_catches_a_honeypot_filled_with_a_non_string() {
-        for filled in ["12345", "true", r#"["x"]"#, r#"{"a":1}"#] {
-            let raw = format!(
-                r#"{{
-                "type_id":"type","subject":"valid subject","description":"a sufficiently long description",
-                "form_token":"token","turnstile_token":"challenge",
-                "website":{filled}
-            }}"#
-            );
-            let submission = parse_submission("application/json", raw.as_bytes())
-                .expect("unknown/oddly-typed keys are tolerated");
-            assert!(
-                !submission.website.trim().is_empty(),
-                "a honeypot filled with {filled} must trip the trap"
-            );
-        }
-    }
-
-    /// The other half: an explicitly empty or null `website` is what a real
-    /// browser submits, and must not trip the trap.
-    #[test]
-    fn json_parser_treats_an_empty_or_null_honeypot_as_unfilled() {
-        for unfilled in [r#""""#, "null"] {
-            let raw = format!(
-                r#"{{
-                "type_id":"type","subject":"valid subject","description":"a sufficiently long description",
-                "form_token":"token","turnstile_token":"challenge",
-                "website":{unfilled}
-            }}"#
-            );
-            let submission =
-                parse_submission("application/json", raw.as_bytes()).expect("valid submission");
-            assert!(
-                submission.website.trim().is_empty(),
-                "a honeypot left as {unfilled} must not trip the trap"
-            );
-        }
-    }
-
-    #[test]
-    fn json_parser_treats_an_absent_honeypot_as_empty() {
-        let raw = br#"{
-            "type_id":"type","subject":"valid subject","description":"a sufficiently long description",
-            "form_token":"token","turnstile_token":"challenge"
-        }"#;
-        assert_eq!(
-            parse_submission("application/json", raw)
-                .expect("a body without the honeypot is a normal submission")
-                .website,
-            ""
-        );
     }
 
     #[test]

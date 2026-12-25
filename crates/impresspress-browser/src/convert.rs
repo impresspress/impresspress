@@ -8,7 +8,10 @@
 //! and building `web_sys::Response` (buffered or `ReadableStream`-backed).
 
 use futures::StreamExt;
-use impresspress_core::streaming::{self, CappedCollect};
+use impresspress_core::{
+    site_address,
+    streaming::{self, CappedCollect},
+};
 use js_sys::{ArrayBuffer, Uint8Array};
 use wafer_block::{
     http_codec::{self, OpenedResponse, StreamedHttpResponse},
@@ -181,6 +184,12 @@ pub async fn request_to_message(
         &raw_query,
         "127.0.0.1",
         header_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    );
+
+    let protocol = url.protocol();
+    msg.set_meta(
+        site_address::META_REQ_SCHEME,
+        protocol.trim_end_matches(':'),
     );
 
     if too_large {

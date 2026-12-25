@@ -593,7 +593,7 @@ const DB_URL_VAR: &str = "IMPRESSPRESS_DB_URL";
 const STORAGE_TYPE_VAR: &str = "IMPRESSPRESS_STORAGE_TYPE";
 const STORAGE_ROOT_VAR: &str = "IMPRESSPRESS_STORAGE_ROOT";
 const MODEL_CACHE_DIR_VAR: &str = "IMPRESSPRESS_MODEL_CACHE_DIR";
-const TRUSTED_PROXIES_VAR: &str = "IMPRESSPRESS_TRUSTED_PROXIES";
+pub(crate) const TRUSTED_PROXIES_VAR: &str = "IMPRESSPRESS_TRUSTED_PROXIES";
 const HEADER_READ_TIMEOUT_VAR: &str = "IMPRESSPRESS_HEADER_READ_TIMEOUT_SECS";
 const BODY_READ_TIMEOUT_VAR: &str = "IMPRESSPRESS_BODY_READ_TIMEOUT_SECS";
 const MAX_CONNECTIONS_VAR: &str = "IMPRESSPRESS_MAX_CONNECTIONS";
@@ -611,7 +611,8 @@ const SHUTDOWN_GRACE_VAR: &str = "IMPRESSPRESS_SHUTDOWN_GRACE_SECS";
 ///
 /// - `IMPRESSPRESS_TRUSTED_PROXIES` → `trusted_proxies`: comma-separated IPs
 ///   or CIDR ranges whose `X-Forwarded-For` is honored. Unset trusts none,
-///   so behind a reverse proxy every client shares the proxy's address.
+///   so behind a reverse proxy every client shares the proxy's address, and
+///   the first request that shows such a proxy is named in the log.
 /// - `IMPRESSPRESS_HEADER_READ_TIMEOUT_SECS` → `header_read_timeout_secs`
 /// - `IMPRESSPRESS_BODY_READ_TIMEOUT_SECS` → `body_read_timeout_secs`
 /// - `IMPRESSPRESS_MAX_CONNECTIONS` → `max_connections`

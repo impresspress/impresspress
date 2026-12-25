@@ -7,6 +7,7 @@ use wafer_core::clients::{config, network};
 use wafer_run::context::Context;
 
 use super::{abuse, config::TURNSTILE_SECRET_KEY};
+use crate::site_address;
 
 const SITEVERIFY_URL: &str = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 // Cloudflare's published always-pass test secret. Dummy Siteverify responses
@@ -39,6 +40,10 @@ struct SiteverifyResponse {
     error_codes: Vec<String>,
 }
 
+/// Have Cloudflare confirm `token`, and that the challenge was solved on a page
+/// of this site: at the site's address, or under `request_host`. A proxy may
+/// have put a name of its own in `Host`, and a site may be open under more
+/// names than its address.
 pub async fn verify(
     ctx: &dyn Context,
     token: &str,
@@ -60,6 +65,10 @@ pub async fn verify(
     if secret.trim().is_empty() {
         return Err(VerifyError::Unavailable);
     }
+    let site_host = site_address::host_for_everybody(ctx).await.map_err(|e| {
+        tracing::warn!(error = %e, "the site's address was not read");
+        VerifyError::Unavailable
+    })?;
     let mut body = format!(
         "secret={}&response={}",
         crate::util::urlencode(secret.trim()),
@@ -86,12 +95,18 @@ pub async fn verify(
     }
     let result: SiteverifyResponse =
         serde_json::from_slice(&response.body).map_err(|_| VerifyError::Unavailable)?;
-    if !valid_siteverify_response(&result, request_host, secret.trim()) {
+    if !valid_siteverify_response(
+        &result,
+        request_host,
+        site_host.as_deref().unwrap_or_default(),
+        secret.trim(),
+    ) {
         tracing::warn!(
             success = result.success,
             action = %result.action,
             hostname = %result.hostname,
             request_host = %request_host,
+            site_host = site_host.as_deref(),
             error_codes = ?result.error_codes,
             "Turnstile response failed action or hostname validation",
         );
@@ -103,6 +118,7 @@ pub async fn verify(
 fn valid_siteverify_response(
     result: &SiteverifyResponse,
     request_host: &str,
+    site_host: &str,
     secret: &str,
 ) -> bool {
     let request_host = canonical_host(request_host);
@@ -110,10 +126,11 @@ fn valid_siteverify_response(
         return result.success
             && matches!(request_host.as_str(), "localhost" | "127.0.0.1" | "::1");
     }
+    let solved_at = canonical_host(&result.hostname);
     result.success
         && result.action == "ticket_submit"
-        && canonical_host(&result.hostname) == request_host
-        && !request_host.is_empty()
+        && !solved_at.is_empty()
+        && (solved_at == request_host || solved_at == canonical_host(site_host))
 }
 
 fn canonical_host(value: &str) -> String {
@@ -152,16 +169,19 @@ mod tests {
         assert!(valid_siteverify_response(
             &test_response,
             "127.0.0.1:8091",
+            "",
             ALWAYS_PASS_TEST_SECRET,
         ));
         assert!(!valid_siteverify_response(
             &test_response,
             "godosomething.fun",
+            "",
             ALWAYS_PASS_TEST_SECRET,
         ));
         assert!(!valid_siteverify_response(
             &test_response,
             "127.0.0.1:8091",
+            "",
             "production-secret",
         ));
         let rejected_response = SiteverifyResponse {
@@ -173,6 +193,7 @@ mod tests {
         assert!(!valid_siteverify_response(
             &rejected_response,
             "127.0.0.1:8091",
+            "",
             ALWAYS_PASS_TEST_SECRET,
         ));
     }
@@ -188,11 +209,13 @@ mod tests {
         assert!(valid_siteverify_response(
             &production_response,
             "godosomething.fun:443",
+            "",
             "production-secret",
         ));
         assert!(!valid_siteverify_response(
             &production_response,
             "example.com",
+            "",
             "production-secret",
         ));
     }

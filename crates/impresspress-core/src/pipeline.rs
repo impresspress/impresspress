@@ -311,8 +311,15 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
     // caller gets the Public subset, which is exactly what they can use.
     if path == "/openapi.json" || path == "/.well-known/agent.json" {
         let is_openapi = path == "/openapi.json";
-        let host = msg.header("host").to_string();
-        let server_url = format!("https://{host}");
+        let described_at = match crate::site_address::described_at(ctx, &msg).await {
+            Ok(described_at) => described_at,
+            Err(e) => {
+                return crate::blocks::crud::db_error_internal(
+                    e,
+                    "discovery: site address read failed",
+                )
+            }
+        };
         // The project/display name for the discovery documents (OpenAPI
         // `info.title` and the agent-card `name`). Previously this was
         // derived from the `Host` header (`host.split('.').next()`), which
@@ -348,7 +355,8 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
                 effective_auth,
                 &project_name,
                 &crate::blocks::errors::openapi_description(),
-                &server_url,
+                // Relative to where the document was read.
+                described_at.known.as_deref().unwrap_or("/"),
             )
         } else {
             wafer_core::discovery::generate_agent_card(
@@ -357,7 +365,8 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
                 effective_auth,
                 &project_name,
                 "",
-                &server_url,
+                // The A2A specification wants an absolute address here.
+                &described_at.absolute,
             )
         };
 
@@ -2196,6 +2205,113 @@ mod discovery_tests {
                     "{address:?}, {host}, {path}"
                 );
             }
+        }
+    }
+
+    /// The documents say where the site is: at its address, and where it has
+    /// none, at the `Host` that was asked, under the scheme in use. The server
+    /// knows that from the URL a Worker or the browser was called with
+    /// (`req.scheme`), or from a proxy. Where nobody says, `/openapi.json`
+    /// names no scheme. An agent card's address has to have one, and gets the
+    /// one the native listener speaks.
+    #[tokio::test]
+    async fn the_discovery_documents_name_the_sites_address() {
+        const SCHEME: &str = "req.scheme";
+        const PROXY: &str = "http.header.x-forwarded-proto";
+        let app = "app.example";
+        let lan = "nas.lan:8090";
+        for (address, host, said, server, card) in [
+            (
+                "https://app.example",
+                "127.0.0.1:8090",
+                None,
+                "https://app.example",
+                None,
+            ),
+            (
+                "http://nas.lan:8090",
+                lan,
+                Some((PROXY, "https")),
+                "http://nas.lan:8090",
+                None,
+            ),
+            ("", "localhost:8090", None, "http://localhost:8090", None),
+            // An address on loopback says nothing about anybody else.
+            (
+                "http://localhost:8090",
+                app,
+                Some((SCHEME, "https")),
+                "https://app.example",
+                None,
+            ),
+            (
+                "",
+                app,
+                Some((SCHEME, "https")),
+                "https://app.example",
+                None,
+            ),
+            (
+                "",
+                "localhost",
+                Some((SCHEME, "https")),
+                "https://localhost",
+                None,
+            ),
+            ("", lan, Some((SCHEME, "http")), "http://nas.lan:8090", None),
+            ("", app, Some((PROXY, "https")), "https://app.example", None),
+            (
+                "",
+                app,
+                Some((PROXY, "HTTPS, http")),
+                "https://app.example",
+                None,
+            ),
+            (
+                "",
+                app,
+                Some((PROXY, "javascript")),
+                "/",
+                Some("http://app.example"),
+            ),
+            ("", lan, None, "/", Some("http://nas.lan:8090")),
+        ] {
+            let mut ctx = TestContext::new()
+                .await
+                .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
+            ctx.set_config(FRONTEND_URL_KEY, address);
+            let document = async |path: &str| {
+                let mut msg = anon_msg("retrieve", path);
+                msg.set_meta("http.header.host", host);
+                if let Some((key, scheme)) = said {
+                    msg.set_meta(key, scheme);
+                }
+                let out = handle_request(
+                    &ctx,
+                    msg,
+                    InputStream::from_bytes(Vec::new()),
+                    None,
+                    &test_jwt_secret(),
+                    false,
+                    &AllEnabled,
+                    &real_block_infos(),
+                    &[],
+                )
+                .await;
+                let body = collect_or_panic(out).await.body;
+                serde_json::from_slice::<serde_json::Value>(&body).expect("a JSON document")
+            };
+            let request = format!("{address:?}, {host}, {said:?}");
+            assert_eq!(
+                document("/openapi.json").await["servers"],
+                serde_json::json!([{ "url": server }]),
+                "{request}"
+            );
+            assert_eq!(
+                document("/.well-known/agent.json").await["supported_interfaces"][0]["url"],
+                format!("{}/a2a", card.unwrap_or(server)),
+                "{request}"
+            );
         }
     }
 

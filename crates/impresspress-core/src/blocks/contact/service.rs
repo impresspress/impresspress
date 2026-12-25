@@ -14,6 +14,7 @@ use wafer_run::{context::Context, InputStream, Message, OutputStream, WaferError
 use crate::{
     blocks::{
         crud,
+        form_trap::{self, HIDDEN_FIELD},
         rate_limit::{check_rate_limit, ip_identity, RateLimit, RateLimitOutcome, UserRateLimiter},
     },
     csrf::{request_origin, Origin},
@@ -31,12 +32,6 @@ pub const MAX_MESSAGE_CHARS: usize = 4_000;
 /// 4,000 characters of four bytes, each twelve bytes in a plain form
 /// (`%F0%9F%98%80`) or as JSON escapes, are 48,000 bytes.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
-
-/// The field of the plain form that nobody sees, so only a program that fills
-/// in everything fills it in. It is not called `website`, which password
-/// managers fill in and a form of somebody's own may ask for: a person would
-/// be thanked for a message that is not stored.
-pub const HIDDEN_FIELD: &str = "leave_empty";
 
 /// What one visitor may send, by network address (category `contact`).
 pub const PER_VISITOR: RateLimit = RateLimit {
@@ -151,7 +146,7 @@ pub async fn read(
             .replace("\r\n", "\n")
             .replace('\r', "\n")
             .replace('\0', ""),
-        trapped: is_media_type(content_type, FORM) && !text(HIDDEN_FIELD).trim().is_empty(),
+        trapped: is_media_type(content_type, FORM) && form_trap::is_filled_in(&text(HIDDEN_FIELD)),
     })
 }
 
