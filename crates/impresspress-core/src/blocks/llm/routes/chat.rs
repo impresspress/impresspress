@@ -1607,6 +1607,35 @@ mod tests {
         );
     }
 
+    /// The chat page's threads are there whatever the `metadata` of one of
+    /// them holds: here the deepest that a request's body can have.
+    #[tokio::test]
+    async fn a_thread_with_a_deep_metadata_is_listed() {
+        use crate::blocks::messages::{
+            service,
+            test_support::{ctx_with_messages, store_context_metadata},
+        };
+
+        let ctx = ctx_with_messages().await;
+        let thread =
+            service::create_context(&ctx, "user-a", "conversation", "T", "", "", None, None)
+                .await
+                .expect("create the thread");
+        let deepest = "[".repeat(126) + &"]".repeat(126);
+        store_context_metadata(&ctx, &thread.id, &deepest).await;
+
+        let threads = crate::blocks::llm::messages_list_contexts(
+            &ctx.running_as(crate::blocks::llm::LlmBlock::BLOCK_NAME),
+            &crate::test_support::auth_msg("retrieve", "/b/llm/", "user-a"),
+        )
+        .await
+        .expect("the threads are read");
+        assert_eq!(
+            threads.iter().map(|t| &t.id).collect::<Vec<_>>(),
+            [&thread.id]
+        );
+    }
+
     #[test]
     fn every_entry_role_has_its_own_chat_role() {
         assert_eq!(chat_role(EntryRole::User), ChatRole::User);

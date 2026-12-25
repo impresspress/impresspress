@@ -10,7 +10,9 @@ use wafer_core::clients::database::Record;
 use wafer_run::{context::Context, InputStream, Message, OutputStream};
 
 use super::{
-    contracts::{AddEntryRequest, CreateContextRequest, UpdateContextRequest},
+    contracts::{
+        AddEntryRequest, CreateContextRequest, RecordListView, RecordView, UpdateContextRequest,
+    },
     pages,
     service::{self, ListContextsParams, ListEntriesParams},
 };
@@ -69,7 +71,7 @@ pub async fn list_contexts(ctx: &dyn Context, msg: &Message) -> OutputStream {
         offset: offset as i64,
     };
     match service::list_contexts(ctx, &params).await {
-        Ok(result) => ok_json(&result),
+        Ok(result) => ok_json(&RecordListView::from_record_list(result)),
         Err(e) => crud::db_error_internal(e, "list_contexts failed"),
     }
 }
@@ -109,14 +111,14 @@ pub async fn create_context(ctx: &dyn Context, msg: &Message, input: InputStream
     .await
     {
         Ok(record) if ui::is_htmx(msg) => ui::html_response(pages::context_card(&record)),
-        Ok(record) => ok_json(&record),
+        Ok(record) => ok_json(&RecordView::from_record(record)),
         Err(e) => crud::db_error_internal(e, "create_context failed"),
     }
 }
 
 pub async fn get_context(ctx: &dyn Context, msg: &Message) -> OutputStream {
     match owned_record(ctx, msg, service::CONTEXTS_TABLE, "Context").await {
-        Ok(record) => ok_json(&record),
+        Ok(record) => ok_json(&RecordView::from_record(record)),
         Err(resp) => resp,
     }
 }
@@ -135,7 +137,7 @@ pub async fn update_context(ctx: &dyn Context, msg: &Message, input: InputStream
         Err(e) => return err_bad_request(&format!("Invalid body: {e}")),
     };
     match service::update_context(ctx, &id, body.status, body.title, body.metadata).await {
-        Ok(record) => ok_json(&record),
+        Ok(record) => ok_json(&RecordView::from_record(record)),
         Err(e) => crud::db_error(e, "Context not found", "Database error"),
     }
 }
@@ -174,7 +176,7 @@ pub async fn list_entries(ctx: &dyn Context, msg: &Message) -> OutputStream {
         offset: offset as i64,
     };
     match service::list_entries(ctx, &context_id, &params).await {
-        Ok(result) => ok_json(&result),
+        Ok(result) => ok_json(&RecordListView::from_record_list(result)),
         Err(e) => crud::db_error_internal(e, "list_entries failed"),
     }
 }
@@ -220,14 +222,14 @@ pub async fn add_entry(ctx: &dyn Context, msg: &Message, input: InputStream) -> 
             Ok(markup) => ui::html_response(markup),
             Err(e) => err_internal("add_entry card render failed", e),
         },
-        Ok(record) => ok_json(&record),
+        Ok(record) => ok_json(&RecordView::from_record(record)),
         Err(e) => crud::db_error_internal(e, "add_entry failed"),
     }
 }
 
 pub async fn get_entry(ctx: &dyn Context, msg: &Message) -> OutputStream {
     match owned_record(ctx, msg, service::ENTRIES_TABLE, "Entry").await {
-        Ok(record) => ok_json(&record),
+        Ok(record) => ok_json(&RecordView::from_record(record)),
         Err(resp) => resp,
     }
 }
@@ -254,7 +256,10 @@ mod tests {
     use wafer_run::{Block, TerminalNotResponse};
 
     use super::*;
-    use crate::{blocks::messages::MessagesBlock, test_support::TestContext};
+    use crate::{
+        blocks::messages::{test_support::store_context_metadata, MessagesBlock},
+        test_support::TestContext,
+    };
 
     /// Build a `TestContext` with admin + auth + messages migrations
     /// applied, and this block registered under its own name — see
@@ -461,6 +466,89 @@ mod tests {
             serde_json::json!({}),
         );
         dispatch(ctx, msg, input).await
+    }
+
+    // --- `metadata` ---
+
+    /// Every kind of JSON a caller can send as `metadata`. The text of the
+    /// third one is JSON itself.
+    fn metadata_samples() -> [serde_json::Value; 8] {
+        [
+            serde_json::json!({"a": 1, "b": [null, "x"]}),
+            serde_json::json!(["a", 1]),
+            serde_json::json!("{\"a\":1}"),
+            serde_json::json!("hello"),
+            serde_json::json!(7),
+            serde_json::json!(1_766_000_000_000_i64),
+            serde_json::json!(7.5),
+            serde_json::json!(true),
+        ]
+    }
+
+    /// For each sample: the answer to the request that wrote it, a get and the
+    /// list have the JSON that was sent, and the column has its text. Every
+    /// database stores a text as it is, while D1 makes `7.0` of the number 7.
+    fn metadata_read_back() -> [[serde_json::Value; 4]; 8] {
+        metadata_samples().map(|sent| {
+            let text = serde_json::json!(sent.to_string());
+            [sent.clone(), sent.clone(), sent, text]
+        })
+    }
+
+    /// The `metadata` of the row `id` in `answer`: that row, or a list with it.
+    fn metadata_of(answer: &serde_json::Value, id: &str) -> serde_json::Value {
+        let row = match answer["records"].as_array() {
+            Some(rows) => rows
+                .iter()
+                .find(|row| row["id"] == id)
+                .expect("the row is listed"),
+            None => answer,
+        };
+        row["data"]["metadata"].clone()
+    }
+
+    /// What the `metadata` column of the row `id` holds.
+    async fn stored_metadata(ctx: &TestContext, table: &str, id: &str) -> serde_json::Value {
+        let row = wafer_core::clients::database::get(ctx, table, id)
+            .await
+            .expect("the row");
+        row.data["metadata"].clone()
+    }
+
+    /// The `metadata` of the context that `written` answers with: there, in a
+    /// get, in the list and in the column.
+    async fn context_metadata(
+        ctx: &TestContext,
+        written: &serde_json::Value,
+    ) -> [serde_json::Value; 4] {
+        let id = written["id"].as_str().expect("id");
+        let got = crate::test_support::output_json(get_as(ctx, "user-a", id).await).await;
+        let listed = list_as(ctx, "user-a").await;
+        [
+            metadata_of(written, id),
+            metadata_of(&got, id),
+            metadata_of(&listed, id),
+            stored_metadata(ctx, service::CONTEXTS_TABLE, id).await,
+        ]
+    }
+
+    /// The same for an entry of `context_id`.
+    async fn entry_metadata(
+        ctx: &TestContext,
+        context_id: &str,
+        added: &serde_json::Value,
+    ) -> [serde_json::Value; 4] {
+        let id = added["id"].as_str().expect("id");
+        let got = get_entry_as(ctx, "user-a", id).await;
+        let got = crate::test_support::output_json(got).await;
+        let listed = list_entries_as(ctx, "user-a", context_id).await;
+        let listed = crate::test_support::output_json(listed).await;
+        [
+            metadata_of(added, id),
+            metadata_of(&got, id),
+            metadata_of(&listed, id),
+            stored_metadata(ctx, service::ENTRIES_TABLE, id).await,
+        ]
     }
 
     // --- Tests ---
@@ -852,6 +940,147 @@ mod tests {
         assert_eq!(listed["records"].as_array().expect("records").len(), 1);
         assert_eq!(listed["records"][0]["data"]["content"], "ship it");
         assert_eq!(listed["records"][0]["data"]["role"], "user");
+    }
+
+    /// `metadata` is the JSON that was sent, in the answer to the request that
+    /// wrote it and in every later one.
+    #[tokio::test]
+    async fn a_contexts_metadata_reads_back_as_it_was_sent() {
+        let ctx = messages_ctx().await;
+        let mut read = Vec::new();
+        for sent in metadata_samples() {
+            let body = serde_json::json!({"type": "task", "metadata": sent});
+            let created = create_as(&ctx, "user-a", body).await;
+            read.push(context_metadata(&ctx, &created).await);
+        }
+        assert_eq!(read, metadata_read_back());
+    }
+
+    #[tokio::test]
+    async fn an_updated_metadata_reads_back_as_it_was_sent() {
+        let ctx = messages_ctx().await;
+        let created = create_as(&ctx, "user-a", serde_json::json!({"type": "task"})).await;
+        let id = created["id"].as_str().expect("id");
+        let mut read = Vec::new();
+        for sent in metadata_samples() {
+            let body = serde_json::json!({"metadata": sent});
+            let updated = update_context_as(&ctx, "user-a", id, body).await;
+            let updated = crate::test_support::output_json(updated).await;
+            read.push(context_metadata(&ctx, &updated).await);
+        }
+        assert_eq!(read, metadata_read_back());
+    }
+
+    #[tokio::test]
+    async fn an_entrys_metadata_reads_back_as_it_was_sent() {
+        let ctx = messages_ctx().await;
+        let context = create_as(&ctx, "user-a", serde_json::json!({"type": "task"})).await;
+        let context_id = context["id"].as_str().expect("id");
+        let mut read = Vec::new();
+        for sent in metadata_samples() {
+            let body = serde_json::json!({"content": "x", "metadata": sent});
+            let added = add_entry_as(&ctx, "user-a", context_id, body).await;
+            let added = crate::test_support::output_json(added).await;
+            read.push(entry_metadata(&ctx, context_id, &added).await);
+        }
+        assert_eq!(read, metadata_read_back());
+    }
+
+    /// `null` counts as not given: a new row has `{}`, and an update leaves
+    /// what is there.
+    #[tokio::test]
+    async fn a_metadata_that_is_null_is_not_given() {
+        let ctx = messages_ctx().await;
+        let empty = serde_json::json!({});
+        let empty = [empty.clone(), empty.clone(), empty, serde_json::json!("{}")];
+        for given in [serde_json::json!({}), serde_json::json!({"metadata": null})] {
+            let mut body = given.clone();
+            body["type"] = serde_json::json!("task");
+            let created = create_as(&ctx, "user-a", body).await;
+            assert_eq!(context_metadata(&ctx, &created).await, empty, "{given}");
+
+            let id = created["id"].as_str().expect("id");
+            let added = add_entry_as(&ctx, "user-a", id, given.clone()).await;
+            let added = crate::test_support::output_json(added).await;
+            assert_eq!(entry_metadata(&ctx, id, &added).await, empty, "{given}");
+
+            let body = serde_json::json!({"metadata": [1]});
+            update_context_as(&ctx, "user-a", id, body).await;
+            let updated = update_context_as(&ctx, "user-a", id, given.clone()).await;
+            let updated = crate::test_support::output_json(updated).await;
+            let kept = serde_json::json!([1]);
+            assert_eq!(
+                context_metadata(&ctx, &updated).await,
+                [kept.clone(), kept.clone(), kept, serde_json::json!("[1]")],
+                "{given}"
+            );
+        }
+    }
+
+    /// A row from before December 2026 can hold a string without its quotes.
+    /// That is no JSON, and reads as the string.
+    #[tokio::test]
+    async fn a_stored_text_that_is_no_json_is_that_string() {
+        let ctx = messages_ctx().await;
+        let created = create_as(&ctx, "user-a", serde_json::json!({"type": "task"})).await;
+        let id = created["id"].as_str().expect("id");
+        store_context_metadata(&ctx, id, "hello").await;
+        let [_, got, listed, _] = context_metadata(&ctx, &created).await;
+        assert_eq!([got, listed], ["hello", "hello"]);
+    }
+
+    /// `depth` lists in one another.
+    fn nested(depth: usize) -> serde_json::Value {
+        (1..depth).fold(serde_json::json!([]), |inner, _| serde_json::json!([inner]))
+    }
+
+    /// 64 lists in one another are a `metadata`, and 65 are refused by each of
+    /// the three requests that take one.
+    #[tokio::test]
+    async fn a_metadata_deeper_than_the_limit_is_refused() {
+        let ctx = messages_ctx().await;
+        let (deepest, deeper) = (nested(64), nested(65));
+        let body = serde_json::json!({"type": "task", "metadata": deepest});
+        let created = create_as(&ctx, "user-a", body).await;
+        let [_, _, listed, _] = context_metadata(&ctx, &created).await;
+        assert_eq!(listed, deepest);
+
+        let id = created["id"].as_str().expect("id");
+        let body = serde_json::json!({"type": "task", "metadata": deeper});
+        let (msg, input) = request("create", "/b/messages/api/contexts", "user-a", body);
+        let body = serde_json::json!({"content": "x", "metadata": deeper});
+        for (asked, answer) in [
+            ("create a context", dispatch(&ctx, msg, input).await),
+            (
+                "update it",
+                update_context_as(&ctx, "user-a", id, body.clone()).await,
+            ),
+            (
+                "add an entry",
+                add_entry_as(&ctx, "user-a", id, body.clone()).await,
+            ),
+        ] {
+            let (status, _, body) = http_parts(answer).await;
+            assert_eq!(status, 400, "{asked}: {body}");
+            assert!(body.contains("at most 64"), "{asked}: {body}");
+        }
+        let [_, _, listed, _] = context_metadata(&ctx, &created).await;
+        assert_eq!(listed, deepest, "the update changed nothing");
+    }
+
+    /// A row from before December 2026 can hold a deeper one. It reads as its
+    /// text, so that whoever reads the list can read all of it.
+    #[tokio::test]
+    async fn a_stored_metadata_deeper_than_the_limit_reads_as_its_text() {
+        let ctx = messages_ctx().await;
+        let created = create_as(&ctx, "user-a", serde_json::json!({"type": "task"})).await;
+        let id = created["id"].as_str().expect("id");
+        for depth in [65, 126, 1000] {
+            let text = "[".repeat(depth) + &"]".repeat(depth);
+            store_context_metadata(&ctx, id, &text).await;
+            let [_, got, listed, _] = context_metadata(&ctx, &created).await;
+            assert_eq!([got, listed], [text.as_str(), text.as_str()]);
+        }
     }
 
     /// The HTML answer is for the htmx swap, not for the encoding: the same
