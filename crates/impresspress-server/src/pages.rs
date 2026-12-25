@@ -2,7 +2,7 @@
 //!
 //! `wafer-run/web` serves them from the storage folder
 //! [`SITE_STORAGE_FOLDER`]. On a native server that folder is not in the
-//! storage: a service in front of it ([`in_front_of`]) answers for the folder
+//! storage: a service in front of it ([`Pages::in_front_of`]) answers for the folder
 //! from the project's files, and hands every other request on.
 
 use std::{

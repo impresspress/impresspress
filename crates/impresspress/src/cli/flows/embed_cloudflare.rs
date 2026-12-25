@@ -1,7 +1,7 @@
 //! Embed × Cloudflare flow: cross-compile a consumer crate to wasm32,
 //! generate wrangler.toml + stage assets, optionally deploy via wrangler.
 
-use std::{ffi::OsStr, path::Path};
+use std::path::Path;
 
 use anyhow::{bail, Result};
 use impresspress_core::{
@@ -111,17 +111,22 @@ async fn build_artifacts(repo_root: &Path, password_hasher: PasswordHasherMode) 
 }
 
 pub async fn serve(repo_root: &Path, port: Option<u16>) -> Result<()> {
+    let wrangler = first_create::Wrangler::default();
     build_artifacts(repo_root, PasswordHasherMode::Deploy).await?;
 
     let out_dir = repo_root.join("target/impresspress-cloudflare");
-    run_wrangler_dev(OsStr::new("wrangler"), &out_dir, port.unwrap_or(8787)).await
+    run_wrangler_dev(&wrangler, &out_dir, port.unwrap_or(8787)).await
 }
 
 /// Run `wrangler dev` over the configs [`build_artifacts`] wrote to `out_dir`,
 /// prepare the local database, and wait until it ends. The local Worker's
 /// deploy token and token secret are new for each run, given with a `--var`
-/// each. `program` is `wrangler`, or a stand-in for it in a test.
-async fn run_wrangler_dev(program: &OsStr, out_dir: &Path, local_port: u16) -> Result<()> {
+/// each.
+async fn run_wrangler_dev(
+    wrangler: &first_create::Wrangler,
+    out_dir: &Path,
+    local_port: u16,
+) -> Result<()> {
     let wrangler_toml = out_dir.join("wrangler.toml");
     let hasher_toml = out_dir.join(wrangler::PASSWORD_HASHER_CONFIG_FILE);
 
@@ -139,7 +144,7 @@ async fn run_wrangler_dev(program: &OsStr, out_dir: &Path, local_port: u16) -> R
 
     // `wrangler dev` is a long-running child: spawn (not status) so we can
     // POST the init funnel once it is up, then wait for it.
-    let mut dev = tokio::process::Command::new(program);
+    let mut dev = tokio::process::Command::from(wrangler.command());
     // Both Workers in one session, the main one first (it serves the port):
     // the main Worker's Durable Object binding names the hasher's script,
     // which `wrangler dev` resolves to the second config.
@@ -285,6 +290,7 @@ async fn run_deploy(
     // Before anything on the account is asked for or changed: a secret that
     // the overrides set as a var stands in the way of the one set below.
     wrangler::check_overrides(&cfg, repo_root)?;
+    println!("-> Cloudflare account {}", cfg.account_id);
 
     // Before the build: does the main Worker exist yet? A site's first deploy
     // creates it (step 0a below); any later one needs the operator's deploy
@@ -307,6 +313,7 @@ async fn run_deploy(
     build_artifacts(repo_root, password_hasher_mode).await?;
 
     let out_dir = repo_root.join("target/impresspress-cloudflare");
+    let wrangler_toml = out_dir.join("wrangler.toml");
     // `build()` emits a developer config with a Wrangler build hook for
     // `wrangler dev`. A deploy consumes the artifact already produced by
     // that build through a second, upload-only config. This prevents
@@ -383,8 +390,8 @@ async fn run_deploy(
     //     lock out peppered accounts and write unpeppered hashes, so the
     //     deploy stops here until they are on the hasher (secret names only).
     let leftovers = password_hasher::check_pepper_placement(
-        &cf_deploy::wrangler_secret_names(&out_dir.join("wrangler.toml"))?,
-        &cf_deploy::wrangler_secret_names(&hasher_toml)?,
+        &cf_deploy::wrangler_secret_names(&wrangler_cli, &wrangler_toml)?,
+        &cf_deploy::wrangler_secret_names(&wrangler_cli, &hasher_toml)?,
         &cfg.worker_name,
         &cfg.password_hasher.worker_name,
     )?;
@@ -418,7 +425,7 @@ async fn run_deploy(
 
     // 1. Upload the dynamic, unpromoted preparation candidate. It has no
     //    packaged plan and is never eligible for promotion.
-    let candidate = cf_deploy::wrangler_versions_upload(&candidate_toml)?;
+    let candidate = cf_deploy::wrangler_versions_upload(&wrangler_cli, &candidate_toml)?;
     cf_deploy::verify_artifact_sha256(&wasm_path, &wasm_sha256)?;
     application_identity.verify_repo(repo_root, &wasm_path)?;
     deployment_gate.candidate_uploaded(&candidate.version_id, &wasm_sha256)?;
@@ -438,6 +445,8 @@ async fn run_deploy(
     //    Mutable logical keys are deliberately left untouched so the active
     //    legacy Worker and legacy rollbacks continue to see their old assets.
     let release_upload = cf_deploy::r2_upload_release(
+        &wrangler_cli,
+        &wrangler_toml,
         &cfg.r2.bucket_name,
         &assets_root,
         &release_assets,
@@ -466,7 +475,8 @@ async fn run_deploy(
     if !cfg.r2.bucket_name.is_empty() {
         #[cfg(feature = "embed-assets")]
         {
-            let ui_asset_upload = cf_deploy::r2_upload_ui_assets(&cfg.r2.bucket_name)?;
+            let ui_asset_upload =
+                cf_deploy::r2_upload_ui_assets(&wrangler_cli, &wrangler_toml, &cfg.r2.bucket_name)?;
             println!(
                 "-> published {} UI asset object(s) to R2",
                 ui_asset_upload.uploaded
@@ -528,7 +538,7 @@ async fn run_deploy(
     // Written now, for step 7: once the version is live, only the command that
     // applies these settings is left to fail.
     let triggers_toml = wrangler::generate_triggers(&cfg, repo_root, &out_dir)?;
-    let final_upload = cf_deploy::wrangler_versions_upload(&final_toml)?;
+    let final_upload = cf_deploy::wrangler_versions_upload(&wrangler_cli, &final_toml)?;
     cf_deploy::verify_artifact_sha256(&wasm_path, &wasm_sha256)?;
     application_identity.verify_repo(repo_root, &wasm_path)?;
     crate::cli::helpers::cloudflare::prepared::verify_prepared_module(&prepared_module)?;
@@ -540,6 +550,8 @@ async fn run_deploy(
     profile_check::report_upload_size(final_upload.upload_size);
 
     let final_record = cf_deploy::r2_upload_final_deployment_record(
+        &wrangler_cli,
+        &wrangler_toml,
         &cfg.r2.bucket_name,
         &release_assets,
         &final_upload.version_id,
@@ -579,6 +591,7 @@ async fn run_deploy(
     // Cloudflare's analytics — printed whether the smoke passed or not, since
     // a failed smoke is when the peak matters most.
     analytics::report_candidate_memory(
+        &wrangler_cli,
         &analytics::CandidateWindow {
             account_id: &cfg.account_id,
             script_name: &cfg.worker_name,
@@ -597,7 +610,11 @@ async fn run_deploy(
 
     // 6. Only the prepared second upload is eligible for promotion.
     deployment_gate.authorize_promotion()?;
-    cf_deploy::wrangler_versions_promote(&final_upload.version_id, &final_upload.wrangler_toml)?;
+    cf_deploy::wrangler_versions_promote(
+        &wrangler_cli,
+        &final_upload.version_id,
+        &final_upload.wrangler_toml,
+    )?;
     deployment_gate.promoted(&final_upload.version_id)?;
     println!("-> promoted {}", final_upload.version_id);
 
@@ -607,7 +624,7 @@ async fn run_deploy(
     //    Worker only here. After promotion, deliberately: the schedule points
     //    at whatever code is serving, and before the promotion that is the
     //    previous version.
-    cf_deploy::wrangler_triggers_deploy(&triggers_toml)?;
+    cf_deploy::wrangler_triggers_deploy(&wrangler_cli, &triggers_toml)?;
     println!(
         "-> applied worker-level settings ({})",
         if cfg.crons.is_empty() {
@@ -635,7 +652,8 @@ async fn run_deploy(
 /// hex token is generated — for the JWT secret that signs every user out.
 /// `impresspress deploy` sets both itself when it creates a site's Worker;
 /// this is for setting them again. Requires the generated `wrangler.toml` (run
-/// `impresspress build --target cloudflare` first).
+/// `impresspress build --target cloudflare` first), and works in the account
+/// that names; another one in the environment is refused.
 pub async fn deploy_secret(repo_root: &Path) -> Result<()> {
     let out_dir = repo_root.join("target/impresspress-cloudflare");
     let wrangler_toml = out_dir.join("wrangler.toml");
@@ -648,6 +666,10 @@ pub async fn deploy_secret(repo_root: &Path) -> Result<()> {
 
     let secrets =
         first_create::resolve_worker_secrets(|name| std::env::var(name).ok(), random_secret_bytes)?;
+    let account = wrangler::account_of(&wrangler_toml)?;
+    let exported = std::env::var(env::ACCOUNT_ID_VAR).ok();
+    env::refuse_account_not_built_for(exported.as_deref(), &account, &wrangler_toml)?;
+    println!("-> Cloudflare account {account}");
     first_create::put_worker_secrets(&first_create::Wrangler::default(), &wrangler_toml, &secrets)
 }
 
@@ -727,11 +749,12 @@ mod tests {
         )
         .expect("place the stand-in");
 
+        let wrangler = first_create::Wrangler::at(&stand_in);
         let mut sessions = Vec::new();
         for _ in 0..2 {
             // Port 1, where nothing listens: see
             // `wait_and_run_local_init_detects_dead_child`.
-            run_wrangler_dev(stand_in.as_os_str(), dir.path(), 1)
+            run_wrangler_dev(&wrangler, dir.path(), 1)
                 .await
                 .expect("a session");
             let given = fs::read_to_string(&arguments).expect("the arguments");

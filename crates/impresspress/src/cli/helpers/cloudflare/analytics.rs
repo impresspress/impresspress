@@ -14,10 +14,10 @@
 //! token comes from `wrangler auth token --json`, the credential every other
 //! deploy step already uses.
 
-use std::process::Command;
-
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
+
+use super::first_create::Wrangler;
 
 const GRAPHQL_ENDPOINT: &str = "https://api.cloudflare.com/client/v4/graphql";
 /// Cloudflare's per-isolate memory limit, on every plan.
@@ -147,8 +147,9 @@ pub fn render(rows: &[StatusPeak]) -> Vec<String> {
 }
 
 /// The token `wrangler` deploys with, from `wrangler auth token --json`.
-fn wrangler_token() -> Result<String> {
-    let output = Command::new("wrangler")
+fn wrangler_token(wrangler: &Wrangler) -> Result<String> {
+    let output = wrangler
+        .command()
         .args(["auth", "token", "--json"])
         .output()
         .context("run `wrangler auth token --json`")?;
@@ -187,10 +188,11 @@ async fn fetch_rows(
 }
 
 async fn read_peaks(
+    wrangler: &Wrangler,
     window: &CandidateWindow<'_>,
     expected_requests: u64,
 ) -> Result<Vec<StatusPeak>> {
-    let token = wrangler_token()?;
+    let token = wrangler_token(wrangler)?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
@@ -214,8 +216,12 @@ async fn read_peaks(
 
 /// Print the candidate's per-isolate memory peaks. Waits for analytics to
 /// account for `expected_requests` (bounded), and never fails the deploy.
-pub async fn report_candidate_memory(window: &CandidateWindow<'_>, expected_requests: u64) {
-    match read_peaks(window, expected_requests).await {
+pub async fn report_candidate_memory(
+    wrangler: &Wrangler,
+    window: &CandidateWindow<'_>,
+    expected_requests: u64,
+) {
+    match read_peaks(wrangler, window, expected_requests).await {
         Ok(rows) if rows.is_empty() => println!(
             "-> candidate memory: no analytics for version {} yet",
             window.version_id

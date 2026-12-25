@@ -184,9 +184,14 @@ async fn healthy(mut program: tokio::process::Command, port: u16) -> Child {
 #[tokio::test]
 async fn the_projects_pages_are_served_from_their_folder() {
     let project = Project::new();
-    std::fs::create_dir(project.path("public")).expect("create public");
+    for folder in ["public/docs", "public/blog"] {
+        std::fs::create_dir_all(project.path(folder)).expect("create a folder of pages");
+    }
     for (file, text) in [
         ("public/about.html", "about these pages"),
+        ("public/docs/index.html", "the docs"),
+        ("public/blog.html", "the blog"),
+        ("public/blog/first.html", "a first post"),
         ("banner.txt", "hello"),
         ("impresspress.toml", OVERLAY),
         (
@@ -205,6 +210,10 @@ async fn the_projects_pages_are_served_from_their_folder() {
     for (page, text) in [
         ("about.html", "about these pages"),
         ("about", "about these pages"),
+        ("docs", "the docs"),
+        ("docs/", "the docs"),
+        ("blog", "the blog"),
+        ("blog/first", "a first post"),
         ("late.html", "a new page"),
         ("lines/top.txt", "hello"),
     ] {
