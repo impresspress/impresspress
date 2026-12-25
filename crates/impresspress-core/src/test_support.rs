@@ -742,6 +742,22 @@ impl TestContext {
         Self::new().await.with_admin_added().await
     }
 
+    /// [`Self::with_admin`] over the database of a site from before edit
+    /// tracking, upgraded as a native start upgrades one: the ledger records
+    /// the files that site had run as adopted, and the later ones as run here.
+    pub async fn with_admin_from_before_edit_tracking() -> Self {
+        let ctx = Self::new().await;
+        let backend = wafer_sql_utils::Backend::Sqlite;
+        migration_history::build_admin_before_edit_tracking(&ctx.db_service, backend)
+            .await
+            .expect("build the older database");
+        let admin = &crate::blocks::admin::migrations::MIGRATIONS;
+        migration_history::upgrade(&ctx.db_service, backend, admin)
+            .await
+            .expect("upgrade it");
+        ctx.with_admin_added().await
+    }
+
     /// Add admin's migrations to an EXISTING fixture — [`Self::with_admin`]'s
     /// schema layered on whatever `self` already carries, the counterpart of
     /// [`Self::with_auth_added`]. Lets a constructor choose its database
@@ -1243,7 +1259,7 @@ impl TestContext {
             .await
     }
 
-    /// Park the fixture's object store on the next `get` of one object, and
+    /// Park the fixture's object store on the next read of one object, and
     /// hand back the handle that releases it.
     ///
     /// `block`, `folder` and `key` are the same three parts
@@ -1262,8 +1278,20 @@ impl TestContext {
     /// otherwise run to completion one at a time and no interleaving is
     /// observable at all.
     pub fn hold_next_storage_get(&self, block: &str, folder: &str, key: &str) -> Arc<HeldGet> {
+        self.hold_storage_get_after(0, block, folder, key)
+    }
+
+    /// [`Self::hold_next_storage_get`] for a later read of the object: the
+    /// next `passing` ones go through, and the one after them parks.
+    pub fn hold_storage_get_after(
+        &self,
+        passing: usize,
+        block: &str,
+        folder: &str,
+        key: &str,
+    ) -> Arc<HeldGet> {
         self.storage()
-            .hold_next_get(&store_folder(block, folder), key)
+            .hold_get_after(passing, &store_folder(block, folder), key)
     }
 
     /// Make the fixture's object store refuse the next `put`.
@@ -1322,6 +1350,13 @@ impl TestContext {
     /// consumer reads.
     pub fn storage_reads(&self) -> Vec<String> {
         self.storage().reads()
+    }
+
+    /// How many bytes of its objects the fixture's store has handed out: all
+    /// of an object for a buffered read, and for a streaming one what its
+    /// consumer took.
+    pub fn storage_bytes_read(&self) -> u64 {
+        self.storage().bytes_read()
     }
 
     /// Every mutating storage operation the fixture's store has seen, oldest
@@ -5433,7 +5468,11 @@ fn store_folder(block: &str, folder: &str) -> String {
     }
 }
 
-/// A `get` [`InMemoryStorageService::hold_next_get`] has parked, and the
+/// The objects of which a read parks, by `(folder, key)`: how many reads pass
+/// before that one, and the handle it parks on.
+type HeldGets = std::collections::BTreeMap<(String, String), (usize, Arc<HeldGet>)>;
+
+/// A read [`InMemoryStorageService::hold_get_after`] has parked, and the
 /// handle that lets it through.
 ///
 /// The park is **bounded** — it gives up after a fixed number of polls — and
@@ -5606,16 +5645,18 @@ pub struct InMemoryStorageService {
     /// `op` one of `get` and `get_streaming`. Kept apart from [`Self::ops`],
     /// whose consumers assert the exact sequence of writes.
     reads: Mutex<Vec<String>>,
-    /// Objects whose next `get` parks, keyed by `(folder, key)` and installed
-    /// by [`Self::hold_next_get`]. One-shot: the entry is taken by the `get`
-    /// that matches it.
+    /// How many bytes of its objects this store has handed out. See
+    /// [`Self::bytes_read`].
+    bytes_read: Arc<std::sync::atomic::AtomicU64>,
+    /// The holds [`Self::hold_get_after`] has installed. One-shot: an entry is
+    /// taken by the read that parks.
     ///
     /// The store is otherwise entirely synchronous — every operation resolves
     /// on its first poll — which is exactly why an ordering bug is invisible
     /// in a fixture (`blocks::dev::gc`'s `GcInterleave` says the same thing
     /// about the collector). A real backend suspends on every call; this is
     /// how a test puts one suspension where the property under test lives.
-    held_gets: Mutex<std::collections::BTreeMap<(String, String), Arc<HeldGet>>>,
+    held_gets: Mutex<HeldGets>,
     /// Every mutating operation in the order it arrived, as
     /// `"{op} {folder}/{key}"`.
     ///
@@ -5633,20 +5674,23 @@ impl InMemoryStorageService {
         Self::default()
     }
 
-    /// Park the next `get` of `folder`/`key` until the returned handle is
-    /// released, so a test can drive something else while one read is
-    /// suspended mid-flight.
+    /// Let `passing` reads of `folder`/`key`, buffered or streaming, through
+    /// and park the next one until the returned handle is released, so a test
+    /// can drive something else while one read is suspended mid-flight.
     ///
     /// The suspension is what makes a concurrency test mean anything here: an
     /// in-memory store never yields, so two futures joined against it run one
     /// after the other and no interleaving a handler is vulnerable to can
     /// occur. See [`HeldGet`] for why the park is bounded.
-    pub fn hold_next_get(&self, folder: &str, key: &str) -> Arc<HeldGet> {
+    pub fn hold_get_after(&self, passing: usize, folder: &str, key: &str) -> Arc<HeldGet> {
         let hold = Arc::new(HeldGet::default());
         self.held_gets
             .lock()
             .expect("held_gets mutex poisoned")
-            .insert((folder.to_string(), key.to_string()), hold.clone());
+            .insert(
+                (folder.to_string(), key.to_string()),
+                (passing, hold.clone()),
+            );
         hold
     }
 
@@ -5696,12 +5740,41 @@ impl InMemoryStorageService {
         self.reads.lock().expect("reads mutex poisoned").clone()
     }
 
+    /// How many bytes of its objects this store has handed out: all of an
+    /// object for a `get`, and for a `get_streaming` the chunks that were
+    /// taken from its stream.
+    pub fn bytes_read(&self) -> u64 {
+        self.bytes_read.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Record one read.
     fn record_read(&self, op: &str, folder: &str, key: &str) {
         self.reads
             .lock()
             .expect("reads mutex poisoned")
             .push(format!("{op} {folder}/{key}"));
+    }
+
+    /// Wait where [`Self::hold_get_after`] put a hold on this object, once it
+    /// is this read's turn.
+    ///
+    /// Before the lookup, so a parked read observes whatever the code it was
+    /// interleaved with left behind rather than a snapshot taken beforehand.
+    async fn park_if_held(&self, folder: &str, key: &str) {
+        let object = (folder.to_string(), key.to_string());
+        let hold = {
+            let mut held = self.held_gets.lock().expect("held_gets mutex poisoned");
+            match held.get_mut(&object) {
+                Some((passing, _)) if *passing > 0 => {
+                    *passing -= 1;
+                    None
+                }
+                _ => held.remove(&object),
+            }
+        };
+        if let Some((_, hold)) = hold {
+            hold.park().await;
+        }
     }
 
     /// The object at `folder`/`key`, with its metadata.
@@ -5804,24 +5877,21 @@ impl wafer_core::interfaces::storage::service::StorageService for InMemoryStorag
         ),
         wafer_core::interfaces::storage::service::StorageError,
     > {
-        // Before the lookup, so a parked read observes whatever the code it
-        // was interleaved with left behind rather than a snapshot taken
-        // beforehand. The hold is taken out of the map here, so it fires once.
-        let hold = self
-            .held_gets
-            .lock()
-            .expect("held_gets mutex poisoned")
-            .remove(&(folder.to_string(), key.to_string()));
-        if let Some(hold) = hold {
-            hold.park().await;
-        }
+        self.park_if_held(folder, key).await;
         self.record_read("get", folder, key);
-        self.lookup(folder, key)
+        let (data, info) = self.lookup(folder, key)?;
+        self.bytes_read
+            .fetch_add(data.len() as u64, std::sync::atomic::Ordering::SeqCst);
+        Ok((data, info))
     }
 
     /// Overridden rather than left to the trait default, which calls
     /// [`Self::get`] and would record every streaming read as a buffered one —
     /// the distinction [`Self::reads`] exists to make.
+    ///
+    /// The body comes in chunks, as a backend sends it, and each is counted
+    /// when it is taken ([`Self::bytes_read`]). There is room for all of
+    /// them, so like everything else here this never waits.
     async fn get_streaming(
         &self,
         folder: &str,
@@ -5833,9 +5903,29 @@ impl wafer_core::interfaces::storage::service::StorageService for InMemoryStorag
         ),
         wafer_core::interfaces::storage::service::StorageError,
     > {
+        self.park_if_held(folder, key).await;
         self.record_read("get_streaming", folder, key);
         let (data, info) = self.lookup(folder, key)?;
-        Ok((OutputStream::respond(data), info))
+        let chunks = data.chunks(64 * 1024);
+        // An empty object has no chunk, and a channel needs room for one.
+        let (mut body, sink, _cancel) =
+            OutputStream::new_streaming_with_capacity(chunks.len().max(1));
+        for chunk in chunks {
+            sink.send_chunk(chunk.to_vec())
+                .await
+                .expect("the stream is still here");
+        }
+        sink.complete(Vec::new())
+            .await
+            .expect("the stream is still here");
+        let bytes_read = Arc::clone(&self.bytes_read);
+        body.rewrite_produced(move |event| {
+            if let wafer_block::stream::StreamEvent::Chunk(chunk) = &event {
+                bytes_read.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::SeqCst);
+            }
+            Some(event)
+        });
+        Ok((body, info))
     }
 
     async fn delete(

@@ -189,6 +189,16 @@ once — all under `site/`, publishing one generation, or all under one
 `blocks/<name>/`, staging only. Every hash is checked before anything is
 written; any mismatch refuses the whole batch and lists every conflict.
 
+Content is stored under its hash, and compared with it whenever a tool, an
+export, a rollback or a start reads it. A file that does not read back as it
+was written is neither published nor exported: the answer names it, and writing
+it again or deleting it puts that right.
+
+When the list of the workspace's files is lost, a start writes it again from the
+live site. Files the browser still has and no kept generation names, such as the
+sources of a block, are under `blocks/recovered/` then, without the names they
+had. A file that another generation names, also one that failed, is not listed.
+
 ### Generations, rollback and retention
 
 Every successful change — a site write or delete, a block compile, removing
@@ -482,6 +492,10 @@ incognito profile) throws the instance away completely: the service worker,
 the database, everything under `site/` and `blocks/`. There is no
 server-side copy to fall back on — export first if you want to keep
 anything.
+
+A start that can no longer read the site's files, and has nothing to write them
+again from, says so and offers the same as a button. Nothing is erased before
+somebody presses it.
 
 ## Known limits
 

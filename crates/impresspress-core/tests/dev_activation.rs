@@ -132,6 +132,12 @@ async fn handled_over(
     .await
 }
 
+/// Hold a rollback where it is about to publish `content`. That is the second
+/// time it reads it: all of the site is checked first.
+fn hold_the_publish_of(ctx: &TestContext, content: &str) -> std::sync::Arc<HeldGet> {
+    ctx.hold_storage_get_after(1, "impresspress/dev", "blobs", &sha_of(content))
+}
+
 /// Wait for a call to park on `hold`. Bounded as the park itself is, so a
 /// call that never comes is a failure and not a hang.
 async fn once_parked(hold: &HeldGet) {
@@ -352,25 +358,17 @@ async fn block_source_writes_do_not_create_generations() {
     assert_eq!(d["progress"], json!([]));
 }
 
-/// Validation asks whether the blobs and artifacts the manifest names are
-/// stored on every activation — every keystroke-save included. Asking by
-/// downloading would make each save transfer every blob of the site and every
-/// block's artifact (up to 4 MiB each), so an activation must read in full
-/// only what it publishes. And a site write probes only the blobs it adds: the
-/// generation it follows was validated when it activated, and the collector
-/// keeps every blob a retained generation names.
-///
-/// Counted at the object store, underneath the storage block: a buffered `get`
-/// is a full-body read, a `get_streaming` answers from the object's metadata
-/// and transfers only what its consumer reads.
+/// Content is checked by reading it, on every activation, every keystroke-save
+/// included. So an activation reads only what is new: a site write the one
+/// file it adds, and nothing of a file the generation it follows has too, nor
+/// of any block's artifact (up to 4 MiB each).
 #[tokio::test]
-async fn a_site_write_reads_in_full_only_the_content_it_publishes() {
+async fn a_site_write_reads_only_the_content_it_adds() {
     let control = FakeControl::new();
     let ctx = TestContext::with_dev(control.clone()).await;
     let shared = ctx.dev_shared();
 
-    // A live block and two site files: everything validation has to vouch for
-    // on the next save.
+    // A live block and two site files: everything the next save keeps.
     write_file(&ctx, "site/index.html", "<h1>v1</h1>", None).await;
     write_file(&ctx, "site/style.css", "h1{}", None).await;
     let intent = compile_of(&ctx, &["hello"]).await;
@@ -392,46 +390,28 @@ async fn a_site_write_reads_in_full_only_the_content_it_publishes() {
         Some(&sha_of("<h1>v1</h1>")),
     )
     .await;
-    let reads: Vec<String> = ctx.storage_reads()[before..].to_vec();
-
-    // The one blob a full read is owed: the changed page, which the publisher
-    // copies into the site folder. Nothing else — not the unchanged
-    // stylesheet, not the new page a second time.
-    let published = format!("get impresspress/dev/blobs/{}", sha_of("<h1>v2</h1>"));
-    let full_blob_reads: Vec<&String> = reads
+    let reads: Vec<String> = ctx.storage_reads()[before..]
         .iter()
-        .filter(|read| read.starts_with("get impresspress/dev/blobs/"))
+        .filter(|read| !read.ends_with("/workspace.json"))
+        .cloned()
         .collect();
-    assert_eq!(full_blob_reads, vec![&published], "all reads: {reads:#?}");
-    // And no artifact read of any kind: the builds ledger answers for them.
-    assert!(
-        !reads
-            .iter()
-            .any(|read| read.contains("impresspress/dev/artifacts/")),
-        "all reads: {reads:#?}",
+
+    // Three times the new page: to see whether it is stored already, to check
+    // it before anything is published, and to publish it. In the browser the
+    // last two are answered from memory. Nothing else is read, no published
+    // file either: the save changes the page, so there is no copy to look at.
+    let added = format!(
+        "get_streaming impresspress/dev/blobs/{}",
+        sha_of("<h1>v2</h1>")
     );
-    // The presence check ran, as a probe, for the one blob the write added —
-    // and not for the unchanged stylesheet, which the generation before this
-    // one already vouched for.
-    assert!(
-        reads.contains(&format!(
-            "get_streaming impresspress/dev/blobs/{}",
-            sha_of("<h1>v2</h1>")
-        )),
-        "all reads: {reads:#?}",
-    );
-    assert!(
-        !reads.iter().any(|read| read.ends_with(&sha_of("h1{}"))),
-        "all reads: {reads:#?}",
-    );
+    assert_eq!(reads, vec![added; 3]);
 }
 
-/// A site write trusts only the generation it follows, and it still probes
-/// what it adds: a manifest naming a new blob that is not stored is refused,
-/// with the missing content named, although every other blob it names is one
-/// the active generation already vouched for.
+/// A site write vouches only for what the generation it follows has too, and
+/// checks what it adds: a manifest naming a new file whose content is not
+/// stored is refused, with that file named.
 #[tokio::test]
-async fn a_site_write_whose_new_blob_is_missing_is_refused() {
+async fn a_site_write_whose_new_content_is_gone_is_refused() {
     let ctx = TestContext::with_dev(FakeControl::new()).await;
     let shared = ctx.dev_shared();
     let g1 = write_file(&ctx, "site/index.html", "v1", None).await;
@@ -443,7 +423,7 @@ async fn a_site_write_whose_new_blob_is_missing_is_refused() {
     blobs::delete(&ctx, &gone).await.expect("remove the blob");
     site.files.push(FileEntry {
         path: "style.css".to_string(),
-        sha256: gone.clone(),
+        sha256: gone,
         size: 4,
     });
 
@@ -458,12 +438,13 @@ async fn a_site_write_whose_new_blob_is_missing_is_refused() {
         activation::Maintenance::Inline,
     )
     .await
-    .expect_err("a new blob that is not stored cannot activate");
+    .expect_err("a file whose content is not stored cannot activate");
     assert_eq!(err.status(), 422, "{err:?}");
-    assert!(
-        matches!(&err, ActivationError::Validation(missing)
-            if missing.len() == 1 && missing[0].contains(&gone)),
-        "{err:?}"
+    assert_eq!(
+        err,
+        ActivationError::Validation(vec![
+            "the content of site/style.css is no longer stored".to_string()
+        ])
     );
     assert_eq!(
         dev_status(&ctx).await["active_generation"]["id"],
@@ -471,12 +452,11 @@ async fn a_site_write_whose_new_blob_is_missing_is_refused() {
     );
 }
 
-/// A rollback trusts nothing: every blob the generation it republishes names
-/// is probed — including the ones the generation it replaces also names,
-/// which the collector could not have removed. Rollbacks are rare, so they
-/// deliberately skip the shortcut an everyday edit takes (defence in depth).
+/// A rollback puts a whole site in place, so it reads all of it first,
+/// including the files the generation it replaces has too. Rollbacks are rare,
+/// so they do without the shortcut an everyday edit takes.
 #[tokio::test]
-async fn a_rollback_probes_every_blob_it_republishes() {
+async fn a_rollback_reads_every_file_it_republishes() {
     let ctx = TestContext::with_dev(FakeControl::new()).await;
 
     // The target holds v1 and the stylesheet; the generation it replaces
@@ -505,7 +485,7 @@ async fn a_rollback_probes_every_blob_it_republishes() {
                 "get_streaming impresspress/dev/blobs/{}",
                 sha_of(content)
             )),
-            "{content:?} was not probed; all reads: {reads:#?}",
+            "{content:?} was not read; all reads: {reads:#?}",
         );
     }
 }
@@ -532,7 +512,7 @@ async fn site_of(ctx: &TestContext, content: &str) -> SiteManifest {
 /// then the artifact — so validation passes.
 ///
 /// The row is not decoration: activation answers "is this artifact stored?"
-/// from the builds ledger (`activation::missing_content`), and every path that
+/// from the builds ledger (`activation::lost_content`), and every path that
 /// stores an artifact in production writes one. A spec whose bytes were put
 /// with no row is a state only a test can build.
 async fn block_spec(ctx: &TestContext, name: &str) -> DynamicBlockSpec {
@@ -924,7 +904,7 @@ async fn a_failed_generation_publishes_why_it_failed() {
     // The same words the refusal carried, and they name what is missing.
     assert_eq!(failed["failure_message"], refusal.as_str(), "{listed}");
     assert!(
-        refusal.contains(&format!("no blob is stored for site content {sha1}")),
+        refusal.contains("the content of site/index.html is no longer stored"),
         "{refusal}"
     );
 
@@ -1078,8 +1058,8 @@ async fn an_error_while_checking_a_rollback_leaves_nothing_in_flight() {
     let id1 = g1["generation"]["id"].as_str().expect("id").to_string();
     let g2 = write_file(&ctx, "site/index.html", "v2", Some(&sha_of("v1"))).await;
 
-    // Activation opens every blob a rollback names (`blobs::exists`) with a
-    // streaming read; nothing else on this path makes one.
+    // Activation reads every file a rollback names (`blobs::get`), and that
+    // is a streaming read; nothing before it on this path makes one.
     let unanswered = FailingServiceOpContext::failing_with(
         ctx.clone(),
         "wafer-run/storage",
@@ -1148,7 +1128,7 @@ async fn a_rollback_whose_commit_fails_puts_back_everything_it_changed() {
     let live = write_file(&ctx, "site/index.html", "v2", Some(&sha_of("v1"))).await;
     let live = live["generation"]["id"].as_str().expect("id").to_string();
 
-    let publishing = ctx.hold_next_storage_get("impresspress/dev", "blobs", &sha_of("v1"));
+    let publishing = hold_the_publish_of(&ctx, "v1");
     let rollback_path = format!("/b/dev/api/generations/{id1}/rollback");
     let (refused, ()) = tokio::join!(dev_post(&ctx, &rollback_path, json!({})), async {
         once_parked(&publishing).await;
@@ -1194,7 +1174,7 @@ async fn an_edit_that_arrives_while_a_rollback_is_undone_is_kept() {
     let id1 = g1["generation"]["id"].as_str().expect("id").to_string();
     write_file(&ctx, "site/index.html", "v2", Some(&sha_of("v1"))).await;
 
-    let publishing = ctx.hold_next_storage_get("impresspress/dev", "blobs", &sha_of("v1"));
+    let publishing = hold_the_publish_of(&ctx, "v1");
     let rollback_path = format!("/b/dev/api/generations/{id1}/rollback");
     let (refused, edited) = tokio::join!(dev_post(&ctx, &rollback_path, json!({})), async {
         once_parked(&publishing).await;
@@ -1370,11 +1350,11 @@ async fn boot_converges_an_interrupted_activation() {
     );
 }
 
-/// Boot convergence trusts nothing, by the same policy as a rollback: every
-/// blob the generation it converges on names is probed — including the ones
-/// the active generation also names, which a crash cannot have removed.
+/// Boot convergence may have a whole site to put in place, so like a rollback
+/// it reads every file of the generation it converges on, including the ones
+/// the active generation has too.
 #[tokio::test]
-async fn boot_convergence_probes_every_blob_it_publishes() {
+async fn boot_convergence_reads_every_file_it_publishes() {
     let ctx = TestContext::with_dev(FakeControl::new()).await;
     write_file(&ctx, "site/style.css", "h1{}", None).await;
 
@@ -1401,7 +1381,7 @@ async fn boot_convergence_probes_every_blob_it_publishes() {
                 "get_streaming impresspress/dev/blobs/{}",
                 sha_of(content)
             )),
-            "{content:?} was not probed; all reads: {reads:#?}",
+            "{content:?} was not read; all reads: {reads:#?}",
         );
     }
 }
@@ -1490,7 +1470,7 @@ async fn stop_a_rollback_half_way(ctx: &TestContext) -> String {
     write_file(ctx, "site/index.html", "v2", Some(&sha_of("v1"))).await;
     let live = write_file(ctx, "site/style.css", "b{}", Some(&sha_of("a{}"))).await;
 
-    let hold = ctx.hold_next_storage_get("impresspress/dev", "blobs", &sha_of("v1"));
+    let hold = hold_the_publish_of(ctx, "v1");
     let rollback_path = format!("/b/dev/api/generations/{target}/rollback");
     let mut rollback = Box::pin(dev_post(ctx, &rollback_path, json!({})));
     drive_until(&mut rollback, || hold.was_reached()).await;
@@ -2076,7 +2056,7 @@ async fn a_publish_that_went_away_is_put_back_by_the_next_edit() {
     let target = publish(&ctx, TARGET, None).await;
     publish(&ctx, LIVE, Some(TARGET)).await;
 
-    let second_file = ctx.hold_next_storage_get("impresspress/dev", "blobs", &sha_of("b1"));
+    let second_file = hold_the_publish_of(&ctx, "b1");
     let mut request = Box::pin(roll_back(&ctx, &ctx, &target));
     drive_until(&mut request, || second_file.was_reached()).await;
     drop(request);

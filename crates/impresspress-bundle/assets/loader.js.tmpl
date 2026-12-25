@@ -113,8 +113,8 @@ const WORKER_URL = '/sw.js';
 const OPFS_WIPE_ON_RECOVERY = __OPFS_WIPE_ON_RECOVERY__;
 // The stage sw.js reports for a failure of the runtime's `initialize()` on
 // the data it read (`STAGE_INITIALIZE` there): bytes that are not a database,
-// migrating it, importing the seed. Its other stages say nothing about the
-// stored data:
+// migrating it, importing the seed. Its other stages, `STAGE_CONTENT` apart,
+// say nothing about the stored data:
 //   'load'    the wasm module could not be loaded;
 //   'build'   the runtime is not one the worker was built for: it was
 //             compiled for another sandbox mode, or does not know what the
@@ -136,6 +136,15 @@ const OPFS_WIPE_ON_RECOVERY = __OPFS_WIPE_ON_RECOVERY__;
 const STAGE_INITIALIZE = 'initialize';
 // And the one the stopped screen adds a sentence for (`renderStoppedUI`).
 const STAGE_OPEN = 'open';
+// The one stage that does say something about the stored data, and is not
+// recovered from: the files of the site this browser keeps are not what was
+// stored, and there is nothing left to put them right from (`STAGE_CONTENT` in
+// sw.js). A restart would find the same, so none is made, and the stopped
+// screen comes at once. What else is stored may well be good, so it is not
+// erased either: that is the person's to say, with "Reset". The cause is a
+// sentence for them, shown without the words around it that every other cause
+// needs (`stoppedText`).
+const STAGE_CONTENT = 'content';
 // How long the shell waits for the app to answer, each time it asks
 // (`askApp`) — however many probes that takes. A pending Service Worker
 // response has no browser-level deadline, and a probe that could not be made
@@ -417,9 +426,10 @@ async function recordRecovered(failure) {
     }
 }
 
-// The one sentence every surface here uses for a dead runtime.
-function stoppedText(cause) {
-    return "The app's runtime stopped: " + cause;
+// What every surface here says about a dead runtime.
+function stoppedText(failure) {
+    if (failure.stage === STAGE_CONTENT) return failure.cause;
+    return "The app's runtime stopped: " + failure.cause;
 }
 
 // What sw.js reported, as this shell holds it: `cause` is its reason,
@@ -977,7 +987,8 @@ function resetButton(failure, status, busy = 'Resetting…') {
 }
 
 // Shown when the worker reports a failure and this tab's recovery has
-// already been spent: the cause, and the two things left to try.
+// already been spent, or none could help (`STAGE_CONTENT`): the cause, and the
+// two things left to try.
 //
 // The retry is `recoverFromButton` for this failure — what the automatic
 // recovery would do for it, except that it starts the app from its boot URL
@@ -985,7 +996,7 @@ function resetButton(failure, status, busy = 'Resetting…') {
 // where that erases local data (`erasesFor`) the button is labelled as
 // erasing, not offered as the harmless option. `spent` is the recovery that
 // did not help (RECOVERY_DONE_KEY's value), so the first sentence is about
-// what was actually done.
+// what was actually done; `null`, and it says nothing, when nothing was.
 //
 // Where the database could not be read, the person is told about private
 // windows too. In Safari's, `getDirectory()` fails with the `UnknownError` that
@@ -996,11 +1007,13 @@ function renderStoppedUI(failure, spent, status) {
     // Read before the card is replaced: the title lives inside it.
     const name = appTitle();
     const erases = erasesFor(failure);
-    let tried = "Restarting it didn't help.";
-    if (spent === RECOVERY_ERASED) {
-        tried = "Erasing the data stored locally in this browser and restarting didn't resolve it.";
+    let tried = "Restarting it didn't help. ";
+    if (spent === null) {
+        tried = '';
+    } else if (spent === RECOVERY_ERASED) {
+        tried = "Erasing the data stored locally in this browser and restarting didn't resolve it. ";
     } else if (spent === RECOVERY_ERASE_FAILED) {
-        tried = "The data stored locally in this browser could not be erased, and restarting didn't help.";
+        tried = "The data stored locally in this browser could not be erased, and restarting didn't help. ";
     }
     const elsewhere = failure.stage === STAGE_OPEN ? `${LEAVE_PRIVATE_WINDOW} ` : '';
     const offered = erases
@@ -1008,8 +1021,8 @@ function renderStoppedUI(failure, spent, status) {
         : `You can try again, which keeps the data stored locally in this browser, or reset, which erases it. Both start the app from its first page. ${MODELS_KEPT}`;
     renderChoices({
         title: `${name} couldn't start`,
-        said: stoppedText(failure.cause),
-        next: `${tried} ${elsewhere}${offered}`,
+        said: stoppedText(failure) + (failure.stage === STAGE_CONTENT ? '.' : ''),
+        next: `${tried}${elsewhere}${offered}`,
         buttons: [
             {
                 id: 'impresspress-retry',
@@ -1159,8 +1172,10 @@ function renderNotStartedUI(status, waitedMs, notStarting, resume, leave) {
 //               another tab. Nothing is replaced or erased; the worker that
 //               tab registered has taken this page too, or will when asked,
 //               and this boot goes on like an ordinary one.
-// - `spent`     this tab's one automatic recovery has been used and the app
-//               has not answered since: show the cause and wait.
+// - `stopped`   nothing is tried by itself: this tab's one automatic
+//               recovery has been used and the app has not answered since
+//               (`spent` says which it was), or none could help
+//               (`STAGE_CONTENT`; `spent` is `null`). Show the cause and wait.
 // - `updating`  an update owns the transition (`updateUnderway`): a newer
 //               version is installed and on its way in, or already in.
 //               Nothing is replaced or erased — the new version may well
@@ -1179,15 +1194,16 @@ async function recoverIfStopped(status) {
         if (failure === null) return { kind: 'none' };
         if ((await recoveryOf(failure)) !== null) return { kind: 'joined', failure };
         const spent = sessionStorage.getItem(RECOVERY_DONE_KEY);
-        if (spent) return { kind: 'spent', failure, spent };
+        if (spent) return { kind: 'stopped', failure, spent };
         const current = await navigator.serviceWorker.getRegistration();
         if (current && (await updateUnderway(current, failure, status))) {
             status.textContent =
-                stoppedText(failure.cause) +
-                ' — a new version is replacing it; the data stored locally in this browser is kept…';
+                stoppedText(failure) +
+                ' — a new version of the app is starting; the data stored locally in this browser is kept…';
             await recordRecovered(failure);
             return { kind: 'updating', registration: current };
         }
+        if (failure.stage === STAGE_CONTENT) return { kind: 'stopped', failure, spent };
         const erase = erasesFor(failure) && mayEraseAutomatically();
         // To erase, RESET_LOCK and ERASE_LOCK are taken before the
         // replacement is registered and kept — past RECOVERY_LOCK — until the
@@ -1203,7 +1219,7 @@ async function recoverIfStopped(status) {
             if (eraseAfter === null) return { kind: 'joined', failure };
         }
         status.textContent =
-            stoppedText(failure.cause) +
+            stoppedText(failure) +
             (erase
                 ? ' — recovering; the data stored locally in this browser is being erased…'
                 : ' — restarting it; the data stored locally in this browser is kept…');
@@ -1512,7 +1528,7 @@ async function boot() {
         // rows but breaks the loop; that trade-off is what
         // OPFS_WIPE_ON_RECOVERY opts into.
         const recovery = await recoverIfStopped(status);
-        if (recovery.kind === 'spent') {
+        if (recovery.kind === 'stopped') {
             renderStoppedUI(recovery.failure, recovery.spent, status);
             return;
         }

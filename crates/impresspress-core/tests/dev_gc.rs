@@ -467,26 +467,28 @@ async fn a_blob_whose_charge_was_lost_leaves_the_quota_exact_after_collection() 
     const KIB: usize = 1024;
 
     // Fixture: a workspace whose store is 250 KiB short of full, all of it
-    // one reachable blob. Staged directly in the object store — reaching it
-    // through the files API would be 128 writes of the largest file the API
-    // takes, and even one 64 MiB trip through the storage block's message
-    // codec costs seconds in a debug build — under a stand-in key rather than
-    // its hash, which nothing here reads back.
+    // reachable blobs. Staged directly in the object store — the 128 writes
+    // of the largest file the files API takes cost seconds in a debug build —
+    // under stand-in keys rather than their hashes, which nothing here reads
+    // back.
     let headroom = 250 * KIB as u64;
     let big = vec![b'b'; (paths::MAX_WORKSPACE_BYTES - headroom) as usize];
-    let big_key = "0".repeat(64);
-    ctx.storage_service()
-        .put(
-            &format!("impresspress/dev/{}", blobs::FOLDER),
-            &big_key,
-            &big,
-            "application/octet-stream",
-        )
-        .await
-        .expect("store the big blob");
     let mut ws = workspace::Workspace::default();
-    ws.insert("blocks/shop/data.bin", big_key, big.len() as u64);
-    ws.record_blob_stored(big.len() as u64);
+    for (n, file) in big.chunks(paths::MAX_FILE_BYTES).enumerate() {
+        let key = format!("{n:064}");
+        ctx.storage_service()
+            .put(
+                &format!("impresspress/dev/{}", blobs::FOLDER),
+                &key,
+                file,
+                "application/octet-stream",
+            )
+            .await
+            .expect("store a big blob");
+        let size = file.len() as u64;
+        ws.insert(&format!("blocks/shop/data-{n}.bin"), key, size);
+        ws.record_blob_stored(size);
+    }
     workspace::save(&ctx, &ws)
         .await
         .expect("stage the workspace");

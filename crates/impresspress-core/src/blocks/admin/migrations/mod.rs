@@ -296,7 +296,7 @@ const SQL_010_POSTGRES: &str = include_str!("010_default_roles.postgres.sql");
 /// pairs. Feeds the runtime `lifecycle_init` apply path.
 /// Order here is the apply order.
 pub(crate) const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
-    ("001_admin_schema", SQL_001_SQLITE),
+    (ADMIN_SCHEMA, SQL_001_SQLITE),
     (VARIABLES_BLOCK_COLUMN, SQL_002_SQLITE),
     ("003_block_settings_seed_hash", SQL_003_SQLITE),
     (USER_ROLES_UNIQUE, SQL_004_SQLITE),
@@ -307,6 +307,11 @@ pub(crate) const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
     (BLOCK_SETTINGS_CLEAR_BLESSED_HASH, SQL_009_SQLITE),
     (DEFAULT_ROLES, SQL_010_SQLITE),
 ];
+
+/// Basename of the file that creates the `variables` table, named once so the
+/// migration list and what `platform_state::variables` asks the ledger about it
+/// cannot drift apart.
+pub(crate) const ADMIN_SCHEMA: &str = "001_admin_schema";
 
 /// Basename of the request-log method rewrite, named once so the migration
 /// list and the test that re-applies it cannot drift apart.
@@ -343,7 +348,7 @@ pub(crate) const WRAP_GRANTS_APPEND_COLUMN: &str = "005_wrap_grants_append_colum
 /// (Cloudflare/D1 never selects postgres; don't embed dead SQL).
 #[cfg(feature = "postgres")]
 pub(crate) const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
-    ("001_admin_schema", SQL_001_POSTGRES),
+    (ADMIN_SCHEMA, SQL_001_POSTGRES),
     (VARIABLES_BLOCK_COLUMN, SQL_002_POSTGRES),
     ("003_block_settings_seed_hash", SQL_003_POSTGRES),
     (USER_ROLES_UNIQUE, SQL_004_POSTGRES),

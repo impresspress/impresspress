@@ -118,14 +118,15 @@ use std::collections::BTreeMap;
 use wafer_run::{context::Context, ErrorCode, OutputStream, WaferError};
 
 use super::{
-    artifacts, blobs,
+    artifacts, blobs, content,
     contracts::{ExportFile, ExportManifest},
     control::{ShellListing, SHELL_MANIFEST},
     data_snapshot,
+    files::LOST_REMEDY,
     generation::{self, GenerationManifest},
-    no_store, no_store_db_error_internal, no_store_error_status, repo, scaffold,
+    no_store, no_store_db_error_internal, no_store_error, no_store_error_status, repo, scaffold,
     seed::{self, SeedBlock, SeedManifest},
-    workspace,
+    workspace::{self, FileEntry},
     zip::ZipWriter,
     DevShared,
 };
@@ -323,7 +324,7 @@ async fn assemble_pages(
     for file in files {
         entries.push(Entry {
             path: file.path.clone(),
-            bytes: blobs::get(ctx, &file.sha256).await.map_err(content_gone)?,
+            bytes: site_content(ctx, file).await?,
         });
     }
     Ok(Assembled {
@@ -379,16 +380,13 @@ async fn assemble(ctx: &dyn Context, shared: &DevShared) -> Result<Assembled, Re
     }
     // The MANIFEST read is locked; the content reads below are not, and the
     // split is the whole of this module's concurrency position (see
-    // [`content_gone`]). `workspace::load` snapshots `workspace.json` and then
+    // [`source_gone`]). `workspace::load` snapshots `workspace.json` and then
     // reads its bytes, so a save landing between those two steps invalidates
     // the snapshot and the browser storage layer reports that as an internal
     // error — `super::files`' failure mode 1, and a `500` on an export that
     // asked for nothing unusual. The section is one small JSON read, which is
     // not what the "do not hold this across an export" argument is about.
-    let ws = {
-        let _serialized = shared.workspace_manifest.lock().await;
-        workspace::load(ctx).await.map_err(Refusal::Internal)?
-    };
+    let ws = listed_files(ctx, shared).await?;
 
     // --- the data snapshot -----------------------------------------------
     //
@@ -461,7 +459,7 @@ async fn assemble(ctx: &dyn Context, shared: &DevShared) -> Result<Assembled, Re
     let mut seed_entries: Vec<Entry> = Vec::new();
     let mut site: Vec<seed::SeedFile> = Vec::new();
     for entry in &manifest.site.files {
-        let bytes = blobs::get(ctx, &entry.sha256).await.map_err(content_gone)?;
+        let bytes = site_content(ctx, entry).await?;
         // The site's own `llms.txt` also goes to the root, for the static
         // host to serve where there is no worker — the entry below's bytes,
         // from this one read, with a byte order mark if the static host
@@ -489,7 +487,13 @@ async fn assemble(ctx: &dyn Context, shared: &DevShared) -> Result<Assembled, Re
         let name = seed::short_name(&spec.name);
         let artifact = artifacts::get(ctx, &spec.artifact_sha256)
             .await
-            .map_err(content_gone)?;
+            .map_err(|e| {
+                content_lost(
+                    &format!("block {}", spec.name),
+                    "Compile it again, or remove it",
+                    e,
+                )
+            })?;
         seed_entries.push(Entry {
             path: format!("seed/blocks/{name}.wasm"),
             bytes: artifact,
@@ -501,9 +505,10 @@ async fn assemble(ctx: &dyn Context, shared: &DevShared) -> Result<Assembled, Re
         // entries for it rather than by failing the export.
         let sources = workspace::block_sources(&ws, name);
         for source in &sources {
-            let bytes = blobs::get(ctx, &source.sha256)
-                .await
-                .map_err(content_gone)?;
+            let bytes = match blobs::get(ctx, &source.sha256).await {
+                Ok(bytes) => bytes,
+                Err(e) => return Err(source_gone(ctx, shared, name, source, e).await),
+            };
             seed_entries.push(Entry {
                 path: format!("seed/blocks/{name}/{}", source.path),
                 bytes,
@@ -927,10 +932,14 @@ enum Refusal {
         /// How large `data.json` would have been.
         bytes: usize,
     },
-    /// A blob or artifact the manifest names is no longer in the store: the
-    /// workspace was edited (and collected) while this export was being
-    /// assembled. See [`content_gone`].
+    /// A block's source is no longer in the store: the workspace was edited
+    /// (and collected) while this export was being assembled. See
+    /// [`source_gone`].
     WorkspaceChanged,
+    /// Content the export is made of is damaged, or gone for good. The
+    /// message is a sentence that names whose content it is, and what its
+    /// author can do.
+    ContentLost(String),
     /// A site file of the active generation is at a path the exported worker
     /// would shadow; the message names it and the rule.
     ShadowedSiteFile(String),
@@ -976,8 +985,48 @@ fn data_too_large(bytes: usize) -> String {
     )
 }
 
-/// A content read that came back [`ErrorCode::NotFound`] is the export losing
-/// a race, not an internal fault.
+/// What [`Refusal::ContentLost`] says, on both surfaces. `lost` is what
+/// [`content_lost`] made of it.
+fn cannot_export(lost: &str) -> String {
+    format!("this site cannot be exported: {lost}, then export again.")
+}
+
+/// The refusal for a read of content that failed with `error`: `what` is
+/// whose content it is and `remedy` what its author can do. The archive holds
+/// what was written or it is not made.
+fn content_lost(what: &str, remedy: &str, error: WaferError) -> Refusal {
+    match content::lost(what, &error) {
+        Some(lost) => Refusal::ContentLost(format!("{lost}. {remedy}")),
+        None => Refusal::Internal(error),
+    }
+}
+
+/// The content of one file of the live site.
+///
+/// It cannot be collected while the export is made, as a block's source can
+/// ([`source_gone`]): the active generation is always retained, and a compile
+/// finishing mid-export leaves the old generation `Superseded` but inside the
+/// retention window. So content that is not there is lost like content that is
+/// damaged, and trying again does not help.
+async fn site_content(ctx: &dyn Context, file: &FileEntry) -> Result<Vec<u8>, Refusal> {
+    blobs::get(ctx, &file.sha256).await.map_err(|e| {
+        let path = format!("{}{}", workspace::SITE_PREFIX, file.path);
+        content_lost(&path, LOST_REMEDY, e)
+    })
+}
+
+/// The list of the workspace's files, read under the lock its writers hold.
+async fn listed_files(
+    ctx: &dyn Context,
+    shared: &DevShared,
+) -> Result<workspace::Workspace, Refusal> {
+    let _serialized = shared.workspace_manifest.lock().await;
+    workspace::load(ctx).await.map_err(Refusal::Internal)
+}
+
+/// A block's source that is not stored any more ([`ErrorCode::NotFound`]), and
+/// that the workspace does not name any more either, is the export losing a
+/// race, not an internal fault.
 ///
 /// [`assemble`] reads the manifest under `DevShared::workspace_manifest` and then reads
 /// each blob **outside** it — deliberately, because a 10 MB read under that
@@ -992,22 +1041,35 @@ fn data_too_large(bytes: usize) -> String {
 /// delete (nothing was published, so no activation will), and the blob this
 /// loop is about to read can be freed underneath it. That is the *same* race
 /// `files::handle_read` closes with the lock, answered the other way — as a
-/// retry-able `409` rather than as a sanitized `500` — because the cost of
+/// retry-able `409` rather than as a `500` — because the cost of
 /// closing it here is unbounded. `super::files`' header names both decisions
 /// so a maintainer finds them together.
 ///
-/// The site half cannot lose this race — the active generation is always
-/// retained and a compile finishing mid-export leaves the old generation
-/// `Superseded` but inside the retention window — so the archive is still a
-/// consistent snapshot of one generation whenever it is produced at all. This
-/// only names the case where it cannot be produced, so the caller is told to
-/// try again rather than handed a 500 that reads like a bug in the exporter.
-fn content_gone(error: WaferError) -> Refusal {
+/// The site half cannot lose this race ([`site_content`]), so the archive is
+/// still a consistent snapshot of one generation whenever it is produced at
+/// all. This only names the case where it cannot be produced, so the caller
+/// is told to try again. A source that the workspace still names is no race,
+/// whether it is damaged or not there: trying again would find the same, so it
+/// is named like any other content.
+async fn source_gone(
+    ctx: &dyn Context,
+    shared: &DevShared,
+    block: &str,
+    source: &FileEntry,
+    error: WaferError,
+) -> Refusal {
+    let path = format!("{}{block}/{}", workspace::BLOCKS_PREFIX, source.path);
     if error.code == ErrorCode::NotFound {
-        Refusal::WorkspaceChanged
-    } else {
-        Refusal::Internal(error)
+        let ws = match listed_files(ctx, shared).await {
+            Ok(ws) => ws,
+            Err(refusal) => return refusal,
+        };
+        let named = ws.files.get(&path);
+        if named.is_none_or(|entry| entry.sha256 != source.sha256) {
+            return Refusal::WorkspaceChanged;
+        }
     }
+    content_lost(&path, LOST_REMEDY, error)
 }
 
 impl Refusal {
@@ -1031,6 +1093,8 @@ impl Refusal {
             Self::WorkspaceChanged => {
                 no_store_error_status(ErrorCode::Aborted, 409, WORKSPACE_CHANGED)
             }
+            // 500, as reading such a file is (`super::files`' header).
+            Self::ContentLost(lost) => no_store_error(ErrorCode::DataLoss, &cannot_export(&lost)),
             // 413 and `ResourceExhausted`, as every other over-a-limit refusal
             // in `/b/dev` is (`super::files`' header).
             Self::DataTooLarge { bytes } => {
@@ -1063,6 +1127,7 @@ impl Refusal {
                 "there is nothing to export yet: no generation is active",
             ),
             Self::WorkspaceChanged => WaferError::new(ErrorCode::Aborted, WORKSPACE_CHANGED),
+            Self::ContentLost(lost) => WaferError::new(ErrorCode::DataLoss, cannot_export(&lost)),
             Self::DataTooLarge { bytes } => {
                 WaferError::new(ErrorCode::ResourceExhausted, data_too_large(bytes))
             }

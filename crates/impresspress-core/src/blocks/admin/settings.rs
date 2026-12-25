@@ -1929,8 +1929,8 @@ mod tests {
     /// refused by that guard, so optionality removed a check that had been
     /// running only because the field was always present.
     ///
-    /// The blank row is then permanent AND load-bearing: `seed_and_load` seeds
-    /// through `insert_if_absent`, which skips any key that already has a row,
+    /// The blank row is then permanent AND load-bearing: `seed_and_load`
+    /// leaves a row that carries an administrator's mark alone, even an empty one,
     /// and `delete_variable` refuses a declared `WAFER_RUN_SHARED__*` row. One
     /// such request against the bootstrap token disables the environment path
     /// for it forever — the lockout class this whole change exists to prevent.

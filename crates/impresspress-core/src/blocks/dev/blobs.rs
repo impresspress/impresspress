@@ -6,12 +6,18 @@
 //! sha keeps naming the same bytes for as long as the blob exists, and a
 //! rollback needs no copy.
 //!
+//! The name is also how content is checked: [`get`] answers what the name
+//! says or an error ([`super::content`]), and [`put_hashed`] counts content as
+//! stored only when it reads back.
+//!
 //! Blobs are never deleted by a file delete — an older generation may still
 //! reference them (design §7.2). Reclaiming unreachable blobs is Plan 4's
 //! garbage collector, which is why [`delete`] exists but no handler calls it.
 
 use wafer_core::clients::storage;
 use wafer_run::{context::Context, ErrorCode, WaferError};
+
+use super::{content, paths::MAX_FILE_BYTES};
 
 /// Storage folder the blobs live in, relative to the block's own namespace —
 /// `wafer-run/storage` resolves it to `impresspress/dev/blobs` (see
@@ -43,13 +49,14 @@ pub enum Stored {
     New,
     /// The bytes were already stored under this hash; nothing was written.
     Deduplicated,
+    /// Something else was stored under this hash, and the bytes were written
+    /// over it. Not charged either: there was a blob of that name and there is
+    /// one now, and the next collection counts how long it is.
+    Repaired,
 }
 
-/// Store `bytes` and return their sha256 plus whether the store grew.
-///
-/// Idempotent by construction — the key *is* the content — and skips the
-/// write when the blob is already present, which is the common case: a page
-/// saved twice, or two paths holding the same asset.
+/// Store `bytes` and return their sha256 plus what storing them did:
+/// [`put_hashed`] for a caller that has not hashed them.
 ///
 /// A test observer: nothing in either build reads it. Compiled for this
 /// crate's unit tests and for the `test-support` integration tests, which
@@ -61,30 +68,46 @@ pub async fn put(ctx: &dyn Context, bytes: &[u8]) -> Result<(String, Stored), Wa
     Ok((sha, stored))
 }
 
-/// `put` for a caller that has already hashed `bytes`.
+/// Store `bytes`, which hash to `sha`, unless they are stored already.
 ///
-/// The write handler needs the hash *before* it stores, to decide how much
-/// quota headroom the write needs; hashing half a megabyte twice to get the
-/// same answer is the duplication this exists to avoid. `sha` must be
-/// [`sha256_hex`] of `bytes` — passing anything else would file the content
-/// under a key that does not describe it, and every later read would be a
-/// silent mismatch.
+/// The caller passes the hash because it needed it *before* this, to decide
+/// how much quota headroom the write needs; hashing half a megabyte twice to
+/// get the same answer is the duplication this avoids. `sha` must be
+/// [`sha256_hex`] of `bytes`: anything else would file the content under a
+/// name that is not its own, and no read would ever answer it.
+///
+/// Stored already means that these bytes read back ([`get`]), which is the
+/// common case: a page saved twice, or two paths holding the same asset. So
+/// saving a file again puts content right that no longer is what it should
+/// be. The blob is read for that and not only measured, because a size says
+/// nothing about other bytes of the same number, and the read is one of a
+/// single file, made only when there is a blob of that name.
 pub async fn put_hashed(ctx: &dyn Context, sha: &str, bytes: &[u8]) -> Result<Stored, WaferError> {
     debug_assert_eq!(sha, sha256_hex(bytes), "blob key must be the content hash");
-    if exists(ctx, sha).await? {
-        return Ok(Stored::Deduplicated);
-    }
+    let stored = match get(ctx, sha).await {
+        Ok(_) => return Ok(Stored::Deduplicated),
+        Err(e) if e.code == ErrorCode::NotFound => Stored::New,
+        Err(e) if e.code == ErrorCode::DataLoss => Stored::Repaired,
+        Err(e) => return Err(e),
+    };
     storage::put(ctx, FOLDER, sha, bytes, BLOB_CONTENT_TYPE).await?;
-    Ok(Stored::New)
+    Ok(stored)
 }
 
-/// Fetch the blob stored under `sha`.
+/// The content named `sha`, checked against that name ([`content::read`]).
+///
+/// An `Err` that is about the content, and not about the read, is one
+/// [`content::lost`] has a sentence for: whoever knows the file's path names
+/// it with that.
 pub async fn get(ctx: &dyn Context, sha: &str) -> Result<Vec<u8>, WaferError> {
-    let (bytes, _info) = storage::get(ctx, FOLDER, sha).await?;
-    Ok(bytes)
+    content::read(ctx, FOLDER, sha, sha, MAX_FILE_BYTES).await
 }
 
 /// Whether a blob is stored under `sha`.
+///
+/// A test observer: production asks for the content itself ([`get`]).
+/// Compiled for this crate's unit tests and for the `test-support`
+/// integration tests, which look at what the runtime half stored through it.
 ///
 /// A keyed read rather than a prefix `list`, for two reasons that both matter
 /// on the sandbox's own target:
@@ -100,15 +123,9 @@ pub async fn get(ctx: &dyn Context, sha: &str) -> Result<Vec<u8>, WaferError> {
 ///   blob.
 ///
 /// And a *streaming* read, dropped unread: the object's metadata arrives
-/// ahead of its body, so the answer costs an open and at most the few chunks
-/// the backend's reader pulls before it sees the consumer has gone — not the
-/// whole blob, which the buffered `storage::get` would transfer to answer a yes
-/// or no (up to [`super::paths::MAX_FILE_BYTES`] per call, on the write path).
-/// Dropping the stream is how the body is declined: the OPFS backend the
-/// sandbox runs on releases its reader when the consumer goes away, and the
-/// storage block's access log (`blocks::storage::forward_logged`) stops its
-/// read too. That log records the probe as `CANCELLED`, or as `OK` for a blob
-/// small enough to have been read whole before the drop.
+/// ahead of its body, and the backend's reader stops when its consumer goes
+/// away.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn exists(ctx: &dyn Context, sha: &str) -> Result<bool, WaferError> {
     match storage::get_stream(ctx, FOLDER, sha).await {
         Ok(_unread) => Ok(true),
@@ -179,6 +196,29 @@ mod tests {
             Stored::Deduplicated
         );
         assert_eq!(get(&ctx, &sha).await.expect("get"), b"hello".to_vec());
+    }
+
+    /// What is stored under a hash counts as stored when it is that content.
+    /// Anything else is written over, whatever its size, and the caller
+    /// learns that the store holds no blob more than before.
+    #[tokio::test]
+    async fn storing_content_again_puts_right_what_is_there() {
+        for damaged in [&b""[..], b"help!", b"hello, world"] {
+            let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+            let (sha, _) = put(&ctx, b"hello").await.expect("put");
+            storage::put(&ctx, FOLDER, &sha, damaged, BLOB_CONTENT_TYPE)
+                .await
+                .expect("replace what is stored");
+            assert_eq!(
+                get(&ctx, &sha).await.expect_err("not the content").code,
+                ErrorCode::DataLoss
+            );
+            let (_, stored) = put(&ctx, b"hello").await.expect("put again");
+            assert_eq!(stored, Stored::Repaired);
+            assert_eq!(get(&ctx, &sha).await.expect("get"), b"hello");
+            let (_, stored) = put(&ctx, b"hello").await.expect("and once more");
+            assert_eq!(stored, Stored::Deduplicated);
+        }
     }
 
     #[tokio::test]

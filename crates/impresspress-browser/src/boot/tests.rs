@@ -165,10 +165,13 @@ async fn me(wafer: &wafer_run::Wafer, token: &str) -> (u16, serde_json::Value) {
 /// and still gets the shared seeding — the generated token secret, given to
 /// BOTH of its holders: the crypto service that signs tokens and the router
 /// that checks them. So the token a sign-up answers signs its holder in on the
-/// next request.
+/// next request. A browser has no environment, so the seeding leaves no record
+/// of one.
 #[wasm_bindgen_test]
 async fn a_runtime_without_an_app_seed_boots_with_the_shared_seeds() {
-    crate::database::test_support::fresh_db().await;
+    use impresspress_core::{config_vars::APP_NAME_KEY, platform_state::variables};
+
+    let db: Arc<dyn DatabaseService> = Arc::new(crate::database::test_support::fresh_db().await);
     let services = BrowserServices::new(Vec::new()).expect("the browser services construct");
 
     let builder = services.builder().await.expect("a builder");
@@ -183,6 +186,10 @@ async fn a_runtime_without_an_app_seed_boots_with_the_shared_seeds() {
     let (status, me) = me(&wafer, &token).await;
     assert_eq!(status, 200, "{me}");
     assert_eq!(me["user"]["email"], EMAIL, "{me}");
+
+    let stored = variables::load_all(&db).await.expect("the variables load");
+    assert!(stored.contains_key(APP_NAME_KEY));
+    assert!(!stored.contains_key(variables::ENV_PRECEDENCE_TRANSITION_KEY));
 }
 
 /// The lines `console.warn` is given while this lives. They still reach the

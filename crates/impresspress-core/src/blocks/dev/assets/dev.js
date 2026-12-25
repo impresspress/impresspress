@@ -1185,15 +1185,18 @@ async function loadFiles() {
       button.setAttribute('aria-current', 'true');
     }
     button.addEventListener('click', function () {
-      openFile(file.path).catch(logError);
+      openFile(file).catch(logError);
     });
     li.appendChild(button);
     list.appendChild(li);
   });
 }
 
-async function openFile(path) {
-  var file = await json(await api.post('/b/dev/api/files/read', { path: path }));
+// `entry` is a file of the list, or the one that was just created: its path
+// and its hash.
+async function openFile(entry) {
+  var response = await api.post('/b/dev/api/files/read', { path: entry.path });
+  var file = response.ok ? await json(response) : await damagedFile(entry, response);
   current = { path: file.path, sha256: file.sha256 };
   title.textContent = file.path;
   // A binary file has no text to edit. Say what it is and lock the box,
@@ -1203,6 +1206,23 @@ async function openFile(path) {
     file.encoding === 'utf8' ? file.content : '(binary file, ' + file.size + ' bytes)';
   setEditorEnabled(file.encoding === 'utf8');
   await loadFiles();
+}
+
+// What to open when the read of `entry` was refused with `response`: a file
+// whose stored content is damaged. Nothing can be shown of it, and the answer
+// says what helps, to write the file again or to delete it. Both are done with
+// the open file, so it is opened with an empty box and the hash the list has.
+//
+// Told, not logged: the human clicked it, and the empty box needs a reason.
+// Any other refusal opens nothing.
+async function damagedFile(entry, response) {
+  var body = await refusalBody(response);
+  var said = refusalMessage(body, 'Opening ' + entry.path + ' was refused (' + response.status + ').');
+  if (!body || body.error !== 'DataLoss') {
+    throw new Error(said);
+  }
+  window.alert(said);
+  return { path: entry.path, sha256: entry.sha256, encoding: 'utf8', content: '' };
 }
 
 // A refusal's parsed body, or `null` when it has no shape either reader
@@ -1389,7 +1409,7 @@ var createFile = withProgress(async function (path) {
     return;
   }
   var created = await json(response);
-  await openFile(path);
+  await openFile(created);
   log('created ' + path);
   // `withProgress` reads the generation off it (`publishedGeneration`).
   return created;

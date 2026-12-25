@@ -31,7 +31,7 @@ use std::{collections::HashMap, io::Read as _};
 
 use impresspress_core::{
     blocks::dev::{
-        activation, blobs,
+        activation, artifacts, blobs,
         contracts::ExportManifest,
         data_snapshot::DataSnapshot,
         export, generation, paths,
@@ -49,8 +49,8 @@ use impresspress_core::{
     },
     platform_state::variables,
     test_support::{
-        admin_msg, anon_msg, output_body, output_http_header, output_http_status, output_json,
-        TestContext,
+        admin_msg, anon_msg, output_body, output_http_header, output_http_json, output_http_status,
+        output_json, TestContext,
     },
     util::url_path_decode,
 };
@@ -1523,10 +1523,16 @@ async fn exporting_a_fresh_instance_is_refused() {
     );
 }
 
-/// A blob the manifest names that the store no longer has is the export
+/// The hash of the workspace's file at `path`.
+async fn sha_of_file(ctx: &TestContext, path: &str) -> String {
+    let ws = workspace::load(ctx).await.expect("read the workspace");
+    ws.files[path].sha256.clone()
+}
+
+/// A block's source that is deleted while the export is made is the export
 /// LOSING A RACE, not an internal fault.
 ///
-/// `assemble` reads the site manifest and then each blob with nothing held —
+/// `assemble` reads the workspace and then each blob with nothing held —
 /// deliberately, because a 10 MB read under the workspace mutex would block
 /// editing for the length of an export. What that admits is a `blocks/`-source
 /// delete landing in between and collecting the blob underneath the read. The
@@ -1534,34 +1540,126 @@ async fn exporting_a_fresh_instance_is_refused() {
 /// a bug in the exporter, and the remedy — try again — is not one anybody
 /// would guess from it.
 #[tokio::test]
-async fn a_blob_freed_mid_export_is_a_named_refusal_rather_than_a_500() {
-    let control = FakeControl::new();
-    let ctx = shop_instance(&control).await;
-    // Exactly what the race produces: the manifest still names the blob, the
-    // store no longer has it.
-    blobs::delete(&ctx, &blobs::sha256_hex(SHOP_HTML))
-        .await
-        .expect("free the blob the site manifest names");
+async fn a_source_freed_mid_export_is_a_named_refusal_rather_than_a_500() {
+    const SOURCE: &str = "blocks/hello/src/lib.rs";
+    // The same answer on both endpoints, and for the non-HTTP callers: one
+    // wording, so an agent that retries on one retries on the other.
+    for path in [
+        Some("/b/dev/api/export"),
+        Some("/b/dev/api/export/manifest"),
+        None,
+    ] {
+        let control = FakeControl::new();
+        let ctx = shop_instance(&control).await;
+        let sha = sha_of_file(&ctx, SOURCE).await;
+        let read = ctx.hold_next_storage_get("impresspress/dev", blobs::FOLDER, &sha);
+        let exported = async {
+            match path {
+                Some(path) => {
+                    let out = ctx.dispatch_resolved(admin_msg("retrieve", path)).await;
+                    assert_eq!(output_http_status(out).await, 409, "{path}");
+                }
+                None => {
+                    let error = export::build(&ctx, ctx.dev_shared().as_ref())
+                        .await
+                        .expect_err("a freed blob must refuse the export");
+                    assert!(
+                        error.message.contains("the workspace changed")
+                            && error.message.contains("try again"),
+                        "{}",
+                        error.message
+                    );
+                }
+            }
+        };
+        let deleted = async {
+            while !read.was_reached() {
+                tokio::task::yield_now().await;
+            }
+            let request = json!({"path": SOURCE, "expected_sha256": sha});
+            let answer =
+                output_http_json(dev_post(&ctx, "/b/dev/api/files/delete", request).await).await;
+            assert_eq!(answer["path"], SOURCE, "{answer}");
+            ctx.drain_deferred().await;
+            read.release();
+        };
+        tokio::join!(exported, deleted);
+        assert!(!read.budget_expired(), "the delete waited for the export");
+    }
+}
 
-    let out = ctx
-        .dispatch_resolved(admin_msg("retrieve", "/b/dev/api/export"))
-        .await;
-    assert_eq!(output_http_status(out).await, 409);
+/// Everything else an export needs is kept for as long as the site is live.
+/// If it is not there, or not what it should be, trying again would not help:
+/// the refusal says whose content it is and what does.
+#[tokio::test]
+async fn content_an_export_cannot_do_without_is_named() {
+    let write_again = "Write the file again, or delete it, then export again.";
+    let compile_again = "Compile it again, or remove it, then export again.";
+    for (what, damaged, says) in [
+        (
+            "site/index.html",
+            false,
+            format!("the content of site/index.html is no longer stored. {write_again}"),
+        ),
+        (
+            "blocks/hello/src/lib.rs",
+            false,
+            format!("the content of blocks/hello/src/lib.rs is no longer stored. {write_again}"),
+        ),
+        (
+            "blocks/hello/src/lib.rs",
+            true,
+            format!("the stored content of blocks/hello/src/lib.rs is damaged. {write_again}"),
+        ),
+        (
+            "block site/hello",
+            true,
+            format!("the stored content of block site/hello is damaged. {compile_again}"),
+        ),
+        (
+            "block site/hello",
+            false,
+            format!("the content of block site/hello is no longer stored. {compile_again}"),
+        ),
+    ] {
+        let control = FakeControl::new();
+        let ctx = shop_instance(&control).await;
+        let (folder, key) = if what == "block site/hello" {
+            let sha = blobs::sha256_hex(ARTIFACT);
+            (artifacts::FOLDER, artifacts::key_for(&sha))
+        } else {
+            (blobs::FOLDER, sha_of_file(&ctx, what).await)
+        };
+        if damaged {
+            ctx.storage_put(
+                "impresspress/dev",
+                folder,
+                &key,
+                b"something else",
+                "application/octet-stream",
+            )
+            .await
+            .expect("replace what is stored");
+        } else {
+            ctx.storage_delete("impresspress/dev", folder, &key)
+                .await
+                .expect("delete what is stored");
+        }
 
-    // The same answer on the manifest endpoint, and on the non-HTTP callers:
-    // one wording, so an agent that retries on one retries on the other.
-    let out = ctx
-        .dispatch_resolved(admin_msg("retrieve", "/b/dev/api/export/manifest"))
+        let error = export::build(&ctx, ctx.dev_shared().as_ref())
+            .await
+            .expect_err("content that does not read back must refuse the export");
+        assert_eq!(
+            error.message,
+            format!("this site cannot be exported: {says}")
+        );
+        let refused = output_http_json(
+            ctx.dispatch_resolved(admin_msg("retrieve", "/b/dev/api/export"))
+                .await,
+        )
         .await;
-    assert_eq!(output_http_status(out).await, 409);
-    let error = impresspress_core::blocks::dev::export::build(&ctx, ctx.dev_shared().as_ref())
-        .await
-        .expect_err("a freed blob must refuse the export");
-    assert!(
-        error.message.contains("the workspace changed") && error.message.contains("try again"),
-        "{}",
-        error.message
-    );
+        assert_eq!(refused["message"], error.message.as_str(), "{refused}");
+    }
 }
 
 /// Both routes are `/b/dev`'s, so both are admin-only at the router.
@@ -2409,13 +2507,12 @@ async fn a_sandbox_that_stored_old_types_serves_exports_and_imports_the_tables()
     }
 }
 
-/// The republish can fail (here, a blob the active site names is gone).
+/// The republish can fail (here, there is no room for a file).
 /// The rest of that boot (the journal convergence that decides what is
 /// active) must keep the active generation and its blocks, whose row still
 /// stores types; the workspace must load, so the files API works; and every
 /// other row is upgraded. Only the active row keeps its stored types, so
-/// the next boot publishes again, and once the blob is back that boot
-/// finishes the upgrade.
+/// the next boot publishes again, and finishes the upgrade.
 #[tokio::test]
 async fn a_failed_republish_leaves_the_workspace_usable_and_retries_next_boot() {
     let control = FakeControl::new();
@@ -2449,15 +2546,12 @@ async fn a_failed_republish_leaves_the_workspace_usable_and_retries_next_boot() 
         .collect();
     assert!(!active_blocks.is_empty(), "the shop serves a block");
     store_the_old_way(&ctx).await;
-    let (name, content, old, table) = STORED_THE_OLD_WAY[0];
-    let sha = blobs::sha256_hex(content.as_bytes());
-    ctx.storage_delete("impresspress/dev", blobs::FOLDER, &sha)
-        .await
-        .expect("lose the blob");
+    let (name, _, old, table) = STORED_THE_OLD_WAY[0];
+    ctx.fail_next_storage_put_to("wafer-run/web", "site", name, "no room");
 
     stored_types::upgrade(&ctx)
         .await
-        .expect_err("the publish cannot read the lost blob");
+        .expect_err("the publish has no room for a file");
     // The rest of this boot: the journal is converged on, and the active
     // generation, whose row still stores types, stays active with its blocks.
     let blocks: Vec<String> = activation::converge_on_boot(&ctx, &ctx.dev_shared())
@@ -2506,9 +2600,6 @@ async fn a_failed_republish_leaves_the_workspace_usable_and_retries_next_boot() 
         "the site keeps serving what it served"
     );
 
-    blobs::put(&ctx, content.as_bytes())
-        .await
-        .expect("the blob is back");
     let upgrade = stored_types::upgrade(&ctx).await.expect("the next boot");
     assert!(upgrade.republished, "{upgrade:?}");
     assert_eq!(upgrade.generations, 1, "{upgrade:?}");
@@ -2537,6 +2628,59 @@ async fn a_failed_republish_leaves_the_workspace_usable_and_retries_next_boot() 
             .as_deref(),
         Some(active_id.as_str())
     );
+}
+
+/// A file whose content is lost does not keep the others from their types. One
+/// that the published folder still has is stored again and gets its own, too.
+/// One that is nowhere is passed over, and gets it when it is written again.
+#[tokio::test]
+async fn a_lost_file_does_not_keep_the_others_from_their_types() {
+    let ctx = shop_instance(&FakeControl::new()).await;
+    let write = async |name: &str, content: &str, replaced: Option<&str>| {
+        let request = json!({
+            "path": format!("site/{name}"),
+            "content": content,
+            "expected_sha256": replaced.map(|content| blobs::sha256_hex(content.as_bytes())),
+        });
+        output_json(dev_post(&ctx, "/b/dev/api/files/write", request).await).await
+    };
+    for (name, content, ..) in STORED_THE_OLD_WAY {
+        write(name, content, None).await;
+    }
+    store_the_old_way(&ctx).await;
+    let [in_the_folder, nowhere, ..] = STORED_THE_OLD_WAY;
+    for (_, content, ..) in [in_the_folder, nowhere] {
+        blobs::delete(&ctx, &blobs::sha256_hex(content.as_bytes()))
+            .await
+            .expect("lose the content");
+    }
+    let (name, content, old, table) = nowhere;
+    ctx.storage_put("wafer-run/web", "site", name, b"something else", old)
+        .await
+        .expect("replace what is published");
+
+    let upgrade = stored_types::upgrade(&ctx)
+        .await
+        .expect("the start goes on");
+    assert!(upgrade.republished, "{upgrade:?}");
+    let left = generations::list_with_stored_content_types(&ctx).await;
+    assert!(left.expect("rows").is_empty());
+    let type_of = async |name: &str| {
+        ctx.storage_content_type("wafer-run/web", "site", name)
+            .await
+            .expect("published")
+    };
+    for (other, _, _, table) in STORED_THE_OLD_WAY {
+        if other != name {
+            assert_eq!(type_of(other).await, table, "{other}");
+        }
+    }
+    assert_eq!(type_of(name).await, old);
+
+    write(name, content, Some(content)).await;
+    assert_eq!(type_of(name).await, table);
+    let published = ctx.storage_get("wafer-run/web", "site", name).await;
+    assert_eq!(published.expect("published"), content.as_bytes());
 }
 
 /// UTF-8's byte order mark, as the archive's root text files carry it.

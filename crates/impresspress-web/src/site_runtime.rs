@@ -38,9 +38,9 @@
 //!
 //! [`BootContext`] is what boot convergence and the seed import run under:
 //! their caller runs outside any request. It grants the dev block the same
-//! reach a request would, and is only ever constructed by [`install`]. (The
-//! workspace's probe runs under a context of its own that grants nothing;
-//! see `dev_runtime`.)
+//! reach a request would, and is only ever constructed by [`check_files`] and
+//! [`install`]. (The workspace's probe runs under a context of its own that
+//! grants nothing; see `dev_runtime`.)
 //!
 //! # Why no `unsafe impl Send`/`Sync`
 //!
@@ -64,6 +64,7 @@ use std::{
 use impresspress_core::blocks::dev::{
     activation, artifacts,
     control::{DynamicBlockSpec, RuntimeControl, ValidationFailure, ValidationStage},
+    lost_list::{self, Found},
     seed, stored_types, BypassRules, DevShared, BLOCK_NAME,
 };
 use wafer_run::{
@@ -440,8 +441,8 @@ impl RuntimeControl for BrowserRuntimeControl {
 /// asking on the dev block's behalf, in the same sense `Wafer::run_block` is
 /// documented to be a trusted entry.
 ///
-/// The `Rc` is pinned to the runtime that was live when [`install`] started,
-/// and a rebuild during boot swaps a *different* one in behind it. That is
+/// The `Rc` is pinned to the runtime the start built first, and a rebuild
+/// during boot swaps a *different* one in behind it. That is
 /// deliberate and harmless: every platform service is shared by construction
 /// (`RuntimeFactory` builds them once), so the database and object store this
 /// keeps reaching are the same ones the new runtime holds. The only thing that
@@ -641,6 +642,65 @@ pub fn attach(factory: RuntimeFactory, options: SandboxOptions) -> (Rc<RuntimeFa
     (factory, Sandbox { control, shared })
 }
 
+/// The name of the error [`check_files`] stops a start with. `sw.js` reads it
+/// and stops at its stage `content`, which shows the message as it is and
+/// erases nothing (`STAGE_CONTENT` in `sw.js.tmpl`).
+pub const SITE_UNREADABLE: &str = "SiteUnreadable";
+
+/// What it says, to somebody who has opened a site and may never have heard of
+/// what it runs on. The boot page and the worker put the sentence in place, so
+/// it has no full stop.
+pub const SITE_UNREADABLE_MESSAGE: &str =
+    "The files of this site can no longer be read in this browser";
+
+/// Look at the list of this site's files, before the runtime that is to serve
+/// them is stored: see [`lost_list`].
+///
+/// The only step of a sandbox's start that can stop it. [`install`] says why
+/// its own steps never do. Without the list, though, `/b/dev` cannot open or
+/// save a single file, so it is no help. Where there is none, and nothing to
+/// write it from, the start is refused with [`SITE_UNREADABLE`], and the
+/// person in front of it decides what becomes of the data.
+///
+/// A look that failed is not that. It says nothing about the files: it is
+/// logged, and the start goes on.
+///
+/// One export of the database is made for all of it (`flush_scope`): writing
+/// a list again reads and checks every file of the site, and each of those
+/// reads is a row in the storage block's access log.
+pub async fn check_files(wafer: &Rc<wafer_run::Wafer>, sandbox: &Sandbox) -> Result<(), JsValue> {
+    let ctx = BootContext {
+        wafer: Rc::clone(wafer),
+    };
+    let look = lost_list::on_boot(&ctx, &sandbox.shared, &SwFetch);
+    let (found, exported) = impresspress_browser::flush_scope::run(look).await;
+    if let Err(e) = exported {
+        web_sys::console::error_1(
+            &format!("impresspress: dev sandbox could not save its database at the start: {e}")
+                .into(),
+        );
+    }
+    match found {
+        Ok(Found::List) => {}
+        Ok(Found::Relisted(relisted)) => {
+            web_sys::console::warn_1(&format!("impresspress: {relisted}").into());
+        }
+        Ok(Found::Nothing) => {
+            let error = js_sys::Error::new(SITE_UNREADABLE_MESSAGE);
+            error.set_name(SITE_UNREADABLE);
+            return Err(error.into());
+        }
+        Err(e) => web_sys::console::error_1(
+            &format!(
+                "impresspress: dev sandbox could not look at the list of its files ({e}); the \
+                 next boot looks again"
+            )
+            .into(),
+        ),
+    }
+    Ok(())
+}
+
 /// Bring the sandbox up on the runtime that was just stored.
 ///
 /// Runs in BOTH sandbox builds ([`Site`] as well as [`Workspace`]). For an
@@ -687,7 +747,8 @@ pub fn attach(factory: RuntimeFactory, options: SandboxOptions) -> (Rc<RuntimeFa
 /// all (a seed with a `sandbox` section), so it has nothing to repair.
 ///
 /// Every step logs its own failure and continues rather than failing
-/// `initialize()`. A sandbox that refuses to boot is a sandbox whose `/b/dev`
+/// `initialize()`. (What does fail it is [`check_files`], which has run by
+/// now.) A sandbox that refuses to boot is a sandbox whose `/b/dev`
 /// page — the only thing that could fix it — never comes up; a sandbox that
 /// boots with nothing dynamic still serves the page, the ledger and the
 /// diagnostics that say why. An exported site that refuses to boot would

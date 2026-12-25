@@ -62,9 +62,10 @@
 //! * `refuse_missing_expected_hash` reads no content and writes nothing.
 //!   The hashes it names are hints, which the caller checks against its own
 //!   read.
-//! * A start's own: `stored_types::upgrade` and `seed::on_boot`, which also
-//!   save it, before anything is activated. No request is served before the
-//!   start is over, so there is nothing for them to interleave with.
+//! * A start's own: `lost_list::on_boot`, `stored_types::upgrade` and
+//!   `seed::on_boot`, which also save it, before anything is activated. No
+//!   request is served before the start is over, so there is nothing for them
+//!   to interleave with.
 //!
 //! ## Reading a file's CONTENT is a different question, answered twice
 //!
@@ -78,12 +79,12 @@
 //!   site, every block artifact and every block source — megabytes, uncapped —
 //!   and holding the mutex across it would block editing for the export's
 //!   duration. It admits the second failure mode above and maps it to a
-//!   retry-able `409` (`export::content_gone`) rather than to an internal
+//!   retry-able `409` (`export::source_gone`) rather than to an internal
 //!   error, which is the honest answer for a read that can be repeated.
 //!
 //! So the rule is not "readers take the lock" but: *a request's manifest read
 //! is locked, unless it is a hint; a content read is locked when it is bounded
-//! and mapped to a conflict when it is not.* `export`'s `content_gone` states
+//! and mapped to a conflict when it is not.* `export`'s `source_gone` states
 //! the same pair from its side.
 //!
 //! ## What it costs
@@ -129,8 +130,10 @@
 //! * A failed storage call — the manifest, a blob — is classified by
 //!   `super::no_store_db_error_internal`: a WRAP denial is a `403` and a
 //!   storage quota a `429`, both `no-store`; anything else is the sanitized
-//!   `500`. A blob the manifest names but the store does not have is that
-//!   `500`, never a `404`: the path exists and its content has gone.
+//!   `500`.
+//! * Content that is damaged, or that the manifest names and the store does
+//!   not have, is a `500` that names the file and says what helps
+//!   ([`LOST_REMEDY`]). Never a `404`: the path exists.
 
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -141,7 +144,7 @@ use super::{
     activation::{
         self, ActivationError, ActivationIntent, ActivationOutcome, Maintenance, ProgressStep,
     },
-    blobs,
+    blobs, content,
     contracts::{
         FileConflict, FileDeleteRequest, FileDeleteResponse, FileEncoding, FileListQuery,
         FileListResponse, FileReadRequest, FileReadResponse, FileWriteBatchConflict,
@@ -156,6 +159,11 @@ use super::{
     DevShared,
 };
 use crate::{blocks::crud, pages_site};
+
+/// What helps when the content of a file is damaged or gone: follows
+/// [`content::lost`]'s sentence, which names the file. Writing it stores its
+/// content again ([`blobs::put_hashed`]).
+pub(super) const LOST_REMEDY: &str = "Write the file again, or delete it";
 
 // ---------------------------------------------------------------------------
 // Handlers
@@ -215,10 +223,16 @@ pub async fn handle_read(
     };
     let bytes = match blobs::get(ctx, &entry.sha256).await {
         Ok(bytes) => bytes,
-        // A manifest entry naming a blob that is not there is corruption, not
-        // a missing file: the path exists, its content has gone. Under the
-        // lock this can no longer mean "a mutation moved underneath the read".
-        Err(e) => return no_store_db_error_internal(e, "dev workspace blob read"),
+        // Under the lock this cannot mean "a mutation moved underneath the
+        // read".
+        Err(e) => {
+            return match content::lost(&entry.path, &e) {
+                Some(lost) => {
+                    no_store_error(ErrorCode::DataLoss, &format!("{lost}. {LOST_REMEDY}."))
+                }
+                None => no_store_db_error_internal(e, "dev workspace blob read"),
+            }
+        }
     };
     let (encoding, content) = encode_content(entry.content_type(), bytes);
     no_store().json(&FileReadResponse {
@@ -334,13 +348,14 @@ pub async fn handle_write(
         match blobs::put_hashed(ctx, &sha, &bytes).await {
             // Charge the workspace only when the store actually grew.
             Ok(blobs::Stored::New) => ws.record_blob_stored(bytes.len() as u64),
-            Ok(blobs::Stored::Deduplicated) => {}
+            Ok(blobs::Stored::Deduplicated | blobs::Stored::Repaired) => {}
             Err(e) => return no_store_db_error_internal(e, "dev workspace blob write"),
         }
         let entry = ws.insert(&request.path, sha, bytes.len() as u64);
         if let Err(e) = workspace::save(ctx, &ws).await {
             return no_store_db_error_internal(e, "dev workspace save");
         }
+        shared.workspace.was_saved(&entry);
         entry
     };
 
@@ -531,10 +546,14 @@ pub async fn handle_write_batch(
             .iter()
             .map(|file| (file.path, file.bytes.as_slice()))
             .collect();
-        match store_files(ctx, offer, &mut ws, &area, &files).await {
+        let written = match store_files(ctx, offer, &mut ws, &area, &files).await {
             Ok(written) => written,
             Err(refusal) => return refusal,
+        };
+        for entry in &written {
+            shared.workspace.was_saved(entry);
         }
+        written
     };
     written.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -641,7 +660,7 @@ pub(super) async fn store_files(
         match blobs::put_hashed(ctx, sha, bytes).await {
             // Charge the workspace only when the store actually grew.
             Ok(blobs::Stored::New) => ws.record_blob_stored(bytes.len() as u64),
-            Ok(blobs::Stored::Deduplicated) => {}
+            Ok(blobs::Stored::Deduplicated | blobs::Stored::Repaired) => {}
             Err(e) => {
                 if let Err(save) = workspace::save(ctx, ws).await {
                     tracing::error!(

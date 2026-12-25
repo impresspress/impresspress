@@ -54,11 +54,12 @@ const PAGE_TOOLS = [{ name: 'dev_compile_block' }, { name: 'dev_export' }];
  *   is the only way to see the page learn about a block BEFORE it learns it
  *   has a compiler.
  * @param {Array<{path: string, sha256: string, content: string,
- *                encoding?: string, size?: number}>}
+ *                encoding?: string, size?: number, damaged?: boolean}>}
  *   [options.workspace]  the files `/b/dev/api/files` lists and
  *   `/b/dev/api/files/read` answers with. `encoding` defaults to `utf8`;
  *   `base64` is how the real endpoint reports a file that is not text, which
- *   is the case `snapshotBlock` has to refuse.
+ *   is the case `snapshotBlock` has to refuse. A `damaged` one is listed, and
+ *   its read is refused as the real endpoint refuses it (`files.rs`).
  * @param {Function|null} [options.compiler]  what the tail's
  *   `new BrowserRustCompiler(manifest, { guest })` builds. In the shipped page this
  *   binding comes from the module import `assets.rs` emits ahead of the IIFE
@@ -199,6 +200,8 @@ export function instantiate({
   // than returning bytes (there is nothing else a page CAN do with a file),
   // so this is the only way to assert that it did.
   const downloads = [];
+  // Every `window.alert()`: what the human was told about their own click.
+  const alerts = [];
   const revoked = [];
   const fetchCalls = [];
   // Every `setInterval` the tail has running, by id, so `fireInterval` can
@@ -367,6 +370,7 @@ export function instantiate({
       ...(siteRegistrar ? { __impresspressWebmcp: siteRegistrar } : {}),
       // chrome.js's promise-returning confirm, answered by the test.
       impresspressConfirm: async (asked) => confirm(asked),
+      alert: (message) => alerts.push(message),
       prompt
     },
     navigator: {
@@ -408,6 +412,10 @@ export function instantiate({
         const file = workspace.find((f) => f.path === wanted);
         if (!file) {
           return answer({ error: 'not_found', message: `no file at ${wanted}` }, 404);
+        }
+        if (file.damaged) {
+          const message = `the stored content of ${wanted} is damaged. Write the file again, or delete it.`;
+          return answer({ error: 'DataLoss', message }, 500);
         }
         // `FileReadResponse`'s own five fields.
         return answer({
@@ -602,6 +610,7 @@ return {
     elements,
     tools,
     downloads,
+    alerts,
     revoked
   };
 }
