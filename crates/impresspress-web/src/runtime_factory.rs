@@ -383,45 +383,87 @@ fn csp(compiles: bool) -> String {
 
 #[cfg(all(test, target_arch = "wasm32"))]
 mod limit_tests {
-    use std::sync::Arc;
+    use std::{collections::HashMap, future::Future, sync::Arc};
 
     use impresspress_browser::database::test_support::fresh_db;
-    use impresspress_core::{blocks::rate_limit::RateLimit, platform_state::variables};
-    use wafer_block::http_codec::collect_http_response;
+    use impresspress_core::{
+        after_response::{scope, AfterResponse},
+        blocks::{auth::repo::rate_limits, rate_limit::RateLimit},
+        deferred::{set_mode, DeferMode},
+        platform_state::variables,
+    };
+    use serde_json::json;
+    use wafer_block::{db::ListOptions, http_codec::collect_http_response};
     use wafer_core::interfaces::database::service::DatabaseService;
     use wafer_run::{InputStream, Message};
     use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::*;
 
-    /// Here a limit is counted in the database, by the block that has it. With
-    /// a limit of one, the second request is refused.
-    #[wasm_bindgen_test]
-    async fn a_request_over_a_limit_is_answered_429() {
+    /// Answers a request as the worker's entry does: what it defers runs once
+    /// the response is there.
+    async fn answered(request: impl Future<Output = u16>) -> u16 {
+        let after = AfterResponse::new();
+        let status = scope(after.clone(), request).await;
+        for task in after.take_tasks() {
+            task.await;
+        }
+        status
+    }
+
+    /// A site on an empty database, whose limits are `limits`.
+    async fn site(limits: &[(&str, &str)]) -> (Arc<dyn DatabaseService>, wafer_run::Wafer) {
         let db: Arc<dyn DatabaseService> = Arc::new(fresh_db().await);
         let services = BrowserServices::new(Vec::new()).expect("the browser services construct");
         let wafer = RuntimeFactory::new(services)
             .build(&[])
             .await
             .expect("the runtime boots");
-        for (key, limit) in [
-            (RateLimit::override_key("signal").as_str(), "1/3600"),
-            ("IMPRESSPRESS__EMAIL__RATE_LIMIT_PER_RECIPIENT_MAX", "1"),
-        ] {
+        for (key, limit) in limits {
             variables::set(&db, key, limit, "", "", None)
                 .await
                 .expect("the limit is stored");
         }
+        (db, wafer)
+    }
 
-        let signal = || async {
-            let mut msg = Message::new("http.request");
-            msg.set_meta("req.action", "retrieve");
-            msg.set_meta("req.resource", "/b/signal/config");
-            let out = wafer.run("site-main", msg, InputStream::empty()).await;
-            collect_http_response(out).await.status
-        };
+    /// The status of a request to the signalling block.
+    async fn signal(wafer: &wafer_run::Wafer) -> u16 {
+        let mut msg = Message::new("http.request");
+        msg.set_meta("req.action", "retrieve");
+        msg.set_meta("req.resource", "/b/signal/config");
+        let out = wafer.run("site-main", msg, InputStream::empty()).await;
+        collect_http_response(out).await.status
+    }
+
+    /// Here a limit is counted in the database, by the block that has it. With
+    /// a limit of one the second request is refused, and so is the third,
+    /// which the database does not hear of: its counter stays at two. The
+    /// first count has the counters of another day removed.
+    #[wasm_bindgen_test]
+    async fn a_request_over_a_limit_is_answered_429() {
+        let (db, wafer) = site(&[
+            (&RateLimit::override_key("signal"), "1/3600"),
+            ("IMPRESSPRESS__EMAIL__RATE_LIMIT_PER_RECIPIENT_MAX", "1"),
+        ])
+        .await;
+        let long_ago = "1970-01-01T00:00:00+00:00";
+        db.create(
+            rate_limits::TABLE,
+            HashMap::from([
+                ("id".to_string(), json!("old")),
+                ("key".to_string(), json!("someone:old")),
+                ("count".to_string(), json!(1)),
+                ("window_start".to_string(), json!(0)),
+                ("created_at".to_string(), json!(long_ago)),
+                ("updated_at".to_string(), json!(long_ago)),
+            ]),
+        )
+        .await
+        .expect("an old counter is stored");
+
         let mail = || async {
-            let body = serde_json::json!({
+            let body = json!({
                 "to": "someone@example.com",
                 "subject": "Hello",
                 "html": "Hello",
@@ -435,9 +477,53 @@ mod limit_tests {
                 .await;
             collect_http_response(out).await.status
         };
-        let signal = [signal().await, signal().await];
-        let mail = [mail().await, mail().await];
-        assert_eq!((signal, mail), ([200, 429], [200, 429]), "(signal, mail)");
+        let mode = set_mode(DeferMode::Queued);
+        let mut statuses = Vec::new();
+        for _ in 0..3 {
+            statuses.push((answered(signal(&wafer)).await, answered(mail()).await));
+        }
+        set_mode(mode);
+        assert_eq!(
+            statuses,
+            [(200, 200), (429, 429), (429, 429)],
+            "(signal, mail)"
+        );
+
+        let mut counters: Vec<(String, i64)> = db
+            .list(rate_limits::TABLE, &ListOptions::default())
+            .await
+            .expect("the counters are read")
+            .records
+            .iter()
+            .map(|row| {
+                let key = row.data["key"].as_str().expect("a key");
+                let category = key.rsplit(':').next().unwrap_or(key);
+                let count = row.data["count"].as_i64().expect("a count");
+                (category.to_string(), count)
+            })
+            .collect();
+        counters.sort();
+        assert_eq!(
+            counters,
+            [
+                ("clean-up", 1),
+                // One mail reached the limit of the block that sends it.
+                ("email_send", 1),
+                ("email_send_recipient", 2),
+                ("signal", 2),
+            ]
+            .map(|(category, count)| (category.to_string(), count))
+        );
+    }
+
+    /// A limit whose counters do not answer lets the requests through. The
+    /// limit here is another one than above, so nothing is known of it.
+    #[wasm_bindgen_test]
+    async fn a_request_that_cannot_be_counted_is_answered() {
+        let (db, wafer) = site(&[(&RateLimit::override_key("signal"), "1/1800")]).await;
+        let sql = format!("DROP TABLE {}", rate_limits::TABLE);
+        db.exec_raw(&sql, &[]).await.expect("the counters are gone");
+        assert_eq!([signal(&wafer).await, signal(&wafer).await], [200, 200]);
     }
 }
 

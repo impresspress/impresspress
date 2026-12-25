@@ -2832,14 +2832,14 @@ async fn no_call_budget_fails_the_funnel_permanently() {
 
 /// The budgets [`no_call_budget_fails_the_funnel_permanently`] sweeps: every
 /// one up to past the last band the reviewer's 1–260 sweep found (admin's
-/// variables seed, 28–49), with margin. A provision takes 210 calls; the
-/// budgets above this reach only later blocks' `Init`s and the seal, which
-/// the sweep up to 260 found transient.
+/// variables seed, 28–49), with margin. A provision takes more than 200 calls
+/// (the golden has their number); the budgets above this reach only later
+/// blocks' `Init`s and the seal, which the sweep up to 260 found transient.
 const SWEPT_CALL_BUDGETS: usize = 64;
 
 /// Enough calls for [`a_funnel_under_a_spent_call_budget_reports_it_transiently`]'s
 /// build (its `block_settings` read and probe) and too few for admin's
-/// migrations, which provisioning spends most of its 210 on.
+/// migrations, which provisioning spends most of its calls on.
 const FUNNEL_CALLS_PAST_THE_BUILD: usize = 20;
 
 /// The `[features]` table of the manifest at `crate_dir`.

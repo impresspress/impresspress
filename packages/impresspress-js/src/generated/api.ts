@@ -21897,8 +21897,8 @@ export interface paths {
                             complete: boolean;
                             /**
                              * @description Names of the steps that failed: the deletes (`"analyses"`, `"events"`,
-                             *     `"tickets"`, `"rate-counters"`), and `"status"` when the pass could
-                             *     not be recorded for the status endpoint.
+                             *     `"tickets"`), and `"status"` when the pass could not be recorded for
+                             *     the status endpoint.
                              */
                             errors: string[];
                             /**
@@ -21906,11 +21906,6 @@ export interface paths {
                              * @description Expired audit events removed.
                              */
                             events_deleted: number;
-                            /**
-                             * Format: int64
-                             * @description Stale submission rate-limit counters removed.
-                             */
-                            rate_counters_deleted: number;
                             /**
                              * Format: int64
                              * @description Expired tickets removed. Tickets under legal hold never expire.
