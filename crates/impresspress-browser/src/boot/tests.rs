@@ -454,19 +454,17 @@ struct BootstrapTokenSeed;
 
 #[wafer_block::wafer_async_trait]
 impl AppSeed for BootstrapTokenSeed {
-    async fn seed(&self, db: &Arc<dyn DatabaseService>) -> Result<(), String> {
+    async fn seed(&self, _db: &Arc<dyn DatabaseService>) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn first_admin_secrets(&self) -> Vec<(&'static str, String)> {
         use impresspress_core::blocks::auth::config;
 
-        impresspress_core::platform_state::variables::seed_if_absent(
-            db,
+        vec![(
             config::BOOTSTRAP_ADMIN_TOKEN_KEY,
-            &"t".repeat(config::BOOTSTRAP_ADMIN_TOKEN_MIN_LEN),
-            "Bootstrap admin token",
-            "the token the rebuild test provisions with",
-            true,
-        )
-        .await
-        .map(|_| ())
+            "t".repeat(config::BOOTSTRAP_ADMIN_TOKEN_MIN_LEN),
+        )]
     }
 }
 

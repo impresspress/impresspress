@@ -38,6 +38,42 @@ every other page stays as it is.
   once after the upgrade and look at the log: it says so when the step is
   missing.
 
+### The password for the first administrator is used once and not kept
+
+**What changes.** `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD` and
+`..._BOOTSTRAP_ADMIN_TOKEN` are used by the start that sets up the first
+administrator, and are not stored as settings. A start takes them from its
+environment or its `.env` file, a Worker from its secrets. A value that an
+earlier version stored is still used while the site has no administrator. The
+first start or deploy that finds one removes it. Of a token only its sha256 is
+kept, as before.
+
+The address and the password come from one place. While the site has no
+administrator, an environment that has both is used, also over an address that
+is stored; one that has only one of the two leaves a stored pair in use, and the
+log says so. On Cloudflare a stored address, and a password that an earlier
+version stored, go before the ones in the Worker's secrets.
+
+A browser workspace prints the login it came with only while that login works.
+
+Settings no longer has a field for the password, and the Variables page, the
+settings API and the import of a site's data refuse both names with a sentence
+that says where to set them. The address,
+`..._BOOTSTRAP_ADMIN_EMAIL`, is a setting as before.
+
+**Who has to act.**
+- Whoever stored one of the two through the settings API: set it in the
+  environment instead.
+- Whoever started a site with an earlier build and one of the two in its
+  environment, and still uses that password: change it. Its text can still be in
+  the database file and in backups. With SQLite, `VACUUM;` followed by
+  `PRAGMA wal_checkpoint(TRUNCATE);` removes what is left in the file.
+
+**What you may do.** Take the line out of `.env`, or delete the Worker secret,
+once you have signed in. It may also stay: it does nothing while there is an
+administrator. If the first start was cut off before there was one, start again
+with the same line.
+
 ### Cloudflare: a deploy works in one account
 
 **What changes.** `impresspress deploy --target cloudflare` works in one
