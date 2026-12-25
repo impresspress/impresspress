@@ -455,6 +455,13 @@ export class Deployment {
     return new Answer(response.status, response.headers, body, sentAt, Date.now());
   }
 
+  /** Send the fixture Worker a cron event; resolves when it has been handled. */
+  async cron() {
+    const fixture = await this.mf.getWorker("fixture");
+    const { outcome } = await fixture.scheduled({ cron: "17 3 * * *", scheduledTime: new Date() });
+    if (outcome !== "ok") throw new Error(`the cron ended as ${outcome}\n${this.tail()}`);
+  }
+
   /** `fetch(path)`, and the D1 and KV calls it made. */
   async fetchCounted(path, init) {
     const before = (await this.calls()).length;
@@ -463,6 +470,12 @@ export class Deployment {
     answer.d1Calls = (await this.calls()).slice(before);
     answer.kvCalls = (await this.kvCalls()).slice(kvBefore);
     return answer;
+  }
+
+  /** The rows `sql` finds in the local D1, past the outage toggle and the ledger. */
+  async rows(sql) {
+    const d1 = await this.mf.getD1Database("INNER", "d1-outage");
+    return (await d1.prepare(sql).all()).results;
   }
 
   /** Move the KV config stamp, as an admin settings save does. */

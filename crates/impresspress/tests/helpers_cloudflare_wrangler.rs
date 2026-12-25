@@ -507,12 +507,17 @@ fn values_for_the_first_admin_in_vars_are_refused_with_one_list_of_steps() {
                 assert_eq!(steps, expected, "{err}");
                 for part in [
                     "If the site has an administrator, that was all.",
-                    "only if the site's own code hands each of them on",
-                    "examples/webmcp-demo#the-first-admin",
                     "When the administrator can sign in, delete",
+                    "asks the database whether there is an administrator",
                 ] {
                     assert!(err.contains(part), "{part:?} missing from: {err}");
                 }
+                // A token has to be entered, unless there is a password too.
+                assert_eq!(
+                    err.contains("enter the token at /b/auth/bootstrap"),
+                    secrets == [TOKEN],
+                    "{err}"
+                );
             }
         }
     }

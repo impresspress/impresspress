@@ -88,7 +88,7 @@ fetches: Miniflare hands it each request the Worker sends out and passes its
 `run` gets a fresh `Deployment` (`harness.mjs`): `deploy()`, `start()`/`restart()`
 for cold isolates, `setMode()` for the outage, `hold()`/`release()` to keep D1
 calls in flight, `fetchCounted()` for a request with its D1 and KV calls,
-`logLine()` for the Worker's console, and `smoke()` for the CLI's
+`cron()` for a cron event, `rows()` to look into D1, `logLine()` for the Worker's console, and `smoke()` for the CLI's
 pre-promotion smoke. It fails by throwing.
 
 Count runtime builds from the `d1_cost` lines (`buildsSince()` in

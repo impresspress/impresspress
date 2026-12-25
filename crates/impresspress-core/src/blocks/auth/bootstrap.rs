@@ -19,7 +19,7 @@
 //!    ([`check_bootstrap_admin_token`]). `Init` fails on a site without any
 //!    account and says which keys to set. A site that has accounts starts,
 //!    and logs the same text as an error. Such a token gets here from the
-//!    environment, a native process's own or what a Worker forwards, or from
+//!    environment, a native process's own or a Worker's secrets, or from
 //!    a row an earlier version stored: nothing stores one now
 //!    ([`crate::config_vars::is_first_admin_secret`]).
 //! 4. Nothing set, or a password without an email — do nothing, and log how
@@ -50,10 +50,10 @@
 //!     it ships ([`crate::config_vars::is_first_admin_secret`]);
 //!   - a row of the variables table: the email's, or a secret's that an earlier
 //!     version or a hand put there;
-//!   - on Cloudflare, a consumer's forwarded `request_config`
+//!   - on Cloudflare, a Worker secret of the key's name. The Worker hands
+//!     [`crate::config_vars::FIRST_ADMIN_KEYS`] on as request config
 //!     (`builder::request_path::add_request_config`), which lands on the
-//!     request's boot map: the Worker captures no bootstrap key of its own,
-//!     so a key bound as a Worker secret is invisible to it.
+//!     request's boot map and not in the snapshot an isolate keeps.
 //!
 //!   It costs every cold isolate one read of `user_roles`
 //!   ([`user_roles::admin_exists`], plus the table's column introspection on
@@ -61,8 +61,8 @@
 //!   While the site has no administrator it costs, on top of that, the token
 //!   row's `INSERT … ON CONFLICT DO NOTHING`, or the lookup of an address
 //!   that somebody else has. The next deploy takes a stored secret out
-//!   ([`crate::builder::DeployBootHooks`]); remove a
-//!   forwarded one with `wrangler secret delete` on the consumer.
+//!   ([`crate::builder::DeployBootHooks`]); a Worker's own goes with
+//!   `wrangler secret delete`.
 //!
 //! An email alone is not such a credential, and neither is a token that is
 //! too short. While the site has no administrator each is a misconfiguration

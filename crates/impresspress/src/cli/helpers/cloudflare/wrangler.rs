@@ -847,27 +847,19 @@ fn refuse_secrets_in_vars(value: &toml::Value, cfg: &CloudflareConfig) -> Result
     Ok(())
 }
 
-/// Where one reads how a site's own code hands these secrets to the auth block.
-const FIRST_ADMIN_GUIDE: &str =
-    "https://github.com/impresspress/impresspress/tree/main/examples/webmcp-demo#the-first-admin";
-
 /// Refuse the values for the first administrator in `tables`, the var tables of
 /// the overrides, with one list of steps for all of them. The email and the
 /// password work only as a pair, so the steps never leave a deploy with one of
 /// the two. A deploy without them comes first: no secret can be set while the
-/// live Worker has a variable of its name. The Worker hands no such secret to
-/// the auth block by itself (`impresspress_core::blocks::auth::bootstrap`), so
-/// the steps name the page that says how the site's own code does it.
+/// live Worker has a variable of its name.
 fn refuse_first_admin_in_vars(
     tables: &[(String, &toml::Value)],
     cfg: &CloudflareConfig,
 ) -> Result<()> {
-    use impresspress_core::blocks::auth::config::{
-        BOOTSTRAP_ADMIN_EMAIL_KEY as EMAIL, BOOTSTRAP_ADMIN_PASSWORD_KEY as PASSWORD,
-        BOOTSTRAP_ADMIN_TOKEN_KEY as TOKEN,
-    };
+    use impresspress_core::config_vars::FIRST_ADMIN_KEYS;
+    let [email, password, token] = FIRST_ADMIN_KEYS;
     let mut found = Vec::new();
-    for var in [EMAIL, PASSWORD, TOKEN] {
+    for var in FIRST_ADMIN_KEYS {
         for (table, vars) in tables {
             if vars.get(var).is_some() {
                 found.push((var, table));
@@ -882,24 +874,31 @@ fn refuse_first_admin_in_vars(
     let line = |arguments: String| format!("\n     {}", worker.command(&arguments));
 
     let mut remove = "Take them out of the overrides.".to_string();
-    if has(PASSWORD) && !has(EMAIL) {
+    if has(password) && !has(email) {
         remove += &format!(
-            " If the site has no accounts yet and {EMAIL} is a secret of the Worker, delete \
+            " If the site has no accounts yet and {email} is a secret of the Worker, delete \
              that too, because such a site does not start with the email alone:{}",
-            line(format!("secret delete {EMAIL}"))
+            line(format!("secret delete {email}"))
         );
     }
     let mut set = String::new();
     let mut spent = String::new();
-    if has(EMAIL) || has(PASSWORD) {
-        set += &line(format!("secret put {EMAIL}"));
-        set += &line(format!("secret put {PASSWORD}"));
-        spent += &line(format!("secret delete {PASSWORD}"));
+    let token_alone = !has(email) && !has(password);
+    if !token_alone {
+        set += &line(format!("secret put {email}"));
+        set += &line(format!("secret put {password}"));
+        spent += &line(format!("secret delete {password}"));
     }
-    if has(TOKEN) {
-        set += &line(format!("secret put {TOKEN}"));
-        spent += &line(format!("secret delete {TOKEN}"));
+    if has(token) {
+        set += &line(format!("secret put {token}"));
+        spent += &line(format!("secret delete {token}"));
     }
+    // An email with a password goes before a token.
+    let enter = if token_alone {
+        " Then enter the token at /b/auth/bootstrap within 24 hours."
+    } else {
+        ""
+    };
     let found: Vec<String> = found
         .iter()
         .map(|(var, table)| format!("{var} (under {table})"))
@@ -912,10 +911,10 @@ fn refuse_first_admin_in_vars(
          2. Run `impresspress deploy --target cloudflare`. If the site has an administrator, \
          that was all.\n\
          3. If it has none, set as secrets:{set}\n\
-         4. Run `impresspress deploy --target cloudflare` again. It uses them only if the \
-         site's own code hands each of them on, which {FIRST_ADMIN_GUIDE} shows for the email \
-         and the password.\n\
-         5. When the administrator can sign in, delete what was only for that:{spent}",
+         4. Run `impresspress deploy --target cloudflare` again, which uses them.{enter}\n\
+         5. When the administrator can sign in, delete what was only for that. While it is set, \
+         each new instance of the Worker asks the database whether there is an administrator:\
+         {spent}",
         found.join(", "),
         in_the_account(&cfg.account_id)
     )

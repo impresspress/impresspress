@@ -253,7 +253,7 @@ fn check_jwt_secret(value: &str) -> Result<(), String> {
 /// and never the value.
 ///
 /// `auth::bootstrap::run` asks it as well: a value from the environment, a
-/// native process's own or what a Worker forwards, reaches it past the routes
+/// native process's own or a Worker's secret, reaches it past the routes
 /// that write a setting.
 pub fn check_bootstrap_admin_token(value: &str) -> Result<(), String> {
     if value.is_empty() || value.chars().count() >= BOOTSTRAP_ADMIN_TOKEN_MIN_LEN {

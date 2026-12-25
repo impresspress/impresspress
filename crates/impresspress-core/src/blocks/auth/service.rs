@@ -794,7 +794,7 @@ mod tests {
     }
 
     /// A bootstrap credential bound after the first deploy — on Cloudflare,
-    /// forwarded by a consumer's `request_config` — still bootstraps on the
+    /// handed on by the Worker as request config — still bootstraps on the
     /// next cold isolate, which is not a provisioning build.
     #[tokio::test]
     async fn a_bound_bootstrap_credential_bootstraps_on_a_request_path_build() {

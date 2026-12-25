@@ -19,6 +19,36 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Cloudflare: the secrets for the first administrator work on every site
+
+**What changes.** A Worker now uses these three of its secrets by itself while
+the site has no administrator. Until now it did so only if the site's own code
+handed them on.
+
+- `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL` and
+  `..._BOOTSTRAP_ADMIN_PASSWORD`: the next deploy creates the administrator with
+  that address and password.
+- `..._BOOTSTRAP_ADMIN_TOKEN`: whoever enters it at `/b/auth/bootstrap` within
+  24 hours becomes the administrator.
+
+A site that has an administrator does not change. The address can still be
+changed in the settings.
+
+**Who has to act.** Whoever has one of the three set on a Worker whose site has
+no administrator:
+- Do you want the administrator that they give? Then deploy.
+- If not, delete them before you deploy this version, with
+  `wrangler secret delete <name> --config target/impresspress-cloudflare/wrangler.toml`
+  in the project's folder.
+- Is only the address set, and does the site have no accounts at all? Then the
+  deploy stops and names what is missing. Set the password or the token too, or
+  delete the address.
+
+**What you may do.** Delete the password or the token once the administrator can
+sign in. While one is set, each new instance of the Worker asks the database
+whether there is an administrator. A site whose own code hands these secrets on
+can take that code out.
+
 ### The password for the first administrator is used once and not kept
 
 **What changes.** `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD` and
