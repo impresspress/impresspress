@@ -84,6 +84,8 @@ pub use database::make_database_service;
 pub use logger::{init_console_tracing, make_console_logger};
 #[cfg(target_arch = "wasm32")]
 pub use network::make_network_service;
+#[cfg(all(target_arch = "wasm32", any(test, feature = "test-support")))]
+pub use runtime::forget_wafer;
 #[cfg(target_arch = "wasm32")]
 pub use runtime::{
     current_wafer, dispatch_fetch, dispatch_request, is_initialized, replace_wafer, restore_wafer,

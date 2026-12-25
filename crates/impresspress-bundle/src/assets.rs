@@ -253,7 +253,7 @@ mod tests {
         // The stopped UI says what stopped the runtime — as text, never as
         // markup — and offers the retry beside the reset.
         assert!(
-            body.contains("said: stoppedText(failure.cause),"),
+            body.contains("said: stoppedText(failure)"),
             "the stopped UI does not show the cause"
         );
         assert!(

@@ -961,7 +961,7 @@ it, which is why the cause behind all four refs is gone.
   race, cross-referenced from both sides.** Manifest reads are always locked;
   content reads are locked when bounded (`files::handle_read`, capped at
   `MAX_FILE_BYTES`) and mapped to a retry-able 409 when unbounded
-  (`export::assemble` + `content_gone`). Do not "unify" them without pricing
+  (`export::assemble` + `source_gone`). Do not "unify" them without pricing
   the export.
 - **`activation::workspace_site` is the only `DevShared::workspace`
   acquisition inside the activation queue.** Its deadlock argument is written

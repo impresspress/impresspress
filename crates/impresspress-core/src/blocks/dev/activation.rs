@@ -66,9 +66,9 @@
 //! that was cut off, and finishes that.)
 //!
 //! What can never be put back is not owed. A file of the live site whose
-//! content is no longer stored is passed over ([`republish_site`]): the
-//! published folder keeps what it has at its path, and the generation that
-//! failed names it.
+//! content is damaged or no longer stored is passed over
+//! ([`republish_site`]): the published folder keeps what it has at its path,
+//! and the generation that failed names it.
 //!
 //! # Why it lives on `DevShared`
 //!
@@ -100,11 +100,11 @@ use wafer_run::{ErrorCode, OutputStream};
 #[cfg(feature = "block-dev")]
 use super::control::GenerationAnnouncement;
 use super::{
-    blobs,
+    blobs, content,
     control::DynamicBlockSpec,
     gc,
     generation::{self, GenerationManifest, GenerationSummary, SiteManifest},
-    publisher::{publish_site, republish_site},
+    publisher::{as_published, publish_site, republish_site},
     repo::{
         self,
         generations::{GenerationCause, GenerationRow, GenerationStatus, NewGeneration},
@@ -155,8 +155,8 @@ pub struct ProgressStep {
 /// the next publish or start tries again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivationError {
-    /// The manifest referenced content that is not stored. Reported as `422`:
-    /// the request was well-formed and refused on its content.
+    /// The manifest names content that is damaged or not stored. Reported as
+    /// `422`: the request was well-formed and refused on its content.
     Validation(Vec<String>),
     /// [`super::control::RuntimeControl`] refused to build or swap the
     /// runtime. `500`.
@@ -757,19 +757,17 @@ async fn activate(
     .map_err(storage_error)?;
     drop(composing);
 
-    // The blobs validation may take as present without probing. The active
-    // generation was validated when it activated, and the collector never
-    // deletes a blob a retained generation names, so everything its site
-    // names is still stored. Only the everyday edits take that shortcut. A
-    // rollback and a seed (like boot convergence, see `converge_on_boot`)
-    // are rare, so they deliberately trust nothing and probe every blob they
-    // name, the ones the active site shares included: defence in depth
-    // against a store that lost content behind the ledger's back, bought
-    // where it costs nothing that matters. In the browser a probe of a blob
-    // the storage read cache holds is answered from the worker's memory, not
+    // The files validation does not read. The active generation was
+    // validated when it activated, and an edit publishes none of the files
+    // the two have in common, so whatever has become of their content since
+    // does not go online with it. Only the everyday edits take that shortcut.
+    // A rollback and a seed (like boot convergence, see `converge_on_boot`)
+    // are rare and put a whole site in place, so they read all of it, the
+    // files the active site shares included. In the browser a blob the
+    // storage read cache holds is answered from the worker's memory, not from
     // OPFS; under the single-writer premise (see `impresspress-browser`'s
     // `storage_cache`) that is the same answer OPFS would give.
-    let present_site = match cause {
+    let live_site = match cause {
         GenerationCause::SiteWrite
         | GenerationCause::SiteDelete
         | GenerationCause::BlockCompile
@@ -785,7 +783,7 @@ async fn activate(
             previous: previous.as_ref(),
             state: &state,
         },
-        present_site,
+        live_site,
         maintenance,
     )
     .await
@@ -827,13 +825,13 @@ impl Staged<'_> {
 /// already exists: re-staging it would mint a second id for one desired state
 /// and break the append-only history's parent chain.
 ///
-/// `present_site` is a site manifest whose blobs are known to be stored;
-/// validation does not probe them again (see [`missing_content`]).
+/// `live_site` is a site manifest whose files validation does not read again
+/// (see [`lost_content`]).
 async fn activate_staged(
     ctx: &dyn Context,
     shared: &Arc<super::DevShared>,
     staged: Staged<'_>,
-    present_site: Option<&SiteManifest>,
+    live_site: Option<&SiteManifest>,
     maintenance: Maintenance,
 ) -> Result<ActivationOutcome, ActivationError> {
     let Staged { row, manifest, .. } = staged;
@@ -850,7 +848,7 @@ async fn activate_staged(
         // In a block of its own, because a rollback's run holds the
         // workspace's lock, and maintenance below takes it.
         let mut run = Run::new(ctx, shared, staged);
-        match run.go_live(present_site, &mut progress).await {
+        match run.go_live(live_site, &mut progress).await {
             Ok(committed) => committed,
             Err(error) => return Err(run.abandon(error).await),
         }
@@ -951,7 +949,7 @@ impl<'a> Run<'a> {
     /// from. That is what makes a `?` anywhere in here safe.
     async fn go_live(
         &mut self,
-        present_site: Option<&SiteManifest>,
+        live_site: Option<&SiteManifest>,
         progress: &mut Progress,
     ) -> Result<(String, Vec<String>), ActivationError> {
         let Staged {
@@ -963,17 +961,17 @@ impl<'a> Run<'a> {
         let previous_manifest = previous.map(|(_, manifest)| manifest);
 
         // --- Validate -----------------------------------------------------
-        // Every blob the manifest names except those `present_site` vouches
-        // for, and every artifact. The journal of a generation that has just
-        // been staged says so already (`repo::stage_activation`); that of one
-        // an earlier run staged says how far that run had got.
+        // Every file the manifest names except those of `live_site`, and
+        // every artifact. The journal of a generation that has just been
+        // staged says so already (`repo::stage_activation`); that of one an
+        // earlier run staged says how far that run had got.
         if self.staged.resumes() {
             self.journal(ActivationPhase::Validating).await?;
         }
         self.set_status(GenerationStatus::Validating).await?;
-        let missing = missing_content(self.ctx, manifest, present_site).await?;
-        if !missing.is_empty() {
-            return Err(ActivationError::Validation(missing));
+        let lost = lost_content(self.ctx, manifest, live_site).await?;
+        if !lost.is_empty() {
+            return Err(ActivationError::Validation(lost));
         }
         progress.record(
             ActivationPhase::Validating,
@@ -1013,22 +1011,32 @@ impl<'a> Run<'a> {
         })?;
         self.changed.site = true;
         let diff = generation::diff(previous_manifest, manifest);
-        let published = publish_site(
-            self.ctx,
-            previous_manifest.map(|manifest| &manifest.site),
-            &manifest.site,
-        )
-        .await
-        .map_err(|e| {
-            ActivationError::Storage(format!("publishing the site failed: {}", e.message))
-        })?;
+        let mut written = diff.added_paths.len() + diff.changed_paths.len();
+        // A file that was saved is what its author gave it afterwards, also
+        // where the site had it already: its published copy is looked at.
+        #[cfg(feature = "block-dev")]
+        let saved = self.shared.workspace.saved().clone();
+        #[cfg(not(feature = "block-dev"))]
+        let saved = BTreeSet::<String>::new();
+        let in_folder = match previous_manifest {
+            Some(GenerationManifest { site, .. }) => {
+                let right = as_published(self.ctx, site, &manifest.site, |file| {
+                    saved.contains(&file.path)
+                })
+                .await;
+                written += site.files.len() - right.files.len();
+                Some(right)
+            }
+            None => None,
+        };
+        let published = publish_site(self.ctx, in_folder.as_ref(), &manifest.site)
+            .await
+            .map_err(|e| {
+                ActivationError::Storage(format!("publishing the site failed: {}", e.message))
+            })?;
         progress.record(
             ActivationPhase::Publishing,
-            format!(
-                "{} written, {} removed",
-                diff.added_paths.len() + diff.changed_paths.len(),
-                diff.removed_paths.len()
-            ),
+            format!("{written} written, {} removed", diff.removed_paths.len()),
         );
 
         // --- Adopt a rollback's site into the workspace --------------------
@@ -1058,6 +1066,11 @@ impl<'a> Run<'a> {
         )
         .await
         .map_err(storage_error)?;
+        #[cfg(feature = "block-dev")]
+        self.shared
+            .workspace
+            .saved()
+            .retain(|path| !saved.contains(path));
         Ok((now, published))
     }
 
@@ -1257,8 +1270,8 @@ fn left_as_they_are(paths: Vec<String>) -> Option<String> {
         .collect();
     (!paths.is_empty()).then(|| {
         format!(
-            "these files of the previous site stay as they are, because their content is no \
-             longer stored: {}",
+            "these files of the previous site stay as they are, because their content is \
+             damaged or no longer stored: {}",
             paths.join(", ")
         )
     })
@@ -1504,48 +1517,36 @@ async fn load_previous(
         .map_err(storage_error)
 }
 
-/// Content the manifest names that the stores do not hold — empty when
-/// everything is there.
+/// What the manifest names and cannot be used, one sentence for each — empty
+/// when everything is there.
 ///
-/// Only presence is checked, never content: both stores are content-addressed,
-/// so the key a manifest names is the hash of the bytes filed under it, and
-/// re-reading and re-hashing every blob would make each keystroke cost a full
-/// pass over the site to learn something the key already states.
+/// A **file** of the site is read, and checked against its hash
+/// ([`blobs::get`]), before any of the site is published: the publish that
+/// follows would find out too, half-way through. Every path is named that has
+/// content which is damaged or gone. A file `live_site` has as well is not
+/// read: for an ordinary edit that is the active generation's site, so a save
+/// reads the one file it adds. A rollback, a seed and boot convergence pass
+/// `None` and read every file.
 ///
-/// Presence is asked as cheaply as each store allows, because this runs on
-/// every activation — every site-file save included:
-///
-/// * **Artifacts** are answered by the builds ledger
-///   ([`repo::builds::artifact_index`]) with no storage call at all. Every
-///   stored artifact a manifest can name has a row — staging inserts the row
-///   before it stores the bytes, a seed brings one for each of its artifacts
-///   with its generation, and the collector deletes the rows with the bytes —
-///   so the index is the store's table of contents. One ledger read replaces a
-///   probe per block, and a block's artifact is up to
-///   [`super::validation::MAX_ARTIFACT_BYTES`]. The
-///   one way the two can disagree is a collection that deleted an artifact
-///   and then failed to drop its rows. Until the next collection drops them
-///   (`gc`'s stale-row pass), this answers "stored" for that artifact: a
-///   manifest that changes the block set then fails at the rebuild, which
-///   reads every artifact it loads, but one that keeps the block set — a site
-///   write — commits naming it, as the generation before it already did.
-/// * **Blobs** have no ledger, so each is probed with [`blobs::exists`], which
-///   opens the object and declines its body rather than reading it — except
-///   a blob `present_site` names, which the caller vouches is stored. For an
-///   ordinary edit that is the active generation's site: it was validated
-///   when it activated, and the collector never deletes a blob a retained
-///   generation names, so a site write probes only the blob it adds (one
-///   storage open per save rather than one per site file). A rollback, a seed
-///   and boot convergence pass `None` and probe every blob.
+/// An **artifact** is answered by the builds ledger
+/// ([`repo::builds::artifact_index`]) with no storage call at all. Every
+/// stored artifact a manifest can name has a row — staging inserts the row
+/// before it stores the bytes, a seed brings one for each of its artifacts
+/// with its generation, and the collector deletes the rows with the bytes —
+/// so the index is the store's table of contents. The content is checked by
+/// the rebuild, which reads every artifact it loads
+/// ([`super::artifacts::get_direct`]) and fails before anything is swapped. A
+/// manifest that keeps the block set — a site write — loads none, and commits
+/// naming what the generation before it already did.
 ///
 /// The `Err` is a storage failure — the store could not answer — which is a
 /// different thing from the store answering that content is gone.
-async fn missing_content(
+async fn lost_content(
     ctx: &dyn Context,
     manifest: &GenerationManifest,
-    present_site: Option<&SiteManifest>,
+    live_site: Option<&SiteManifest>,
 ) -> Result<Vec<String>, ActivationError> {
-    let present: BTreeSet<&str> = present_site
+    let live: BTreeSet<&str> = live_site
         .map(|site| {
             site.files
                 .iter()
@@ -1553,13 +1554,20 @@ async fn missing_content(
                 .collect()
         })
         .unwrap_or_default();
-    let mut missing = Vec::new();
+    let mut lost = Vec::new();
     for sha in generation::site_blob_shas(manifest) {
-        if present.contains(sha) {
+        if live.contains(sha) {
             continue;
         }
-        if !blobs::exists(ctx, sha).await.map_err(storage_error)? {
-            missing.push(format!("no blob is stored for site content {sha}"));
+        let Err(e) = blobs::get(ctx, sha).await else {
+            continue;
+        };
+        for entry in manifest.site.files.iter().filter(|f| f.sha256 == sha) {
+            let path = format!("{}{}", workspace::SITE_PREFIX, entry.path);
+            match content::lost(&path, &e) {
+                Some(reason) => lost.push(reason),
+                None => return Err(storage_error(e)),
+            }
         }
     }
     if !manifest.blocks.is_empty() {
@@ -1568,14 +1576,14 @@ async fn missing_content(
             .map_err(storage_error)?;
         for spec in &manifest.blocks {
             if !stored.contains_key(&spec.artifact_sha256) {
-                missing.push(format!(
+                lost.push(format!(
                     "no artifact is stored for block {} ({})",
                     spec.name, spec.artifact_sha256
                 ));
             }
         }
     }
-    Ok(missing)
+    Ok(lost)
 }
 
 // ---------------------------------------------------------------------------
@@ -1618,13 +1626,10 @@ pub async fn converge_on_boot(
         {
             Journalled::Loaded(loaded) if state.activation_phase != ActivationPhase::Failed => {
                 let (row, manifest) = *loaded;
-                // No site is vouched for, by the same policy as a rollback
-                // or a seed (see `activate`): boot convergence is rare, so it
-                // deliberately probes every blob the generation names rather
-                // than trusting the active one's. The crash is not the
-                // reason; it does not invalidate the active generation's
-                // blobs. Inline: boot has no request to defer to (see
-                // `Maintenance`).
+                // Every file of the site is read first, as for a rollback or
+                // a seed (see `activate`): boot convergence is rare, and it
+                // may have a whole site to put in place. Inline: boot has no
+                // request to defer to (see `Maintenance`).
                 let converged = activate_staged(
                     ctx,
                     shared,
@@ -1678,6 +1683,39 @@ pub async fn converge_on_boot(
     Ok(active
         .map(|(_, manifest)| manifest.blocks)
         .unwrap_or_default())
+}
+
+/// The generations the journal names when a process starts. One that cannot be
+/// loaded is none.
+pub(super) struct AtBoot {
+    /// The one that is live. The published folder holds its site, up to what
+    /// an activation that was cut off has changed.
+    pub live: Option<(GenerationRow, GenerationManifest)>,
+    /// The one [`converge_on_boot`] brings live, unless it cannot.
+    pub in_flight: Option<(GenerationRow, GenerationManifest)>,
+}
+
+/// What [`converge_on_boot`] will find, for [`super::lost_list`], which runs
+/// before it.
+pub(super) async fn at_boot(ctx: &dyn Context) -> Result<AtBoot, WaferError> {
+    async fn load(
+        ctx: &dyn Context,
+        id: Option<String>,
+    ) -> Result<Option<(GenerationRow, GenerationManifest)>, WaferError> {
+        let Some(id) = id else { return Ok(None) };
+        Ok(match load_journalled(ctx, &id).await? {
+            Journalled::Loaded(loaded) => Some(*loaded),
+            Journalled::Dangling(_) => None,
+        })
+    }
+    let state = repo::runtime_state::read(ctx).await?;
+    let in_flight = state
+        .desired_generation_id
+        .filter(|_| state.activation_phase != ActivationPhase::Failed);
+    Ok(AtBoot {
+        live: load(ctx, state.active_generation_id).await?,
+        in_flight: load(ctx, in_flight).await?,
+    })
 }
 
 /// The message an abandoned row is closed with.

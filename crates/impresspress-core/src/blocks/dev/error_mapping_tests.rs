@@ -129,6 +129,7 @@ async fn refused_workspace_storage_is_403_on_every_file_route() {
     let mut misses = Vec::new();
 
     let get = || storage_denied(&ctx, ServiceOp::STORAGE_GET);
+    let get_blob = || storage_denied(&ctx, ServiceOp::STORAGE_GET_STREAMING);
     let put = || storage_denied(&ctx, ServiceOp::STORAGE_PUT);
     let read = || ("create", "/b/dev/api/files/read", json!({"path": INDEX}));
     let write_new = || {
@@ -157,8 +158,9 @@ async fn refused_workspace_storage_is_403_on_every_file_route() {
             "list (the manifest load)",
         ),
         (get(), read(), "read (the manifest load)"),
-        (get().after_passing(1), read(), "read (the blob read)"),
+        (get_blob(), read(), "read (the blob read)"),
         (get(), write_new(), "write (the manifest load)"),
+        (get_blob(), write_new(), "write (the look for the blob)"),
         (put(), write_new(), "write (the blob write)"),
         (
             put().after_passing(1),
@@ -204,6 +206,10 @@ async fn refused_workspace_storage_is_403_on_scaffold() {
         (
             storage_denied(&ctx, ServiceOp::STORAGE_GET),
             "scaffold (the manifest load)",
+        ),
+        (
+            storage_denied(&ctx, ServiceOp::STORAGE_GET_STREAMING),
+            "scaffold (the look for the blob)",
         ),
         (
             storage_denied(&ctx, ServiceOp::STORAGE_PUT),

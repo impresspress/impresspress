@@ -311,8 +311,8 @@ const STATUS_OK: &str = "OK";
 /// ended: the backend was stopped, and what it had sent may be a prefix.
 ///
 /// "Before it ended" is literal, so it also covers reads the caller ends on
-/// purpose: an existence probe that opens a read and drops it unread
-/// (`dev::blobs::exists`), and a `HEAD` on a download, whose body the
+/// purpose: one whose object is refused by its size, before its body is read
+/// (`dev::content::read`), and a `HEAD` on a download, whose body the
 /// transport never pulls. Whether such a read logs `OK` or `CANCELLED`
 /// depends on whether the backend had queued its terminal before the drop,
 /// i.e. on the object's size. The row is written after the consumer is gone;

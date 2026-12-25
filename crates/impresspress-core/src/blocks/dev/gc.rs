@@ -33,6 +33,13 @@
 //! be read back by any request the sandbox can serve, because every read
 //! addresses content through one of those two.
 //!
+//! And one blob goes although it is reachable: one longer than any file can
+//! be ([`paths::MAX_FILE_BYTES`]). It is not the content it is named by, no
+//! read ever answers it ([`super::content`]), and it may be as large as the
+//! memory of the program that stored it. A few of those would take the whole
+//! 64 MiB, and every write would be refused for lack of room, the ones that
+//! would put the files right among them.
+//!
 //! # The ordering invariant
 //!
 //! **List first, then read the roots.** The candidate set is fixed by the
@@ -101,7 +108,7 @@ use wafer_run::{context::Context, ErrorCode, WaferError};
 
 #[cfg(feature = "block-dev")]
 use super::contracts::StorageUsage;
-use super::{artifacts, blobs, generation, repo, retention, workspace, DevShared};
+use super::{artifacts, blobs, generation, paths, repo, retention, workspace, DevShared};
 
 /// How many objects one storage listing asks for.
 ///
@@ -200,6 +207,28 @@ pub async fn collect_interleaved(
     interleave.after_listing().await;
 
     // 2. The roots, all read after the listings.
+    let (live_blobs, live_artifacts) = named_by_generations(ctx).await?;
+
+    // 3. The deletes. The artifact half needs no workspace lock — nothing in
+    //    `workspace.json` describes an artifact — so it is released first.
+    let mut report = GcReport::default();
+    collect_blobs(ctx, blob_objects, live_blobs, &mut report).await?;
+    drop(serialized);
+    let stale = stale_build_rows(settled, &artifact_objects);
+    collect_artifacts(ctx, artifact_objects, &live_artifacts, &mut report).await?;
+    for id in stale {
+        repo::builds::delete(ctx, &id).await?;
+        report.build_rows_dropped += 1;
+    }
+    Ok(report)
+}
+
+/// The content that the retained generations name, by its hashes: the blobs of
+/// their sites and the artifacts of their blocks. The sources of a block are in
+/// no generation, only in the workspace.
+pub(super) async fn named_by_generations(
+    ctx: &dyn Context,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), WaferError> {
     let retained = retention::retained(ctx).await?;
     let mut live_blobs = BTreeSet::new();
     let mut live_artifacts = BTreeSet::new();
@@ -245,19 +274,7 @@ pub async fn collect_interleaved(
     for build in repo::builds::list_in_flight(ctx).await? {
         live_artifacts.insert(build.artifact_sha256);
     }
-
-    // 3. The deletes. The artifact half needs no workspace lock — nothing in
-    //    `workspace.json` describes an artifact — so it is released first.
-    let mut report = GcReport::default();
-    collect_blobs(ctx, blob_objects, live_blobs, &mut report).await?;
-    drop(serialized);
-    let stale = stale_build_rows(settled, &artifact_objects);
-    collect_artifacts(ctx, artifact_objects, &live_artifacts, &mut report).await?;
-    for id in stale {
-        repo::builds::delete(ctx, &id).await?;
-        report.build_rows_dropped += 1;
-    }
-    Ok(report)
+    Ok((live_blobs, live_artifacts))
 }
 
 /// What the two stores, the workspace and the ledger hold.
@@ -308,8 +325,8 @@ pub async fn storage_usage(
     })
 }
 
-/// Delete the unreachable blobs, then set the workspace's blob counters to
-/// what the store holds.
+/// Delete the unreachable blobs and the ones that are no file's content, then
+/// set the workspace's blob counters to what the store holds.
 ///
 /// The caller holds `DevShared::workspace_manifest`, and took it before it listed
 /// `candidates`. That is what makes both halves of this sound. The workspace
@@ -339,7 +356,8 @@ async fn collect_blobs(
     let mut failure = None;
     for object in candidates {
         let size = size_of(&object);
-        if failure.is_none() && !live.contains(&object.key) {
+        let keep = live.contains(&object.key) && size <= paths::MAX_FILE_BYTES as u64;
+        if failure.is_none() && !keep {
             match blobs::delete(ctx, &object.key).await {
                 Ok(()) => {
                     report.blobs_deleted += 1;
@@ -443,9 +461,13 @@ async fn collect_artifacts(
 /// is the one failure mode a collector must not have.
 ///
 /// A folder nothing has written yet is an empty listing. The backends
-/// genuinely disagree about it (see [`blobs::exists`]) and an empty store has
-/// nothing to collect either way.
-async fn list_all(ctx: &dyn Context, folder: &str) -> Result<Vec<ObjectInfo>, WaferError> {
+/// genuinely disagree about it: `wafer-block-local-storage` answers one, the
+/// OPFS backend in `impresspress-browser` rejects with `NotFoundError`. An
+/// empty store has nothing to collect either way.
+pub(super) async fn list_all(
+    ctx: &dyn Context,
+    folder: &str,
+) -> Result<Vec<ObjectInfo>, WaferError> {
     let mut objects = Vec::new();
     let mut cursor = Some(String::new());
     let mut offset = 0i64;
