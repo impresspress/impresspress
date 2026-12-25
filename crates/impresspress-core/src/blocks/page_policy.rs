@@ -24,7 +24,8 @@ pub const BLOCK_NAME: &str = "impresspress/page-policy";
 /// The access level of the row counts for nothing here.
 ///
 /// The directives are merged as `WAFER_RUN_SHARED__CSP_DIRECTIVES` is, under
-/// the same limits (`wafer_block_security_headers::merge_csp`).
+/// the same limits (`wafer_block_security_headers::merge_csp`). They are
+/// `script-src` and `frame-src`, the ones [`with_directives`] knows.
 pub type PagePolicy = EndpointRoute<&'static str>;
 
 const CSP_HEADER: &str = "Content-Security-Policy";
@@ -40,6 +41,46 @@ pub fn without_page_policy(msg: &Message, answer: ResponseBuilder) -> ResponseBu
         "" => answer,
         site => answer.set_header(CSP_HEADER, site),
     }
+}
+
+/// `site` with the sources of `directives` added wherever a browser looks for
+/// them, and nothing `site` allows taken away:
+///
+/// - script files are governed by `script-src-elem` alone when `site` has it,
+///   so it gets the sources of `script-src` too. It is not added: its
+///   presence would end what `script-src` allows script files.
+/// - a directive `site` lacks starts with the sources of the one that governed
+///   in its place, which a browser no longer reads for it.
+fn with_directives(site: &str, directives: &str) -> String {
+    let in_site = |name: &str| {
+        parse(site)
+            .find(|(present, _)| *present == name)
+            .map(|(_, sources)| sources)
+    };
+    let mut added = Vec::new();
+    for (name, sources) in parse(directives) {
+        let stand_ins: &[&str] = match name {
+            "frame-src" => &["child-src", "default-src"],
+            _ => &["default-src"],
+        };
+        let before = match in_site(name) {
+            Some(_) => "",
+            None => stand_ins.iter().copied().find_map(in_site).unwrap_or(""),
+        };
+        added.push(format!("{name} {before} {sources}"));
+        if name == "script-src" && in_site("script-src-elem").is_some() {
+            added.push(format!("script-src-elem {sources}"));
+        }
+    }
+    wafer_block_security_headers::merge_csp(site, &added.join("; ")).policy
+}
+
+/// The directives of a policy, each with its sources.
+fn parse(policy: &str) -> impl Iterator<Item = (&str, &str)> {
+    policy.split(';').filter_map(|directive| {
+        let directive = directive.trim();
+        (!directive.is_empty()).then(|| directive.split_once(' ').unwrap_or((directive, "")))
+    })
 }
 
 /// The pages of `policies` that have no policy of their own under a flow whose
@@ -88,8 +129,7 @@ impl Block for PagePolicyBlock {
         // Without a policy on the message there is nothing to add to.
         if !site.is_empty() {
             if let Some(directives) = dispatch(&mut msg, &self.policies) {
-                let merged = wafer_block_security_headers::merge_csp(&site, directives);
-                msg.set_meta(META_CSP, merged.policy);
+                msg.set_meta(META_CSP, with_directives(&site, directives));
                 msg.set_meta(META_SITE_POLICY, site);
             }
         }
@@ -120,6 +160,38 @@ mod tests {
                 policy.template,
                 merged.refused
             );
+            for (name, _) in parse(policy.handler) {
+                assert!(matches!(name, "script-src" | "frame-src"), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_sources_are_added_where_a_browser_looks_for_them() {
+        const PAGE: &str = "script-src https://c.test; frame-src https://c.test";
+        for (site, page) in [
+            (
+                "frame-src https://f.test; script-src 'self'",
+                "frame-src https://f.test https://c.test; script-src 'self' https://c.test",
+            ),
+            (
+                "frame-src 'none'; script-src 'self'; script-src-elem https://s.test",
+                "frame-src https://c.test; script-src 'self' https://c.test; \
+                 script-src-elem https://s.test https://c.test",
+            ),
+            (
+                "child-src https://f.test; default-src 'self'; script-src 'self'",
+                "child-src https://f.test; default-src 'self'; \
+                 frame-src https://f.test https://c.test; script-src 'self' https://c.test",
+            ),
+            (
+                "default-src 'self' https://d.test",
+                "default-src 'self' https://d.test; \
+                 frame-src 'self' https://d.test https://c.test; \
+                 script-src 'self' https://d.test https://c.test",
+            ),
+        ] {
+            assert_eq!(with_directives(site, PAGE), page, "{site}");
         }
     }
 

@@ -234,6 +234,44 @@ async fn the_ticket_form_alone_may_load_its_challenge() {
     site.wafer.shutdown().await;
 }
 
+/// The site's own directives that a browser reads before, or instead of, the
+/// ones the page names.
+#[tokio::test]
+async fn the_challenge_is_allowed_beside_what_the_site_allows() {
+    let elem = "script-src-elem 'self' 'unsafe-inline' https://cdn.test";
+    for (own, name, sources) in [
+        (
+            elem,
+            "script-src-elem",
+            &["'self'", "'unsafe-inline'", "https://cdn.test", CHALLENGE][..],
+        ),
+        (elem, "frame-src", &["'self'", CHALLENGE]),
+        (
+            "child-src https://video.test",
+            "frame-src",
+            &["https://video.test", CHALLENGE],
+        ),
+        (
+            "default-src https://widgets.test",
+            "frame-src",
+            &["'self'", "https://widgets.test", CHALLENGE],
+        ),
+        (
+            "default-src https://widgets.test",
+            "script-src",
+            &["'self'", "'unsafe-inline'", CHALLENGE],
+        ),
+    ] {
+        let folder = tempfile::tempdir().expect("tempdir");
+        let site = Site::start(folder.path(), &[(CSP_DIRECTIVES_KEY, own)]).await;
+        site.open_the_form().await;
+        let (policy, page) = site.policy(Method::GET, FORM).await;
+        assert!(page.contains("cf-turnstile"), "{page}");
+        assert_eq!(directives(&policy)[name], sources, "{own}: {policy}");
+        site.wafer.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn a_site_that_allows_the_challenge_everywhere_names_it_once() {
     let folder = tempfile::tempdir().expect("tempdir");
