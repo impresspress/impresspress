@@ -120,7 +120,8 @@ const IMPRESSPRESS_CSP: &str = concat!(
 #[wasm_bindgen]
 pub async fn initialize(options: JsValue) -> Result<(), JsValue> {
     // Before anything that can log, and before the re-entry check: the
-    // console tracing subscriber and the queued deferral mode. See
+    // console tracing subscriber, the queued deferral mode, and that the
+    // database is in memory. See
     // `impresspress_browser::boot::prepare_worker`.
     impresspress_browser::boot::prepare_worker();
 

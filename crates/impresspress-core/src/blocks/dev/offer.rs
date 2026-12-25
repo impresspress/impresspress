@@ -242,6 +242,13 @@ impl Offer {
         matches!(self, Self::Everything)
     }
 
+    /// Whether the site is shown with a bar at the end of its pages, and its
+    /// answers carry the policy of a site of pages ([`super::site_frame`]).
+    #[cfg(feature = "block-dev")]
+    pub const fn frames_site(self) -> bool {
+        matches!(self, Self::Pages)
+    }
+
     /// Whether `route` answers. One that does not is neither declared nor
     /// told apart from an address that was never served.
     ///
@@ -255,6 +262,7 @@ impl Offer {
             | Route::ApiBlockCreate
             | Route::ApiBlockRemove
             | Route::ApiGuest => self.compiles(),
+            Route::BarScript => self.frames_site(),
             Route::Page
             | Route::Enter
             | Route::PageScript

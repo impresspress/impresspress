@@ -4668,6 +4668,11 @@ mod tests {
     /// them.
     const COLOUR_LITERALS: &[(&str, usize, &str)] = &[
         (
+            "blocks/dev/assets/bar.js",
+            4,
+            "the draft bar's own look, inside its shadow root on a site's pages",
+        ),
+        (
             "blocks/email.rs",
             6,
             "an email's inline styles: mail clients take no stylesheet",

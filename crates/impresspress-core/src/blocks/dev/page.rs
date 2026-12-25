@@ -374,8 +374,19 @@ pub fn handle_compiler_adapter(msg: &Message) -> OutputStream {
     )
 }
 
-/// The three page assets are the block's only responses that are not
-/// `no-store`.
+/// Serve [`super::site_frame::BAR_SCRIPT_PATH`]: the bar at the end of a
+/// site's pages, to anybody who looks at one.
+pub fn handle_bar_script(msg: &Message) -> OutputStream {
+    asset(
+        msg,
+        assets::bar_js().as_bytes(),
+        "application/javascript; charset=utf-8",
+        assets::bar_js_hash(),
+    )
+}
+
+/// The three page assets and the bar's script are the block's only responses
+/// that are not `no-store`.
 ///
 /// `no-cache` still means "revalidate before every use", so a rebuilt bundle
 /// is never served from a stale cache — these URLs carry no content hash, so
