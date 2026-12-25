@@ -81,7 +81,7 @@ pub fn config_vars() -> Vec<ConfigVar> {
         number(
             IDENTITY_WINDOW,
             "Reporter window (seconds)",
-            "The period the per-reporter limit counts over",
+            "The period the per-reporter limit counts over. On Cloudflare and in the browser it is a day at most",
             "3600",
         ),
         number(
@@ -93,7 +93,7 @@ pub fn config_vars() -> Vec<ConfigVar> {
         number(
             GLOBAL_WINDOW,
             "Site window (seconds)",
-            "The period the site-wide limit counts over",
+            "The period the site-wide limit counts over. On Cloudflare and in the browser it is a day at most",
             "3600",
         ),
         number(

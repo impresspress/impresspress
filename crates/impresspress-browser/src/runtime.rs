@@ -447,6 +447,22 @@ mod tests {
         );
     }
 
+    /// The scheme is the one of the URL that was fetched.
+    #[wasm_bindgen_test]
+    async fn the_message_has_the_scheme_of_the_url() {
+        for scheme in ["https", "http"] {
+            let url = format!("{scheme}://localhost/openapi.json");
+            let request = web_sys::Request::new_with_str(&url).expect("build request");
+            let (msg, _) = convert::request_to_message(&request)
+                .await
+                .expect("a message");
+            assert_eq!(
+                msg.get_meta(impresspress_core::site_address::META_REQ_SCHEME),
+                scheme
+            );
+        }
+    }
+
     // ─── dispatch_request: the request's flush, then the work after it ─────
 
     /// A request through the real `site-main` pipeline

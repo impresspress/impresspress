@@ -142,7 +142,6 @@ fn valid_submission(type_id: &str) -> Value {
             abuse::now_secs(),
         ),
         "turnstile_token": "single-use-test-token",
-        "website": "",
     })
 }
 
@@ -268,8 +267,8 @@ async fn origin_body_limit_and_turnstile_hostname_fail_closed_without_writes() {
 
 /// Behind a proxy that puts a name of its own in `Host`, a browser on plain
 /// http says only which page the form is on. The page at the site's address is
-/// the form's own, and only its post gets as far as the challenge. While the
-/// address cannot be read, no post does.
+/// the form's own, and only its post gets as far as the challenge, which was
+/// solved at that address. While the address cannot be read, no post does.
 #[tokio::test]
 async fn behind_a_proxy_the_form_at_the_sites_address_is_the_sites_own() {
     const ADDRESS_KEY: &str = "WAFER_RUN_SHARED__FRONTEND_URL";
@@ -295,7 +294,12 @@ async fn behind_a_proxy_the_form_at_the_sites_address_is_the_sites_own() {
 
     let (msg, body) = post_from("http://nas.lan");
     let answer = call(&block, &ctx, msg, body).await;
-    assert_ne!(answer.status, 403);
+    assert_eq!(
+        answer.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
     assert_eq!(requests.lock().unwrap().len(), 1);
 
     let unreadable = WaferError::new(ErrorCode::Unavailable, "no settings now");
@@ -304,4 +308,180 @@ async fn behind_a_proxy_the_form_at_the_sites_address_is_the_sites_own() {
     let answer = call(&block, &ctx, msg, body).await;
     assert_eq!(answer.status, 503);
     assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+/// A challenge is solved on a page of this site: at the site's address, or
+/// under the name the request asks for.
+#[tokio::test]
+async fn a_challenge_is_solved_at_the_sites_address_or_under_the_requests_name() {
+    for (solved_at, status) in [
+        ("example.test", 201),
+        ("www.example.test", 201),
+        ("elsewhere.example", 400),
+    ] {
+        let (mut ctx, kind, _) = ready_context(solved_at, "Incorrect information").await;
+        ctx.set_config("WAFER_RUN_SHARED__FRONTEND_URL", "https://example.test");
+        let (mut msg, body) = public_post(&valid_submission(&kind.id));
+        msg.set_meta("http.header.host", "www.example.test");
+        let answer = call(&TicketsBlock::new(), &ctx, msg, body).await;
+        assert_eq!(answer.status, status, "{solved_at}");
+        assert_eq!(
+            db::count(&ctx, repo::TICKETS, &[]).await.unwrap(),
+            i64::from(status == 201),
+            "{solved_at}"
+        );
+    }
+}
+
+/// The value of the field `name` in the form on `page`.
+fn value_in(page: &str, name: &str) -> String {
+    let field = format!(r#"name="{name}" value=""#);
+    let (_, rest) = page.split_once(&field).expect("the field");
+    rest.split('"').next().unwrap().to_string()
+}
+
+/// Opens the form in a browser at `http://nas.lan` and posts it with
+/// `more` fields.
+///
+/// On plain http the browser sends no `Sec-Fetch-Site`. It names the page's
+/// origin, or `null` when the page's own policy forbids it to.
+async fn send_plain_form(ctx: &TestContext, type_id: &str, more: &[(&str, &str)]) -> HttpResponse {
+    let block = TicketsBlock::new();
+    let mut msg = anon_msg("retrieve", "/b/tickets/submit");
+    msg.set_meta("http.header.host", "nas.lan");
+    let page = call(&block, ctx, msg, Vec::new()).await;
+    let policy = page.headers.get("referrer-policy").map(String::as_str);
+    let origin = match policy {
+        Some("no-referrer") => "null",
+        _ => "http://nas.lan",
+    };
+    let page = String::from_utf8(page.body).unwrap();
+
+    let form_token = value_in(&page, "form_token");
+    let mut fields = vec![
+        ("form_token", form_token.as_str()),
+        ("type_id", type_id),
+        ("subject", "Opening hours appear to be incorrect"),
+        (
+            "description",
+            "The page says 8am but the venue's own says 9am.",
+        ),
+        ("cf-turnstile-response", "single-use-test-token"),
+    ];
+    fields.extend(more);
+    let body: String = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(fields)
+        .finish();
+    let mut msg = anon_msg("create", "/b/tickets/api/submissions");
+    msg.set_meta(
+        "http.header.content-type",
+        "application/x-www-form-urlencoded",
+    );
+    msg.set_meta("http.header.accept", "text/html");
+    msg.set_meta("http.header.host", "nas.lan");
+    msg.set_meta("http.header.origin", origin);
+    msg.set_meta("req.client.ip", "203.0.113.42");
+    call(&block, ctx, msg, body.into_bytes()).await
+}
+
+#[tokio::test]
+async fn the_plain_form_is_taken_on_plain_http() {
+    let (ctx, kind, _) = ready_context("nas.lan", "Incorrect information").await;
+    let answer = send_plain_form(&ctx, &kind.id, &[]).await;
+    assert_eq!(
+        answer.status,
+        303,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    let thanks = &answer.headers["location"];
+    assert!(
+        thanks.starts_with("/b/tickets/submitted?reference=TKT-"),
+        "{thanks}"
+    );
+    assert_eq!(db::count(&ctx, repo::TICKETS, &[]).await.unwrap(), 1);
+}
+
+/// The address of the page that thanks holds the report's reference, and that
+/// page has no form.
+#[tokio::test]
+async fn the_page_that_thanks_does_not_pass_its_address_on() {
+    let ctx = TestContext::with_tickets().await;
+    let msg = anon_msg("retrieve", "/b/tickets/submitted");
+    let page = call(&TicketsBlock::new(), &ctx, msg, Vec::new()).await;
+    assert_eq!(page.status, 200);
+    assert_eq!(page.headers["referrer-policy"], "no-referrer");
+}
+
+/// Only a program fills in the field of the plain form that nobody sees. It is
+/// thanked like a person, and nothing is stored. A password manager fills in a
+/// field called `website`, and that report is stored.
+#[tokio::test]
+async fn only_the_hidden_field_of_the_plain_form_is_a_trap() {
+    let (ctx, kind, _) = ready_context("nas.lan", "Incorrect information").await;
+    let mut msg = anon_msg("retrieve", "/b/tickets/submit");
+    msg.set_meta("http.header.host", "nas.lan");
+    let page = call(&TicketsBlock::new(), &ctx, msg, Vec::new()).await;
+    let page = String::from_utf8(page.body).unwrap();
+    assert!(page.contains(r#"name="leave_empty""#), "{page}");
+    assert!(!page.contains(r#"name="website""#), "{page}");
+
+    for (field, stored) in [("leave_empty", 0), ("website", 1)] {
+        let answer = send_plain_form(&ctx, &kind.id, &[(field, "https://example.test")]).await;
+        assert_eq!(answer.status, 303, "{field}");
+        assert_eq!(
+            db::count(&ctx, repo::TICKETS, &[]).await.unwrap(),
+            stored,
+            "{field}"
+        );
+    }
+}
+
+/// In JSON no field is hidden, so what was sent there is taken.
+#[tokio::test]
+async fn a_json_report_with_a_field_too_many_is_stored() {
+    let (ctx, kind, _) = ready_context("example.test", "Incorrect information").await;
+    let block = TicketsBlock::new();
+    for (stored, field) in ["website", "leave_empty"].into_iter().enumerate() {
+        let mut report = valid_submission(&kind.id);
+        report["subject"] = json!(format!("A report with {field}"));
+        report[field] = json!("https://example.test");
+        let (msg, body) = public_post(&report);
+        assert_eq!(call(&block, &ctx, msg, body).await.status, 201, "{field}");
+        assert_eq!(
+            db::count(&ctx, repo::TICKETS, &[]).await.unwrap(),
+            stored as i64 + 1,
+            "{field}"
+        );
+    }
+}
+
+/// One reporter sends so many reports, and all of them together so many.
+#[tokio::test]
+async fn reports_are_limited_per_reporter_and_per_site() {
+    let (mut ctx, kind, _) = ready_context("example.test", "Incorrect information").await;
+    ctx.set_config(config::IDENTITY_MAX, "1");
+    ctx.set_config(config::GLOBAL_MAX, "2");
+    let block = TicketsBlock::new();
+    for (n, (from, status)) in [
+        ("203.0.113.1", 201),
+        ("203.0.113.1", 429),
+        ("203.0.113.2", 201),
+        ("203.0.113.3", 429),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut report = valid_submission(&kind.id);
+        report["subject"] = json!(format!("Report number {n}"));
+        let (mut msg, body) = public_post(&report);
+        msg.set_meta("req.client.ip", from);
+        let answer = call(&block, &ctx, msg, body).await;
+        assert_eq!(answer.status, status, "report {n} from {from}");
+        if status == 429 {
+            let wait: u64 = answer.headers["retry-after"].parse().unwrap();
+            assert!((1..=3_600).contains(&wait), "report {n}: {wait}");
+        }
+    }
+    assert_eq!(db::count(&ctx, repo::TICKETS, &[]).await.unwrap(), 2);
 }

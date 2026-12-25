@@ -7,9 +7,9 @@ use maud::{html, Markup};
 use wafer_block::http_codec::collect_http_response;
 use wafer_run::{context::Context, Message, OutputStream};
 
-use super::service::{Field, MessageRequest, Refusal, HIDDEN_FIELD};
+use super::service::{Field, MessageRequest, Refusal};
 use crate::{
-    blocks::crud,
+    blocks::{crud, form_trap},
     http::ResponseBuilder,
     ui::{
         components::{Action, ActionTarget},
@@ -121,10 +121,7 @@ fn form_markup(typed: &MessageRequest, say: &[&str], wrong: &[Field]) -> Markup 
                 @if !say.is_empty() {
                     div #contact-status .alert .alert--error role="status" { (say.join(" ")) }
                 }
-                div .honeypot aria-hidden="true" {
-                    label for="contact-leave-empty" { "Leave this field empty" }
-                    input #contact-leave-empty type="text" name=(HIDDEN_FIELD) tabindex="-1" autocomplete="off";
-                }
+                (form_trap::hidden_field())
                 div .form-group {
                     label .form-label for="contact-name" { "Your name" }
                     input #contact-name .form-input .error[is_wrong(Field::Name)]
