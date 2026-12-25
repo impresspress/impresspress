@@ -31,7 +31,8 @@ kept, as before.
 
 The address and the password come from one place. While the site has no
 administrator, an environment that has both is used, also over an address that
-is stored; one that has only the password leaves a stored pair in use.
+is stored; one that has only the password leaves a stored pair in use. On
+Cloudflare a stored address goes before the one in the Worker's secrets.
 
 A browser workspace prints the login it came with only while that login works.
 
@@ -40,8 +41,13 @@ settings API and the import of a site's data refuse both names with a sentence
 that says where to set them. The address,
 `..._BOOTSTRAP_ADMIN_EMAIL`, is a setting as before.
 
-**Who has to act.** Nobody whose site has its administrator. Whoever stored one
-of the two through the settings API sets it in the environment instead.
+**Who has to act.**
+- Whoever stored one of the two through the settings API: set it in the
+  environment instead.
+- Whoever started a site with an earlier build and one of the two in its
+  environment, and still uses that password: change it. Its text can still be in
+  the database file and in backups. With SQLite, `VACUUM;` followed by
+  `PRAGMA wal_checkpoint(TRUNCATE);` removes what is left in the file.
 
 **What you may do.** Take the line out of `.env`, or delete the Worker secret,
 once you have signed in. It may also stay: it does nothing while there is an
