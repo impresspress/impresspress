@@ -80,8 +80,8 @@ const STALE_SWEEP_BATCH: usize = 10;
 pub(super) const STALE_SWEEP_PAGE: u32 = 100;
 
 /// Delete the given user's first uploads that never completed: the
-/// `pending`-status object rows older than
-/// [`repo::objects::PENDING_RESERVATION_TTL_SECONDS`] that hold no object
+/// stale `pending`-status object rows
+/// ([`repo::objects::StoredRow::is_stale`]) that hold no object
 /// ([`repo::objects::StoredRow::is_unfinished_first_upload`]), and the blobs
 /// they name. A row is claimed `pending` before the actual storage upload, and
 /// counts against its uploader's caps from then on
@@ -108,7 +108,7 @@ pub(super) const STALE_SWEEP_PAGE: u32 = 100;
 ///
 /// Either kind of row also holds the key until it is stale. `reserve_upload`
 /// cannot tell it from an upload still in flight, so an upload of that key is
-/// refused until the row passes the TTL — for the row's own uploader with
+/// refused until the row is stale — for the row's own uploader with
 /// `ReserveError::HeldByOwnEarlierUpload`, which names when the reservation
 /// began, rather than as someone else's upload.
 ///
@@ -118,19 +118,11 @@ pub(super) const STALE_SWEEP_PAGE: u32 = 100;
 /// ([`repo::objects::StoredRow::blobs`]), so an upload that took the key
 /// over meanwhile keeps its own. A blob whose delete fails is logged and left.
 pub async fn sweep_stale_pending(ctx: &dyn Context, user_id: &str) {
-    let cutoff = repo::objects::pending_reservation_cutoff();
     let mut abandoned = Vec::new();
     let mut read = 0;
     // Listed before anything is deleted, so the offset stays right.
     while abandoned.len() < STALE_SWEEP_BATCH {
-        let page = match repo::objects::list_stale_pending(
-            ctx,
-            user_id,
-            &cutoff,
-            STALE_SWEEP_PAGE,
-            read,
-        )
-        .await
+        let page = match repo::objects::list_maybe_stale(ctx, user_id, STALE_SWEEP_PAGE, read).await
         {
             Ok(page) => page,
             Err(e) => {
@@ -142,7 +134,7 @@ pub async fn sweep_stale_pending(ctx: &dyn Context, user_id: &str) {
         read += i64::from(STALE_SWEEP_PAGE);
         abandoned.extend(
             page.into_iter()
-                .filter(repo::objects::StoredRow::is_unfinished_first_upload),
+                .filter(|row| row.is_stale() && row.is_unfinished_first_upload()),
         );
         if last {
             break;
