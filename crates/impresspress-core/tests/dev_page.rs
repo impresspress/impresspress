@@ -56,6 +56,12 @@ async fn dev_page_is_admin_only_cross_origin_isolated_and_uncached() {
         impresspress_core::blocks::auth::config::BOOTSTRAP_ADMIN_PASSWORD_KEY,
         "guide-seeded-password",
     );
+    ctx.seed_account(
+        "guide-owner@example.com",
+        "guide-seeded-password",
+        InitialRole::Admin,
+    )
+    .await;
     let member = signed_in_as(&ctx, InitialRole::User).await;
     let operator = signed_in_as(&ctx, InitialRole::Admin).await;
 
@@ -143,6 +149,49 @@ async fn dev_page_is_admin_only_cross_origin_isolated_and_uncached() {
         "the guide shows the configured password: {html}"
     );
     assert!(!html.contains("admin123"), "{html}");
+}
+
+/// The guide prints the password the instance came with while it opens the
+/// account, and no longer once the administrator has one of their own.
+#[tokio::test]
+async fn the_guide_prints_no_password_that_does_not_open_the_account() {
+    use impresspress_core::blocks::auth::{
+        config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
+        repo::{local_credentials, users},
+    };
+
+    let mut ctx = dev_with_accounts(FakeControl::new()).await;
+    ctx.set_config(BOOTSTRAP_ADMIN_EMAIL_KEY, "guide-owner@example.com");
+    ctx.set_config(BOOTSTRAP_ADMIN_PASSWORD_KEY, "guide-seeded-password");
+    ctx.seed_account(
+        "guide-owner@example.com",
+        "guide-seeded-password",
+        InitialRole::Admin,
+    )
+    .await;
+    let operator = signed_in_as(&ctx, InitialRole::Admin).await;
+    let guide = || async {
+        let request = navigation(operator.cookie(anon_msg("retrieve", "/b/dev")));
+        output_html(ctx.request(request).await).await
+    };
+    for _ in 0..2 {
+        assert!(guide().await.contains("guide-seeded-password"));
+    }
+
+    let fixture = ctx.fixture();
+    let own = wafer_core::clients::crypto::hash(&fixture, "a-password-the-owner-chose")
+        .await
+        .expect("hash the new password");
+    let owner = users::find_by_email(&fixture, "guide-owner@example.com")
+        .await
+        .expect("read the account")
+        .expect("the account");
+    local_credentials::update_password(&fixture, &owner.id, &own)
+        .await
+        .expect("change the password");
+    let html = guide().await;
+    assert!(!html.contains("guide-seeded-password"), "{html}");
+    assert!(html.contains("with your own password"), "{html}");
 }
 
 /// COOP/COEP are deployment-wide now (amendment 14: the browser runtime sets

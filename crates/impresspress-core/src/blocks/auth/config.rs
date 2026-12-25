@@ -45,11 +45,14 @@ pub const SESSION_LIFETIME_DAYS_KEY: &str = "WAFER_RUN_SHARED__AUTH__SESSION_LIF
 pub const BOOTSTRAP_ADMIN_EMAIL_KEY: &str = "WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL";
 
 /// `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD` — password for the
-/// bootstrap admin. Paired with the email key.
+/// bootstrap admin. Paired with the email key. Never stored
+/// ([`crate::config_vars::is_first_admin_secret`]).
 pub const BOOTSTRAP_ADMIN_PASSWORD_KEY: &str = "WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD";
 
 /// `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN` — one-time token used when
-/// no email/password is provided. Hashed and stored in `bootstrap_tokens`;
+/// no email/password is provided. Never stored itself
+/// ([`crate::config_vars::is_first_admin_secret`]); its hash is, in
+/// `bootstrap_tokens`;
 /// the holder redeems it at `/b/auth/bootstrap` to create the first admin,
 /// and it is no credential anywhere else.
 pub const BOOTSTRAP_ADMIN_TOKEN_KEY: &str = "WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_TOKEN";
@@ -153,8 +156,9 @@ pub fn auth_config_vars() -> Vec<ConfigVar> {
         .optional(),
         ConfigVar::new(
             BOOTSTRAP_ADMIN_PASSWORD_KEY,
-            "Password of the first admin, used together with the bootstrap email while the site \
-             has no administrator.",
+            "Password of the first admin, used together with the bootstrap email. Set it in the \
+             environment of a start while the site has no administrator: it is used once and \
+             not kept.",
             "",
         )
         .name("Bootstrap admin password")
@@ -163,9 +167,10 @@ pub fn auth_config_vars() -> Vec<ConfigVar> {
         ConfigVar::new(
             BOOTSTRAP_ADMIN_TOKEN_KEY,
             &format!(
-                "One-time token that creates the first admin at /b/auth/bootstrap while the site \
-                 has no administrator. At least {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters; stored \
-                 as its sha256 and redeemable for {BOOTSTRAP_ADMIN_TOKEN_HOURS} hours."
+                "One-time token that creates the first admin at /b/auth/bootstrap. Set it in the \
+                 environment of a start while the site has no administrator. At least \
+                 {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters; only its sha256 is kept, and it is \
+                 redeemable for {BOOTSTRAP_ADMIN_TOKEN_HOURS} hours."
             ),
             "",
         )

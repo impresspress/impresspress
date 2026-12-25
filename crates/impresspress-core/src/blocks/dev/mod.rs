@@ -695,6 +695,8 @@ pub struct Workspace {
     /// different questions — one builds a runtime, the other reads files the
     /// host was shipped with.
     pub export_shell: Option<Arc<dyn ShellSource>>,
+    /// Whether the login this instance came with still opens its account.
+    login_check: enter::LoginCheck,
     /// Serializes every change to the *block* set.
     ///
     /// A block change is resolved as a whole desired set —
@@ -799,6 +801,7 @@ impl DevShared {
                 export_shell,
                 compile: futures::lock::Mutex::new(()),
                 saved: std::sync::Mutex::default(),
+                login_check: Default::default(),
             },
         })
     }
@@ -856,6 +859,7 @@ impl Block for DevBlock {
                 "wafer-run/database".into(),
                 "wafer-run/storage".into(),
                 "wafer-run/config".into(),
+                "wafer-run/crypto".into(),
             ])
             // Advisory table list — the schema itself lives solely in
             // `migrations/001_dev_schema.{sqlite,postgres}.sql`.

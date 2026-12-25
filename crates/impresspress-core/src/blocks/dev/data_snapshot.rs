@@ -956,6 +956,18 @@ pub async fn import_writes(
                     ),
                 ));
             }
+            // Never stored ([`crate::config_vars::is_first_admin_secret`]), so
+            // no export of any version carries one either: it is declared a
+            // password.
+            if let Err(message) = crate::config_vars::refuse_first_admin_secret(key) {
+                return Err(WaferError::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "the data snapshot carries a variable that cannot be stored, so nothing \
+                         was imported: {message}"
+                    ),
+                ));
+            }
             // The key rule the admin surfaces and `CONFIG_SET` apply: an import
             // creates rows, and a malformed key is one no block can read.
             // [`variable_is_exportable`] holds such a row back, so a bundle
