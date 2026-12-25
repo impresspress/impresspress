@@ -435,15 +435,17 @@ service = "wafer-search"
 }
 
 /// The bootstrap-admin email and password are an admin login, and the
-/// bootstrap token makes one: a consumer that forwards them to the auth block
-/// sets up the first admin with them. Under `[vars]` they would be plain text
-/// in a committed override file and in the dashboard, so the build refuses
-/// each, in `[vars]` and in an environment's own vars, naming where it goes
-/// and never echoing the value.
+/// bootstrap token makes one. Under `[vars]` they would be plain text in a
+/// committed override file and in the dashboard, so the build refuses them, in
+/// `[vars]` and in an environment's own vars, and never echoes a value. All
+/// that are there come in one list of steps, which sets the email and the
+/// password together, between two deploys: with one of the two, a site gets no
+/// administrator, and with the email alone it does not start.
 #[test]
-fn a_bootstrap_admin_credential_in_the_main_workers_vars_is_refused() {
+fn values_for_the_first_admin_in_vars_are_refused_with_one_list_of_steps() {
     use impresspress_core::blocks::auth::config::{
-        BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY,
+        BOOTSTRAP_ADMIN_EMAIL_KEY as EMAIL, BOOTSTRAP_ADMIN_PASSWORD_KEY as PASSWORD,
+        BOOTSTRAP_ADMIN_TOKEN_KEY as TOKEN,
     };
     let tmp = tempdir().unwrap();
     let repo_root = tmp.path();
@@ -453,34 +455,53 @@ fn a_bootstrap_admin_credential_in_the_main_workers_vars_is_refused() {
     let mut cfg = sample_cfg();
     cfg.wrangler_overrides_path = Some("wrangler.overrides.toml".into());
     let value = "correct-horse-battery-staple";
+    let deploy = "deploy".to_string();
+    let put = |var: &str| format!("secret put {var}");
 
-    let a_login = "together with its pair it is a login to the first admin account";
-    for (var, why) in [
-        (BOOTSTRAP_ADMIN_EMAIL_KEY, a_login),
-        (BOOTSTRAP_ADMIN_PASSWORD_KEY, a_login),
+    for (set, first, secrets) in [
+        (vec![EMAIL, PASSWORD], None, vec![EMAIL, PASSWORD]),
+        (vec![EMAIL], None, vec![EMAIL, PASSWORD]),
+        (vec![PASSWORD], Some(EMAIL), vec![EMAIL, PASSWORD]),
+        (vec![TOKEN], None, vec![TOKEN]),
         (
-            BOOTSTRAP_ADMIN_TOKEN_KEY,
-            "whoever reads it can create the first admin account",
+            vec![EMAIL, PASSWORD, TOKEN],
+            None,
+            vec![EMAIL, PASSWORD, TOKEN],
         ),
     ] {
         for table in ["[vars]", "[env.staging.vars]"] {
-            fs::write(&overrides_path, format!("{table}\n{var} = \"{value}\"\n")).unwrap();
+            let vars: String = set.iter().map(|v| format!("{v} = \"{value}\"\n")).collect();
+            fs::write(&overrides_path, format!("{table}\n{vars}")).unwrap();
             for result in [
                 generate(&cfg, repo_root, &out),
                 generate_upload(&cfg, repo_root, &out),
             ] {
-                let err = format!("{:#}", result.expect_err(var));
+                let err = format!("{:#}", result.expect_err(table));
+                for var in &set {
+                    assert!(err.contains(&format!("{var} (under {table})")), "{err}");
+                }
                 assert!(
-                    err.contains(var)
-                        && err.contains(table)
-                        && err.contains(why)
-                        && err.contains(&format!(
-                            "`wrangler secret put {var} --config {}`",
-                            out.join("wrangler.toml").display()
-                        )),
+                    err.contains("CLOUDFLARE_ACCOUNT_ID set to test-acct"),
                     "{err}"
                 );
                 assert!(!err.contains(value), "the error echoed the value: {err}");
+
+                let steps: Vec<String> = err
+                    .lines()
+                    .filter_map(|line| {
+                        if line.contains("`impresspress deploy --target cloudflare`") {
+                            return Some("deploy".to_string());
+                        }
+                        let command = line.trim().strip_prefix("wrangler ")?;
+                        Some(command.strip_suffix(" --name wafer-site")?.to_string())
+                    })
+                    .collect();
+                let mut expected: Vec<String> = Vec::new();
+                expected.extend(first.map(|var| format!("secret delete {var}")));
+                expected.push(deploy.clone());
+                expected.extend(secrets.iter().map(|var| put(var)));
+                expected.push(deploy.clone());
+                assert_eq!(steps, expected, "{err}");
             }
         }
     }
@@ -553,9 +574,9 @@ fn a_pepper_setting_in_the_main_workers_vars_is_refused() {
             let err = format!("{:#}", result.expect_err(var));
             assert!(
                 err.contains(var)
-                    && err.contains(&format!(
-                        "`wrangler secret put {var} --config {}`",
-                        out.join(PASSWORD_HASHER_CONFIG_FILE).display()
+                    && err.ends_with(&format!(
+                        "CLOUDFLARE_ACCOUNT_ID set to test-acct:\n  \
+                         wrangler secret put {var} --name wafer-site-password-hasher"
                     )),
                 "{err}"
             );

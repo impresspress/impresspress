@@ -18,7 +18,7 @@ use cloudflare_cli::{calls, fake_wrangler, project, run_cli, run_in, stand_ins};
 use impresspress::cli::helpers::cloudflare::{
     first_create::{
         create_main_worker, generate_placeholder, plan_main_worker, resolve_worker_secrets,
-        MainWorkerPlan, Wrangler, PLACEHOLDER_MODULE,
+        MainWorkerPlan, Worker, Wrangler, PLACEHOLDER_MODULE,
     },
     wrangler::{CloudflareConfig, D1Config, PasswordHasherConfig, R2Config},
 };
@@ -54,6 +54,10 @@ fn sample_cfg() -> CloudflareConfig {
             pepper_required: false,
         },
     }
+}
+
+fn site() -> Worker {
+    Worker::main(&sample_cfg())
 }
 
 /// The existence check is `wrangler deployments status` on the placeholder
@@ -96,11 +100,11 @@ fn a_first_deploy_creates_the_worker_and_the_next_one_needs_its_token() {
 
     let secrets = resolve_worker_secrets(|_| None, || Ok([0x5a; 32])).unwrap();
     assert_eq!(
-        plan_main_worker(&wrangler, &placeholder, "site", &secrets, None).unwrap(),
+        plan_main_worker(&wrangler, &placeholder, &site(), &secrets, None).unwrap(),
         MainWorkerPlan::Create
     );
 
-    let token = create_main_worker(&wrangler, &placeholder, "site", &secrets).unwrap();
+    let token = create_main_worker(&wrangler, &placeholder, &site(), &secrets).unwrap();
     assert_eq!(token, "5a".repeat(32));
 
     let config = placeholder.display();
@@ -122,7 +126,7 @@ fn a_first_deploy_creates_the_worker_and_the_next_one_needs_its_token() {
     );
 
     let next = resolve_worker_secrets(|_| None, || Ok([0x77; 32])).unwrap();
-    let err = plan_main_worker(&wrangler, &placeholder, "site", &next, None)
+    let err = plan_main_worker(&wrangler, &placeholder, &site(), &next, None)
         .unwrap_err()
         .to_string();
     assert!(
@@ -130,7 +134,7 @@ fn a_first_deploy_creates_the_worker_and_the_next_one_needs_its_token() {
         "{err}"
     );
     assert_eq!(
-        plan_main_worker(&wrangler, &placeholder, "site", &next, Some(token.clone())).unwrap(),
+        plan_main_worker(&wrangler, &placeholder, &site(), &next, Some(token.clone())).unwrap(),
         MainWorkerPlan::Existing {
             deploy_token: token
         }

@@ -302,10 +302,11 @@ async fn run_deploy(
         first_create::generate_placeholder(&cfg, &repo_root.join(first_create::FIRST_CREATE_DIR))?;
     let worker_secrets =
         first_create::resolve_worker_secrets(|name| std::env::var(name).ok(), random_secret_bytes)?;
+    let site = first_create::Worker::main(&cfg);
     let main_worker = first_create::plan_main_worker(
         &wrangler_cli,
         &placeholder_toml,
-        &cfg.worker_name,
+        &site,
         &worker_secrets,
         std::env::var(token_key).ok(),
     )?;
@@ -373,7 +374,7 @@ async fn run_deploy(
             let deploy_token = first_create::create_main_worker(
                 &wrangler_cli,
                 &placeholder_toml,
-                &cfg.worker_name,
+                &site,
                 &worker_secrets,
             )?;
             println!(
@@ -392,16 +393,17 @@ async fn run_deploy(
     let leftovers = password_hasher::check_pepper_placement(
         &cf_deploy::wrangler_secret_names(&wrangler_cli, &wrangler_toml)?,
         &cf_deploy::wrangler_secret_names(&wrangler_cli, &hasher_toml)?,
-        &wrangler_toml,
-        &hasher_toml,
+        &site,
+        &first_create::Worker::password_hasher(&cfg),
     )?;
     deployment_gate.pepper_placement_checked()?;
     for name in leftovers {
         eprintln!(
             "-> note: {name} is on the password-hasher Worker and still on {} too, which no \
-             longer reads it; delete it there: {}",
+             longer reads it. Delete it there, {}:\n     {}",
             cfg.worker_name,
-            password_hasher::delete_leftover_command(name, &wrangler_toml)
+            first_create::in_the_account(&cfg.account_id),
+            password_hasher::delete_leftover_command(name, &site)
         );
     }
 
@@ -615,6 +617,7 @@ async fn run_deploy(
         &wrangler_cli,
         &final_upload.version_id,
         &final_upload.wrangler_toml,
+        &site,
     )?;
     deployment_gate.promoted(&final_upload.version_id)?;
     println!("-> promoted {}", final_upload.version_id);
@@ -667,11 +670,17 @@ pub async fn deploy_secret(repo_root: &Path) -> Result<()> {
 
     let secrets =
         first_create::resolve_worker_secrets(|name| std::env::var(name).ok(), random_secret_bytes)?;
-    let account = wrangler::account_of(&wrangler_toml)?;
+    let worker = wrangler::worker_of(&wrangler_toml)?;
+    let account = &worker.account_id;
     let exported = std::env::var(env::ACCOUNT_ID_VAR).ok();
-    env::refuse_account_not_built_for(exported.as_deref(), &account, &wrangler_toml)?;
+    env::refuse_account_not_built_for(exported.as_deref(), account, &wrangler_toml)?;
     println!("-> Cloudflare account {account}");
-    first_create::put_worker_secrets(&first_create::Wrangler::default(), &wrangler_toml, &secrets)
+    first_create::put_worker_secrets(
+        &first_create::Wrangler::default(),
+        &wrangler_toml,
+        &worker,
+        &secrets,
+    )
 }
 
 /// 32 random bytes for a generated worker secret (64 hex characters).

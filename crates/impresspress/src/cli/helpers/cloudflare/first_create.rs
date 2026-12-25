@@ -34,7 +34,7 @@ use impresspress_core::{
     blocks::auth::JWT_SECRET_KEY, config_vars::DEPLOY_TOKEN_KEY, crypto::JwtSecret,
 };
 
-use super::wrangler::CloudflareConfig;
+use super::{env::ACCOUNT_ID_VAR, wrangler::CloudflareConfig};
 
 /// Where the placeholder's config and module are written, relative to the
 /// consumer's repository root. Not under `target/impresspress-cloudflare`,
@@ -119,8 +119,51 @@ impl Wrangler {
     }
 }
 
-/// `wrangler {arguments}` for a person to copy: with `config`, which names the
-/// Worker and its account, so that it works there from any folder.
+/// A Worker and the account it is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worker {
+    pub name: String,
+    pub account_id: String,
+}
+
+impl Worker {
+    /// The project's main Worker.
+    pub fn main(cfg: &CloudflareConfig) -> Self {
+        Self {
+            name: cfg.worker_name.clone(),
+            account_id: cfg.account_id.clone(),
+        }
+    }
+
+    /// The project's password-hasher Worker, in the same account.
+    pub fn password_hasher(cfg: &CloudflareConfig) -> Self {
+        Self {
+            name: cfg.password_hasher.worker_name.clone(),
+            account_id: cfg.account_id.clone(),
+        }
+    }
+
+    /// `wrangler {arguments}` for this Worker, wherever the project was built:
+    /// a deploy in CI writes its configs on a machine that is gone when
+    /// somebody reads the message. [`in_the_account`] says the rest.
+    pub fn command(&self, arguments: &str) -> String {
+        format!("wrangler {arguments} --name {}", self.name)
+    }
+}
+
+/// Where to run commands of [`Worker::command`], which name no account: wrangler
+/// has no option for it. In words, because each shell sets a variable in its
+/// own way.
+pub fn in_the_account(account_id: &str) -> String {
+    format!(
+        "in the project's folder, with the environment variable {ACCOUNT_ID_VAR} set to \
+         {account_id}"
+    )
+}
+
+/// `wrangler {arguments}` for a person to copy, for what needs the generated
+/// `config` itself: that names the Worker and its account, so the command works
+/// from any folder of the machine that has the file.
 pub fn command_to_copy(arguments: &str, config: &Path) -> String {
     let path = config.display().to_string();
     let plain = |c: char| c.is_alphanumeric() || "/._-+:@%,=".contains(c);
@@ -331,7 +374,7 @@ pub enum MainWorkerPlan {
 pub fn plan_main_worker(
     commands: &impl WorkerCommands,
     placeholder_config: &Path,
-    worker_name: &str,
+    worker: &Worker,
     secrets: &[WorkerSecret],
     deploy_token: Option<String>,
 ) -> Result<MainWorkerPlan> {
@@ -345,7 +388,7 @@ pub fn plan_main_worker(
         .filter(|secret| !held.iter().any(|name| name == secret.name))
         .cloned()
         .collect();
-    put_worker_secrets(commands, placeholder_config, &missing)?;
+    put_worker_secrets(commands, placeholder_config, worker, &missing)?;
     if let Some(set) = missing.iter().find(|secret| secret.name == token_key) {
         return Ok(MainWorkerPlan::Existing {
             deploy_token: set.value.clone(),
@@ -354,10 +397,12 @@ pub fn plan_main_worker(
     match deploy_token.filter(|token| !token.is_empty()) {
         Some(deploy_token) => Ok(MainWorkerPlan::Existing { deploy_token }),
         None => bail!(
-            "{token_key} is not set. The Worker {worker_name} exists, so this deploy needs the \
+            "{token_key} is not set. The Worker {} exists, so this deploy needs the \
              token its /_deploy endpoints were given: export {token_key}=<that value>. If it is \
-             lost, set a new one on the Worker and export the same value: {}",
-            command_to_copy(&format!("secret put {token_key}"), placeholder_config)
+             lost, set a new one on the Worker and export the same value; {}:\n  {}",
+            worker.name,
+            in_the_account(&worker.account_id),
+            worker.command(&format!("secret put {token_key}"))
         ),
     }
 }
@@ -407,25 +452,26 @@ pub fn resolve_worker_secrets(
         .collect()
 }
 
-/// Put `secrets` on `config`'s Worker, in order, reporting each as soon as
+/// Put `secrets` on `worker`, which `config` names, in order, reporting each as soon as
 /// it is set: a generated deploy token is printed the moment the Worker holds
 /// it, so a later failure cannot lose the only copy.
 pub fn put_worker_secrets(
     commands: &impl WorkerCommands,
     config: &Path,
+    worker: &Worker,
     secrets: &[WorkerSecret],
 ) -> Result<()> {
     for secret in secrets {
         commands.secret_put(config, secret.name, &secret.value)?;
-        print!("{}", worker_secret_report(secret, config));
+        print!("{}", worker_secret_report(secret, worker));
     }
     Ok(())
 }
 
-/// What the operator reads once `secret` is set on `config`'s Worker. A
+/// What the operator reads once `secret` is set on `worker`. A
 /// generated deploy token is in it, with the export every later deploy needs;
 /// no other value is.
-fn worker_secret_report(secret: &WorkerSecret, config: &Path) -> String {
+fn worker_secret_report(secret: &WorkerSecret, worker: &Worker) -> String {
     let name = secret.name;
     if !secret.generated {
         return format!("-> set worker secret {name} (from env {name})\n");
@@ -436,12 +482,13 @@ fn worker_secret_report(secret: &WorkerSecret, config: &Path) -> String {
             "   IMPORTANT: export this for future `impresspress deploy --target cloudflare` \
              runs:\n     \
              export {name}={}\n   \
-             It is printed here once. If this output is a CI log others can read, rotate it \
-             ({}) and store the \
-             new value as a CI secret; a first deploy with {name} already exported uses that \
-             value and prints nothing.\n",
+             It is printed here once. A first deploy with {name} already exported uses that \
+             value and prints nothing.\n   \
+             If this output is a CI log others can read, set a new value and store it as a CI \
+             secret; {}:\n     {}\n",
             secret.value,
-            command_to_copy(&format!("secret put {name}"), config)
+            in_the_account(&worker.account_id),
+            worker.command(&format!("secret put {name}"))
         );
     }
     report
@@ -456,7 +503,7 @@ fn worker_secret_report(secret: &WorkerSecret, config: &Path) -> String {
 pub fn create_main_worker(
     commands: &impl WorkerCommands,
     placeholder_config: &Path,
-    worker_name: &str,
+    worker: &Worker,
     secrets: &[WorkerSecret],
 ) -> Result<String> {
     let token_key = DEPLOY_TOKEN_KEY;
@@ -467,13 +514,14 @@ pub fn create_main_worker(
         .with_context(|| format!("no {token_key} among the secrets to set"))?;
     if commands.worker_exists(placeholder_config)? {
         bail!(
-            "the Worker {worker_name} was absent when this deploy started and exists now; \
+            "the Worker {} was absent when this deploy started and exists now; \
              nothing was deployed over it. Rerun `impresspress deploy --target cloudflare` with \
-             {token_key} set to the token that Worker was given."
+             {token_key} set to the token that Worker was given.",
+            worker.name
         );
     }
     commands.deploy(placeholder_config)?;
-    put_worker_secrets(commands, placeholder_config, secrets)?;
+    put_worker_secrets(commands, placeholder_config, worker, secrets)?;
     Ok(deploy_token)
 }
 
@@ -574,6 +622,13 @@ mod tests {
         }
     }
 
+    fn site() -> Worker {
+        Worker {
+            name: "site".into(),
+            account_id: "acct".into(),
+        }
+    }
+
     fn secrets(token: &str) -> Vec<WorkerSecret> {
         vec![
             WorkerSecret {
@@ -595,7 +650,7 @@ mod tests {
         let plan = plan_main_worker(
             &commands,
             Path::new("p.toml"),
-            "site",
+            &site(),
             &secrets("new"),
             Some("tok".into()),
         )
@@ -619,14 +674,17 @@ mod tests {
             let err = plan_main_worker(
                 &commands,
                 Path::new("p.toml"),
-                "site",
+                &site(),
                 &secrets("new"),
                 token,
             )
             .unwrap_err()
             .to_string();
             assert!(
-                err.ends_with(": wrangler secret put IMPRESSPRESS_DEPLOY_TOKEN --config p.toml"),
+                err.ends_with(
+                    "with the environment variable CLOUDFLARE_ACCOUNT_ID set to acct:\n  \
+                     wrangler secret put IMPRESSPRESS_DEPLOY_TOKEN --name site"
+                ),
                 "{err}"
             );
             assert_eq!(commands.calls(), ["exists p.toml", "list p.toml"]);
@@ -644,9 +702,10 @@ mod tests {
                 generated,
                 ..secret.clone()
             };
-            worker_secret_report(&secret, Path::new("p.toml"))
+            worker_secret_report(&secret, &site())
         };
-        let command = "(wrangler secret put IMPRESSPRESS_DEPLOY_TOKEN --config p.toml)";
+        let command = "with the environment variable CLOUDFLARE_ACCOUNT_ID set to acct:\n     \
+                       wrangler secret put IMPRESSPRESS_DEPLOY_TOKEN --name site\n";
         let shown = report(token, true);
         assert!(shown.contains(command), "{shown}");
         assert!(shown.contains(&token.value), "{shown}");
@@ -688,7 +747,7 @@ mod tests {
                 plan_main_worker(
                     &commands,
                     Path::new("p.toml"),
-                    "site",
+                    &site(),
                     &secrets("new"),
                     token
                 )
@@ -707,7 +766,7 @@ mod tests {
         let err = plan_main_worker(
             &commands,
             Path::new("p.toml"),
-            "site",
+            &site(),
             &secrets("new"),
             None,
         )
@@ -722,7 +781,7 @@ mod tests {
     fn creation_deploys_the_placeholder_then_sets_both_secrets() {
         let commands = Recorder::answering(vec![Ok(false)]);
         let token =
-            create_main_worker(&commands, Path::new("p.toml"), "site", &secrets("tok")).unwrap();
+            create_main_worker(&commands, Path::new("p.toml"), &site(), &secrets("tok")).unwrap();
         assert_eq!(token, "tok");
         assert_eq!(
             commands.calls(),
@@ -744,7 +803,7 @@ mod tests {
     fn a_rerun_after_a_failed_secret_write_sets_the_missing_secret() {
         let mut commands = Recorder::answering(vec![Ok(false)]);
         commands.fail_put = Some(JWT);
-        let err = create_main_worker(&commands, Path::new("p.toml"), "site", &secrets("first"))
+        let err = create_main_worker(&commands, Path::new("p.toml"), &site(), &secrets("first"))
             .unwrap_err();
         assert!(err.to_string().contains(JWT), "{err}");
         assert_eq!(*commands.held.borrow(), [TOKEN]);
@@ -754,7 +813,7 @@ mod tests {
         let plan = plan_main_worker(
             &commands,
             Path::new("p.toml"),
-            "site",
+            &site(),
             &secrets("second"),
             Some("first".into()),
         )
@@ -784,7 +843,7 @@ mod tests {
         let plan = plan_main_worker(
             &commands,
             Path::new("p.toml"),
-            "site",
+            &site(),
             &secrets("new"),
             None,
         )
@@ -810,7 +869,7 @@ mod tests {
     #[test]
     fn a_worker_created_meanwhile_is_never_deployed_over() {
         let commands = Recorder::answering(vec![Ok(true)]);
-        let err = create_main_worker(&commands, Path::new("p.toml"), "site", &secrets("tok"))
+        let err = create_main_worker(&commands, Path::new("p.toml"), &site(), &secrets("tok"))
             .unwrap_err()
             .to_string();
         assert!(err.contains("nothing was deployed over it"), "{err}");

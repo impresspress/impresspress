@@ -121,9 +121,11 @@ fn workspace_manifest(repo_root: &Path) -> Result<PathBuf> {
 
 /// The command that profiles the start of the main Worker, from the project's
 /// folder. `check startup` hands `--args` to the `wrangler deploy --dry-run`
-/// that bundles the Worker, and splits it at each space.
+/// that bundles the Worker, and splits it at each space. The `=` belongs to it:
+/// without one, wrangler takes the value, which starts with `--`, for an option
+/// of its own.
 fn startup_profile_command() -> String {
-    format!("wrangler check startup --args \"--config {MAIN_WORKER_CONFIG}\"")
+    format!("wrangler check startup --args=\"--config {MAIN_WORKER_CONFIG}\"")
 }
 
 /// Measure the produced WASM and warn if it's likely to exceed the
@@ -472,8 +474,8 @@ panic = "abort"
     fn the_profile_command_names_the_generated_config() {
         assert_eq!(
             startup_profile_command(),
-            "wrangler check startup --args \
-             \"--config target/impresspress-cloudflare/wrangler.toml\""
+            "wrangler check startup \
+             --args=\"--config target/impresspress-cloudflare/wrangler.toml\""
         );
     }
 

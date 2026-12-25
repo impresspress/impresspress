@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     assets::ReleaseManifest,
-    first_create::{command_to_copy, Wrangler},
+    first_create::{command_to_copy, in_the_account, Worker, Wrangler},
     prepared::{
         parse_prepare_response, parse_verify_response, PrepareResponse, VerifyResponse,
         PREPARE_ENDPOINT, VERIFY_ENDPOINT,
@@ -290,6 +290,7 @@ pub fn wrangler_versions_promote(
     wrangler: &Wrangler,
     version_id: &str,
     wrangler_toml: &Path,
+    worker: &Worker,
 ) -> Result<()> {
     let status = wrangler
         .command()
@@ -305,9 +306,11 @@ pub fn wrangler_versions_promote(
         .context("run wrangler versions deploy")?;
     if !status.success() {
         bail!(
-            "wrangler versions deploy failed (exit {:?}); `{}` says which version is live",
+            "wrangler versions deploy failed (exit {:?}). To see which version is live, run \
+             this {}:\n  {}",
             status.code(),
-            command_to_copy("deployments status", wrangler_toml)
+            in_the_account(&worker.account_id),
+            worker.command("deployments status")
         );
     }
     Ok(())

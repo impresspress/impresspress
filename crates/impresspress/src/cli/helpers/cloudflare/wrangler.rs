@@ -23,7 +23,7 @@ use super::{
     assets::{resolve_asset_base_url, ReleaseManifest},
     build::{WORKER_BUILD_STRIP_ENV, WORKER_BUILD_VERSION},
     entry::{stage_entry_module, ENTRY_MODULE_FILE},
-    first_create::command_to_copy,
+    first_create::{command_to_copy, in_the_account, Worker},
     prepared::{
         ApplicationArtifactIdentity, PreparedModule, PREPARED_MODULE_DIR, PREPARED_SHIM_FILE,
         PREPARED_TEXT_GLOB,
@@ -368,21 +368,25 @@ pub fn out_dir(repo_root: &Path) -> PathBuf {
     repo_root.join(config.parent().expect("the config is in a folder"))
 }
 
-/// The account that a generated config names.
-pub fn account_of(config: &Path) -> Result<String> {
+/// The Worker that a generated config names, and its account.
+pub fn worker_of(config: &Path) -> Result<Worker> {
     let raw =
         std::fs::read_to_string(config).with_context(|| format!("read {}", config.display()))?;
     let value: toml::Value =
         toml::from_str(&raw).with_context(|| format!("parse {}", config.display()))?;
-    let account = value
-        .get("account_id")
-        .and_then(toml::Value::as_str)
-        .filter(|account| !account.is_empty());
-    account.map(str::to_owned).with_context(|| {
-        format!(
-            "{} names no account_id. Run `impresspress build --target cloudflare` again.",
-            config.display()
-        )
+    let named = |key: &str| {
+        let text = value.get(key).and_then(toml::Value::as_str);
+        let text = text.filter(|text| !text.is_empty());
+        text.map(str::to_owned).with_context(|| {
+            format!(
+                "{} names no {key}. Run `impresspress build --target cloudflare` again.",
+                config.display()
+            )
+        })
+    };
+    Ok(Worker {
+        name: named("name")?,
+        account_id: named("account_id")?,
     })
 }
 
@@ -413,7 +417,7 @@ fn with_overrides(
         refuse_another_account(&overrides, cfg, rel)?;
         deep_merge(&mut value, overrides);
     }
-    refuse_secrets_in_vars(&value, repo_root)?;
+    refuse_secrets_in_vars(&value, cfg)?;
     Ok(value)
 }
 
@@ -785,18 +789,8 @@ fn set_pepper_command(name: &str, out_dir: &Path) -> String {
 ///   project has to write them down.
 ///
 /// The error names the var, its table and what to do instead, never the value.
-/// The configs in its commands are the ones that a build of `repo_root` writes:
-/// there may be none yet, so the build or the deploy comes first.
-fn refuse_secrets_in_vars(value: &toml::Value, repo_root: &Path) -> Result<()> {
-    use impresspress_core::{
-        blocks::auth::{
-            config::{
-                BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY,
-            },
-            JWT_SECRET_KEY,
-        },
-        config_vars::DEPLOY_TOKEN_KEY,
-    };
+fn refuse_secrets_in_vars(value: &toml::Value, cfg: &CloudflareConfig) -> Result<()> {
+    use impresspress_core::{blocks::auth::JWT_SECRET_KEY, config_vars::DEPLOY_TOKEN_KEY};
     // The top-level `[vars]`, and each `[env.<name>.vars]`: wrangler does not
     // inherit `vars` into an environment, so an environment's own table is
     // where its deploy reads them from.
@@ -811,6 +805,7 @@ fn refuse_secrets_in_vars(value: &toml::Value, repo_root: &Path) -> Result<()> {
             }
         }
     }
+    refuse_first_admin_in_vars(&tables, cfg)?;
     for (table, vars) in tables {
         let Some(vars) = vars.as_table() else {
             continue;
@@ -821,9 +816,9 @@ fn refuse_secrets_in_vars(value: &toml::Value, repo_root: &Path) -> Result<()> {
                     "{var} is set under {table} in the wrangler overrides, where it is plain \
                      text (in the file and in the Cloudflare dashboard), and where the main \
                      Worker does not read it: the password-hasher Worker does the hashing. \
-                     Remove it, run `impresspress build --target cloudflare`, and set it with \
-                     `{}`.",
-                    set_pepper_command(var, &out_dir(repo_root))
+                     Remove it, and set it there, {}:\n  {}",
+                    in_the_account(&cfg.account_id),
+                    Worker::password_hasher(cfg).command(&format!("secret put {var}"))
                 );
             }
         }
@@ -834,28 +829,6 @@ fn refuse_secrets_in_vars(value: &toml::Value, repo_root: &Path) -> Result<()> {
                  hashing. Remove it and set [cloudflare.password_hasher].pepper_required in \
                  impresspress.toml."
             );
-        }
-        let a_login = "together with its pair it is a login to the first admin account";
-        for (var, why) in [
-            (BOOTSTRAP_ADMIN_EMAIL_KEY, a_login),
-            (BOOTSTRAP_ADMIN_PASSWORD_KEY, a_login),
-            (
-                BOOTSTRAP_ADMIN_TOKEN_KEY,
-                "whoever reads it can create the first admin account",
-            ),
-        ] {
-            if vars.contains_key(var) {
-                anyhow::bail!(
-                    "{var} is set under {table} in the wrangler overrides, where it is plain \
-                     text (in the file and in the Cloudflare dashboard), and {why}. Remove it \
-                     and run `impresspress deploy --target cloudflare`. Then set it with `{}`, \
-                     and deploy again.",
-                    command_to_copy(
-                        &format!("secret put {var}"),
-                        &repo_root.join(MAIN_WORKER_CONFIG)
-                    )
-                );
-            }
         }
         for var in [JWT_SECRET_KEY, DEPLOY_TOKEN_KEY] {
             if vars.contains_key(var) {
@@ -872,6 +845,68 @@ fn refuse_secrets_in_vars(value: &toml::Value, repo_root: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuse the values for the first administrator in `tables`, the var tables of
+/// the overrides, with one list of steps for all of them. The email and the
+/// password work only as a pair, so the steps never leave a deploy with one of
+/// the two. A deploy without them comes first: no secret can be set while the
+/// live Worker has a variable of its name.
+fn refuse_first_admin_in_vars(
+    tables: &[(String, &toml::Value)],
+    cfg: &CloudflareConfig,
+) -> Result<()> {
+    use impresspress_core::blocks::auth::config::{
+        BOOTSTRAP_ADMIN_EMAIL_KEY as EMAIL, BOOTSTRAP_ADMIN_PASSWORD_KEY as PASSWORD,
+        BOOTSTRAP_ADMIN_TOKEN_KEY as TOKEN,
+    };
+    let mut found = Vec::new();
+    for var in [EMAIL, PASSWORD, TOKEN] {
+        for (table, vars) in tables {
+            if vars.get(var).is_some() {
+                found.push((var, table));
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let has = |var: &str| found.iter().any(|(name, _)| *name == var);
+    let worker = Worker::main(cfg);
+    let line = |arguments: String| format!("\n     {}", worker.command(&arguments));
+
+    let mut remove = "Take them out of the overrides.".to_string();
+    if has(PASSWORD) && !has(EMAIL) {
+        remove += &format!(
+            " If {EMAIL} is a secret of the Worker, delete that too, because a site without \
+             accounts does not start with the email alone:{}",
+            line(format!("secret delete {EMAIL}"))
+        );
+    }
+    let mut set = String::new();
+    if has(EMAIL) || has(PASSWORD) {
+        set += &line(format!("secret put {EMAIL}"));
+        set += &line(format!("secret put {PASSWORD}"));
+    }
+    if has(TOKEN) {
+        set += &line(format!("secret put {TOKEN}"));
+    }
+    let found: Vec<String> = found
+        .iter()
+        .map(|(var, table)| format!("{var} (under {table})"))
+        .collect();
+    bail!(
+        "the wrangler overrides set {}, for the first administrator. There it is plain text, in \
+         the file and in the Cloudflare dashboard, and whoever reads it can become that \
+         administrator. Run the wrangler commands of these steps {}.\n\
+         1. {remove}\n\
+         2. Run `impresspress deploy --target cloudflare`. If the site has an administrator, \
+         that was all.\n\
+         3. If it has none, set as secrets:{set}\n\
+         4. Run `impresspress deploy --target cloudflare` again, which uses them.",
+        found.join(", "),
+        in_the_account(&cfg.account_id)
+    )
 }
 
 fn install_prepared_text_rule(root: &mut toml::map::Map<String, toml::Value>) -> Result<()> {

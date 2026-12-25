@@ -21,7 +21,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use tokio::process::Command;
 
-use super::first_create::{command_to_copy, WorkerCommands};
+use super::first_create::{in_the_account, Worker, WorkerCommands};
 
 /// The crate that carries the hasher's Durable Object class.
 const PASSWORD_CRATE: &str = "impresspress-password";
@@ -272,13 +272,12 @@ pub async fn build(repo_root: &Path) -> Result<PathBuf> {
 ///
 /// `Ok` carries the names the main Worker still holds that the hasher has
 /// too, which the operator should delete from the main Worker
-/// ([`delete_leftover_command`]). `main_config` and `hasher_config` are the
-/// configs of the two Workers.
+/// ([`delete_leftover_command`]). `main` and `hasher` are the two Workers.
 pub fn check_pepper_placement(
     main_secrets: &[String],
     hasher_secrets: &[String],
-    main_config: &Path,
-    hasher_config: &Path,
+    main: &Worker,
+    hasher: &Worker,
 ) -> Result<Vec<&'static str>> {
     use impresspress_password::pepper::{
         PASSWORD_PEPPER_KEY_VAR, PASSWORD_PEPPER_PREVIOUS_KEYS_VAR,
@@ -303,8 +302,8 @@ pub fn check_pepper_placement(
         .map(|name| {
             format!(
                 "\n  {}   # the same value the main Worker holds\n  {}",
-                command_to_copy(&format!("secret put {name}"), hasher_config),
-                delete_leftover_command(name, main_config)
+                hasher.command(&format!("secret put {name}")),
+                delete_leftover_command(name, main)
             )
         })
         .collect();
@@ -313,16 +312,16 @@ pub fn check_pepper_placement(
          are hashed by the hasher now, with its own secrets: deploying on \
          would lock out every peppered account and write unpeppered hashes for every sign-up \
          and password change. Nothing of the main Worker has been uploaded. Move the secret(s), \
-         then run the deploy again:{steps}\n(and set [cloudflare.password_hasher].\
+         then run the deploy again. Do it {}:{steps}\n(and set [cloudflare.password_hasher].\
          pepper_required = true in impresspress.toml if the pepper was required)",
-        missing.join(" and ")
+        missing.join(" and "),
+        in_the_account(&main.account_id)
     )
 }
 
-/// The command that deletes the pepper secret `name` from the main Worker, which
-/// `main_config` names.
-pub fn delete_leftover_command(name: &str, main_config: &Path) -> String {
-    command_to_copy(&format!("secret delete {name}"), main_config)
+/// The command that deletes the pepper secret `name` from the main Worker.
+pub fn delete_leftover_command(name: &str, main: &Worker) -> String {
+    main.command(&format!("secret delete {name}"))
 }
 
 /// The secret names `wrangler secret list --format json` printed: a JSON
@@ -565,6 +564,15 @@ mod tests {
     const KEY: &str = "IMPRESSPRESS_PASSWORD_PEPPER_KEY";
     const PREVIOUS: &str = "IMPRESSPRESS_PASSWORD_PEPPER_PREVIOUS_KEYS";
 
+    /// The main Worker and its password hasher.
+    fn workers() -> (Worker, Worker) {
+        let worker = |name: &str| Worker {
+            name: name.into(),
+            account_id: "acct".into(),
+        };
+        (worker("site"), worker("site-password-hasher"))
+    }
+
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
     }
@@ -577,18 +585,17 @@ mod tests {
             let err = check_pepper_placement(
                 &names(&main),
                 &names(&["OTHER"]),
-                Path::new("main.toml"),
-                Path::new("hasher.toml"),
+                &workers().0,
+                &workers().1,
             )
             .expect_err("refused");
             let err = format!("{err:#}");
             for name in &main {
                 assert!(
                     err.contains(&format!(
-                        "\n  wrangler secret put {name} --config hasher.toml "
-                    )) && err.contains(&format!(
-                        "\n  wrangler secret delete {name} --config main.toml"
-                    )),
+                        "\n  wrangler secret put {name} --name site-password-hasher "
+                    )) && err.contains(&format!("\n  wrangler secret delete {name} --name site"))
+                        && err.contains("CLOUDFLARE_ACCOUNT_ID set to acct:\n"),
                     "{err}"
                 );
             }
@@ -597,8 +604,8 @@ mod tests {
         let err = check_pepper_placement(
             &names(&[KEY, PREVIOUS]),
             &names(&[KEY]),
-            Path::new("main.toml"),
-            Path::new("hasher.toml"),
+            &workers().0,
+            &workers().1,
         )
         .expect_err("previous keys missing");
         assert!(format!("{err:#}").contains(PREVIOUS));
@@ -606,28 +613,21 @@ mod tests {
 
     #[test]
     fn a_pepper_on_the_hasher_or_nowhere_is_fine() {
-        assert!(
-            check_pepper_placement(&[], &[], Path::new("m"), Path::new("h"))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(check_pepper_placement(&[], &[], &workers().0, &workers().1)
+            .unwrap()
+            .is_empty());
         assert!(check_pepper_placement(
             &names(&["IMPRESSPRESS_DEPLOY_TOKEN"]),
             &names(&[KEY]),
-            Path::new("m"),
-            Path::new("h")
+            &workers().0,
+            &workers().1
         )
         .unwrap()
         .is_empty());
         // Moved, but not yet deleted from the main Worker: allowed, and named.
         assert_eq!(
-            check_pepper_placement(
-                &names(&[KEY]),
-                &names(&[KEY]),
-                Path::new("m"),
-                Path::new("h")
-            )
-            .unwrap(),
+            check_pepper_placement(&names(&[KEY]), &names(&[KEY]), &workers().0, &workers().1)
+                .unwrap(),
             vec![KEY]
         );
     }
