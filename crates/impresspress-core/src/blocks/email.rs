@@ -157,7 +157,8 @@ pub(crate) fn config_vars() -> Vec<ConfigVar> {
         .optional(),
         ConfigVar::new(
             RATE_LIMIT_WINDOW_SECS,
-            "Rate limit window in seconds, shared by both limits above",
+            "Rate limit window in seconds, shared by both limits above. \
+             On Cloudflare and in the browser it is a day at most.",
             &DEFAULT_RATE_LIMIT_WINDOW_SECS.to_string(),
         )
         .name("Rate limit window (seconds)")

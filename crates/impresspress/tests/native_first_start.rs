@@ -517,3 +517,49 @@ async fn an_in_memory_database_is_refused() {
         assert!(printed.contains(path), "{printed}");
     }
 }
+
+/// Behind a proxy that the server does not trust, all visitors have the
+/// proxy's address. The log says so once, and nothing of what they sent.
+#[tokio::test]
+async fn a_proxy_that_is_not_trusted_is_named_once() {
+    const SETTING: &str = "IMPRESSPRESS_TRUSTED_PROXIES";
+    let client = reqwest::Client::new();
+    for (trusted, forwarded_for, warned) in [
+        ("", "203.0.113.7", 1),
+        // Two proxies on this machine: the second adds the first one's address.
+        ("", "203.0.113.7, 127.0.0.1", 1),
+        ("10.0.0.0/8, 192.0.2.1", "203.0.113.7", 1),
+        ("127.0.0.0/8", "203.0.113.7", 0),
+        ("10.0.0.1, 127.0.0.1", "203.0.113.7", 0),
+        // Not an address, so the listener takes the proxy's own.
+        ("127.0.0.1", "203.0.113.7:4711", 0),
+    ] {
+        let port = free_port();
+        let project = Project::new();
+        let mut server = project.logged(port, &[(SETTING, OsStr::new(trusted))]);
+        server.start().await;
+
+        let mut lines = Vec::new();
+        for sent in [None, Some(forwarded_for), Some(forwarded_for)] {
+            let mut request = client.get(format!("http://127.0.0.1:{port}/health"));
+            if let Some(sent) = sent {
+                request = request.header("X-Forwarded-For", sent);
+            }
+            let answer = request.send().await.expect("the answer");
+            assert_eq!(answer.status(), 200);
+            let of_this_request = server.lines_to("flow completed").await;
+            if sent.is_none() {
+                assert_eq!(of_this_request.len(), 1, "{of_this_request:#?}");
+            }
+            lines.extend(of_this_request);
+        }
+        let warnings: Vec<_> = lines.iter().filter(|line| line.contains(SETTING)).collect();
+        assert_eq!(warnings.len(), warned, "{trusted:?}: {lines:#?}");
+        for warning in warnings {
+            assert!(warning.contains(" WARN "), "{warning}");
+            assert!(warning.contains("127.0.0.1"), "{warning}");
+            assert!(!warning.contains("203.0.113.7"), "{warning}");
+        }
+        server.stop().await;
+    }
+}

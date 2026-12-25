@@ -21,6 +21,8 @@ pub mod email;
 pub mod errors;
 #[macro_use]
 pub mod feature_block;
+#[cfg(any(feature = "block-contact", feature = "block-tickets"))]
+pub mod form_trap;
 // `native-embedding` always implies `block-fastembed` (see Cargo.toml), so
 // the native build still gets this module. wafer-site / wasm32 builds with
 // neither feature drop the ONNX-runtime dep entirely.

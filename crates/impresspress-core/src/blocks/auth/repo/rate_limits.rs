@@ -14,7 +14,7 @@ use wafer_block::{
     db::{Filter, FilterOp},
     wire::database::OnConflict,
 };
-use wafer_core::clients::database as db;
+use wafer_core::clients::database::{self as db, Record};
 use wafer_run::{context::Context, WaferError};
 
 use super::internal_error;
@@ -39,8 +39,30 @@ const CLEAN_UP_KEY: &str = "clean-up";
 pub struct Counter {
     /// The requests counted in this window, the last one included.
     pub count: i64,
-    /// The first second after this window.
+    /// The first second after this window, never more than a window from now.
     pub window_ends: i64,
+}
+
+impl Counter {
+    /// The counter in `row`, whose window is `window_secs` long. The error
+    /// names what is missing and nothing the row holds: its key can hold a
+    /// visitor's address.
+    fn of(row: Option<&Record>, now: i64, window_secs: i64) -> Result<Self, WaferError> {
+        let missing = |what| {
+            internal_error(format!(
+                "rate_limits windowed upsert answered without {what}"
+            ))
+        };
+        let row = row.ok_or_else(|| missing("a row"))?;
+        let number = |field: &str| row.data.get(field).and_then(serde_json::Value::as_i64);
+        let count = number("count").ok_or_else(|| missing("`count`"))?;
+        let window_start = number("window_start").ok_or_else(|| missing("`window_start`"))?;
+        Ok(Self {
+            count,
+            // A machine whose clock is ahead may have begun it.
+            window_ends: window_start.min(now) + window_secs,
+        })
+    }
 }
 
 /// Count a request on `key` in the window that is open at `now`, or in a new
@@ -86,16 +108,7 @@ pub async fn windowed_increment(
     .await
     .map_err(|e| db_failed("rate_limits windowed upsert", e))?;
 
-    let field = |name: &str| row.as_ref()?.data.get(name)?.as_i64();
-    match (field("count"), field("window_start")) {
-        (Some(count), Some(window_start)) => Ok(Counter {
-            count,
-            window_ends: window_start + window_secs,
-        }),
-        _ => Err(internal_error(format!(
-            "rate_limits windowed upsert answered no counter row: {row:?}"
-        ))),
-    }
+    Counter::of(row.as_ref(), now, window_secs)
 }
 
 /// Remove the counters whose window began more than [`KEPT`] before `now`.
@@ -365,6 +378,49 @@ mod tests {
                 .count,
             2
         );
+    }
+
+    /// A machine whose clock is ahead began the window. Nobody waits longer
+    /// than a window for it.
+    #[tokio::test]
+    async fn a_window_that_began_ahead_of_this_clock_ends_within_a_window() {
+        let ctx = ctx().await;
+        let now = 8_000_000i64;
+        for (now, count, window_ends) in [(now + 30, 1, now + 90), (now, 2, now + 60)] {
+            assert_eq!(
+                windowed_increment(&ctx, "ahead", now, MINUTE)
+                    .await
+                    .unwrap(),
+                Counter { count, window_ends }
+            );
+        }
+    }
+
+    /// A key can hold a visitor's address, so an answer without a counter is
+    /// described by what is missing in it, and by nothing it holds.
+    #[test]
+    fn an_answer_without_a_counter_names_the_missing_field() {
+        let row = |fields: serde_json::Value| Record {
+            id: "an id".to_string(),
+            data: serde_json::from_value(fields).unwrap(),
+        };
+        for (answer, missing) in [
+            (None, "a row"),
+            (
+                Some(row(json!({ "key": "192.0.2.7:test", "count": 1 }))),
+                "`window_start`",
+            ),
+            (
+                Some(row(
+                    json!({ "key": "192.0.2.7:test", "count": "one", "window_start": 1 }),
+                )),
+                "`count`",
+            ),
+        ] {
+            let error = Counter::of(answer.as_ref(), 1, 60).unwrap_err().to_string();
+            assert!(error.contains(missing), "{error}");
+            assert!(!error.contains("192.0.2.7"), "{error}");
+        }
     }
 
     #[tokio::test]

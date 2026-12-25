@@ -18,6 +18,8 @@ otel = [
 
 [dependencies]
 anyhow = "1"
+# The entries of `IMPRESSPRESS_TRUSTED_PROXIES`, as the listener reads them.
+ipnet = "2"
 
 wafer-run = { workspace = true, features = ["full"] }
 wafer-core = { workspace = true }
