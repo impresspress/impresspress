@@ -313,6 +313,7 @@ async fn run_deploy(
     build_artifacts(repo_root, password_hasher_mode).await?;
 
     let out_dir = repo_root.join("target/impresspress-cloudflare");
+    let wrangler_toml = out_dir.join("wrangler.toml");
     // `build()` emits a developer config with a Wrangler build hook for
     // `wrangler dev`. A deploy consumes the artifact already produced by
     // that build through a second, upload-only config. This prevents
@@ -389,7 +390,7 @@ async fn run_deploy(
     //     lock out peppered accounts and write unpeppered hashes, so the
     //     deploy stops here until they are on the hasher (secret names only).
     let leftovers = password_hasher::check_pepper_placement(
-        &cf_deploy::wrangler_secret_names(&wrangler_cli, &out_dir.join("wrangler.toml"))?,
+        &cf_deploy::wrangler_secret_names(&wrangler_cli, &wrangler_toml)?,
         &cf_deploy::wrangler_secret_names(&wrangler_cli, &hasher_toml)?,
         &cfg.worker_name,
         &cfg.password_hasher.worker_name,
@@ -445,6 +446,7 @@ async fn run_deploy(
     //    legacy Worker and legacy rollbacks continue to see their old assets.
     let release_upload = cf_deploy::r2_upload_release(
         &wrangler_cli,
+        &wrangler_toml,
         &cfg.r2.bucket_name,
         &assets_root,
         &release_assets,
@@ -474,7 +476,7 @@ async fn run_deploy(
         #[cfg(feature = "embed-assets")]
         {
             let ui_asset_upload =
-                cf_deploy::r2_upload_ui_assets(&wrangler_cli, &cfg.r2.bucket_name)?;
+                cf_deploy::r2_upload_ui_assets(&wrangler_cli, &wrangler_toml, &cfg.r2.bucket_name)?;
             println!(
                 "-> published {} UI asset object(s) to R2",
                 ui_asset_upload.uploaded
@@ -549,6 +551,7 @@ async fn run_deploy(
 
     let final_record = cf_deploy::r2_upload_final_deployment_record(
         &wrangler_cli,
+        &wrangler_toml,
         &cfg.r2.bucket_name,
         &release_assets,
         &final_upload.version_id,
@@ -662,7 +665,7 @@ pub async fn deploy_secret(repo_root: &Path) -> Result<()> {
 
     let secrets =
         first_create::resolve_worker_secrets(|name| std::env::var(name).ok(), random_secret_bytes)?;
-    let wrangler = first_create::Wrangler::new(env::load(repo_root)?.account_id);
+    let wrangler = first_create::Wrangler::new(wrangler::account_of(&wrangler_toml)?);
     first_create::put_worker_secrets(&wrangler, &wrangler_toml, &secrets)
 }
 

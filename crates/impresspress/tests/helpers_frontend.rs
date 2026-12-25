@@ -31,7 +31,8 @@ fn native_site_lands_in_the_web_blocks_storage_folder() {
     let tmp = tempdir().unwrap();
     fs::create_dir_all(tmp.path().join("public/css")).unwrap();
     fs::write(tmp.path().join("public/css/app.css"), "body{}").unwrap();
-    let dst = stage_native_site(tmp.path()).unwrap().unwrap();
+    stage_native_site(tmp.path()).unwrap();
+    let dst = native_site_dir(tmp.path());
     assert!(dst.ends_with("data/storage/wafer-run/web/site"));
     assert_eq!(
         fs::read_to_string(dst.join("css/app.css")).unwrap(),
@@ -43,5 +44,5 @@ fn native_site_lands_in_the_web_blocks_storage_folder() {
 fn native_site_is_a_no_op_without_a_site() {
     let tmp = tempdir().unwrap();
     stage_native_site(tmp.path()).unwrap();
-    assert!(!native_site_dir(tmp.path()).unwrap().unwrap().exists());
+    assert!(!native_site_dir(tmp.path()).exists());
 }

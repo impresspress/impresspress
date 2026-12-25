@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 pub use impresspress_core::{
     config_vars::{D1_CALLS_PER_INVOCATION_DEFAULT, D1_CALLS_PER_INVOCATION_KEY},
     ui::assets::ASSET_BASE_URL_VAR,
@@ -357,16 +357,33 @@ struct VersionIdentities<'a> {
     prepared: Option<&'a PreparedModule>,
 }
 
+/// The account that a generated config names.
+pub fn account_of(config: &Path) -> Result<String> {
+    let raw =
+        std::fs::read_to_string(config).with_context(|| format!("read {}", config.display()))?;
+    let value: toml::Value =
+        toml::from_str(&raw).with_context(|| format!("parse {}", config.display()))?;
+    let account = value.get("account_id").and_then(toml::Value::as_str);
+    account.map(str::to_owned).with_context(|| {
+        format!(
+            "{} names no account_id. Run `impresspress build --target cloudflare` again.",
+            config.display()
+        )
+    })
+}
+
 /// Refuse the project's wrangler overrides when they set a secret as a var
-/// ([`refuse_secrets_in_vars`]), as generating any config from them does. For a
-/// deploy, which has to know before it asks the account anything.
+/// ([`refuse_secrets_in_vars`]) or name another account
+/// ([`refuse_another_account`]), as generating any config from them does. For
+/// a deploy, which has to know before it asks the account anything.
 pub fn check_overrides(cfg: &CloudflareConfig, repo_root: &Path) -> Result<()> {
     with_overrides(cfg, repo_root, ConfigRole::Build).map(drop)
 }
 
 /// The main Worker's config for `role`: the base with the project's wrangler
 /// overrides merged over it, which may set no secret as a var
-/// ([`refuse_secrets_in_vars`]).
+/// ([`refuse_secrets_in_vars`]) and name no other account
+/// ([`refuse_another_account`]).
 fn with_overrides(
     cfg: &CloudflareConfig,
     repo_root: &Path,
@@ -379,10 +396,32 @@ fn with_overrides(
             .with_context(|| format!("read overrides {}", abs.display()))?;
         let overrides: toml::Value =
             toml::from_str(&raw).with_context(|| format!("parse overrides {}", abs.display()))?;
+        refuse_another_account(&overrides, cfg, rel)?;
         deep_merge(&mut value, overrides);
     }
     refuse_secrets_in_vars(&value, cfg)?;
     Ok(value)
+}
+
+/// Refuse `overrides`, read from `path`, when they set an `account_id` other
+/// than the one the project resolved. Wrangler takes the one in a config over
+/// the one in its environment, so part of a deploy would go to each.
+fn refuse_another_account(
+    overrides: &toml::Value,
+    cfg: &CloudflareConfig,
+    path: &Path,
+) -> Result<()> {
+    match overrides.get("account_id") {
+        Some(account) if account.as_str() != Some(&cfg.account_id) => bail!(
+            "{} sets account_id = {account}, but this project's account is {:?} \
+             (CLOUDFLARE_ACCOUNT_ID, or else account_id under [cloudflare] in impresspress.toml): \
+             take account_id out of {}, and set the account you want in one of those two",
+            path.display(),
+            cfg.account_id,
+            path.display()
+        ),
+        _ => Ok(()),
+    }
 }
 
 fn generate_named(

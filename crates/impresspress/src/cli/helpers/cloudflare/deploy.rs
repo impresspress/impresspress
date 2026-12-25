@@ -828,8 +828,16 @@ pub struct UiAssetUploadReport {
 /// See the call site in `cli::flows::embed_cloudflare::deploy` for what
 /// happens when the CLI is built without this feature.
 #[cfg(feature = "embed-assets")]
-pub fn r2_upload_ui_assets(wrangler: &Wrangler, bucket: &str) -> Result<UiAssetUploadReport> {
-    let mut client = WranglerR2Client { wrangler, bucket };
+pub fn r2_upload_ui_assets(
+    wrangler: &Wrangler,
+    config: &Path,
+    bucket: &str,
+) -> Result<UiAssetUploadReport> {
+    let mut client = WranglerR2Client {
+        wrangler,
+        config,
+        bucket,
+    };
     r2_upload_ui_assets_with_client(&mut client, OBJECT_RETRY_SECS)
 }
 
@@ -873,13 +881,18 @@ pub fn r2_upload_ui_assets_with_client<C: R2ObjectClient>(
 /// version-aware Worker is promoted.
 pub fn r2_upload_release(
     wrangler: &Wrangler,
+    config: &Path,
     bucket: &str,
     assets_root: &Path,
     release: &ReleaseManifest,
     worker_version_id: &str,
     wasm_sha256: &str,
 ) -> Result<R2ReleaseUploadReport> {
-    let mut client = WranglerR2Client { wrangler, bucket };
+    let mut client = WranglerR2Client {
+        wrangler,
+        config,
+        bucket,
+    };
     r2_upload_release_with_client(
         &mut client,
         assets_root,
@@ -901,13 +914,18 @@ const OBJECT_RETRY_SECS: &[u64] = &[2, 5, 15];
 /// release manifest are not redundantly uploaded twice.
 pub fn r2_upload_final_deployment_record(
     wrangler: &Wrangler,
+    config: &Path,
     bucket: &str,
     release: &ReleaseManifest,
     worker_version_id: &str,
     wasm_sha256: &str,
     prepared_plan_hash: &str,
 ) -> Result<String> {
-    let mut client = WranglerR2Client { wrangler, bucket };
+    let mut client = WranglerR2Client {
+        wrangler,
+        config,
+        bucket,
+    };
     // Retries matter here too: the database is already migrated, and nothing
     // is promoted yet, so a lone spurious wrangler failure would stop the
     // deploy between the two.
@@ -941,8 +959,11 @@ pub trait R2ObjectClient {
     fn get_bytes(&mut self, key: &str) -> Result<Vec<u8>>;
 }
 
+/// R2 through `wrangler r2 object`, given the Worker's own config: without one
+/// it takes the account of a `wrangler.toml` it finds in the project's folder.
 struct WranglerR2Client<'a> {
     wrangler: &'a Wrangler,
+    config: &'a Path,
     bucket: &'a str,
 }
 
@@ -959,7 +980,8 @@ impl R2ObjectClient for WranglerR2Client<'_> {
             .command()
             .args(["r2", "object", "put", &self.object_path(key), "--file"])
             .arg(path)
-            .args(["--content-type", content_type, "--remote"])
+            .args(["--content-type", content_type, "--remote", "--config"])
+            .arg(self.config)
             .status()
             .context("run wrangler r2 object put")?;
         if !status.success() {
@@ -981,7 +1003,9 @@ impl R2ObjectClient for WranglerR2Client<'_> {
                 "--content-type",
                 content_type,
                 "--remote",
+                "--config",
             ])
+            .arg(self.config)
             .stdin(Stdio::piped())
             .spawn()
             .context("spawn wrangler r2 object put")?;
@@ -1009,7 +1033,9 @@ impl R2ObjectClient for WranglerR2Client<'_> {
                 &self.object_path(key),
                 "--pipe",
                 "--remote",
+                "--config",
             ])
+            .arg(self.config)
             .output()
             .context("run wrangler r2 object get")?;
         if !output.status.success() {

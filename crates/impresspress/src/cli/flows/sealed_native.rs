@@ -36,10 +36,11 @@ async fn prepare(repo_root: &Path) -> Result<()> {
     blocks::build_all(repo_root).await?;
 
     // 2. Frontend copy.
-    let site_dir = frontend::stage_native_site(repo_root)?;
+    frontend::stage_native_site(repo_root).map_err(|e| anyhow::anyhow!("copy frontend: {e}"))?;
 
     // 3. Optional overlays from impresspress.toml.
-    if let (Some((cfg, root)), Some(dst)) = (cfg, site_dir) {
+    if let Some((cfg, root)) = cfg {
+        let dst = frontend::native_site_dir(&root);
         overlays::apply_overlays(&cfg, &root, &dst)?;
     }
     Ok(())

@@ -208,7 +208,14 @@ fn every_wrangler_command_of_a_deploy_is_told_the_projects_account() {
         ),
     ] {
         let programs = cloudflare_cli::stand_ins();
-        let (ok, said, _) = deploy_with(programs.path(), prepared(), failing, exports);
+        let (ok, said, commands) = deploy_with(programs.path(), prepared(), failing, exports);
+        for command in commands.iter().filter(|run| run.starts_with("r2 ")) {
+            // Without a config wrangler looks for one, which can name any account.
+            assert!(
+                command.contains("/target/impresspress-cloudflare/wrangler.toml"),
+                "{command}"
+            );
+        }
         assert_eq!(ok, failing.is_none(), "{said}");
         assert_says(&said, &[&format!("-> Cloudflare account {account}\n")]);
 

@@ -82,16 +82,18 @@ pub fn stand_ins() -> tempfile::TempDir {
     programs
 }
 
-/// Run the CLI's binary in a project that has been built and has these wrangler
-/// overrides, with `exports` in its environment. Returns whether it succeeded,
-/// what it said (on stdout, then on stderr), and the commands it ran: the only
-/// programs it finds are the [`stand_ins`] in `programs`.
+/// [`run_in`] a new [`project`] with these wrangler overrides.
 pub fn run_cli(
     programs: &Path,
     overrides: &str,
     arguments: &[&str],
     exports: &[(&str, &str)],
 ) -> (bool, String, Vec<String>) {
+    run_in(project(overrides).path(), programs, arguments, exports)
+}
+
+/// A project that has been built and has these wrangler overrides.
+pub fn project(overrides: &str) -> tempfile::TempDir {
     let project = tempfile::tempdir().unwrap();
     let built = project.path().join("target/impresspress-cloudflare");
     fs::create_dir_all(&built).unwrap();
@@ -119,14 +121,29 @@ bucket_name = "site-assets"
 "#,
         ),
         (project.path().join("wrangler.overrides.toml"), overrides),
-        (built.join("wrangler.toml"), "name = \"site\"\n"),
+        (
+            built.join("wrangler.toml"),
+            "name = \"site\"\naccount_id = \"acct\"\n",
+        ),
     ] {
         fs::write(file, text).unwrap();
     }
+    project
+}
 
+/// Run the CLI's binary in the folder `project`, with `exports` in its
+/// environment. Returns whether it succeeded, what it said (on stdout, then on
+/// stderr), and the commands it ran: the only programs it finds are the
+/// [`stand_ins`] in `programs`.
+pub fn run_in(
+    project: &Path,
+    programs: &Path,
+    arguments: &[&str],
+    exports: &[(&str, &str)],
+) -> (bool, String, Vec<String>) {
     let ran = Command::new(env!("CARGO_BIN_EXE_impresspress"))
         .args(arguments)
-        .current_dir(project.path())
+        .current_dir(project)
         .env_clear()
         .env("PATH", programs)
         .envs(exports.iter().copied())

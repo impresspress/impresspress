@@ -17,7 +17,10 @@ pub async fn build(repo_root: &Path, release: bool) -> Result<()> {
     // 1. wafer build per block.
     blocks::build_all(repo_root).await?;
 
-    // 2. cargo build the user's bin crate.
+    // 2. Frontend copy (if any).
+    frontend::stage_native_site(repo_root).map_err(|e| anyhow!("copy frontend: {e}"))?;
+
+    // 3. cargo build the user's bin crate.
     let mut cargo = tokio::process::Command::new("cargo");
     cargo.arg("build");
     if release {
@@ -31,10 +34,6 @@ pub async fn build(repo_root: &Path, release: bool) -> Result<()> {
     }
     cargo.current_dir(repo_root);
     cmd::run("cargo build", cargo).await?;
-
-    // 3. Frontend copy (if any). Last, because it loads the app's env file,
-    // which is not for the builds.
-    frontend::stage_native_site(repo_root)?;
 
     let profile = if release { "release" } else { "debug" };
     println!("built embed × native ({profile})");
