@@ -393,14 +393,13 @@ async fn run_deploy(
     let leftovers = password_hasher::check_pepper_placement(
         &cf_deploy::wrangler_secret_names(&wrangler_cli, &wrangler_toml)?,
         &cf_deploy::wrangler_secret_names(&wrangler_cli, &hasher_toml)?,
-        &site,
         &first_create::Worker::password_hasher(&cfg),
     )?;
     deployment_gate.pepper_placement_checked()?;
     for name in leftovers {
         eprintln!(
             "-> note: {name} is on the password-hasher Worker and still on {} too, which no \
-             longer reads it. Delete it there, {}:\n     {}",
+             longer reads it once this deploy is live. Delete it there then, {}:\n     {}",
             cfg.worker_name,
             first_create::in_the_account(&cfg.account_id),
             password_hasher::delete_leftover_command(name, &site)

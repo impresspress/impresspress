@@ -816,7 +816,7 @@ fn refuse_secrets_in_vars(value: &toml::Value, cfg: &CloudflareConfig) -> Result
                     "{var} is set under {table} in the wrangler overrides, where it is plain \
                      text (in the file and in the Cloudflare dashboard), and where the main \
                      Worker does not read it: the password-hasher Worker does the hashing. \
-                     Remove it, and set it there, {}:\n  {}",
+                     Remove it. If that Worker has none yet, set it there, {}:\n  {}",
                     in_the_account(&cfg.account_id),
                     Worker::password_hasher(cfg).command(&format!("secret put {var}"))
                 );
@@ -878,8 +878,8 @@ fn refuse_first_admin_in_vars(
     let mut remove = "Take them out of the overrides.".to_string();
     if has(PASSWORD) && !has(EMAIL) {
         remove += &format!(
-            " If {EMAIL} is a secret of the Worker, delete that too, because a site without \
-             accounts does not start with the email alone:{}",
+            " If the site has no accounts yet and {EMAIL} is a secret of the Worker, delete \
+             that too, because such a site does not start with the email alone:{}",
             line(format!("secret delete {EMAIL}"))
         );
     }
