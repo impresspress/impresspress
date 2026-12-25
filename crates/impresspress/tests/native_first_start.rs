@@ -244,20 +244,35 @@ from = "banner.txt"
 to = "lines/top.txt"
 "#;
 
-/// A storage folder or a database in `public` would make the server's files
-/// pages.
+/// A file of the server's own in `public` would be a page: the start is
+/// refused before the server makes anything, there or in its data folder.
 #[tokio::test]
 async fn the_servers_files_in_public_are_refused() {
     for (setting, place) in [
         ("IMPRESSPRESS_STORAGE_ROOT", "public/files"),
         ("IMPRESSPRESS_DB_PATH", "public/site.db"),
+        ("IMPRESSPRESS_DB_PATH", "public/new/site.db"),
+        ("IMPRESSPRESS_MODEL_CACHE_DIR", "public/models"),
+        ("IMPRESSPRESS_ENV_FILE", "public/site.env"),
+        ("WAFER_LOCKFILE", "public/wafer.lock"),
+        ("AWS_SHARED_CREDENTIALS_FILE", "public/credentials"),
+        ("AWS_CONFIG_FILE", "public/config"),
+        ("AWS_WEB_IDENTITY_TOKEN_FILE", "public/token"),
     ] {
         let project = Project::new();
         std::fs::create_dir(project.path("public")).expect("create public");
+        std::fs::write(project.path("public/site.env"), "A=b").expect("write an env file");
         let printed = project.refused(&[(setting, OsStr::new(place))]).await;
         for part in [place, "anybody can read as pages"] {
             assert!(printed.contains(part), "{part} missing from: {printed}");
         }
+        let names = |folder: &str| {
+            let entries = std::fs::read_dir(project.path(folder)).expect("read the folder");
+            let name = |entry: std::io::Result<std::fs::DirEntry>| entry.unwrap().file_name();
+            entries.map(name).collect::<Vec<_>>()
+        };
+        assert_eq!(names("public"), ["site.env"], "{setting}");
+        assert!(!project.path("data").exists(), "{setting}");
     }
 }
 

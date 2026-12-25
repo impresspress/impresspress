@@ -120,7 +120,10 @@ fn the_site_is_the_page_folder_of_a_native_server() {
 
     let report = stage(root, &out, None, Path::new(""), &[]).unwrap();
 
-    assert_eq!(report.site_dir, impresspress_server::page_folder(root));
+    assert_eq!(
+        report.site_dir,
+        impresspress_server::page_folder(root).unwrap()
+    );
     assert!(report.site_dir.unwrap().ends_with("frontend/build"));
     assert_eq!(
         staged_keys(&out),

@@ -119,6 +119,16 @@ pub async fn run(
     run_with_overlays(repo_root, listener_flow, hooks, port, Vec::new()).await
 }
 
+/// The settings, beside the server's own, that name a file which a library of
+/// the server reads: wafer-run's lock file, and what the AWS SDK of the S3
+/// storage takes its credentials from.
+const FILES_NAMED_BY_A_SETTING: &[&str] = &[
+    "WAFER_LOCKFILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+];
+
 /// [`run`] with `overlays`: files and folders laid over the project's pages,
 /// each at a path from the site's root. A later one lies over an earlier one.
 pub async fn run_with_overlays(
@@ -132,7 +142,8 @@ pub async fn run_with_overlays(
     // `repo_root` so the boot path doesn't depend on the process cwd —
     // mutating cwd globally would leak into anything else this binary
     // (or a future caller) spawns.
-    load_dotenv(repo_root).context("refusing to start: the env file cannot be loaded")?;
+    let env_file =
+        load_dotenv(repo_root).context("refusing to start: the env file cannot be loaded")?;
 
     // 2. Initialize tracing / logging
     let log_format = env_value("IMPRESSPRESS_LOG_FORMAT")?.unwrap_or_else(|| "text".into());
@@ -154,6 +165,23 @@ pub async fn run_with_overlays(
         storage = %infra.storage_type,
         "infrastructure config loaded"
     );
+
+    // 3b. The project's pages. Before anything is opened or made: a setting
+    // that puts a file of the server among them has to leave none there.
+    let serves = || "refusing to start: the project's pages cannot be served";
+    let pages =
+        Pages::new(page_folder(repo_root).with_context(serves)?, overlays).with_context(serves)?;
+    let mut private = vec![
+        env_file,
+        PathBuf::from(&infra.db_path),
+        PathBuf::from(&infra.storage_root),
+        PathBuf::from(&infra.model_cache_dir),
+    ];
+    private.extend(FILES_NAMED_BY_A_SETTING.iter().filter_map(|setting| {
+        let path = std::env::var_os(setting).filter(|path| !path.is_empty())?;
+        Some(PathBuf::from(path))
+    }));
+    pages.refuse(repo_root, &private).with_context(serves)?;
 
     // 4. Collect app config vars from env (every key carrying `__`; the
     // declared ones are seeded into the variables table below).
@@ -178,9 +206,6 @@ pub async fn run_with_overlays(
     )
     .await
     .context("construct database service")?;
-
-    let pages = Pages::new(page_folder(repo_root), overlays)
-        .context("refusing to start: the project's pages cannot be served")?;
 
     // 5b-7b. Seed, load, and build the runtime (shared with the tests).
     let wafer = start_with_pages(
@@ -516,10 +541,7 @@ async fn build_with_pages(
         impresspress_native::make_storage_service(&infra.storage_type, &infra.storage_root)
             .await
             .context("construct storage service")?;
-    let private = [infra.storage_root.as_str(), infra.db_path.as_str()];
-    let storage = pages
-        .in_front_of(storage, &private)
-        .context("refusing to start: the project's pages cannot be served")?;
+    let storage = pages.in_front_of(storage);
 
     // 10. Load admin-created WRAP grants through the platform database
     //     service — the same reader the Cloudflare target uses — so every

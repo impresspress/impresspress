@@ -7,6 +7,7 @@
 
 use std::{
     collections::BTreeMap,
+    fs::Metadata,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -25,11 +26,19 @@ use wafer_core::interfaces::storage::service::{
 pub const PAGE_FOLDERS: &[&str] = &["frontend/build", "public"];
 
 /// The folder of `project`'s own pages: the first of [`PAGE_FOLDERS`] it has.
-pub fn page_folder(project: &Path) -> Option<PathBuf> {
-    PAGE_FOLDERS
-        .iter()
-        .map(|folder| project.join(folder))
-        .find(|folder| folder.is_dir())
+/// One that cannot be looked at is an error, not a missing one.
+pub fn page_folder(project: &Path) -> Result<Option<PathBuf>> {
+    for folder in PAGE_FOLDERS {
+        let folder = project.join(folder);
+        match std::fs::metadata(&folder) {
+            Ok(found) if found.is_dir() => return Ok(Some(folder)),
+            Err(error) if !is_absent(&error) => {
+                return Err(error).with_context(|| format!("read {}", folder.display()))
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 /// The pages a native server serves.
@@ -50,10 +59,13 @@ impl Pages {
     /// the site's root.
     pub(crate) fn new(folder: Option<PathBuf>, overlays: Vec<(PathBuf, String)>) -> Result<Self> {
         let mut sources: Vec<(PathBuf, String)> = Vec::new();
-        sources.extend(folder.iter().map(|folder| (folder.clone(), String::new())));
+        if let Some(folder) = &folder {
+            readable(folder)?;
+            sources.push((folder.clone(), String::new()));
+        }
         for (from, to) in overlays {
             let lay = || format!("lay {} over the pages at {to:?}", from.display());
-            let is_folder = std::fs::metadata(&from).with_context(lay)?.is_dir();
+            let is_folder = readable(&from).with_context(lay)?;
             if to.starts_with('/') {
                 bail!("{}: write the path without the first `/`", lay());
             }
@@ -69,8 +81,11 @@ impl Pages {
                 bail!("{}: a file needs a path of its own", lay());
             }
             for (below, at) in &sources {
-                let there = below_path(&page, at).and_then(|rest| find(below, rest));
-                if there.is_some_and(|there| there.is_dir() != is_folder) {
+                let Some(rest) = below_path(&page, at) else {
+                    continue;
+                };
+                let there = find(below, rest).with_context(lay)?;
+                if there.is_some_and(|(_, there)| there.is_dir() != is_folder) {
                     bail!("{}: a file and a folder cannot have the same path", lay());
                 }
             }
@@ -79,44 +94,114 @@ impl Pages {
         Ok(Self { folder, sources })
     }
 
-    /// `storage` with these pages in front of it. `private` are the server's
-    /// own files and folders, which may not lie among the pages.
-    pub(crate) fn in_front_of(
-        self,
-        storage: Arc<dyn StorageService>,
-        private: &[&str],
-    ) -> Result<Arc<dyn StorageService>> {
-        if self.sources.is_empty() {
-            tracing::info!(
-                "the project has no pages' folder; its pages are the ones in the storage"
-            );
-            return Ok(storage);
-        }
+    /// Refuse pages with a file or folder of the server's own among them:
+    /// `private`, whether it is there or the server would make it. Refuse
+    /// pages with the folder of `project` in them too. Its settings, its code
+    /// and its data would all be pages, and no list names every such file.
+    pub(crate) fn refuse(&self, project: &Path, private: &[PathBuf]) -> Result<()> {
         for (source, _) in &self.sources {
             let real = source
                 .canonicalize()
                 .with_context(|| format!("find {}", source.display()))?;
+            if places(project)?
+                .iter()
+                .any(|place| place.starts_with(&real))
+            {
+                bail!(
+                    "the project's own folder is in {}, so anybody could read all of its files \
+                     as pages: give the pages a folder of their own",
+                    source.display()
+                );
+            }
             for private in private {
-                // One that does not exist holds nothing.
-                if Path::new(private)
-                    .canonicalize()
-                    .is_ok_and(|private| private.starts_with(&real))
+                if places(private)?
+                    .iter()
+                    .any(|place| place.starts_with(&real))
                 {
                     bail!(
-                        "{private} is in {}, whose files anybody can read as pages: move it out \
-                         of there",
+                        "{} is in {}, whose files anybody can read as pages: move it out of \
+                         there, and change the setting that names it",
+                        private.display(),
                         source.display()
                     );
                 }
             }
         }
+        Ok(())
+    }
+
+    /// `storage` with these pages in front of it.
+    pub(crate) fn in_front_of(self, storage: Arc<dyn StorageService>) -> Arc<dyn StorageService> {
+        if self.sources.is_empty() {
+            tracing::info!(
+                "the project has no pages' folder; its pages are the ones in the storage"
+            );
+            return storage;
+        }
         let sources: Vec<_> = self.sources.iter().map(|(from, _)| from).collect();
         tracing::info!(folders = ?sources, "the project's pages are served from their files");
-        Ok(Arc::new(PagesInFront {
+        Arc::new(PagesInFront {
             pages: self,
             storage,
-        }))
+        })
     }
+}
+
+/// Read the file or folder `source` once, so that one the server may not read
+/// stops the start. The answer is whether it is a folder.
+fn readable(source: &Path) -> Result<bool> {
+    let read = || {
+        let is_folder = std::fs::metadata(source)?.is_dir();
+        if is_folder {
+            // Its names, and what one of them is: two permissions.
+            std::fs::read_dir(source)?;
+            std::fs::metadata(source.join("."))?;
+        } else {
+            std::fs::File::open(source)?;
+        }
+        Ok::<_, std::io::Error>(is_folder)
+    };
+    read().with_context(|| format!("read {}", source.display()))
+}
+
+/// The two places of `path`, which need not exist: the one it leads to, and
+/// the one it is in itself when it is a link. SQLite and the migration lock
+/// make files beside a database.
+fn places(path: &Path) -> Result<[PathBuf; 2]> {
+    let path = std::path::absolute(path).with_context(|| format!("find {}", path.display()))?;
+    let itself = match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) => leads_to(folder, MAX_LINKS).join(name),
+        _ => path.clone(),
+    };
+    Ok([leads_to(&path, MAX_LINKS), itself])
+}
+
+/// How many links that lead to nothing yet [`leads_to`] follows.
+const MAX_LINKS: usize = 40;
+
+/// Where `path` is, or would be made: the real path of the nearest folder above
+/// it that exists, and the names that are missing below it.
+fn leads_to(path: &Path, links: usize) -> PathBuf {
+    for above in path.ancestors() {
+        let mut real = match (above.canonicalize(), above.read_link()) {
+            (Ok(real), _) => real,
+            // A link to what is not there: whoever writes to it makes that.
+            (_, Ok(target)) if links > 0 => {
+                leads_to(&above.parent().unwrap_or(above).join(target), links - 1)
+            }
+            _ => continue,
+        };
+        for name in path.strip_prefix(above).unwrap_or(path).components() {
+            match name {
+                Component::ParentDir => {
+                    real.pop();
+                }
+                name => real.push(name),
+            }
+        }
+        return real;
+    }
+    path.to_owned()
 }
 
 struct PagesInFront {
@@ -157,26 +242,33 @@ fn is_servable(name: &str) -> bool {
         && (!name.starts_with('.') || name == ".well-known")
 }
 
-/// The file or folder of the page path `page` in `source`. Links in it are
-/// passed over, as in a Cloudflare deploy: they can lead out of the project.
-fn find(source: &Path, page: &str) -> Option<PathBuf> {
-    let mut path = source.to_owned();
-    if page.is_empty() {
-        return Some(path);
-    }
-    for name in page.split('/') {
-        if !is_servable(name) {
-            return None;
+/// The file or folder of the page path `page` in `source`, and what it is.
+/// Links in it are passed over, as in a Cloudflare deploy: they can lead out of
+/// the project.
+fn find(source: &Path, page: &str) -> std::io::Result<Option<(PathBuf, Metadata)>> {
+    let look = || {
+        let mut path = source.to_owned();
+        let mut found = std::fs::metadata(&path)?;
+        for name in page.split('/').filter(|_| !page.is_empty()) {
+            if !is_servable(name) {
+                return Ok(None);
+            }
+            path.push(name);
+            found = std::fs::symlink_metadata(&path)?;
+            if found.is_symlink() {
+                return Ok(None);
+            }
         }
-        path.push(name);
-        if std::fs::symlink_metadata(&path).ok()?.is_symlink() {
-            return None;
-        }
+        Ok(Some((path, found)))
+    };
+    match look() {
+        Err(error) if is_absent(&error) => Ok(None),
+        found => found,
     }
-    Some(path)
 }
 
-/// Whether `error` says that there is no such file.
+/// Whether `error` says that there is no such file. Any other error is one of
+/// the server's, which its operator has to see.
 fn is_absent(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
@@ -191,7 +283,7 @@ fn failed(path: &Path, error: impl std::fmt::Display) -> StorageError {
     StorageError::Internal("the page could not be read".into())
 }
 
-fn info(key: &str, metadata: &std::fs::Metadata) -> ObjectInfo {
+fn info(key: &str, metadata: &Metadata) -> ObjectInfo {
     ObjectInfo {
         key: key.to_owned(),
         size: metadata.len() as i64,
@@ -222,45 +314,61 @@ async fn read(path: &Path, key: &str) -> Result<Option<(Vec<u8>, ObjectInfo)>, S
 }
 
 /// Add every file in the folder `from`, or the file `from` itself, at `key`.
-fn add(from: &Path, key: &str, found: &mut BTreeMap<String, ObjectInfo>) -> std::io::Result<()> {
-    let metadata = std::fs::metadata(from)?;
-    if metadata.is_file() {
-        found.insert(key.to_owned(), info(key, &metadata));
-    }
-    if !metadata.is_dir() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str().filter(|name| is_servable(name)) else {
-            continue;
-        };
-        if entry.file_type()?.is_symlink() {
-            continue;
+fn add(
+    from: &Path,
+    key: &str,
+    found: &mut BTreeMap<String, ObjectInfo>,
+) -> Result<(), StorageError> {
+    let mut entries = || {
+        let metadata = std::fs::metadata(from)?;
+        if metadata.is_file() {
+            found.insert(key.to_owned(), info(key, &metadata));
         }
+        if !metadata.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut below = Vec::new();
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let name = entry.file_name().into_string().ok();
+            if let Some(name) = name.filter(|name| is_servable(name)) {
+                if !entry.file_type()?.is_symlink() {
+                    below.push((entry.path(), name));
+                }
+            }
+        }
+        Ok(below)
+    };
+    let below = match entries() {
+        Err(error) if is_absent(&error) => return Ok(()),
+        entries => entries.map_err(|error| failed(from, error))?,
+    };
+    for (path, name) in below {
         let key = match key {
-            "" => name.to_owned(),
+            "" => name,
             folder => format!("{folder}/{name}"),
         };
-        match add(&entry.path(), &key, found) {
-            Err(error) if !is_absent(&error) => return Err(error),
-            _ => {}
-        }
+        add(&path, &key, found)?;
     }
     Ok(())
 }
 
 impl PagesInFront {
     /// The project's file for the storage path `path`.
-    fn file(&self, path: &str) -> Option<PathBuf> {
-        let page = in_site(path)?;
-        self.pages
-            .sources
-            .iter()
-            .rev()
-            .filter_map(|(from, at)| find(from, below_path(page, at)?))
-            .find(|file| file.is_file())
+    fn file(&self, path: &str) -> Result<Option<PathBuf>, StorageError> {
+        let Some(page) = in_site(path) else {
+            return Ok(None);
+        };
+        for (from, at) in self.pages.sources.iter().rev() {
+            let Some(rest) = below_path(page, at) else {
+                continue;
+            };
+            let found = find(from, rest).map_err(|error| failed(&from.join(rest), error))?;
+            if let Some((file, _)) = found.filter(|(_, found)| found.is_file()) {
+                return Ok(Some(file));
+            }
+        }
+        Ok(None)
     }
 
     /// The object `key` in `folder` if it is a page of the project's, and
@@ -271,7 +379,7 @@ impl PagesInFront {
         key: &str,
     ) -> Result<Option<(Vec<u8>, ObjectInfo)>, StorageError> {
         let path = format!("{folder}/{key}");
-        if let Some(file) = self.file(&path) {
+        if let Some(file) = self.file(&path)? {
             if let Some(page) = read(&file, key).await? {
                 return Ok(Some(page));
             }
@@ -285,7 +393,7 @@ impl PagesInFront {
     /// Refuse to change the storage path `path` where the project has the page.
     fn refuse_change(&self, path: &str) -> Result<(), StorageError> {
         let its = self.pages.folder.is_some() && in_site(path).is_some();
-        if its || self.file(path).is_some() {
+        if its || self.file(path)?.is_some() {
             return Err(files_of_the_project());
         }
         Ok(())
@@ -327,10 +435,7 @@ impl PagesInFront {
         tokio::task::spawn_blocking(move || {
             let mut found = BTreeMap::new();
             for (from, at) in sources {
-                match add(&from, &at, &mut found) {
-                    Err(error) if !is_absent(&error) => return Err(failed(&from, error)),
-                    _ => {}
-                }
+                add(&from, &at, &mut found)?;
             }
             Ok(found)
         })
@@ -493,9 +598,10 @@ mod tests {
                 .iter()
                 .map(|(from, to)| (self.around.path().join(from), (*to).to_owned()))
                 .collect();
-            let root = self.around.path().join("storage");
-            Pages::new(page_folder(self.around.path()), overlays)?
-                .in_front_of(self.storage.clone(), &[root.to_str().unwrap()])
+            let project = self.around.path();
+            let pages = Pages::new(page_folder(project)?, overlays)?;
+            pages.refuse(project, &[project.join("storage")])?;
+            Ok(pages.in_front_of(self.storage.clone()))
         }
     }
 
@@ -523,11 +629,11 @@ mod tests {
     #[test]
     fn the_first_folder_a_project_has_is_its_page_folder() {
         let project = tempfile::tempdir().unwrap();
-        assert_eq!(page_folder(project.path()), None);
+        assert_eq!(page_folder(project.path()).unwrap(), None);
         for folder in ["public", "frontend/build"] {
             let folder = project.path().join(folder);
             fs::create_dir_all(&folder).unwrap();
-            assert_eq!(page_folder(project.path()), Some(folder));
+            assert_eq!(page_folder(project.path()).unwrap(), Some(folder));
         }
     }
 
@@ -769,25 +875,123 @@ mod tests {
         }
     }
 
-    /// The server's own files do not lie among the pages, also through a link.
-    /// Pages in the storage folder are pages like any other.
+    /// The server's own files do not lie among the pages, whether they are
+    /// there or not yet, and by whatever way their paths lead there. Pages in
+    /// the storage folder are pages like any other.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_servers_files_among_the_pages_are_refused() {
         use std::os::unix::fs::symlink;
 
-        for target in ["storage", "."] {
-            let site = Site::new().await;
-            let around = site.around.path();
-            symlink(around.join(target), around.join("public")).unwrap();
-            let error = site.start(&[]).err().unwrap().to_string();
-            assert!(error.contains("storage is in "), "{error}");
+        let site = Site::new().await;
+        site.write("public/index.html", "home");
+        site.write("public/kept.env", "A=b");
+        let project = site.around.path();
+        for (target, link) in [
+            ("public/files", "later"),
+            ("later/deeper", "links"),
+            ("public", "pages"),
+            ("../elsewhere", "public/out"),
+        ] {
+            symlink(target, project.join(link)).unwrap();
         }
+        let pages = Pages::new(page_folder(project).unwrap(), Vec::new()).unwrap();
+        let refuse = |path: &str| pages.refuse(project, &[project.join(path)]);
+        for path in [
+            "public",
+            "public/kept.env",
+            "public/data/site.db",
+            "none/../public/site.db",
+            "pages/site.db",
+            "later",
+            "links/site.db",
+            // It leads out, and has its lock file beside it.
+            "public/out",
+        ] {
+            let error = refuse(path).unwrap_err().to_string();
+            assert!(error.contains(" is in ") && error.contains(path), "{error}");
+        }
+        for path in [
+            "storage",
+            "data/site.db",
+            "publicity/site.db",
+            "public/../a.db",
+        ] {
+            refuse(path).unwrap();
+        }
+
         let site = Site::new().await;
         site.write("storage/pages/index.html", "home");
-        let around = site.around.path();
-        symlink(around.join("storage/pages"), around.join("public")).unwrap();
+        symlink("storage/pages", site.around.path().join("public")).unwrap();
         let server = site.start(&[]).unwrap();
         assert_eq!(page(&server, "index.html").await.unwrap(), "home");
+    }
+
+    /// The pages have a folder of their own: with the project's, or one above
+    /// it, everything in the project would be a page.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_projects_own_folder_is_no_folder_of_pages() {
+        for target in [".", ".."] {
+            let site = Site::new().await;
+            let project = site.around.path();
+            std::os::unix::fs::symlink(target, project.join("public")).unwrap();
+            let error = site.start(&[]).err().unwrap().to_string();
+            assert!(error.contains("the project's own folder is in "), "{error}");
+        }
+        let site = Site::new().await;
+        let error = site.start(&[(".", "all")]).err().unwrap().to_string();
+        assert!(error.contains("the project's own folder is in "), "{error}");
+    }
+
+    /// Only a file that is not there is a missing page. A file or folder that
+    /// the server may not read is an error, whose answer names no path, and
+    /// stops the start when it is one that the project names.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pages_that_cannot_be_read_are_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let site = Site::new().await;
+        site.write("public/index.html", "home");
+        site.write("public/closed/a.html", "a");
+        site.write("banner.txt", "hello");
+        let mode = |file: &str, mode| {
+            let file = site.around.path().join(file);
+            fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let server = site.start(&[]).unwrap();
+        mode("public/closed", 0o000);
+        mode("public/index.html", 0o000);
+        let captured = |error: StorageError| {
+            let error = error.to_string();
+            assert!(error.contains("the page could not be read"), "{error}");
+        };
+        for key in ["closed/a.html", "index.html"] {
+            captured(server.get(SITE_STORAGE_FOLDER, key).await.err().unwrap());
+        }
+        let all = ListOptions::default();
+        captured(server.list(SITE_STORAGE_FOLDER, &all).await.err().unwrap());
+        assert_eq!(page(&server, "none.html").await, None);
+
+        // Neither its names alone nor what they are alone is enough.
+        for closed in [0o000, 0o400, 0o100] {
+            mode("public", closed);
+            let error = format!("{:#}", site.start(&[]).err().unwrap());
+            assert!(
+                error.contains("public") && error.contains("denied"),
+                "{error}"
+            );
+        }
+        mode("public", 0o700);
+        mode("public/closed", 0o700);
+        mode("banner.txt", 0o000);
+        let error = site.start(&[("banner.txt", "a.txt")]).err().unwrap();
+        assert!(format!("{error:#}").contains("denied"), "{error:#}");
+
+        let site = Site::new().await;
+        std::os::unix::fs::symlink("public", site.around.path().join("public")).unwrap();
+        let error = format!("{:#}", site.start(&[]).err().unwrap());
+        assert!(error.contains("public"), "{error}");
     }
 }
