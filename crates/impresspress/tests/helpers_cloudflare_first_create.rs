@@ -64,7 +64,7 @@ fn the_existence_check_reads_wranglers_three_answers() {
 
     let tmp = tempfile::tempdir().unwrap();
     let config = tmp.path().join("wrangler.toml");
-    let wrangler = Wrangler::at(fake_wrangler(tmp.path(), "exists"), "acct");
+    let wrangler = Wrangler::at(fake_wrangler(tmp.path(), "exists"));
 
     assert!(wrangler.worker_exists(&config).unwrap());
     fs::write(tmp.path().join("status"), "absent").unwrap();
@@ -90,7 +90,7 @@ fn the_existence_check_reads_wranglers_three_answers() {
 #[test]
 fn a_first_deploy_creates_the_worker_and_the_next_one_needs_its_token() {
     let tmp = tempfile::tempdir().unwrap();
-    let wrangler = Wrangler::at(fake_wrangler(tmp.path(), "absent"), "acct");
+    let wrangler = Wrangler::at(fake_wrangler(tmp.path(), "absent"));
     let placeholder =
         generate_placeholder(&sample_cfg(), &tmp.path().join("first-create")).unwrap();
 
@@ -214,10 +214,31 @@ fn deploy_secret_needs_only_the_account_of_the_built_config() {
     let (ok, said, commands) = run_in(project.path(), programs.path(), &command, &[]);
     assert!(ok, "{said}");
     assert_eq!(commands.len(), 2, "{commands:?}");
-    assert_eq!(
-        fs::read_to_string(programs.path().join("accounts")).unwrap(),
-        "acct secret put\n".repeat(2)
+    let accounts = fs::read_to_string(programs.path().join("accounts")).unwrap();
+    assert!(
+        accounts.lines().all(|line| line.starts_with("acct ")),
+        "{accounts}"
     );
+    assert!(said.contains("-> Cloudflare account acct\n"), "{said}");
+}
+
+/// `deploy secret` works in the account of the built config. An exported other
+/// account stops it before it sets anything, and it names both; the same one,
+/// and an empty value, do not.
+#[test]
+fn deploy_secret_stops_when_another_account_is_exported() {
+    let command = ["deploy", "--target", "cloudflare", "secret"];
+    for (exported, stops) in [("acct-other", true), ("acct", false), ("", false)] {
+        let exports = [("CLOUDFLARE_ACCOUNT_ID", exported)];
+        let (ok, said, commands) = run_cli(stand_ins().path(), "", &command, &exports);
+        assert_eq!(ok, !stops, "{exported:?}: {said}");
+        assert_eq!(commands.len(), if stops { 0 } else { 2 }, "{commands:?}");
+        if stops {
+            for part in ["is acct-other,", "account acct.", "impresspress build"] {
+                assert!(said.contains(part), "{part} missing from: {said}");
+            }
+        }
+    }
 }
 
 /// Wrangler overrides that name another account than the project stop a deploy

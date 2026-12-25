@@ -83,6 +83,40 @@ fn resolve_uses_env_when_toml_missing_values() {
     assert_eq!(cfg.r2.bucket_name, "bucket-env");
 }
 
+/// An empty value, like an unset secret of a CI job, is one that is not set:
+/// in the environment `impresspress.toml` answers, and empty there too it is
+/// refused by name.
+#[test]
+fn an_empty_value_is_not_set() {
+    let names = [
+        "CLOUDFLARE_ACCOUNT_ID",
+        "IMPRESSPRESS_CLOUDFLARE_WORKER_NAME",
+        "IMPRESSPRESS_CLOUDFLARE_COMPATIBILITY_DATE",
+        "IMPRESSPRESS_CLOUDFLARE_D1_DATABASE_NAME",
+        "IMPRESSPRESS_CLOUDFLARE_D1_DATABASE_ID",
+        "IMPRESSPRESS_CLOUDFLARE_R2_BUCKET_NAME",
+        "IMPRESSPRESS_CLOUDFLARE_HEAD_SAMPLING_RATE",
+    ];
+    for empty in ["", " "] {
+        let cfg = parse_str(FULL_TOML)
+            .resolve(fake_env(&names.map(|name| (name, empty))))
+            .unwrap();
+        assert_eq!(cfg.account_id, "acct-toml");
+        assert_eq!(cfg.worker_name, "x");
+        assert_eq!(cfg.compatibility_date, "2026-05-01");
+        assert_eq!(cfg.d1.database_name, "x");
+        assert_eq!(cfg.d1.database_id, "00000000-0000-0000-0000-000000000000");
+        assert_eq!(cfg.r2.bucket_name, "x-bucket");
+        assert_eq!(cfg.head_sampling_rate, 1.0);
+
+        let toml = FULL_TOML.replace("acct-toml", empty);
+        for exported in [&[][..], &[(names[0], empty)][..]] {
+            let refused = parse_str(&toml).resolve(fake_env(exported)).unwrap_err();
+            assert!(refused.to_string().contains(names[0]), "{refused}");
+        }
+    }
+}
+
 #[test]
 fn resolve_uses_toml_when_env_empty() {
     let raw = parse_str(FULL_TOML);

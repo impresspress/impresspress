@@ -49,7 +49,8 @@ fn program(dir: &Path, name: &str) -> PathBuf {
 /// * `fails`, when it is there: every command whose line contains its text
 ///   fails.
 ///
-/// The account each invocation is told, then its first two arguments, go to
+/// The account in the config each invocation is given (`none` without a
+/// config), then its first three arguments and the fifth, go to
 /// `dir/accounts`.
 ///
 /// The R2 objects it is given are files under `dir/r2`, read back by
@@ -92,11 +93,16 @@ pub fn run_cli(
     run_in(project(overrides).path(), programs, arguments, exports)
 }
 
-/// A project that has been built and has these wrangler overrides.
+/// The one page of a [`project`]'s site.
+pub const PAGE: &str = "<title>The site</title>";
+
+/// A project that has been built, has a site of one [`PAGE`], and has these
+/// wrangler overrides.
 pub fn project(overrides: &str) -> tempfile::TempDir {
     let project = tempfile::tempdir().unwrap();
     let built = project.path().join("target/impresspress-cloudflare");
     fs::create_dir_all(&built).unwrap();
+    fs::create_dir(project.path().join("public")).unwrap();
     for (file, text) in [
         (
             project.path().join("Cargo.toml"),
@@ -121,6 +127,7 @@ bucket_name = "site-assets"
 "#,
         ),
         (project.path().join("wrangler.overrides.toml"), overrides),
+        (project.path().join("public/index.html"), PAGE),
         (
             built.join("wrangler.toml"),
             "name = \"site\"\naccount_id = \"acct\"\n",

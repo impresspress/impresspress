@@ -34,7 +34,7 @@ use impresspress_core::{
     blocks::auth::JWT_SECRET_KEY, config_vars::DEPLOY_TOKEN_KEY, crypto::JwtSecret,
 };
 
-use super::{env::ACCOUNT_ID_VAR, wrangler::CloudflareConfig};
+use super::wrangler::CloudflareConfig;
 
 /// Where the placeholder's config and module are written, relative to the
 /// consumer's repository root. Not under `target/impresspress-cloudflare`,
@@ -89,36 +89,33 @@ pub trait WorkerCommands {
     fn secret_names(&self, config: &Path) -> Result<Vec<String>>;
 }
 
-/// The `wrangler` CLI, working in one Cloudflare account. Every command this
-/// program gives it starts as [`Wrangler::command`].
+/// The `wrangler` CLI. Every command this program gives it starts as
+/// [`Wrangler::command`].
 pub struct Wrangler {
     program: OsString,
-    account_id: String,
+}
+
+impl Default for Wrangler {
+    /// The `wrangler` on the `PATH`.
+    fn default() -> Self {
+        Self::at("wrangler")
+    }
 }
 
 impl Wrangler {
-    /// `wrangler` in the account the project resolved
-    /// ([`CloudflareConfig::account_id`]).
-    pub fn new(account_id: impl Into<String>) -> Self {
-        Self::at("wrangler", account_id)
-    }
-
-    /// Run `program` as wrangler. The CLI uses [`Wrangler::new`]; a test
+    /// Run `program` as wrangler. The CLI uses [`Wrangler::default`]; a test
     /// points this at a script that answers the way wrangler does.
-    pub fn at(program: impl Into<OsString>, account_id: impl Into<String>) -> Self {
+    pub fn at(program: impl Into<OsString>) -> Self {
         Self {
             program: program.into(),
-            account_id: account_id.into(),
         }
     }
 
-    /// A wrangler command that is told its account. A login can have several,
-    /// and a command without a generated config, like `r2 object put`, has
-    /// nothing else to know the right one by.
+    /// A wrangler command. One that works in an account has to be given a
+    /// generated config with `--config`: wrangler takes the account that
+    /// names over any other, and without it the one of a config it finds.
     pub fn command(&self) -> Command {
-        let mut command = Command::new(&self.program);
-        command.env(ACCOUNT_ID_VAR, &self.account_id);
-        command
+        Command::new(&self.program)
     }
 }
 

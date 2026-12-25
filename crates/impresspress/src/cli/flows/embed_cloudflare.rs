@@ -111,7 +111,7 @@ async fn build_artifacts(repo_root: &Path, password_hasher: PasswordHasherMode) 
 }
 
 pub async fn serve(repo_root: &Path, port: Option<u16>) -> Result<()> {
-    let wrangler = first_create::Wrangler::new(env::load(repo_root)?.account_id);
+    let wrangler = first_create::Wrangler::default();
     build_artifacts(repo_root, PasswordHasherMode::Deploy).await?;
 
     let out_dir = repo_root.join("target/impresspress-cloudflare");
@@ -297,7 +297,7 @@ async fn run_deploy(
     // token, and is refused here, not after minutes of building, without it.
     // An existing Worker missing either deploy secret (a first deploy that
     // stopped part-way) is given it here.
-    let wrangler_cli = first_create::Wrangler::new(&cfg.account_id);
+    let wrangler_cli = first_create::Wrangler::default();
     let placeholder_toml =
         first_create::generate_placeholder(&cfg, &repo_root.join(first_create::FIRST_CREATE_DIR))?;
     let worker_secrets =
@@ -652,7 +652,8 @@ async fn run_deploy(
 /// hex token is generated — for the JWT secret that signs every user out.
 /// `impresspress deploy` sets both itself when it creates a site's Worker;
 /// this is for setting them again. Requires the generated `wrangler.toml` (run
-/// `impresspress build --target cloudflare` first).
+/// `impresspress build --target cloudflare` first), and works in the account
+/// that names; another one in the environment is refused.
 pub async fn deploy_secret(repo_root: &Path) -> Result<()> {
     let out_dir = repo_root.join("target/impresspress-cloudflare");
     let wrangler_toml = out_dir.join("wrangler.toml");
@@ -665,8 +666,11 @@ pub async fn deploy_secret(repo_root: &Path) -> Result<()> {
 
     let secrets =
         first_create::resolve_worker_secrets(|name| std::env::var(name).ok(), random_secret_bytes)?;
-    let wrangler = first_create::Wrangler::new(wrangler::account_of(&wrangler_toml)?);
-    first_create::put_worker_secrets(&wrangler, &wrangler_toml, &secrets)
+    let account = wrangler::account_of(&wrangler_toml)?;
+    let exported = std::env::var(env::ACCOUNT_ID_VAR).ok();
+    env::refuse_account_not_built_for(exported.as_deref(), &account, &wrangler_toml)?;
+    println!("-> Cloudflare account {account}");
+    first_create::put_worker_secrets(&first_create::Wrangler::default(), &wrangler_toml, &secrets)
 }
 
 /// 32 random bytes for a generated worker secret (64 hex characters).
@@ -745,7 +749,7 @@ mod tests {
         )
         .expect("place the stand-in");
 
-        let wrangler = first_create::Wrangler::at(&stand_in, "acct");
+        let wrangler = first_create::Wrangler::at(&stand_in);
         let mut sessions = Vec::new();
         for _ in 0..2 {
             // Port 1, where nothing listens: see

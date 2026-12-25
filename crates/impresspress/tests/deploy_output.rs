@@ -24,28 +24,38 @@ use std::{
 };
 
 use impresspress::cli::helpers::cloudflare::{
-    assets::release_manifest_from_staged_dir,
-    prepared::{canonical_sha256, VerifyResponse, PREPARE_ENDPOINT, VERIFY_ENDPOINT},
+    assets::{release_manifest_from_staged_dir, ReleaseManifest},
+    prepared::{
+        canonical_sha256, VerifiedReleaseAsset, VerifyResponse, PREPARE_ENDPOINT, VERIFY_ENDPOINT,
+    },
 };
 use impresspress_core::{
     builder::{BlockInitOutcome, BootReport, StepOutcome, DEPLOY_RESPONSE_SCHEMA_VERSION},
+    flows::SITE_STORAGE_FOLDER,
     PreparedRuntimePlan, PreparedRuntimeStructure, WaferLockIdentity,
 };
 
 const DEPLOY_TOKEN: &str = "the-deploy-token";
 
-/// The plan a Worker built from the stand-in's wasm exports for a project
-/// without release assets and without a `wafer.lock`.
+/// The release assets of the project: the page of its site.
+fn release() -> ReleaseManifest {
+    let staged = tempfile::tempdir().unwrap();
+    let site = staged.path().join(SITE_STORAGE_FOLDER);
+    fs::create_dir_all(&site).unwrap();
+    fs::write(site.join("index.html"), cloudflare_cli::PAGE).unwrap();
+    release_manifest_from_staged_dir(staged.path()).unwrap()
+}
+
+/// The plan a Worker built from the stand-in's wasm exports for the project,
+/// which has no `wafer.lock`.
 fn plan() -> PreparedRuntimePlan {
     let wasm = impresspress_core::util::sha256_hex(cloudflare_cli::WORKER_WASM);
-    let no_assets = tempfile::tempdir().unwrap();
-    let release = release_manifest_from_staged_dir(no_assets.path()).unwrap();
     PreparedRuntimePlan::new_with_config_generation(
         "site",
         canonical_sha256(&wasm).unwrap(),
         "1".repeat(32),
         WaferLockIdentity::absent(),
-        release.prepared_identity().unwrap(),
+        release().prepared_identity().unwrap(),
         PreparedRuntimeStructure {
             application_blocks: Vec::new(),
             routes: Vec::new(),
@@ -80,12 +90,18 @@ fn prepared() -> (u16, String) {
 
 /// The answer to a verify request that found everything in place.
 fn verified() -> (u16, String) {
+    let release = release();
+    let page = &release.files[0];
     let body = serde_json::to_string(&VerifyResponse {
         schema_version: DEPLOY_RESPONSE_SCHEMA_VERSION,
         ok: true,
         summary: plan().summary().unwrap(),
         release_asset_verified: true,
-        release_asset: None,
+        release_asset: Some(VerifiedReleaseAsset {
+            logical_key: page.logical_key.clone(),
+            immutable_key: release.immutable_key(&page.logical_key),
+            sha256: page.sha256.clone(),
+        }),
         password_hasher: impresspress_password::probe::Report {
             protocol: impresspress_password::protocol::PROTOCOL_VERSION,
             answer: impresspress_password::probe::Answer::MalformedHash,
@@ -181,8 +197,8 @@ fn deploy_with(
     )
 }
 
-/// The account that every wrangler command in `dir` was told, each with the
-/// command, in order.
+/// The account in the config that each wrangler command in `dir` was given,
+/// each with the command, in order.
 fn accounts(dir: &Path) -> Vec<(String, String)> {
     fs::read_to_string(dir.join("accounts"))
         .unwrap()
@@ -192,12 +208,12 @@ fn accounts(dir: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Every wrangler command of a deploy is told the account that the project
-/// resolved: the one in `impresspress.toml`, or an exported one, which wins.
+/// Every wrangler command of a deploy is given a config with the account that
+/// the project resolved, except `auth token`, which asks for the login: the one in `impresspress.toml`, or an exported one, which wins.
 /// The deploy names it before it changes anything there. The second deploy
 /// stops at its first upload.
 #[test]
-fn every_wrangler_command_of_a_deploy_is_told_the_projects_account() {
+fn every_wrangler_command_of_a_deploy_works_in_the_projects_account() {
     let exported = [("CLOUDFLARE_ACCOUNT_ID", "acct-exported")];
     for (exports, account, failing) in [
         (&[][..], "acct", None),
@@ -208,32 +224,31 @@ fn every_wrangler_command_of_a_deploy_is_told_the_projects_account() {
         ),
     ] {
         let programs = cloudflare_cli::stand_ins();
-        let (ok, said, commands) = deploy_with(programs.path(), prepared(), failing, exports);
-        for command in commands.iter().filter(|run| run.starts_with("r2 ")) {
-            // Without a config wrangler looks for one, which can name any account.
-            assert!(
-                command.contains("/target/impresspress-cloudflare/wrangler.toml"),
-                "{command}"
-            );
-        }
+        let (ok, said, _) = deploy_with(programs.path(), prepared(), failing, exports);
         assert_eq!(ok, failing.is_none(), "{said}");
         assert_says(&said, &[&format!("-> Cloudflare account {account}\n")]);
 
-        let told = accounts(programs.path());
-        for (given, command) in &told {
-            assert_eq!(given, account, "{command}");
+        let given = accounts(programs.path());
+        for (config, command) in &given {
+            let login = command.starts_with("auth token");
+            assert_eq!(config, if login { "none" } else { account }, "{command}");
         }
         let everything = [
             "deployments status",
             "secret list",
             "versions upload",
-            "r2 object",
+            "r2 object put --file",
+            "r2 object put --pipe",
+            "r2 object get --pipe",
             "auth token",
             "versions deploy",
             "triggers deploy",
         ];
         for command in &everything[..if ok { everything.len() } else { 3 }] {
-            assert!(told.iter().any(|(_, ran)| ran == command), "{told:?}");
+            assert!(
+                given.iter().any(|(_, ran)| ran.starts_with(command)),
+                "{command}: {given:?}"
+            );
         }
     }
 }

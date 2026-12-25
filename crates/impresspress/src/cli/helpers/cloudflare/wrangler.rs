@@ -363,7 +363,10 @@ pub fn account_of(config: &Path) -> Result<String> {
         std::fs::read_to_string(config).with_context(|| format!("read {}", config.display()))?;
     let value: toml::Value =
         toml::from_str(&raw).with_context(|| format!("parse {}", config.display()))?;
-    let account = value.get("account_id").and_then(toml::Value::as_str);
+    let account = value
+        .get("account_id")
+        .and_then(toml::Value::as_str)
+        .filter(|account| !account.is_empty());
     account.map(str::to_owned).with_context(|| {
         format!(
             "{} names no account_id. Run `impresspress build --target cloudflare` again.",
@@ -404,8 +407,9 @@ fn with_overrides(
 }
 
 /// Refuse `overrides`, read from `path`, when they set an `account_id` other
-/// than the one the project resolved. Wrangler takes the one in a config over
-/// the one in its environment, so part of a deploy would go to each.
+/// than the one the project resolved. The other generated configs, for the
+/// placeholder and the password hasher, name the project's, so part of a
+/// deploy would go to each.
 fn refuse_another_account(
     overrides: &toml::Value,
     cfg: &CloudflareConfig,
