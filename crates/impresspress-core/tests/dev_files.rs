@@ -14,8 +14,8 @@ use impresspress_core::{
             blobs, gc, paths,
             repo::generations::GenerationCause,
             test_support::{
-                dev_get, dev_post, dev_status, dev_with_accounts, fake_shared, signed_in_as,
-                FakeControl, FakeShell,
+                dev_get, dev_post, dev_status, dev_with_accounts, fake_shared, fill_store,
+                signed_in_as, FakeControl, FakeShell,
             },
             workspace, BypassRules, DevBlock, Offer,
         },
@@ -860,16 +860,15 @@ async fn identical_content_is_charged_once_however_many_paths_name_it() {
     assert_eq!(ws.blob_bytes, 11);
 }
 
-/// The end of the accumulation above: a workspace whose stored blobs already
-/// fill the quota refuses the next write, even though nothing is reachable.
-/// Staged rather than driven through 128 real overwrites — the accumulation
-/// itself is covered above, and this pins the refusal without spending 64 MB.
+/// The end of the accumulation above: content that nothing names any more
+/// fills the quota, and the next write takes its room. Staged rather than
+/// driven through 128 real overwrites: the count says full, and the one blob
+/// that is there is nobody's.
 #[tokio::test]
-async fn a_workspace_full_of_unreachable_blobs_refuses_the_next_write() {
+async fn a_workspace_full_of_unreachable_blobs_makes_room_for_the_next_write() {
     let ctx = TestContext::with_dev(FakeControl::new()).await;
+    let (unreachable, _) = blobs::put(&ctx, b"nobody's").await.expect("store");
     let mut ws = workspace::Workspace::default();
-    // 128 largest-possible files' worth of stored blobs: what 128 overwrites
-    // of one page leave behind.
     for _ in 0..(paths::MAX_WORKSPACE_BYTES / paths::MAX_FILE_BYTES as u64) {
         ws.record_blob_stored(paths::MAX_FILE_BYTES as u64);
     }
@@ -877,28 +876,10 @@ async fn a_workspace_full_of_unreachable_blobs_refuses_the_next_write() {
         .await
         .expect("stage a full workspace");
 
-    let out = dev_post(
-        &ctx,
-        "/b/dev/api/files/write",
-        json!({"path": "site/a.css", "content": "a{}", "expected_sha256": null}),
-    )
-    .await;
-    assert_eq!(output_http_status(out).await, 413);
-
-    // Collecting one blob's worth makes room again — the counters the
-    // collector resets are the ones the quota reads.
-    ws.reset_blob_totals(
-        paths::MAX_WORKSPACE_BYTES - paths::MAX_FILE_BYTES as u64,
-        ws.blob_count - 1,
-    );
-    workspace::save(&ctx, &ws).await.expect("stage room");
-    let out = dev_post(
-        &ctx,
-        "/b/dev/api/files/write",
-        json!({"path": "site/a.css", "content": "a{}", "expected_sha256": null}),
-    )
-    .await;
-    assert_eq!(output_status(out).await, 200);
+    write_new(&ctx, "site/a.css", "a{}").await;
+    assert!(!blobs::exists(&ctx, &unreachable).await.expect("exists"));
+    let ws = workspace::load(&ctx).await.expect("load");
+    assert_eq!((ws.blob_bytes, ws.blob_count), (3, 1));
 }
 
 /// Re-writing content the workspace already reaches stores nothing, so it
@@ -915,18 +896,8 @@ async fn a_write_of_already_stored_content_needs_no_headroom() {
         .await
         .expect("stage a full workspace");
 
-    // Anything new is refused. Asked first: the allowed write below publishes,
-    // and the collection that follows every activation resets the counters to
-    // what the store really holds — a few bytes, not the staged 64 MiB.
-    let out = dev_post(
-        &ctx,
-        "/b/dev/api/files/write",
-        json!({"path": "site/c.html", "content": "<p>different</p>", "expected_sha256": null}),
-    )
-    .await;
-    assert_eq!(output_http_status(out).await, 413);
-
-    // The same bytes at a second path: already stored, so allowed.
+    // The same bytes at a second path: already stored, so nothing is looked for
+    // that could make room, and the count stays as it was staged.
     let out = dev_post(
         &ctx,
         "/b/dev/api/files/write",
@@ -934,6 +905,8 @@ async fn a_write_of_already_stored_content_needs_no_headroom() {
     )
     .await;
     assert_eq!(output_status(out).await, 200);
+    let ws = workspace::load(&ctx).await.expect("load");
+    assert_eq!(ws.blob_bytes, paths::MAX_WORKSPACE_BYTES);
     assert_eq!(
         output_json(
             dev_post(
@@ -1653,9 +1626,7 @@ async fn identical_content_in_one_batch_is_charged_once() {
 #[tokio::test]
 async fn a_batch_is_held_to_the_quota_as_a_whole_and_charged_once_per_blob() {
     let ctx = TestContext::with_dev(FakeControl::new()).await;
-    let mut ws = workspace::load(&ctx).await.expect("workspace");
-    ws.blob_bytes = paths::MAX_WORKSPACE_BYTES - 6;
-    workspace::save(&ctx, &ws).await.expect("save");
+    fill_store(&ctx, 6).await;
 
     // (a) Two different 6-byte files: each fits alone, the pair does not.
     let out = dev_post(
@@ -1668,8 +1639,7 @@ async fn a_batch_is_held_to_the_quota_as_a_whole_and_charged_once_per_blob() {
     )
     .await;
     assert_eq!(output_http_status(out).await, 413);
-    let listing = output_json(ctx.dispatch_resolved(list_msg(None)).await).await;
-    assert_eq!(listing["files"].as_array().unwrap().len(), 0, "{listing}");
+    assert!(listed(&ctx, "site/").await.is_empty());
     let after = workspace::load(&ctx).await.expect("workspace");
     assert_eq!(after.blob_bytes, paths::MAX_WORKSPACE_BYTES - 6);
 

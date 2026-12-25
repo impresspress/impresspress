@@ -12,7 +12,7 @@ use impresspress_core::{
         blobs, paths,
         repo::seed_info::{self, SeedInfo},
         scaffold::Template,
-        test_support::{dev_post, hello_info, FakeControl},
+        test_support::{dev_post, fill_store, hello_info, FakeControl},
         workspace, WorkspaceControl, WAFER_GUEST_VERSION,
     },
     test_support::{admin_msg, output_http_status, output_json, TestContext},
@@ -182,10 +182,8 @@ async fn an_unknown_template_is_refused() {
 /// The endpoint writes two files, and the quota is a running total: a
 /// workspace with room for the first and not the second used to store the
 /// first blob and then return without saving, so the bytes it had just put in
-/// the store were never charged for. `check_quotas` bounds on `blob_bytes`
-/// exactly because an unreferenced blob still occupies the author's storage,
-/// so every such refusal left a permanent hole — and a caller sitting on the
-/// limit could retry its way past `MAX_WORKSPACE_BYTES`.
+/// the store were never charged for. The room is asked for the whole change
+/// before anything is stored, so a refusal leaves the store as it was.
 #[tokio::test]
 async fn a_create_that_runs_out_of_quota_part_way_stores_nothing() {
     let ctx = TestContext::with_dev(FakeControl::new()).await;
@@ -194,16 +192,8 @@ async fn a_create_that_runs_out_of_quota_part_way_stores_nothing() {
     let headroom = first_content.len() as u64;
 
     // Room for the FIRST template file exactly, and for nothing after it.
-    // Staged rather than written, for the reason `dev_files.rs` stages the
-    // same shape: the accumulation itself is covered there, and this pins the
-    // refusal without spending 64 MB.
-    let ws = workspace::Workspace {
-        blob_bytes: paths::MAX_WORKSPACE_BYTES - headroom,
-        ..Default::default()
-    };
-    workspace::save(&ctx, &ws)
-        .await
-        .expect("stage a nearly full workspace");
+    fill_store(&ctx, headroom).await;
+    let before = workspace::load(&ctx).await.expect("load workspace");
 
     let refused = dev_post(
         &ctx,
@@ -214,13 +204,7 @@ async fn a_create_that_runs_out_of_quota_part_way_stores_nothing() {
     assert_eq!(output_http_status(refused).await, 413);
 
     let after = workspace::load(&ctx).await.expect("load workspace");
-    assert!(after.files.is_empty(), "no entry survives the refusal");
-    assert_eq!(
-        after.blob_bytes,
-        paths::MAX_WORKSPACE_BYTES - headroom,
-        "and the accounting is exactly where it was"
-    );
-    assert_eq!(after.blob_count, 0);
+    assert_eq!(after, before, "no entry, and the count is where it was");
     // The real check: the file the old code had already put in the store
     // before it looked at the second one is not there.
     assert!(

@@ -256,7 +256,7 @@ pub async fn handle_create(
         .collect();
     let written = match files::store_files(
         ctx,
-        shared.workspace.offer,
+        shared,
         &mut ws,
         &WorkspaceArea::Block(request.name.clone()),
         &contents,

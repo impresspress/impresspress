@@ -89,6 +89,8 @@ pub mod messages;
 #[cfg(feature = "block-dev")]
 pub mod page;
 #[cfg(feature = "block-dev")]
+mod room;
+#[cfg(feature = "block-dev")]
 pub mod scaffold;
 #[cfg(feature = "block-dev")]
 pub mod site_frame;
@@ -750,6 +752,9 @@ pub struct Workspace {
     /// behind a compile, and `ActivationIntent::SiteOnly` composes its block
     /// half at dequeue precisely so it does not have to.
     pub compile: futures::lock::Mutex<()>,
+    /// The versions that a rollback or a download reads at the moment. None of
+    /// them is dropped for the room a change needs ([`room`]).
+    reading: room::Reading,
     /// The site files that were saved since they were last published, by the
     /// path the site has them at.
     ///
@@ -831,6 +836,7 @@ impl DevShared {
                 offer,
                 export_shell,
                 compile: futures::lock::Mutex::new(()),
+                reading: room::Reading::default(),
                 saved: std::sync::Mutex::default(),
                 login_check: Default::default(),
             },

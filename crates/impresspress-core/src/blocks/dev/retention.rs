@@ -33,6 +33,12 @@
 //! pin blobs against the workspace quota (design amendment 13) and what keeps
 //! [`retained`]'s in-flight listing bounded.
 //!
+//! # Fewer, when a change needs the room
+//!
+//! What is stored has a limit, and a change that needs the room of the oldest
+//! versions gets it before it is stored ([`super::room`]). So the window is the
+//! most the ledger keeps, not a promise.
+//!
 //! # Superseded is not an age
 //!
 //! `Superseded` is the status of a generation a later one replaced, written by

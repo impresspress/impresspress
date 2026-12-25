@@ -125,7 +125,8 @@ pub const SELECTIONS: &[(&str, HttpMethod, &str, &str, &str)] = &[
         "/b/dev/api/generations/{id}/rollback",
         "dev_rollback",
         "Republish an earlier generation as the active one, reverting every site and block \
-         change made since. Call `dev_list_generations` first to find the `id` to roll back to.",
+         change made since. Call `dev_list_generations` first to find the `id` to roll back to: up \
+         to 20 are kept, and the oldest go first when a change needs their room.",
     ),
     (
         "impresspress/dev",

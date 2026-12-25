@@ -37,8 +37,7 @@
 //! be ([`paths::MAX_FILE_BYTES`]). It is not the content it is named by, no
 //! read ever answers it ([`super::content`]), and it may be as large as the
 //! memory of the program that stored it. A few of those would take the whole
-//! 64 MiB, and every write would be refused for lack of room, the ones that
-//! would put the files right among them.
+//! 64 MiB, and with it the room of the site's own files and versions.
 //!
 //! # The ordering invariant
 //!
@@ -90,7 +89,9 @@
 //! publishing anything. Those are the two moments content stops being
 //! reachable. For a request, both run after its reply
 //! (`super::activation::Maintenance::Deferred`), outside the activation queue
-//! and possibly while the next activation is running. What makes that safe
+//! and possibly while the next activation is running. The blob half also runs
+//! before a change is stored that has no room beside what is there
+//! (`super::room`), in the hold of the lock the change has. What makes that safe
 //! is the workspace lock, not the queue. An activation composes its manifest
 //! from `workspace.json` and inserts the manifest's staged row inside one
 //! hold of that lock (`super::activation`'s `workspace_site`), and the
@@ -233,31 +234,8 @@ pub(super) async fn named_by_generations(
     let mut live_blobs = BTreeSet::new();
     let mut live_artifacts = BTreeSet::new();
     for row in &retained {
-        // Through the manifest rather than the stored column text: the row's
-        // two halves ARE the manifest (`generation::from_row` rebuilds it), and
-        // reading the shas off a parsed manifest is what keeps this and the
-        // activation's own content check reading the same fields.
-        //
-        // A `failed` row whose manifest does not parse protects nothing: the
-        // detail and rollback endpoints refuse it, and nothing moves a
-        // generation out of `failed` — so the content it names is
-        // unreachable through it, and refusing to collect over it
-        // would pause collection until retention pushed it out of the window.
-        // Any other status is a generation that is (or may become) live, and
-        // collecting over its unreadable manifest could delete what it serves:
-        // that stays an error.
-        let manifest = match generation::from_row(row) {
-            Ok(manifest) => manifest,
-            Err(e) if row.status == repo::generations::GenerationStatus::Failed => {
-                tracing::warn!(
-                    generation_id = %row.id,
-                    error = %e.message,
-                    "dev sandbox: collecting past a failed generation whose manifest cannot be \
-                     read; it protects no content",
-                );
-                continue;
-            }
-            Err(e) => return Err(e),
+        let Some(manifest) = readable_manifest(row)? else {
+            continue;
         };
         live_blobs.extend(manifest.site.files.iter().map(|entry| entry.sha256.clone()));
         live_artifacts.extend(
@@ -275,6 +253,39 @@ pub(super) async fn named_by_generations(
         live_artifacts.insert(build.artifact_sha256);
     }
     Ok((live_blobs, live_artifacts))
+}
+
+/// The manifest of a version the ledger keeps, or `None` for one that protects
+/// no content.
+///
+/// Through the manifest rather than the stored column text: the row's two
+/// halves ARE the manifest (`generation::from_row` rebuilds it), and reading
+/// the shas off a parsed manifest is what keeps this and the activation's own
+/// content check reading the same fields.
+///
+/// A `failed` row whose manifest does not parse protects nothing: the detail
+/// and rollback endpoints refuse it, and nothing moves a generation out of
+/// `failed` — so the content it names is unreachable through it, and refusing
+/// to collect over it would pause collection until retention pushed it out of
+/// the window. Any other status is a generation that is (or may become) live,
+/// and collecting over its unreadable manifest could delete what it serves:
+/// that stays an error.
+pub(super) fn readable_manifest(
+    row: &repo::generations::GenerationRow,
+) -> Result<Option<generation::GenerationManifest>, WaferError> {
+    match generation::from_row(row) {
+        Ok(manifest) => Ok(Some(manifest)),
+        Err(e) if row.status == repo::generations::GenerationStatus::Failed => {
+            tracing::warn!(
+                generation_id = %row.id,
+                error = %e.message,
+                "dev sandbox: collecting past a failed generation whose manifest cannot be read; \
+                 it protects no content",
+            );
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// What the two stores, the workspace and the ledger hold.
@@ -342,7 +353,7 @@ pub async fn storage_usage(
 /// counted as such, and the counters are saved before the failure is
 /// returned. Returning first would discard the credit for every blob this
 /// pass had already freed.
-async fn collect_blobs(
+pub(super) async fn collect_blobs(
     ctx: &dyn Context,
     candidates: Vec<ObjectInfo>,
     mut live: BTreeSet<String>,
@@ -508,6 +519,6 @@ pub(super) async fn list_all(
 /// `ObjectInfo::size` is signed because the wire type is; a negative size is
 /// not a thing an object store can hold, and clamping beats a wrapping cast
 /// that would count a sixteen-exabyte object into the workspace's quota.
-fn size_of(object: &ObjectInfo) -> u64 {
+pub(super) fn size_of(object: &ObjectInfo) -> u64 {
     object.size.max(0) as u64
 }

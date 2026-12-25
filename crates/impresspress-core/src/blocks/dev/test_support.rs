@@ -21,7 +21,7 @@ use std::{
 };
 
 #[cfg(feature = "block-dev")]
-use wafer_run::OutputStream;
+use wafer_run::{context::Context, OutputStream};
 use wafer_run::{AuthLevel, BlockEndpoint, BlockInfo};
 
 use super::{
@@ -35,7 +35,7 @@ use super::{
 use super::{
     control::{GenerationAnnouncement, ShellSource, WorkspaceControl},
     offer::Offer,
-    DevShared,
+    paths, workspace, DevShared,
 };
 #[cfg(feature = "block-dev")]
 use crate::{
@@ -53,6 +53,30 @@ pub fn fake_shared(control: Arc<dyn WorkspaceControl>, offer: Offer) -> Arc<DevS
         .compiles()
         .then(|| Arc::new(FakeShell::new()) as Arc<dyn ShellSource>);
     DevShared::new(control, fake_bypass_rules(), export_shell, offer)
+}
+
+/// Fill the store with files of the workspace, so that `room` bytes are left:
+/// content no change can have the room of. Real content, because a write that
+/// finds the count too high looks at what is stored. It is the source of a
+/// block that was never compiled, which no published site has a part of.
+#[cfg(feature = "block-dev")]
+pub async fn fill_store(ctx: &dyn Context, room: u64) {
+    let mut ws = workspace::load(ctx).await.expect("load the workspace");
+    let mut left = paths::MAX_WORKSPACE_BYTES - ws.blob_bytes - room;
+    for n in 0u64.. {
+        let size = left.min(paths::MAX_FILE_BYTES as u64);
+        if size == 0 {
+            break;
+        }
+        let mut content = vec![b' '; size as usize];
+        let number = n.to_string();
+        content[..number.len()].copy_from_slice(number.as_bytes());
+        let (sha, _) = blobs::put(ctx, &content).await.expect("store");
+        ws.record_blob_stored(size);
+        ws.insert(&format!("blocks/filler/{n}.txt"), sha, size);
+        left -= size;
+    }
+    workspace::save(ctx, &ws).await.expect("save the workspace");
 }
 
 // ---------------------------------------------------------------------------

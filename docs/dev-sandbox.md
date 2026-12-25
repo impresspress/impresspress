@@ -224,7 +224,11 @@ files and blocks.
 The ledger doesn't grow forever: it keeps the 20 most recent generations,
 plus whichever one is currently live (however far it has fallen behind) and
 any generation still mid-activation. Everything else is deleted, and that's
-also the practical bound on how far back `dev_rollback` can reach. A
+also the practical bound on how far back `dev_rollback` can reach. It is less
+where a change needs the room: stored content is limited to 64 MiB, earlier
+generations included, and the oldest go first until the change fits. The live
+one and the one before it always stay. A change that does not fit even then is
+refused, and nothing is dropped for it. A
 generation's `Superseded` status only means a later generation replaced it —
 it isn't a countdown to deletion, and a generation still shows its real
 outcome (`Active`, `Failed`, and so on) for as long as the ledger keeps it.
@@ -520,7 +524,7 @@ somebody presses it.
 - No collaboration — one visitor's browser is one instance, with nothing to
   share it with.
 - Workspace quotas: up to 2,000 files, 512 KiB per file, 64 MiB of stored
-  content in total, and 16 backend blocks. A sandbox of
+  content in total (earlier generations make room for a change), and 16 backend blocks. A sandbox of
   [pages only](#a-sandbox-of-pages-only) keeps less.
 - `dev_write_files` writes at most 64 files per batch; a larger change is
   several batches, and so several generations.

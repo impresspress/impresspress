@@ -343,8 +343,17 @@ async fn assemble(ctx: &dyn Context, shared: &DevShared) -> Result<Assembled, Re
     // whose source has been edited since it was compiled exports the compiled
     // one, because that is what the exported folder will run. The workspace
     // supplies only the sources that go alongside it.
-    let Some((row, manifest)) = generation::active(ctx).await.map_err(Refusal::Internal)? else {
-        return Err(Refusal::NothingPublished);
+    //
+    // Held until every file is read: it may stop being the live one meanwhile,
+    // and its content must not go for the room a change needs.
+    let (row, manifest, _held) = {
+        let _serialized = shared.workspace_manifest.lock().await;
+        let live = generation::active(ctx).await.map_err(Refusal::Internal)?;
+        let Some((row, manifest)) = live else {
+            return Err(Refusal::NothingPublished);
+        };
+        let held = shared.workspace.reading.hold(&row.id);
+        (row, manifest, held)
     };
     if !shared.workspace.offer.compiles() {
         return assemble_pages(ctx, manifest).await;
@@ -1004,9 +1013,10 @@ fn content_lost(what: &str, remedy: &str, error: WaferError) -> Refusal {
 /// The content of one file of the live site.
 ///
 /// It cannot be collected while the export is made, as a block's source can
-/// ([`source_gone`]): the active generation is always retained, and a compile
-/// finishing mid-export leaves the old generation `Superseded` but inside the
-/// retention window. So content that is not there is lost like content that is
+/// ([`source_gone`]): the active generation is always retained, a change
+/// that lands mid-export leaves it `Superseded` but inside the retention
+/// window, and [`assemble`] holds it against a change that needs room
+/// ([`super::room`]). So content that is not there is lost like content that is
 /// damaged, and trying again does not help.
 async fn site_content(ctx: &dyn Context, file: &FileEntry) -> Result<Vec<u8>, Refusal> {
     blobs::get(ctx, &file.sha256).await.map_err(|e| {

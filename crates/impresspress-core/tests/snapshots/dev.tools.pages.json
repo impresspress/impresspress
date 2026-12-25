@@ -2026,7 +2026,7 @@
       }
     },
     {
-      "description": "Republish an earlier generation as the active one, reverting every change to the site made since. Call `dev_list_generations` first to find the `id` to roll back to.",
+      "description": "Republish an earlier generation as the active one, reverting every change to the site made since. Call `dev_list_generations` first to find the `id` to roll back to: up to 20 are kept, and the oldest go first when a change needs their room.",
       "inputSchema": {
         "properties": {
           "id": {

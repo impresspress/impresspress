@@ -155,6 +155,7 @@ use super::{
     offer::{Limits, Offer},
     paths::{self, WorkspaceArea},
     repo::generations::GenerationCause,
+    room::{self, NoRoom},
     workspace::{self, FileEntry, Workspace},
     DevShared,
 };
@@ -313,48 +314,12 @@ pub async fn handle_write(
             return conflict(&request.path, current);
         }
 
-        // One name cannot be both a file and a directory in the store the
-        // workspace is published to — see [`collision_refusal`].
-        if let Some(clash) = ws.path_collision(&request.path) {
-            return collision_refusal(&request.path, clash);
-        }
-
-        // How much the blob store would grow by. Content some entry already
-        // names is certainly stored (the collector only reclaims unreachable
-        // blobs), so re-writing it — an undo, or the same asset at a second
-        // path — needs no headroom. Content that is stored but unreferenced is
-        // treated as if it were new: those bytes are garbage awaiting
-        // collection, and refusing rather than assuming they will be there is
-        // the safe direction.
-        let sha = blobs::sha256_hex(&bytes);
-        let new_blob_bytes = if ws.references(&sha) {
-            0
-        } else {
-            bytes.len() as u64
+        // Every check, the store and the save are those of a batch of one.
+        let files = [(request.path.as_str(), bytes.as_slice())];
+        let entry = match store_files(ctx, shared, &mut ws, &area, &files).await {
+            Ok(mut written) => written.remove(0),
+            Err(refusal) => return refusal,
         };
-        if let Err(e) = check_quotas(&limits, &ws, &request.path, &area, new_blob_bytes)
-            .and_then(|()| check_site_size(&limits, &ws, &area, &[(&request.path, &bytes)]))
-        {
-            return e.into_response(offer);
-        }
-
-        // Store, then save. The other order would let a manifest name a blob
-        // that was never written, and every later read of that path would be a
-        // 500. In this order a save that fails leaves a blob in the store that
-        // no counter includes — and a retry of the same write finds it stored
-        // and charges nothing either — so the quota under-counts the store
-        // until the next collection, which sets both counters from the store's
-        // own listing (`super::gc`) rather than from what was charged.
-        match blobs::put_hashed(ctx, &sha, &bytes).await {
-            // Charge the workspace only when the store actually grew.
-            Ok(blobs::Stored::New) => ws.record_blob_stored(bytes.len() as u64),
-            Ok(blobs::Stored::Deduplicated | blobs::Stored::Repaired) => {}
-            Err(e) => return no_store_db_error_internal(e, "dev workspace blob write"),
-        }
-        let entry = ws.insert(&request.path, sha, bytes.len() as u64);
-        if let Err(e) = workspace::save(ctx, &ws).await {
-            return no_store_db_error_internal(e, "dev workspace save");
-        }
         shared.workspace.was_saved(&entry);
         entry
     };
@@ -546,7 +511,7 @@ pub async fn handle_write_batch(
             .iter()
             .map(|file| (file.path, file.bytes.as_slice()))
             .collect();
-        let written = match store_files(ctx, offer, &mut ws, &area, &files).await {
+        let written = match store_files(ctx, shared, &mut ws, &area, &files).await {
             Ok(written) => written,
             Err(refusal) => return refusal,
         };
@@ -586,7 +551,7 @@ pub async fn handle_write_batch(
 /// Checking one and storing it before checking the next means a refusal on
 /// the second returns without ever reaching the save — leaving the first
 /// one's blob in the store while the `record_blob_stored` that charges for it
-/// is discarded with `ws`. [`check_quotas`] bounds on `blob_bytes` precisely
+/// is discarded with `ws`. [`room::make`] bounds `blob_bytes` precisely
 /// because a blob no entry names still occupies the author's storage, so each
 /// such refusal would open a hole in the accounting that stays open until the
 /// next collection resets the counters from the store (`super::gc`) — and a
@@ -596,10 +561,9 @@ pub async fn handle_write_batch(
 /// The checks run against a projection rather than against `ws`, so each file
 /// is counted on top of the ones ahead of it in this same call: `site/a`
 /// followed by `site/a/b.css` is a collision, a batch whose files fit one at a
-/// time but not together is over quota, and two files with identical content
-/// cost what the store will actually charge for them — once. How large the
-/// site would be is a question about the whole change instead
-/// ([`check_site_size`]), so it is asked once, after them.
+/// time but not together is over quota. How large the site would be, and
+/// whether the store has room, are questions about the whole change instead
+/// ([`check_site_size`], [`room::make`]), so each is asked once, after them.
 ///
 /// # Store, then record, then save
 ///
@@ -616,18 +580,18 @@ pub async fn handle_write_batch(
 ///
 /// The final save is the one place that charge cannot be kept. If every blob
 /// is stored and the save that records them fails, the blobs this call stored
-/// are charged by no counter, exactly as [`handle_write`] documents for its
-/// own store-then-save: the `record_blob_stored` calls made on `ws` are lost
-/// with the save, a retry of the same batch finds the blobs stored and charges
-/// nothing, and the quota under-counts the store until the next collection
-/// resets both counters from the store's own listing (`super::gc`).
+/// are charged by no counter: the `record_blob_stored` calls made on `ws` are
+/// lost with the save, a retry of the same batch finds the blobs stored and
+/// charges nothing, and the quota under-counts the store until the next
+/// collection resets both counters from the store's own listing (`super::gc`).
 pub(super) async fn store_files(
     ctx: &dyn Context,
-    offer: Offer,
+    shared: &DevShared,
     ws: &mut Workspace,
     area: &WorkspaceArea,
     files: &[(&str, &[u8])],
 ) -> Result<Vec<FileEntry>, OutputStream> {
+    let offer = shared.workspace.offer;
     let limits = offer.limits();
     let mut projected = ws.clone();
     let mut planned = Vec::with_capacity(files.len());
@@ -635,25 +599,29 @@ pub(super) async fn store_files(
         if let Some(clash) = projected.path_collision(path) {
             return Err(collision_refusal(path, clash));
         }
-        let sha = blobs::sha256_hex(bytes);
-        // What the blob store would grow by. Content some entry already
-        // names is certainly stored, so writing it again costs nothing.
-        let new_blob_bytes = if projected.references(&sha) {
-            0
-        } else {
-            bytes.len() as u64
-        };
-        if let Err(e) = check_quotas(&limits, &projected, path, area, new_blob_bytes) {
+        if let Err(e) = check_quotas(&limits, &projected, path, area) {
             return Err(e.into_response(offer));
         }
+        let sha = blobs::sha256_hex(bytes);
         projected.insert(path, sha.clone(), bytes.len() as u64);
-        if new_blob_bytes > 0 {
-            projected.record_blob_stored(new_blob_bytes);
-        }
         planned.push((path, sha, bytes));
     }
     if let Err(e) = check_site_size(&limits, ws, area, files) {
         return Err(e.into_response(offer));
+    }
+    // Last, because it is the one that may drop something for the change: an
+    // earlier version of the site.
+    let change = planned
+        .iter()
+        .map(|(_, sha, bytes)| (sha.clone(), bytes.len() as u64))
+        .collect();
+    let max = limits.max_stored_bytes;
+    match room::make(ctx, shared, ws, &change, max).await {
+        Ok(()) => {}
+        Err(NoRoom::Full { needed }) => return Err(too_large(&room::refusal(needed, max))),
+        Err(NoRoom::Storage(e)) => {
+            return Err(no_store_db_error_internal(e, "dev workspace room"));
+        }
     }
 
     for (_, sha, bytes) in &planned {
@@ -1025,9 +993,6 @@ fn conflict(path: &str, current: Option<&FileEntry>) -> OutputStream {
 enum QuotaError {
     /// The workspace already holds [`Limits::max_files`] files.
     TooManyFiles,
-    /// Storing the new blob would take the workspace's blob store past
-    /// [`Limits::max_stored_bytes`].
-    WorkspaceFull { would_be: u64 },
     /// The site's files would hold more together than
     /// [`Limits::max_site_bytes`].
     SiteTooLarge { would_be: u64 },
@@ -1045,7 +1010,6 @@ impl QuotaError {
         let limits = offer.limits();
         match self {
             Self::TooManyFiles => too_large(&offer.too_many_files()),
-            Self::WorkspaceFull { would_be } => too_large(&offer.store_full(would_be)),
             Self::SiteTooLarge { would_be } => too_large(&pages_site::too_large(would_be)),
             Self::TooManyBlocks => no_store_error(
                 ErrorCode::AlreadyExists,
@@ -1058,33 +1022,21 @@ impl QuotaError {
     }
 }
 
-/// Whether a write that adds `new_blob_bytes` to the blob store at `path`
-/// keeps the workspace inside every limit that holds for one file at a time.
-///
-/// `new_blob_bytes` is what the *store* would grow by, not the file's size:
-/// re-writing content that is already stored grows nothing, and this
-/// limit is on stored blobs — including the ones no entry names any more —
-/// because that is what actually occupies the user's storage. A limit
-/// computed from the live manifest would let two hundred overwrites of one
-/// 512 KiB page consume 100 MB while reporting 512 KiB.
+/// Whether a write to `path` keeps the workspace inside every limit on how
+/// many of something there are. How many bytes there may be is asked for the
+/// whole change: [`check_site_size`] and [`room::make`].
 ///
 /// Pure, and separate from the handler, because the interesting cases are the
-/// boundaries — a workspace full of unreachable blobs, a block that already
-/// exists — and driving hundreds of HTTP writes to reach one of them would
+/// boundaries, and driving hundreds of HTTP writes to reach one of them would
 /// test the loop rather than the rule.
 fn check_quotas(
     limits: &Limits,
     ws: &Workspace,
     path: &str,
     area: &WorkspaceArea,
-    new_blob_bytes: u64,
 ) -> Result<(), QuotaError> {
     if ws.get(path).is_none() && ws.files.len() >= limits.max_files {
         return Err(QuotaError::TooManyFiles);
-    }
-    let would_be = ws.blob_bytes.saturating_add(new_blob_bytes);
-    if would_be > limits.max_stored_bytes {
-        return Err(QuotaError::WorkspaceFull { would_be });
     }
     if let WorkspaceArea::Block(name) = area {
         let names = ws.block_names();
@@ -1199,13 +1151,8 @@ mod tests {
 
     /// [`super::check_quotas`] under the limits of a sandbox that offers
     /// everything, which are the workspace's own.
-    fn check_quotas(
-        ws: &Workspace,
-        path: &str,
-        area: &WorkspaceArea,
-        new_blob_bytes: u64,
-    ) -> Result<(), QuotaError> {
-        super::check_quotas(&Offer::Everything.limits(), ws, path, area, new_blob_bytes)
+    fn check_quotas(ws: &Workspace, path: &str, area: &WorkspaceArea) -> Result<(), QuotaError> {
+        super::check_quotas(&Offer::Everything.limits(), ws, path, area)
     }
 
     /// Build a workspace whose entries are `files`, charged as if each had
@@ -1223,7 +1170,7 @@ mod tests {
     fn a_write_inside_every_limit_is_allowed() {
         let ws = workspace_with(&[("site/a.css", 10)]);
         assert_eq!(
-            check_quotas(&ws, "site/b.css", &WorkspaceArea::Site, 10),
+            check_quotas(&ws, "site/b.css", &WorkspaceArea::Site),
             Ok(())
         );
     }
@@ -1301,67 +1248,13 @@ mod tests {
         );
         assert_eq!(ws.files.len(), paths::MAX_FILES);
         assert_eq!(
-            check_quotas(&ws, "site/one-more.txt", &WorkspaceArea::Site, 1),
+            check_quotas(&ws, "site/one-more.txt", &WorkspaceArea::Site),
             Err(QuotaError::TooManyFiles)
         );
         // Replacing a file the workspace already holds adds no path, so a
         // full workspace stays editable.
         assert_eq!(
-            check_quotas(&ws, "site/f0.txt", &WorkspaceArea::Site, 1),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn the_byte_limit_bounds_stored_blobs_not_the_live_manifest() {
-        let ws = workspace_with(&[("site/a.css", paths::MAX_WORKSPACE_BYTES)]);
-        assert_eq!(
-            check_quotas(&ws, "site/b.css", &WorkspaceArea::Site, 1),
-            Err(QuotaError::WorkspaceFull {
-                would_be: paths::MAX_WORKSPACE_BYTES + 1
-            })
-        );
-        // A write that stores nothing new — content some entry already names
-        // — needs no headroom even at the limit.
-        assert_eq!(
-            check_quotas(&ws, "site/a.css", &WorkspaceArea::Site, 0),
-            Ok(())
-        );
-        // Exactly at the limit is allowed.
-        let ws = workspace_with(&[("site/a.css", paths::MAX_WORKSPACE_BYTES - 1)]);
-        assert_eq!(
-            check_quotas(&ws, "site/b.css", &WorkspaceArea::Site, 1),
-            Ok(())
-        );
-    }
-
-    /// The regression this quota exists for: content that is stored but no
-    /// longer reachable still costs. A limit read off the live manifest would
-    /// see an empty workspace here and wave the write through.
-    #[test]
-    fn unreferenced_blobs_still_count_against_the_limit() {
-        let mut ws = Workspace::default();
-        // 128 overwrites of a 512 KiB page, then a delete: nothing reachable,
-        // 64 MiB stored.
-        for _ in 0..(paths::MAX_WORKSPACE_BYTES / paths::MAX_FILE_BYTES as u64) {
-            ws.record_blob_stored(paths::MAX_FILE_BYTES as u64);
-        }
-        assert!(ws.files.is_empty());
-        assert_eq!(ws.total_bytes(), 0);
-        assert_eq!(ws.blob_bytes, paths::MAX_WORKSPACE_BYTES);
-
-        assert_eq!(
-            check_quotas(&ws, "site/a.css", &WorkspaceArea::Site, 1),
-            Err(QuotaError::WorkspaceFull {
-                would_be: paths::MAX_WORKSPACE_BYTES + 1
-            })
-        );
-        // Collecting one blob makes room again: the collector resets the
-        // counters to what is left in the store.
-        let (bytes, count) = (ws.blob_bytes, ws.blob_count);
-        ws.reset_blob_totals(bytes - paths::MAX_FILE_BYTES as u64, count - 1);
-        assert_eq!(
-            check_quotas(&ws, "site/a.css", &WorkspaceArea::Site, 1),
+            check_quotas(&ws, "site/f0.txt", &WorkspaceArea::Site),
             Ok(())
         );
     }
@@ -1382,8 +1275,7 @@ mod tests {
             check_quotas(
                 &ws,
                 "blocks/extra/src/lib.rs",
-                &WorkspaceArea::Block("extra".to_string()),
-                1
+                &WorkspaceArea::Block("extra".to_string())
             ),
             Err(QuotaError::TooManyBlocks)
         );
@@ -1392,14 +1284,13 @@ mod tests {
             check_quotas(
                 &ws,
                 "blocks/b0/Cargo.toml",
-                &WorkspaceArea::Block("b0".to_string()),
-                1
+                &WorkspaceArea::Block("b0".to_string())
             ),
             Ok(())
         );
         // Nor is a site file affected by the block count.
         assert_eq!(
-            check_quotas(&ws, "site/a.css", &WorkspaceArea::Site, 1),
+            check_quotas(&ws, "site/a.css", &WorkspaceArea::Site),
             Ok(())
         );
     }

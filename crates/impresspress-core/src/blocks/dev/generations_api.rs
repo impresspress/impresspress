@@ -36,7 +36,8 @@ use super::{
 };
 
 /// Default page size: the retention window, so the default listing is exactly
-/// the set of generations that can still be rolled back to.
+/// the set of generations that can still be rolled back to. Fewer are there
+/// where a change needed the room of the oldest (`super::room`).
 const DEFAULT_LIMIT: u32 = retention::RETAINED_GENERATIONS as u32;
 
 /// `GET /b/dev/api/generations` — the ledger, newest first.
@@ -93,6 +94,17 @@ pub async fn handle_detail(ctx: &dyn Context, msg: &Message) -> OutputStream {
     }
 }
 
+/// What is said about a generation that is not in the ledger. Nothing there
+/// tells one that was dropped from one that never was, so this says how one
+/// goes and where to see what is left.
+fn not_kept(id: &str) -> String {
+    format!(
+        "generation {id:?} is not kept. Up to {} are, and the oldest go first, sooner when a \
+         change needs their room. `dev_list_generations` lists the ones that are there.",
+        retention::RETAINED_GENERATIONS
+    )
+}
+
 /// A generation and its manifest, or the refusal a request about it answers.
 ///
 /// A generation id that is not in the ledger is a 404 the caller can act on,
@@ -107,7 +119,7 @@ async fn readable(
 ) -> Result<(GenerationRow, GenerationManifest), OutputStream> {
     let row = repo::generations::get(ctx, id)
         .await
-        .map_err(|e| no_store_db_error(e, &format!("no generation {id:?}"), context))?;
+        .map_err(|e| no_store_db_error(e, &not_kept(id), context))?;
     match generation::from_row(&row) {
         Ok(manifest) => Ok((row, manifest)),
         Err(e) => {
@@ -173,9 +185,14 @@ pub async fn handle_rollback(
         return no_store_error(ErrorCode::InvalidArgument, "the path names no generation");
     };
 
-    let target = match readable(ctx, &id, "dev generation rollback").await {
-        Ok((_row, manifest)) => manifest,
-        Err(refusal) => return refusal,
+    // Read and held in one go, so that no change can take its room before the
+    // new generation names the same content.
+    let (target, _held) = {
+        let _serialized = shared.workspace_manifest.lock().await;
+        match readable(ctx, &id, "dev generation rollback").await {
+            Ok((row, manifest)) => (manifest, shared.workspace.reading.hold(&row.id)),
+            Err(refusal) => return refusal,
+        }
     };
 
     // A new generation carrying the target's contents — not the target row
