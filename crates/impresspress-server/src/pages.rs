@@ -296,7 +296,7 @@ impl PagesInFront {
     async fn objects(&self, folder: &str) -> Result<BTreeMap<String, ObjectInfo>, StorageError> {
         let mut found = BTreeMap::new();
         let only_pages = self.pages.folder.is_some();
-        let mut cursor = Some(String::new()).filter(|_| !(only_pages && in_site(folder).is_some()));
+        let mut cursor = (!(only_pages && in_site(folder).is_some())).then(String::new);
         while cursor.is_some() {
             let page = ListOptions {
                 limit: 1000,
@@ -538,11 +538,11 @@ mod tests {
     async fn a_page_is_what_its_file_is_now() {
         let site = Site::new().await;
         site.write("public/index.html", "home");
-        site.write("public/docs/index.html", "docs");
+        site.write("public/guide/index.html", "guide");
         let server = site.start(&[]).unwrap();
         assert_eq!(page(&server, "index.html").await.unwrap(), "home");
-        assert_eq!(page(&server, "docs/index.html").await.unwrap(), "docs");
-        for absent in ["stored.html", "docs", "index.html/more", "docs/none.html"] {
+        assert_eq!(page(&server, "guide/index.html").await.unwrap(), "guide");
+        for absent in ["stored.html", "guide", "index.html/more", "guide/none.html"] {
             assert_eq!(page(&server, absent).await, None, "{absent}");
         }
 
@@ -628,21 +628,21 @@ mod tests {
     async fn only_plain_names_that_are_not_hidden_are_pages() {
         let site = Site::new().await;
         site.write("secret.txt", "secret");
-        for file in [".env", ".git/config", "docs/.draft", ".well-known/a.txt"] {
+        for file in [".env", ".git/config", "guide/.draft", ".well-known/a.txt"] {
             site.write(&format!("public/{file}"), file);
         }
-        site.write("public/docs/index.html", "docs");
+        site.write("public/guide/index.html", "guide");
         let server = site.start(&[]).unwrap();
         let absolute = site.around.path().join("secret.txt");
         for refused in [
             ".env",
             ".git/config",
-            "docs/.draft",
+            "guide/.draft",
             "../secret.txt",
-            "docs/../../secret.txt",
-            "./docs/index.html",
-            "docs//index.html",
-            "docs\\index.html",
+            "guide/../../secret.txt",
+            "./guide/index.html",
+            "guide//index.html",
+            "guide\\index.html",
             "",
             absolute.to_str().unwrap(),
         ] {
@@ -650,7 +650,7 @@ mod tests {
         }
         assert_eq!(
             keys(&server, SITE_STORAGE_FOLDER, ListOptions::default()).await,
-            [".well-known/a.txt", "docs/index.html"]
+            [".well-known/a.txt", "guide/index.html"]
         );
         assert!(page(&server, ".well-known/a.txt").await.is_some());
     }
@@ -720,16 +720,16 @@ mod tests {
     #[tokio::test]
     async fn the_projects_pages_cannot_be_changed_through_the_storage() {
         let site = Site::new().await;
-        site.write("public/docs/index.html", "home");
+        site.write("public/guide/index.html", "home");
         let server = site.start(&[]).unwrap();
         let refused = |result: Result<(), StorageError>| {
             let error = result.unwrap_err().to_string();
             assert!(error.contains("change it there"), "{error}");
         };
         for (folder, key) in [
-            (SITE_STORAGE_FOLDER, "docs/index.html"),
-            ("wafer-run/web", "site/docs/index.html"),
-            ("wafer-run/web/site/docs", "index.html"),
+            (SITE_STORAGE_FOLDER, "guide/index.html"),
+            ("wafer-run/web", "site/guide/index.html"),
+            ("wafer-run/web/site/guide", "index.html"),
         ] {
             refused(server.put(folder, key, b"x", "text/html").await);
             let body = InputStream::from_bytes(b"x".to_vec());
@@ -741,7 +741,7 @@ mod tests {
         for folder in [
             SITE_STORAGE_FOLDER,
             "wafer-run/web",
-            "wafer-run/web/site/docs",
+            "wafer-run/web/site/guide",
         ] {
             refused(server.delete_folder(folder).await);
         }
@@ -751,7 +751,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             keys(&server, "wafer-run/web", ListOptions::default()).await,
-            ["other/a.txt", "site/docs/index.html"]
+            ["other/a.txt", "site/guide/index.html"]
         );
         let folders = server.list_folders().await.unwrap();
         assert_eq!(folders.len(), 1);

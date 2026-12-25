@@ -35,8 +35,8 @@ binary. A `to` that is absolute, has `..` or a hidden name, or puts a file where
 there is a folder, stops the start.
 
 As in a Cloudflare deploy, links among the pages are passed over. Hidden files
-(`.env`, `.git`) are not pages; `.well-known` is. `/docs` serves
-`docs/index.html`, and `/blog` serves `blog.html` also beside a folder `blog`.
+(`.env`, `.git`) are not pages; `.well-known` is. `/guide` serves
+`guide/index.html`, and `/blog` serves `blog.html` also beside a folder `blog`.
 
 **Who has to act.**
 - Whoever deploys `data/storage` after `impresspress build`, or a binary on its
