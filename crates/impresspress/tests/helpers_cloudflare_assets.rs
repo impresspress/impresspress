@@ -144,7 +144,7 @@ fn stage_refuses_a_release_assets_dir_overwriting_the_site() {
     assert!(report.site_dir.is_none());
     assert_eq!(
         staged_keys(&out),
-        vec![format!("{}/index.html", SITE_STORAGE_FOLDER)]
+        vec![format!("{SITE_STORAGE_FOLDER}/index.html")]
     );
 
     fs::create_dir_all(root.join("public")).unwrap();
