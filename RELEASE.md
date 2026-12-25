@@ -50,8 +50,10 @@ As in a Cloudflare deploy, links among the pages are passed over. Hidden files
 - Whoever has links among the pages: put the files themselves there.
 - Whoever has a file of the server's own in the pages' folder: the storage
   folder, the database, the model cache, the file that `IMPRESSPRESS_ENV_FILE`
-  names, wafer's lock file, or a file with AWS credentials. The server does not
-  start, and makes nothing there. Move the file itself out of the folder, or
+  names, wafer's lock file, a file with AWS credentials, or the one that
+  `PGPASSFILE` names. The server does not start, and makes nothing there. It
+  does not know the key files of a PostgreSQL connection (`sslkey`): keep them
+  out of there yourself. Move the file itself out of the folder, or
   delete it, and then change the setting. With only the setting changed, the
   file that stays there is a page like any other. A database can have files
   beside it whose names begin with its own: `-wal`, `-shm`, `.migrate.lock`.

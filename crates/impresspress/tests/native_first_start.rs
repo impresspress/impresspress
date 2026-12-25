@@ -264,6 +264,7 @@ async fn the_servers_files_in_public_are_refused() {
         ("AWS_SHARED_CREDENTIALS_FILE", "public/credentials"),
         ("AWS_CONFIG_FILE", "public/config"),
         ("AWS_WEB_IDENTITY_TOKEN_FILE", "public/token"),
+        ("PGPASSFILE", "public/pgpass"),
     ] {
         let project = Project::new();
         std::fs::create_dir(project.path("public")).expect("create public");

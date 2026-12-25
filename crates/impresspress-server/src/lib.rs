@@ -120,13 +120,19 @@ pub async fn run(
 }
 
 /// The settings, beside the server's own, that name a file which a library of
-/// the server reads: wafer-run's lock file, and what the AWS SDK of the S3
-/// storage takes its credentials from.
+/// the server reads: wafer-run's lock file, what the AWS SDK of the S3 storage
+/// takes its credentials from, and the PostgreSQL client's passwords.
+///
+/// The check of the pages does not know the key and certificate files of a
+/// PostgreSQL connection: `sslkey`, `sslcert` and `sslrootcert` in
+/// `IMPRESSPRESS_DB_URL`, which only the client takes apart, and `PGSSLKEY`,
+/// `PGSSLCERT` and `PGSSLROOTCERT`, which can hold the key itself.
 const FILES_NAMED_BY_A_SETTING: &[&str] = &[
     "WAFER_LOCKFILE",
     "AWS_SHARED_CREDENTIALS_FILE",
     "AWS_CONFIG_FILE",
     "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "PGPASSFILE",
 ];
 
 /// [`run`] with `overlays`: files and folders laid over the project's pages,
