@@ -67,7 +67,7 @@ async function expectAsked(page: Page) {
     timeout: 60_000,
   });
   await expect(page.locator('#impresspress-stopped-cause')).toHaveText(
-    /^The app's database is no longer in this browser's storage\. .*a reset erases those as well\.$/,
+    /^What this app had saved in this browser is gone: .*A reset erases what is left, and the app starts anew\.$/,
   );
   await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
 }

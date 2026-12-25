@@ -53,7 +53,7 @@ const REFUSED = `runtime initialize() failed: MigrationRefused: ${REFUSED_MESSAG
 
 // What `initialize()` rejects with when the database this browser saved is not
 // there any more: the error `dbInit` makes, its message shortened here.
-const DATABASE_GONE = "The app's database is no longer in this browser's storage";
+const DATABASE_GONE = 'What this app had saved in this browser is gone';
 const databaseGone = () => async () => {
   const error = new Error(DATABASE_GONE);
   error.name = 'DatabaseMissing';

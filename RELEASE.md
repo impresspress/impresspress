@@ -92,6 +92,8 @@ by the next start.
 gets both at the next start of the app. Data that was lost before cannot come
 back. A browser that has stored files but had lost its database shows the screen
 above; the reset removes those files too, and the app starts as on a first visit.
+So does a browser in which another app at the same address (protocol, host and
+port) keeps files in a folder `storage`, and yours was never opened.
 
 ### Browser: a stored file holds the bytes it was given
 

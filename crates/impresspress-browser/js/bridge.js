@@ -81,25 +81,48 @@ const ERASE_MARK = 'impresspress.erasing';
  */
 export async function dbInit() {
     _db = null;
-    let SQL;
-    let existingData;
-    let erasing;
-    let missing;
     _newBlock = null;
+    let SQL;
     try {
         SQL = await initSqlJs({
             locateFile: () => SQL_WASM_PATH,
         });
-        existingData = await readDatabaseFile();
+    } catch (cause) {
+        throw databaseUnreadable(cause);
+    }
+    await oneStartAtATime(() => openDatabase(SQL));
+}
+
+/**
+ * Run `work` while no other worker of this app does. Two can start at once: one
+ * that finds no database must not take it for lost, or begin with a new one,
+ * while another is saving the first. A browser without Web Locks runs it as it
+ * is; none that runs the app is without.
+ */
+function oneStartAtATime(work) {
+    const locks = globalThis.navigator?.locks;
+    return locks ? locks.request('__impresspress_database_start', work) : work();
+}
+
+/** `dbInit`, from the look at what is stored to the first save. */
+async function openDatabase(SQL) {
+    let existingData;
+    let erasing;
+    let saidSaved;
+    try {
+        // The database is looked for last. It was there before what says that
+        // it was saved, so a worker of an earlier version, which waits for
+        // nobody, cannot save it in between and have it called missing.
         erasing = await isInRoot(ERASE_MARK);
-        if (!existingData && erasing) await removeLeftovers();
         const marked = await isInRoot(SAVED_MARK);
-        missing = !existingData && !erasing && (marked || (await hasStoredFiles()));
+        saidSaved = marked || (!erasing && (await hasStoredFiles()));
+        existingData = await readDatabaseFile();
+        if (!existingData && erasing) await removeLeftovers();
         _markedSaved = marked && existingData !== null;
     } catch (cause) {
         throw databaseUnreadable(cause);
     }
-    if (missing) throw databaseMissing();
+    if (!existingData && !erasing && saidSaved) throw databaseMissing();
 
     const db = existingData ? new SQL.Database(existingData) : new SQL.Database();
     // Writes the header: a new database is a file of no bytes until something does.
@@ -283,10 +306,11 @@ async function removeFillName(root, name) {
 /** The error `dbInit` rejects with when a database saved before is not there. */
 function databaseMissing() {
     const error = new Error(
-        // sw.js passes on 300 characters, and adds the full stop.
-        "The app's database is no longer in this browser's storage. The accounts, the settings and the " +
-            'lists of stored files were in it. Nothing has been changed or erased: files stored beside it ' +
-            'may still be there, and a reset erases those as well'
+        // For somebody who has never heard of a database. sw.js passes on 300
+        // characters, and adds the full stop.
+        'What this app had saved in this browser is gone: its accounts, its settings and its lists of files. ' +
+            'Trying again rarely brings it back. Some files may still be here, though the app cannot show them. ' +
+            'Nothing has been erased. A reset erases what is left, and the app starts anew'
     );
     error.name = 'DatabaseMissing';
     return error;

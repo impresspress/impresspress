@@ -376,7 +376,9 @@ async function eraseData() {
             await root.removeEntry(ERASE_MARK);
         } catch (e) {
             // The next start does it.
-            if (e?.name !== 'NotFoundError') console.warn('[__APP_NAME__] could not note that the erase is done:', e);
+            if (e?.name !== 'NotFoundError') {
+                console.warn('[__APP_NAME__] could not note that the erase is done:', e);
+            }
         }
         return true;
     } catch (e) {

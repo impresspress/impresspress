@@ -15,7 +15,7 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import * as bridge from '../bridge.js';
-import { crash, failCloseOn, failNextRead, full, installMemoryOpfs, logged, openAgain } from './memory_opfs.mjs';
+import { crash, failCloseOn, failNextRead, full, installMemoryOpfs, logged, openAgain, settled } from './memory_opfs.mjs';
 
 const { dbInit, dbExecRaw, dbFlush, dbQueryRaw } = bridge;
 const DB_FILENAME = 'impresspress.db';
@@ -136,7 +136,7 @@ for (const [how, lose] of [
 
             const failure = await rejection(dbInit());
             assert.equal(failure.name, 'DatabaseMissing');
-            assert.match(failure.message, /^The app's database is no longer in this browser's storage/);
+            assert.match(failure.message, /^What this app had saved in this browser is gone: /);
             assert.ok(failure.message.length <= 300, 'sw.js passes it on whole (CAUSE_MAX_CHARS)');
 
             await dbFlush();
@@ -339,6 +339,98 @@ test('a file removed first thing after a crash stays removed, as does its folder
     await after.storageDeleteFolder('site');
     const next = await expectKept(['kept']);
     assert.deepEqual(await next.storageListFolders(), []);
+});
+
+/** Web Locks between the workers of these tests, one at a time in the order asked. */
+function installLocks() {
+    let last = Promise.resolve();
+    navigator.locks = {
+        request(name, work) {
+            const turn = last.then(work);
+            last = turn.catch(() => {});
+            return turn;
+        },
+    };
+}
+
+/**
+ * Run `other` at the `n`th step that a start takes in the root, before that step.
+ *
+ * @returns {Promise<boolean>} whether the start took so many
+ */
+async function interleave(n, other, startIt) {
+    const opfs = await root();
+    const own = { getFileHandle: opfs.getFileHandle, getDirectoryHandle: opfs.getDirectoryHandle, removeEntry: opfs.removeEntry };
+    let step = 0;
+    let running = null;
+    for (const [name, call] of Object.entries(own)) {
+        opfs[name] = async (...args) => {
+            if (running === null && ++step === n) {
+                // The other worker's own steps are not counted.
+                running = other();
+                // One that waits for its turn cannot be waited for here.
+                await Promise.race([running, settled()]);
+            }
+            return call(...args);
+        };
+    }
+    try {
+        await startIt();
+    } finally {
+        Object.assign(opfs, own);
+    }
+    await running;
+    return running !== null;
+}
+
+for (const [what, before] of [
+    ['with nothing stored', async () => {}],
+    ['after an erase that was cut short', async () => {
+        await saved(await start());
+        await (await root()).getFileHandle(ERASING, { create: true });
+        await remove(DB_FILENAME);
+    }],
+]) {
+    test(`two workers that start at once ${what} both start, and what one stores stays`, async () => {
+        let steps = 0;
+        for (let n = 1, reached = true; reached; n++, steps++) {
+            assert.ok(n < 400, 'a start has an end');
+            installMemoryOpfs();
+            installLocks();
+            await before();
+            const [slow, quick] = [await start(), await start()];
+            reached = await interleave(
+                n,
+                async () => {
+                    await saved(quick);
+                    await quick.storagePut('site', 'a', text('a'), 'text/plain');
+                },
+                () => slow.dbInit(),
+            );
+            if (!reached) break;
+            const next = await start();
+            await next.dbInit();
+            assert.deepEqual(rows(next), ['kept'], `step ${n}`);
+            assert.deepEqual((await next.storageList('site', '', 0, 0)).keys, ['a'], `step ${n}`);
+        }
+        assert.ok(steps > 5, `${steps} steps`);
+    });
+}
+
+test('a database that is saved while a start looks for it is not called missing', async () => {
+    // By a worker of an earlier version, which does not take turns.
+    for (let n = 1, reached = true; reached; n++) {
+        installMemoryOpfs();
+        const [slow, earlier] = [await start(), await start()];
+        reached = await interleave(
+            n,
+            async () => {
+                await earlier.dbInit();
+                await earlier.storagePut('site', 'a', text('a'), 'text/plain');
+            },
+            () => slow.dbInit(),
+        );
+    }
 });
 
 test('two workers that start at once after a crash both keep what they store', async () => {
