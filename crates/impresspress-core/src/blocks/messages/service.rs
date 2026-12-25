@@ -8,7 +8,7 @@ use wafer_block::db::{Filter, FilterOp, ListOptions, SortField};
 use wafer_core::clients::database as db;
 use wafer_run::{context::Context, WaferError};
 
-use super::contracts::{EntryKind, EntryRole};
+use super::contracts::{metadata_to_text, EntryKind, EntryRole};
 use crate::util::json_map;
 
 /// Table backing `impresspress/messages` contexts (conversations, tasks,
@@ -62,7 +62,7 @@ pub async fn create_context(
         "owner_id": owner_id,
         "sender_id": sender_id,
         "recipient_id": recipient_id,
-        "metadata": metadata,
+        "metadata": metadata_to_text(&metadata),
     }));
 
     if let Some(pid) = parent_id {
@@ -136,7 +136,7 @@ pub async fn update_context(
         data.insert("title".to_string(), serde_json::Value::String(title));
     }
     if let Some(metadata) = metadata {
-        data.insert("metadata".to_string(), metadata);
+        data.insert("metadata".to_string(), metadata_to_text(&metadata));
     }
     crate::util::stamp_updated(&mut data);
 
@@ -191,7 +191,7 @@ pub async fn add_entry(
         "sender_id": sender_id,
         "content": content,
         "content_type": content_type,
-        "metadata": metadata,
+        "metadata": metadata_to_text(&metadata),
         "created_at": now,
     }));
 

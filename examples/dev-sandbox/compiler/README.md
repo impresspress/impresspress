@@ -187,8 +187,12 @@ one whenever `PIN.json` moves, and before the pin bump reaches `main`:
 compiler/build-compiler.sh    # once, on a machine with the memory
 compiler/pack-dist.sh         # verifies, tars, and prints the command below
 gh release create compiler-<version> .cache/compiler-dist-<version>.tar \
-  --title 'Compiler dist <version>' --notes '…'
+  --latest=false --title 'Compiler dist <version>' --notes '…'
 ```
+
+`--latest=false` because the download links on impresspress.org are
+`releases/latest/download/…`: the label "Latest" belongs to releases of the
+program.
 
 `<version>` is `PIN.json`'s `version` — rubrc's commit at eight characters,
 then a packaging revision (see "Updating the pin") — so the tag, the asset and

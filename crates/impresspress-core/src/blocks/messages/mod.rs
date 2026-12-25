@@ -14,7 +14,7 @@ pub mod service;
 
 use wafer_run::{BlockInfo, HttpMethod, InstanceMode};
 
-use crate::endpoint_match::{self, request_schema_of, EndpointRoute};
+use crate::endpoint_match::{self, request_schema_of, response_schema_of, EndpointRoute};
 
 /// In-block dispatch targets, one per declared HTTP endpoint.
 #[derive(Clone, Copy)]
@@ -62,7 +62,7 @@ const ROUTES: &[EndpointRoute<Route>] = &[
     .summary("List contexts")
     .description("List contexts with optional filters by type, status, sender_id, parent_id")
     .query_params(list_contexts_query_schema)
-    .output(context_list_schema)
+    .output(response_schema_of::<contracts::RecordListView>)
     .tags(&["contexts"]),
     EndpointRoute::authenticated(
         HttpMethod::Post,
@@ -71,6 +71,7 @@ const ROUTES: &[EndpointRoute<Route>] = &[
     )
     .summary("Create context")
     .input(request_schema_of::<contracts::CreateContextRequest>)
+    .output(response_schema_of::<contracts::RecordView>)
     .tags(&["contexts"]),
     // Entries under a context (before the generic `.../{id}` rows)
     EndpointRoute::authenticated(
@@ -81,6 +82,7 @@ const ROUTES: &[EndpointRoute<Route>] = &[
     .summary("List entries in context")
     .path_params(context_id_path_schema)
     .query_params(list_entries_query_schema)
+    .output(response_schema_of::<contracts::RecordListView>)
     .tags(&["entries"]),
     EndpointRoute::authenticated(
         HttpMethod::Post,
@@ -90,6 +92,7 @@ const ROUTES: &[EndpointRoute<Route>] = &[
     .summary("Add entry to context")
     .path_params(context_id_path_schema)
     .input(request_schema_of::<contracts::AddEntryRequest>)
+    .output(response_schema_of::<contracts::RecordView>)
     .tags(&["entries"]),
     EndpointRoute::authenticated(
         HttpMethod::Get,
@@ -98,6 +101,7 @@ const ROUTES: &[EndpointRoute<Route>] = &[
     )
     .summary("Get context")
     .path_params(context_id_path_schema)
+    .output(response_schema_of::<contracts::RecordView>)
     .tags(&["contexts"]),
     EndpointRoute::authenticated(
         HttpMethod::Patch,
@@ -105,7 +109,9 @@ const ROUTES: &[EndpointRoute<Route>] = &[
         Route::UpdateContext,
     )
     .summary("Update context")
+    .path_params(context_id_path_schema)
     .input(request_schema_of::<contracts::UpdateContextRequest>)
+    .output(response_schema_of::<contracts::RecordView>)
     .tags(&["contexts"]),
     EndpointRoute::authenticated(
         HttpMethod::Delete,
@@ -121,6 +127,8 @@ const ROUTES: &[EndpointRoute<Route>] = &[
         Route::GetEntry,
     )
     .summary("Get entry")
+    .path_params(entry_id_path_schema)
+    .output(response_schema_of::<contracts::RecordView>)
     .tags(&["entries"]),
     EndpointRoute::authenticated(
         HttpMethod::Delete,
@@ -177,32 +185,25 @@ fn list_contexts_query_schema() -> serde_json::Value {
     })
 }
 
-/// Response of `GET /b/messages/api/contexts`.
-///
-/// Hand-written, not derived: `service::list_contexts` returns
-/// `wafer_core::clients::database::RecordList`, a raw
-/// `{records: [{id, data: <column map>}], total_count}` envelope with no
-/// contract type behind `data` — same reasoning already recorded for
-/// `products`'s `record_list_schema`. Typing it means typing the row shape
-/// first (a behaviour change: an unlisted column would start being dropped
-/// from the response), which is out of scope for a schema migration.
-fn context_list_schema() -> serde_json::Value {
-    serde_json::json!({
-        "type": "object",
-        "properties": {
-            "records": {"type": "array", "items": {"type": "object"}},
-            "total_count": {"type": "integer"}
-        }
-    })
-}
-
-/// Path parameters of `GET /b/messages/api/contexts/{id}`.
+/// Path parameters of `/b/messages/api/contexts/{id}` and of the entries below
+/// it.
 fn context_id_path_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "required": ["id"],
         "properties": {
             "id": {"type": "string", "description": "Context ID"}
+        }
+    })
+}
+
+/// Path parameters of `GET /b/messages/api/entries/{id}`.
+fn entry_id_path_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+            "id": {"type": "string", "description": "Entry ID"}
         }
     })
 }
@@ -351,6 +352,16 @@ pub(crate) mod test_support {
             Arc::new(super::MessagesBlock::new()),
         );
         ctx
+    }
+
+    /// Puts `text` into the `metadata` column of the context `id`, as an
+    /// earlier version could have stored it. No request does that.
+    pub(crate) async fn store_context_metadata(ctx: &TestContext, id: &str, text: &str) {
+        let data =
+            std::collections::HashMap::from([("metadata".to_string(), serde_json::json!(text))]);
+        wafer_core::clients::database::update(ctx, super::service::CONTEXTS_TABLE, id, data)
+            .await
+            .expect("store the metadata");
     }
 
     /// Run `msg` through the block's own route table so `{id}` is bound the
