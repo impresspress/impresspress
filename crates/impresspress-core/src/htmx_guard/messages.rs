@@ -6,7 +6,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use wafer_run::{Block, Message};
 
-use super::{Entry, Exempt};
+use super::Entry;
 use crate::{
     blocks::messages::{test_support::ctx_with_messages, MessagesBlock},
     test_support::{
@@ -103,11 +103,7 @@ pub(super) fn entry() -> Entry {
     Entry {
         block: "impresspress/messages",
         fixture: Some(fixture),
-        exempt: &[
-            ("/b/messages/api/contexts/{id}", Exempt::JsonApi),
-            ("/b/messages/api/contexts/{id}/entries", Exempt::JsonApi),
-            ("/b/messages/api/entries/{id}", Exempt::JsonApi),
-        ],
+        exempt: &[],
         must_reach: &[],
         cannot_succeed: &[],
         must_fire: &[

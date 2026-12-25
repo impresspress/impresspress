@@ -692,7 +692,8 @@
                             "type": "boolean"
                           },
                           "value": {
-                            "description": "The stored value. When `sensitive` is true, `\"********\"` instead, or\nan empty string if nothing is stored in it.\n\nUsually a string, but not always: on SQLite and D1 deployments a value\nthat is a JSON object or array is answered as that JSON — a variable\nholding `[\"a\",\"b\"]` reads back as an array, one holding `on` as a\nstring."
+                            "description": "The stored text. When `sensitive` is true, `\"********\"` instead, or\nan empty string if nothing is stored in it.",
+                            "type": "string"
                           }
                         },
                         "required": [
