@@ -360,8 +360,7 @@ fn seed_payload_hash(vars: &[ConfigVar]) -> String {
 }
 
 /// Seed every declared shared variable admin's `Init` owns: insert a missing
-/// row (from the process environment when it holds a valid value, else the
-/// declared default), refresh a stored row's descriptive metadata, and repair
+/// row with its declared default, unless that is empty, refresh a stored row's descriptive metadata, and repair
 /// a stored URL for a built-in asset this build no longer serves.
 ///
 /// Runs at admin's `Init` on a provisioning build, or when admin's own
@@ -497,24 +496,15 @@ pub async fn seed_defaults(ctx: &dyn Context) -> Result<(), WaferError> {
                 }
             }
             None => {
-                // Seed from process env when set (lets `.env` bootstrap a
-                // fresh deployment), otherwise fall back to the declared
-                // default. Empty env values are treated as unset so that
-                // `FOO=` doesn't accidentally clear a meaningful default, and
-                // so is one that fails the key's declared value rule:
-                // `variables::seed_and_load`, which a native start runs
-                // before this, has named that export in the log.
-                let seed_value = std::env::var(&var.key)
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .filter(|v| crate::config_vars::check_config_value(&var.key, v).is_ok())
-                    .unwrap_or_else(|| var.default.clone());
-                if !seed_value.is_empty() {
+                // Never from the process environment. Its one reader is
+                // `variables::seed_and_load`, which a native start runs before
+                // this and which knows what it may store.
+                if !var.default.is_empty() {
                     let inserted = variables::insert(
                         ctx,
                         NewVariable {
                             key: var.key.clone(),
-                            value: seed_value,
+                            value: var.default.clone(),
                             name: name.clone(),
                             description: var.description.clone(),
                             warning: var.warning.clone(),
@@ -1346,65 +1336,6 @@ mod tests {
         );
     }
 
-    /// A `Password`-typed declared var supplied through the process
-    /// environment must come back MASKED from the settings read path.
-    ///
-    /// The boot seeder derived the row's `sensitive` flag from the
-    /// `_SECRET`/`_KEY` suffix alone, so
-    /// `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD` — declared
-    /// `InputType::Password`, ending in neither suffix — landed with
-    /// `sensitive = 0`. `is_sensitive_key` was then a union of the stored flag
-    /// and the suffix alone, and this key satisfies neither, so `GET
-    /// /b/admin/api/settings/{key}` returned the bootstrap password in clear.
-    /// `seed_defaults` never repairs it: the declared-vars hash gate
-    /// short-circuits once stamped. Both halves are closed now and this test
-    /// pins the WRITE one — the reader's own declaration half is pinned by
-    /// `a_legacy_unflagged_declared_password_row_is_masked_by_every_read_path`,
-    /// which stages the row the writer can no longer produce.
-    ///
-    /// Drives the real write path (`seed_and_load`) into the real read paths,
-    /// not the stored integer, because the integer is only interesting for
-    /// what the reader does with it.
-    #[tokio::test]
-    async fn an_env_supplied_password_var_is_masked_by_the_settings_read_path() {
-        use crate::test_support::{admin_msg, output_json};
-
-        let ctx = TestContext::new()
-            .await
-            .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
-        crate::blocks::admin::migrations::apply(&ctx)
-            .await
-            .expect("apply admin migrations");
-
-        let key = crate::blocks::auth::config::BOOTSTRAP_ADMIN_PASSWORD_KEY;
-        ctx.seed_env_vars(&[(key, "hunter2")]).await;
-
-        let msg = crate::blocks::admin::test_support::routed(admin_msg(
-            "retrieve",
-            &format!("/b/admin/api/settings/{key}"),
-        ));
-        let body = output_json(handle_get(&ctx, &msg).await).await;
-        assert_eq!(
-            body.get("data")
-                .and_then(|d| d.get("value"))
-                .and_then(|v| v.as_str()),
-            Some(MASKED_VALUE),
-            "an env-supplied bootstrap password must not be readable through the settings API"
-        );
-
-        // The listings publish it too, and both must agree.
-        for listing in [
-            output_json(handle_list(&ctx).await).await,
-            output_json(handle_list_full(&ctx).await).await,
-        ] {
-            let raw = listing.to_string();
-            assert!(
-                !raw.contains("hunter2"),
-                "a settings listing leaked the bootstrap password: {raw}"
-            );
-        }
-    }
-
     /// A row an OLDER build stored UNFLAGGED for a declaration-only-sensitive
     /// key must still be masked by every settings read path.
     ///
@@ -1477,10 +1408,6 @@ mod tests {
     /// key, and `PATCH` stored the request value verbatim — so the read/modify/
     /// write loop every JSON client is built around (GET the settings, change
     /// one, PATCH them back) overwrote every OTHER secret with eight asterisks.
-    /// The worst case is a LIVE `..._BOOTSTRAP_ADMIN_TOKEN`, which is what
-    /// provisions the first admin: destroying it strands the deployment with no
-    /// admin path, and on Cloudflare there is no process environment to re-seed
-    /// it from.
     ///
     /// Drives the two real handlers, GET into PATCH, with the row staged in the
     /// `variables` table — a hand-built mask string would prove only that the
@@ -1496,7 +1423,7 @@ mod tests {
             .await
             .expect("apply admin migrations");
 
-        let key = crate::blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_KEY;
+        let key = crate::blocks::auth_ui::OAUTH_GITHUB_CLIENT_SECRET_KEY;
         seed_var(&ctx, key, "live-bootstrap-token", true).await;
 
         // What the client reads.
@@ -1698,62 +1625,6 @@ mod tests {
         }
     }
 
-    /// The settings API stores a bootstrap token of the shortest allowed
-    /// length. One character less answers a 400 that gives the key and that
-    /// length but not the token, on create and on update, and changes nothing.
-    #[tokio::test]
-    async fn the_settings_api_takes_a_bootstrap_token_of_the_shortest_length_and_no_shorter_one() {
-        use wafer_block::http_codec::collect_http_response;
-
-        use crate::{
-            blocks::{
-                admin::{test_support::routed, ADMIN_BLOCK_ID},
-                auth::config::{BOOTSTRAP_ADMIN_TOKEN_KEY as KEY, BOOTSTRAP_ADMIN_TOKEN_MIN_LEN},
-            },
-            test_support::{admin_msg, bootstrap_token},
-        };
-
-        let ctx = TestContext::with_admin().await.running_as(ADMIN_BLOCK_ID);
-        let enough = bootstrap_token("stored");
-        let short = &enough[1..];
-        let post = |value: &str| {
-            let body = serde_json::json!({ "key": KEY, "value": value }).to_string();
-            let msg = routed(admin_msg("create", "/b/admin/api/settings"));
-            let ctx = &ctx;
-            async move {
-                let input = InputStream::from_bytes(body.into_bytes());
-                collect_http_response(handle_create(ctx, &msg, input).await).await
-            }
-        };
-        let patch = |value: &str| {
-            let body = serde_json::json!({ "value": value }).to_string();
-            let msg = routed(admin_msg("update", &format!("/b/admin/api/settings/{KEY}")));
-            let ctx = &ctx;
-            async move {
-                let input = InputStream::from_bytes(body.into_bytes());
-                collect_http_response(handle_set(ctx, &msg, input).await).await
-            }
-        };
-        let assert_refused = |answer: wafer_block::http_codec::HttpResponseParts| {
-            let text = String::from_utf8(answer.body).expect("UTF-8 body");
-            assert_eq!(answer.status, 400, "{text}");
-            assert!(
-                text.contains(KEY)
-                    && text.contains(&format!(
-                        "at least {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters"
-                    )),
-                "{text}"
-            );
-            assert!(!text.contains(short), "{text}");
-        };
-
-        assert_refused(post(short).await);
-        assert_eq!(stored_value(&ctx, KEY).await, None);
-        assert_eq!(post(&enough).await.status, 200);
-        assert_refused(patch(short).await);
-        assert_eq!(stored_value(&ctx, KEY).await, Some(enough));
-    }
-
     /// The remedy the refusal names has to exist: a `PATCH` that leaves `value`
     /// out changes only the fields it carries.
     ///
@@ -1931,9 +1802,7 @@ mod tests {
     ///
     /// The blank row is then permanent AND load-bearing: `seed_and_load`
     /// leaves a row that carries an administrator's mark alone, even an empty one,
-    /// and `delete_variable` refuses a declared `WAFER_RUN_SHARED__*` row. One
-    /// such request against the bootstrap token disables the environment path
-    /// for it forever — the lockout class this whole change exists to prevent.
+    /// and `delete_variable` refuses a declared `WAFER_RUN_SHARED__*` row.
     #[tokio::test]
     async fn a_value_less_patch_does_not_create_a_blank_row() {
         use crate::test_support::{admin_msg, output_http_status};
@@ -1945,7 +1814,7 @@ mod tests {
             .await
             .expect("apply admin migrations");
 
-        let key = crate::blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_KEY;
+        let key = crate::blocks::auth_ui::OAUTH_GITHUB_CLIENT_SECRET_KEY;
         let put = crate::blocks::admin::test_support::routed(admin_msg(
             "update",
             &format!("/b/admin/api/settings/{key}"),
@@ -1969,7 +1838,7 @@ mod tests {
     ///
     /// The same row by the other route, and this one predates the change:
     /// `ops::create_variable` has never had an empty-value guard, so
-    /// `POST {"key": "...BOOTSTRAP_ADMIN_TOKEN", "value": ""}` produced exactly
+    /// `POST` of a secret with `"value": ""` produced exactly
     /// the permanent blank row above. Closed here because the guard belongs to
     /// the write, not to one surface's request shape.
     #[tokio::test]
@@ -1983,7 +1852,7 @@ mod tests {
             .await
             .expect("apply admin migrations");
 
-        let key = crate::blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_KEY;
+        let key = crate::blocks::auth_ui::OAUTH_GITHUB_CLIENT_SECRET_KEY;
         let post = crate::blocks::admin::test_support::routed(admin_msg(
             "create",
             "/b/admin/api/settings",

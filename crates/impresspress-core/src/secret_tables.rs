@@ -253,7 +253,7 @@ const USERS_PAGE: &str = "Use the Users page (/b/admin/users) for account state.
 pub const SECRET_TABLES: &[SecretTable] = &[
     // The config store. `value` holds whatever this deployment configured —
     // the JWT signing secret, OAuth client secrets, Stripe keys, SMTP
-    // credentials, an unredeemed bootstrap admin token.
+    // credentials.
     SecretTable {
         table: variables::TABLE,
         columns: &["value"],

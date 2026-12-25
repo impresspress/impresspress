@@ -204,9 +204,9 @@ async fn a_changed_password_is_refused_by_the_login_route() {
     );
 }
 
-/// An instance with no bootstrap password configured — the row can be cleared
-/// once the account exists — renders the fallback alone: nothing to try, so
-/// no script and no credential.
+/// An instance with no bootstrap password configured, as one whose build ships
+/// none, renders the fallback alone: nothing to try, so no script and no
+/// credential.
 #[tokio::test]
 async fn without_a_configured_password_the_page_only_offers_the_login_page() {
     let mut ctx = dev_with_accounts(FakeControl::new()).await;

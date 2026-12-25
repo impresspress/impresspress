@@ -53,10 +53,9 @@ fn sections() -> Sections {
             config_vars::var_in(&identity, auth_config::ALLOWED_EMAIL_DOMAINS_KEY),
             config_vars::shared_var(POST_LOGIN_REDIRECT_KEY),
         ],
-        admin: vec![
-            config_vars::shared_var(auth_config::BOOTSTRAP_ADMIN_EMAIL_KEY),
-            config_vars::shared_var(auth_config::BOOTSTRAP_ADMIN_PASSWORD_KEY),
-        ],
+        admin: vec![config_vars::shared_var(
+            auth_config::BOOTSTRAP_ADMIN_EMAIL_KEY,
+        )],
         oauth,
     }
 }
