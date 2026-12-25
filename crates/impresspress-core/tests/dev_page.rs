@@ -56,6 +56,12 @@ async fn dev_page_is_admin_only_cross_origin_isolated_and_uncached() {
         impresspress_core::blocks::auth::config::BOOTSTRAP_ADMIN_PASSWORD_KEY,
         "guide-seeded-password",
     );
+    ctx.seed_account(
+        "guide-owner@example.com",
+        "guide-seeded-password",
+        InitialRole::Admin,
+    )
+    .await;
     let member = signed_in_as(&ctx, InitialRole::User).await;
     let operator = signed_in_as(&ctx, InitialRole::Admin).await;
 
@@ -143,6 +149,34 @@ async fn dev_page_is_admin_only_cross_origin_isolated_and_uncached() {
         "the guide shows the configured password: {html}"
     );
     assert!(!html.contains("admin123"), "{html}");
+}
+
+/// Once the administrator has a password of their own, the guide does not
+/// print the one the instance came with.
+#[tokio::test]
+async fn the_guide_prints_no_password_that_does_not_open_the_account() {
+    use impresspress_core::blocks::auth::config::{
+        BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY,
+    };
+
+    let mut ctx = dev_with_accounts(FakeControl::new()).await;
+    ctx.set_config(BOOTSTRAP_ADMIN_EMAIL_KEY, "guide-owner@example.com");
+    ctx.set_config(BOOTSTRAP_ADMIN_PASSWORD_KEY, "guide-seeded-password");
+    ctx.seed_account(
+        "guide-owner@example.com",
+        "a-password-the-owner-chose",
+        InitialRole::Admin,
+    )
+    .await;
+    let operator = signed_in_as(&ctx, InitialRole::Admin).await;
+
+    let html = output_html(
+        ctx.request(navigation(operator.cookie(anon_msg("retrieve", "/b/dev"))))
+            .await,
+    )
+    .await;
+    assert!(!html.contains("guide-seeded-password"), "{html}");
+    assert!(html.contains("with your own password"), "{html}");
 }
 
 /// COOP/COEP are deployment-wide now (amendment 14: the browser runtime sets

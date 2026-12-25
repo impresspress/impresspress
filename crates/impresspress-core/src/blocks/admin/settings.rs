@@ -360,8 +360,7 @@ fn seed_payload_hash(vars: &[ConfigVar]) -> String {
 }
 
 /// Seed every declared shared variable admin's `Init` owns: insert a missing
-/// row (from the process environment when it holds a valid value, else the
-/// declared default), refresh a stored row's descriptive metadata, and repair
+/// row with its declared default, unless that is empty, refresh a stored row's descriptive metadata, and repair
 /// a stored URL for a built-in asset this build no longer serves.
 ///
 /// Runs at admin's `Init` on a provisioning build, or when admin's own
@@ -497,24 +496,15 @@ pub async fn seed_defaults(ctx: &dyn Context) -> Result<(), WaferError> {
                 }
             }
             None => {
-                // Seed from process env when set (lets `.env` bootstrap a
-                // fresh deployment), otherwise fall back to the declared
-                // default. Empty env values are treated as unset so that
-                // `FOO=` doesn't accidentally clear a meaningful default, and
-                // so is one that fails the key's declared value rule:
-                // `variables::seed_and_load`, which a native start runs
-                // before this, has named that export in the log.
-                let seed_value = std::env::var(&var.key)
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .filter(|v| crate::config_vars::check_config_value(&var.key, v).is_ok())
-                    .unwrap_or_else(|| var.default.clone());
-                if !seed_value.is_empty() {
+                // Never from the process environment. Its one reader is
+                // `variables::seed_and_load`, which a native start runs before
+                // this and which knows what it may store.
+                if !var.default.is_empty() {
                     let inserted = variables::insert(
                         ctx,
                         NewVariable {
                             key: var.key.clone(),
-                            value: seed_value,
+                            value: var.default.clone(),
                             name: name.clone(),
                             description: var.description.clone(),
                             warning: var.warning.clone(),

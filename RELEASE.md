@@ -29,6 +29,12 @@ earlier version stored is still used while the site has no administrator. The
 first start or deploy that finds one removes it. Of a token only its sha256 is
 kept, as before.
 
+The address and the password come from one place. While the site has no
+administrator, an environment that has both is used, also over an address that
+is stored; one that has only the password leaves a stored pair in use.
+
+A browser workspace prints the login it came with only while that login works.
+
 Settings no longer has a field for the password, and the Variables page, the
 settings API and the import of a site's data refuse both names with a sentence
 that says where to set them. The address,

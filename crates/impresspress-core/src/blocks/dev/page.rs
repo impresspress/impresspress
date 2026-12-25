@@ -56,9 +56,9 @@ pub async fn handle(ctx: &dyn Context, shared: &DevShared, msg: &Message) -> Out
             return super::no_store_db_error_internal(e, "workspace page: seed info read failed")
         }
     };
-    // The same read the entry page signs in with (`enter.rs`), so the guide
-    // can never print credentials other than the ones this instance has.
-    let credentials = match super::enter::bootstrap_credentials(ctx).await {
+    // The guide prints the credentials the entry page signs in with
+    // (`enter.rs`), while they still open the account.
+    let credentials = match super::enter::working_credentials(ctx).await {
         Ok(credentials) => credentials,
         Err(e) => {
             return super::no_store_db_error_internal(
@@ -103,8 +103,9 @@ pub async fn handle(ctx: &dyn Context, shared: &DevShared, msg: &Message) -> Out
 /// and the prompt to suggest. `None` renders no prompt disclosure at all.
 ///
 /// `credentials` is the bootstrap admin's email and password as this instance
-/// has them configured (`enter::bootstrap_credentials`). `None` — the password
-/// row was cleared — prints none: there is nothing true to print.
+/// has them configured, while they open the account
+/// (`enter::working_credentials`). `None`, once somebody changed the password,
+/// says that theirs is the one to use.
 fn body(seed: Option<&SeedInfo>, credentials: Option<(&str, &str)>) -> Markup {
     html! {
         div .dev-workspace {
@@ -146,6 +147,11 @@ fn body(seed: Option<&SeedInfo>, credentials: Option<(&str, &str)>) -> Markup {
                             "Credentials for this browser-local instance: "
                             code #dev-credentials-email { (email) } " / "
                             code #dev-credentials-password { (password) } "."
+                        }
+                    } @else {
+                        li {
+                            "Sign in to this browser-local instance with your own password. The \
+                             one it came with does not open it."
                         }
                     }
                 }
@@ -571,7 +577,7 @@ mod tests {
     }
 
     /// The guide prints the credentials it is GIVEN — the configured ones —
-    /// and none when the instance has none configured.
+    /// and otherwise says whose password it takes.
     #[test]
     fn the_guide_prints_the_configured_credentials_and_no_others() {
         let html = body(None, Some(("owner@example.com", "a-seeded-password"))).into_string();
@@ -586,6 +592,7 @@ mod tests {
         let bare = body(None, None).into_string();
         assert!(!bare.contains("dev-credentials"), "{bare}");
         assert!(!bare.contains("Credentials for"), "{bare}");
+        assert!(bare.contains("with your own password"), "{bare}");
         // No literal credential is left in the markup's own source.
         for html in [&html, &bare] {
             assert!(!html.contains("admin123"), "{html}");

@@ -838,6 +838,7 @@ impl Block for DevBlock {
                 "wafer-run/database".into(),
                 "wafer-run/storage".into(),
                 "wafer-run/config".into(),
+                "wafer-run/crypto".into(),
             ])
             // Advisory table list — the schema itself lives solely in
             // `migrations/001_dev_schema.{sqlite,postgres}.sql`.

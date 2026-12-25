@@ -53,7 +53,12 @@ use wafer_run::{context::Context, OutputStream, WaferError};
 
 use super::{no_store, no_store_db_error_internal, ROUTE_PREFIX};
 use crate::{
-    blocks::auth::config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
+    blocks::auth::{
+        check_password,
+        config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
+        repo::{local_credentials, users},
+        PasswordCheck,
+    },
     ui::{
         self,
         components::{auth_panel, Action, ActionTarget},
@@ -79,8 +84,9 @@ fn login_page_url() -> String {
 /// The bootstrap admin's email and password, when this instance has both
 /// configured.
 ///
-/// The one place the sandbox's pages learn the credentials — this page signs
-/// in with them and the workspace guide prints them (`page.rs`). Read through
+/// The one place the sandbox's pages learn the credentials: this page signs
+/// in with them, and the workspace guide prints them ([`working_credentials`]).
+/// Read through
 /// the config client, as `AuthConfig::from_ctx` reads them: the same keys,
 /// from the same store, at request time.
 pub(super) async fn bootstrap_credentials(
@@ -89,6 +95,25 @@ pub(super) async fn bootstrap_credentials(
     let email = config::get_default(ctx, BOOTSTRAP_ADMIN_EMAIL_KEY, "").await?;
     let password = config::get_default(ctx, BOOTSTRAP_ADMIN_PASSWORD_KEY, "").await?;
     Ok((!email.is_empty() && !password.is_empty()).then_some((email, password)))
+}
+
+/// The [`bootstrap_credentials`], if they open an active account. The entry
+/// page does not ask: it tries them, and the login answers.
+pub(super) async fn working_credentials(
+    ctx: &dyn Context,
+) -> Result<Option<(String, String)>, WaferError> {
+    let Some((email, password)) = bootstrap_credentials(ctx).await? else {
+        return Ok(None);
+    };
+    let account = users::find_by_email(ctx, &users::normalize_email(&email)).await?;
+    let Some(account) = account.filter(|account| account.is_active()) else {
+        return Ok(None);
+    };
+    let Some(stored) = local_credentials::find_by_user_id(ctx, &account.id).await? else {
+        return Ok(None);
+    };
+    let check = check_password(ctx, &account.id, &password, &stored.password_hash).await?;
+    Ok(matches!(check, PasswordCheck::Matches).then_some((email, password)))
 }
 
 /// Serve the entry page.
