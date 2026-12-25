@@ -58,13 +58,13 @@
 # Seeded (mixed): variables=26 (block-scoped 8), legal documents=300, users=500, roles=2, grants=3
 # Seeded (shared): variables=18 (block-scoped 0), legal documents=300, users=500, roles=2, grants=3; block-scoped rows deleted and forwarded as request config: IMPRESSPRESS__PRODUCTS__WEBHOOK_SECRET, WAFER_RUN_SHARED__AUTH__PASSWORD_MIN_LENGTH, WAFER_RUN_SHARED__AUTH__SESSION_LIFETIME_DAYS, WAFER_RUN__AUTH__ACCESS_TOKEN_LIFETIME_SECS
 
-## provision — 600 statements, 220 D1 calls, rows≈556
+## provision — 603 statements, 221 D1 calls, rows≈557
 api_keys                                         WRITE         1       0
 auth_sessions                                    WRITE         1       0
 iam_user_roles                                   WRITE         1       0
-impresspress__admin__applied_migrations          SEARCH       12      72
+impresspress__admin__applied_migrations          SEARCH       12      73
 impresspress__admin__applied_migrations          INTROSPECT   24      96
-impresspress__admin__applied_migrations          WRITE        84       0
+impresspress__admin__applied_migrations          WRITE        85       0
 impresspress__admin__audit_logs                  WRITE         2       0
 impresspress__admin__block_settings              SCAN          4      48
 impresspress__admin__block_settings              SEARCH       23      23
@@ -142,7 +142,7 @@ wafer_run__auth__oauth_pkce_states               WRITE         4       0
 wafer_run__auth__orgs                            WRITE         4       0
 wafer_run__auth__personal_access_tokens          WRITE         4       0
 wafer_run__auth__provider_links                  WRITE         4       0
-wafer_run__auth__rate_limits                     WRITE         2       0
+wafer_run__auth__rate_limits                     WRITE         4       0
 wafer_run__auth__sessions                        WRITE         5       0
 wafer_run__auth__tokens                          WRITE         5       0
 wafer_run__auth__users                           WRITE        12       0

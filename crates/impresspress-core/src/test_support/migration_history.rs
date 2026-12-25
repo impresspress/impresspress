@@ -144,6 +144,30 @@ pub async fn fresh_install(
     Schema::read(db, backend).await
 }
 
+/// The files of `migrations` before `file`, applied to an empty database with
+/// the real runner (admin's list first): a site as the release before `file`
+/// left it. Returns the hash of that list.
+pub async fn before_file(
+    db: &Arc<dyn DatabaseService>,
+    backend: Backend,
+    migrations: &BlockMigrations,
+    file: &str,
+) -> Result<String, String> {
+    let block = migrations.block;
+    if block != crate::blocks::admin::ADMIN_BLOCK_ID {
+        fresh_admin(db, backend).await?;
+    }
+    let (files, history) = migrations.for_backend(backend);
+    let at = files
+        .iter()
+        .position(|(name, _)| *name == file)
+        .ok_or_else(|| format!("{block} does not ship {file}"))?;
+    migration_helper::apply_pending_via_service(db, backend, block, &files[..at], history)
+        .await
+        .map_err(|e| format!("{block} before {file}: {e}"))?;
+    Ok(migration_set_hash(&files[..at]))
+}
+
 /// Record `list_hash` as `block`'s applied list, as the runner from before
 /// the ledger stamped it after a whole list ran.
 pub async fn stamp(
@@ -652,7 +676,8 @@ const REWRITES: &[(&str, &str, &str, &str)] = &[(
 /// why)`: a seeded row there is gone once the upgrade has run that file and
 /// the table is absent from the upgraded schema, and only then. A row whose
 /// table survives the upgrade is still reported lost, so a file that
-/// emptied the table instead of dropping it fails the check.
+/// emptied the table instead of dropping it fails the check ([`RENEWS`] is for
+/// one that means to).
 /// [`check_states`] fails an entry whose table a fresh install still has,
 /// or whose file the block does not ship: the entry would excuse nothing.
 const RETIRES: &[(&str, &str, &str, &str)] = &[(
@@ -660,6 +685,18 @@ const RETIRES: &[(&str, &str, &str, &str)] = &[(
     crate::blocks::auth::migrations::JWT_BLOCKLIST_DROPPED,
     "wafer_run__auth__jwt_blocklist",
     "018 drops the retired JWT blocklist",
+)];
+
+/// The tables a migration file starts anew on purpose, as `(block, file,
+/// table, why)`: a seeded row there is gone once the upgrade has run that file,
+/// and only then. [`check_states`] fails an entry whose table a fresh install
+/// does not have, or whose file the block does not ship: the entry would excuse
+/// nothing.
+const RENEWS: &[(&str, &str, &str, &str)] = &[(
+    "wafer-run/auth",
+    crate::blocks::auth::migrations::RATE_LIMITS_ANEW,
+    crate::blocks::auth::repo::rate_limits::TABLE,
+    "019 gives the rate-limit counters a new table",
 )];
 
 /// One row seeded into one table: how to find it again.
@@ -1025,6 +1062,11 @@ pub async fn case(
                     && !after.tables.contains_key(*table)
             })
         })
+        .filter(|change| {
+            !RENEWS.iter().any(|(block, file, table, _)| {
+                *block == migrations.block && ran(file) && change == table
+            })
+        })
         .collect();
     let report = CaseReport {
         ledger,
@@ -1138,8 +1180,8 @@ pub struct StatesReport {
 /// - **supported, direct** (path i): the state's own list run by the old
 ///   runner, stamped, seeded, upgraded. It must converge, every seeded row
 ///   must survive with every value it was written with (but for the columns
-///   `REWRITES` declares and the tables `RETIRES` declares, once their
-///   file ran), the ledger must hold the `Applied` files as `adopted` from
+///   `REWRITES` declares and the tables `RETIRES` and `RENEWS` declare, once
+///   their file ran), the ledger must hold the `Applied` files as `adopted` from
 ///   the state's hash and the rest as `ran` (nothing, for today's own list,
 ///   which takes the fast path), and `current_hash` must be today's;
 /// - **supported, from its horizon** — every supported state from the
@@ -1174,18 +1216,22 @@ async fn check_block(
         return Ok(());
     }
     let fresh = fresh_install(&new_db().await, backend, migrations).await?;
-    for (_, file, table, why) in RETIRES.iter().filter(|(b, ..)| *b == migrations.block) {
-        if !files.iter().any(|(name, _)| name == file) {
-            report.problems.push(format!(
-                "{} RETIRES ({why}) names {file}, which the block does not ship",
-                migrations.block
-            ));
-        }
-        if fresh.tables.contains_key(*table) {
-            report.problems.push(format!(
-                "{} RETIRES ({why}) names {table}, which a fresh install still has",
-                migrations.block
-            ));
+    for (list, stays) in [(RETIRES, false), (RENEWS, true)] {
+        let name = if stays { "RENEWS" } else { "RETIRES" };
+        for (_, file, table, why) in list.iter().filter(|(b, ..)| *b == migrations.block) {
+            if !files.iter().any(|(shipped, _)| shipped == file) {
+                report.problems.push(format!(
+                    "{} {name} ({why}) names {file}, which the block does not ship",
+                    migrations.block
+                ));
+            }
+            if fresh.tables.contains_key(*table) != stays {
+                report.problems.push(format!(
+                    "{} {name} ({why}) names {table}, which a fresh install {}",
+                    migrations.block,
+                    if stays { "does not have" } else { "still has" }
+                ));
+            }
         }
     }
     let resolved: Vec<Vec<(String, String)>> = history

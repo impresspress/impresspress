@@ -770,12 +770,15 @@ async fn check_send_rate_limits(
     .await
     .map_err(unreadable)?;
     if per_recipient_max > 0 {
-        let key = UserRateLimiter::key(&recipient_bucket_key(to), RECIPIENT_LIMIT_CATEGORY);
+        let recipient = recipient_bucket_key(to);
         let limit = RateLimit {
             max_requests: per_recipient_max,
             window,
         };
-        if let Err(retry_after) = limiter.check(ctx, &key, limit).await {
+        if let Err(retry_after) = limiter
+            .check(ctx, &recipient, RECIPIENT_LIMIT_CATEGORY, limit)
+            .await
+        {
             // Routine, and self-inflicted by whoever is asking for the mail:
             // this address has already had `per_recipient_max` messages this
             // window. Nobody else's mail is affected.
@@ -794,12 +797,14 @@ async fn check_send_rate_limits(
         .map_err(unreadable)?;
     if caller_max > 0 {
         let caller = ctx.caller_id().unwrap_or("unknown");
-        let key = UserRateLimiter::key(caller, CALLER_LIMIT_CATEGORY);
         let limit = RateLimit {
             max_requests: caller_max,
             window,
         };
-        if let Err(retry_after) = limiter.check(ctx, &key, limit).await {
+        if let Err(retry_after) = limiter
+            .check(ctx, caller, CALLER_LIMIT_CATEGORY, limit)
+            .await
+        {
             // A different class of event entirely: the deployment-wide
             // ceiling is gone, so transactional mail is now failing for
             // every recipient this block serves. Logged at `error` because
