@@ -415,8 +415,9 @@ async fn openapi_publishes_no_workspace_path() {
 
 /// No workspace path answers: not through the router, for an admin or an
 /// anonymous visitor, and not from the block itself if something hands it
-/// the request directly. The entry page — the one `Public` row of a
-/// workspace, which hands out a session — is among them.
+/// the request directly. The two `Public` rows of a workspace are among them:
+/// the entry page, which hands out a session, and the script of the bar over
+/// the site.
 ///
 /// The two router legs show only that this fixture registered no route
 /// (`TestContext::with_site_runtime_added` passes none); they do not test
@@ -431,6 +432,7 @@ async fn no_workspace_path_answers() {
     for path in [
         "/b/dev",
         "/b/dev/enter",
+        "/b/dev/static/bar.js",
         "/b/dev/api/status",
         "/b/dev/api/files",
         "/b/dev/api/export",

@@ -1,5 +1,6 @@
 //! The `/b/dev` page's own static assets — its script, its stylesheet and the
-//! compiler adapter that script imports.
+//! compiler adapter that script imports — and the script of the bar over a
+//! site of pages.
 //!
 //! They live with the block rather than in [`crate::ui::assets`] because they
 //! are the sandbox's, not the admin chrome's: a build without `block-dev`
@@ -7,6 +8,12 @@
 //! them. That is also why they are served from `/b/dev/static/*` at the
 //! block's own `Admin` tier instead of the public, content-hashed
 //! `/b/static/*` bundle.
+//!
+//! The bar's script is the exception to the tier and to nothing else. The
+//! pages of the site ask for it, and whoever looks at those has not signed in.
+//! It stays out of the bundle because its address has to be the same in every
+//! build: a browser can hold a page that names it for longer than a build
+//! lasts.
 //!
 //! Only the first half of that generalises, and two blocks deliberately took
 //! only the first half: `blocks::llm::assets` and `blocks::files::assets`
@@ -65,6 +72,10 @@ const DEV_CSS: &str = include_str!("assets/dev.css");
 /// class sealed inside `dev.js`'s IIFE could not be driven by a test; see the
 /// file's own header for the rest of the reasoning.
 const COMPILER_ADAPTER_JS: &str = include_str!("assets/compiler-adapter.js");
+
+/// The bar at the end of a site's pages ([`super::site_frame`]): a classic
+/// script, served as it is.
+const BAR_JS: &str = include_str!("assets/bar.js");
 
 /// A composed `dev.js` with its content hash.
 struct Script {
@@ -140,4 +151,15 @@ pub fn compiler_adapter_js() -> &'static str {
 pub fn compiler_adapter_js_hash() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
     HASH.get_or_init(|| crate::ui::assets::short_hash(compiler_adapter_js().as_bytes()))
+}
+
+/// The [`super::site_frame::BAR_SCRIPT_PATH`] script.
+pub fn bar_js() -> &'static str {
+    BAR_JS
+}
+
+/// Short content hash of [`bar_js`], for `page.rs::asset`'s `ETag`.
+pub fn bar_js_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| crate::ui::assets::short_hash(bar_js().as_bytes()))
 }

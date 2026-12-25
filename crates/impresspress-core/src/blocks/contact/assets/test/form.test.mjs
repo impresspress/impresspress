@@ -17,7 +17,7 @@ const source = fs.readFileSync(path.join(here, '..', 'form.js'), 'utf8');
 const TAG = 'impresspress-contact-form';
 const SENT = 'Thank you. Your message was sent.';
 const ON_DRAFT =
-  'This site is a draft, so the message stayed in this browser. Open Messages in the bar at the top to read it.';
+  'This site is a draft, so the message stayed in this browser.';
 const NOT_SENT = 'Your message was not sent. Please check your connection and try again.';
 const TOO_LONG = 'Your message is too long. Please keep it under 4,000 characters.';
 
@@ -91,7 +91,9 @@ class StubSheet {
 // post with `fetch`. An `old` browser cannot construct a style sheet.
 function page(fetch, { old = false } = {}) {
   const defined = new Map();
+  const frames = [];
   const world = vm.createContext({
+    requestAnimationFrame: (run) => frames.push(run),
     customElements: {
       get: (name) => defined.get(name),
       define(name, constructor) {
@@ -112,7 +114,7 @@ function page(fetch, { old = false } = {}) {
   const names = Object.getOwnPropertyNames(world);
   const run = () => vm.runInContext(source, world);
   run();
-  return { document: world.document, defined, run, names, world };
+  return { document: world.document, defined, frames, run, names, world };
 }
 
 // One form on such a page.
@@ -199,12 +201,11 @@ test('the form has its look where a policy forbids inline styles, and in an old 
 
 test('a message is posted as a form with its three fields, and thanked', async () => {
   const calls = [];
-  const form = formOn(
-    page(async (url, init) => {
-      calls.push([url, init]);
-      return new Response('{"received":true}', { status: 201 });
-    }),
-  );
+  const on = page(async (url, init) => {
+    calls.push([url, init]);
+    return new Response('{"received":true}', { status: 201 });
+  });
+  const form = formOn(on);
   form.type('Ann & Bo', 'ann@example.test', 'Hello,\nis this open? \u{1F600}');
   await form.send();
 
@@ -224,7 +225,12 @@ test('a message is posted as a form with its three fields, and thanked', async (
   ]);
 
   assert.equal(form.said(), SENT);
-  assert.equal(form.part('status')[0].scrolledTo, 1, 'the answer is in view');
+  // After Firefox has scrolled to the emptied field, not before.
+  const [status] = form.part('status');
+  assert.equal(status.scrolledTo, 0);
+  assert.equal(on.frames.length, 1);
+  on.frames[0]();
+  assert.equal(status.scrolledTo, 1, 'the answer is in view');
   assert.deepEqual(form.typed(), ['', '', '']);
 });
 
@@ -282,37 +288,28 @@ test('what is typed while a message is on its way stays', async () => {
 });
 
 test('only a draft says where the message is', async () => {
-  let on;
-  const mark = (method) => on.document.documentElement[method]('data-impresspress-draft', '');
+  const taken = answering(201);
+  const send = async (on) => {
+    const form = formOn(on);
+    form.type(...HELLO);
+    await form.send();
+    return form.said();
+  };
+  // The bar over a draft defines its element after the form has defined its own.
+  const asDraft = (on) => {
+    on.defined.set('impresspress-draft-bar', class {});
+    return on;
+  };
+  assert.equal(await send(asDraft(page(taken))), `${SENT} ${ON_DRAFT}`);
+  assert.equal(await send(page(taken)), SENT);
 
-  // A page that becomes a draft while the message is on its way is one.
-  on = page(async () => {
-    mark('setAttribute');
-    return new Response(null, { status: 201 });
-  });
-  const form = formOn(on);
-  form.type(...HELLO);
-  await form.send();
-  assert.equal(form.said(), `${SENT} ${ON_DRAFT}`);
-
-  // And one that stops being a draft is none.
-  on = page(async () => {
-    mark('removeAttribute');
-    return new Response(null, { status: 201 });
-  });
-  mark('setAttribute');
-  const published = formOn(on);
-  published.type(...HELLO);
-  await published.send();
-  assert.equal(published.said(), SENT);
+  // A page that was copied with the bar's element in it, and is online.
+  const copied = page(taken);
+  copied.document.documentElement.append(new StubElement('impresspress-draft-bar'));
+  assert.equal(await send(copied), SENT);
 
   // A message that was not sent did not stay anywhere.
-  on = page(answering(500));
-  mark('setAttribute');
-  const failed = formOn(on);
-  failed.type(...HELLO);
-  await failed.send();
-  assert.equal(failed.said(), NOT_SENT);
+  assert.equal(await send(asDraft(page(answering(500)))), NOT_SENT);
 });
 
 test('a field that was refused is named and marked, and the text stays', async () => {

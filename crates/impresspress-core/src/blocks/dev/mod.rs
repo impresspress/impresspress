@@ -89,6 +89,8 @@ pub mod page;
 #[cfg(feature = "block-dev")]
 pub mod scaffold;
 #[cfg(feature = "block-dev")]
+pub mod site_frame;
+#[cfg(feature = "block-dev")]
 pub mod status;
 #[cfg(feature = "block-dev")]
 pub mod tools;
@@ -144,8 +146,8 @@ const SUMMARY: &str = "Site generation ledger and seed import";
 /// ([`validation::builtin_route_prefixes`]).
 pub const ROUTE_PREFIX: &str = "/b/dev";
 
-/// The one-click entry page (2026-10-02 amendment to design §4): the single
-/// path under [`ROUTE_PREFIX`] an anonymous visitor can reach. See [`enter`].
+/// The one-click entry page (2026-10-02 amendment to design §4): the one page
+/// under [`ROUTE_PREFIX`] an anonymous visitor can reach. See [`enter`].
 #[cfg(feature = "block-dev")]
 pub const ENTER_PATH: &str = "/b/dev/enter";
 
@@ -155,14 +157,19 @@ pub const ENTER_PATH: &str = "/b/dev/enter";
 /// The order is the point, and is why the list is stated once here rather
 /// than at each registration site (the browser runtime factory and the test
 /// fixture): `routing::route_to_block` takes the FIRST extra route whose
-/// prefix matches, and `/b/dev/enter` also matches `/b/dev`. The entry row
-/// has to come first, or the `Admin` prefix would claim it and the page whose
-/// whole purpose is to sign a visitor in would demand a session.
+/// prefix matches, and `/b/dev/enter` also matches `/b/dev`. The two `Public`
+/// rows have to come first, or the `Admin` prefix would claim them: the page
+/// whose whole purpose is to sign a visitor in would demand a session, and so
+/// would the script that the pages of the site ask for.
 ///
 /// A build without `block-dev` has no such list, and registers none of them.
 #[cfg(feature = "block-dev")]
 pub const WORKSPACE_ROUTES: &[(&str, crate::routing::RouteAccess)] = &[
     (ENTER_PATH, crate::routing::RouteAccess::Public),
+    (
+        site_frame::BAR_SCRIPT_PATH,
+        crate::routing::RouteAccess::Public,
+    ),
     (ROUTE_PREFIX, crate::routing::RouteAccess::Admin),
 ];
 
@@ -186,6 +193,8 @@ pub enum Route {
     PageStylesheet,
     /// `GET /b/dev/static/compiler-adapter.js`
     PageCompilerAdapter,
+    /// `GET /b/dev/static/bar.js` — the bar at the end of the site's pages.
+    BarScript,
     /// `GET /b/dev/api/status`
     ApiStatus,
     /// `GET /b/dev/api/files`
@@ -226,10 +235,11 @@ pub enum Route {
 /// workspace `info()` generates its endpoints from, each leaving out the rows
 /// the sandbox does not offer (`Offer::serves`). A build without
 /// `block-dev` has no such table, and its [`DevBlock`] declares none of it.
-/// Every row but one is `Admin` (design §13); the router is the sole gate, so the declaration is
-/// what pins that tier where the router can enforce it. The exception is the
-/// entry page, which is `Public` because signing the visitor in is its job
-/// ([`enter`]). The matcher binds
+/// Every row but two is `Admin` (design §13); the router is the sole gate, so
+/// the declaration is what pins that tier where the router can enforce it.
+/// The two are the entry page, because signing the visitor in is its job
+/// ([`enter`]), and the bar's script, which is for whoever looks at the site
+/// ([`site_frame`]). The matcher binds
 /// `{id}` / `{name}` into `req.param.*` for the handlers' `msg.var` readers.
 ///
 /// Reading and deleting are `POST`s, not a `GET` with a query and a `DELETE`
@@ -239,10 +249,10 @@ pub enum Route {
 /// travels in the JSON body, where it needs no encoding at all.
 #[cfg(feature = "block-dev")]
 pub const ROUTES: &[EndpointRoute<Route>] = &[
-    // The document and its three assets carry no schemas — there is no JSON
-    // contract to describe, and `has_schema()` therefore keeps all four out
-    // of `/openapi.json` exactly as it keeps the HTML pages of every other
-    // block out.
+    // The document, its three assets and the bar's script carry no schemas —
+    // there is no JSON contract to describe, and `has_schema()` therefore
+    // keeps all five out of `/openapi.json` exactly as it keeps the HTML pages
+    // of every other block out.
     EndpointRoute::admin(HttpMethod::Get, "/b/dev", Route::Page)
         .summary("The workspace document")
         .description(
@@ -250,10 +260,10 @@ pub const ROUTES: &[EndpointRoute<Route>] = &[
              sandboxed iframe, the activation progress panel, and the page-scoped agent \
              tools registered from /b/dev/api/tools.json.",
         ),
-    // `Public`, and the only row that is: this page is what turns an
-    // anonymous visitor into the signed-in sandbox admin, so it cannot ask
-    // for a session. It is reachable without one only because
-    // `WORKSPACE_ROUTES` registers its path ahead of the `Admin` prefix.
+    // `Public`: this page is what turns an anonymous visitor into the
+    // signed-in sandbox admin, so it cannot ask for a session. It is
+    // reachable without one only because `WORKSPACE_ROUTES` registers its path
+    // ahead of the `Admin` prefix.
     EndpointRoute::public(HttpMethod::Get, ENTER_PATH, Route::Enter)
         .summary("One-click entry to the workspace")
         .description(
@@ -275,6 +285,14 @@ pub const ROUTES: &[EndpointRoute<Route>] = &[
         Route::PageCompilerAdapter,
     )
     .summary("The page half of the in-browser compiler protocol"),
+    // `Public`, and registered ahead of the prefix, like the entry page: the
+    // pages of the site ask for it, and it holds nothing but two links.
+    EndpointRoute::public(
+        HttpMethod::Get,
+        site_frame::BAR_SCRIPT_PATH,
+        Route::BarScript,
+    )
+    .summary("The bar at the end of the site's pages"),
     EndpointRoute::admin(HttpMethod::Get, "/b/dev/api/status", Route::ApiStatus)
         .summary("Sandbox status")
         .output(response_schema_of::<contracts::StatusResponse>),
@@ -881,14 +899,15 @@ impl Block for DevBlock {
         let Some(route) = route else {
             return no_store_error(wafer_run::ErrorCode::NotFound, "endpoint not found");
         };
-        // Every route but `Enter` is `RouteAccess::Admin` at the router;
-        // handlers do not re-check the caller's role.
+        // Every route but `Enter` and `BarScript` is `RouteAccess::Admin` at
+        // the router; handlers do not re-check the caller's role.
         match route {
             Route::Page => page::handle(ctx, shared, &msg).await,
             Route::Enter => enter::handle(ctx).await,
             Route::PageScript => page::handle_script(shared, &msg),
             Route::PageStylesheet => page::handle_stylesheet(&msg),
             Route::PageCompilerAdapter => page::handle_compiler_adapter(&msg),
+            Route::BarScript => page::handle_bar_script(&msg),
             Route::ApiStatus => status::handle(ctx, shared).await,
             Route::ApiFilesList => files::handle_list(ctx, shared, &msg).await,
             Route::ApiFilesRead => files::handle_read(ctx, shared, input).await,
@@ -914,9 +933,9 @@ impl Block for DevBlock {
     /// A build without `block-dev` — an exported site — has no HTTP surface
     /// at all: no dispatch table, no handler, no route registered for it.
     /// Anything that reaches the block anyway is answered as a route that
-    /// does not exist. One row of the workspace's `ROUTES` is `Public` and
-    /// hands out a session; on a site build that page is not one stray route
-    /// registration away from existing, because its code is not there.
+    /// does not exist. A `Public` row of the workspace's `ROUTES`, the entry
+    /// page, hands out a session; on a site build that page is not one stray
+    /// route registration away from existing, because its code is not there.
     #[cfg(not(feature = "block-dev"))]
     async fn handle(&self, _ctx: &dyn Context, _msg: Message, _input: InputStream) -> OutputStream {
         no_store_error(wafer_run::ErrorCode::NotFound, "endpoint not found")
@@ -1123,9 +1142,9 @@ mod tests {
     }
 
     /// `info().endpoints` is generated from `ROUTES`; nothing else declares
-    /// an endpoint for this block. Every row and every declaration but the
-    /// entry page's is `Admin`, so the summary is compared too: it is what
-    /// proves the rows carry the declaration rather than merely matching it.
+    /// an endpoint for this block. Nearly every row and every declaration is
+    /// `Admin`, so the summary is compared too: it is what proves the rows
+    /// carry the declaration rather than merely matching it.
     #[cfg(feature = "block-dev")]
     #[test]
     fn info_endpoints_come_from_the_table() {
@@ -1150,23 +1169,29 @@ mod tests {
         }
     }
 
-    /// Exactly one row is reachable without a session, and it is the entry
-    /// page. A second `Public` row would be an unauthenticated door into the
-    /// control plane, so the count is pinned rather than left to review.
+    /// Exactly two rows are reachable without a session: the entry page, and
+    /// the script the site's pages ask for. Another `Public` row would be an
+    /// unauthenticated door into the control plane, so they are named here
+    /// rather than left to review.
     #[cfg(feature = "block-dev")]
     #[test]
-    fn the_entry_page_is_the_only_public_row() {
+    fn the_entry_page_and_the_bars_script_are_the_only_public_rows() {
         let public: Vec<&str> = ROUTES
             .iter()
             .filter(|row| row.auth != wafer_run::AuthLevel::Admin)
             .map(|row| row.template)
             .collect();
-        assert_eq!(public, [ENTER_PATH]);
-        // And the router is handed its path before the `Admin` prefix that
-        // would otherwise claim it (first match wins).
-        assert_eq!(WORKSPACE_ROUTES[0].0, ENTER_PATH);
-        assert_eq!(WORKSPACE_ROUTES[1].0, ROUTE_PREFIX);
-        assert!(ENTER_PATH.starts_with(ROUTE_PREFIX));
+        assert_eq!(public, [ENTER_PATH, site_frame::BAR_SCRIPT_PATH]);
+        // And the router is handed their paths before the `Admin` prefix that
+        // would otherwise claim them (first match wins).
+        let registered: Vec<&str> = WORKSPACE_ROUTES.iter().map(|(path, _)| *path).collect();
+        assert_eq!(
+            registered,
+            [ENTER_PATH, site_frame::BAR_SCRIPT_PATH, ROUTE_PREFIX]
+        );
+        for path in public {
+            assert!(path.starts_with(ROUTE_PREFIX), "{path}");
+        }
     }
 
     #[cfg(feature = "block-dev")]
