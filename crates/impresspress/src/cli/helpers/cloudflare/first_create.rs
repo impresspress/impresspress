@@ -34,7 +34,7 @@ use impresspress_core::{
     blocks::auth::JWT_SECRET_KEY, config_vars::DEPLOY_TOKEN_KEY, crypto::JwtSecret,
 };
 
-use super::wrangler::CloudflareConfig;
+use super::{env::ACCOUNT_ID_VAR, wrangler::CloudflareConfig};
 
 /// Where the placeholder's config and module are written, relative to the
 /// consumer's repository root. Not under `target/impresspress-cloudflare`,
@@ -89,30 +89,43 @@ pub trait WorkerCommands {
     fn secret_names(&self, config: &Path) -> Result<Vec<String>>;
 }
 
-/// [`WorkerCommands`] through the `wrangler` CLI.
+/// The `wrangler` CLI, working in one Cloudflare account. Every command this
+/// program gives it starts as [`Wrangler::command`].
 pub struct Wrangler {
     program: OsString,
-}
-
-impl Default for Wrangler {
-    fn default() -> Self {
-        Self::at("wrangler")
-    }
+    account_id: String,
 }
 
 impl Wrangler {
-    /// Run `program` as wrangler. The CLI uses [`Wrangler::default`]; a test
+    /// `wrangler` in the account the project resolved
+    /// ([`CloudflareConfig::account_id`]).
+    pub fn new(account_id: impl Into<String>) -> Self {
+        Self::at("wrangler", account_id)
+    }
+
+    /// Run `program` as wrangler. The CLI uses [`Wrangler::new`]; a test
     /// points this at a script that answers the way wrangler does.
-    pub fn at(program: impl Into<OsString>) -> Self {
+    pub fn at(program: impl Into<OsString>, account_id: impl Into<String>) -> Self {
         Self {
             program: program.into(),
+            account_id: account_id.into(),
         }
+    }
+
+    /// A wrangler command that is told its account. A login can have several,
+    /// and a command without a generated config, like `r2 object put`, has
+    /// nothing else to know the right one by.
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command.env(ACCOUNT_ID_VAR, &self.account_id);
+        command
     }
 }
 
 impl WorkerCommands for Wrangler {
     fn worker_exists(&self, config: &Path) -> Result<bool> {
-        let output = Command::new(&self.program)
+        let output = self
+            .command()
             .args(["deployments", "status", "--json", "--config"])
             .arg(config)
             .output()
@@ -138,7 +151,8 @@ impl WorkerCommands for Wrangler {
     }
 
     fn deploy(&self, config: &Path) -> Result<()> {
-        let status = Command::new(&self.program)
+        let status = self
+            .command()
             .args(["deploy", "--config"])
             .arg(config)
             .status()
@@ -154,7 +168,8 @@ impl WorkerCommands for Wrangler {
     }
 
     fn deployment_status(&self, config: &Path) -> Result<String> {
-        let output = Command::new(&self.program)
+        let output = self
+            .command()
             .args(["deployments", "status", "--json", "--config"])
             .arg(config)
             .output()
@@ -176,7 +191,8 @@ impl WorkerCommands for Wrangler {
     }
 
     fn version_view(&self, config: &Path, version_id: &str) -> Result<String> {
-        let output = Command::new(&self.program)
+        let output = self
+            .command()
             .args(["versions", "view", version_id, "--json", "--config"])
             .arg(config)
             .output()
@@ -200,7 +216,8 @@ impl WorkerCommands for Wrangler {
     /// The value goes to wrangler on stdin, never as an argument, which would
     /// put it in the process table.
     fn secret_put(&self, config: &Path, name: &str, value: &str) -> Result<()> {
-        let mut child = Command::new(&self.program)
+        let mut child = self
+            .command()
             .args(["secret", "put", name, "--config"])
             .arg(config)
             .stdin(Stdio::piped())
@@ -223,7 +240,8 @@ impl WorkerCommands for Wrangler {
     }
 
     fn secret_names(&self, config: &Path) -> Result<Vec<String>> {
-        let output = Command::new(&self.program)
+        let output = self
+            .command()
             .args(["secret", "list", "--format", "json", "--config"])
             .arg(config)
             .output()

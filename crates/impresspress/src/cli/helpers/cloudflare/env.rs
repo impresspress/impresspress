@@ -25,6 +25,9 @@ const DEFAULT_HEAD_SAMPLING_RATE: f64 = 1.0;
 
 /// Environment variables that override the matching `impresspress.toml`
 /// `[cloudflare]` field.
+/// Read here like the project's other settings, and set for every wrangler
+/// command ([`super::first_create::Wrangler::command`]).
+pub(super) const ACCOUNT_ID_VAR: &str = "CLOUDFLARE_ACCOUNT_ID";
 const WORKER_NAME_VAR: &str = "IMPRESSPRESS_CLOUDFLARE_WORKER_NAME";
 const COMPATIBILITY_DATE_VAR: &str = "IMPRESSPRESS_CLOUDFLARE_COMPATIBILITY_DATE";
 const D1_DATABASE_NAME_VAR: &str = "IMPRESSPRESS_CLOUDFLARE_D1_DATABASE_NAME";
@@ -158,10 +161,10 @@ impl RawCloudflareConfig {
     /// `env` is a getter so callers (and tests) can inject any source.
     pub fn resolve<F: Fn(&str) -> Option<String>>(self, env: F) -> Result<CloudflareConfig> {
         let account_id = pick(
-            env("CLOUDFLARE_ACCOUNT_ID"),
+            env(ACCOUNT_ID_VAR),
             self.account_id,
             "account_id",
-            "CLOUDFLARE_ACCOUNT_ID",
+            ACCOUNT_ID_VAR,
         )?;
         let worker_name = pick(
             env(WORKER_NAME_VAR),

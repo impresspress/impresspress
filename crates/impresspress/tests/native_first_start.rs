@@ -177,6 +177,67 @@ async fn healthy(mut program: tokio::process::Command, port: u16) -> Child {
     .expect("the server did not answer")
 }
 
+/// The pages in `public` are served from the storage root the server is
+/// configured with, whoever names it: the environment or the `.env` file, with
+/// an absolute path or one from the project's folder.
+#[tokio::test]
+async fn the_projects_pages_are_served_from_the_configured_storage_root() {
+    let absolute = tempfile::tempdir().expect("tempdir");
+    let absolute = absolute.path().join("files");
+    for (root, in_env_file) in [
+        (absolute.as_os_str(), false),
+        (OsStr::new("kept/files"), false),
+        (OsStr::new("kept/files"), true),
+    ] {
+        let project = Project::new();
+        std::fs::create_dir(project.path("public")).expect("create public");
+        std::fs::write(project.path("public/about.html"), "about these pages").expect("a page");
+        let exported = [("IMPRESSPRESS_STORAGE_ROOT", root)];
+        let settings = if in_env_file {
+            let line = format!(
+                "IMPRESSPRESS_STORAGE_ROOT={}\n",
+                root.to_str().expect("text")
+            );
+            std::fs::write(project.path(".env"), line).expect("write the env file");
+            &[][..]
+        } else {
+            &exported[..]
+        };
+
+        let port = free_port();
+        let listen = OsString::from(format!("127.0.0.1:{port}"));
+        let mut program = project.serve(settings);
+        program.env("IMPRESSPRESS_LISTEN", &listen);
+        let _server = healthy(program, port).await;
+        let page = reqwest::get(format!("http://127.0.0.1:{port}/about.html"))
+            .await
+            .expect("ask for the page");
+        assert_eq!(
+            page.status(),
+            200,
+            "{root:?}, in the env file: {in_env_file}"
+        );
+        assert_eq!(page.text().await.expect("the page"), "about these pages");
+        assert!(!project.path("data/storage").exists(), "{root:?}");
+    }
+}
+
+/// With the files in an S3 store, `public` is not copied to this disk, where
+/// no server would read it, and the output says so.
+#[tokio::test]
+async fn pages_are_not_copied_to_a_disk_the_server_does_not_read() {
+    let project = Project::new();
+    std::fs::create_dir(project.path("public")).expect("create public");
+    std::fs::write(project.path("public/about.html"), "about these pages").expect("a page");
+    // Without a bucket the start ends there, in every build.
+    let printed = project
+        .refused(&[("IMPRESSPRESS_STORAGE_TYPE", OsStr::new("s3"))])
+        .await;
+    assert!(printed.contains("public: not copied"), "{printed}");
+    assert!(printed.contains("wafer-run/web/site"), "{printed}");
+    assert!(!project.path("data/storage").exists(), "{printed}");
+}
+
 /// The first start of a new site: an empty folder, and only an address to
 /// listen on.
 #[tokio::test]

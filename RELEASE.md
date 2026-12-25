@@ -19,6 +19,22 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Your own pages, and the Cloudflare account
+
+**What changes.** `impresspress build` and `impresspress serve` copy the pages in
+`frontend/build` or `public` to the folder the server reads them from, also when
+`IMPRESSPRESS_STORAGE_ROOT` names another one, in the environment or in `.env`.
+With `IMPRESSPRESS_STORAGE_TYPE=s3` they are not copied to this disk, where no
+server reads them, and the output says so.
+
+`impresspress deploy --target cloudflare` works in one Cloudflare account from
+beginning to end, also when your login has several: the one in
+`CLOUDFLARE_ACCOUNT_ID` if that is set, or else `account_id` in
+`impresspress.toml`. It prints that account before it changes anything.
+
+**Who has to act.** Nobody. Whoever copied the pages to the configured folder by
+hand can stop: the copy of `public` replaces files of the same name there.
+
 ### Messages, permissions: the JSON that was sent is the JSON that is read
 
 **What changes.** `metadata` of a context and of an entry

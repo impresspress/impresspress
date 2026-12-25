@@ -64,7 +64,7 @@ fn the_existence_check_reads_wranglers_three_answers() {
 
     let tmp = tempfile::tempdir().unwrap();
     let config = tmp.path().join("wrangler.toml");
-    let wrangler = Wrangler::at(fake_wrangler(tmp.path(), "exists"));
+    let wrangler = Wrangler::at(fake_wrangler(tmp.path(), "exists"), "acct");
 
     assert!(wrangler.worker_exists(&config).unwrap());
     fs::write(tmp.path().join("status"), "absent").unwrap();
@@ -90,7 +90,7 @@ fn the_existence_check_reads_wranglers_three_answers() {
 #[test]
 fn a_first_deploy_creates_the_worker_and_the_next_one_needs_its_token() {
     let tmp = tempfile::tempdir().unwrap();
-    let wrangler = Wrangler::at(fake_wrangler(tmp.path(), "absent"));
+    let wrangler = Wrangler::at(fake_wrangler(tmp.path(), "absent"), "acct");
     let placeholder =
         generate_placeholder(&sample_cfg(), &tmp.path().join("first-create")).unwrap();
 

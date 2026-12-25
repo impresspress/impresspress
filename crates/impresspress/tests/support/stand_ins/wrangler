@@ -4,6 +4,7 @@
 # that a test starts it through.
 PATH=/usr/bin:/bin
 dir=$(dirname "$0")
+echo "${CLOUDFLARE_ACCOUNT_ID-no account} $1 $2" >> "$dir/accounts"
 if [ -f "$dir/fails" ]; then
   case "$*" in *"$(cat "$dir/fails")"*)
     echo "$*" >> "$dir/calls"

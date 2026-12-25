@@ -128,7 +128,7 @@ fn stage_and_native_flows_share_the_site_dir_and_its_folder() {
         staged_keys(&out),
         vec![format!("{}/index.html", frontend::SITE_STORAGE_FOLDER)]
     );
-    let native = frontend::native_site_dir(root);
+    let native = frontend::native_site_dir(root).unwrap().unwrap();
     assert_eq!(
         native.strip_prefix(root.join("data/storage")).unwrap(),
         Path::new(frontend::SITE_STORAGE_FOLDER)

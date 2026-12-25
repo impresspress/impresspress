@@ -49,6 +49,9 @@ fn program(dir: &Path, name: &str) -> PathBuf {
 /// * `fails`, when it is there: every command whose line contains its text
 ///   fails.
 ///
+/// The account each invocation is told, then its first two arguments, go to
+/// `dir/accounts` ([`accounts`]).
+///
 /// The R2 objects it is given are files under `dir/r2`, read back by
 /// `r2 object get`. `auth token` fails, as when nobody is logged in.
 pub fn fake_wrangler(dir: &Path, status: &str) -> PathBuf {
@@ -62,6 +65,18 @@ pub fn calls(dir: &Path) -> Vec<String> {
         .unwrap_or_default()
         .lines()
         .map(str::to_string)
+        .collect()
+}
+
+/// The account that every wrangler command in `dir` was told, each with the
+/// command, in order. A test that does not look at it leaves this unused.
+#[allow(dead_code)]
+pub fn accounts(dir: &Path) -> Vec<(String, String)> {
+    fs::read_to_string(dir.join("accounts"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.split_once(' ').unwrap())
+        .map(|(account, command)| (account.to_string(), command.to_string()))
         .collect()
 }
 

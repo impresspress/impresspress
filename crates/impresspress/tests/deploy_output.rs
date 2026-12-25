@@ -18,6 +18,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
+    path::Path,
     sync::Arc,
     thread,
 };
@@ -146,7 +147,17 @@ fn spawn_preview(prepare: (u16, String)) -> String {
 /// Returns what [`cloudflare_cli::run_cli`] does.
 fn deploy(prepare: (u16, String), failing: Option<&str>) -> (bool, String, Vec<String>) {
     let programs = cloudflare_cli::stand_ins();
-    let answers = programs.path();
+    deploy_with(programs.path(), prepare, failing, &[])
+}
+
+/// [`deploy`] with the stand-ins in `answers`, and `exports` in the
+/// environment beside the deploy token.
+fn deploy_with(
+    answers: &Path,
+    prepare: (u16, String),
+    failing: Option<&str>,
+    exports: &[(&str, &str)],
+) -> (bool, String, Vec<String>) {
     fs::write(
         answers.join("secrets"),
         "IMPRESSPRESS_DEPLOY_TOKEN\nWAFER_RUN__AUTH__JWT_SECRET\n",
@@ -166,8 +177,47 @@ fn deploy(prepare: (u16, String), failing: Option<&str>) -> (bool, String, Vec<S
             "--password-hasher",
             "keep",
         ],
-        &[("IMPRESSPRESS_DEPLOY_TOKEN", DEPLOY_TOKEN)],
+        &[&[("IMPRESSPRESS_DEPLOY_TOKEN", DEPLOY_TOKEN)], exports].concat(),
     )
+}
+
+/// Every wrangler command of a deploy is told the account that the project
+/// resolved: the one in `impresspress.toml`, or an exported one, which wins.
+/// The deploy names it before it changes anything there. The second deploy
+/// stops at its first upload.
+#[test]
+fn every_wrangler_command_of_a_deploy_is_told_the_projects_account() {
+    let exported = [("CLOUDFLARE_ACCOUNT_ID", "acct-exported")];
+    for (exports, account, failing) in [
+        (&[][..], "acct", None),
+        (
+            &exported[..],
+            "acct-exported",
+            Some("/wrangler-candidate.toml"),
+        ),
+    ] {
+        let programs = cloudflare_cli::stand_ins();
+        let (ok, said, _) = deploy_with(programs.path(), prepared(), failing, exports);
+        assert_eq!(ok, failing.is_none(), "{said}");
+        assert_says(&said, &[&format!("-> Cloudflare account {account}\n")]);
+
+        let told = cloudflare_cli::accounts(programs.path());
+        for (given, command) in &told {
+            assert_eq!(given, account, "{command}");
+        }
+        let everything = [
+            "deployments status",
+            "secret list",
+            "versions upload",
+            "r2 object",
+            "auth token",
+            "versions deploy",
+            "triggers deploy",
+        ];
+        for command in &everything[..if ok { everything.len() } else { 3 }] {
+            assert!(told.iter().any(|(_, ran)| ran == command), "{told:?}");
+        }
+    }
 }
 
 /// Every one of `parts` is in `said`.
