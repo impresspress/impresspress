@@ -63,6 +63,17 @@ const unknownOffer = () => async () => {
 };
 const UNKNOWN_OFFER = `runtime initialize() failed: OfferUnknown: ${UNKNOWN_OFFER_MESSAGE}`;
 
+// What `initialize()` rejects with when the files of the site this browser
+// keeps are not what was stored, and nothing is left to put them right from:
+// the error impresspress-web makes (`site_runtime::SITE_UNREADABLE`). Its
+// message is a sentence for whoever opened the site.
+const FILES_LOST = 'The files of this site can no longer be read in this browser';
+const filesLost = () => async () => {
+  const error = new Error(FILES_LOST);
+  error.name = 'SiteUnreadable';
+  throw error;
+};
+
 // What a worker built with no sandbox ('none', the default rendering) says
 // over a runtime compiled as `compiled`.
 const builtFor = (compiled) =>
@@ -326,6 +337,27 @@ test('a database that could not be read stops the worker at stage `open`, and er
     await assertStoppedAnswer(response, UNREADABLE, 'open', RESTART);
     assertSentToBootShell(worker, UNREADABLE, 'open');
     assert.equal(worker.leftForBootShell().stage, 'open');
+  }
+});
+
+// The one failure whose cause is a sentence for the person who opened the
+// site. It is passed on as it is, on every road, and a reload is said to lead
+// to a choice: it neither restarts nor erases anything, whatever the build.
+test('files that can no longer be read stop the worker at stage `content`, in words for the person', async (t) => {
+  captureConsole(t);
+  for (const wipe of [false, true]) {
+    const worker = await loadWorker({ initialize: filesLost() }, { wipe });
+
+    const { response } = await worker.request('/', { method: 'GET' });
+
+    assert.equal(response.status, 503);
+    const { message, code, cause, stage } = await response.json();
+    assert.equal(
+      message,
+      `${FILES_LOST}. Reload the page to see what you can do; the data this browser stores for the app is kept.`
+    );
+    assert.deepEqual({ code, cause, stage }, { code: 'runtime_stopped', cause: FILES_LOST, stage: 'content' });
+    assertSentToBootShell(worker, FILES_LOST, 'content');
   }
 });
 
