@@ -51,6 +51,40 @@ nor on the database.
 A `metadata` that is already stored and was only `true` or `false` comes back as
 `1` or `0`, except on PostgreSQL, and one that is deeper than 64 as a text.
 
+### Native: a stopped server leaves its SQLite database in one file
+
+**What changes.** When a server is stopped with Ctrl+C or SIGTERM, everything is
+in `data/impresspress.db`, and the files `impresspress.db-wal` and
+`impresspress.db-shm` beside it are gone. While the server runs, and after it was
+ended by force, all three belong together, as before.
+
+For that a stop finishes what is still being written, and takes at most 10
+seconds longer than `IMPRESSPRESS_SHUTDOWN_GRACE_SECS`, 20 in all by default. A
+stop with nothing left to do takes no longer than before.
+
+**Who has to act.** Whoever stops the server through something that ends it by
+force after a time. That time has to be more than 20 seconds, or than your own
+`IMPRESSPRESS_SHUTDOWN_GRACE_SECS` and 10. Docker's is 10 by default: use
+`docker stop --time 30`, or `stop_grace_period: 30s` in a Compose file. systemd's
+is 90, which is enough.
+
+A server that was ended by force has lost nothing: the next start reads all three
+files.
+
+### HTTPS: `Strict-Transport-Security` is for the site's own host
+
+**What changes.** The header is `max-age=31536000`. It was
+`max-age=31536000; includeSubDomains; preload`, which also spoke for every
+subdomain of the site's domain. A browser that has seen the old one forgets the
+subdomains at its next visit over https.
+
+**Who has to act.** Whoever has the domain on the browsers' preload list, or wants
+https for its subdomains too.
+
+**What to do.** Send the longer value from the web server in front of
+Impresspress. It has to replace the header, not add a second one: a browser reads
+only the first.
+
 ### Browser: a stored file holds the bytes it was given
 
 **What changes.** An app that runs in the browser keeps its files there: what
@@ -3744,7 +3778,11 @@ listener; each is unset by default, which keeps the listener's own default.
 - `IMPRESSPRESS_MAX_CONNECTIONS` — connections open at once; further clients
   wait in the accept backlog.
 - `IMPRESSPRESS_SHUTDOWN_GRACE_SECS` — how long a stopping server lets open
-  requests finish. Shutdown may now wait up to this long.
+  requests finish, 10 by default. Shutdown may now wait up to this long, and
+  after it up to 10 seconds more for SQLite: 5 for the database, 5 for the
+  vector store. Whatever stops the server by force after a time of its own has
+  to allow more than the sum, 20 seconds by default. Docker allows 10
+  (`docker stop --time`, `stop_grace_period` in a Compose file), systemd 90.
 
 A value the listener cannot use stops the server at boot, with a message naming
 the setting.
