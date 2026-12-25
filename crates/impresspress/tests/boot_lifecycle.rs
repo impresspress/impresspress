@@ -809,6 +809,48 @@ async fn a_setting_given_after_the_first_start_counts() {
     }
 }
 
+/// The password for the first administrator is used once and not kept: the
+/// start that has it creates the administrator, and no start stores it, also
+/// with the line still there. The value an earlier version stored still sets
+/// one up, and goes at the next start.
+#[tokio::test]
+async fn the_first_administrator_s_password_is_used_once_and_not_kept() {
+    use impresspress_core::{
+        blocks::auth::config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
+        platform_state::user_roles::admin_exists_via_service,
+    };
+
+    const PASSWORD: &str = "correct-horse-battery";
+    let environment = [
+        (BOOTSTRAP_ADMIN_EMAIL_KEY, "root@example.com"),
+        (BOOTSTRAP_ADMIN_PASSWORD_KEY, PASSWORD),
+    ];
+
+    let files = tempfile::tempdir().expect("tempdir");
+    for _ in 0..2 {
+        let (_, db, _) = start(&files, &environment).await;
+        assert!(admin_exists_via_service(&db).await.expect("grants"));
+        assert_eq!(stored(&db, BOOTSTRAP_ADMIN_PASSWORD_KEY).await, None);
+    }
+
+    let files = tempfile::tempdir().expect("tempdir");
+    let (_, db, _) = start(&files, &[]).await;
+    assert!(!admin_exists_via_service(&db).await.expect("grants"));
+    for (key, value) in environment {
+        variables::set(&db, key, value, "", "", None)
+            .await
+            .expect("store what an earlier version did");
+    }
+    for kept in [Some(PASSWORD), None] {
+        let (_, db, _) = start(&files, &[]).await;
+        assert!(admin_exists_via_service(&db).await.expect("grants"));
+        assert_eq!(
+            stored(&db, BOOTSTRAP_ADMIN_PASSWORD_KEY).await.as_deref(),
+            kept
+        );
+    }
+}
+
 /// What an administrator changes between two starts stays, and the log says
 /// that the environment does not set it. What they left alone is the
 /// environment's.

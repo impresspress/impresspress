@@ -25,12 +25,13 @@ use wafer_block::{
 };
 use wafer_core::{
     clients::database::{self as db, RecordData},
-    interfaces::database::service::DatabaseService,
+    interfaces::database::service::{DatabaseError, DatabaseService},
 };
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
-use super::applied_migrations;
+use super::{applied_migrations, user_roles};
 use crate::{
+    blocks::auth::config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
     crypto::JwtSecret,
     db_read::{self, Bound},
     util::RecordExt,
@@ -638,7 +639,9 @@ pub async fn reset_to_environment(ctx: &dyn Context, key: &str) -> Result<(), Wa
 /// particular key could ever come from it. Both have to hold before handing a
 /// key back does anything.
 pub fn key_can_be_seeded_from_env(key: &str) -> bool {
-    crate::config_vars::is_declared_key(key) && !crate::config_vars::is_runtime_owned_key(key)
+    crate::config_vars::is_declared_key(key)
+        && !crate::config_vars::is_runtime_owned_key(key)
+        && !crate::config_vars::is_first_admin_secret(key)
 }
 
 /// A key [`seed_and_load`]'s one-time upgrade transition pinned, which the
@@ -1002,8 +1005,8 @@ async fn seed_one_secret(
 /// That is not a hypothetical. `variables::set`'s create branch writes
 /// `updated_by: String::new()`, and `ui::settings_form::save_settings` →
 /// `config::set` → `CONFIG_SET` was the write path for the auth-ui settings
-/// form, which carries `WAFER_RUN_SHARED__ALLOW_SIGNUP`,
-/// `WAFER_RUN_SHARED__ENABLE_OAUTH` and both `BOOTSTRAP_ADMIN_*` keys. An admin
+/// form, which carried `WAFER_RUN_SHARED__ALLOW_SIGNUP` and
+/// `WAFER_RUN_SHARED__ENABLE_OAUTH`. An admin
 /// who closed signup during an abuse incident left no provenance at all, so
 /// "let the environment win once, loudly" would reopen signup on the upgrade
 /// boot — exactly the harm rule 2 exists to prevent — and there is nothing to
@@ -1121,6 +1124,20 @@ async fn seed_one_secret(
 /// back. Silence here would trade one invisible failure for another and fix
 /// nothing.
 ///
+/// ## What is never stored
+///
+/// The secrets for the first administrator
+/// ([`crate::config_vars::is_first_admin_secret`]). A start uses them once, so
+/// an export of one is checked like any other and then left to the caller, who
+/// hands it to the running program. A row of one, from an earlier version, goes
+/// at the end ([`remove_first_admin_secrets`]) and is not in the map this
+/// returns.
+///
+/// The first administrator's address and password belong together. While there
+/// is no administrator, an environment that has both replaces the stored ones,
+/// whatever their mark says. One that has only one of the two leaves a stored
+/// pair as it is, and a warning says that the stored pair is used.
+///
 /// ## A stored address that serves nobody
 ///
 /// Two stored values of the site's address read as if nothing were stored, and
@@ -1204,6 +1221,7 @@ pub async fn seed_and_load(
     // admin edit: the ones the page's BULK release would act on, and so the only
     // ones the summary line may point at it for.
     let mut upgrade_pins = 0usize;
+    let first_admin_login = first_admin_login(db, env_vars).await?;
     for (key, value) in env_vars {
         match check_env_export(key, value) {
             Ok(()) => {}
@@ -1220,6 +1238,13 @@ pub async fn seed_and_load(
                 log_refused_env_value(key, value, &e);
                 continue;
             }
+        }
+        // The caller hands it to the running program instead.
+        if crate::config_vars::is_first_admin_secret(key) {
+            continue;
+        }
+        if first_admin_login == FirstAdminLogin::Stored && key == BOOTSTRAP_ADMIN_EMAIL_KEY {
+            continue;
         }
         // Deliberately NOT `util::validate_url_value`, the guard
         // `blocks::config`'s `CONFIG_SET` and `admin::ops::update_variable`
@@ -1259,7 +1284,17 @@ pub async fn seed_and_load(
             }
         };
         let gives_way = existing.as_ref().and_then(|row| {
-            let reason = why_the_address_gives_way(row)?;
+            let reason = if first_admin_login == FirstAdminLogin::Exported
+                && key == BOOTSTRAP_ADMIN_EMAIL_KEY
+            {
+                (row.value != *value).then(|| {
+                    "the site has no administrator, and the password in the environment belongs \
+                     to the address there"
+                        .to_string()
+                })
+            } else {
+                why_the_address_gives_way(row)
+            }?;
             Some((shown_in_the_log(key, &row.value).to_string(), reason))
         });
         if let Some(row) = existing.as_ref().filter(|_| gives_way.is_none()) {
@@ -1317,8 +1352,7 @@ pub async fn seed_and_load(
                     key = %key,
                     replaced = %replaced,
                     reason = %reason,
-                    "the site's address in the process environment took the place of the stored \
-                     one, which serves nobody"
+                    "the value in the process environment took the place of the stored one"
                 ),
                 // Reached only for a row nothing has pinned, so the previous
                 // value was a seeder's. A default is nobody's choice: this is
@@ -1360,8 +1394,12 @@ pub async fn seed_and_load(
     //    flag disagrees with what its key requires while passing over it.
     let rows = load_rows(db).await?;
     repair_sensitive_flags_in(db, &rows).await;
+    // 4. What an earlier version stored for the first administrator. After the
+    //    repair, which says of such a row whether it was ever readable.
+    let removed = remove_first_admin_secrets(db, env_vars).await;
     Ok(rows
         .into_iter()
+        .filter(|loaded| !removed.contains(&loaded.row.key))
         .map(|loaded| (loaded.row.key, loaded.row.value))
         .collect())
 }
@@ -1966,6 +2004,142 @@ pub async fn repair_sensitive_flags(db: &Arc<dyn DatabaseService>) {
             "could not read the variables table to repair `sensitive` flags"
         ),
     }
+}
+
+/// Take out the rows of the secrets for the first administrator
+/// ([`crate::config_vars::is_first_admin_secret`]), which only an earlier
+/// version or a hand stored: every one once the site has an administrator, and
+/// before that the ones `env_vars` replaces: a token with a token, and a
+/// password with a password that has its address beside it. The rest are all
+/// such a site has to get its administrator with, so they stay until a start
+/// that finds one.
+///
+/// Every target's start calls it: native and the browser through
+/// [`seed_and_load`], Cloudflare's deploy through
+/// [`crate::builder::DeployBootHooks::seed_and_load`]. Returns the keys it
+/// removed. A failed read or write is logged, and the next start tries again.
+pub async fn remove_first_admin_secrets(
+    db: &Arc<dyn DatabaseService>,
+    env_vars: &[(String, String)],
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    for var in crate::config_vars::shared_config_vars() {
+        let key = var.key;
+        if !crate::config_vars::is_first_admin_secret(&key) {
+            continue;
+        }
+        match remove_first_admin_secret(db, &key, env_vars).await {
+            Ok(true) => removed.push(key),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                key = %key,
+                error = %error,
+                "could not remove the stored value of a setting that is no longer stored; the \
+                 next start tries again"
+            ),
+        }
+    }
+    removed
+}
+
+/// Whether `env_vars` has a usable value for `key`.
+fn has_usable(env_vars: &[(String, String)], key: &str) -> bool {
+    env_vars
+        .iter()
+        .any(|(name, value)| name == key && check_env_export(name, value).is_ok())
+}
+
+/// Whether `env_vars` has both halves of the first administrator's login.
+fn has_first_admin_login(env_vars: &[(String, String)]) -> bool {
+    [BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY]
+        .iter()
+        .all(|key| has_usable(env_vars, key))
+}
+
+/// Where a start has the first administrator's address and password from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstAdminLogin {
+    /// The environment, which has both.
+    Exported,
+    /// The variables table, which has both. The environment has one of them,
+    /// and it is not used.
+    Stored,
+    /// There is an administrator, or there are not two complete pairs to keep
+    /// apart: every value is used where it is.
+    Any,
+}
+
+async fn first_admin_login(
+    db: &Arc<dyn DatabaseService>,
+    env_vars: &[(String, String)],
+) -> Result<FirstAdminLogin, String> {
+    let halves = [BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY];
+    let Some(exported) = halves.into_iter().find(|key| has_usable(env_vars, key)) else {
+        return Ok(FirstAdminLogin::Any);
+    };
+    if user_roles::admin_exists_via_service(db)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(FirstAdminLogin::Any);
+    }
+    if has_first_admin_login(env_vars) {
+        return Ok(FirstAdminLogin::Exported);
+    }
+    let mut differs = false;
+    for key in halves {
+        match find_by_key(db, key).await? {
+            Some(row) if !row.value.is_empty() => {
+                differs |= env_vars
+                    .iter()
+                    .any(|(name, value)| name == key && *value != row.value);
+            }
+            _ => return Ok(FirstAdminLogin::Any),
+        }
+    }
+    if differs {
+        tracing::warn!(
+            exported = %exported,
+            "the address and the password for the first administrator belong together, and the \
+             environment has only one of them: the stored pair is used. Set both \
+             {BOOTSTRAP_ADMIN_EMAIL_KEY} and {BOOTSTRAP_ADMIN_PASSWORD_KEY} to use another"
+        );
+    }
+    Ok(FirstAdminLogin::Stored)
+}
+
+async fn remove_first_admin_secret(
+    db: &Arc<dyn DatabaseService>,
+    key: &str,
+    env_vars: &[(String, String)],
+) -> Result<bool, String> {
+    let Some(row) = find_by_key(db, key).await? else {
+        return Ok(false);
+    };
+    let replaced = if key == BOOTSTRAP_ADMIN_PASSWORD_KEY {
+        has_first_admin_login(env_vars)
+    } else {
+        has_usable(env_vars, key)
+    };
+    if !replaced
+        && !user_roles::admin_exists_via_service(db)
+            .await
+            .map_err(|e| e.to_string())?
+    {
+        return Ok(false);
+    }
+    match db.delete(TABLE, &row.id).await {
+        // Gone already: another start was faster.
+        Ok(()) | Err(DatabaseError::NotFound) => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    crate::config_generation::note_config_write();
+    tracing::info!(
+        key = %key,
+        "removed the stored value of this setting: it is used once, for the first administrator, \
+         and no longer stored"
+    );
+    Ok(true)
 }
 
 /// Whether the table may hold rows from before edit tracking, which do not say
@@ -4409,29 +4583,138 @@ mod boot_tests {
         assert_eq!(vars.get(key).map(String::as_str), Some("Impresspress"));
     }
 
-    /// An env-written row for a `Password`-typed declared var must carry
-    /// `sensitive = 1`, even though its key ends in neither `_SECRET` nor
-    /// `_KEY`. The read path's union (`util::is_sensitive_key`) asks the
-    /// declaration too now, so a wrong column no longer publishes the value —
-    /// but it still decides what the admin UI's Sensitive control reads back,
-    /// and leaving it wrong means every boot re-runs the repair pass and every
-    /// repair re-reports a breach. The masking itself is asserted in
-    /// `blocks::admin::settings`; this pins the column beside it.
+    /// An environment's secrets for the first administrator are not stored, at
+    /// the first start or a later one, before there is an administrator or
+    /// after.
     #[tokio::test]
-    async fn an_env_written_password_var_is_stored_sensitive() {
+    async fn the_secrets_for_the_first_administrator_are_never_stored() {
+        use crate::blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_KEY;
+
         let db = migrated_db().await;
-        let key = crate::blocks::auth::config::BOOTSTRAP_ADMIN_PASSWORD_KEY;
-        assert!(
-            !crate::config_vars::has_sensitive_suffix(key),
-            "the point of this test is a key the suffix rule cannot catch"
-        );
+        let env: Vec<(String, String)> = [
+            (BOOTSTRAP_ADMIN_EMAIL_KEY, "root@example.com".to_string()),
+            (BOOTSTRAP_ADMIN_PASSWORD_KEY, "hunter2".to_string()),
+            (
+                BOOTSTRAP_ADMIN_TOKEN_KEY,
+                crate::test_support::bootstrap_token("env"),
+            ),
+        ]
+        .map(|(key, value)| (key.to_string(), value))
+        .to_vec();
+        for (start, administrator) in [false, false, true].into_iter().enumerate() {
+            if administrator {
+                user_roles::grant_admin_via_service(&db).await;
+            }
+            let before = crate::config_generation::writes_noted_on_this_thread();
+            let vars = seed_and_load(&db, &env).await.expect("start");
+            // Not stored and taken out again either: only the first start has
+            // something to write, the address.
+            assert!(
+                start == 0 || before == crate::config_generation::writes_noted_on_this_thread(),
+                "start {start} wrote a setting"
+            );
+            assert_eq!(
+                vars.get(BOOTSTRAP_ADMIN_EMAIL_KEY).map(String::as_str),
+                Some("root@example.com")
+            );
+            for key in [BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY] {
+                assert_eq!(vars.get(key), None, "{key}");
+                assert_eq!(find_by_key(&db, key).await.expect("list"), None, "{key}");
+            }
+        }
+    }
 
-        seed_and_load(&db, &[(key.to_string(), "hunter2".to_string())])
-            .await
-            .expect("seed and load");
+    /// A secret an earlier version stored stays while it is all the site has to
+    /// get its first administrator with. The first start that finds an
+    /// administrator, or the value in its environment, takes it out.
+    #[tokio::test]
+    async fn a_stored_secret_for_the_first_administrator_goes_when_it_is_not_needed() {
+        use crate::blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_KEY;
 
-        let row = find_by_key(&db, key).await.expect("list").expect("row");
-        assert!(row.sensitive, "a declared Password var must be flagged");
+        for key in [BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY] {
+            let older = crate::test_support::bootstrap_token("older");
+            let newer = crate::test_support::bootstrap_token("newer");
+            for with_environment in [false, true] {
+                let db = migrated_db().await;
+                raw_insert_unflagged(&db, key, &older).await;
+                let vars = seed_and_load(&db, &[]).await.expect("start");
+                assert_eq!(vars.get(key), Some(&older), "nobody else has it");
+
+                let env: &[(String, String)] = if with_environment {
+                    &[
+                        (key.to_string(), newer.clone()),
+                        (
+                            BOOTSTRAP_ADMIN_EMAIL_KEY.to_string(),
+                            "root@example.com".into(),
+                        ),
+                    ]
+                } else {
+                    user_roles::grant_admin_via_service(&db).await;
+                    &[]
+                };
+                let vars = seed_and_load(&db, env).await.expect("start");
+                assert_eq!(vars.get(key), None, "{key}, {with_environment}");
+                assert_eq!(
+                    find_by_key(&db, key).await.expect("list"),
+                    None,
+                    "{key}, {with_environment}"
+                );
+            }
+        }
+    }
+
+    /// The first administrator's address and password come from one place: the
+    /// environment when it has both, also over an address an admin had saved,
+    /// and otherwise the stored pair, which a warning says when the exported
+    /// half is another one. With an administrator the address is a setting
+    /// like any other.
+    #[tokio::test]
+    async fn the_first_administrators_address_and_password_come_from_one_place() {
+        const STORED: (&str, &str) = ("old@example.com", "old-password");
+        const EXPORTED: (&str, &str) = ("new@example.com", "new-password");
+        let pair = |(email, password): (&str, &str)| {
+            [
+                (BOOTSTRAP_ADMIN_EMAIL_KEY.to_string(), email.to_string()),
+                (
+                    BOOTSTRAP_ADMIN_PASSWORD_KEY.to_string(),
+                    password.to_string(),
+                ),
+            ]
+        };
+        let edited = Some(crate::features::USER_EDITED_SENTINEL);
+        let stored = Some(STORED.1);
+        for (exported, administrator, mark, address, password, warns) in [
+            (&pair(EXPORTED)[..], false, edited, EXPORTED.0, None, false),
+            (&pair(EXPORTED)[1..], false, edited, STORED.0, stored, true),
+            (&pair(EXPORTED)[..1], false, None, STORED.0, stored, true),
+            (&pair(STORED)[..1], false, None, STORED.0, stored, false),
+            (&pair(EXPORTED)[..], true, edited, STORED.0, None, false),
+            (&pair(EXPORTED)[..1], true, None, EXPORTED.0, None, false),
+        ] {
+            let db = migrated_db().await;
+            for (key, value) in pair(STORED) {
+                set_with_row(&db, &key, &value, "", "", None, mark, None)
+                    .await
+                    .expect("store");
+            }
+            if administrator {
+                user_roles::grant_admin_via_service(&db).await;
+            }
+            let captured = crate::test_support::CapturedEvents::install();
+            let vars = seed_and_load(&db, exported).await.expect("start");
+            let said = captured.events();
+            drop(captured);
+            assert_eq!(
+                said.iter()
+                    .filter(|event| format!("{event:?}").contains("belong together"))
+                    .count(),
+                usize::from(warns),
+                "{exported:?}"
+            );
+            let of = |key: &str| vars.get(key).map(String::as_str);
+            assert_eq!(of(BOOTSTRAP_ADMIN_EMAIL_KEY), Some(address), "{exported:?}");
+            assert_eq!(of(BOOTSTRAP_ADMIN_PASSWORD_KEY), password, "{exported:?}");
+        }
     }
 
     /// Write a row the way an OLDER BUILD did — straight to the table,

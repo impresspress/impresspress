@@ -30,6 +30,14 @@ use wafer_core::interfaces::{config::service::ConfigService, database::service::
 #[wafer_block::wafer_async_trait]
 pub trait AppSeed {
     async fn seed(&self, db: &Arc<dyn DatabaseService>) -> Result<(), String>;
+
+    /// The secrets for the first administrator that this app ships
+    /// (`impresspress_core::config_vars::is_first_admin_secret`), as key and
+    /// value. They are not stored: every boot publishes them to the config
+    /// service, where auth's `Init` reads them.
+    fn first_admin_secrets(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
 }
 
 /// [`BootHooks`] for a browser runtime, made and run by
@@ -180,6 +188,17 @@ impl BootHooks for BrowserBootHooks<'_> {
                 impresspress_core::blocks::auth::JWT_SECRET_KEY,
                 jwt_secret.expose(),
             );
+        for (key, value) in self
+            .app_seed
+            .map(AppSeed::first_admin_secrets)
+            .unwrap_or_default()
+        {
+            published.service_only(
+                key,
+                value,
+                "read through the config client, by auth's Init and the workspace's entry",
+            );
+        }
         published
             .republish(wafer, &self.config_svc)
             .map_err(|e| builder::SeedError::Fault(format!("publish the seeded config: {e}")))?;

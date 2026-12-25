@@ -384,42 +384,6 @@ impl VariablesConfigBlock {
         // `blocks::admin::ops::update_variable` applies, spelled from the same
         // helpers, so the two write surfaces agree on the RULES.
         //
-        // They do not agree on the whole of the sensitive-empty EXEMPTION, and
-        // deliberately: this surface exempts only the static
-        // `config_vars::is_provisioning_only_key` (the bootstrap password),
-        // while the admin PUT calls `ops::is_clearable_provisioning_credential`,
-        // which additionally exempts a bootstrap TOKEN once the site has an
-        // administrator. So `CONFIG_SET` refuses a clear the admin PUT accepts.
-        // The narrower rule is the correct one here and `ops.rs` says why: "is
-        // there an administrator" is read from admin's grants
-        // (`user_roles::admin_exists`), and this operation runs over the raw
-        // `DatabaseService` with no `Context` to read them through. Widening it
-        // here would exempt an UNREDEEMED token on the one surface that cannot
-        // check, and clearing a live token is a lockout with no way back on
-        // Cloudflare.
-        //
-        // The divergence is not reachable today, and the reason is simpler than
-        // it looks. It concerns exactly one key — `BOOTSTRAP_ADMIN_TOKEN`,
-        // which the admin path exempts once there is an administrator and this
-        // one never does — and that key is in no `save_settings` allowlist at
-        // all. The only settings form carrying bootstrap keys is
-        // `admin::pages::authentication`, whose "Admin" section is the bootstrap
-        // EMAIL and PASSWORD; nothing renders the token. So this caller cannot
-        // submit a value for it, empty or otherwise.
-        //
-        // Note the narrowness: that is an argument about ONE key, not about
-        // empty submissions in general. `save_settings` decides sensitivity
-        // from the declared var and this function decides it from the stored
-        // row, so a declared-plain key whose row an operator flagged sensitive
-        // DOES reach the guard below with an empty value and is refused here —
-        // which is correct, and which `save_settings` now forwards as the 400
-        // it is rather than the 500 it used to flatten it into. A
-        // `MASKED_VALUE` submission is handled before it can get here: that
-        // caller's pre-pass refuses a mask that would replace a value, for
-        // every allowlisted var and not just the ones it can see are sensitive,
-        // deliberately covering more than this guard does because it cannot
-        // read the flag this one reads.
-        //
         // The parity covers the create path too: `variables::set`'s create
         // branch builds its row through `VariablePatch::into_new`, so a
         // `config.set` that creates an undeclared, suffix-less ad hoc key
@@ -463,9 +427,7 @@ impl VariablesConfigBlock {
         // enforce it themselves — an invariant that breaks silently the day a
         // block adds a call. Nothing stops it being enforced here: the stored
         // row is already in hand for the empty guard below, which is the only
-        // thing the mask check needs. (Contrast the provisioning EXEMPTION
-        // discussed above, which genuinely cannot be mirrored here because it
-        // asks a question only a `Context` can answer.)
+        // thing the mask check needs.
         //
         // Narrowed to a mask that would REPLACE something, for the reason
         // `ui::settings_form`'s pre-pass is: a write that changes nothing
@@ -503,16 +465,7 @@ impl VariablesConfigBlock {
                 )));
             }
         }
-        // The static provisioning-only exemption — the narrower of the two, per
-        // the note above. It has to be here at all for the reason it exists on
-        // the admin path: a spent bootstrap password must stay clearable
-        // because `delete_variable` and `key_is_deletable` both refuse to
-        // delete a declared `WAFER_RUN_SHARED__*` row, so without it the
-        // deployment keeps a plaintext admin password by every route.
-        if value.is_empty()
-            && !crate::config_vars::is_provisioning_only_key(key)
-            && is_sensitive_key(key, stored_flag)
-        {
+        if value.is_empty() && is_sensitive_key(key, stored_flag) {
             return Err(OutputStream::error(WaferError::new(
                 ErrorCode::InvalidArgument,
                 format!("Cannot set {key} to an empty value"),
@@ -530,11 +483,9 @@ impl VariablesConfigBlock {
         // existing row's stored flag, so an ad hoc row an admin marked
         // sensitive in the UI stays that way. Deriving it here from the key's
         // spelling alone is what let a `Password`-typed declared var with no
-        // row yet —
-        // `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD`, spelled neither
-        // `_SECRET` nor `_KEY` — land unflagged, after which the settings API
-        // served it verbatim and `cache_key::row_is_sensitive` judged it
-        // eligible for the edge cache.
+        // row yet, spelled neither `_SECRET` nor `_KEY`, land unflagged, after
+        // which the settings API served it verbatim and
+        // `cache_key::row_is_sensitive` judged it eligible for the edge cache.
         //
         // An `Option`, and a missing row is `None` rather than `Some(false)`
         // by construction: this surface can speak for a row it just read, and
@@ -664,6 +615,12 @@ impl Block for VariablesConfigBlock {
                             "{} is set by the runtime, not stored config; it cannot be written",
                             req.key
                         ),
+                    ));
+                }
+                if let Err(message) = crate::config_vars::refuse_first_admin_secret(&req.key) {
+                    return OutputStream::error(WaferError::new(
+                        ErrorCode::InvalidArgument,
+                        message,
                     ));
                 }
                 // The key rule every variables-table writer applies. This
@@ -1303,6 +1260,32 @@ mod boot_owned_key_tests {
         wafer_core::clients::config::set(&ctx, key, "30")
             .await
             .expect("an in-range lifetime is stored");
+    }
+
+    /// `CONFIG_SET` stores no secret for the first administrator, like the admin
+    /// write surfaces.
+    #[tokio::test]
+    async fn config_set_refuses_the_secrets_for_the_first_administrator() {
+        use crate::blocks::auth::config::{
+            BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY,
+        };
+
+        let ctx = booted_with(&[]).await;
+        let value = crate::test_support::bootstrap_token("set");
+        for key in [BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY] {
+            let refused = wafer_core::clients::config::set(&ctx, key, &value)
+                .await
+                .expect_err("not stored");
+            assert_eq!(refused.code, ErrorCode::InvalidArgument, "{refused:?}");
+            assert!(refused.message.contains(key), "{}", refused.message);
+            assert!(!refused.message.contains(&value), "{}", refused.message);
+            assert_eq!(
+                variables::get_by_key(&ctx.fixture(), key)
+                    .await
+                    .expect("read back"),
+                None
+            );
+        }
     }
 
     /// `CONFIG_SET` takes no token secret, long enough or not: the boot map

@@ -644,6 +644,7 @@ fn reject_runtime_owned_key(key: &str) -> Result<(), String> {
 
 /// The key rule both variable writers apply before anything else: not a key
 /// the runtime owns ([`reject_runtime_owned_key`], whose sentence says why),
+/// not one that is never stored ([`crate::config_vars::is_first_admin_secret`]),
 /// and a well-formed, namespaced key
 /// ([`crate::config_vars::check_variable_key`], whose sentence says what a
 /// valid one looks like). `Err` is that sentence, answered as a 400.
@@ -654,6 +655,7 @@ fn reject_runtime_owned_key(key: &str) -> Result<(), String> {
 /// Variables page offers it no Edit control, and says why.
 fn check_writable_key(key: &str) -> Result<(), String> {
     reject_runtime_owned_key(key)?;
+    crate::config_vars::refuse_first_admin_secret(key)?;
     crate::config_vars::check_variable_key(key)
 }
 
@@ -818,49 +820,6 @@ impl VariableRefusal {
             Self::Failed(out) => out,
         }
     }
-}
-
-/// Whether `key` is a provisioning credential that has already been SPENT, and
-/// so may be cleared through the admin surface.
-///
-/// The bootstrap password is spent the moment provisioning succeeds:
-/// `auth::bootstrap::run` early-returns once the site has an administrator,
-/// and the password survives as an argon2 hash in `local_credentials`, so the
-/// stored plaintext is a dead copy.
-///
-/// The bootstrap TOKEN is the case the static
-/// [`crate::config_vars::is_provisioning_only_key`] cannot answer, and the same
-/// trap the password exemption exists to avoid was still set for it. Its
-/// branch of `bootstrap::run` creates NO user: the first boot that reads the
-/// plaintext installs its 24h `bootstrap_tokens` row, and every later boot
-/// finds that row and leaves it alone. While the site has no administrator the
-/// token is the deployment's one admin path, so it is not spent, and the rule
-/// against clearing a secret holds for it. Once an administrator exists no
-/// redemption accepts the token any more, and `into_row` flags it while
-/// `delete_variable` and `key_is_deletable` both refuse a declared
-/// `WAFER_RUN_SHARED__*` row — so without this it could never be cleared or
-/// deleted by any route. "Does the site have an administrator" is a checkable
-/// condition, not an unknowable one, so it is checked, with the question
-/// `run` and the redemption ask ([`user_roles::admin_exists`]).
-///
-/// A read failure answers `false`: not knowing whether the token is still live
-/// keeps the guard on, which costs an operator one refused clear rather than a
-/// lockout.
-///
-/// The token is handled HERE rather than widened into
-/// `is_provisioning_only_key` because that predicate is also consulted by
-/// `blocks::config`'s `CONFIG_SET`, which runs over the raw `DatabaseService`
-/// with no `Context` to read `user_roles` through. Widening it there would
-/// have exempted an UNREDEEMED token on a surface that cannot check — the
-/// narrower static rule keeps that path refusing, which is the safe answer.
-async fn is_clearable_provisioning_credential(ctx: &dyn Context, key: &str) -> bool {
-    if crate::config_vars::is_provisioning_only_key(key) {
-        return true;
-    }
-    if key != crate::blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_KEY {
-        return false;
-    }
-    matches!(user_roles::admin_exists(ctx).await, Ok(true))
 }
 
 /// Hand a config key back to the process environment: release its pin so the
@@ -1118,7 +1077,11 @@ pub(super) async fn delete_variable(
     // holding the moment a key is renamed or dropped from that list. Nothing
     // re-seeds a stale row, and it would otherwise be dead data no surface
     // could remove, which is the gap this function closes.
+    //
+    // A secret for the first administrator is declared and never seeded, so a
+    // row of one stays away once it is deleted.
     if key.starts_with("WAFER_RUN_SHARED__")
+        && !crate::config_vars::is_first_admin_secret(key)
         && crate::config_vars::shared_config_vars()
             .iter()
             .any(|declared| declared.key == key)
@@ -1188,12 +1151,8 @@ pub(super) async fn create_variable(
     let admin_id = msg.user_id().to_string();
 
     // A sensitive variable may not be created holding nothing: a secret with
-    // no value is a secret nobody entered. For a key something MASKS, such a
-    // row is also a trap: `seed_and_load` leaves a row that carries an
-    // administrator's mark alone, even an empty one, and `delete_variable` refuses
-    // a declared `WAFER_RUN_SHARED__*` row. The deployment is then wedged with
-    // no bootstrap path and no way to remove the row that took it away.
-    if value.is_empty() && !is_clearable_provisioning_credential(ctx, key).await {
+    // no value is a secret nobody entered.
+    if value.is_empty() {
         let unsaid = CREATE_SENSITIVE_UNSAID.then_some(SensitiveBecause::Unsaid);
         if let Some(because) = SensitiveBecause::when_created(key, sensitive, unsaid) {
             return Err(VariableRefusal::empty_sensitive(key, because));
@@ -1281,10 +1240,7 @@ async fn stored_sensitive_flag(ctx: &dyn Context, key: &str) -> Result<i64, Outp
 /// writing an audit-log row. Enforces the sensitive-empty guard (a sensitive
 /// value can't be cleared — see [`is_sensitive_key`]: the row's stored
 /// `sensitive` flag unioned with what the key's own spelling or declaration
-/// says, which is what covers Password-typed declared vars; the exception is a
-/// SPENT provisioning credential, which [`is_clearable_provisioning_credential`]
-/// names and which must stay clearable because nothing can delete it either)
-/// and the [`check_value`] rule on both surfaces.
+/// says, which is what covers Password-typed declared vars) and the [`check_value`] rule on both surfaces.
 ///
 /// Also refuses a value that is the mask a read path emitted rather than a
 /// value the caller means — see [`is_masked_submission`]. Both surfaces route
@@ -1331,29 +1287,12 @@ pub(super) async fn update_variable(
         // is the same union the read/masking paths use ([`is_sensitive_key`]):
         // the row's stored `sensitive` flag OR what the key itself says — the
         // SEC-060 `_SECRET`/`_KEY` suffix, or a declaration that is
-        // `InputType::Password`/`auto_generate`, which is what names
-        // `BOOTSTRAP_ADMIN_PASSWORD` and `*_TOKEN`. The stored flag still adds
+        // `InputType::Password`/`auto_generate`. The stored flag still adds
         // the ad hoc rows an admin marked in the UI, about which the
         // declaration knows nothing. The row lookup only happens on the
         // empty-value path (and the masked one above); a missing row (upsert-
         // create branch) has no stored secret to wipe, so for it the key half
         // decides alone.
-        // A provisioning-only credential is the exception, and it has to be,
-        // because this guard and the delete path would otherwise trap it
-        // between them: `delete_variable` and the Variables page's
-        // `key_is_deletable` both refuse a declared `WAFER_RUN_SHARED__*` row,
-        // so refusing the clear too leaves a bootstrapped deployment holding a
-        // plaintext admin password it no longer needs and cannot remove by any
-        // route. The guard's own reasoning — clearing it "would break auth" —
-        // does not reach these: `auth::bootstrap::run` is their only reader and
-        // early-returns once the site has an administrator, by which point the
-        // password is an argon2 hash in `local_credentials` and no redemption
-        // accepts the token. Clearing the password before provisioning is
-        // equally safe: bootstrap then creates no admin and says so — in the
-        // log, or, with the email still set on a site without any account, by
-        // failing `Init` — and the value is re-settable, so neither is a
-        // lockout.
-        //
         // NOTE the deliberate difference from the mask: an EMPTY value is a
         // refusal here but means "leave the stored value alone" on the two
         // surfaces whose widget renders a masked field blank
@@ -1372,7 +1311,7 @@ pub(super) async fn update_variable(
         // is [`VariablePatch::into_new`]'s): storing the empty value would
         // leave a secret holding nothing, which this guard would refuse were
         // the flag stored one request earlier.
-        if value.is_empty() && !is_clearable_provisioning_credential(ctx, key).await {
+        if value.is_empty() {
             let stored = variables::get_by_key(ctx, key)
                 .await
                 .map_err(|e| VariableRefusal::Failed(db_error_internal(e, "Database error")))?;
@@ -2197,24 +2136,14 @@ mod tests {
         .is_err());
     }
 
-    /// A bootstrapped deployment must be able to CLEAR the plaintext admin
-    /// credential it no longer needs, and the email beside it, and logging in
-    /// must keep working after it does.
+    /// The first start of a site stores the address of the administrator it sets
+    /// up and not the password. Clearing the address afterwards leaves the login
+    /// as it is.
     ///
-    /// Flagging `BOOTSTRAP_ADMIN_PASSWORD` sensitive (it is declared
-    /// `InputType::Password`) brought it under the sensitive-empty guard, while
-    /// `delete_variable` and the Variables page's `key_is_deletable` already
-    /// refuse to delete a declared `WAFER_RUN_SHARED__*` row. Together those
-    /// left the credential unremovable by any route — the masking and the
-    /// removal path fighting each other over the very row
-    /// `repair_sensitive_flags` exists for.
-    ///
-    /// Drives the real chain: the env seeder writes the row, `bootstrap::run`
-    /// consumes it, `update_variable` clears it, and the real login handler
-    /// proves auth is untouched — because the password's surviving form is the
-    /// argon2 hash in `local_credentials`, not this row.
+    /// Drives the real chain: the env seeder, `bootstrap::run`,
+    /// `update_variable` and the login handler.
     #[tokio::test]
-    async fn a_bootstrapped_admin_credential_can_be_cleared_and_login_still_works() {
+    async fn the_first_administrator_logs_in_after_the_address_is_cleared() {
         use crate::blocks::auth::config::{
             BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY,
         };
@@ -2236,13 +2165,11 @@ mod tests {
             (BOOTSTRAP_ADMIN_PASSWORD_KEY, PASSWORD),
         ])
         .await;
-        assert!(
+        assert_eq!(
             variables::get_by_key(&ctx, BOOTSTRAP_ADMIN_PASSWORD_KEY)
                 .await
-                .expect("get")
-                .expect("row")
-                .sensitive,
-            "the credential is stored flagged — that is what brings it under the guard"
+                .expect("get"),
+            None
         );
 
         // First run: the credential is consumed into `local_credentials`.
@@ -2254,34 +2181,8 @@ mod tests {
             .await
             .expect("bootstrap the admin user");
 
-        // The operator removes the export and clears the stored plaintext
-        // through the admin API. This 400'd before the exemption.
         let msg = admin_msg("update", "/admin/settings");
-        expect_ok(
-            update_variable(
-                &ctx.clone().running_as(crate::blocks::admin::ADMIN_BLOCK_ID),
-                &msg,
-                BOOTSTRAP_ADMIN_PASSWORD_KEY,
-                VariableUpdate {
-                    value: Some(""),
-                    description: None,
-                    sensitive: None,
-                },
-            )
-            .await,
-        );
-        assert_eq!(
-            variables::get_by_key(&ctx, BOOTSTRAP_ADMIN_PASSWORD_KEY)
-                .await
-                .expect("get")
-                .expect("the row survives, emptied")
-                .value,
-            "",
-            "the plaintext credential must actually be gone"
-        );
-
-        // The email is spent too: provisioning read it once, and no sign-in
-        // reads it. It is not a credential, so no guard stands in the way.
+        // Provisioning read the email once, and no sign-in reads it.
         expect_ok(
             update_variable(
                 &ctx.clone().running_as(crate::blocks::admin::ADMIN_BLOCK_ID),
@@ -2563,7 +2464,7 @@ mod tests {
 
         // And a key the declaration requires cannot be unflagged, because the
         // funnel and the repair pass would only raise it again.
-        let required = crate::blocks::auth::config::BOOTSTRAP_ADMIN_PASSWORD_KEY;
+        let required = crate::blocks::auth_ui::OAUTH_GITHUB_CLIENT_SECRET_KEY;
         expect_ok(create_variable(&ctx, &msg, required, "hunter2", None, None, true).await);
         assert!(
             update_variable(
@@ -2582,140 +2483,40 @@ mod tests {
         );
     }
 
-    /// Review finding 5, as a test: clearing the spent bootstrap password must
-    /// STAY cleared across the next boot, with the export still present.
-    ///
-    /// Under env-wins it did not — the next `seed_and_load` re-applied the
-    /// still-present export and handed the plaintext credential back.
-    ///
-    /// Both provenances, because the two surfaces that can clear it leave
-    /// different traces and only one of them is new. `update_variable` (this
-    /// module) has always stamped `updated_by`, so a row it cleared is pinned as
-    /// an admin edit. The auth-ui settings form clears the same key through
-    /// `ui::settings_form` -> `config::set` -> `CONFIG_SET`, which reached
-    /// `variables::set` and stamped NOTHING before this release — so on an
-    /// upgrading deployment the cleared row is indistinguishable from a seeded
-    /// one, and it is the upgrade transition, not the stamp, that has to keep
-    /// it cleared. A test that drove only the stamping path would pass with the
-    /// transition deleted.
+    /// The secrets for the first administrator are never stored: neither writer
+    /// takes one, and the refusal says where to set it. A row that is there all
+    /// the same can be deleted, unlike any other declared shared variable.
     #[tokio::test]
-    async fn a_cleared_bootstrap_password_stays_cleared_across_the_next_boot() {
-        use crate::blocks::auth::config::BOOTSTRAP_ADMIN_PASSWORD_KEY as KEY;
+    async fn a_secret_for_the_first_administrator_is_refused_and_a_stored_one_is_deletable() {
+        use crate::blocks::auth::config::{
+            BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY,
+        };
 
-        // 1. Cleared through this module's API, which stamps.
         let ctx = admin_ctx().await;
         let msg = admin_msg("update", "/admin/settings");
-        ctx.seed_env_vars(&[(KEY, "hunter2")]).await;
-        expect_ok(
-            update_variable(
-                &ctx,
-                &msg,
-                KEY,
-                VariableUpdate {
-                    value: Some(""),
-                    description: None,
-                    sensitive: None,
-                },
-            )
-            .await,
-        );
-        // The operator has not removed the export yet — the realistic state.
-        ctx.seed_env_vars(&[(KEY, "hunter2")]).await;
-        assert_eq!(
-            variables::get_by_key(&ctx, KEY)
-                .await
-                .expect("get")
-                .expect("row")
-                .value,
-            "",
-            "a credential an admin cleared must not come back on the next boot"
-        );
-
-        // 2. Cleared through the settings form BEFORE this release, which left
-        //    no marker at all. Nothing has booted this database since, so the
-        //    upgrade transition has not run either.
-        let ctx = TestContext::with_admin_from_before_edit_tracking()
-            .await
-            .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
-        variables::seed_row_with_owner(&ctx, KEY, "", "").await;
-        assert!(
-            !variables::is_pinned(
-                &variables::get_by_key(&ctx, KEY)
-                    .await
-                    .expect("get")
-                    .expect("row")
-            ),
-            "the pre-upgrade row carries no provenance — that is the case under test"
-        );
-
-        ctx.seed_env_vars(&[(KEY, "hunter2")]).await;
-        assert_eq!(
-            variables::get_by_key(&ctx, KEY)
-                .await
-                .expect("get")
-                .expect("row")
-                .value,
-            "",
-            "the upgrade boot must not hand a spent plaintext credential back"
-        );
-    }
-
-    /// Try to clear the bootstrap token through the real admin update path.
-    async fn try_clear_token(ctx: &TestContext, msg: &Message) -> bool {
-        update_variable(
-            ctx,
-            msg,
-            crate::blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_KEY,
-            VariableUpdate {
-                value: Some(""),
+        let value = bootstrap_token("stored");
+        for key in [BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY] {
+            let update = VariableUpdate {
+                value: Some(&value),
                 description: None,
                 sensitive: None,
-            },
-        )
-        .await
-        .is_ok()
-    }
+            };
+            for refused in [
+                super::create_variable(&ctx, &msg, key, &value, None, None, Some(true)).await,
+                super::update_variable(&ctx, &msg, key, update).await,
+            ] {
+                let Err(VariableRefusal::Key(why)) = refused else {
+                    panic!("{key} is refused for its key");
+                };
+                assert!(why.contains(key) && why.contains("environment"), "{why}");
+                assert!(!why.contains(&value), "{why}");
+            }
+            assert_eq!(variables::get_by_key(&ctx, key).await.expect("get"), None);
 
-    /// The bootstrap token may be cleared once the site has an administrator.
-    ///
-    /// Until then it is a live credential, whoever else has an account: its
-    /// `bootstrap_tokens` row is the deployment's one admin path, so the rule
-    /// against clearing a secret holds for it. Afterwards nothing reads it,
-    /// and since `into_row` flags it and `delete_variable` refuses a declared
-    /// `WAFER_RUN_SHARED__*` row, a refused clear would leave a plaintext
-    /// credential removable by no route at all, which is the exact trap the
-    /// password exemption exists to avoid.
-    #[tokio::test]
-    async fn the_bootstrap_token_is_clearable_once_there_is_an_administrator() {
-        use crate::blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_KEY as KEY;
-
-        let ctx = TestContext::with_admin()
-            .await
-            .with_auth_added()
-            .await
-            .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);
-        let msg = admin_msg("update", "/admin/settings");
-        let token = bootstrap_token("stored");
-        expect_ok(create_variable(&ctx, &msg, KEY, &token, None, None, true).await);
-        assert!(
-            !try_clear_token(&ctx, &msg).await,
-            "a new site's token is live; clearing it would be a lockout"
-        );
-
-        ctx.seed_auth_user("user_1").await;
-        assert!(
-            !try_clear_token(&ctx, &msg).await,
-            "an ordinary account changes nothing about that"
-        );
-
-        ctx.seed_auth_user("admin_1").await;
-        crate::platform_state::user_roles::assign(&ctx, "admin_1", "admin", "")
-            .await
-            .expect("make admin_1 an administrator");
-        assert!(
-            try_clear_token(&ctx, &msg).await,
-            "with an administrator the token is spent and must be removable"
-        );
+            variables::seed_row_with_flag(&ctx, key, &value, 1).await;
+            assert!(delete_variable(&ctx, &msg, key).await.is_ok(), "{key}");
+            assert_eq!(variables::get_by_key(&ctx, key).await.expect("get"), None);
+        }
     }
 
     /// A pinned key must have a way out, and the two routes the WARN used to
@@ -2787,75 +2588,7 @@ mod tests {
         assert_eq!(audit_count(&ctx, "variable.reset_to_environment").await, 1);
     }
 
-    /// The bootstrap TOKEN must stay unclearable, unlike the password.
-    ///
-    /// The difference is which branch of `auth::bootstrap::run` creates the
-    /// administrator: the email+password branch does, so from the next boot
-    /// `run` early-returns and the password is spent. The token branch
-    /// installs only a `bootstrap_tokens` row and creates NO account, so the
-    /// stored token stays a live credential until someone redeems it. Until
-    /// then it is not spent, and the rule against clearing a secret holds for
-    /// it.
-    #[tokio::test]
-    async fn the_bootstrap_token_cannot_be_cleared_but_the_password_can() {
-        use crate::blocks::auth::config::{
-            BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY,
-        };
-
-        let ctx = admin_ctx().await;
-        let msg = admin_msg("update", "/admin/settings");
-        let clear = |key: &'static str| {
-            let ctx = &ctx;
-            let msg = &msg;
-            async move {
-                update_variable(
-                    ctx,
-                    msg,
-                    key,
-                    VariableUpdate {
-                        value: Some(""),
-                        description: None,
-                        sensitive: None,
-                    },
-                )
-                .await
-            }
-        };
-
-        expect_ok(
-            create_variable(
-                &ctx,
-                &msg,
-                BOOTSTRAP_ADMIN_TOKEN_KEY,
-                &bootstrap_token("stored"),
-                None,
-                None,
-                true,
-            )
-            .await,
-        );
-        assert!(
-            clear(BOOTSTRAP_ADMIN_TOKEN_KEY).await.is_err(),
-            "the token is re-read on every boot and reissued; clearing it is a lockout"
-        );
-
-        expect_ok(
-            create_variable(
-                &ctx,
-                &msg,
-                BOOTSTRAP_ADMIN_PASSWORD_KEY,
-                "hunter2",
-                None,
-                None,
-                true,
-            )
-            .await,
-        );
-        expect_ok(clear(BOOTSTRAP_ADMIN_PASSWORD_KEY).await);
-    }
-
-    /// The exemption is exactly one key wide. A live secret still cannot be
-    /// cleared, which is what the guard is for.
+    /// A live secret cannot be cleared.
     #[tokio::test]
     async fn clearing_a_live_secret_is_still_refused() {
         let ctx = admin_ctx().await;
@@ -2887,20 +2620,11 @@ mod tests {
             .is_err(),
             "a live secret must still be unclearable"
         );
-        assert!(
-            !crate::config_vars::is_provisioning_only_key(
-                crate::blocks::auth::config::BOOTSTRAP_ADMIN_EMAIL_KEY
-            ),
-            "the bootstrap EMAIL is spent after provisioning too, but it is not a \
-             credential: stored unflagged unless an admin marks it, its clear needs no \
-             exemption (see \
-             a_bootstrapped_admin_credential_can_be_cleared_and_login_still_works)"
-        );
     }
 
     /// The sensitive-empty guard must honor the row's stored `sensitive`
     /// flag, not only the `_SECRET`/`_KEY` suffix — Password-typed declared
-    /// vars (e.g. `BOOTSTRAP_ADMIN_PASSWORD`, `*_TOKEN`) are stored with
+    /// vars (e.g. a `*_TOKEN`) are stored with
     /// `sensitive = 1` but carry neither suffix, and clearing one would
     /// break auth just the same.
     #[tokio::test]

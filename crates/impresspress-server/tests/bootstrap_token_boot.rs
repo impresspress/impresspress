@@ -24,6 +24,7 @@ use impresspress_core::{
     blocks::auth::{
         config::BOOTSTRAP_ADMIN_TOKEN_KEY, repo::bootstrap_tokens, service::hash_token,
     },
+    platform_state::variables,
     test_support::bootstrap_token,
 };
 use impresspress_native::{InfraConfig, ListenerEnv};
@@ -118,6 +119,20 @@ async fn a_restart_keeps_the_first_boot_s_token(infra: &InfraConfig) {
 
     boot(infra, Some(&token)).await;
     boot(infra, Some(&token)).await;
+    let database = impresspress_native::make_database_service(
+        infra.db_type,
+        &infra.db_path,
+        infra.db_url.as_deref(),
+    )
+    .await
+    .expect("open the database");
+    assert_eq!(
+        variables::find_by_key(&database, BOOTSTRAP_ADMIN_TOKEN_KEY)
+            .await
+            .expect("read the variables table"),
+        None,
+        "the token itself is not kept"
+    );
     assert_eq!(
         token_rows(infra).await,
         first,
