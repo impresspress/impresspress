@@ -322,6 +322,10 @@ impl DeployBootHooks {
         // are legacy, so deploy time is both sufficient and the only safe slot.
         crate::platform_state::variables::repair_sensitive_flags(&self.db).await;
 
+        // No environment to name: what a Worker forwards for the first
+        // administrator is request config, which never reaches the table.
+        crate::platform_state::variables::remove_first_admin_secrets(&self.db, &[]).await;
+
         crate::platform_state::block_settings::load_and_seed(&self.db, &self.seed_defaults).await
     }
 }

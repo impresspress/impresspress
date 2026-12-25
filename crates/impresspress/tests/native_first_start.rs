@@ -14,7 +14,13 @@ use std::{
 };
 
 use impresspress_core::{
-    blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_KEY,
+    blocks::auth::config::{
+        BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY,
+    },
+    platform_state::{
+        block_settings::{self, BlockSettingsPatch},
+        variables,
+    },
     test_support::{bootstrap_token, SERVER_PATIENCE},
 };
 use tokio::{
@@ -561,5 +567,123 @@ async fn a_proxy_that_is_not_trusted_is_named_once() {
             assert!(!warning.contains("203.0.113.7"), "{warning}");
         }
         server.stop().await;
+    }
+}
+
+/// Whether the text `secret` is anywhere in the files of the project's
+/// database.
+fn on_disk(project: &Project, secret: &str) -> bool {
+    let files: Vec<_> = std::fs::read_dir(project.path("data"))
+        .expect("the data folder")
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| path.is_file())
+        .collect();
+    assert!(files.contains(&project.path("data/impresspress.db")));
+    files.iter().any(|file| {
+        let bytes = std::fs::read(file).expect("read a file of the database");
+        let mut windows = bytes.windows(secret.len());
+        windows.any(|bytes| bytes == secret.as_bytes())
+    })
+}
+
+/// The password and the token for the first administrator, exported or in
+/// `.env`, are in no file of the database: not while the first start runs, nor
+/// after the second. The administrator they are for can sign in.
+#[tokio::test]
+async fn no_file_keeps_the_first_administrators_secrets() {
+    const EMAIL: &str = "root@example.com";
+    const PASSWORD: &str = "correct-horse-battery-7391";
+    let token = bootstrap_token("first-start");
+    let settings = [
+        (BOOTSTRAP_ADMIN_EMAIL_KEY, OsStr::new(EMAIL)),
+        (BOOTSTRAP_ADMIN_PASSWORD_KEY, OsStr::new(PASSWORD)),
+        (BOOTSTRAP_ADMIN_TOKEN_KEY, OsStr::new(&token)),
+    ];
+    let lines: String = settings
+        .iter()
+        .map(|(key, value)| format!("{key}={}\n", value.to_str().expect("text")))
+        .collect();
+    for in_env_file in [false, true] {
+        let project = Project::new();
+        let exported = if in_env_file {
+            std::fs::write(project.path(".env"), &lines).expect("write the env file");
+            &[][..]
+        } else {
+            &settings[..]
+        };
+        for start in 1..=2 {
+            let port = free_port();
+            let mut server = project.logged(port, exported);
+            server.start().await;
+            let site = format!("http://127.0.0.1:{port}");
+            let login = reqwest::Client::new()
+                .post(format!("{site}/b/auth/api/login"))
+                .header("origin", &site)
+                .json(&serde_json::json!({ "email": EMAIL, "password": PASSWORD }))
+                .send()
+                .await
+                .expect("sign in");
+            assert_eq!(login.status(), 200, "start {start}");
+            for secret in [PASSWORD, &token] {
+                assert!(
+                    !on_disk(&project, secret),
+                    "start {start}, in the env file: {in_env_file}: {secret}"
+                );
+            }
+            server.stop().await;
+        }
+    }
+}
+
+/// What an earlier version stored is out of the settings after one start of
+/// the program, with the lines still in its environment or not.
+#[tokio::test]
+async fn a_start_removes_the_stored_secrets_of_the_first_administrator() {
+    let token = bootstrap_token("stored");
+    let secrets = [
+        (BOOTSTRAP_ADMIN_PASSWORD_KEY, "correct-horse-battery-7391"),
+        (BOOTSTRAP_ADMIN_TOKEN_KEY, token.as_str()),
+    ];
+    for still_exported in [false, true] {
+        let project = Project::new();
+        let mut settings = vec![(BOOTSTRAP_ADMIN_EMAIL_KEY, OsStr::new("root@example.com"))];
+        settings.extend(secrets.map(|(key, value)| (key, OsStr::new(value))));
+        let _ = project.started(&settings).await;
+
+        let file = project.path("data/impresspress.db");
+        let open = || async {
+            impresspress_native::make_database_service(
+                wafer_sql_utils::Backend::Sqlite,
+                file.to_str().expect("text"),
+                None,
+            )
+            .await
+            .expect("open the database")
+        };
+        let db = open().await;
+        for (key, value) in secrets {
+            variables::set(&db, key, value, "", "", None)
+                .await
+                .expect("store what an earlier version did");
+        }
+        // The settings are described anew, as after an upgrade.
+        let anew = BlockSettingsPatch {
+            seed_defaults_hash: Some("an earlier version".to_string()),
+            ..Default::default()
+        };
+        block_settings::upsert_fields_via_service(&db, "impresspress/admin", anew)
+            .await
+            .expect("reopen the seed");
+        drop(db);
+
+        let _ = project
+            .started(if still_exported { &settings } else { &[] })
+            .await;
+        let stored = variables::load_all(&open().await)
+            .await
+            .expect("the settings");
+        for (key, _) in secrets {
+            assert_eq!(stored.get(key), None, "{key}, exported: {still_exported}");
+        }
     }
 }

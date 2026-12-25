@@ -430,6 +430,19 @@ pub async fn build_native_runtime(
         // Cloudflare deploy and a browser boot are: every block's `Init`
         // applies its own pending list (`migration_helper`).
         .both(impresspress_core::migration_helper::RUN_MIGRATIONS_KEY, "1");
+    // The secrets for the first administrator, which the seeding above does not
+    // store: auth's `Init` reads them from here.
+    let usable_env = impresspress_core::platform_state::variables::usable_env_exports(app_env);
+    for (key, value) in &usable_env {
+        if impresspress_core::config_vars::is_first_admin_secret(key) {
+            runtime_config.service_only(
+                key.as_str(),
+                value.as_str(),
+                "used once by auth's Init, through the config client; nothing reads it \
+                 synchronously",
+            );
+        }
+    }
     if let Some(v) = request_log {
         runtime_config.both(impresspress_core::config_vars::REQUEST_LOG_CONFIG_KEY, v);
     }
@@ -492,8 +505,7 @@ pub async fn build_native_runtime(
     // seeder would accept take part (`usable_env_exports`), so one it refuses —
     // a blank value, a runtime-owned key, a value its key's declared rule
     // refuses — cannot reach a block's Init this way instead.
-    let mut block_config =
-        impresspress_core::platform_state::variables::usable_env_exports(app_env);
+    let mut block_config = usable_env;
     block_config.extend(vars.iter().map(|(k, v)| (k.clone(), v.clone())));
     let builder = with_config
         .config_source(Arc::new(wafer_run::StaticConfigSource::new(block_config)))
