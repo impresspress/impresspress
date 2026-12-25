@@ -54,8 +54,10 @@ use std::{fmt, sync::Arc};
 use wafer_core::clients::storage;
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
+#[cfg(feature = "block-dev")]
+use super::gc;
 use super::{
-    activation, artifacts, blobs, content, gc,
+    activation, artifacts, blobs, content,
     generation::{GenerationManifest, SiteManifest},
     paths, publisher,
     repo::{
