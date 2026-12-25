@@ -181,6 +181,17 @@ fn deploy_with(
     )
 }
 
+/// The account that every wrangler command in `dir` was told, each with the
+/// command, in order.
+fn accounts(dir: &Path) -> Vec<(String, String)> {
+    fs::read_to_string(dir.join("accounts"))
+        .unwrap()
+        .lines()
+        .map(|line| line.split_once(' ').unwrap())
+        .map(|(account, command)| (account.to_string(), command.to_string()))
+        .collect()
+}
+
 /// Every wrangler command of a deploy is told the account that the project
 /// resolved: the one in `impresspress.toml`, or an exported one, which wins.
 /// The deploy names it before it changes anything there. The second deploy
@@ -201,7 +212,7 @@ fn every_wrangler_command_of_a_deploy_is_told_the_projects_account() {
         assert_eq!(ok, failing.is_none(), "{said}");
         assert_says(&said, &[&format!("-> Cloudflare account {account}\n")]);
 
-        let told = cloudflare_cli::accounts(programs.path());
+        let told = accounts(programs.path());
         for (given, command) in &told {
             assert_eq!(given, account, "{command}");
         }
