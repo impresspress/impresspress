@@ -25,6 +25,7 @@ use impresspress_core::{
     config_vars::{CORS_ALLOWED_ORIGINS_KEY, FRONTEND_URL_KEY},
     csrf::ORIGIN_BLOCKED_REASON,
     platform_state::variables,
+    test_support::migration_history::build_admin_before_edit_tracking,
 };
 use impresspress_native::InfraConfig;
 use impresspress_password::pepper::PasswordPeppers;
@@ -37,6 +38,8 @@ const ADMIN_EMAIL: &str = "admin@example.com";
 const ADMIN_PASSWORD: &str = "correct-horse-battery-staple";
 /// An origin the deployment lists in `WAFER_RUN_SHARED__CORS_ALLOWED_ORIGINS`.
 const PARTNER_ORIGIN: &str = "https://partner.example";
+/// The database, among the files of a [`Site`].
+const DATABASE: &str = "session_issuance.sqlite3";
 
 fn infra_for(db_path: &Path, storage_root: &Path) -> InfraConfig {
     InfraConfig {
@@ -83,7 +86,7 @@ async fn restart(site: Site, env: &[(&str, &str)]) -> Site {
 /// Start the site whose files are in `tmp`, with `env` exported on top of
 /// what every site here exports.
 async fn start_over(tmp: tempfile::TempDir, env: &[(&str, &str)]) -> Site {
-    let db_path = tmp.path().join("session_issuance.sqlite3");
+    let db_path = tmp.path().join(DATABASE);
     let storage_root = tmp.path().join("storage");
     std::fs::create_dir_all(&storage_root).expect("create storage root");
     let infra = infra_for(&db_path, &storage_root);
@@ -440,13 +443,19 @@ async fn a_cross_site_refresh_leaves_the_presented_token_live() {
 /// What an older release stored as the address of every site that set none.
 const OLD_DEFAULT_ADDRESS: &str = "http://localhost:5173";
 
-/// Leave `site` as one that an older release ran: with `address` stored and
-/// marked `updated_by`, and, for a site whose environment has never named a
-/// setting, without the record that one has.
-async fn store_the_address(site: &Site, address: &str, updated_by: &str) {
-    let database = &site.database;
+/// The files of a site that a release from before edit tracking ran, with
+/// `address` stored and marked `updated_by`.
+async fn older_site(address: &str, updated_by: &str) -> tempfile::TempDir {
+    let files = tempfile::tempdir().expect("tempdir");
+    let infra = infra_for(&files.path().join(DATABASE), files.path());
+    let database = impresspress_native::make_database_service(infra.db_type, &infra.db_path, None)
+        .await
+        .expect("construct sqlite database service");
+    build_admin_before_edit_tracking(&database, infra.db_type)
+        .await
+        .expect("build the older database");
     variables::set(
-        database,
+        &database,
         FRONTEND_URL_KEY,
         address,
         "Frontend URL",
@@ -455,7 +464,7 @@ async fn store_the_address(site: &Site, address: &str, updated_by: &str) {
     )
     .await
     .expect("store the address");
-    let row = variables::find_by_key(database, FRONTEND_URL_KEY)
+    let row = variables::find_by_key(&database, FRONTEND_URL_KEY)
         .await
         .expect("read the address")
         .expect("the address is stored");
@@ -464,16 +473,7 @@ async fn store_the_address(site: &Site, address: &str, updated_by: &str) {
         .update(variables::TABLE, &row.id, marked)
         .await
         .expect("mark the address");
-    if updated_by.is_empty() {
-        let record = variables::find_by_key(database, variables::ENV_PRECEDENCE_TRANSITION_KEY)
-            .await
-            .expect("read the record")
-            .expect("the first start had an environment");
-        database
-            .delete(variables::TABLE, &record.id)
-            .await
-            .expect("remove the record");
-    }
+    files
 }
 
 /// A site in a home or office network sets its address in the environment and
@@ -496,9 +496,8 @@ async fn an_address_from_the_environment_replaces_one_that_serves_nobody() {
         (OLD_DEFAULT_ADDRESS, ADMINISTRATOR, false),
     ] {
         let case = format!("{address}, {updated_by:?}");
-        let site = start().await;
-        store_the_address(&site, address, updated_by).await;
-        let site = restart(site, &[(FRONTEND_URL_KEY, ADDRESS)]).await;
+        let files = older_site(address, updated_by).await;
+        let site = start_over(files, &[(FRONTEND_URL_KEY, ADDRESS)]).await;
 
         let answer = post_to(
             "192.168.1.5:8090",

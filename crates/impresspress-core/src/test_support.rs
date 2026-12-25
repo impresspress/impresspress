@@ -742,6 +742,22 @@ impl TestContext {
         Self::new().await.with_admin_added().await
     }
 
+    /// [`Self::with_admin`] over the database of a site from before edit
+    /// tracking, upgraded as a native start upgrades one: the ledger records
+    /// the files that site had run as adopted, and the later ones as run here.
+    pub async fn with_admin_from_before_edit_tracking() -> Self {
+        let ctx = Self::new().await;
+        let backend = wafer_sql_utils::Backend::Sqlite;
+        migration_history::build_admin_before_edit_tracking(&ctx.db_service, backend)
+            .await
+            .expect("build the older database");
+        let admin = &crate::blocks::admin::migrations::MIGRATIONS;
+        migration_history::upgrade(&ctx.db_service, backend, admin)
+            .await
+            .expect("upgrade it");
+        ctx.with_admin_added().await
+    }
+
     /// Add admin's migrations to an EXISTING fixture — [`Self::with_admin`]'s
     /// schema layered on whatever `self` already carries, the counterpart of
     /// [`Self::with_auth_added`]. Lets a constructor choose its database

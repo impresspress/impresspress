@@ -18,8 +18,9 @@
 //! Every block reads its own rows, under WRAP, through [`list_for_block`]
 //! (admin grants `read("*", TABLE)`); a pre-build apply (the native server's
 //! of admin's list, the browser's of every list) reads through
-//! [`list_for_block_via_service`]. Rows are written
-//! only inside a migration file's transaction, as the statement
+//! [`list_for_block_via_service`]. The seeding of the variables from an
+//! environment asks [`ran_here_via_service`] how old their table is. Rows are
+//! written only inside a migration file's transaction, as the statement
 //! [`insert_statement`] renders, which goes over the `__ddl__` channel with
 //! the file's own statements. That channel already runs any statement, so the
 //! ledger needs no write grant.
@@ -287,6 +288,20 @@ pub async fn list_for_block_via_service(
     decode(listed.records.iter().map(|r| (r.id.as_str(), &r.data))).map_err(DatabaseError::Internal)
 }
 
+/// Whether this database ran `file_name` of `block_name` itself. `false` for a
+/// file it adopted from a runner from before the ledger, and for one it has no
+/// row for.
+pub async fn ran_here_via_service(
+    db: &Arc<dyn DatabaseService>,
+    block_name: &str,
+    file_name: &str,
+) -> Result<bool, DatabaseError> {
+    let rows = list_for_block_via_service(db, block_name).await?;
+    Ok(rows
+        .iter()
+        .any(|row| row.file_name == file_name && row.origin == Origin::Ran))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +339,34 @@ mod tests {
         let mut missing = data;
         missing.shift_remove("content_sha256");
         assert!(AppliedMigration::from_record(&row.id, &missing).is_err());
+    }
+
+    /// A database ran the files it installed itself, and the ones a site from
+    /// before the ledger still lacked; not what that site had, nor a file it has
+    /// no row for.
+    #[tokio::test]
+    async fn an_adopted_file_did_not_run_here() {
+        use crate::{
+            blocks::admin::{
+                migrations::{ADMIN_SCHEMA, DEFAULT_ROLES},
+                ADMIN_BLOCK_ID,
+            },
+            test_support::TestContext,
+        };
+
+        let new = TestContext::with_admin().await;
+        let older = TestContext::with_admin_from_before_edit_tracking().await;
+        for (site, file, ran) in [
+            (&new, ADMIN_SCHEMA, true),
+            (&older, ADMIN_SCHEMA, false),
+            (&older, DEFAULT_ROLES, true),
+            (&new, "999_not_shipped", false),
+        ] {
+            let answer = ran_here_via_service(&site.database_service(), ADMIN_BLOCK_ID, file)
+                .await
+                .expect("read the ledger");
+            assert_eq!(answer, ran, "{file}");
+        }
     }
 
     /// The schema the runner creates: the unique pair that makes the insert
