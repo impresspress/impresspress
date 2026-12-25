@@ -58,15 +58,16 @@ pub async fn handle(ctx: &dyn Context, shared: &DevShared, msg: &Message) -> Out
     };
     // The guide prints the credentials the entry page signs in with
     // (`enter.rs`), while they still open the account.
-    let credentials = match super::enter::working_credentials(ctx).await {
-        Ok(credentials) => credentials,
-        Err(e) => {
-            return super::no_store_db_error_internal(
-                e,
-                "workspace page: admin credentials read failed",
-            )
-        }
-    };
+    let credentials =
+        match super::enter::working_credentials(ctx, &shared.workspace.login_check).await {
+            Ok(credentials) => credentials,
+            Err(e) => {
+                return super::no_store_db_error_internal(
+                    e,
+                    "workspace page: admin credentials read failed",
+                )
+            }
+        };
     let credentials = credentials
         .as_ref()
         .map(|(email, password)| (email.as_str(), password.as_str()));

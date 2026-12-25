@@ -151,12 +151,13 @@ async fn dev_page_is_admin_only_cross_origin_isolated_and_uncached() {
     assert!(!html.contains("admin123"), "{html}");
 }
 
-/// Once the administrator has a password of their own, the guide does not
-/// print the one the instance came with.
+/// The guide prints the password the instance came with while it opens the
+/// account, and no longer once the administrator has one of their own.
 #[tokio::test]
 async fn the_guide_prints_no_password_that_does_not_open_the_account() {
-    use impresspress_core::blocks::auth::config::{
-        BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY,
+    use impresspress_core::blocks::auth::{
+        config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
+        repo::{local_credentials, users},
     };
 
     let mut ctx = dev_with_accounts(FakeControl::new()).await;
@@ -164,17 +165,31 @@ async fn the_guide_prints_no_password_that_does_not_open_the_account() {
     ctx.set_config(BOOTSTRAP_ADMIN_PASSWORD_KEY, "guide-seeded-password");
     ctx.seed_account(
         "guide-owner@example.com",
-        "a-password-the-owner-chose",
+        "guide-seeded-password",
         InitialRole::Admin,
     )
     .await;
     let operator = signed_in_as(&ctx, InitialRole::Admin).await;
+    let guide = || async {
+        let request = navigation(operator.cookie(anon_msg("retrieve", "/b/dev")));
+        output_html(ctx.request(request).await).await
+    };
+    for _ in 0..2 {
+        assert!(guide().await.contains("guide-seeded-password"));
+    }
 
-    let html = output_html(
-        ctx.request(navigation(operator.cookie(anon_msg("retrieve", "/b/dev"))))
-            .await,
-    )
-    .await;
+    let fixture = ctx.fixture();
+    let own = wafer_core::clients::crypto::hash(&fixture, "a-password-the-owner-chose")
+        .await
+        .expect("hash the new password");
+    let owner = users::find_by_email(&fixture, "guide-owner@example.com")
+        .await
+        .expect("read the account")
+        .expect("the account");
+    local_credentials::update_password(&fixture, &owner.id, &own)
+        .await
+        .expect("change the password");
+    let html = guide().await;
     assert!(!html.contains("guide-seeded-password"), "{html}");
     assert!(html.contains("with your own password"), "{html}");
 }

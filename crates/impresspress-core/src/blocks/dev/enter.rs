@@ -86,9 +86,8 @@ fn login_page_url() -> String {
 ///
 /// The one place the sandbox's pages learn the credentials: this page signs
 /// in with them, and the workspace guide prints them ([`working_credentials`]).
-/// Read through
-/// the config client, as `AuthConfig::from_ctx` reads them: the same keys,
-/// from the same store, at request time.
+/// Read through the config client, as `AuthConfig::from_ctx` reads them: the
+/// same keys, from the same store, at request time.
 pub(super) async fn bootstrap_credentials(
     ctx: &dyn Context,
 ) -> Result<Option<(String, String)>, WaferError> {
@@ -97,10 +96,37 @@ pub(super) async fn bootstrap_credentials(
     Ok((!email.is_empty() && !password.is_empty()).then_some((email, password)))
 }
 
+/// The last password that was compared with a stored hash, and whether it
+/// matched. The browser build takes about 180 ms for one comparison
+/// (`impresspress-browser`'s `crypto`), too much for each load of the
+/// workspace. A changed password has another hash, so its answer is not this
+/// one.
+#[derive(Default)]
+pub(super) struct LoginCheck(std::sync::Mutex<Option<(String, String, bool)>>);
+
+impl LoginCheck {
+    async fn matches(
+        &self,
+        password: &str,
+        hash: &str,
+        compare: impl std::future::Future<Output = Result<PasswordCheck, WaferError>>,
+    ) -> Result<bool, WaferError> {
+        if let Some((known_password, known_hash, matched)) = &*self.0.lock().expect("login check") {
+            if known_password == password && known_hash == hash {
+                return Ok(*matched);
+            }
+        }
+        let matched = matches!(compare.await?, PasswordCheck::Matches);
+        *self.0.lock().expect("login check") = Some((password.into(), hash.into(), matched));
+        Ok(matched)
+    }
+}
+
 /// The [`bootstrap_credentials`], if they open an active account. The entry
 /// page does not ask: it tries them, and the login answers.
 pub(super) async fn working_credentials(
     ctx: &dyn Context,
+    login_check: &LoginCheck,
 ) -> Result<Option<(String, String)>, WaferError> {
     let Some((email, password)) = bootstrap_credentials(ctx).await? else {
         return Ok(None);
@@ -112,8 +138,10 @@ pub(super) async fn working_credentials(
     let Some(stored) = local_credentials::find_by_user_id(ctx, &account.id).await? else {
         return Ok(None);
     };
-    let check = check_password(ctx, &account.id, &password, &stored.password_hash).await?;
-    Ok(matches!(check, PasswordCheck::Matches).then_some((email, password)))
+    let hash = &stored.password_hash;
+    let compare = check_password(ctx, &account.id, &password, hash);
+    let matches = login_check.matches(&password, hash, compare).await?;
+    Ok(matches.then_some((email, password)))
 }
 
 /// Serve the entry page.
@@ -286,5 +314,32 @@ mod tests {
             html.contains(r#"href="/b/auth/login?redirect=/b/dev""#),
             "{html}"
         );
+    }
+
+    /// A comparison is made once for a password and a hash, and again for
+    /// another of either.
+    #[tokio::test]
+    async fn the_same_login_is_compared_once() {
+        let check = LoginCheck::default();
+        let compared = std::sync::atomic::AtomicUsize::new(0);
+        for (password, hash, answer, times) in [
+            ("shipped", "first", true, 1),
+            ("shipped", "first", true, 1),
+            ("shipped", "second", false, 2),
+            ("shipped", "second", false, 2),
+            ("other", "second", true, 3),
+        ] {
+            let compare = async {
+                compared.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(if answer {
+                    PasswordCheck::Matches
+                } else {
+                    PasswordCheck::DoesNotMatch
+                })
+            };
+            let matched = check.matches(password, hash, compare).await.unwrap();
+            assert_eq!(matched, answer);
+            assert_eq!(compared.load(std::sync::atomic::Ordering::SeqCst), times);
+        }
     }
 }

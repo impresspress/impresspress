@@ -1600,11 +1600,8 @@ mod tests {
     /// being the stricter of the two was the claim; the fallback runs the other
     /// way.
     ///
-    /// Reachable without a doctored fixture: an env-seeded
-    /// `BOOTSTRAP_ADMIN_PASSWORD` of eight asterisks, cleared on the Variables
-    /// page (the provisioning exemption permits it, leaving an empty row), then
-    /// typed again on the auth settings form — a form with five vars ahead of
-    /// it.
+    /// Reachable without a doctored fixture: a secret of eight asterisks that
+    /// only the environment has, typed again on its settings form.
     #[tokio::test]
     async fn a_boot_map_value_equal_to_the_mask_is_not_a_half_applied_save() {
         use crate::platform_state::variables::{self, NewVariable};

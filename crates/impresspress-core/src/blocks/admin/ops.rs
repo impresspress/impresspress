@@ -2624,7 +2624,7 @@ mod tests {
 
     /// The sensitive-empty guard must honor the row's stored `sensitive`
     /// flag, not only the `_SECRET`/`_KEY` suffix — Password-typed declared
-    /// vars (e.g. `BOOTSTRAP_ADMIN_PASSWORD`, `*_TOKEN`) are stored with
+    /// vars (e.g. a `*_TOKEN`) are stored with
     /// `sensitive = 1` but carry neither suffix, and clearing one would
     /// break auth just the same.
     #[tokio::test]

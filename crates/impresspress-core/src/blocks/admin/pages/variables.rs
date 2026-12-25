@@ -2915,6 +2915,13 @@ mod tests {
             !key_can_be_seeded_from_env(key),
             "the fixture's key must be one no env batch can carry, or this proves nothing"
         );
+        // Declared, and never stored from the environment either.
+        for secret in crate::config_vars::shared_config_vars()
+            .into_iter()
+            .filter(|var| crate::config_vars::is_first_admin_secret(&var.key))
+        {
+            assert!(!key_can_be_seeded_from_env(&secret.key), "{}", secret.key);
+        }
         let mut ctx = TestContext::with_admin()
             .await
             .running_as(crate::blocks::admin::ADMIN_BLOCK_ID);

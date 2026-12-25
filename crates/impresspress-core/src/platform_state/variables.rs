@@ -1134,9 +1134,9 @@ async fn seed_one_secret(
 /// returns.
 ///
 /// The first administrator's address and password belong together. While there
-/// is no administrator, an environment that has both replaces a stored
-/// address, whatever its mark says, and one that has only a password leaves a
-/// stored password where it is, so the stored pair is used.
+/// is no administrator, an environment that has both replaces the stored ones,
+/// whatever their mark says. One that has only one of the two leaves a stored
+/// pair as it is, and a warning says that the stored pair is used.
 ///
 /// ## A stored address that serves nobody
 ///
@@ -1221,10 +1221,7 @@ pub async fn seed_and_load(
     // admin edit: the ones the page's BULK release would act on, and so the only
     // ones the summary line may point at it for.
     let mut upgrade_pins = 0usize;
-    let names_the_first_admin = has_first_admin_login(env_vars)
-        && !user_roles::admin_exists_via_service(db)
-            .await
-            .map_err(|e| e.to_string())?;
+    let first_admin_login = first_admin_login(db, env_vars).await?;
     for (key, value) in env_vars {
         match check_env_export(key, value) {
             Ok(()) => {}
@@ -1244,6 +1241,9 @@ pub async fn seed_and_load(
         }
         // The caller hands it to the running program instead.
         if crate::config_vars::is_first_admin_secret(key) {
+            continue;
+        }
+        if first_admin_login == FirstAdminLogin::Stored && key == BOOTSTRAP_ADMIN_EMAIL_KEY {
             continue;
         }
         // Deliberately NOT `util::validate_url_value`, the guard
@@ -1284,7 +1284,9 @@ pub async fn seed_and_load(
             }
         };
         let gives_way = existing.as_ref().and_then(|row| {
-            let reason = if names_the_first_admin && key == BOOTSTRAP_ADMIN_EMAIL_KEY {
+            let reason = if first_admin_login == FirstAdminLogin::Exported
+                && key == BOOTSTRAP_ADMIN_EMAIL_KEY
+            {
                 (row.value != *value).then(|| {
                     "the site has no administrator, and the password in the environment belongs \
                      to the address there"
@@ -2008,8 +2010,9 @@ pub async fn repair_sensitive_flags(db: &Arc<dyn DatabaseService>) {
 /// ([`crate::config_vars::is_first_admin_secret`]), which only an earlier
 /// version or a hand stored: every one once the site has an administrator, and
 /// before that the ones `env_vars` replaces: a token with a token, and a
-/// password with a password that has its address beside it. The rest are all such a site has to get its administrator
-/// with, so they stay until a start that finds one.
+/// password with a password that has its address beside it. The rest are all
+/// such a site has to get its administrator with, so they stay until a start
+/// that finds one.
 ///
 /// Every target's start calls it: native and the browser through
 /// [`seed_and_load`], Cloudflare's deploy through
@@ -2051,6 +2054,58 @@ fn has_first_admin_login(env_vars: &[(String, String)]) -> bool {
     [BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY]
         .iter()
         .all(|key| has_usable(env_vars, key))
+}
+
+/// Where a start has the first administrator's address and password from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstAdminLogin {
+    /// The environment, which has both.
+    Exported,
+    /// The variables table, which has both. The environment has one of them,
+    /// and it is not used.
+    Stored,
+    /// There is an administrator, or there are not two complete pairs to keep
+    /// apart: every value is used where it is.
+    Any,
+}
+
+async fn first_admin_login(
+    db: &Arc<dyn DatabaseService>,
+    env_vars: &[(String, String)],
+) -> Result<FirstAdminLogin, String> {
+    let halves = [BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY];
+    let Some(exported) = halves.into_iter().find(|key| has_usable(env_vars, key)) else {
+        return Ok(FirstAdminLogin::Any);
+    };
+    if user_roles::admin_exists_via_service(db)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(FirstAdminLogin::Any);
+    }
+    if has_first_admin_login(env_vars) {
+        return Ok(FirstAdminLogin::Exported);
+    }
+    let mut differs = false;
+    for key in halves {
+        match find_by_key(db, key).await? {
+            Some(row) if !row.value.is_empty() => {
+                differs |= env_vars
+                    .iter()
+                    .any(|(name, value)| name == key && *value != row.value);
+            }
+            _ => return Ok(FirstAdminLogin::Any),
+        }
+    }
+    if differs {
+        tracing::warn!(
+            exported = %exported,
+            "the address and the password for the first administrator belong together, and the \
+             environment has only one of them: the stored pair is used. Set both \
+             {BOOTSTRAP_ADMIN_EMAIL_KEY} and {BOOTSTRAP_ADMIN_PASSWORD_KEY} to use another"
+        );
+    }
+    Ok(FirstAdminLogin::Stored)
 }
 
 async fn remove_first_admin_secret(
@@ -4610,8 +4665,9 @@ mod boot_tests {
 
     /// The first administrator's address and password come from one place: the
     /// environment when it has both, also over an address an admin had saved,
-    /// and otherwise the stored pair. With an administrator the saved address
-    /// is a setting like any other.
+    /// and otherwise the stored pair, which a warning says when the exported
+    /// half is another one. With an administrator the address is a setting
+    /// like any other.
     #[tokio::test]
     async fn the_first_administrators_address_and_password_come_from_one_place() {
         const STORED: (&str, &str) = ("old@example.com", "old-password");
@@ -4625,30 +4681,36 @@ mod boot_tests {
                 ),
             ]
         };
-        for (exported, administrator, address, password) in [
-            (&pair(EXPORTED)[..], false, EXPORTED.0, None),
-            (&pair(EXPORTED)[1..], false, STORED.0, Some(STORED.1)),
-            (&pair(EXPORTED)[..], true, STORED.0, None),
+        let edited = Some(crate::features::USER_EDITED_SENTINEL);
+        let stored = Some(STORED.1);
+        for (exported, administrator, mark, address, password, warns) in [
+            (&pair(EXPORTED)[..], false, edited, EXPORTED.0, None, false),
+            (&pair(EXPORTED)[1..], false, edited, STORED.0, stored, true),
+            (&pair(EXPORTED)[..1], false, None, STORED.0, stored, true),
+            (&pair(STORED)[..1], false, None, STORED.0, stored, false),
+            (&pair(EXPORTED)[..], true, edited, STORED.0, None, false),
+            (&pair(EXPORTED)[..1], true, None, EXPORTED.0, None, false),
         ] {
             let db = migrated_db().await;
             for (key, value) in pair(STORED) {
-                set_with_row(
-                    &db,
-                    &key,
-                    &value,
-                    "",
-                    "",
-                    None,
-                    Some(crate::features::USER_EDITED_SENTINEL),
-                    None,
-                )
-                .await
-                .expect("store");
+                set_with_row(&db, &key, &value, "", "", None, mark, None)
+                    .await
+                    .expect("store");
             }
             if administrator {
                 user_roles::grant_admin_via_service(&db).await;
             }
+            let captured = crate::test_support::CapturedEvents::install();
             let vars = seed_and_load(&db, exported).await.expect("start");
+            let said = captured.events();
+            drop(captured);
+            assert_eq!(
+                said.iter()
+                    .filter(|event| format!("{event:?}").contains("belong together"))
+                    .count(),
+                usize::from(warns),
+                "{exported:?}"
+            );
             let of = |key: &str| vars.get(key).map(String::as_str);
             assert_eq!(of(BOOTSTRAP_ADMIN_EMAIL_KEY), Some(address), "{exported:?}");
             assert_eq!(of(BOOTSTRAP_ADMIN_PASSWORD_KEY), password, "{exported:?}");

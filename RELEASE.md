@@ -31,8 +31,9 @@ kept, as before.
 
 The address and the password come from one place. While the site has no
 administrator, an environment that has both is used, also over an address that
-is stored; one that has only the password leaves a stored pair in use. On
-Cloudflare a stored address goes before the one in the Worker's secrets.
+is stored; one that has only one of the two leaves a stored pair in use, and the
+log says so. On Cloudflare a stored address, and a password that an earlier
+version stored, go before the ones in the Worker's secrets.
 
 A browser workspace prints the login it came with only while that login works.
 

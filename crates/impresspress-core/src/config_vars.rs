@@ -999,10 +999,10 @@ pub fn is_instance_owned_key(key: &str) -> bool {
 /// of them hands it to the running program alone. So a start that was cut off
 /// has it again the next time, and no table, export or backup holds it.
 ///
-/// Whoever writes a variable refuses these keys ([`refuse_first_admin_secret`]
-/// says why): `admin::ops`, `blocks::config`'s `CONFIG_SET`, the environment
-/// loop of `platform_state::variables::seed_and_load`, and a data snapshot's
-/// import. A row that is there all the same, from an earlier version or put in
+/// `admin::ops`, `blocks::config`'s `CONFIG_SET` and a data snapshot's import
+/// refuse to store these keys ([`refuse_first_admin_secret`] says why), and
+/// `platform_state::variables::seed_and_load`, the one reader of the
+/// environment for the table, passes over them. A row that is there all the same, from an earlier version or put in
 /// by hand, is still read while the site has no administrator, and
 /// `platform_state::variables::remove_first_admin_secrets` takes it out.
 ///
