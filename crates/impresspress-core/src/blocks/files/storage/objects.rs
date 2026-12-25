@@ -378,10 +378,18 @@ pub(in crate::blocks::files) async fn handle_upload_object(
             // reservation is stale and a retry can claim the key.
             match repo::objects::mark_complete(ctx, &reservation).await {
                 // The row names this upload's blob now, so the blobs it
-                // superseded are named by nothing.
-                Ok(Completion::Completed) => {
-                    delete_blobs(ctx, bucket, &reservation.superseded_blobs).await;
-                }
+                // superseded are named by nothing, once that row is on disk.
+                // Until then an end of the host brings back the row that
+                // names them, so without it they stay.
+                Ok(Completion::Completed) => match crate::host_database::persist().await {
+                    Ok(()) => delete_blobs(ctx, bucket, &reservation.superseded_blobs).await,
+                    Err(e) => tracing::error!(
+                        error = %e,
+                        bucket,
+                        blobs = ?reservation.superseded_blobs,
+                        "the database could not be stored after an upload; the blobs it replaced are left in storage"
+                    ),
+                },
                 // Another upload holds the key now: this reservation outlived
                 // its TTL and was taken over, or the object was deleted and
                 // the key claimed again. The bytes just stored are under this
@@ -1603,8 +1611,8 @@ mod integration_tests {
     }
 
     /// Seed another user's `Pending` row for `assets/same.txt` that is past
-    /// the reservation TTL — an orphan, not an upload in flight. (Alice's own
-    /// orphans would be swept by her upload before it reserves.)
+    /// the reservation TTL — the orphan of a first upload, not an upload in
+    /// flight. (Alice's own would be swept by her upload before it reserves.)
     async fn seed_orphaned_reservation(ctx: &TestContext) {
         let ttl = repo::objects::PENDING_RESERVATION_TTL_SECONDS;
         let stale = (chrono::Utc::now() - chrono::Duration::seconds(2 * ttl)).to_rfc3339();
@@ -1617,6 +1625,8 @@ mod integration_tests {
                 "status": ObjectStatus::Pending,
                 "uploaded_by": "bob",
                 "uploaded_at": stale,
+                "claim_id": "bobs-claim",
+                "blob_key": repo::objects::claim_blob_key("same.txt", "bobs-claim"),
             })),
         )
         .await
@@ -1647,9 +1657,8 @@ mod integration_tests {
         );
     }
 
-    /// A failed upload over an orphaned reservation does not put the orphan
-    /// back: there was no stored object to restore, and restoring a `Pending`
-    /// snapshot is what can bury a finished upload. The key is left free.
+    /// A failed upload over the orphan of a first upload does not put the
+    /// orphan back: it held no object. The key is left free.
     #[tokio::test]
     async fn a_failed_upload_over_an_orphan_does_not_restore_it() {
         let (ctx, storage) = ctx_with_storage_handle().await;
@@ -3552,6 +3561,159 @@ mod integration_tests {
                 storage.blob_keys("assets")
             );
         }
+    }
+
+    /// However often a replacement breaks off, the file is still the stored
+    /// one, and the upload that completes leaves one blob. The second is put
+    /// back as it was read when its bytes cannot be stored, and may as well
+    /// never settle.
+    #[tokio::test]
+    async fn a_file_is_kept_however_many_replacements_break_off() {
+        for (first_put_fails, second_settles) in [(true, true), (false, true), (true, false)] {
+            let case = format!("first_put_fails: {first_put_fails}, settles: {second_settles}");
+            let (ctx, storage) = ctx_with_storage_handle().await;
+            let (object_id, share_id) =
+                an_abandoned_replacement_of_a_shared_file(&ctx, &storage, first_put_fails).await;
+
+            let no_settling = FailingDbOpContext::new(
+                ctx.clone(),
+                vec![("database.update_where_count", repo::objects::TABLE)],
+            );
+            storage.refuse("put");
+            let second: &dyn Context = if second_settles { &ctx } else { &no_settling };
+            let second = alice_uploads_bytes(second, "report.pdf", b"nor this").await;
+            storage.allow("put");
+            assert_eq!(
+                crate::test_support::output_http_status(second).await,
+                500,
+                "{case}"
+            );
+            assert_eq!(open_the_link(&ctx).await, b"version one", "{case}");
+
+            if !second_settles {
+                repo::objects::backdate_upload(
+                    &ctx,
+                    "assets",
+                    "report.pdf",
+                    "2026-01-01T00:00:00Z",
+                )
+                .await
+                .expect("age the reservation");
+            }
+            let third = alice_uploads_bytes(&ctx, "report.pdf", b"version two").await;
+            assert_eq!(
+                crate::test_support::output_http_status(third).await,
+                200,
+                "{case}"
+            );
+            assert_eq!(open_the_link(&ctx).await, b"version two", "{case}");
+            let row = repo::objects::find_by_bucket_key(&ctx, "assets", "report.pdf")
+                .await
+                .expect("lookup")
+                .expect("the row");
+            assert_eq!(
+                (row.id, row.status),
+                (object_id, ObjectStatus::Complete),
+                "{case}"
+            );
+            repo::shares::find_by_id(&ctx, &share_id)
+                .await
+                .expect("the same share");
+            assert_eq!(
+                storage.blob_keys("assets").len(),
+                1,
+                "{case}: {:?}",
+                storage.blob_keys("assets")
+            );
+        }
+    }
+
+    thread_local! {
+        /// The storage [`the_host_writes_its_database`] looks at.
+        static STORAGE: std::cell::RefCell<Option<std::sync::Arc<MemStorage>>> =
+            const { std::cell::RefCell::new(None) };
+        /// How many blobs `assets` had at each call of it.
+        static BLOBS_AT_WRITE: std::cell::RefCell<Vec<usize>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        /// Whether the disk is full.
+        static DISK_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A host with its database in memory, as the browser is.
+    fn the_host_writes_its_database() -> crate::host_database::Persisting {
+        let blobs = STORAGE.with_borrow(|s| s.as_ref().map(|s| s.blob_keys("assets").len()));
+        BLOBS_AT_WRITE.with_borrow_mut(|seen| seen.extend(blobs));
+        let answer = if DISK_FULL.get() {
+            Err("no space left".to_string())
+        } else {
+            Ok(())
+        };
+        Box::pin(std::future::ready(answer))
+    }
+
+    /// Where the database is in memory, the replaced bytes go once the row
+    /// that names the new ones is stored, and stay when it could not be. The
+    /// new content is served either way.
+    #[tokio::test]
+    async fn replaced_bytes_go_once_the_database_is_stored() {
+        let (ctx, storage) = ctx_with_storage_handle().await;
+        seed_bucket(&ctx, "assets", "alice").await;
+        STORAGE.set(Some(storage.clone()));
+        crate::host_database::kept_in_memory(the_host_writes_its_database);
+
+        for (disk_full, version, blobs_after) in
+            [(false, "one", 1), (false, "two", 1), (true, "three", 2)]
+        {
+            DISK_FULL.set(disk_full);
+            let before = storage.blob_keys("assets").len();
+            BLOBS_AT_WRITE.take();
+            let out = alice_uploads_bytes(&ctx, "a.txt", version.as_bytes()).await;
+            assert_eq!(crate::test_support::output_http_status(out).await, 200);
+            if before > 0 {
+                assert_eq!(BLOBS_AT_WRITE.take(), [2], "both are there: {version}");
+            }
+            assert_eq!(storage.blob_keys("assets").len(), blobs_after, "{version}");
+            let (bytes, _) = stored_object(&ctx, "assets", "a.txt")
+                .await
+                .expect("served");
+            assert_eq!(bytes, version.as_bytes());
+        }
+    }
+
+    /// Where one worker at a time has the database, an upload from before it
+    /// started is over: its key is free at once, and what it left of a new
+    /// file is swept. One that began since then holds its key.
+    #[tokio::test]
+    async fn an_upload_from_before_the_only_worker_started_holds_no_key() {
+        let (ctx, storage) = ctx_with_storage_handle().await;
+        seed_bucket(&ctx, "assets", "alice").await;
+        let unrecorded = FailingDbOpContext::new(
+            ctx.clone(),
+            vec![("database.update_where_count", repo::objects::TABLE)],
+        );
+        let stored = alice_uploads_bytes(&ctx, "a.txt", b"one").await;
+        assert_eq!(crate::test_support::output_http_status(stored).await, 200);
+        for key in ["a.txt", "new.txt"] {
+            let broken = alice_uploads_bytes(&unrecorded, key, b"broken").await;
+            assert_eq!(crate::test_support::output_http_status(broken).await, 500);
+        }
+
+        // Its time is later than theirs by more than the clock's resolution.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        crate::host_database::kept_in_memory(|| Box::pin(std::future::ready(Ok(()))));
+
+        let again = alice_uploads_bytes(&ctx, "a.txt", b"two").await;
+        assert_eq!(crate::test_support::output_http_status(again).await, 200);
+        let blobs = storage.blob_keys("assets");
+        assert_eq!(blobs.len(), 1, "one file, one blob: {blobs:?}");
+
+        // The same worker starting its runtime again changes nothing.
+        let broken = alice_uploads_bytes(&unrecorded, "a.txt", b"broken").await;
+        assert_eq!(crate::test_support::output_http_status(broken).await, 500);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        crate::host_database::kept_in_memory(|| Box::pin(std::future::ready(Ok(()))));
+        let held = alice_uploads_bytes(&ctx, "a.txt", b"three").await;
+        assert_eq!(crate::test_support::output_http_status(held).await, 409);
     }
 
     /// A file is shared as long as it holds an object, which it does while it is

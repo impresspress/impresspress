@@ -81,7 +81,7 @@ pub(super) const STALE_SWEEP_PAGE: u32 = 100;
 
 /// Delete the given user's first uploads that never completed: the
 /// `pending`-status object rows older than
-/// [`repo::objects::PENDING_RESERVATION_TTL_SECONDS`] that hold no object
+/// [`repo::objects::pending_reservation_cutoff`] that hold no object
 /// ([`repo::objects::StoredRow::is_unfinished_first_upload`]), and the blobs
 /// they name. A row is claimed `pending` before the actual storage upload, and
 /// counts against its uploader's caps from then on
@@ -108,7 +108,7 @@ pub(super) const STALE_SWEEP_PAGE: u32 = 100;
 ///
 /// Either kind of row also holds the key until it is stale. `reserve_upload`
 /// cannot tell it from an upload still in flight, so an upload of that key is
-/// refused until the row passes the TTL — for the row's own uploader with
+/// refused until the row is stale — for the row's own uploader with
 /// `ReserveError::HeldByOwnEarlierUpload`, which names when the reservation
 /// began, rather than as someone else's upload.
 ///

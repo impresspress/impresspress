@@ -207,12 +207,13 @@ fn bucket_key_filters(bucket: &str, key: &str) -> Vec<Filter> {
 }
 
 /// How long a [`ObjectStatus::Pending`] row is taken to belong to an upload
-/// still in flight, in seconds. Past it the row is an orphan: an upload whose
+/// still in flight, in seconds — at most, see [`pending_reservation_cutoff`].
+/// Past it the row is an orphan: an upload whose
 /// request died between claiming the key and settling it. The largest
 /// realistic upload finishes well inside an hour.
 ///
 /// Two readers, one policy: [`reserve_upload`] refuses a key whose `Pending`
-/// row is younger than this and takes over one that is older, and
+/// row is not stale yet and takes over one that is, and
 /// `quota::sweep_stale_pending` deletes the uploader's rows past it that
 /// never held an object ([`StoredRow::is_unfinished_first_upload`]).
 pub const PENDING_RESERVATION_TTL_SECONDS: i64 = 3600;
@@ -220,21 +221,34 @@ pub const PENDING_RESERVATION_TTL_SECONDS: i64 = 3600;
 /// The RFC 3339 instant before which a `Pending` row's `uploaded_at` makes it
 /// stale — compared as a string, the way the column is written and the way
 /// [`list_stale_pending`] compares it.
+///
+/// That is [`PENDING_RESERVATION_TTL_SECONDS`] ago, or, where one worker at a
+/// time has the database, the moment this one got it, if that is later: an
+/// upload from before then ended with its worker.
 pub fn pending_reservation_cutoff() -> String {
-    (chrono::Utc::now() - chrono::Duration::seconds(PENDING_RESERVATION_TTL_SECONDS)).to_rfc3339()
+    let ttl = chrono::Duration::seconds(PENDING_RESERVATION_TTL_SECONDS);
+    let expired = chrono::Utc::now() - ttl;
+    crate::host_database::only_since()
+        .map_or(expired, |since| since.max(expired))
+        .to_rfc3339()
 }
 
-/// The stored object a [`Reservation`] took the place of, as its row read
-/// before the reservation overwrote it. [`release_reservation`] writes it back
-/// when the storage upload fails. Always a `Complete` row: a reservation never
-/// takes over an upload still in flight, and a stale `Pending` row describes
-/// an upload that never finished, not an object to restore.
+/// The row of the stored object a [`Reservation`] took the place of, as it
+/// read before the reservation overwrote it. [`release_reservation`] writes it
+/// back when the storage upload fails.
+///
+/// A `Complete` row, or the stale `Pending` one of a replacement that never
+/// finished: that row still names the object, though it describes the upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplacedObject {
     pub size: i64,
     pub content_type: String,
+    pub status: ObjectStatus,
     pub uploaded_by: String,
     pub uploaded_at: String,
+    /// Written back too, so that the row goes on naming the blob the
+    /// unfinished replacement may have stored ([`StoredRow::blobs`]).
+    pub claim_id: Option<String>,
 }
 
 /// A claim on `(bucket, key)` held while a storage upload is in flight, taken
@@ -256,7 +270,8 @@ pub struct Reservation {
     pub claim_id: String,
     /// `Some` when this upload overwrites an object already stored under the
     /// key, carrying what that object's row said. `None` when there was no
-    /// stored object to put back: a new key, or a stale `Pending` row.
+    /// stored object to put back: a new key, or the stale row of a first
+    /// upload.
     pub replaced: Option<ReplacedObject>,
     /// The storage key this reservation stores its bytes under
     /// ([`claim_blob_key`]) — the row's `blob_key` once [`mark_complete`]
@@ -346,16 +361,17 @@ impl From<WaferError> for ReserveError {
 ///   and charges the new size to the new uploader, so a user replacing their
 ///   own object is charged the difference and adds no file.
 ///   [`release_reservation`] puts the old values back if the upload fails.
-/// - **`Pending`, younger than [`PENDING_RESERVATION_TTL_SECONDS`]**: an
+/// - **`Pending`, younger than [`pending_reservation_cutoff`]**: an
 ///   upload of the key is in flight, or was and could not be recorded.
 ///   Refused: the row records one upload in flight, and taking it over
 ///   would leave that upload's completion nothing to settle. [`ReserveError::HeldByOwnEarlierUpload`] when that reservation is
 ///   this uploader's own, [`ReserveError::Held`] otherwise.
-/// - **`Pending`, older**: an orphan. Taken over as a fresh claim, with
-///   nothing to put back — also when the orphan was itself replacing an
-///   object that is still stored, whose values the row does not have. That
-///   object is served until this claim is taken and is lost if this upload
-///   fails too.
+/// - **`Pending`, older**: an orphan. The orphan of a first upload
+///   ([`StoredRow::is_unfinished_first_upload`]) held no object and is taken
+///   over as a fresh claim, with nothing to put back. Any other was replacing
+///   an object that is still stored, and is taken over like a `Complete` row:
+///   the object is served until this upload completes, and
+///   [`release_reservation`] puts the row back as it was read.
 ///
 /// Also [`ReserveError::Held`] when another upload claimed the row between
 /// this one's read and its write (every take-over is conditional on the row
@@ -672,24 +688,28 @@ async fn claim_existing(
     claim: &PendingClaim<'_>,
 ) -> Result<Reservation, ReserveError> {
     let superseded_blobs = existing.blobs();
+    let holds_an_object = !existing.is_unfinished_first_upload();
     let StoredRow { row, claim_id, .. } = existing;
     // Before `row`'s fields move into `replaced`.
     let guards = quota_guards(claim, Some(&row));
-    let replaced = match row.status {
-        ObjectStatus::Complete => Some(ReplacedObject {
-            size: row.size,
-            content_type: row.content_type,
-            uploaded_by: row.uploaded_by,
-            uploaded_at: row.uploaded_at,
-        }),
-        ObjectStatus::Pending if row.uploaded_at < pending_reservation_cutoff() => None,
+    match row.status {
+        ObjectStatus::Complete => {}
+        ObjectStatus::Pending if row.uploaded_at < pending_reservation_cutoff() => {}
         ObjectStatus::Pending if row.uploaded_by == claim.uploaded_by => {
             return Err(ReserveError::HeldByOwnEarlierUpload {
                 since: row.uploaded_at,
             })
         }
         ObjectStatus::Pending => return Err(ReserveError::Held),
-    };
+    }
+    let replaced = holds_an_object.then(|| ReplacedObject {
+        size: row.size,
+        content_type: row.content_type,
+        status: row.status,
+        uploaded_by: row.uploaded_by,
+        uploaded_at: row.uploaded_at,
+        claim_id: claim_id.clone(),
+    });
     let mut data = crate::util::json_map(serde_json::json!({
         "size": claim.size,
         "content_type": claim.content_type,
@@ -701,9 +721,8 @@ async fn claim_existing(
     }));
     // A replaced object stays the row's blob, and is what readers get, until
     // this upload completes: its bytes are still stored, and a failure puts
-    // its row back. An orphan's row cannot be put back, so it stops naming
-    // what it named now: the bytes of an upload that lost the key, or an
-    // object whose replacement never completed.
+    // its row back. The orphan of a first upload has nothing to go on
+    // serving: the row names this upload's blob, as a new one would.
     if replaced.is_none() {
         data.insert("blob_key".to_string(), serde_json::json!(claim.blob_key()));
     }
@@ -789,7 +808,7 @@ async fn insert_reservation(
 
 /// The refusal [`release_reservation`] answers when the row no longer carries
 /// the reservation's `claim_id`: another upload took the key over after the
-/// reservation passed [`PENDING_RESERVATION_TTL_SECONDS`], the uploader's
+/// reservation went stale ([`pending_reservation_cutoff`]), the uploader's
 /// sweep removed it, or the object or its bucket was deleted meanwhile.
 /// Whichever it was, the row is not this reservation's to put back or delete.
 fn claim_lost() -> WaferError {
@@ -801,8 +820,9 @@ fn claim_lost() -> WaferError {
 
 /// Give up a [`Reservation`] whose storage upload failed: delete the row it
 /// claimed, or — when it took over the row of an object that is still stored
-/// (`put` failed, so the old blob is in place) — put that object's values
-/// back, so the blob keeps being described and charged as it was.
+/// (`put` failed, so the old blob is in place) — put that row back as it was
+/// read, so the blob keeps being described and charged as it was. A stale
+/// `Pending` row is as stale again, and the next upload takes it over.
 ///
 /// Only while the row still carries this reservation's `claim_id`; otherwise
 /// [`ErrorCode::Aborted`] and nothing is written, because the row now belongs
@@ -833,9 +853,10 @@ pub async fn release_reservation(
             let data = crate::util::json_map(serde_json::json!({
                 "size": previous.size,
                 "content_type": previous.content_type,
-                "status": ObjectStatus::Complete,
+                "status": previous.status,
                 "uploaded_by": previous.uploaded_by,
                 "uploaded_at": previous.uploaded_at,
+                "claim_id": previous.claim_id,
             }));
             db::update_by_filters_count(ctx, TABLE, mine, data).await?
         }
@@ -865,7 +886,8 @@ pub enum Completion {
 /// [`ObjectStatus::Complete`] after its storage upload succeeded — the only
 /// thing that settles a [`Reservation`] as a stored object — and point it at
 /// the reservation's blob. From then on the reservation's
-/// [`Reservation::superseded_blobs`] are named by no row.
+/// [`Reservation::superseded_blobs`] are named by no row — on disk only once
+/// the database is stored there ([`crate::host_database::persist`]).
 ///
 /// Only while the row still carries this reservation's `claim_id`. When it
 /// does not, nothing is written, and the key's row is read again to say why:

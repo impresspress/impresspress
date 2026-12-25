@@ -435,6 +435,38 @@ mod tests {
         assert_eq!(row_count(&db).await, 1, "that export holds the row");
     }
 
+    /// After `prepare_worker`, a block that asks its host to store the
+    /// database gets this export, and the scope owes nothing more.
+    #[wasm_bindgen_test]
+    async fn a_block_that_asks_for_a_stored_database_gets_this_export() {
+        crate::boot::prepare_worker();
+        assert!(impresspress_core::host_database::only_since().is_some());
+        let db = fresh().await;
+        let before = opfs_writes();
+        let ((), flush) = run(async {
+            mutate(&db, "row").await;
+            impresspress_core::host_database::persist()
+                .await
+                .expect("stored");
+            assert_eq!(opfs_writes() - before, 1, "written when asked");
+        })
+        .await;
+        flush.expect("the scope's flush");
+        assert_eq!(opfs_writes() - before, 1, "nor at the scope's end");
+        crate::db_init().await.expect("reopen from OPFS");
+        assert_eq!(row_count(&db).await, 1, "that export holds the row");
+
+        let ((), flush) = run(async {
+            mutate(&db, "second").await;
+            fail_next_opfs_write();
+            impresspress_core::host_database::persist()
+                .await
+                .expect_err("a write that failed is said to have failed");
+        })
+        .await;
+        flush.expect("the scope tries again");
+    }
+
     /// What a scope changes after [`persist_now`] is exported at its end, as
     /// it always is.
     #[wasm_bindgen_test]

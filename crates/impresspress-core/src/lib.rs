@@ -67,6 +67,7 @@ pub mod deferred;
 pub mod endpoint_match;
 pub mod features;
 pub mod flows;
+pub mod host_database;
 #[cfg(test)]
 mod htmx_guard;
 pub mod http;
