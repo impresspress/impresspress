@@ -49,6 +49,10 @@ fn program(dir: &Path, name: &str) -> PathBuf {
 /// * `fails`, when it is there: every command whose line contains its text
 ///   fails.
 ///
+/// The account in the config each invocation is given (`none` without a
+/// config), then its first three arguments and the fifth, go to
+/// `dir/accounts`.
+///
 /// The R2 objects it is given are files under `dir/r2`, read back by
 /// `r2 object get`. `auth token` fails, as when nobody is logged in.
 pub fn fake_wrangler(dir: &Path, status: &str) -> PathBuf {
@@ -79,19 +83,26 @@ pub fn stand_ins() -> tempfile::TempDir {
     programs
 }
 
-/// Run the CLI's binary in a project that has been built and has these wrangler
-/// overrides, with `exports` in its environment. Returns whether it succeeded,
-/// what it said (on stdout, then on stderr), and the commands it ran: the only
-/// programs it finds are the [`stand_ins`] in `programs`.
+/// [`run_in`] a new [`project`] with these wrangler overrides.
 pub fn run_cli(
     programs: &Path,
     overrides: &str,
     arguments: &[&str],
     exports: &[(&str, &str)],
 ) -> (bool, String, Vec<String>) {
+    run_in(project(overrides).path(), programs, arguments, exports)
+}
+
+/// The one page of a [`project`]'s site.
+pub const PAGE: &str = "<title>The site</title>";
+
+/// A project that has been built, has a site of one [`PAGE`], and has these
+/// wrangler overrides.
+pub fn project(overrides: &str) -> tempfile::TempDir {
     let project = tempfile::tempdir().unwrap();
     let built = project.path().join("target/impresspress-cloudflare");
     fs::create_dir_all(&built).unwrap();
+    fs::create_dir(project.path().join("public")).unwrap();
     for (file, text) in [
         (
             project.path().join("Cargo.toml"),
@@ -116,14 +127,30 @@ bucket_name = "site-assets"
 "#,
         ),
         (project.path().join("wrangler.overrides.toml"), overrides),
-        (built.join("wrangler.toml"), "name = \"site\"\n"),
+        (project.path().join("public/index.html"), PAGE),
+        (
+            built.join("wrangler.toml"),
+            "name = \"site\"\naccount_id = \"acct\"\n",
+        ),
     ] {
         fs::write(file, text).unwrap();
     }
+    project
+}
 
+/// Run the CLI's binary in the folder `project`, with `exports` in its
+/// environment. Returns whether it succeeded, what it said (on stdout, then on
+/// stderr), and the commands it ran: the only programs it finds are the
+/// [`stand_ins`] in `programs`.
+pub fn run_in(
+    project: &Path,
+    programs: &Path,
+    arguments: &[&str],
+    exports: &[(&str, &str)],
+) -> (bool, String, Vec<String>) {
     let ran = Command::new(env!("CARGO_BIN_EXE_impresspress"))
         .args(arguments)
-        .current_dir(project.path())
+        .current_dir(project)
         .env_clear()
         .env("PATH", programs)
         .envs(exports.iter().copied())

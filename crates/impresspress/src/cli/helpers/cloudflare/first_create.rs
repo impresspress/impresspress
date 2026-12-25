@@ -89,12 +89,14 @@ pub trait WorkerCommands {
     fn secret_names(&self, config: &Path) -> Result<Vec<String>>;
 }
 
-/// [`WorkerCommands`] through the `wrangler` CLI.
+/// The `wrangler` CLI. Every command this program gives it starts as
+/// [`Wrangler::command`].
 pub struct Wrangler {
     program: OsString,
 }
 
 impl Default for Wrangler {
+    /// The `wrangler` on the `PATH`.
     fn default() -> Self {
         Self::at("wrangler")
     }
@@ -108,11 +110,19 @@ impl Wrangler {
             program: program.into(),
         }
     }
+
+    /// A wrangler command. One that works in an account has to be given a
+    /// generated config with `--config`: wrangler takes the account that
+    /// names over any other, and without it the one of a config it finds.
+    pub fn command(&self) -> Command {
+        Command::new(&self.program)
+    }
 }
 
 impl WorkerCommands for Wrangler {
     fn worker_exists(&self, config: &Path) -> Result<bool> {
-        let output = Command::new(&self.program)
+        let output = self
+            .command()
             .args(["deployments", "status", "--json", "--config"])
             .arg(config)
             .output()
@@ -138,7 +148,8 @@ impl WorkerCommands for Wrangler {
     }
 
     fn deploy(&self, config: &Path) -> Result<()> {
-        let status = Command::new(&self.program)
+        let status = self
+            .command()
             .args(["deploy", "--config"])
             .arg(config)
             .status()
@@ -154,7 +165,8 @@ impl WorkerCommands for Wrangler {
     }
 
     fn deployment_status(&self, config: &Path) -> Result<String> {
-        let output = Command::new(&self.program)
+        let output = self
+            .command()
             .args(["deployments", "status", "--json", "--config"])
             .arg(config)
             .output()
@@ -176,7 +188,8 @@ impl WorkerCommands for Wrangler {
     }
 
     fn version_view(&self, config: &Path, version_id: &str) -> Result<String> {
-        let output = Command::new(&self.program)
+        let output = self
+            .command()
             .args(["versions", "view", version_id, "--json", "--config"])
             .arg(config)
             .output()
@@ -200,7 +213,8 @@ impl WorkerCommands for Wrangler {
     /// The value goes to wrangler on stdin, never as an argument, which would
     /// put it in the process table.
     fn secret_put(&self, config: &Path, name: &str, value: &str) -> Result<()> {
-        let mut child = Command::new(&self.program)
+        let mut child = self
+            .command()
             .args(["secret", "put", name, "--config"])
             .arg(config)
             .stdin(Stdio::piped())
@@ -223,7 +237,8 @@ impl WorkerCommands for Wrangler {
     }
 
     fn secret_names(&self, config: &Path) -> Result<Vec<String>> {
-        let output = Command::new(&self.program)
+        let output = self
+            .command()
             .args(["secret", "list", "--format", "json", "--config"])
             .arg(config)
             .output()
