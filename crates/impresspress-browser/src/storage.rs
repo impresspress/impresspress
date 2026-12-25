@@ -447,8 +447,9 @@ impl StorageService for BrowserStorageService {
     /// reason for this target to be the buffered one.
     ///
     /// `ObjectInfo.size` and the streamed bytes come from the SAME `File`
-    /// snapshot (`storageGetStream` takes it once), so a concurrent writer
-    /// cannot make the advertised length disagree with the bytes that arrive.
+    /// (`storageGetStream` takes it once). A write of the object does not wait
+    /// for a body that is still being read; `storageGetStream` says what the
+    /// browsers make of that body.
     ///
     /// A read failure surfaces as an `Error` terminal after whatever already
     /// streamed; a dropped consumer releases the OPFS reader.
@@ -515,11 +516,11 @@ impl StorageService for BrowserStorageService {
     /// avoid, and worse here than on a server because the buffer shares one
     /// linear memory with the runtime.
     ///
-    /// The OPFS writable holds an exclusive lock on the file, so every path
-    /// out of a started write ends in a `finish` or an abort. A body that
-    /// fails part-way (an `Err` item) is one of those paths: it is aborted and
-    /// answered [`StorageError::Body`], never finished as the prefix that
-    /// arrived.
+    /// In Chromium and Firefox the file cannot be removed while the OPFS
+    /// writable is open, so every path out of a started write ends in a
+    /// `finish` or an abort. A body that fails part-way (an `Err` item) is one
+    /// of those paths: it is aborted and answered [`StorageError::Body`], never
+    /// finished as the prefix that arrived.
     ///
     /// What an interrupted upload leaves behind, precisely — OPFS has no
     /// multi-file transaction, so this is a statement about two files, not one:
@@ -531,7 +532,9 @@ impl StorageService for BrowserStorageService {
     ///   gettable.
     /// - An OVERWRITE that is aborted leaves the previous object and its
     ///   sidecar untouched: `createWritable()` writes to a swap file, so the
-    ///   original bytes are only replaced by a successful `close()`.
+    ///   original bytes are only replaced by a successful `close()`. The upload
+    ///   of a new key is an overwrite, too, once another write has stored an
+    ///   object there.
     /// - If `close()` succeeds and the sidecar write then fails, the new body
     ///   IS committed while this call returns an error. For a new key the body
     ///   is removed again; for an overwrite the new bytes stay under the
