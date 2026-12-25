@@ -8,7 +8,10 @@
 //! the Worker `Response` (buffered, or `ReadableStream`-backed).
 
 use futures::StreamExt;
-use impresspress_core::streaming::{self, CappedCollect};
+use impresspress_core::{
+    site_address,
+    streaming::{self, CappedCollect},
+};
 use wafer_block::http_codec::{self, HttpResponseParts, OpenedResponse, StreamedHttpResponse};
 use wafer_run::{InputStream, Message, OutputStream};
 use worker::{FixedLengthStream, Headers, Request, Response, ResponseBuilder, Result};
@@ -76,6 +79,8 @@ pub async fn worker_request_to_message(req: &Request) -> Result<(Message, InputS
 
     let mut msg =
         http_codec::build_http_message(&method, &path, &query, &remote_addr, req.headers());
+
+    msg.set_meta(site_address::META_REQ_SCHEME, url.scheme());
 
     if too_large {
         msg.set_meta(
@@ -354,6 +359,19 @@ mod request_tests {
 
         assert!(!body_too_large(&msg));
         assert_eq!(drain(input).await.len(), MAX_REQUEST_BODY_BYTES);
+    }
+
+    /// The scheme is the one of the URL the Worker was called with.
+    #[wasm_bindgen_test]
+    async fn the_message_has_the_scheme_of_the_url() {
+        for scheme in ["https", "http"] {
+            let req = post_with_body(&format!("{scheme}://example.test/openapi.json"), 0);
+            let (msg, _) = convert(&req).await;
+            assert_eq!(
+                msg.get_meta(impresspress_core::site_address::META_REQ_SCHEME),
+                scheme
+            );
+        }
     }
 
     /// **Fails on the pre-fix tree**: this adapter rewrote the path, stripping

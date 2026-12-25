@@ -2672,6 +2672,7 @@ dependencies = [
  "anyhow",
  "dotenvy",
  "impresspress-core",
+ "ipnet",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",

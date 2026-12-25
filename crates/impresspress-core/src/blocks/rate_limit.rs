@@ -337,6 +337,9 @@ pub enum CountOutcome {
 /// the table once itself.
 #[derive(Default)]
 pub struct SharedCounters {
+    /// The map hashes a key between `take` and `set`, which the rule in
+    /// `isolate_cell.rs` rules out: a hard stop there only empties this memory, and the
+    /// table is asked again.
     refused: IsolateCell<HashMap<String, Refused>>,
     /// When this isolate last asked for old counters to be removed.
     clean_up_asked: Cell<Option<i64>>,
@@ -344,8 +347,8 @@ pub struct SharedCounters {
 
 /// A counter that the table found over its limit.
 struct Refused {
-    /// The limit it was judged by. Once the setting is another one, the table
-    /// is asked again.
+    /// The limit it was judged by. Once the setting is another one, this is
+    /// forgotten and the table is asked again.
     limit: RateLimit,
     window_ends: i64,
 }
@@ -388,15 +391,17 @@ impl SharedCounters {
     /// The seconds until `key` may try again, if it is known to be over
     /// `limit` at `now`.
     fn refused_for(&self, key: &str, limit: RateLimit, now: i64) -> Option<u64> {
-        let refused = self.refused.take()?;
-        let window_ends = refused
+        let mut refused = self.refused.take()?;
+        let known = refused
             .get(key)
-            .filter(|known| known.limit == limit)
-            .map(|known| known.window_ends);
+            .map(|known| (known.limit, known.window_ends));
+        if known.is_some_and(|(judged_by, _)| judged_by != limit) {
+            refused.remove(key);
+        }
         self.refused.set(refused);
-        window_ends
-            .filter(|ends| *ends > now)
-            .map(|ends| (ends - now) as u64)
+        known
+            .filter(|(judged_by, ends)| *judged_by == limit && *ends > now)
+            .map(|(_, ends)| (ends - now) as u64)
     }
 
     /// Remember that `key` is over `limit` until `window_ends`.
@@ -652,6 +657,10 @@ mod tests {
 
     /// The blocks that count against a limit: each one whose production code
     /// names the limiter or the counter table's increment.
+    ///
+    /// The sources hold every block and `all_block_infos` the compiled ones, so
+    /// this needs the default features. The checks that build fewer run other
+    /// tests.
     fn blocks_that_count() -> BTreeSet<String> {
         // Where the two are defined.
         const DEFINITIONS: [&str; 2] = ["blocks/rate_limit.rs", "blocks/auth/repo/rate_limits.rs"];
@@ -1209,6 +1218,33 @@ mod tests {
             ask("client", "test", raised).await,
             CountOutcome::Allowed(2)
         );
+        set_mode(DeferMode::Spawn);
+    }
+
+    /// A limit that was changed and changed back is a new one: the table is
+    /// asked, and not what was remembered before.
+    #[tokio::test]
+    async fn a_changed_limit_ends_what_was_remembered() {
+        let ctx = CountingDbContext::new(counting_ctx().await);
+        let counters = SharedCounters::default();
+        let raised = RateLimit {
+            max_requests: 5,
+            ..ONE_A_MINUTE
+        };
+        for (limit, outcome, statements) in [
+            (ONE_A_MINUTE, CountOutcome::Allowed(0), 1),
+            (ONE_A_MINUTE, CountOutcome::Limited(60), 1),
+            (ONE_A_MINUTE, CountOutcome::Limited(60), 0),
+            (raised, CountOutcome::Allowed(2), 1),
+            (ONE_A_MINUTE, CountOutcome::Limited(60), 1),
+        ] {
+            let before = ctx.calls();
+            assert_eq!(
+                counters.count(&ctx, "client", "test", limit, BEGIN).await,
+                outcome
+            );
+            assert_eq!(ctx.calls() - before, statements, "{limit:?}");
+        }
         set_mode(DeferMode::Spawn);
     }
 

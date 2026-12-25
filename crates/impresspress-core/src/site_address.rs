@@ -109,6 +109,11 @@ impl SiteOrigin {
         &self.text
     }
 
+    /// `host[:port]`.
+    fn host(&self) -> &str {
+        self.text.split_once("://").map_or("", |(_, host)| host)
+    }
+
     pub fn is_https(&self) -> bool {
         self.text.starts_with("https://")
     }
@@ -259,6 +264,14 @@ pub async fn configured(ctx: &dyn Context) -> Result<SiteAddress, WaferError> {
     Ok(SiteAddress::of(&setting(ctx).await?))
 }
 
+/// `host[:port]` of the site's address, when that is one for everybody.
+pub async fn host_for_everybody(ctx: &dyn Context) -> Result<Option<String>, WaferError> {
+    let address = configured(ctx).await?;
+    Ok(address
+        .for_everybody()
+        .map(|origin| origin.host().to_string()))
+}
+
 async fn setting(ctx: &dyn Context) -> Result<String, WaferError> {
     config_client::get_default(ctx, FRONTEND_URL_KEY, "").await
 }
@@ -299,6 +312,62 @@ fn are_secure(address: &SiteAddress, msg: &Message) -> bool {
 /// that it is another site's, so it has no say here.
 pub async fn is_on_https(ctx: &dyn Context, msg: &Message) -> Result<bool, WaferError> {
     Ok(is_https(&configured(ctx).await?, loopback_host(msg)))
+}
+
+/// The meta key an adapter sets to the scheme of the URL it was called with,
+/// `https` or `http`. A Worker and the browser runtime have that URL. The
+/// native server does not: its listener speaks http, and a proxy in front of
+/// it may speak https. No header becomes this key, so no client can send it.
+pub const META_REQ_SCHEME: &str = "req.scheme";
+
+/// Where a document that describes this site says that the site is.
+pub struct DescribedAt {
+    /// `scheme://host[:port]`, or `None` when nothing says which scheme is in
+    /// use. An address relative to the document's own is right then.
+    pub known: Option<String>,
+    /// The same for an address that may not be relative: where the scheme is
+    /// not known, the one the native listener speaks.
+    pub absolute: String,
+}
+
+/// Where the site is, for a document that `msg` asks for: at its address when
+/// that is one for everybody, and otherwise at the request's `Host`.
+///
+/// The scheme beside `Host` is the one of the URL that the adapter was called
+/// with, else what a proxy says in `X-Forwarded-Proto`, else http for a
+/// loopback `Host`. Whoever sends that header himself changes only the answer
+/// that he gets, so that answer must not be cached for others.
+pub async fn described_at(ctx: &dyn Context, msg: &Message) -> Result<DescribedAt, WaferError> {
+    let address = configured(ctx).await?;
+    let known = match address.for_everybody() {
+        Some(origin) => Some(origin.as_str().to_string()),
+        None => scheme_in_use(msg)
+            .and_then(|scheme| origin_at_host(scheme, msg))
+            .or_else(|| loopback_host(msg).map(|origin| origin.text)),
+    };
+    let absolute = known
+        .clone()
+        .or_else(|| origin_at_host("http", msg))
+        .unwrap_or_default();
+    Ok(DescribedAt { known, absolute })
+}
+
+/// The scheme the request came with, as far as somebody says so.
+fn scheme_in_use(msg: &Message) -> Option<&'static str> {
+    let said = match msg.get_meta(META_REQ_SCHEME) {
+        "" => msg.header("x-forwarded-proto"),
+        scheme => scheme,
+    };
+    // Each proxy adds its own to the list: the first is the visitor's.
+    let first = said.split(',').next().unwrap_or_default().trim();
+    ["https", "http"]
+        .into_iter()
+        .find(|scheme| first.eq_ignore_ascii_case(scheme))
+}
+
+fn origin_at_host(scheme: &str, msg: &Message) -> Option<String> {
+    let url = url::Url::parse(&format!("{scheme}://{}", msg.header("host"))).ok()?;
+    url.host().is_some().then(|| origin_of(&url))
 }
 
 /// What `address` says for everybody, and otherwise https for every visitor
