@@ -1,6 +1,7 @@
 //! Resolve the `[cloudflare]` section from impresspress.toml + env vars.
 //!
-//! Resolution rule for env-overlayable fields: **env > toml > error**.
+//! Resolution rule for env-overlayable fields: **env > toml > error**, where
+//! an empty value is one that is not set.
 //! That makes clone-and-deploy work: a fresh checkout has no deployer
 //! identifiers committed, and the process environment supplies them at
 //! deploy time. The CLI reads no `.env` for this; a caller that keeps them in
@@ -25,6 +26,7 @@ const DEFAULT_HEAD_SAMPLING_RATE: f64 = 1.0;
 
 /// Environment variables that override the matching `impresspress.toml`
 /// `[cloudflare]` field.
+pub const ACCOUNT_ID_VAR: &str = "CLOUDFLARE_ACCOUNT_ID";
 const WORKER_NAME_VAR: &str = "IMPRESSPRESS_CLOUDFLARE_WORKER_NAME";
 const COMPATIBILITY_DATE_VAR: &str = "IMPRESSPRESS_CLOUDFLARE_COMPATIBILITY_DATE";
 const D1_DATABASE_NAME_VAR: &str = "IMPRESSPRESS_CLOUDFLARE_D1_DATABASE_NAME";
@@ -157,11 +159,12 @@ impl RawCloudflareConfig {
     /// Apply env-var overlay and validate every required field is present.
     /// `env` is a getter so callers (and tests) can inject any source.
     pub fn resolve<F: Fn(&str) -> Option<String>>(self, env: F) -> Result<CloudflareConfig> {
+        let env = |name: &str| env(name).filter(|value| !value.trim().is_empty());
         let account_id = pick(
-            env("CLOUDFLARE_ACCOUNT_ID"),
+            env(ACCOUNT_ID_VAR),
             self.account_id,
             "account_id",
-            "CLOUDFLARE_ACCOUNT_ID",
+            ACCOUNT_ID_VAR,
         )?;
         let worker_name = pick(
             env(WORKER_NAME_VAR),
@@ -424,6 +427,7 @@ fn pick(
     toml_key: &str,
     env_var: &str,
 ) -> Result<String> {
+    let toml_val = toml_val.filter(|value| !value.trim().is_empty());
     env_val.or(toml_val).ok_or_else(|| {
         anyhow!(
             "missing required cloudflare config: set [cloudflare.{toml_key}] in impresspress.toml \
@@ -442,4 +446,22 @@ fn pick(
 pub fn load(repo_root: &Path) -> Result<CloudflareConfig> {
     let raw = parse(repo_root)?;
     raw.resolve(|name| std::env::var(name).ok())
+}
+
+/// Refuse `exported`, the value of [`ACCOUNT_ID_VAR`], when it is another
+/// account than `built_for`, the one that the generated config `config` names.
+pub fn refuse_account_not_built_for(
+    exported: Option<&str>,
+    built_for: &str,
+    config: &Path,
+) -> Result<()> {
+    match exported {
+        Some(account) if !account.trim().is_empty() && account != built_for => bail!(
+            "{ACCOUNT_ID_VAR} is {account}, but {} was built for the account {built_for}. Run \
+             `impresspress build --target cloudflare` again, or take {ACCOUNT_ID_VAR} out of the \
+             environment.",
+            config.display()
+        ),
+        _ => Ok(()),
+    }
 }
