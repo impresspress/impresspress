@@ -34,8 +34,9 @@ every other page stays as it is.
   may take it out again, and then only the form's page allows it.
 - An application that serves these pages through a flow of its own needs one more
   step in it, right after `wafer-run/security-headers`:
-  `{ "id": "page-policy", "block": "impresspress/page-policy" }`. The native
-  server says so in its log when it starts.
+  `{ "id": "page-policy", "block": "impresspress/page-policy" }`. Open the form
+  once after the upgrade and look at the log: it says so when the step is
+  missing.
 
 ### Messages, permissions: the JSON that was sent is the JSON that is read
 

@@ -93,15 +93,5 @@ async fn the_consumers_hooks_and_listener_flow_serve_requests() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, ANSWER);
 
-    let left_out: Vec<String> = logged
-        .events()
-        .iter()
-        .filter_map(|event| event.fields.get("message"))
-        .filter(|message| message.contains(impresspress_core::blocks::page_policy::BLOCK_NAME))
-        .cloned()
-        .collect();
-    assert_eq!(left_out.len(), 1, "{left_out:?}");
-    assert!(left_out[0].contains("/b/tickets/submit"), "{left_out:?}");
-
     wafer.shutdown().await;
 }

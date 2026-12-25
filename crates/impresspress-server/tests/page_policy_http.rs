@@ -6,9 +6,11 @@ use std::{collections::HashMap, path::Path, sync::Arc};
 use impresspress_core::{
     blocks::{
         auth::config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
+        page_policy,
         tickets::config as tickets,
     },
     config_vars::CSP_DIRECTIVES_KEY,
+    flows::site_main,
     test_support::CapturedEvents,
 };
 use impresspress_native::InfraConfig;
@@ -33,6 +35,22 @@ struct Site {
 impl Site {
     /// A new site with the tickets block on.
     async fn start(folder: &Path, settings: &[(&str, &str)]) -> Self {
+        Self::start_on(
+            folder,
+            settings,
+            IMPRESSPRESS_LISTENER_FLOW,
+            AppHooks::none(),
+        )
+        .await
+    }
+
+    /// The same behind the flow `flow`.
+    async fn start_on(
+        folder: &Path,
+        settings: &[(&str, &str)],
+        flow: &str,
+        hooks: AppHooks,
+    ) -> Self {
         let storage_root = folder.join("storage");
         std::fs::create_dir_all(&storage_root).expect("create storage root");
         let infra = InfraConfig {
@@ -58,16 +76,9 @@ impl Site {
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
         let logged = CapturedEvents::install();
-        let wafer = start_native(
-            &infra,
-            database,
-            &app_env,
-            Default::default(),
-            IMPRESSPRESS_LISTENER_FLOW,
-            AppHooks::none(),
-        )
-        .await
-        .expect("the server starts");
+        let wafer = start_native(&infra, database, &app_env, Default::default(), flow, hooks)
+            .await
+            .expect("the server starts");
         let mut site = Self {
             wafer,
             address: format!(
@@ -89,13 +100,27 @@ impl Site {
             .as_str()
             .expect("an access token")
             .to_string();
-        site.send(
+        site.toggle_tickets().await;
+        site
+    }
+
+    async fn toggle_tickets(&self) {
+        self.send(
             Method::POST,
             "/b/admin/blocks/impresspress--tickets/toggle",
             Value::Null,
         )
         .await;
-        site
+    }
+
+    /// How often the log said that the form's challenge does not load.
+    fn said_blocked(&self) -> usize {
+        self.logged
+            .events()
+            .iter()
+            .filter_map(|event| event.fields.get("message"))
+            .filter(|message| message.contains("nobody can send the form"))
+            .count()
     }
 
     /// Send `body` as the admin; the answer, `Null` when it is not JSON.
@@ -224,13 +249,16 @@ async fn the_ticket_form_alone_may_load_its_challenge() {
         assert!(!page.contains("cf-turnstile"), "{method} {path}: {page}");
     }
 
-    let complained = site.logged.events().iter().any(|event| {
-        event
-            .fields
-            .get("message")
-            .is_some_and(|message| message.contains("has no step"))
-    });
-    assert!(!complained, "the flow has the step");
+    assert_eq!(site.said_blocked(), 0, "the flow has the step");
+
+    // A block that is off has no pages.
+    site.toggle_tickets().await;
+    let (policy, page) = site.policy(Method::GET, FORM).await;
+    assert!(!page.contains("cf-turnstile"), "{page}");
+    assert!(
+        policy.split(", ").any(|enforced| enforced == everywhere),
+        "{policy}"
+    );
     site.wafer.shutdown().await;
 }
 
@@ -284,5 +312,38 @@ async fn a_site_that_allows_the_challenge_everywhere_names_it_once() {
     let (policy, page) = site.policy(Method::GET, FORM).await;
     assert!(page.contains("cf-turnstile"), "{page}");
     assert_eq!(policy, everywhere);
+    site.wafer.shutdown().await;
+}
+
+/// A consumer's flow from before the step is told so by the first form that is
+/// served without its challenge, and by no other page.
+#[tokio::test]
+async fn a_flow_without_the_step_is_named_once() {
+    const FLOW: &str = "own-flow";
+    let hooks = AppHooks {
+        register_blocks: Box::new(Ok),
+        register_post_build: Box::new(|wafer, _storage| {
+            let mut flow: Value = serde_json::from_str(site_main::JSON)?;
+            flow["id"] = FLOW.into();
+            flow["steps"]
+                .as_array_mut()
+                .expect("steps")
+                .retain(|step| step["block"] != page_policy::BLOCK_NAME);
+            wafer.add_flow_json(&flow.to_string())?;
+            Ok(())
+        }),
+    };
+    let folder = tempfile::tempdir().expect("tempdir");
+    let site = Site::start_on(folder.path(), &[], FLOW, hooks).await;
+    site.policy(Method::GET, FORM).await;
+    assert_eq!(site.said_blocked(), 0, "there is no form yet");
+
+    site.open_the_form().await;
+    for _ in 0..2 {
+        let (policy, page) = site.policy(Method::GET, FORM).await;
+        assert!(page.contains("cf-turnstile"), "{page}");
+        assert!(!policy.contains(CHALLENGE), "{policy}");
+    }
+    assert_eq!(site.said_blocked(), 1);
     site.wafer.shutdown().await;
 }

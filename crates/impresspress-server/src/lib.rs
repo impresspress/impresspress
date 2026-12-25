@@ -19,7 +19,6 @@ use std::{collections::HashMap, error::Error, path::Path, sync::Arc};
 
 use anyhow::{anyhow, Context};
 use impresspress_core::{
-    blocks::{all_page_policies, page_policy},
     builder::{self, ImpresspressBuilder},
     crypto::JwtSecret,
 };
@@ -255,8 +254,6 @@ async fn build_and_boot(
     // 8. Native-only: register http-listener on the consumer's flow.
     register_http_listener(&mut wafer, &infra.listen, listener_flow, &infra.listener);
 
-    name_pages_without_their_policy(&wafer, listener_flow);
-
     // 9. Register observability hooks
     register_observability_hooks(&mut wafer);
 
@@ -280,30 +277,6 @@ async fn build_and_boot(
     //     `bind_all`).
     boot_native(&mut wafer).await?;
     Ok(wafer)
-}
-
-/// Log which pages the consumer's flow serves without what their blocks
-/// declared for their content policy, because it has no step that adds it.
-fn name_pages_without_their_policy(wafer: &Wafer, listener_flow: &str) {
-    let Some(flow) = wafer
-        .flow_defs()
-        .into_iter()
-        .find(|flow| flow.id == listener_flow)
-    else {
-        return;
-    };
-    let pages = page_policy::pages_left_out(
-        &all_page_policies(),
-        flow.steps.iter().map(|step| step.block.as_str()),
-    );
-    if !pages.is_empty() {
-        tracing::warn!(
-            "the flow {listener_flow} has no step `{}`, so a browser does not load what these \
-             pages need from other sites: {}. Add the step after `wafer-run/security-headers`",
-            page_policy::BLOCK_NAME,
-            pages.join(", ")
-        );
-    }
 }
 
 /// Build the native runtime over an already-constructed platform database

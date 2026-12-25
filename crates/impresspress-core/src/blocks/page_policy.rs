@@ -49,30 +49,71 @@ pub fn without_page_policy(msg: &Message, answer: ResponseBuilder) -> ResponseBu
 /// - script files are governed by `script-src-elem` alone when `site` has it,
 ///   so it gets the sources of `script-src` too. It is not added: its
 ///   presence would end what `script-src` allows script files.
-/// - a directive `site` lacks starts with the sources of the one that governed
+/// - a directive `site` lacks starts with the sources of the one that governs
 ///   in its place, which a browser no longer reads for it.
 fn with_directives(site: &str, directives: &str) -> String {
-    let in_site = |name: &str| {
-        parse(site)
-            .find(|(present, _)| *present == name)
-            .map(|(_, sources)| sources)
-    };
     let mut added = Vec::new();
     for (name, sources) in parse(directives) {
-        let stand_ins: &[&str] = match name {
-            "frame-src" => &["child-src", "default-src"],
-            _ => &["default-src"],
-        };
-        let before = match in_site(name) {
-            Some(_) => "",
-            None => stand_ins.iter().copied().find_map(in_site).unwrap_or(""),
-        };
+        let before = governing(site, name).unwrap_or("");
         added.push(format!("{name} {before} {sources}"));
-        if name == "script-src" && in_site("script-src-elem").is_some() {
+        if name == "script-src" && sources_of(site, "script-src-elem").is_some() {
             added.push(format!("script-src-elem {sources}"));
         }
     }
     wafer_block_security_headers::merge_csp(site, &added.join("; ")).policy
+}
+
+/// Whether the policy an answer to `msg` is served under allows everything in
+/// `directives`. Every policy in the header has to; without one a browser
+/// refuses nothing.
+pub fn allows(msg: &Message, directives: &str) -> bool {
+    msg.get_meta(META_CSP).split(',').all(|policy| {
+        parse(directives).all(|(name, wanted)| {
+            let given = match name {
+                "script-src" => sources_of(policy, "script-src-elem"),
+                _ => None,
+            };
+            let Some(given) = given.or_else(|| governing(policy, name)) else {
+                return true;
+            };
+            wanted
+                .split_ascii_whitespace()
+                .all(|wanted| given.split_ascii_whitespace().any(|g| admits(g, wanted)))
+        })
+    })
+}
+
+/// Whether the source `given` admits `wanted`, an `https` host.
+fn admits(given: &str, wanted: &str) -> bool {
+    let host = |source: &str| {
+        let source = source.to_ascii_lowercase();
+        source
+            .strip_prefix("https://")
+            .map(str::to_string)
+            .unwrap_or(source)
+    };
+    let (given, wanted) = (host(given), host(wanted));
+    given == wanted
+        || matches!(given.as_str(), "*" | "https:")
+        || given
+            .strip_prefix('*')
+            .is_some_and(|domain| domain.starts_with('.') && wanted.ends_with(domain))
+}
+
+/// The sources a browser goes by for `name`: its own, or without them those
+/// of the first directive that stands in for it.
+fn governing<'a>(policy: &'a str, name: &str) -> Option<&'a str> {
+    let stand_ins: &[&str] = match name {
+        "frame-src" => &["child-src", "default-src"],
+        _ => &["default-src"],
+    };
+    sources_of(policy, name).or_else(|| stand_ins.iter().find_map(|name| sources_of(policy, name)))
+}
+
+fn sources_of<'a>(policy: &'a str, name: &str) -> Option<&'a str> {
+    parse(policy)
+        .find(|(present, _)| *present == name)
+        .map(|(_, sources)| sources)
 }
 
 /// The directives of a policy, each with its sources.
@@ -81,18 +122,6 @@ fn parse(policy: &str) -> impl Iterator<Item = (&str, &str)> {
         let directive = directive.trim();
         (!directive.is_empty()).then(|| directive.split_once(' ').unwrap_or((directive, "")))
     })
-}
-
-/// The pages of `policies` that have no policy of their own under a flow whose
-/// steps run `blocks`, because none of them is this step.
-pub fn pages_left_out<'a>(
-    policies: &[PagePolicy],
-    blocks: impl IntoIterator<Item = &'a str>,
-) -> Vec<&'static str> {
-    if blocks.into_iter().any(|block| block == BLOCK_NAME) {
-        return Vec::new();
-    }
-    policies.iter().map(|policy| policy.template).collect()
 }
 
 /// Adds a declared page's directives to the policy on the message.
@@ -147,7 +176,11 @@ impl Block for PagePolicyBlock {
 
 #[cfg(test)]
 mod tests {
+    use wafer_block::http_codec::collect_http_response;
+    use wafer_run::{ErrorCode, TerminalNotResponse};
+
     use super::*;
+    use crate::test_support::{anon_msg, TestContext};
 
     /// A directive the merge refuses would be missing without a sign.
     #[test]
@@ -196,14 +229,84 @@ mod tests {
     }
 
     #[test]
-    fn a_flow_without_the_step_leaves_the_declared_pages_out() {
-        let page: PagePolicy = EndpointRoute::public(
+    fn a_policy_allows_a_page_when_a_browser_would() {
+        const PAGE: &str = "script-src https://c.x.test; frame-src https://c.x.test";
+        for (policy, allowed) in [
+            ("", true),
+            ("img-src 'self'", true),
+            ("default-src 'self'", false),
+            ("default-src https://c.x.test", true),
+            (
+                "script-src https://c.x.test; frame-src https://c.x.test",
+                true,
+            ),
+            ("script-src https://c.x.test; frame-src 'self'", false),
+            ("script-src 'self'; frame-src https://c.x.test", false),
+            ("script-src https://c.x.test; frame-src c.x.test", true),
+            ("script-src https://c.x.test; frame-src https:", true),
+            (
+                "script-src https://c.x.test; frame-src https://*.x.test",
+                true,
+            ),
+            (
+                "script-src https://c.x.test; frame-src https://*.y.test",
+                false,
+            ),
+            ("script-src https://c.x.test; child-src 'self'", false),
+            (
+                "script-src https://c.x.test; script-src-elem 'self'; frame-src *",
+                false,
+            ),
+            ("default-src https://c.x.test, script-src 'self'", false),
+        ] {
+            let mut msg = Message::new("http.request");
+            msg.set_meta(META_CSP, policy);
+            assert_eq!(allows(&msg, PAGE), allowed, "{policy}");
+        }
+    }
+
+    /// The pages a request gets instead of the one it asked for.
+    #[tokio::test]
+    async fn another_page_in_its_place_has_the_policy_of_every_page() {
+        const SITE: &str = "script-src 'self'";
+        let ctx = TestContext::new().await;
+        let step = PagePolicyBlock::new(vec![EndpointRoute::public(
             wafer_run::HttpMethod::Get,
             "/b/x/page",
-            "img-src https://x.test",
-        );
-        assert_eq!(pages_left_out(&[page], ["wafer-run/router"]), ["/b/x/page"]);
-        assert!(pages_left_out(&[page], [BLOCK_NAME, "wafer-run/router"]).is_empty());
-        assert!(pages_left_out(&[], ["wafer-run/router"]).is_empty());
+            "script-src https://c.test",
+        )]);
+        let mut msg = anon_msg("retrieve", "/b/x/page");
+        msg.set_meta("http.header.accept", "text/html");
+        msg.set_meta(META_CSP, SITE);
+        let msg = match step
+            .handle(&ctx, msg, InputStream::empty())
+            .await
+            .collect_buffered()
+            .await
+        {
+            Err(TerminalNotResponse::Continue(msg)) => msg,
+            _ => panic!("the step continues"),
+        };
+        assert_ne!(msg.get_meta(META_CSP), SITE);
+
+        let failed = WaferError::new(ErrorCode::Internal, "no database");
+        for (what, answer) in [
+            ("404", crate::ui::not_found_response(&ctx, &msg).await),
+            (
+                "500",
+                crate::blocks::crud::db_error_page(&msg, failed, "a page"),
+            ),
+        ] {
+            let answer = collect_http_response(answer).await;
+            assert_eq!(answer.status.to_string(), what);
+            assert!(
+                answer
+                    .headers
+                    .iter()
+                    .any(|(name, value)| name == CSP_HEADER && value == SITE),
+                "{what}: {:?}",
+                answer.headers
+            );
+        }
     }
 }

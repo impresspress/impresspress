@@ -525,14 +525,6 @@ impl ImpresspressBuilder {
             )),
         )?;
 
-        // A step of the site-main flow as well.
-        wafer.register_block(
-            crate::blocks::page_policy::BLOCK_NAME,
-            Arc::new(crate::blocks::page_policy::PagePolicyBlock::new(
-                crate::blocks::all_page_policies(),
-            )),
-        )?;
-
         // 11. Auto-discover WASM blocks and flow JSON files under cwd.
         //     Only available when compiled with the `wasm` feature (wasmi interpreter).
         #[cfg(feature = "wasm")]

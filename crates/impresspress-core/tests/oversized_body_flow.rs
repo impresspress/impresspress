@@ -239,16 +239,6 @@ async fn run_site_main(path: &str, marked: bool, api_unauthorized: bool) -> Flow
         .expect("register security-headers");
     wafer
         .register_block(
-            impresspress_core::blocks::page_policy::BLOCK_NAME,
-            Arc::new(
-                impresspress_core::blocks::page_policy::PagePolicyBlock::new(
-                    impresspress_core::blocks::all_page_policies(),
-                ),
-            ),
-        )
-        .expect("register page-policy");
-    wafer
-        .register_block(
             "wafer-run/cors",
             Arc::new(wafer_block_cors::CorsBlock::new()),
         )
