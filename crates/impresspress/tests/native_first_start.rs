@@ -526,6 +526,8 @@ async fn a_proxy_that_is_not_trusted_is_named_once() {
     let client = reqwest::Client::new();
     for (trusted, forwarded_for, warned) in [
         ("", "203.0.113.7", 1),
+        // Two proxies on this machine: the second adds the first one's address.
+        ("", "203.0.113.7, 127.0.0.1", 1),
         ("10.0.0.0/8, 192.0.2.1", "203.0.113.7", 1),
         ("127.0.0.0/8", "203.0.113.7", 0),
         ("10.0.0.1, 127.0.0.1", "203.0.113.7", 0),

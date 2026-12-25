@@ -89,8 +89,11 @@ fn trusted_proxies(setting: &str) -> Vec<IpNet> {
 /// The address `msg` came from, if it carries `X-Forwarded-For` and the
 /// listener did not trust that address to send it.
 ///
-/// The message has the visitor's address: the sender's own, or the one the
-/// listener took from a trusted sender's header, which is then in the header.
+/// The message has the visitor's address: the sender's own, or, where the
+/// listener trusts somebody, the one it took from a trusted sender's header.
+/// So with a setting that names other proxies, an untrusted sender whose own
+/// address is in the header cannot be told from a visitor behind a trusted one,
+/// and is not named.
 fn untrusted_sender(msg: &Message, trusted: &[IpNet]) -> Option<IpAddr> {
     let forwarded_for = msg.header("x-forwarded-for");
     if forwarded_for.is_empty() {
@@ -101,7 +104,7 @@ fn untrusted_sender(msg: &Message, trusted: &[IpNet]) -> Option<IpAddr> {
         let entry = entry.trim().parse::<IpAddr>();
         entry.is_ok_and(|address| address.to_canonical() == visitor)
     };
-    let is_from_the_header = forwarded_for.split(',').any(is_visitor);
+    let is_from_the_header = !trusted.is_empty() && forwarded_for.split(',').any(is_visitor);
     let is_trusted = trusted.iter().any(|range| range.contains(&visitor));
     (!is_from_the_header && !is_trusted).then_some(visitor)
 }
