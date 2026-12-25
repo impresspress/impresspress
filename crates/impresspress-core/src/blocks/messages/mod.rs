@@ -354,6 +354,16 @@ pub(crate) mod test_support {
         ctx
     }
 
+    /// Puts `text` into the `metadata` column of the context `id`, as an
+    /// earlier version could have stored it. No request does that.
+    pub(crate) async fn store_context_metadata(ctx: &TestContext, id: &str, text: &str) {
+        let data =
+            std::collections::HashMap::from([("metadata".to_string(), serde_json::json!(text))]);
+        wafer_core::clients::database::update(ctx, super::service::CONTEXTS_TABLE, id, data)
+            .await
+            .expect("store the metadata");
+    }
+
     /// Run `msg` through the block's own route table so `{id}` is bound the
     /// way it is on the wire, then hand the message to a handler directly.
     /// Panics when no row matches: a test that sends an unroutable path

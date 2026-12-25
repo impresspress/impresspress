@@ -1611,20 +1611,18 @@ mod tests {
     /// them holds: here the deepest that a request's body can have.
     #[tokio::test]
     async fn a_thread_with_a_deep_metadata_is_listed() {
-        use crate::blocks::messages::{service, test_support::ctx_with_messages, MessagesBlock};
+        use crate::blocks::messages::{
+            service,
+            test_support::{ctx_with_messages, store_context_metadata},
+        };
 
         let ctx = ctx_with_messages().await;
-        let messages = ctx.clone().running_as(MessagesBlock::BLOCK_NAME);
         let thread =
-            service::create_context(&messages, "user-a", "conversation", "T", "", "", None, None)
+            service::create_context(&ctx, "user-a", "conversation", "T", "", "", None, None)
                 .await
                 .expect("create the thread");
         let deepest = "[".repeat(126) + &"]".repeat(126);
-        let data =
-            std::collections::HashMap::from([("metadata".to_string(), serde_json::json!(deepest))]);
-        wafer_core::clients::database::update(&messages, service::CONTEXTS_TABLE, &thread.id, data)
-            .await
-            .expect("store it");
+        store_context_metadata(&ctx, &thread.id, &deepest).await;
 
         let threads = crate::blocks::llm::messages_list_contexts(
             &ctx.running_as(crate::blocks::llm::LlmBlock::BLOCK_NAME),

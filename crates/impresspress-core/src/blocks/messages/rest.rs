@@ -256,7 +256,10 @@ mod tests {
     use wafer_run::{Block, TerminalNotResponse};
 
     use super::*;
-    use crate::{blocks::messages::MessagesBlock, test_support::TestContext};
+    use crate::{
+        blocks::messages::{test_support::store_context_metadata, MessagesBlock},
+        test_support::TestContext,
+    };
 
     /// Build a `TestContext` with admin + auth + messages migrations
     /// applied, and this block registered under its own name — see
@@ -1021,11 +1024,7 @@ mod tests {
         let ctx = messages_ctx().await;
         let created = create_as(&ctx, "user-a", serde_json::json!({"type": "task"})).await;
         let id = created["id"].as_str().expect("id");
-        let mut data = std::collections::HashMap::new();
-        data.insert("metadata".to_string(), serde_json::json!("hello"));
-        wafer_core::clients::database::update(&ctx, service::CONTEXTS_TABLE, id, data)
-            .await
-            .expect("store it");
+        store_context_metadata(&ctx, id, "hello").await;
         let [_, got, listed, _] = context_metadata(&ctx, &created).await;
         assert_eq!([got, listed], ["hello", "hello"]);
     }
@@ -1078,13 +1077,7 @@ mod tests {
         let id = created["id"].as_str().expect("id");
         for depth in [65, 126, 1000] {
             let text = "[".repeat(depth) + &"]".repeat(depth);
-            let data = std::collections::HashMap::from([(
-                "metadata".to_string(),
-                serde_json::json!(text),
-            )]);
-            wafer_core::clients::database::update(&ctx, service::CONTEXTS_TABLE, id, data)
-                .await
-                .expect("store it");
+            store_context_metadata(&ctx, id, &text).await;
             let [_, got, listed, _] = context_metadata(&ctx, &created).await;
             assert_eq!([got, listed], [text.as_str(), text.as_str()]);
         }
