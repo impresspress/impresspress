@@ -3269,8 +3269,9 @@ build refuses them in its `[vars]`. They are the hasher's:
   both Workers' secret NAMES (never values), and if the main Worker holds
   `IMPRESSPRESS_PASSWORD_PEPPER_KEY` or `…_PREVIOUS_KEYS` that the hasher
   does not, it stops before uploading any main Worker version and prints the
-  `wrangler secret put … --name <hasher>` and `wrangler secret delete …
-  --name <worker_name>` commands to run. To do it ahead of time, after
+  `wrangler secret put … --name <hasher>` commands to run. The next deploy
+  prints the `wrangler secret delete … --name <worker_name>` ones, for when it
+  is live. To do it ahead of time, after
   `impresspress build --target cloudflare`:
   1. `npx wrangler deploy --config
      target/impresspress-cloudflare/wrangler-password-hasher.toml` (creates

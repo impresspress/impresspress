@@ -243,6 +243,8 @@ fn deploy_secret_needs_only_the_account_of_the_built_config() {
         "{accounts}"
     );
     assert!(said.contains("-> Cloudflare account acct\n"), "{said}");
+    let again = "\n     wrangler secret put IMPRESSPRESS_DEPLOY_TOKEN --name site\n";
+    assert!(said.contains(again), "{said}");
 }
 
 /// `deploy secret` works in the account of the built config. An exported other

@@ -439,7 +439,8 @@ service = "wafer-search"
 /// committed override file and in the dashboard, so the build refuses them, in
 /// `[vars]` and in an environment's own vars, and never echoes a value. All
 /// that are there come in one list of steps, which sets the email and the
-/// password together, between two deploys: with one of the two, a site gets no
+/// password together, between two deploys, and deletes the password (or the
+/// token) at the end: with one of the two, a site gets no
 /// administrator, and with the email alone it does not start.
 #[test]
 fn values_for_the_first_admin_in_vars_are_refused_with_one_list_of_steps() {
@@ -501,7 +502,17 @@ fn values_for_the_first_admin_in_vars_are_refused_with_one_list_of_steps() {
                 expected.push(deploy.clone());
                 expected.extend(secrets.iter().map(|var| put(var)));
                 expected.push(deploy.clone());
+                let spent = secrets.iter().filter(|var| **var != EMAIL);
+                expected.extend(spent.map(|var| format!("secret delete {var}")));
                 assert_eq!(steps, expected, "{err}");
+                for part in [
+                    "If the site has an administrator, that was all.",
+                    "only if the site's own code hands each of them on",
+                    "examples/webmcp-demo#the-first-admin",
+                    "When the administrator can sign in, delete",
+                ] {
+                    assert!(err.contains(part), "{part:?} missing from: {err}");
+                }
             }
         }
     }
@@ -574,6 +585,7 @@ fn a_pepper_setting_in_the_main_workers_vars_is_refused() {
             let err = format!("{:#}", result.expect_err(var));
             assert!(
                 err.contains(var)
+                    && err.contains("If that Worker has none yet, set it there")
                     && err.ends_with(&format!(
                         "CLOUDFLARE_ACCOUNT_ID set to test-acct:\n  \
                          wrangler secret put {var} --name wafer-site-password-hasher"

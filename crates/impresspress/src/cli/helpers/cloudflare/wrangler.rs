@@ -847,11 +847,17 @@ fn refuse_secrets_in_vars(value: &toml::Value, cfg: &CloudflareConfig) -> Result
     Ok(())
 }
 
+/// Where one reads how a site's own code hands these secrets to the auth block.
+const FIRST_ADMIN_GUIDE: &str =
+    "https://github.com/impresspress/impresspress/tree/main/examples/webmcp-demo#the-first-admin";
+
 /// Refuse the values for the first administrator in `tables`, the var tables of
 /// the overrides, with one list of steps for all of them. The email and the
 /// password work only as a pair, so the steps never leave a deploy with one of
 /// the two. A deploy without them comes first: no secret can be set while the
-/// live Worker has a variable of its name.
+/// live Worker has a variable of its name. The Worker hands no such secret to
+/// the auth block by itself (`impresspress_core::blocks::auth::bootstrap`), so
+/// the steps name the page that says how the site's own code does it.
 fn refuse_first_admin_in_vars(
     tables: &[(String, &toml::Value)],
     cfg: &CloudflareConfig,
@@ -884,12 +890,15 @@ fn refuse_first_admin_in_vars(
         );
     }
     let mut set = String::new();
+    let mut spent = String::new();
     if has(EMAIL) || has(PASSWORD) {
         set += &line(format!("secret put {EMAIL}"));
         set += &line(format!("secret put {PASSWORD}"));
+        spent += &line(format!("secret delete {PASSWORD}"));
     }
     if has(TOKEN) {
         set += &line(format!("secret put {TOKEN}"));
+        spent += &line(format!("secret delete {TOKEN}"));
     }
     let found: Vec<String> = found
         .iter()
@@ -903,7 +912,10 @@ fn refuse_first_admin_in_vars(
          2. Run `impresspress deploy --target cloudflare`. If the site has an administrator, \
          that was all.\n\
          3. If it has none, set as secrets:{set}\n\
-         4. Run `impresspress deploy --target cloudflare` again, which uses them.",
+         4. Run `impresspress deploy --target cloudflare` again. It uses them only if the \
+         site's own code hands each of them on, which {FIRST_ADMIN_GUIDE} shows for the email \
+         and the password.\n\
+         5. When the administrator can sign in, delete what was only for that:{spent}",
         found.join(", "),
         in_the_account(&cfg.account_id)
     )

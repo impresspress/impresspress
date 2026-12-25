@@ -305,9 +305,10 @@ pub fn check_pepper_placement(
          are hashed by the hasher now, with its own secrets: deploying on \
          would lock out every peppered account and write unpeppered hashes for every sign-up \
          and password change. Nothing of the main Worker has been uploaded. Set the same \
-         value on the hasher, {}:{steps}\nThen run the deploy again. Leave the main Worker's until \
-         that deploy is done: the version that is live now can still need it. (Also set [cloudflare.password_hasher].\
-         pepper_required = true in impresspress.toml if the pepper was required.)",
+         value on the hasher, {}:{steps}\nIf the pepper was required, set \
+         [cloudflare.password_hasher].pepper_required = true in impresspress.toml. Then run the \
+         deploy again. Leave the main Worker's until \
+         that deploy is done: the version that is live now can still need it.",
         missing.join(" and "),
         in_the_account(&hasher.account_id)
     )
@@ -578,7 +579,16 @@ mod tests {
             let err = check_pepper_placement(&names(&main), &names(&["OTHER"]), &hasher())
                 .expect_err("refused");
             let err = format!("{err:#}");
-            // The live version can still read it.
+            // The live version can still read it: deleted now, it locks out
+            // every account with a pepper.
+            assert!(
+                err.contains("Leave the main Worker's until that deploy is done"),
+                "{err}"
+            );
+            assert!(
+                err.find("pepper_required = true") < err.find("run the deploy again"),
+                "{err}"
+            );
             assert!(!err.contains("secret delete"), "{err}");
             for name in &main {
                 assert!(

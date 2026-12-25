@@ -262,7 +262,10 @@ fn a_deploy_names_the_command_that_deletes_a_pepper_nothing_reads() {
     let (_, said, _) = deploy(prepared(), Some("/wrangler-candidate.toml"));
     let command = "with the environment variable CLOUDFLARE_ACCOUNT_ID set to acct:\n     \
                    wrangler secret delete IMPRESSPRESS_PASSWORD_PEPPER_KEY --name site\n";
-    assert_says(&said, &[command]);
+    assert_says(
+        &said,
+        &["once this deploy is live. Delete it there then", command],
+    );
 }
 
 /// Every one of `parts` is in `said`.

@@ -399,7 +399,8 @@ async fn run_deploy(
     for name in leftovers {
         eprintln!(
             "-> note: {name} is on the password-hasher Worker and still on {} too, which no \
-             longer reads it once this deploy is live. Delete it there then, {}:\n     {}",
+             longer reads it once this deploy is live. Delete it there then, or when you no longer \
+             need to go back to a release that hashes in the main Worker, {}:\n     {}",
             cfg.worker_name,
             first_create::in_the_account(&cfg.account_id),
             password_hasher::delete_leftover_command(name, &site)

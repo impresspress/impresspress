@@ -24,8 +24,9 @@
 //! 1000ms budget once its `.wasm` reaches several MB. The size check below
 //! is a **cheap local heuristic** for that risk, not a measurement — prefer
 //! `wrangler check startup` (profiles actual startup CPU, albeit on your
-//! local machine rather than Cloudflare's edge hardware) or `wrangler deploy
-//! --dry-run` for an authoritative answer before a real deploy.
+//! local machine rather than Cloudflare's edge hardware). Cloudflare's own
+//! answer comes only with an upload, which `wrangler deploy --dry-run` does not
+//! make: `impresspress deploy` uploads the version before it promotes it.
 //!
 //! These checks emit warnings to stderr; they never error or block the
 //! build. Users can ignore the warnings if they have a reason to.
@@ -136,39 +137,47 @@ pub fn check_wasm_size(wasm_path: &Path) -> Result<()> {
     let Ok(meta) = std::fs::metadata(wasm_path) else {
         return Ok(());
     };
-    let size = meta.len();
-    let mb = size as f64 / (1024.0 * 1024.0);
-
-    if size <= WASM_SIZE_WARN_BYTES {
-        eprintln!("-> WASM: {mb:.2} MB ({size} bytes)");
-        return Ok(());
-    }
-
-    eprintln!();
-    eprintln!("⚠️  WASM is {mb:.2} MB — a cold-start compile risks missing the");
-    eprintln!("    real 1-second startup-CPU budget. That's checked at DEPLOY");
-    eprintln!("    time: `wrangler deploy`/`versions upload` would then REJECT");
-    eprintln!("    the deployment with `error code: 10021` (\"Script startup");
-    eprintln!("    exceeded CPU time limit\") — not the unrelated per-request");
-    eprintln!("    `1102`/`exceededCpu`, which is a separate, much larger budget.");
-    eprintln!();
-    eprintln!("    This byte count is a heuristic. For an authoritative answer:");
-    eprintln!("      - `{}`", startup_profile_command());
-    eprintln!("        profiles real startup CPU time (locally — your machine, not");
-    eprintln!("        Cloudflare's edge hardware).");
-    eprintln!("      - `impresspress deploy --target cloudflare` uploads a version first,");
-    eprintln!("        which Cloudflare checks against the real 1000ms cap before");
-    eprintln!("        anything goes live.");
-    eprintln!();
-    eprintln!("    Levers, in priority order:");
-    eprintln!("      1. Verify [profile.release] in Cargo.toml is set for size:");
-    eprintln!("         opt-level=\"z\", lto=true, codegen-units=1,");
-    eprintln!("         panic=\"abort\".");
-    eprintln!("      2. Feature-gate impresspress-core blocks you don't use");
-    eprintln!("         (products, vector, files, llm, userportal, messages).");
-    eprintln!("      3. Audit large dependencies via `twiggy top` on the WASM.");
-    eprintln!();
+    eprint!("{}", wasm_size_report(meta.len()));
     Ok(())
+}
+
+/// What a build says about a module of `size` bytes: its size, and for a large
+/// one how to find out whether it starts in time, and what makes it smaller.
+fn wasm_size_report(size: u64) -> String {
+    let mb = size as f64 / (1024.0 * 1024.0);
+    if size <= WASM_SIZE_WARN_BYTES {
+        return format!("-> WASM: {mb:.2} MB ({size} bytes)\n");
+    }
+    let profile = startup_profile_command();
+    format!(
+        r#"
+⚠️  WASM is {mb:.2} MB — a cold-start compile risks missing the
+    real 1-second startup-CPU budget. That's checked at DEPLOY
+    time: `wrangler deploy`/`versions upload` would then REJECT
+    the deployment with `error code: 10021` ("Script startup
+    exceeded CPU time limit") — not the unrelated per-request
+    `1102`/`exceededCpu`, which is a separate, much larger budget.
+
+    This byte count is a heuristic. For an authoritative answer:
+      - `{profile}`
+        profiles real startup CPU time (locally — your machine, not
+        Cloudflare's edge hardware).
+      - `impresspress deploy --target cloudflare` has Cloudflare check the
+        new version of the site against the real 1000ms cap before that
+        version goes live. The password hasher, and on a new site a
+        placeholder, are live before the check. If the check passes, this
+        deploy publishes the site.
+
+    Levers, in priority order:
+      1. Verify [profile.release] in Cargo.toml is set for size:
+         opt-level="z", lto=true, codegen-units=1,
+         panic="abort".
+      2. Feature-gate impresspress-core blocks you don't use
+         (products, vector, files, llm, userportal, messages).
+      3. Audit large dependencies via `twiggy top` on the WASM.
+
+"#
+    )
 }
 
 /// Cloudflare-reported upload size for a version, parsed from `wrangler`'s
@@ -477,6 +486,23 @@ panic = "abort"
             "wrangler check startup \
              --args=\"--config target/impresspress-cloudflare/wrangler.toml\""
         );
+    }
+
+    /// A large module comes with that command, and with what a deploy makes live
+    /// before and after Cloudflare's own check; a small one with its size alone.
+    #[test]
+    fn a_large_module_is_reported_with_the_ways_to_check_its_start() {
+        let large = wasm_size_report(WASM_SIZE_WARN_BYTES + 1);
+        for part in [
+            "WASM is 8.00 MB",
+            &format!("- `{}`\n", startup_profile_command()),
+            "placeholder, are live before the check",
+            "deploy publishes the site",
+        ] {
+            assert!(large.contains(part), "{part:?} missing from: {large}");
+        }
+        let small = wasm_size_report(WASM_SIZE_WARN_BYTES);
+        assert_eq!(small, "-> WASM: 8.00 MB (8388608 bytes)\n");
     }
 
     #[test]
