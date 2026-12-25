@@ -61,7 +61,7 @@
 //!   While the site has no administrator it costs, on top of that, the token
 //!   row's `INSERT … ON CONFLICT DO NOTHING`, or the lookup of an address
 //!   that somebody else has. The next deploy takes a stored secret out
-//!   (`platform_state::variables::remove_first_admin_secrets`); remove a
+//!   ([`crate::builder::DeployBootHooks`]); remove a
 //!   forwarded one with `wrangler secret delete` on the consumer.
 //!
 //! An email alone is not such a credential, and neither is a token that is
