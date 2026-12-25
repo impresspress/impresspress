@@ -284,7 +284,7 @@ pub const ROUTES: &[EndpointRoute<Route>] = &[
     )
     .summary("The page half of the in-browser compiler protocol"),
     // `Public`, and registered ahead of the prefix, like the entry page: the
-    // pages of the site ask for it, and it holds nothing but three links.
+    // pages of the site ask for it, and it holds nothing but two links.
     EndpointRoute::public(
         HttpMethod::Get,
         site_frame::BAR_SCRIPT_PATH,

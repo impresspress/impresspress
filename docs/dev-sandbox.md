@@ -122,8 +122,9 @@ own.
   served. Nothing compiles, so no answer carries the cross-origin isolation
   headers ([Browser requirements](#browser-requirements)).
 - **It shows** the site at `/`, with a bar along the lower edge of every page:
-  `Only in this browser`, and three links to the workspace. The bar is not part
-  of the site. A script draws it, and the runtime puts the tag for that script
+  `Only in this browser`, and two links to the workspace. A click on the words
+  folds the bar to them, for a page that has something of its own there, and it
+  stays folded for this visit. The bar is not part of the site. A script draws it, and the runtime puts the tag for that script
   after the last byte of a page as it answers: files, generations and the
   download are what was written. There is no bar in the workspace's preview or
   on paper, nor over a page that breaks off inside a comment or a script.

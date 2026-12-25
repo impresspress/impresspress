@@ -2,7 +2,7 @@
 // with `node --test crates/impresspress-core/src/blocks/dev/assets/test/*.test.mjs`.
 //
 // What these pin is what somebody who looks at their site meets: the words, the
-// three links, and that the page under the bar is left as it is. The page has
+// two links, and that the page under the bar is left as it is. The page has
 // nothing but what is named below, so a request, a store or a second listener
 // would be an error here.
 import test from 'node:test';
@@ -20,11 +20,33 @@ const BAR_HEIGHT = 68;
 
 // The page the script has run on: a window of 568 pixels, in which `<body>` is
 // `box` high and what it holds is `content` high. `run` runs it once more.
-function page({ framed = false, box = 1000, content = box, overflow = {}, mode = 'CSS1Compat' } = {}) {
-  const nav = { offsetHeight: BAR_HEIGHT };
+// `store` is the browser's `sessionStorage`, `null` if it refuses to give one.
+function page({ framed = false, box = 1000, content = box, overflow = {}, mode = 'CSS1Compat', store = new Map() } = {}) {
+  const nav = { offsetHeight: BAR_HEIGHT, className: '' };
+  const details = {
+    open: true,
+    listeners: [],
+    addEventListener(type, listener) {
+      this.listeners.push({ type, listener });
+    },
+    // What a click on the summary does, or a key.
+    toggle() {
+      this.open = !this.open;
+      for (const { type, listener } of this.listeners) if (type === 'toggle') listener();
+    },
+  };
   const space = { style: {} };
-  const root = { innerHTML: '', adoptedStyleSheets: [], querySelector: (tag) => ({ nav, section: space })[tag] };
-  const body = { children: [{}, {}], clientHeight: box, scrollHeight: content };
+  const root = { innerHTML: '', adoptedStyleSheets: [], querySelector: (tag) => ({ nav, details, section: space })[tag] };
+  const body = {
+    children: [{}, {}],
+    clientHeight: box,
+    scrollHeight: content,
+    scrollTop: 0,
+    scrollTo({ top, behavior }) {
+      assert.equal(behavior, 'instant');
+      this.scrollTop = top;
+    },
+  };
   const html = {
     added: [],
     append(...nodes) {
@@ -69,7 +91,15 @@ function page({ framed = false, box = 1000, content = box, overflow = {}, mode =
         this.text = text;
       }
     },
-    getComputedStyle: (box) => ({ overflowY: (box === html ? overflow.html : overflow.body) ?? 'visible' }),
+    getComputedStyle: (box) => ({
+      overflowY: (box === html ? overflow.html : overflow.body) ?? 'visible',
+      // The page's own, unless a rule of the bar's stands over it.
+      paddingBottom: document.adoptedStyleSheets.map((it) => it.text.match(/ padding-bottom: (\d+px)/)?.[1]).find(Boolean) ?? '16px',
+    }),
+    get sessionStorage() {
+      if (!store) throw new Error('SecurityError');
+      return { getItem: (key) => store.get(key) ?? null, setItem: (key, value) => store.set(key, value), removeItem: (key) => store.delete(key) };
+    },
     ResizeObserver: class {
       constructor(changed) {
         this.changed = changed;
@@ -84,7 +114,7 @@ function page({ framed = false, box = 1000, content = box, overflow = {}, mode =
   const names = Object.getOwnPropertyNames(world);
   const run = () => vm.runInContext(source, world);
   run();
-  return { html, document, body, nav, space, root, script, defined, observers, run, names, world };
+  return { html, document, body, nav, details, space, root, script, defined, observers, run, names, world };
 }
 
 const text = (markup) => markup.replace(/<[^>]*>/g, '').trim();
@@ -134,9 +164,9 @@ test('a page that was copied with its bar shows one bar here, and none elsewhere
   assert.match(root.adoptedStyleSheets[0].text, /\n\s*section \{ display: block; \}/);
 });
 
-test('the bar says where the site is, and leads to three places', () => {
+test('the bar says where the site is, and leads to two places', () => {
   const { root } = page();
-  const words = root.innerHTML.match(/<p title="([^"]*)">([^<]*)<\/p>/);
+  const words = root.innerHTML.match(/<details open>\s*<summary title="([^"]*)">([^<]*)<\/summary>\s*<\/details>/);
   assert.equal(words[1], 'This site is stored in this browser only. Nobody else can see it.');
   assert.equal(words[2], 'Only in this browser');
 
@@ -144,10 +174,9 @@ test('the bar says where the site is, and leads to three places', () => {
   const links = [...root.innerHTML.matchAll(/<a href="([^"]*)">(.*?)<\/a>/g)].map(([, to, name]) => [text(name), to]);
   assert.deepEqual(links, [
     ['Change this site', '/b/dev/enter'],
-    ['Messages', '/b/dev/enter?to=messages'],
     ['Download', '/b/dev/enter?to=download'],
   ]);
-  assert.equal(root.innerHTML.match(/<a[ >]/g).length, 3);
+  assert.equal(root.innerHTML.match(/<a[ >]/g).length, 2);
 });
 
 test('the page gets as much room at its end as the bar covers, and scrolling stops above it', () => {
@@ -158,7 +187,8 @@ test('the page gets as much room at its end as the bar covers, and scrolling sto
 
   // The bar is higher where its text is larger or the window narrower.
   assert.equal(observers.length, 1);
-  assert.deepEqual(observers[0].watched, [nav, ...body.children]);
+  // And a body as high as the window changes with that.
+  assert.deepEqual(observers[0].watched, [nav, body, ...body.children]);
   nav.offsetHeight = 130;
   observers[0].changed();
   assert.equal(space.style.height, '130px');
@@ -179,6 +209,28 @@ test('the room is below what sticks out of a body of a fixed height', () => {
   body.scrollHeight = 2100;
   observers[0].changed();
   assert.equal(space.style.marginTop, '1532px');
+
+  // The window is lower now.
+  body.clientHeight = 300;
+  observers[0].changed();
+  assert.equal(space.style.marginTop, '1800px');
+});
+
+test('a body that scrolls by itself gets the room inside, below its own padding', () => {
+  const { space, document, body, nav, observers } = page({ box: 568, content: 1897, overflow: { html: 'hidden', body: 'auto' } });
+  const [sheet] = document.adoptedStyleSheets;
+  assert.deepEqual({ ...space.style }, { marginTop: '0px', height: '0px' });
+  assert.match(sheet.text, /body \{ padding-bottom: 84px !important; scroll-padding-bottom: 68px !important; \}/);
+
+  // Measured again, its own padding is not taken for more, and it stays where it was scrolled to.
+  body.scrollTop = 500;
+  nav.offsetHeight = 44;
+  observers[0].changed();
+  assert.match(sheet.text, /body \{ padding-bottom: 60px !important; scroll-padding-bottom: 44px !important; \}/);
+  assert.equal(body.scrollTop, 500);
+
+  // Any other page keeps the padding it has.
+  assert.doesNotMatch(page().document.adoptedStyleSheets[0].text, / padding-bottom/);
 });
 
 test('nothing sticks out of a body that scrolls by itself, or where it cannot be told', () => {
@@ -189,4 +241,32 @@ test('nothing sticks out of a body that scrolls by itself, or where it cannot be
   assert.equal(page({ ...inside, overflow: { html: 'auto' } }).space.style.marginTop, '1329px');
   // Without a doctype these numbers are the window's.
   assert.equal(page({ ...inside, mode: 'BackCompat' }).space.style.marginTop, '0px');
+});
+
+test('the bar can be folded to its words for this visit, and opened again', () => {
+  const store = new Map();
+  const { root, details, nav } = page({ store });
+  assert.match(root.adoptedStyleSheets[0].text, /\.folded div \{ display: none; \}/);
+  assert.equal(nav.className, '');
+  assert.equal(store.size, 0);
+
+  details.toggle();
+  assert.equal(nav.className, 'folded');
+  assert.deepEqual([...store.keys()], [NAME]);
+
+  // The next page of this visit.
+  const next = page({ store });
+  assert.equal(next.details.open, false);
+  assert.equal(next.nav.className, 'folded');
+  next.details.toggle();
+  assert.equal(next.nav.className, '');
+  assert.equal(store.size, 0);
+});
+
+test('a browser that keeps nothing shows the bar open, and folds it for this page', () => {
+  const { details, nav, html } = page({ store: null });
+  assert.equal(html.added.length, 1);
+  assert.equal(details.open, true);
+  details.toggle();
+  assert.equal(nav.className, 'folded');
 });

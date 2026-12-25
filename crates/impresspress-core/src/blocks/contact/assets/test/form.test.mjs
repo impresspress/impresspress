@@ -17,7 +17,7 @@ const source = fs.readFileSync(path.join(here, '..', 'form.js'), 'utf8');
 const TAG = 'impresspress-contact-form';
 const SENT = 'Thank you. Your message was sent.';
 const ON_DRAFT =
-  'This site is a draft, so the message stayed in this browser. Open Messages in the bar at the bottom to read it.';
+  'This site is a draft, so the message stayed in this browser.';
 const NOT_SENT = 'Your message was not sent. Please check your connection and try again.';
 const TOO_LONG = 'Your message is too long. Please keep it under 4,000 characters.';
 
@@ -91,7 +91,9 @@ class StubSheet {
 // post with `fetch`. An `old` browser cannot construct a style sheet.
 function page(fetch, { old = false } = {}) {
   const defined = new Map();
+  const frames = [];
   const world = vm.createContext({
+    requestAnimationFrame: (run) => frames.push(run),
     customElements: {
       get: (name) => defined.get(name),
       define(name, constructor) {
@@ -112,7 +114,7 @@ function page(fetch, { old = false } = {}) {
   const names = Object.getOwnPropertyNames(world);
   const run = () => vm.runInContext(source, world);
   run();
-  return { document: world.document, defined, run, names, world };
+  return { document: world.document, defined, frames, run, names, world };
 }
 
 // One form on such a page.
@@ -199,12 +201,11 @@ test('the form has its look where a policy forbids inline styles, and in an old 
 
 test('a message is posted as a form with its three fields, and thanked', async () => {
   const calls = [];
-  const form = formOn(
-    page(async (url, init) => {
-      calls.push([url, init]);
-      return new Response('{"received":true}', { status: 201 });
-    }),
-  );
+  const on = page(async (url, init) => {
+    calls.push([url, init]);
+    return new Response('{"received":true}', { status: 201 });
+  });
+  const form = formOn(on);
   form.type('Ann & Bo', 'ann@example.test', 'Hello,\nis this open? \u{1F600}');
   await form.send();
 
@@ -224,7 +225,12 @@ test('a message is posted as a form with its three fields, and thanked', async (
   ]);
 
   assert.equal(form.said(), SENT);
-  assert.equal(form.part('status')[0].scrolledTo, 1, 'the answer is in view');
+  // After Firefox has scrolled to the emptied field, not before.
+  const [status] = form.part('status');
+  assert.equal(status.scrolledTo, 0);
+  assert.equal(on.frames.length, 1);
+  on.frames[0]();
+  assert.equal(status.scrolledTo, 1, 'the answer is in view');
   assert.deepEqual(form.typed(), ['', '', '']);
 });
 
