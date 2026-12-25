@@ -443,6 +443,59 @@ mod boot_hook_tests {
         );
     }
 
+    /// The deploy hook takes a stored secret for the first administrator out once
+    /// the site has one, through the KV row cache in front of D1.
+    #[wasm_bindgen_test]
+    async fn the_deploy_hook_removes_a_spent_secret_for_the_first_administrator() {
+        use impresspress_core::{
+            blocks::auth::config::{BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY},
+            platform_state::{user_roles, variables},
+        };
+
+        let row = |id: &str, columns: serde_json::Value| Record {
+            id: id.to_string(),
+            data: serde_json::from_value(columns).expect("a row"),
+        };
+        for key in [BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY] {
+            for administrator in [false, true] {
+                let secret = serde_json::json!({ "key": key, "value": "older", "sensitive": 1 });
+                let mut inner =
+                    RecordingDb::default().with_row(variables::TABLE, row("var_1", secret));
+                if administrator {
+                    let grant = serde_json::json!({ "user_id": "u1", "role": "admin" });
+                    inner = inner.with_row(user_roles::TABLE, row("grant_1", grant));
+                }
+                let inner = Arc::new(inner);
+                let db = kv_cached_db::KvCachedD1DatabaseService::with_mode(
+                    inner.clone() as Arc<dyn DatabaseService>,
+                    Arc::new(RecordingKv::default()) as Arc<dyn KvBackend>,
+                    kv_cached_db::CacheMode {
+                        read_through: true,
+                        bump_on_write: false,
+                    },
+                );
+                DeployBootHooks::seeding_towards(
+                    Arc::new(db),
+                    settings_handle(),
+                    request_services::config_proxy(),
+                    seed_defaults_fixture(),
+                )
+                .seed_and_load()
+                .await
+                .expect("deploy seed");
+                assert_eq!(
+                    inner
+                        .writes
+                        .borrow()
+                        .contains(&format!("delete {}/var_1", variables::TABLE)),
+                    administrator,
+                    "{key}: {:?}",
+                    inner.writes.borrow(),
+                );
+            }
+        }
+    }
+
     /// **The request path is physically write-free.** On the empty table a
     /// database that has never seen `/_deploy/init` is in — the state where
     /// the seed planner plans an `Insert` for every block — the request-path
