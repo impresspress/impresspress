@@ -4856,6 +4856,8 @@ Before tagging a release, verify:
 - [ ] `main` branch CI is green (check the [Actions tab](../../actions))
 - [ ] Cross-platform builds pass (the `CI Main` workflow runs on every push to `main`)
 - [ ] Update `version` in `Cargo.toml` workspace section to match the intended release
+- [ ] Write the text of the release's page, `docs/releases/<tag>.md`, for people
+      who have never seen the program. The release workflow stops without it
 - [ ] **Run the release workflow as a dry run and see it green** (below)
 - [ ] No known critical bugs (check [open issues](../../issues))
 - [ ] Test the binary locally:
@@ -4887,19 +4889,40 @@ A dry run executes, for real:
 1. **`verify-tag`** — reads `version` from `Cargo.toml`'s `[workspace.package]`
    table and prints the tag you must push (`v<version>`). On a branch there is
    no tag to compare, so it reports the expected one; on a tag it fails the run
-   if the two disagree.
+   if the two disagree. On both it fails the run when the release's text,
+   `docs/releases/<tag>.md`, is missing or empty.
 2. **`build-wasm`** — the `impresspress-web` wasm, via the same
    `build-wasm.yml` every CI run uses.
 3. **`build`** — all five cross-compile targets, packaged as `.tar.gz`/`.zip`
-   and uploaded as run artifacts.
+   and uploaded as run artifacts, which GitHub keeps for 90 days. To try one:
+   `gh run download <run-id> -n impresspress-linux-amd64`.
+4. **`start`** — each package on a machine of its kind, unpacked in an empty
+   folder and started, until its site answers on `/health`. The Intel program
+   for macOS runs with Rosetta there.
 
-It does **not** run `publish`, so no GitHub Release, and no tag, is created.
+It does **not** run `publish`, so no draft, no GitHub Release and no tag is created.
 A skipped `publish` does not turn a red run green: a run's conclusion is
 failure if any job failed, whatever was skipped afterwards.
 
 Dispatching a branch requires `dry_run: true`; a non-dry-run dispatch must
 target a tag, because `gh release create --verify-tag` has nothing to verify
 otherwise.
+
+### When a Mac job gets no machine
+
+GitHub is short of Mac machines at times. A Mac job then ends "cancelled" after
+15 minutes, with "The job was not acquired by Runner of type hosted", and in a
+release `publish` does not run, because it waits for every job before it. When
+the other jobs have ended, take the same run further:
+
+```bash
+gh run rerun <run-id> --failed
+```
+
+That runs only what is missing and keeps the packages that are there. When a
+build is missing, it works for one day: a build starts from the run's
+`impresspress-web-pkg`, which GitHub keeps no longer than that. Later,
+`gh run rerun <run-id>` builds everything again.
 
 ## Creating a Release
 
@@ -4916,44 +4939,74 @@ gh workflow run release.yml --ref main -f dry_run=true
 #    Cargo.toml, or the `verify-tag` job fails the run before anything builds.
 git tag v0.1.0
 
-# 4. Push the tag — this triggers the release workflow
+# 4. Push the tag — this triggers the release workflow, which ends with a draft
 git push origin v0.1.0
 ```
 
 The [Release workflow](../../actions/workflows/release.yml) is intended to:
-1. Check the tag against `Cargo.toml`'s workspace version and stop if they disagree
+1. Check the tag against `Cargo.toml`'s workspace version, and that
+   `docs/releases/<tag>.md` has text, and stop if either is wrong
 2. Build binaries for all 5 platforms (Linux amd64/arm64, macOS amd64/arm64, Windows amd64)
-3. Create a GitHub Release (`gh release create --verify-tag`, so the tag must
-   already exist — the command will not invent one) with auto-generated notes
-   from merged PRs
+3. Start each of them on a machine of its kind, and stop if one does not serve its site
+4. Make a **draft** (`gh release create --draft --verify-tag`, so the tag must
+   already exist — the command will not invent one) with the five packages and
+   the text of `docs/releases/<tag>.md`. A draft has no public page: only people
+   who can write to this repository see it, on the [Releases page](../../releases)
 
-Step 3 has never executed. If it fails, re-run the failed `Publish Release`
-job on that same run — step 2's artifacts are still attached to it, so nothing
-rebuilds. A fresh dispatch does NOT reuse them: it starts a new run and
-rebuilds all five targets, which is the fallback once the run's artifacts have
-expired. Either way, do not retag.
+Step 4 has never executed. If it fails, delete the draft it may have left, which
+can lack some of the packages, and run it again:
+
+```bash
+gh release delete v0.1.0          # the draft; the tag stays
+gh run rerun <run-id> --failed
+```
+
+Step 2's artifacts are still attached to that run, so nothing rebuilds. While the
+tag has a draft the job stops: with two drafts of one tag, the command that
+publishes could take the wrong one. GitHub re-runs a run for 30 days. After that,
+`gh workflow run release.yml --ref v0.1.0 -f dry_run=false` starts a new one,
+which rebuilds all five targets. Either way, do not retag.
 
 ## After Release
 
-- [ ] Verify the [GitHub Release](../../releases) was created with all 5 platform artifacts
-- [ ] Download and smoke-test at least one binary
+The run leaves a draft, which only the maintainers see. The tag is public, and so
+is the page of the run: it lists the packages, and anyone signed in to GitHub can
+download them there for 90 days. Look at the draft first:
+
+- [ ] `gh release view v0.1.0` says it is a draft and lists all 5 packages
+- [ ] Download and smoke-test at least one:
+      `gh release download v0.1.0 --pattern impresspress-linux-amd64.tar.gz`
+- [ ] Read its text once more. To change it, change the file and run
+      `gh release edit v0.1.0 --notes-file docs/releases/v0.1.0.md`, which
+      leaves it a draft
+
+Then publish it. The download links on impresspress.org are
+`releases/latest/download/…`, so the release has to be the one labelled "Latest":
+
+```bash
+gh release edit v0.1.0 --draft=false --latest
+```
+
+- [ ] A link of impresspress.org downloads this version:
+      `curl -L https://github.com/impresspress/impresspress/releases/latest/download/impresspress-linux-amd64.tar.gz | tar xz`
 - [ ] Announce in relevant channels if this is a notable release
 
 ## Hotfix Process
 
 Branch protection prevents pushing directly to `main` — hotfixes follow the same PR flow:
 
-The tag must equal `v` + `Cargo.toml`'s `[workspace.package] version`, so the
-version bump is part of the hotfix PR, not an afterthought — `verify-tag` fails
-the run otherwise, before anything builds.
+The tag must equal `v` + `Cargo.toml`'s `[workspace.package] version`, and the
+release needs its text in `docs/releases/`, so both are part of the hotfix PR,
+not an afterthought — `verify-tag` fails the run otherwise, before anything
+builds.
 
 ```bash
 # 1. Create a hotfix branch
 git checkout main && git pull
 git checkout -b hotfix/v0.1.1
 
-# 2. Fix the bug AND bump [workspace.package] version to 0.1.1 in Cargo.toml,
-#    then commit and push both together
+# 2. Fix the bug, bump [workspace.package] version to 0.1.1 in Cargo.toml AND
+#    write docs/releases/<tag>.md, then commit and push all three together
 git push -u origin hotfix/v0.1.1
 
 # 3. Open a PR — CI must pass, 1 approval required
@@ -4963,16 +5016,33 @@ gh pr create --title "fix: critical bug description"
 git checkout main && git pull
 git tag v0.1.1
 git push origin v0.1.1
+
+# 5. Look at the draft and publish it (see "After Release")
 ```
 
 ## Undoing a Release
 
-If a release was tagged by mistake or contains a critical issue:
+If a release was tagged by mistake or contains a critical issue, delete the
+release first and its tag after it. This does both, for a draft and for a
+published release, and deletes your local tag too:
 
 ```bash
-# Delete the tag locally and remotely
+gh release delete v0.1.0 --cleanup-tag
+```
+
+Do not start with the tag. A draft whose tag is gone can still be published, and
+GitHub then makes the tag anew at whatever `main` is by then, under packages
+that were built from another commit.
+
+Only when the run stopped before it made a draft (`gh release view v0.1.0` says
+`release not found`) is there no release to delete, and the command above does
+nothing. Then delete the tag itself, locally and on GitHub:
+
+```bash
 git tag -d v0.1.0
 git push origin --delete v0.1.0
 ```
 
-Then delete the GitHub Release from the [Releases page](../../releases). Note: users who already downloaded the binary still have it.
+If the release was public, users who already downloaded the binary still have it,
+and the download links on impresspress.org need another release to lead to: give
+the one before it the label back with `gh release edit <its tag> --latest`.
