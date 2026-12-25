@@ -297,7 +297,7 @@ impl RuntimeFactory {
             }
 
             // A site of pages is shown with a bar at the end of each and under
-            // the policy it has online. Where the site can be more than pages,
+            // the policy for such a site. Where the site can be more than pages,
             // `wafer-run/web` answers for it alone.
             #[cfg(feature = "browser-devtools")]
             if dev.workspace.offer.frames_site() {

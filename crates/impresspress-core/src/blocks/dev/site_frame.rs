@@ -4,9 +4,9 @@
 //! There the site is what opens, at `/`. Whoever looks at it needs two things
 //! that are not in it: to be told that nobody else can see it yet, and a way
 //! to the workspace. The bar has both, and `assets/bar.js` draws it. The
-//! policy is the one a site of pages has wherever it is served
+//! policy is the one for a site of pages
 //! ([`pages_site::content_security_policy`]), with what a sandbox needs in it:
-//! the bar's script, and the worker's.
+//! the bar's script, and the worker's. So far it is applied here alone.
 //!
 //! [`SiteFrameBlock`] stands in front of `wafer-run/web`: it hands the request
 //! on, and [`framed`] puts both on the answer. Nothing of this is in the site.
@@ -104,7 +104,7 @@ impl Block for SiteFrameBlock {
             BLOCK_NAME,
             "0.1.0",
             "http-handler@v1",
-            "Shows a site of pages with a bar at the end of each and the policy it has online",
+            "Shows a site of pages with a bar at the end of each and the policy for such a site",
         )
         .instance_mode(InstanceMode::Singleton)
         .requires(vec![SITE_BLOCK.into()])

@@ -21,7 +21,8 @@ const BAR_HEIGHT = 68;
 // The page the script has run on: a window of 568 pixels, in which `<body>` is
 // `box` high and what it holds is `content` high. `run` runs it once more.
 // `store` is the browser's `sessionStorage`, `null` if it refuses to give one.
-function page({ framed = false, box = 1000, content = box, overflow = {}, mode = 'CSS1Compat', store = new Map() } = {}) {
+// In the `state` 'loading' there is no body before `read` has been called.
+function page({ framed = false, box = 1000, content = box, overflow = {}, mode = 'CSS1Compat', store = new Map(), state = 'interactive' } = {}) {
   const nav = { offsetHeight: BAR_HEIGHT, className: '' };
   const details = {
     open: true,
@@ -63,10 +64,13 @@ function page({ framed = false, box = 1000, content = box, overflow = {}, mode =
   const observers = [];
   const window = {};
   window.top = framed ? {} : window;
+  const waiting = [];
   const document = {
+    readyState: state,
+    addEventListener: (type, listener) => waiting.push({ type, listener }),
     currentScript: script,
     documentElement: html,
-    body,
+    body: state === 'loading' ? null : body,
     compatMode: mode,
     // Before Chromium 99 this list cannot be added to, only replaced.
     adoptedStyleSheets: Object.freeze([]),
@@ -114,7 +118,11 @@ function page({ framed = false, box = 1000, content = box, overflow = {}, mode =
   const names = Object.getOwnPropertyNames(world);
   const run = () => vm.runInContext(source, world);
   run();
-  return { html, document, body, nav, details, space, root, script, defined, observers, run, names, world };
+  const read = () => {
+    document.body = body;
+    for (const { type, listener } of waiting) if (type === 'DOMContentLoaded') listener();
+  };
+  return { read, html, document, body, nav, details, space, root, script, defined, observers, run, names, world };
 }
 
 const text = (markup) => markup.replace(/<[^>]*>/g, '').trim();
@@ -128,6 +136,17 @@ test('the bar is what comes after the body, and nothing is written on the page',
   // The tag that brought the script is no part of the page either.
   assert.equal(script.removed, 1);
   assert.deepEqual(Object.getOwnPropertyNames(world), names);
+});
+
+test('a page that asks for the script before its body gets the bar after it', () => {
+  const { html, document, observers, space, nav, body, read } = page({ state: 'loading' });
+  assert.deepEqual(html.added, []);
+  assert.equal(observers.length, 0);
+  read();
+  assert.deepEqual(html.added.map((it) => it.tag), [NAME]);
+  assert.equal(document.adoptedStyleSheets.length, 1);
+  assert.equal(space.style.height, `${BAR_HEIGHT}px`);
+  assert.deepEqual(observers[0].watched, [nav, body, ...body.children]);
 });
 
 test('inside a frame there is no bar, and the page is a draft all the same', () => {

@@ -42,7 +42,9 @@ pub const CONTACT_FORM_MESSAGES: &str = "/b/contact/api/messages";
 /// own address. It runs the contact form's script and sends the form's
 /// message. What serves the site can need more than that: `more_scripts` are
 /// paths of scripts a page may run besides, `more_sends` are paths it may send
-/// to. It runs no other script and sends nothing else.
+/// to. It runs no other script, and no form of its own is sent.
+///
+/// It does not keep a visitor on the site: a page can lead to any other.
 ///
 /// The policy belongs on every answer of the site and not on its pages alone.
 /// A drawing or an XML file opened at its own address is a document as well,

@@ -23,6 +23,7 @@
   const LOW = '(max-height: 20em)';
   const STYLE = `
     :host { all: initial !important; display: block !important; }
+    :host::before, :host::after { content: none !important; }
     section { display: block; }
     nav {
       position: fixed;
@@ -101,12 +102,12 @@
   // window's and tell nothing. A body that scrolls by itself gets the room
   // inside, as more padding below its own.
   const page = document.documentElement;
-  const { body } = document;
   const overflow = (box) => getComputedStyle(box).overflowY;
   // And what the Tab key or a link leads to comes to rest above the bar.
   const rest = sheet('');
   let measured;
   const fit = () => {
+    const { body } = document;
     // What only one of the two says is said for the window.
     const itself = overflow(page) !== 'visible' && overflow(body) !== 'visible';
     const inside = itself && overflow(body) !== 'hidden';
@@ -129,9 +130,14 @@
     if (inside) body.scrollTo({ top: scrollTop, behavior: 'instant' });
   };
 
-  page.append(bar);
-  document.adoptedStyleSheets = [...document.adoptedStyleSheets, rest];
-  fit();
-  const sizes = new ResizeObserver(fit);
-  for (const part of [nav, body, ...body.children]) sizes.observe(part);
+  const mount = () => {
+    page.append(bar);
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, rest];
+    fit();
+    const sizes = new ResizeObserver(fit);
+    for (const part of [nav, document.body, ...document.body.children]) sizes.observe(part);
+  };
+  // A page can ask for this script in its head, before there is a body.
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);
+  else mount();
 })();
