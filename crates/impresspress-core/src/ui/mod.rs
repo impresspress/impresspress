@@ -211,13 +211,15 @@ pub struct NavItem {
     /// both the sidebar and the ⌘K palette. Used for cross-block links
     /// that have their own chrome (e.g. Inspector).
     pub external: bool,
-    /// The `{org}/{block}` that serves this item's page, when that block is
-    /// optional (feature-gated per target: e.g. `impresspress/vector` isn't
-    /// compiled into the browser demo, `impresspress/llm` isn't on
-    /// Cloudflare). [`shell_page`] drops items whose block isn't in
-    /// `ctx.registered_blocks()` so the nav never links to a route that
-    /// would 404. `None` = always shown (backing block is unconditional).
-    pub block: Option<&'static str>,
+    /// The optional blocks (`{org}/{block}`) this item's page needs: the one
+    /// that serves it, when that is feature-gated per target (e.g.
+    /// `impresspress/llm` isn't on Cloudflare), and one the page can do
+    /// nothing without (`wafer-run/vector` behind `impresspress/vector`).
+    /// [`shell_page`] drops an item when one of them isn't in
+    /// `ctx.registered_blocks()`, so the nav never links to a route that
+    /// would 404 or to a page that only says what is missing. Empty = always
+    /// shown.
+    pub blocks: &'static [&'static str],
     /// The path prefix of the pages this item stands for, when that is more
     /// than its own `href` and the paths below it: the Settings item links to
     /// `/b/admin/settings/email` but stands for every page under

@@ -11,17 +11,22 @@ fn item(label: &str, href: &str, icon: fn() -> Markup) -> NavItem {
         href: href.to_string(),
         icon,
         external: false,
-        block: None,
+        blocks: &[],
         section: None,
     }
 }
 
-/// A nav item backed by an optional (feature-gated) block. The item only
-/// renders when its block is registered AND enabled — see
+/// A nav item whose page needs optional (feature-gated) blocks. The item only
+/// renders when each of them is registered AND enabled — see
 /// [`retain_reachable`].
-fn block_item(label: &str, href: &str, icon: fn() -> Markup, block: &'static str) -> NavItem {
+fn block_item(
+    label: &str,
+    href: &str,
+    icon: fn() -> Markup,
+    blocks: &'static [&'static str],
+) -> NavItem {
     NavItem {
-        block: Some(block),
+        blocks,
         ..item(label, href, icon)
     }
 }
@@ -68,7 +73,7 @@ pub fn retain_reachable(
     for g in groups.iter_mut() {
         g.items.retain(|i| {
             admits(&i.href)
-                && i.block.is_none_or(|b| {
+                && i.blocks.iter().all(|b| {
                     registered.contains(b)
                         && features.is_block_enabled(crate::routing::feature_gate_name(b))
                 })
@@ -97,7 +102,7 @@ pub fn admin() -> Vec<NavGroup> {
                     "Storage",
                     "/b/storage/admin/",
                     icons::hard_drive,
-                    "impresspress/files",
+                    &["impresspress/files"],
                 )
                 .in_section("/b/storage/admin"),
                 item("Database", "/b/admin/database", icons::server),
@@ -105,7 +110,9 @@ pub fn admin() -> Vec<NavGroup> {
                     "Vector indexes",
                     "/b/vector/",
                     icons::network,
-                    "impresspress/vector",
+                    // The page can only list and create where a vector
+                    // store is registered.
+                    &["impresspress/vector", "wafer-run/vector"],
                 )
                 .in_section("/b/vector"),
             ],
@@ -117,24 +124,25 @@ pub fn admin() -> Vec<NavGroup> {
                     "Messages",
                     "/b/messages/",
                     icons::file_text,
-                    "impresspress/messages",
+                    &["impresspress/messages"],
                 )
                 .in_section("/b/messages"),
                 block_item(
                     "Tickets",
                     "/b/tickets/admin/tickets",
                     icons::file_text,
-                    "impresspress/tickets",
+                    &["impresspress/tickets"],
                 )
                 .in_section("/b/tickets/admin"),
-                block_item("LLM", "/b/llm/", icons::robot, "impresspress/llm").in_section("/b/llm"),
+                block_item("LLM", "/b/llm/", icons::robot, &["impresspress/llm"])
+                    .in_section("/b/llm"),
                 // The privacy and terms editors: admin-only pages, so they
                 // sit here and not in the portal's Apps.
                 block_item(
                     "Legal",
                     "/b/legalpages/admin/privacy",
                     icons::file_text,
-                    "impresspress/legalpages",
+                    &["impresspress/legalpages"],
                 )
                 .in_section("/b/legalpages/admin"),
             ],
@@ -145,7 +153,7 @@ pub fn admin() -> Vec<NavGroup> {
                 "Products",
                 "/b/products/admin/",
                 icons::shopping_cart,
-                "impresspress/products",
+                &["impresspress/products"],
             )
             .in_section("/b/products/admin")],
         },
@@ -184,26 +192,26 @@ pub fn portal() -> Vec<NavGroup> {
                     "Overview",
                     "/b/userportal/",
                     icons::house,
-                    "impresspress/userportal",
+                    &["impresspress/userportal"],
                 ),
                 block_item(
                     "Profile",
                     "/b/userportal/profile",
                     icons::user,
-                    "impresspress/userportal",
+                    &["impresspress/userportal"],
                 ),
                 item("Organizations", "/b/auth/orgs", icons::users),
                 block_item(
                     "Sessions",
                     "/b/userportal/sessions",
                     icons::shield,
-                    "impresspress/userportal",
+                    &["impresspress/userportal"],
                 ),
                 block_item(
                     "Security",
                     "/b/userportal/security",
                     icons::lock,
-                    "impresspress/userportal",
+                    &["impresspress/userportal"],
                 ),
             ],
         },
@@ -214,19 +222,24 @@ pub fn portal() -> Vec<NavGroup> {
                     "Products",
                     "/b/products/",
                     icons::package,
-                    "impresspress/products",
+                    &["impresspress/products"],
                 )
                 .in_section("/b/products"),
                 // Same gate as "Shares" below — both are `/b/storage`-family
                 // paths served by `impresspress/files`.
-                block_item("Files", "/b/storage/", icons::folder, "impresspress/files")
-                    .in_section("/b/storage"),
+                block_item(
+                    "Files",
+                    "/b/storage/",
+                    icons::folder,
+                    &["impresspress/files"],
+                )
+                .in_section("/b/storage"),
                 // `/b/cloudstorage/` routes to the files block (see routing.rs).
                 block_item(
                     "Shares",
                     "/b/cloudstorage/",
                     icons::link,
-                    "impresspress/files",
+                    &["impresspress/files"],
                 )
                 .in_section("/b/cloudstorage"),
             ],
@@ -246,13 +259,13 @@ pub fn account_menu() -> Vec<NavGroup> {
                 "My Account",
                 "/b/userportal/",
                 icons::user,
-                "impresspress/userportal",
+                &["impresspress/userportal"],
             ),
             block_item(
                 "Change Password",
                 "/b/userportal/security",
                 icons::lock,
-                "impresspress/userportal",
+                &["impresspress/userportal"],
             ),
         ],
     }]
@@ -305,7 +318,7 @@ mod tests {
             .find(|i| i.label == "Products")
             .expect("Products entry exists");
         assert_eq!(products.href, "/b/products/admin/");
-        assert_eq!(products.block, Some("impresspress/products"));
+        assert_eq!(products.blocks, ["impresspress/products"]);
     }
 
     #[test]
@@ -602,11 +615,32 @@ mod tests {
         );
     }
 
+    /// The vector pages are there in every default build, the store behind
+    /// them is not: without it the page has nothing to list or create, and
+    /// the menu does not offer it.
+    #[test]
+    fn vector_indexes_are_offered_where_a_vector_store_is() {
+        for (registered, offered) in [
+            (&["impresspress/vector"][..], false),
+            (&["impresspress/vector", "wafer-run/vector"][..], true),
+        ] {
+            let mut groups = admin();
+            let registered = registered.iter().copied().collect();
+            retain_reachable(&mut groups, &registered, &all_enabled(), &|_| true);
+            let found = groups
+                .iter()
+                .flat_map(|g| g.items.iter())
+                .any(|i| i.label == "Vector indexes");
+            assert_eq!(found, offered, "{registered:?}");
+        }
+    }
+
     #[test]
     fn retain_reachable_keeps_everything_when_all_blocks_present() {
         let mut groups = admin();
         let registered: std::collections::HashSet<&str> = [
             "impresspress/vector",
+            "wafer-run/vector",
             "impresspress/messages",
             "impresspress/llm",
             "impresspress/products",
@@ -627,8 +661,10 @@ mod tests {
     #[test]
     fn retain_reachable_drops_links_the_viewers_role_is_refused() {
         let infos = crate::blocks::all_block_infos();
-        let registered: std::collections::HashSet<&str> =
+        let mut registered: std::collections::HashSet<&str> =
             infos.iter().map(|b| b.name.as_str()).collect();
+        // The one block a link needs that is a deployment's to register.
+        registered.insert("wafer-run/vector");
         let labels = |groups: Vec<NavGroup>, msg: &wafer_run::Message| -> Vec<String> {
             let mut groups = groups;
             let admits = |href: &str| crate::routing::admits_page(&infos, msg, href);
