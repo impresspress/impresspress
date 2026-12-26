@@ -19,10 +19,15 @@ extern "C" {
     // ─── Database (sql.js) ────────────────────────────────────────────────────
 
     /// Load sql.js WASM and open the database stored in OPFS, or an empty one
-    /// on a first run. Sets PRAGMA foreign_keys=ON. Opening has three
+    /// on a first run. Sets PRAGMA foreign_keys=ON. Opening has five
     /// outcomes (`dbInit` in `js/bridge.js` states them in full):
     /// - no file (`getFileHandle` rejects with `NotFoundError`), or an empty
-    ///   one: a first run, and the database opens empty;
+    ///   one, and none was ever saved here: a first run. The database opens
+    ///   empty, and is saved at once;
+    /// - the same, and an erase of the app's data was cut short: what it left
+    ///   is removed, and the start goes on as a first run;
+    /// - the same, and one was saved before: rejects with an `Error` named
+    ///   `DatabaseMissing`, and leaves no database open;
     /// - any other failure before the bytes reach sql.js (sql.js not loading,
     ///   OPFS unavailable, the file unreadable): rejects with an `Error` named
     ///   `DatabaseUnreadable` whose `cause` is the original, and leaves no

@@ -952,6 +952,9 @@ export function opfsReads() { return reads; }
 export function opfsWrites() { return writes; }
 export function failNextOpfsWrite() { failNextWrite = true; }
 export function failNextOpfsRead(file, error) { failNextRead = { file, error }; }
+export async function removeOpfsFile(file) {
+    await (await navigator.storage.getDirectory()).removeEntry(file);
+}
 function noEntry(name) {
     return new DOMException(`no such entry: ${name}`, 'NotFoundError');
 }
@@ -1037,6 +1040,11 @@ export function installMemoryOpfs() {
 }
 "#)]
     extern "C" {
+        /// Remove `file` from the root of the OPFS installed last, as a
+        /// browser that loses it does.
+        #[wasm_bindgen(js_name = removeOpfsFile)]
+        pub async fn remove_opfs_file(file: &str);
+
         #[wasm_bindgen(js_name = installMemoryOpfs)]
         fn install_opfs();
 
