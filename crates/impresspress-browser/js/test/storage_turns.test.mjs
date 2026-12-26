@@ -484,12 +484,12 @@ for (const [whose, importIt] of [
     test(`an upload called like a swap file arrives whole where a file being written can be removed (${whose})`, async () => {
         webkit.removesWritten = true;
         const uploading = await importIt();
-        const id = await uploading.storagePutStreamStart('site', 'a.crswap');
+        const id = await uploading.storagePutStreamStart('site', 'blog/a.crswap');
         await uploading.storagePutStreamChunk(id, bytes('an '));
         await removeLeftSwapFiles();
         await uploading.storagePutStreamChunk(id, bytes('object'));
         await uploading.storagePutStreamFinish(id, 'text/plain');
-        assert.equal(await read('site', 'a.crswap'), 'an object');
+        assert.equal(await read('site', 'blog/a.crswap'), 'an object');
     });
 }
 
