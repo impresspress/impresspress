@@ -153,12 +153,10 @@
 	font-family: var(--font-ui);
 	line-height: 1.7;
 }
+/* It goes away with the page: it has no background to stand over the text
+   with, and would take the clicks on what is under it. */
 .public-page__header {
 	padding: var(--space-3) var(--space-6);
-	position: sticky;
-	top: 0;
-	z-index: var(--z-dropdown);
-	background: transparent;
 }
 .public-page__header-inner {
 	max-width: 800px;
