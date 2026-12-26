@@ -65,3 +65,30 @@ cd crates/impresspress-web
 npm ci && npx playwright install chromium webkit
 TEST_PORT=8080 npm run e2e:pages
 ```
+
+## Deploy
+
+Its address is `sandbox.impresspress.org`, a Cloudflare Worker that serves the
+bundle's files ([`wrangler.toml`](wrangler.toml)). No merge changes it. Somebody
+names a commit of `main`:
+
+```sh
+gh workflow run deploy-pages-sandbox.yml -f commit=<40 characters>
+```
+
+The workflow refuses a commit that is not on `main`. The address says which
+commit it is at, in `/deployed-commit.txt`. A commit that does not contain that
+one would take the address back, so it is refused too, unless going back is
+meant: add `-f go_back=true`.
+
+**The first time** is by hand, with `wrangler` signed in to the account that has
+the zone `impresspress.org`, because it makes the Worker `impresspress-sandbox`
+and attaches the address. In a clean checkout of the commit, after the build
+above:
+
+```sh
+git rev-parse HEAD > examples/pages-sandbox/dist/deployed-commit.txt
+cd examples/pages-sandbox && wrangler deploy
+```
+
+`wrangler deploy --dry-run` shows what would be deployed and uploads nothing.

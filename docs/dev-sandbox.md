@@ -93,6 +93,9 @@ in its guide pane, above the suggested prompt. There is no switching
 templates inside a workspace: a template is a starting point, and
 everything after it is yours.
 
+The blank sandbox follows `main`. The bootstrap one stays as it was last
+deployed by hand, so it can lack what this page describes as new.
+
 ## A sandbox of pages only
 
 A sandbox offers everything this page describes unless its bundle says
@@ -170,7 +173,7 @@ own.
 `examples/pages-sandbox/` is a sandbox of pages that starts with an example
 site: a home page, an about page and a contact page for a made-up bakery. Its
 [README](../examples/pages-sandbox/README.md) says how to build it, how to
-change the example, and what its tests run. Those run the app in Chromium, at
+change the example, how it is deployed, and what its tests run. Those run the app in Chromium, at
 the size of a desk and of a phone. The WebKit that Playwright drives has no file
 storage in a test's context, so there they cover what the boot page says in a
 browser that cannot start the app, and the contact form.

@@ -1,0 +1,10 @@
+# Deployed by hand only (README.md, "Deploy"): no merge changes this address.
+name = "impresspress-sandbox"
+compatibility_date = "2026-05-01"
+main = "../dev-sandbox/worker.js"
+routes = [{ pattern = "sandbox.impresspress.org", custom_domain = true }]
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"

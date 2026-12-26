@@ -226,18 +226,23 @@ deploys.
 4. The first `wrangler deploy --env bootstrap`, the same way as step 2: it
    creates the `impresspress-build-bootstrap` Worker and attaches
    `build-bootstrap.impresspress.org`. Adding a seed's environment is
-   therefore a resource-creating step — run it by hand, deliberately, before
-   the workflow's job for that seed gets the chance to. The first deploy of
-   a new Worker must be `wrangler deploy` (not `versions upload`).
+   therefore a resource-creating step, run by hand and deliberately. The
+   first deploy of a new Worker must be `wrangler deploy` (not
+   `versions upload`).
 
 **Automatic deploys**: the `deploy-dev-sandbox` workflow runs on every push
 to `main` that touches one of the paths its `paths:` filter lists (this
 directory, the crates the bundle and the CLI are built from, the workspace
 manifest and lockfile, and the workflow file itself), plus on manual
-`workflow_dispatch`. It runs once per seed as a matrix: each job builds its
-seed with `build.sh --seed <seed>`, then runs `wrangler deploy` (blank) or
-`wrangler deploy --env <seed>` (every other seed). One seed failing does not
-cancel the other.
+`workflow_dispatch`. It builds the blank seed and runs `wrangler deploy`, so
+`dev.impresspress.org` follows `main`.
+
+**build-bootstrap.impresspress.org does not.** It serves the bundle that was
+last deployed there, whole, with its program, its compiler and its seed, and
+changes only by the manual deploy below. CI goes on building and testing the
+bootstrap seed, so such a deploy stays possible.
+`scripts/check-deploy-triggers.sh` fails when a workflow that starts by itself
+deploys anything but the blank sandbox and the browser demo.
 
 **Manual deploy**, from a machine with `wrangler` logged in to the same
 Cloudflare account — the bootstrap sandbox:
