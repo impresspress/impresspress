@@ -3,8 +3,9 @@ use chrono::Utc;
 use js_sys::Uint8Array;
 use serde::Deserialize;
 use wafer_block::{InputStream, OutputStream};
-use wafer_core::interfaces::storage::service::{
-    FolderInfo, ListOptions, ObjectInfo, ObjectList, StorageError, StorageService,
+use wafer_core::interfaces::storage::{
+    handler::storage_error_to_wafer,
+    service::{FolderInfo, ListOptions, ObjectInfo, ObjectList, StorageError, StorageService},
 };
 use wafer_run::{ErrorCode, WaferError};
 use wasm_bindgen::JsCast;
@@ -77,34 +78,59 @@ fn jsvalue_to_string(val: wasm_bindgen::JsValue) -> Result<String, StorageError>
     }
 }
 
-/// Map a rejected bridge JsValue to a typed `StorageError`. DOMException
-/// `NotFoundError` — thrown by OPFS `getFileHandle`/`getDirectoryHandle`/
-/// `removeEntry` when the requested folder or key doesn't exist — maps to
-/// `StorageError::NotFound`; every other rejection (quota errors,
-/// permission errors, etc.) collapses to `StorageError::Internal` carrying
-/// the JS error's message.
+/// Map a rejected bridge JsValue to a typed `StorageError`, by the name of
+/// its DOMException:
+///
+/// - `NotFoundError`, thrown by OPFS `getFileHandle`/`getDirectoryHandle`/
+///   `removeEntry` when the requested folder or key doesn't exist, is
+///   `StorageError::NotFound`.
+/// - `TypeMismatchError` is a folder where the key names a file, or a file
+///   where it names a folder, and `InvalidModificationError` the removal of a
+///   folder as if it were a file. A folder is not an object, so both are
+///   `NotFound` too. A write has no place there: [`map_write_rejection`].
+/// - `QuotaExceededError` is `StorageError::Full`.
+/// - `TypeError`, from OPFS or from `bridge.js`'s own check, says that a name
+///   in the key is not allowed: `StorageError::InvalidArgument`.
+/// - Every other rejection is `StorageError::Internal` carrying the JS error's
+///   message.
 ///
 /// Pulled out as a pure function (rather than inlined in `await_bridge`) so
 /// the DOMException-name mapping can be exercised directly in a
 /// `wasm_bindgen_test` without needing a real OPFS rejection — see the
 /// `tests` module below.
 fn map_rejection(err: wasm_bindgen::JsValue) -> StorageError {
-    if bridge::error_name(&err).as_deref() == Some("NotFoundError") {
-        StorageError::NotFound
-    } else {
-        StorageError::Internal(bridge::describe(&err))
+    match bridge::error_name(&err).as_deref() {
+        Some("NotFoundError" | "TypeMismatchError" | "InvalidModificationError") => {
+            StorageError::NotFound
+        }
+        Some("QuotaExceededError") => StorageError::Full(bridge::describe(&err)),
+        Some("TypeError") => StorageError::InvalidArgument(bridge::describe(&err)),
+        _ => StorageError::Internal(bridge::describe(&err)),
     }
 }
 
-/// Await a bridge future, mapping a rejected JS promise to a typed
-/// `StorageError` instead of letting wasm-bindgen panic the Service Worker
+/// [`map_rejection`] for a call that writes an object or creates a folder: a
+/// folder where the object would be, or an object where a folder would be, is
+/// the caller's mistake.
+fn map_write_rejection(err: wasm_bindgen::JsValue) -> StorageError {
+    if bridge::error_name(&err).as_deref() == Some("TypeMismatchError") {
+        return StorageError::InvalidArgument(
+            "a file and a folder cannot have the same name".to_string(),
+        );
+    }
+    map_rejection(err)
+}
+
+/// Await a bridge future, mapping a rejected JS promise with `rejected` to a
+/// typed `StorageError` instead of letting wasm-bindgen panic the Service Worker
 /// (the storage externs in `bridge.rs` are `#[wasm_bindgen(catch)]`).
 async fn await_bridge(
     future: impl std::future::Future<Output = Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>>,
+    rejected: fn(wasm_bindgen::JsValue) -> StorageError,
 ) -> Result<String, StorageError> {
     match future.await {
         Ok(val) => jsvalue_to_string(val),
-        Err(err) => Err(map_rejection(err)),
+        Err(err) => Err(rejected(err)),
     }
 }
 
@@ -210,10 +236,11 @@ pub(crate) async fn drain_reader_into(
     stream_id: String,
     cap: Option<usize>,
     what: &str,
+    failed: fn(String) -> WaferError,
     sink: wafer_block::OutputSink,
     cancel: tokio_util::sync::CancellationToken,
 ) {
-    drain_into(BridgeReader { stream_id }, cap, what, sink, cancel).await
+    drain_into(BridgeReader { stream_id }, cap, what, failed, sink, cancel).await
 }
 
 /// Pump `source` into `sink` until it ends, breaches `cap`, fails, or the
@@ -222,11 +249,13 @@ pub(crate) async fn drain_reader_into(
 ///
 /// A read failure surfaces as an `Error` terminal AFTER the bytes already
 /// forwarded — never a silent truncation reported as a clean `Complete`.
-/// `cap` bounds the running total; `None` means no cap.
+/// `cap` bounds the running total; `None` means no cap. `failed` makes the
+/// error of a failed read from its text, which starts with `what`.
 pub(crate) async fn drain_into<S: ChunkSource>(
     mut source: S,
     cap: Option<usize>,
     what: &str,
+    failed: fn(String) -> WaferError,
     sink: wafer_block::OutputSink,
     cancel: tokio_util::sync::CancellationToken,
 ) {
@@ -244,9 +273,7 @@ pub(crate) async fn drain_into<S: ChunkSource>(
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(e) => {
-                let _ = sink
-                    .error(WaferError::new(ErrorCode::Internal, format!("{what}: {e}")))
-                    .await;
+                let _ = sink.error(failed(format!("{what}: {e}"))).await;
                 // The JS side already dropped the entry on a read rejection,
                 // and `readerCancel` is idempotent, so this is safe either way.
                 source.release().await;
@@ -319,7 +346,7 @@ async fn stream_to_opfs(
 
     let id = bridge::storage_put_stream_start(folder, key)
         .await
-        .map_err(map_rejection)?;
+        .map_err(map_write_rejection)?;
     // No abort here, deliberately: the writer id IS the only handle to the
     // open writable, so a resolved value that is not a string leaves
     // nothing to abort with. `storagePutStreamStart` resolves a string by
@@ -343,13 +370,13 @@ async fn stream_to_opfs(
         let chunk = Uint8Array::from(chunk.as_slice());
         if let Err(e) = bridge::storage_put_stream_chunk(&id, chunk).await {
             bridge::storage_put_stream_abort(&id).await;
-            return Err(map_rejection(e));
+            return Err(map_write_rejection(e));
         }
     }
 
     if let Err(e) = bridge::storage_put_stream_finish(&id, content_type).await {
         bridge::storage_put_stream_abort(&id).await;
-        return Err(map_rejection(e));
+        return Err(map_write_rejection(e));
     }
     Ok(())
 }
@@ -384,9 +411,12 @@ impl StorageService for BrowserStorageService {
     ) -> Result<(), StorageError> {
         let ticket = with_cache(|cache| cache.invalidate(folder, key));
         let bytes = Uint8Array::from(data);
-        let written = await_bridge(bridge::storage_put(folder, key, bytes, content_type))
-            .await
-            .map(|_| ());
+        let written = await_bridge(
+            bridge::storage_put(folder, key, bytes, content_type),
+            map_write_rejection,
+        )
+        .await
+        .map(|_| ());
         match written {
             // What `get` reports for these bytes: their length (`storageGet`
             // takes it from the bytes it reads) and the content type
@@ -511,7 +541,8 @@ impl StorageService for BrowserStorageService {
             // No cap: the caller asked to stream precisely so the object need
             // not fit in memory, and the object is local storage the operator
             // already owns.
-            drain_reader_into(started.stream_id, None, &what, sink, cancel).await;
+            let failed = |text| storage_error_to_wafer(StorageError::Internal(text));
+            drain_reader_into(started.stream_id, None, &what, failed, sink, cancel).await;
         });
 
         Ok((stream, info))
@@ -570,7 +601,7 @@ impl StorageService for BrowserStorageService {
     /// being deleted, and must not cache them.
     async fn delete(&self, folder: &str, key: &str) -> Result<(), StorageError> {
         with_cache(|cache| cache.invalidate(folder, key));
-        let deleted = await_bridge(bridge::storage_delete(folder, key))
+        let deleted = await_bridge(bridge::storage_delete(folder, key), map_rejection)
             .await
             .map(|_| ());
         with_cache(|cache| cache.invalidate(folder, key));
@@ -649,7 +680,7 @@ impl StorageService for BrowserStorageService {
 
     async fn create_folder(&self, name: &str, _public: bool) -> Result<(), StorageError> {
         // OPFS has no concept of "public" folders; the flag is ignored.
-        await_bridge(bridge::storage_create_folder(name))
+        await_bridge(bridge::storage_create_folder(name), map_write_rejection)
             .await
             .map(|_| ())
     }
@@ -659,7 +690,7 @@ impl StorageService for BrowserStorageService {
     /// reason [`delete`](Self::delete) gives.
     async fn delete_folder(&self, name: &str) -> Result<(), StorageError> {
         with_cache(|cache| cache.invalidate_folder(name));
-        let deleted = await_bridge(bridge::storage_delete_folder(name))
+        let deleted = await_bridge(bridge::storage_delete_folder(name), map_rejection)
             .await
             .map(|_| ());
         with_cache(|cache| cache.invalidate_folder(name));
@@ -710,7 +741,7 @@ mod tests {
     use wasm_bindgen::JsValue;
     use wasm_bindgen_test::wasm_bindgen_test;
 
-    use super::{jsvalue_to_string, map_rejection, GetResponse, ListResponse};
+    use super::{jsvalue_to_string, map_rejection, map_write_rejection, GetResponse, ListResponse};
 
     /// Build a JS object shaped like a rejected `DOMException`/`Error`:
     /// `{ name, message }`. This is exactly what OPFS's
@@ -740,11 +771,22 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    fn a_used_up_quota_is_a_full_storage() {
+        for map in [map_rejection, map_write_rejection] {
+            let err = make_dom_exception("QuotaExceededError", "the quota has been exceeded");
+            match map(err) {
+                StorageError::Full(msg) => assert_eq!(msg, "the quota has been exceeded"),
+                other => panic!("expected StorageError::Full, got {other:?}"),
+            }
+        }
+    }
+
+    #[wasm_bindgen_test]
     fn other_dom_exception_maps_to_storage_internal_with_message() {
-        let err = make_dom_exception("QuotaExceededError", "the quota has been exceeded");
+        let err = make_dom_exception("InvalidStateError", "the file has changed");
         match map_rejection(err) {
             StorageError::Internal(msg) => {
-                assert_eq!(msg, "the quota has been exceeded");
+                assert_eq!(msg, "the file has changed");
             }
             other => panic!("expected StorageError::Internal, got {other:?}"),
         }
@@ -1002,9 +1044,14 @@ mod drain_loop {
     use async_trait::async_trait;
     use futures::StreamExt;
     use wafer_block::{OutputStream, StreamEvent};
+    use wafer_run::{ErrorCode, WaferError};
     use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::{drain_into, ChunkSource};
+
+    fn failed(text: String) -> WaferError {
+        WaferError::new(ErrorCode::Internal, text)
+    }
 
     /// A scripted source: each `next_chunk` pops the front of `script`.
     struct Scripted {
@@ -1062,7 +1109,7 @@ mod drain_loop {
     ) -> (Vec<StreamEvent>, u32) {
         let (source, released) = Scripted::new(script);
         let (stream, sink, cancel) = OutputStream::new_streaming_with_capacity(32);
-        drain_into(source, cap, "test read", sink, cancel).await;
+        drain_into(source, cap, "test read", failed, sink, cancel).await;
         (stream.collect::<Vec<_>>().await, released.get())
     }
 
@@ -1151,7 +1198,7 @@ mod drain_loop {
         let (_stream, sink, cancel) = OutputStream::new_streaming_with_capacity(4);
         cancel.cancel();
 
-        drain_into(source, None, "test read", sink, cancel).await;
+        drain_into(source, None, "test read", failed, sink, cancel).await;
 
         assert_eq!(released.get(), 1);
     }
@@ -1162,7 +1209,7 @@ mod drain_loop {
         let (stream, sink, cancel) = OutputStream::new_streaming_with_capacity(4);
         drop(stream);
 
-        drain_into(source, None, "test read", sink, cancel).await;
+        drain_into(source, None, "test read", failed, sink, cancel).await;
 
         assert_eq!(released.get(), 1);
     }
@@ -1318,6 +1365,41 @@ mod cached_service {
         assert_eq!(info.content_type, "text/css");
         assert_eq!(info.size, 15);
         assert_eq!(opfs_reads(), before);
+    }
+
+    /// The key of a folder, and one below an object, name no object, and none
+    /// can be stored there. What is stored stays.
+    #[wasm_bindgen_test]
+    async fn a_folder_is_not_an_object() {
+        let svc = fresh_storage();
+        svc.put(FOLDER, "guide/index.html", b"the guide", "text/html")
+            .await
+            .expect("put");
+
+        for key in ["guide", "guide/index.html/x"] {
+            let got = svc.get(FOLDER, key).await.map(|(_, info)| info);
+            assert!(matches!(got, Err(StorageError::NotFound)), "{key}: {got:?}");
+            let got = svc.get_streaming(FOLDER, key).await.map(|(_, info)| info);
+            assert!(matches!(got, Err(StorageError::NotFound)), "{key}: {got:?}");
+            let got = svc.delete(FOLDER, key).await;
+            assert!(matches!(got, Err(StorageError::NotFound)), "{key}: {got:?}");
+
+            let put = svc.put(FOLDER, key, b"other", "text/plain").await;
+            assert!(
+                matches!(put, Err(StorageError::InvalidArgument(_))),
+                "{key}: {put:?}"
+            );
+            let data = InputStream::from_bytes(b"other".to_vec());
+            let put = svc.put_streaming(FOLDER, key, data, "text/plain").await;
+            assert!(
+                matches!(put, Err(StorageError::InvalidArgument(_))),
+                "{key}: {put:?}"
+            );
+        }
+
+        forget_cache();
+        let (data, _) = svc.get(FOLDER, "guide/index.html").await.expect("get");
+        assert_eq!(data, b"the guide");
     }
 
     /// What a put caches is what OPFS answers for the same bytes, so a hit

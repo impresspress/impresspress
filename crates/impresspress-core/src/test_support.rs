@@ -5694,13 +5694,15 @@ impl InMemoryStorageService {
         hold
     }
 
-    /// Make the next `put` refuse with `message`, storing nothing.
+    /// Make the next `put` refuse as a full store does, storing nothing.
+    /// `message` is the store's own text, which is for the log: a caller is told
+    /// that the storage is full.
     pub fn fail_next_put(&self, message: &str) {
         *self.fail_next_put.lock().expect("fail_next_put mutex") = Some(message.to_string());
     }
 
-    /// Make the next `put` of `folder`/`key` refuse with `message`, storing
-    /// nothing. Other objects' `put`s are unaffected.
+    /// Make the next `put` of `folder`/`key` refuse like [`Self::fail_next_put`],
+    /// storing nothing. Other objects' `put`s are unaffected.
     pub fn fail_next_put_to(&self, folder: &str, key: &str, message: &str) {
         self.fail_puts
             .lock()
@@ -5709,7 +5711,7 @@ impl InMemoryStorageService {
     }
 
     /// Leave room for `puts` more `put`s, and refuse every one after them with
-    /// `message`, storing nothing, until [`Self::free`]. Reads and deletes go
+    /// `message` like [`Self::fail_next_put`], until [`Self::free`]. Reads and deletes go
     /// on working, as they do on a full disk, and each object deleted makes
     /// room for one more.
     pub fn fill_after(&self, puts: usize, message: &str) {
@@ -5830,7 +5832,7 @@ impl wafer_core::interfaces::storage::service::StorageService for InMemoryStorag
             .expect("fail_next_put mutex")
             .take()
         {
-            return Err(wafer_core::interfaces::storage::service::StorageError::Internal(message));
+            return Err(wafer_core::interfaces::storage::service::StorageError::Full(message));
         }
         if let Some(message) = self
             .fail_puts
@@ -5838,14 +5840,12 @@ impl wafer_core::interfaces::storage::service::StorageService for InMemoryStorag
             .expect("fail_puts mutex")
             .remove(&(folder.to_string(), key.to_string()))
         {
-            return Err(wafer_core::interfaces::storage::service::StorageError::Internal(message));
+            return Err(wafer_core::interfaces::storage::service::StorageError::Full(message));
         }
         if let Some((room, message)) = self.full.lock().expect("full mutex").as_mut() {
             let Some(left) = room.checked_sub(1) else {
                 return Err(
-                    wafer_core::interfaces::storage::service::StorageError::Internal(
-                        message.clone(),
-                    ),
+                    wafer_core::interfaces::storage::service::StorageError::Full(message.clone()),
                 );
             };
             *room = left;

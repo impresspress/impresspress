@@ -5,9 +5,10 @@
 
 use futures::StreamExt;
 use impresspress_core::streaming::UploadPartBuffer;
-use wafer_block::{common::ErrorCode, InputStream, OutputStream, WaferError};
-use wafer_core::interfaces::storage::service::{
-    FolderInfo, ListOptions, ObjectInfo, ObjectList, StorageError, StorageService,
+use wafer_block::{InputStream, OutputStream};
+use wafer_core::interfaces::storage::{
+    handler::storage_error_to_wafer,
+    service::{FolderInfo, ListOptions, ObjectInfo, ObjectList, StorageError, StorageService},
 };
 use worker::*;
 
@@ -338,10 +339,9 @@ impl StorageService for R2StorageService {
                     }
                     Some(Err(e)) => {
                         let _ = sink
-                            .error(WaferError::new(
-                                ErrorCode::Internal,
-                                format!("R2 read body {r2_key}: {e}"),
-                            ))
+                            .error(storage_error_to_wafer(StorageError::Internal(format!(
+                                "R2 read body {r2_key}: {e}"
+                            ))))
                             .await;
                         return;
                     }

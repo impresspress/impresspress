@@ -22,7 +22,7 @@ use std::sync::Arc;
 use futures::{Stream, StreamExt};
 use wafer_core::{
     clients::storage,
-    interfaces::storage::service::{StorageError, StorageService},
+    interfaces::storage::{handler::storage_error_to_wafer, service::StorageService},
 };
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
@@ -53,13 +53,10 @@ pub async fn read_direct(
     sha256: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, WaferError> {
-    let (body, info) = storage.get_streaming(folder, key).await.map_err(|e| {
-        let code = match e {
-            StorageError::NotFound => ErrorCode::NotFound,
-            _ => ErrorCode::Internal,
-        };
-        WaferError::new(code, e.to_string())
-    })?;
+    let (body, info) = storage
+        .get_streaming(folder, key)
+        .await
+        .map_err(storage_error_to_wafer)?;
     check(info.size, body.body_stream_or_error(), sha256, max_bytes).await
 }
 

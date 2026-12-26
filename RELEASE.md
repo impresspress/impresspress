@@ -136,6 +136,23 @@ is 90, which is enough.
 A server that was ended by force keeps every write it had finished: the next
 start reads all three files.
 
+### Storage: a folder's address, and a full disk
+
+**What changes.** On a server and in the browser, `/guide` shows
+`guide/index.html`, and is a 404 where the folder has no such page.
+
+When storage fails, the answer says "internal storage error", and the log has the
+detail in the line "storage internal error". When the disk is full, or a quota is used up, it
+says "the storage is full".
+
+On a server, a link in the storage folder that leads to a file is listed with the
+size of that file, and one that leads to a folder is not listed. Deleting a link
+removes the link, and never what it leads to.
+
+**Who has to act.** Whoever has written a storage service of their own. Return
+`StorageError::Full` where there is no more room. The text of
+`StorageError::Internal` goes to the log only.
+
 ### HTTPS: `Strict-Transport-Security` is for the site's own host
 
 **What changes.** The header is `max-age=31536000`. It was

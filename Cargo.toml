@@ -43,25 +43,25 @@ license = "MIT"
 
 [workspace.dependencies]
 # WAFER runtime (git deps pinned to rev)
-wafer-run = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74", default-features = false }
-wafer-block = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-core = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-sql-utils = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-block-cors = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-block-crypto = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-block-http-listener = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-block-inspector = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-block-local-storage = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-block-network = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-block-readonly-guard = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-block-router = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-block-s3 = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-block-security-headers = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-block-sqlite = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-block-web = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-block-postgres = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-block-fastembed = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
-wafer-net-security = { git = "https://github.com/wafer-run/wafer-run", rev = "763e132d0307659737f65f66974429302ce5df74" }
+wafer-run = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c", default-features = false }
+wafer-block = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-core = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-sql-utils = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-block-cors = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-block-crypto = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-block-http-listener = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-block-inspector = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-block-local-storage = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-block-network = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-block-readonly-guard = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-block-router = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-block-s3 = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-block-security-headers = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-block-sqlite = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-block-web = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-block-postgres = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-block-fastembed = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
+wafer-net-security = { git = "https://github.com/wafer-run/wafer-run", rev = "e38368fbcdaf551e4ec90cb6955f08bb8148c72c" }
 
 # Core
 async-trait = "0.1.92"

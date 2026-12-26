@@ -651,7 +651,7 @@ async fn a_rollback_whose_workspace_update_fails_changes_nothing() {
     let rollback_path = format!("/b/dev/api/generations/{id1}/rollback");
     let (status, message) = refusal(dev_post(&ctx, &rollback_path, json!({})).await).await;
     assert_eq!(status, 500, "{message}");
-    assert!(message.contains("disk is full"), "{message}");
+    assert!(message.contains("the storage is full"), "{message}");
 
     // What was live is live, in the folder, in the workspace and in the
     // ledger, and the generation that did not make it says why.
@@ -1768,7 +1768,7 @@ async fn what_a_failed_publish_added_makes_room_for_what_it_replaced() {
     let (status, message) = refusal(roll_back(&ctx, &ctx, &target).await).await;
     assert_eq!(status, 500, "{message}");
     assert!(
-        message.contains("disk is full") && !message.contains("restoring"),
+        message.contains("the storage is full") && !message.contains("restoring"),
         "{message}"
     );
     assert_eq!(served_all(&ctx, &SITE).await, ["no a.css", "b2", "v1"]);
@@ -1826,7 +1826,7 @@ async fn nothing_new_is_published_until_a_failed_publish_is_put_back() {
     }
     for answer in answers {
         assert!(
-            answer.contains(&owed.failed) && answer.contains("disk is full"),
+            answer.contains(&owed.failed) && answer.contains("the storage is full"),
             "{answer}"
         );
     }
@@ -1857,8 +1857,8 @@ async fn the_status_shows_a_failed_publish_until_it_is_put_back() {
         })
     );
     for said in [
-        "publishing the site failed: disk is full",
-        "restoring the previous site failed: disk is full",
+        "publishing the site failed: the storage is full",
+        "restoring the previous site failed: the storage is full",
         "the next publish or start tries again",
     ] {
         assert!(owed.message.contains(said), "{}", owed.message);
@@ -2094,7 +2094,10 @@ async fn a_start_removes_what_a_failed_first_publish_left() {
     )
     .await;
     assert_eq!(status, 500, "{message}");
-    assert!(message.contains("disk is gone"), "{message}");
+    assert!(
+        message.contains("restoring the previous site failed: internal storage error"),
+        "{message}"
+    );
     assert_eq!(served_all(&ctx, &SITE).await, ["a1", "b1", "no index.html"]);
 
     activation::converge_on_boot(&ctx, &ctx.dev_shared())
@@ -2813,7 +2816,7 @@ async fn a_publish_that_fails_after_the_swap_restores_the_previous_runtime_and_s
     .await
     .expect_err("a publish that fails must fail the activation");
     assert!(
-        matches!(&err, ActivationError::Storage(m) if m.contains("disk is on fire")),
+        matches!(&err, ActivationError::Storage(m) if m.contains("the storage is full")),
         "{err:?}"
     );
     assert_eq!(err.status(), 500);
@@ -2931,7 +2934,7 @@ async fn a_restore_that_fails_is_reported_alongside_the_publish_failure() {
     .expect_err("a publish that fails must fail the activation");
 
     let message = err.to_string();
-    assert!(message.contains("disk is on fire"), "{message}");
+    assert!(message.contains("the storage is full"), "{message}");
     assert!(
         message.contains("restoring the previous runtime also failed")
             && message.contains("the runtime slot is empty"),
