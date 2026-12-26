@@ -418,6 +418,7 @@ async fn provision(db: &Arc<dyn DatabaseService>) -> PreparedRuntimePlan {
     .await
     .expect("the deploy funnel runs");
     assert!(report.ok, "provisioning must succeed: {report:#?}");
+    assert!(report.no_administrator, "a new site has none: {report:#?}");
     let exporter = built
         .exporter
         .as_ref()

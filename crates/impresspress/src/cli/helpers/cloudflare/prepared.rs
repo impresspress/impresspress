@@ -658,6 +658,7 @@ pub(super) mod tests {
             seed: StepOutcome::succeeded(),
             blocks: vec![BlockInitOutcome::succeeded("impresspress/admin")],
             degraded: Vec::new(),
+            no_administrator: false,
             ok: true,
         };
         let body = serde_json::to_vec(&serde_json::json!({

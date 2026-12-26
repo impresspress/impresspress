@@ -40,14 +40,29 @@ no administrator:
 - If not, delete them before you deploy this version, with
   `wrangler secret delete <name> --config target/impresspress-cloudflare/wrangler.toml`
   in the project's folder.
-- Is only the address set, and does the site have no accounts at all? Then the
-  deploy stops and names what is missing. Set the password or the token too, or
-  delete the address.
+- Is only the address set? It gives nobody. The deploy goes on and says at its
+  end what to set.
 
 **What you may do.** Delete the password or the token once the administrator can
 sign in. While one is set, each new instance of the Worker asks the database
 whether there is an administrator. A site whose own code hands these secrets on
 can take that code out.
+
+### A site starts without its first administrator
+
+**What changes.** With only the address set
+(`WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL`), or with a
+`..._BOOTSTRAP_ADMIN_TOKEN` that is too short, a site without any account did
+not start, and a Cloudflare deploy stopped. Now it starts, without an
+administrator, and logs an error that says what to set. After that, the next
+start or deploy sets the administrator up. This holds for a native server, on
+Cloudflare and in the browser.
+
+`impresspress deploy --target cloudflare` says at its end when the site has no
+administrator, with the commands to run.
+
+**Who has to act.** Whoever relied on the failed start to notice this: look for
+"the site has no administrator" in the log.
 
 ### Your own pages: a native server serves them from their folder
 

@@ -66,6 +66,15 @@ export default {
   name: "first-admin",
   shape: "impresspress-site",
   async run(d) {
+    // An address alone creates nobody. The deploy goes on and reports it, and
+    // the Worker's log says what is missing.
+    await d.start("candidate", { vars: { [EMAIL_KEY]: EMAIL } });
+    let mark = d.mark();
+    const alone = await d.prepare();
+    assert.equal(alone.status, 200, `prepare with an address alone: ${alone.body}`);
+    assert.equal(JSON.parse(alone.body).init_report.no_administrator, true);
+    await d.logLine((line) => line.includes("no administrator") && line.includes(PASSWORD_KEY), mark);
+
     // An address and a password reach the deploy, which stops at the hasher.
     await d.start("candidate", { vars: { [EMAIL_KEY]: EMAIL, [PASSWORD_KEY]: PASSWORD } });
     const stopped = await d.prepare();
@@ -81,6 +90,14 @@ export default {
     assert.deepEqual(await installed(d), [sha256(token("deploy"))], "the deploy's token");
     await assertNowhere(d, token("deploy"), "deploy with a token", [plan]);
 
+    // With an administrator there is nothing to report.
+    const grant = '"impresspress__admin__user_roles"';
+    await d.rows(`INSERT INTO ${grant} (id, user_id, role, created_at, updated_at) VALUES ('g1', 'u1', 'admin', '', '')`);
+    const settled = await d.prepare();
+    assert.equal(settled.status, 200, `prepare: ${settled.body}`);
+    assert.ok(!("no_administrator" in JSON.parse(settled.body).init_report), settled.body);
+    await d.rows(`DELETE FROM ${grant} WHERE id = 'g1'`);
+
     // Without a secret there is nothing to use.
     await d.deploy();
     assertServed(await d.fetch("/b/auth/login"), "without a secret");
@@ -89,7 +106,7 @@ export default {
     // One that is set after the deploy reaches the next cold isolate, by a
     // fetch, and the cron after it finds the same runtime.
     await d.start("final", { vars: { [TOKEN_KEY]: token("fetch") } });
-    let mark = d.mark();
+    mark = d.mark();
     const login = await d.fetch("/b/auth/login");
     assertServed(login, "with a token");
     assert.ok((await installed(d)).includes(sha256(token("fetch"))), "the fetch's token");

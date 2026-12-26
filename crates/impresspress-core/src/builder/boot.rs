@@ -246,6 +246,11 @@ pub struct BootReport {
     /// serialized, and an absent one reads as empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded: Vec<DegradedBlock>,
+    /// Whether the site has no administrator after this boot. Asked by the
+    /// deploy funnel alone ([`super::boot_deploy_runtime`]), and `true` alone is
+    /// serialized, as with [`Self::degraded`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_administrator: bool,
     /// True iff every step and every block init succeeded.
     pub ok: bool,
 }
@@ -648,6 +653,7 @@ pub async fn boot(
         seed,
         blocks,
         degraded,
+        no_administrator: false,
         ok,
     })
 }

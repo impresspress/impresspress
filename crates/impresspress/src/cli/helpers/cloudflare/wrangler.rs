@@ -775,12 +775,10 @@ fn set_pepper_command(name: &str, out_dir: &Path) -> String {
 /// - The pepper settings: the main Worker does not read them, because the
 ///   pepper belongs to the password-hasher Worker. A key put here would
 ///   pepper nothing, and a `REQUIRED` here would require nothing.
-/// - The bootstrap-admin email and password: a consumer that forwards them
-///   to the auth block (the webmcp demo reads them with `Env::secret`, which
-///   returns a `[vars]` entry of the same name as well) creates the first
-///   admin from them, so the pair is an admin login and goes in as Worker
-///   secrets.
-/// - The bootstrap token, which a consumer may forward instead: whoever has it
+/// - The bootstrap-admin email and password: the Worker creates the first admin
+///   from them (`Env::secret` returns a `[vars]` entry of the same name as
+///   well), so the pair is an admin login and goes in as Worker secrets.
+/// - The bootstrap token, which may be set instead: whoever has it
 ///   creates the first admin at `/b/auth/bootstrap`, with a password of their
 ///   own.
 /// - The token secret, which signs every session, and the deploy token, which
@@ -873,14 +871,6 @@ fn refuse_first_admin_in_vars(
     let worker = Worker::main(cfg);
     let line = |arguments: String| format!("\n     {}", worker.command(&arguments));
 
-    let mut remove = "Take them out of the overrides.".to_string();
-    if has(password) && !has(email) {
-        remove += &format!(
-            " If the site has no accounts yet and {email} is a secret of the Worker, delete \
-             that too, because such a site does not start with the email alone:{}",
-            line(format!("secret delete {email}"))
-        );
-    }
     let mut set = String::new();
     let mut spent = String::new();
     let token_alone = !has(email) && !has(password);
@@ -907,7 +897,7 @@ fn refuse_first_admin_in_vars(
         "the wrangler overrides set {}, for the first administrator. There it is plain text, in \
          the file and in the Cloudflare dashboard, and whoever reads it can become that \
          administrator. Run the wrangler commands of these steps {}.\n\
-         1. {remove}\n\
+         1. Take them out of the overrides.\n\
          2. Run `impresspress deploy --target cloudflare`. If the site has an administrator, \
          that was all.\n\
          3. If it has none, set as secrets:{set}\n\
@@ -916,6 +906,57 @@ fn refuse_first_admin_in_vars(
          each new instance of the Worker asks the database whether there is an administrator:\
          {spent}",
         found.join(", "),
+        in_the_account(&cfg.account_id)
+    )
+}
+
+/// What a deploy says at its end about a site without an administrator:
+/// `secrets` are the names of the Worker's secrets, and what is missing among
+/// the ones for the first administrator is what to set.
+pub fn first_admin_advice(secrets: &[String], cfg: &CloudflareConfig) -> String {
+    use impresspress_core::{
+        blocks::auth::config::{BOOTSTRAP_ADMIN_TOKEN_HOURS, BOOTSTRAP_ADMIN_TOKEN_MIN_LEN},
+        config_vars::FIRST_ADMIN_KEYS,
+    };
+    let [email, password, token] = FIRST_ADMIN_KEYS;
+    let has = |key: &str| secrets.iter().any(|name| name == key);
+    let (why, set) = match (has(email), has(password), has(token)) {
+        (true, true, _) => (
+            format!(
+                "The address in {email} belongs to an account, and the first administrator is \
+                 always a new one. Set another address"
+            ),
+            vec![email],
+        ),
+        (_, _, true) => (
+            format!(
+                "Whoever enters the value of {token} at /b/auth/bootstrap within \
+                 {BOOTSTRAP_ADMIN_TOKEN_HOURS} hours of the deploy that first read it becomes \
+                 the administrator. If it is not accepted, set another random text of at least \
+                 {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters"
+            ),
+            vec![token],
+        ),
+        (true, false, _) => (
+            format!("{email} is set, but not its password. Set that too"),
+            vec![password],
+        ),
+        (false, true, _) => (
+            format!("{password} is set, but not its address. Set that too"),
+            vec![email],
+        ),
+        (false, false, _) => (
+            "Set the address and the password for the first one".to_string(),
+            vec![email, password],
+        ),
+    };
+    let worker = Worker::main(cfg);
+    let commands: String = set
+        .iter()
+        .map(|name| format!("\n  {}", worker.command(&format!("secret put {name}"))))
+        .collect();
+    format!(
+        "The site has no administrator yet. {why}, {}, and deploy again:{commands}",
         in_the_account(&cfg.account_id)
     )
 }

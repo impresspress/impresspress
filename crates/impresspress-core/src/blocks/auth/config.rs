@@ -37,8 +37,8 @@ pub const SESSION_LIFETIME_DAYS_KEY: &str = "WAFER_RUN_SHARED__AUTH__SESSION_LIF
 /// [`BOOTSTRAP_ADMIN_PASSWORD_KEY`].
 ///
 /// Provisioning reads it while the site has no administrator
-/// (`auth::bootstrap::run`); set alone, a site without any account refuses to
-/// start. No sign-in reads it, so it grants nothing afterwards and may be
+/// (`auth::bootstrap::run`); set alone it creates nobody,
+/// and the start says so. No sign-in reads it, so it grants nothing afterwards and may be
 /// cleared. The dev sandbox's one-click entry (`dev::enter`) still reads it
 /// to sign in to the seeded account, and offers the login page when it is
 /// cleared.
