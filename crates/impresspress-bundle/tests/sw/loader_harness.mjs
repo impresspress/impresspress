@@ -232,8 +232,9 @@ function element() {
 ///                 a newer version that installs and then activates (taking
 ///                 the page); `'fails'`, one the browser discards while
 ///                 installing; `'never ends'`, one that goes on installing,
-///                 so that no `update()` or `register()` settles any
-///                 more, and each wait runs out in the next turn;
+///                 so that no `update()` or `register()` settles, and each
+///                 wait runs out in the next turn, until the test ends it
+///                 (`endInstall`, with the state it ends in);
 ///                 `'active'`, a newer version that had already activated
 ///                 before this page asked — and, where the page is
 ///                 `controlled`, already took it; nothing, by default
@@ -246,9 +247,8 @@ function element() {
 ///                 the wait for it runs out at once. Where the origin has a
 ///                 registration (`registeredUrl`), each version registered
 ///                 over it is a new one, left `waiting` there in its place.
-///                 `'stalls-installing'`: the same, but each version is left
-///                 `installing` — its install never finishes. `'late'`: one
-///                 that activates a moment after that wait has run out
+///                 `'late'`: one that activates a moment after that wait has
+///                 run out
 /// - `secure`    — whether the page is a secure context (`window
 ///                 .isSecureContext`); `false` is the same shell served over
 ///                 plain http at a LAN address
@@ -310,8 +310,7 @@ export function loadShell({
   directory = 'resolves',
   writable = true
 } = {}) {
-  // A newly registered version that never activates, either way.
-  const stalls = installs === 'stalls' || installs === 'stalls-installing';
+  const stalls = installs === 'stalls';
   // Registrations, erasures and clearings, in the order they happened.
   const events = [];
   const sessionStorage = storage(session, () => events.push('clear sessionStorage'));
@@ -445,6 +444,21 @@ export function loadShell({
   let registration = null;
   // What this load registered, where the origin had nothing.
   let made;
+  // For `update: 'never ends'`: what a browser keeps every `update()` and
+  // `register()` waiting for, and the end of it as `state`.
+  let installEnded = false;
+  let letGoOn;
+  const installEnd = new Promise((resolve) => (letGoOn = resolve));
+  const endInstall = (state) => {
+    const incoming = registration.installing;
+    installEnded = true;
+    registration.installing = null;
+    if (state === 'installed') registration.waiting = incoming;
+    if (state === 'activated') registration.active = incoming;
+    incoming.state = state;
+    incoming.fire();
+    letGoOn();
+  };
   let updates = 0;
   // A version of the registration other than the stub `worker`: it keeps
   // its own state, tells its listeners when that changes, and takes the page
@@ -550,11 +564,9 @@ export function loadShell({
       if (installs === 'after one') worker.state = registered === 1 ? 'redundant' : 'activated';
       if (stalls && registeredUrl !== undefined) {
         const current = await serviceWorker.getRegistration();
-        const installing = installs === 'stalls-installing';
-        const stalled = version(installing ? 'installing' : 'installed');
+        const stalled = version('installed');
         stalled.scriptURL = new URL(url, ORIGIN).href;
-        current.installing = installing ? stalled : null;
-        current.waiting = installing ? null : stalled;
+        current.waiting = stalled;
         return current;
       }
       if (installs === 'late') {
@@ -565,8 +577,8 @@ export function loadShell({
           [...workerListeners].forEach((l) => l({}));
         }, 20);
       }
-      if (update === 'never ends' && registeredUrl !== undefined) return new Promise(() => {});
-      made = { active: worker, update: () => (update === 'never ends' ? new Promise(() => {}) : Promise.resolve()) };
+      if (update === 'never ends') await installEnd;
+      made = { active: worker, update: async () => {} };
       return made;
     },
     // The registration the origin already has, if any: `registeredUrl` is
@@ -598,9 +610,9 @@ export function loadShell({
       registration.update = async () => {
         updates += 1;
         if (update === 'installs' || update === 'fails') registration.installing = incoming();
-        if (update === 'never ends') {
+        if (update === 'never ends' && !installEnded) {
           registration.installing ??= version('installing');
-          return new Promise(() => {});
+          return installEnd;
         }
       };
       return registration;
@@ -666,12 +678,14 @@ export function loadShell({
   if (writable === true) FileHandle.prototype.createWritable = async () => {};
   // The Web Locks this tab holds now, by name.
   const held = new Set();
+  // The end of the last request for each lock.
+  const turns = new Map();
   // Each request, with the locks held when it was made.
   const asking = [];
   let takenElsewhere = eraseLockTaken;
   let giveEraseLock = () => {};
   if (locks) {
-    // One tab, so a lock is always free: what a test reads is that the
+    // One tab, so only its own work can hold a lock: what a test reads is that the
     // work was done holding it. The recovery lock's requests are recorded
     // with the state they were made in.
     navigator.locks = {
@@ -689,9 +703,12 @@ export function loadShell({
             signal?.addEventListener('abort', () => refused(new DOMException('The request was aborted.', 'AbortError')));
           });
         }
-        // One that is just being let go is free a moment later.
-        if (held.has(name)) await new Promise((resolve) => setImmediate(resolve));
-        if (held.has(name)) throw new Error(`the lock ${name} was requested while held`);
+        // One this tab holds is waited for, in the order asked. Work that asks
+        // for the lock it holds never ends, and nor does its test.
+        const before = turns.get(name);
+        let over;
+        turns.set(name, new Promise((resolve) => (over = resolve)));
+        await before;
         if (name === RECOVERY_LOCK) {
           lockRequests.push({ name, registrations: registered, unregistered, opfs: [...opfs] });
         }
@@ -700,6 +717,7 @@ export function loadShell({
           return await act({ name });
         } finally {
           held.delete(name);
+          over();
         }
       }
     };
@@ -846,6 +864,7 @@ export function loadShell({
     erasedHolding,
     registeredHolding,
     heldNow: () => [...held],
+    endInstall,
     asking,
     /// Another tab bringing in a new worker, which takes this page as well. The
     /// one there was takes no page again.

@@ -707,25 +707,34 @@ test('"Keep waiting" leads into the app after another tab has reset it', async (
 });
 
 // The replacement another tab has registered goes on installing, as the host does
-// not finish its answer. "Restart it" here ends on buttons that work, and they
-// lead into the app once the host answers.
-test('"Restart it" while the replacement of another tab does not finish installing asks again', async ({ browser }) => {
+// not finish its answer. "Restart it" here ends on buttons that work, each time.
+// Once the host answers, both tabs go into the app on that one replacement.
+test('"Restart it" while the replacement of another tab does not finish installing asks, and joins it', async ({ browser }) => {
   test.setTimeout(180_000);
   await withSlowStart(browser, async ({ page, context, server }) => {
+    const replacement = () =>
+      page.evaluate(async () => {
+        const registration = await navigator.serviceWorker.getRegistration();
+        return (registration?.installing ?? registration?.waiting ?? registration?.active)?.scriptURL;
+      });
     const other = context.pages()[1];
     await other.getByRole('button', { name: 'Restart it' }).click();
     await expect.poll(() => server.held(), { timeout: 30_000 }).toBe(2);
+    const registered = await replacement();
+    expect(registered).toContain('?recovery=');
 
     const restart = page.getByRole('button', { name: 'Restart it' });
-    await restart.click();
-    // Ten seconds for the install, and ten for the version to start.
-    await expect(page.getByText(/^The new version has not started yet/)).toBeVisible({ timeout: 40_000 });
-    await expect(restart).toBeEnabled();
-    await expect(page.getByRole('button', { name: 'Reset local data and reload' })).toBeEnabled();
+    for (let time = 0; time < 2; time += 1) {
+      await restart.click();
+      // The button has another label from the click until the page asks.
+      await expect(restart).toBeEnabled({ timeout: 20_000 });
+      await expect(page.getByText(/^The new version has not started yet/)).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Reset local data and reload' })).toBeEnabled();
+    }
 
-    await restart.click();
     server.release();
-    await expect(page.locator('input#email')).toBeVisible({ timeout: 60_000 });
+    for (const tab of [page, other]) await expect(tab.locator('input#email')).toBeVisible({ timeout: 60_000 });
+    expect(await replacement()).toBe(registered);
     expect(await stored(page)).toContain(WITNESS);
   }, true);
 });
