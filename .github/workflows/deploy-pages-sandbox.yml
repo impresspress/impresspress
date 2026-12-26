@@ -1,0 +1,119 @@
+name: Deploy pages-sandbox
+
+# Puts one named commit of `main` on sandbox.impresspress.org:
+#
+#   gh workflow run deploy-pages-sandbox.yml -f commit=<40 characters>
+#
+# By hand only, and `scripts/check-deploy-triggers.sh` holds it to that. The
+# first deploy makes the Worker and the address and is not done here
+# (`examples/pages-sandbox/README.md`, "Deploy").
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'The commit of main to deploy: its full name, 40 characters'
+        required: true
+        type: string
+      go_back:
+        description: 'The address is at a newer commit, and going back is meant'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One after the other, so that the second compares with what the first put there.
+concurrency:
+  group: deploy-pages-sandbox
+  cancel-in-progress: false
+
+jobs:
+  # Holds no secret, and hands on the commit only when it has passed. What was
+  # typed reaches the script as a variable and is never part of a command.
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      # `--ref` can start another branch's copy of this file, with other checks.
+      - name: Only as main has this workflow
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::start this from main, not from $GITHUB_REF"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the commit
+        id: commit
+        env:
+          COMMIT: ${{ inputs.commit }}
+          GO_BACK: ${{ inputs.go_back }}
+        run: |
+          scripts/check-deploy-commit.sh https://sandbox.impresspress.org examples/pages-sandbox
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+
+      # From here to the bundle as `deploy-dev-sandbox.yml` does it, where the
+      # pins are explained. There is no compiler: nothing compiles in a sandbox
+      # of pages.
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - name: Install wasm-pack
+        uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa  # v0.4.0
+        with:
+          version: 'v0.15.0'
+
+      - name: Pre-build impresspress-web wasm (build.rs prereq)
+        run: scripts/wasm-pack-locked.sh crates/impresspress-web build --target web --release --out-dir pkg
+
+      - name: Install impresspress CLI
+        run: |
+          scripts/check-cargo-lock.sh crates/impresspress
+          cargo install --path crates/impresspress --locked
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # The file is what the next run compares its commit with.
+      - name: Build examples/pages-sandbox
+        run: |
+          examples/pages-sandbox/build.sh
+          git rev-parse HEAD > examples/pages-sandbox/dist/deployed-commit.txt
+
+      # Once more, with what is live now. The build took minutes, and "Re-run
+      # failed jobs" repeats this job alone, perhaps days after `check`. The
+      # script is main's, as in `check`, and not the copy the commit has.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          path: from-main
+
+      - name: Check the commit again
+        working-directory: from-main
+        env:
+          COMMIT: ${{ needs.check.outputs.commit }}
+          GO_BACK: ${{ inputs.go_back }}
+        run: scripts/check-deploy-commit.sh https://sandbox.impresspress.org examples/pages-sandbox
+
+      - name: Deploy to Cloudflare Workers
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd  # v3
+        with:
+          workingDirectory: examples/pages-sandbox
+          command: deploy
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

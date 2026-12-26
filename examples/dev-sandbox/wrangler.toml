@@ -13,7 +13,8 @@ not_found_handling = "single-page-application"
 # with the top level; `name` and `routes` are per environment. `[assets]`
 # still points at `./dist`, so a deploy is always "build THIS seed into
 # dist/, then deploy THIS environment" — the two lines the README keeps
-# together, and the matrix in deploy-dev-sandbox.yml keys on one variable.
+# together. No merge deploys this environment: it stays at what was last put
+# there by hand.
 [env.bootstrap]
 name = "impresspress-build-bootstrap"
 routes = [{ pattern = "build-bootstrap.impresspress.org", custom_domain = true }]

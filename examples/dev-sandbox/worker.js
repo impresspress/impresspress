@@ -1,5 +1,6 @@
-// dev.impresspress.org's Cloudflare Worker: hands every request to the static
-// asset store, unchanged.
+// The Cloudflare Worker of every sandbox (dev, build-bootstrap and
+// `examples/pages-sandbox`): hands every request to the static asset store,
+// unchanged.
 //
 // No COOP/COEP rule here, and that is deliberate. The in-browser Rust
 // toolchain needs `/b/dev` to be cross-origin isolated AND the compiler

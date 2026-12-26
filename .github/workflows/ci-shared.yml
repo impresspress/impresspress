@@ -136,6 +136,11 @@ jobs:
       - name: Lint — every rust-cache step saves on main only
         run: bash scripts/check-rust-cache-save-if.sh
 
+      - name: Lint — a merge deploys dev.impresspress.org and the demo only
+        run: |
+          bash scripts/check-deploy-triggers.sh
+          bash scripts/test-deploy-checks.sh
+
       # The D1 budget counts calls since wafer-run f9edcf43 (WR-4). The
       # compiler catches the removed items; this catches a comment, a detail
       # code string, a var or a TOML key that still names the per-statement
