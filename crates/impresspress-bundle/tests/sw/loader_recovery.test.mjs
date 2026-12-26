@@ -1181,7 +1181,7 @@ test('a death recorded long ago is forgotten, and a cause with no id matches non
   assert.deepEqual(anonymous.registeredUrls, [REPLACEMENT]);
 });
 
-test('the buttons do not redo a recovery another tab has done', async () => {
+test('"Try again" does not redo a recovery another tab has done', async () => {
   // This tab sat on the stopped screen while another recovered from the
   // same death: the harness's Cache Storage is this one tab's, so the other
   // tab's record is written into it between the screen and the click.
@@ -1214,6 +1214,29 @@ test('the buttons do not redo a recovery another tab has done', async () => {
   // erase lock, taken before the replacement was registered.
   assert.equal(alone.lockRequests.length, 2);
   assert.ok(alone.erasedHolding[0].includes('__impresspress_erase'));
+});
+
+test('a reset erases, whatever another tab has recovered', async () => {
+  // As above, with the other button: the app the other tab brought back runs
+  // on the data this person now wants gone.
+  const shell = loadShell({
+    path: '/b/auth/login',
+    stop: left('start', NOW, DEATH),
+    registeredUrl: `${ORIGIN}/sw.js?recovery=77`,
+    now: NOW,
+    session: { [RECOVERY_DONE]: 'restarted' }
+  });
+  await shell.booted;
+  await shell.recordElsewhere(DEATH.id);
+
+  await shell.stuck('impresspress-reset').click();
+  assert.deepEqual(shell.opfs(), []);
+  assert.deepEqual(shell.registeredUrls, [REPLACEMENT], 'on a replacement of its own');
+  assert.deepEqual(shell.events.slice(-ERASED.length), ERASED, 'after that one has taken over');
+  assert.ok(shell.erasedHolding[0].includes('__impresspress_erase'));
+  assert.deepEqual(shell.heldNow(), []);
+  assert.equal(shell.session.getItem(RECOVERY_DONE), null);
+  assert.deepEqual(shell.location.replaced, [`${ORIGIN}/`]);
 });
 
 test('a browser with no Web Locks recovers and resets the same', async () => {

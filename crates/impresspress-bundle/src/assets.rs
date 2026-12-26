@@ -263,9 +263,7 @@ mod tests {
         // (`tests/sw/loader_recovery.test.mjs` drives every road.)
         assert_eq!(body.matches("await eraseData()").count(), 1);
         assert!(
-            body.contains(
-                "if (erase && replaced) {\n                    const erased = await eraseData();"
-            ),
+            body.contains("if (erase) {\n                    const erased = await eraseData();"),
             "something other than the reset erases"
         );
         // The automatic recovery runs from exactly one place — a cause the

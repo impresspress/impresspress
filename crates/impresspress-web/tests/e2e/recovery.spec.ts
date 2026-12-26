@@ -1,7 +1,9 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { test, expect, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { chromium, test, expect, type Browser, type BrowserContext, type Page } from '@playwright/test';
 import { serveGated, type GatedServer } from './fixtures/gated-server';
 import { DATABASE, databaseBytes, onTheDatabase } from './fixtures/stored-database';
 import {
@@ -28,7 +30,8 @@ import {
  *     erased; the shell waits, then asks, and "Keep waiting" is how a slow
  *     start gets to finish.
  *  4. Two tabs are told of one death → one of them replaces the worker, once;
- *     the other joins the app the first one's recovery left.
+ *     the other joins the app the first one's recovery left. "Reset" in the
+ *     other still erases.
  *  5. "Reset" while the worker is still starting → the data is really gone
  *     afterwards; and an erase the browser refuses is said, not assumed.
  *
@@ -149,8 +152,9 @@ async function everything(page: Page) {
 /** "Reset", from the stopped screen: the app starts as on a first visit. */
 async function resetStartsClean(page: Page) {
   await page.getByRole('button', { name: 'Reset local data and reload' }).click();
-  await page.waitForURL(/\/b\/auth\/login/, { timeout: 60_000 });
-  await expect(page.locator('input#email')).toBeVisible();
+  // Not by the address: the stopped screen can be at that of the sign-in.
+  await expect(page.locator('input#email')).toBeVisible({ timeout: 60_000 });
+  expect(new URL(page.url()).pathname).toBe(LOGIN);
   const after = await stored(page);
   expect(after).toContain(DATABASE);
   expect(after).not.toContain(WITNESS);
@@ -421,19 +425,20 @@ test('two tabs recovering at the same moment both end in the app, on one replace
   expect(await stored(first)).toEqual(expect.arrayContaining([DATABASE, WITNESS]));
 });
 
-// Its own host, for a browser that fails at one write: the job's cannot put a
-// script before the worker's. The write that fails is the next one after the
-// test asks for it, once, so the restart finds a browser that writes again.
+// Its own host, for a browser whose writes fail while `when` holds: the job's
+// cannot put a script before the worker's.
+const failingWrites = (when: string) =>
+  `const write = FileSystemWritableFileStream.prototype.write;
+   FileSystemWritableFileStream.prototype.write = async function (...args) {
+     if (${when}) throw new Error('a write failed');
+     return write.apply(this, args);
+   };`;
+
+// The write that fails is the next one after the test asks for it, once, so the
+// restart finds a browser that writes again.
 test('a start whose one write fails restarts, and everything is there', async ({ browser }) => {
   const server = await serveGated(PKG, OWN_PORT);
-  server.before(
-    'sw.js',
-    `const write = FileSystemWritableFileStream.prototype.write;
-     FileSystemWritableFileStream.prototype.write = async function (...args) {
-       if (await caches.delete('e2e-fail-one-write')) throw new Error('one write failed');
-       return write.apply(this, args);
-     };`,
-  );
+  server.before('sw.js', failingWrites(`await caches.delete('e2e-fail-one-write')`));
   const context = await browser.newContext({ baseURL: `http://127.0.0.1:${OWN_PORT}` });
   try {
     const page = await context.newPage();
@@ -449,7 +454,7 @@ test('a start whose one write fails restarts, and everything is there', async ({
     await page.reload({ waitUntil: 'commit' });
     await expect
       .poll(() => statusLines.find((line) => line.endsWith(KEPT)) ?? null, { timeout: 60_000 })
-      .toContain('one write failed');
+      .toContain('a write failed');
     await served(page);
     await expect(page.locator('input#email')).toBeVisible({ timeout: 60_000 });
     await stopWorkers(page);
@@ -458,6 +463,86 @@ test('a start whose one write fails restarts, and everything is there', async ({
     expect(await modelWeights(page)).toEqual(models);
   } finally {
     await context.close();
+    await server.close();
+  }
+});
+
+// Two tabs of one failure: this one shows the stopped screen, and the other has
+// the app back by now, on the same data, and goes on writing. "Reset" is there
+// to erase, so it does, and what the other tab's worker holds does not come
+// back: not now, and not when the browser is started again.
+test('a reset erases under an app that another tab has brought back, and nothing old returns', async () => {
+  test.setTimeout(180_000);
+  const server = await serveGated(PKG, OWN_PORT);
+  server.before('sw.js', failingWrites(`await caches.has('e2e-fail-writes')`));
+  const profile = await mkdtemp(path.join(tmpdir(), 'e2e-reset-'));
+  const open = () => chromium.launchPersistentContext(profile, { baseURL: `http://127.0.0.1:${OWN_PORT}` });
+  /** What an app holds that was used before the reset. */
+  const old = `SELECT (SELECT count(*) FROM sqlite_master WHERE name = 'e2e_kept'),
+    (SELECT count(*) FROM impresspress__files__buckets WHERE name LIKE 'e2e-%')`;
+  let context = await open();
+  try {
+    const first = context.pages()[0];
+    await boot(first);
+    await plantWitness(first);
+    await plantModelWeights(first);
+    await stopWorkers(first);
+    await onTheDatabase(first, A_ROW + EARLIER);
+
+    await first.evaluate(() => caches.open('e2e-fail-writes').then(() => undefined));
+    await first.reload({ waitUntil: 'commit' });
+    await expectStopped(first, /a write failed/);
+    await first.evaluate(() => caches.delete('e2e-fail-writes'));
+
+    // Another tab is told of the same failure, and its restart helps. (Opened
+    // only now: a worker that dies takes every open tab of the app along.)
+    const second = await context.newPage();
+    const lines = await recordShellStatus(second);
+    await second.goto(LOGIN, { waitUntil: 'commit' });
+    await expect
+      .poll(() => lines.find((line) => line.endsWith(KEPT)) ?? null, { timeout: 60_000 })
+      .toContain('a write failed');
+    await served(second);
+    await second.locator('input#email').fill('admin@example.com');
+    await second.locator('input#password').fill('admin123');
+    await second.getByRole('button', { name: /sign in/i }).click();
+    await second.waitForURL(/\/b\/admin\//, { timeout: 30_000 });
+    // It writes, all the time, and notes every answer.
+    await second.evaluate(() => {
+      const answers: number[] = ((window as any).__answers = []);
+      const write = async () => {
+        const answer = await fetch('/b/storage/api/buckets', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: `e2e-${answers.length}` }),
+        }).catch(() => ({ status: 0 }));
+        answers.push(answer.status);
+        setTimeout(write, 20);
+      };
+      void write();
+    });
+    const answers = () => second.evaluate(() => (window as any).__answers as number[]);
+    await expect.poll(async () => (await answers()).filter((s) => s === 200).length).toBeGreaterThan(3);
+    expect(await stored(first), 'the other tab runs on the data there was').toContain(WITNESS);
+
+    await resetStartsClean(first);
+    // The other tab still shows its page. The app that answers it now knows
+    // nobody, so it writes nothing more, and leads to the sign-in.
+    await expect.poll(async () => (await answers()).at(-1)).toBe(401);
+    await second.reload({ waitUntil: 'commit' });
+    await second.waitForURL(/\/b\/auth\/login/, { timeout: 30_000 });
+    await expect(second.locator('input#email')).toBeVisible();
+
+    await context.close();
+    context = await open();
+    const again = context.pages()[0];
+    await boot(again);
+    expect(await stored(again)).not.toContain(WITNESS);
+    await stopWorkers(again);
+    expect(await onTheDatabase(again, old)).toEqual([[0, 0]]);
+  } finally {
+    await context.close();
+    await rm(profile, { recursive: true, force: true });
     await server.close();
   }
 });

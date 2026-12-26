@@ -47,9 +47,10 @@ const RECOVERY_RESTARTED = 'restarted';
 //   Storage (RECOVERED_CACHE; the recovery's own cache wipe leaves it).
 //   sw.js gives each death an id; the tab that recovers writes it here
 //   before letting the lock go, and a tab that then finds its cause is for a
-//   recorded death does NOT replace or erase anything — the worker and the
-//   data now there are what the first tab's recovery, or its reset, left. It
-//   boots onto them like any other load.
+//   recorded death does NOT replace the worker again: the one now there is
+//   what the first tab's recovery, or its reset, left. It boots onto it like
+//   any other load. Only "Reset" does not ask: it is there to erase, whatever
+//   another tab has done.
 //
 // A death is forgotten after RECOVERED_MAX_AGE_MS; nothing can still hold
 // its cause by then (a cause is acted on for STOP_CAUSE_MAX_AGE_MS).
@@ -742,14 +743,15 @@ async function replaceWorker({ failure }) {
 // with it, and what else this browser keeps for the app; `notStarting` is the
 // version a button on the not-started screen was pressed about, which is
 // replaced, never waited for again (`updateUnderway`). If another tab has
-// meanwhile recovered from the same death, nothing is replaced or erased
-// again: this tab boots onto what that tab left.
+// meanwhile recovered from the same death, a button that keeps the data
+// replaces nothing again: this tab boots onto what that tab left. The reset
+// erases all the same, under the worker that tab now runs on.
 //
 // When it erases, the erase has two runtimes to stay clear of, and each
 // holds the database in memory and writes it back when it flushes:
 //
 // - the OLD worker, which a button may find ALIVE (slow, on the waiting
-//   screen): erased under it, the data comes back the next time it writes.
+//   screen, or brought in by another tab's recovery): erased under it, the data comes back the next time it writes.
 //   So the erase waits until the replacement has ACTIVATED — a browser
 //   activates a new version only once the old one is between events, and
 //   sends it none after — which is when the old worker is done writing.
@@ -776,17 +778,14 @@ async function recoverFromButton({ erase, failure, notStarting = null }, status)
         release = () => {};
     };
     try {
-        let replaced = false;
         // Before any replacement exists — this button's own, or an update's
         // — so none can load the data before the erase; and before
         // RECOVERY_LOCK (`holdEraseLock` says why).
         if (erase) release = await holdEraseLock();
         const registration = await underRecoveryLock(async () => {
-            if (failure !== null && (await recoveryOf(failure)) !== null) {
-                letGo();
+            if (!erase && failure !== null && (await recoveryOf(failure)) !== null) {
                 return registerWorker((await registeredWorkerUrl()) ?? WORKER_URL);
             }
-            replaced = true;
             // An update already bringing a new worker in is that
             // replacement: registering another over it would discard it.
             const current = await navigator.serviceWorker.getRegistration();
@@ -804,7 +803,7 @@ async function recoverFromButton({ erase, failure, notStarting = null }, status)
             registration,
             status,
             async (worker) => {
-                if (erase && replaced) {
+                if (erase) {
                     const erased = await eraseData();
                     letGo();
                     if (!erased) {
@@ -812,8 +811,6 @@ async function recoverFromButton({ erase, failure, notStarting = null }, status)
                         renderEraseFailedUI(worker, status);
                         return;
                     }
-                }
-                if (erase) {
                     try { localStorage.clear(); } catch (_) {}
                     try { sessionStorage.clear(); } catch (_) {}
                 }
