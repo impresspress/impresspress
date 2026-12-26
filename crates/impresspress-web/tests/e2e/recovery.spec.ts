@@ -507,16 +507,18 @@ test('while the host does not give the app out, the page stays on two working bu
       expect(loads, 'page loads while nobody does anything').toBe(0);
     };
 
-    for (const again of [
-      () => page.reload({ waitUntil: 'commit' }),
-      () => retry.click(),
-      () => reset.click(),
-      () => page.reload({ waitUntil: 'commit' }),
-      () => retry.click(),
-    ]) {
+    // Every press asks the host again. A load does not: this tab's one restart
+    // has been used, so the page only says what it is about.
+    await page.reload({ waitUntil: 'commit' });
+    await settled();
+    for (const button of [retry, reset, null, retry]) {
       const refused = server.refused();
-      await again();
-      await expect.poll(() => server.refused(), { timeout: 60_000 }).toBeGreaterThan(refused);
+      if (button === null) {
+        await page.reload({ waitUntil: 'commit' });
+      } else {
+        await button.click();
+        await expect.poll(() => server.refused(), { timeout: 60_000 }).toBeGreaterThan(refused);
+      }
       await settled();
       expect((await everything(page)).names).toEqual(names);
     }

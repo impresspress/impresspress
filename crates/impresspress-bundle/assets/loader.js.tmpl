@@ -788,9 +788,10 @@ async function replaceWorker() {
 //
 // - the OLD worker, which a button may find ALIVE (slow, on the waiting
 //   screen, or brought in by another tab's recovery): erased under it, the
-//   data comes back the next time it writes. So the erase waits until the replacement has ACTIVATED — a browser
-//   activates a new version only once the old one is between events, and
-//   sends it none after — which is when the old worker is done writing.
+//   data comes back the next time it writes. So the erase waits until the
+//   replacement has ACTIVATED — a browser activates a new version only once
+//   the old one is between events, and sends it none after — which is when
+//   the old worker is done writing.
 // - the REPLACEMENT, which must not load the data before it is erased. So
 //   ERASE_LOCK is taken BEFORE the replacement is registered — and before
 //   RECOVERY_LOCK, as `holdEraseLock` explains — and held across the
