@@ -100,7 +100,9 @@ pub async fn handle_detail(ctx: &dyn Context, msg: &Message) -> OutputStream {
 fn not_kept(id: &str) -> String {
     format!(
         "generation {id:?} is not kept. Up to {} are, and the oldest go first, sooner when a \
-         change needs their room. `dev_list_generations` lists the ones that are there.",
+         change needs their room. `dev_list_generations` lists the newest {}, and with `limit` \
+         200 every one that is there.",
+        retention::RETAINED_GENERATIONS,
         retention::RETAINED_GENERATIONS
     )
 }

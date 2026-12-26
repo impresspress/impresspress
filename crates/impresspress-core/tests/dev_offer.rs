@@ -240,7 +240,8 @@ async fn a_change_within_the_sites_limits_is_never_refused_for_earlier_versions(
         message(&gone),
         format!(
             "generation {first} is not kept. Up to 20 are, and the oldest go first, sooner when \
-             a change needs their room. `dev_list_generations` lists the ones that are there."
+             a change needs their room. `dev_list_generations` lists the newest 20, and with \
+             `limit` 200 every one that is there."
         )
     );
 

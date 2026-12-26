@@ -127,21 +127,29 @@ impl Drop for Held<'_> {
 }
 
 /// The ids of the versions that stay whatever their age and status: the one
-/// that was live before the one that is, and those somebody reads.
+/// that is live, the one that was before it, and those somebody reads.
+///
+/// The live one has a status that is kept anyway. It is here by its id because
+/// a publish can commit while the caller is still at work: that takes no lock
+/// the caller has, and leaves this one replaced, and so the one a rollback goes
+/// to. It is asked for first for the same reason. When the commit falls
+/// between the two questions, both answers are this one; the other way round
+/// neither would be.
 pub(super) async fn kept_by_id(
     ctx: &dyn Context,
     reading: &Reading,
 ) -> Result<Vec<String>, WaferError> {
     let mut ids = reading.ids();
+    ids.extend(generations::find_active(ctx).await?.map(|row| row.id));
     ids.extend(generations::find_replaced(ctx).await?.map(|row| row.id));
     Ok(ids)
 }
 
 /// The rows retention keeps.
 ///
-/// The newest [`RETAINED_GENERATIONS`], then the generation that is serving,
-/// then whatever is still in flight, then what is kept by its id
-/// ([`kept_by_id`]) — deduplicated, so a caller can treat the result as a set,
+/// The newest [`RETAINED_GENERATIONS`], then whatever is still in flight, then
+/// what is kept by its id ([`kept_by_id`]), the generation that is serving
+/// first — deduplicated, so a caller can treat the result as a set,
 /// which is what the collector needs it to be.
 ///
 /// # Why a query for each and not one
@@ -169,11 +177,7 @@ pub async fn retained(
         return Ok(rows);
     }
 
-    let older = generations::find_active(ctx)
-        .await?
-        .into_iter()
-        .chain(generations::list_in_flight(ctx).await?);
-    for row in older {
+    for row in generations::list_in_flight(ctx).await? {
         if !rows.iter().any(|kept| kept.id == row.id) {
             rows.push(row);
         }
@@ -237,7 +241,7 @@ mod tests {
             repo::generations::{GenerationCause, GenerationStatus, NewGeneration},
             test_support::FakeControl,
         },
-        test_support::TestContext,
+        test_support::{AfterDbOpContext, TestContext},
     };
 
     /// Append one row in `status`, with an empty manifest.
@@ -415,6 +419,42 @@ mod tests {
         assert_eq!(retained.len(), RETAINED_GENERATIONS + 2);
         for kept in [before, active] {
             assert!(retained.iter().any(|row| row.id == kept.id));
+        }
+    }
+
+    /// A publish can go live while a pass is at work. Whichever step of the
+    /// pass that falls after, the version it replaced stays.
+    #[tokio::test]
+    async fn a_version_replaced_during_the_pass_stays() {
+        for step in 0..4 {
+            let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+            let older = row(&ctx, GenerationStatus::Superseded).await;
+            row(&ctx, GenerationStatus::Superseded).await;
+            let live = row(&ctx, GenerationStatus::Active).await;
+            for _ in 0..RETAINED_GENERATIONS {
+                row(&ctx, GenerationStatus::Failed).await;
+            }
+            let next = row(&ctx, GenerationStatus::Activating).await;
+
+            let commit = {
+                let (ctx, live) = (ctx.clone(), live.id.clone());
+                async move {
+                    let state = repo::runtime_state::read(&ctx).await.expect("the journal");
+                    let now = repo::now();
+                    repo::commit_activation(&ctx, &next.id, Some(&live), &state, &now, Vec::new())
+                        .await
+                        .expect("commit");
+                }
+            };
+            let during =
+                AfterDbOpContext::new(ctx.clone(), "database.list", generations::TABLE, commit)
+                    .skipping(step);
+            prune(&during, &Reading::default()).await.expect("prune");
+            assert!(during.fired(), "the pass has no step {step}");
+
+            let ledger = ledger(&ctx).await;
+            assert!(ledger.contains(&live.id), "gone when after step {step}");
+            assert!(!ledger.contains(&older.id));
         }
     }
 

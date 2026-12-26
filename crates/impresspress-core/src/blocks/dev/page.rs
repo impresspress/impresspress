@@ -142,7 +142,8 @@ fn body(seed: Option<&SeedInfo>, credentials: Option<(&str, &str)>) -> Markup {
                     }
                     li {
                         "Every successful change is live at " a href="/" target="_blank" { "/" }
-                        " immediately; " code { "dev_rollback" } " undoes a generation."
+                        " immediately; " code { "dev_rollback" } " undoes a generation. Up to 20 are kept, and the \
+                         oldest go first when a change needs their room."
                     }
                     li {
                         "Include " code { "<script src=\"/b/webmcp/webmcp.js\" defer></script>" }
