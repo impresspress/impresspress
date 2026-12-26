@@ -83,6 +83,9 @@ export default {
     const answers = [];
     for (let i = 0; Date.now() - cold.sentAt < DRIVE_MS; i++) {
       await sleep(GAP_MS);
+      // Another program's request, first after each window, is no retry: it
+      // does not reach the Worker (`workers/door.mjs`).
+      assert.equal(await d.fetchAsAStranger(), 403, "a request that is not the harness's");
       const path = paths[i % paths.length];
       const answer = await d.fetchCounted(path);
       answer.path = path;
