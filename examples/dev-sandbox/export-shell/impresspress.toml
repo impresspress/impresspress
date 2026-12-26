@@ -23,11 +23,6 @@ boot_redirect = "/"
 # static file server, which answers the root with `index.html` and has no
 # other route to the shell, and the CLI refuses an export shell built with its shell anywhere else.
 
-[assets]
-# The exported site's visitors keep their data on a failed boot, like every
-# other bundle's default.
-opfs_wipe_on_recovery = false
-
 [sandbox]
 # The sandbox's runtime half: the seed bypass, no isolation headers.
 mode = "site"

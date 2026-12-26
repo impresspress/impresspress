@@ -1259,10 +1259,8 @@ and read together with this list.
     `[sandbox]` table). After loading the module and before `initialize()`,
     the worker compares it with the runtime's `compiled_sandbox_mode()`; a
     mismatch — a bundle assembled from the wrong runtime — stops the worker
-    with stage `build`. Nothing has opened the database by then, so that
-    stage is never one a recovery erases data for, even in a build rendered
-    with `opfs_wipe_on_recovery`; the loader restarts once and then shows the
-    cause, which says to rebuild the bundle.
+    with stage `build`. Nothing has opened the database by then; the
+    loader restarts once, keeping the data, and then shows the cause, which says to rebuild the bundle.
 
     **The export copies a shell; it rewrites nothing.**
     `examples/dev-sandbox/build.sh` compiles a second runtime with
