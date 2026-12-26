@@ -109,9 +109,9 @@ impl ImpresspressBuilder {
     /// `register` also registers blocks that are not application blocks,
     /// and the inventory leaves them out:
     ///
-    /// - the runtime's own service, middleware, router, body-limit and
-    ///   framework-auth blocks, which every build of this crate registers the
-    ///   same way;
+    /// - the runtime's own service, middleware, router, body-limit,
+    ///   page-policy and framework-auth blocks, which every build of this
+    ///   crate registers the same way;
     /// - `impresspress/transformers-embed`, registered over an embedding
     ///   service the browser injects (`Self::embedding_service`), and the
     ///   blocks discovered under the working directory's `blocks/` (the

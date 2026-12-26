@@ -21,9 +21,12 @@ pub mod templates;
 #[cfg(test)]
 mod test_support;
 
-use crate::config_vars::{
-    APP_NAME_KEY, AUTH_HEADLINE_KEY, AUTH_LOGO_URL_KEY, AUTH_TAGLINE_KEY, DEFAULT_APP_NAME,
-    EMBEDDED_SCRIPTS_KEY, FAVICON_URL_KEY, LOGO_ICON_URL_KEY, PRIMARY_COLOR_KEY,
+use crate::{
+    blocks::page_policy::without_page_policy,
+    config_vars::{
+        APP_NAME_KEY, AUTH_HEADLINE_KEY, AUTH_LOGO_URL_KEY, AUTH_TAGLINE_KEY, DEFAULT_APP_NAME,
+        EMBEDDED_SCRIPTS_KEY, FAVICON_URL_KEY, LOGO_ICON_URL_KEY, PRIMARY_COLOR_KEY,
+    },
 };
 
 /// The page-side scripts of the runtime's own services, as one comma-separated
@@ -594,8 +597,10 @@ fn minimal_config() -> SiteConfig {
 }
 
 /// Render the styled `status_page` body wrapped in `layout::page` and
-/// return it with the requested HTTP status. Used by 403/404/500 helpers.
+/// return it with the requested HTTP status, in place of whatever page `msg`
+/// asked for. Used by 403/404/500 helpers.
 fn status_response(
+    msg: &wafer_run::Message,
     status: u16,
     page_title: &str,
     code: &str,
@@ -611,10 +616,12 @@ fn status_response(
         Some((primary_action.0.to_string(), primary_action.1.to_string())),
     );
     let markup = layout::page(page_title, &config, body);
-    crate::http::ResponseBuilder::new().status(status).body(
-        markup.into_string().into_bytes(),
-        "text/html; charset=utf-8",
-    )
+    without_page_policy(msg, crate::http::ResponseBuilder::new())
+        .status(status)
+        .body(
+            markup.into_string().into_bytes(),
+            "text/html; charset=utf-8",
+        )
 }
 
 /// The heading every 403 page carries; the reason under it says why.
@@ -699,6 +706,7 @@ async fn viewer_status_page(
     let code = page.status.to_string();
     let bare = |action| {
         status_response(
+            msg,
             page.status,
             page.title,
             &code,
@@ -721,7 +729,7 @@ async fn viewer_status_page(
     let panel =
         templates::status_panel(&code, page.panel_title, page.body, (back.label, back.href));
     match shell_document(ctx, msg, shell, panel).await {
-        Ok(document) => crate::http::ResponseBuilder::new()
+        Ok(document) => without_page_policy(msg, crate::http::ResponseBuilder::new())
             .status(page.status)
             .body(
                 document.into_string().into_bytes(),
@@ -849,6 +857,7 @@ pub async fn not_found_response(
 pub fn server_error_response(msg: &wafer_run::Message) -> wafer_run::OutputStream {
     if wants_page(msg) {
         status_response(
+            msg,
             SERVER_ERROR_COPY.status,
             "Server error",
             SERVER_ERROR_COPY.code,
@@ -880,6 +889,7 @@ pub fn refused_response(
     }
     match refusal_copy(&error) {
         Some(copy) => status_response(
+            msg,
             copy.status,
             copy.title,
             copy.code,
@@ -1024,13 +1034,14 @@ pub async fn shell_error_page(
         body = body.with_subnav(subnav);
     }
     match shell_document(ctx, msg, shell, body).await {
-        Ok(document) => crate::http::ResponseBuilder::new()
+        Ok(document) => without_page_policy(msg, crate::http::ResponseBuilder::new())
             .status(copy.status)
             .body(
                 document.into_string().into_bytes(),
                 "text/html; charset=utf-8",
             ),
         Err(_) => status_response(
+            msg,
             copy.status,
             copy.title,
             copy.code,
