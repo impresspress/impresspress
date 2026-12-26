@@ -26,7 +26,7 @@ DIR="$2"
 is_commit() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
 
 is_commit "${COMMIT:-}" || die "the commit has to be its full name: 40 characters, 0 to 9 and a to f"
-git merge-base --is-ancestor "$COMMIT" origin/main 2>/dev/null || die "$COMMIT is not on main"
+git merge-base --is-ancestor "$COMMIT" refs/remotes/origin/main 2>/dev/null || die "$COMMIT is not on main"
 git cat-file -e "$COMMIT:$DIR/wrangler.toml" 2>/dev/null || die "$COMMIT is from before $DIR had an address"
 
 live="$(curl -fsS --max-time 30 "$ADDRESS/deployed-commit.txt" | head -c 100 | tr -d '\0')" ||

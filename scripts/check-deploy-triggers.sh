@@ -6,9 +6,13 @@
 # Usage: scripts/check-deploy-triggers.sh [WORKFLOW...]   (default: all of them)
 #
 # A deploy is a step that uses an action made for it, or that runs a deploying
-# command in the workflow itself. One inside a script that a step calls is not
-# seen. A step whose command is an expression is refused as well: what it
-# deploys cannot be read here.
+# command in the workflow itself, or that starts a workflow with
+# `gh workflow run`. A command that takes what it does from an expression or a
+# variable is refused as well, because it cannot be read here. `--dry-run` is
+# no deploy.
+#
+# Not seen: what a script does that a step calls, an action of this repository,
+# a workflow of another one, and a workflow started through the API.
 set -euo pipefail
 
 if [ "$#" -eq 0 ]; then
@@ -44,10 +48,25 @@ ACTIONS = {
     "peaceiris/actions-gh-pages",
     "actions/deploy-pages",
 }
+# One command of a script, from the program's name to where the command ends.
+# Options can stand before the word that says what it does.
 COMMAND = re.compile(
-    r"\bwrangler(?:@\S+)?\s+(?:deploy|publish|rollback|versions\s+(?:deploy|upload)|pages\s+deploy)\b"
-    r"|\bimpresspress\s+deploy\b"
+    r"\bwrangler(?:@\S+)?[ \t][^\n;&|]*?(?:\b(?:deploy|publish|rollback|upload)\b|\$)[^\n;&|]*"
+    # Also a package's name, before options that take variables: only a variable
+    # right after it is a command that cannot be read.
+    r"|\bimpresspress[ \t](?:[ \t\"']*\$|[^\n;&|]*?\bdeploy\b)[^\n;&|]*"
+    r"|\bgh[ \t][^\n;&|]*?\bworkflow[ \t]+run\b[^\n;&|]*"
 )
+DRY_RUN = re.compile(r"(?<!\S)--dry-run(?!\S)")
+
+
+def deploying_command(script):
+    """The first command of `script` that deploys or may do so."""
+    for found in COMMAND.finditer(script.replace("\\\n", " ")):
+        if "$" in found.group(0) or not DRY_RUN.search(found.group(0)):
+            return found.group(0).strip()
+    return None
+
 
 problems = []
 seen = set()
@@ -69,7 +88,7 @@ for path in sys.argv[1:]:
     for job_id, job in workflow.get("jobs", {}).items():
         for step in job.get("steps", []):
             action = str(step.get("uses", "")).split("@")[0].lower()
-            command = COMMAND.search(str(step.get("run", "")))
+            command = deploying_command(str(step.get("run", "")))
             if action not in ACTIONS and not command:
                 continue
             settings = step.get("with") or {}
@@ -77,7 +96,7 @@ for path in sys.argv[1:]:
             if allowed and all(settings.get(key) == value for key, value in allowed.items()):
                 seen.add(name)
                 continue
-            what = command.group(0) if command else settings.get("command", action)
+            what = command or settings.get("command", action)
             problems.append(f"{path}: job `{job_id}`, step `{step.get('name', action)}` deploys by itself: {what}")
 
 if len(sys.argv) > 2:  # all of them, and not one that was named

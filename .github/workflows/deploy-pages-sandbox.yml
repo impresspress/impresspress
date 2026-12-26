@@ -94,6 +94,22 @@ jobs:
           examples/pages-sandbox/build.sh
           git rev-parse HEAD > examples/pages-sandbox/dist/deployed-commit.txt
 
+      # Once more, with what is live now. The build took minutes, and "Re-run
+      # failed jobs" repeats this job alone, perhaps days after `check`. The
+      # script is main's, as in `check`, and not the copy the commit has.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          path: from-main
+
+      - name: Check the commit again
+        working-directory: from-main
+        env:
+          COMMIT: ${{ needs.check.outputs.commit }}
+          GO_BACK: ${{ inputs.go_back }}
+        run: scripts/check-deploy-commit.sh https://sandbox.impresspress.org examples/pages-sandbox
+
       - name: Deploy to Cloudflare Workers
         uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd  # v3
         with:

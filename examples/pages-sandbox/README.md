@@ -77,7 +77,14 @@ gh workflow run deploy-pages-sandbox.yml -f commit=<40 characters>
 ```
 
 The workflow refuses a commit that is not on `main`. The address says which
-commit it is at, in `/deployed-commit.txt`. A commit that does not contain that
+commit it is at; ask it with
+
+```sh
+curl https://sandbox.impresspress.org/deployed-commit.txt
+```
+
+and not in a browser, where the visitor's own site answers after the first
+visit. A commit that does not contain that
 one would take the address back, so it is refused too, unless going back is
 meant: add `-f go_back=true`.
 

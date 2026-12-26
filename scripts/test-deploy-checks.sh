@@ -38,6 +38,8 @@ two="$(commit two)"
 three="$(commit three)"
 git update-ref refs/remotes/origin/main "$three"
 elsewhere="$(commit elsewhere)"
+# git takes a tag of this name for the branch, unless it is told the whole name.
+git tag origin/main "$elsewhere" 2>/dev/null
 mkdir "$TMP/live"
 check() { env COMMIT="$1" GO_BACK="${2:-false}" "$HERE/check-deploy-commit.sh" "file://$TMP/live" sandbox; }
 
@@ -73,18 +75,50 @@ workflow deploy-dev-sandbox.yml push cloudflare/wrangler-action '{workingDirecto
 expect "another environment by the action's setting" "deploys by itself" triggers deploy-dev-sandbox.yml
 workflow deploy-dev-sandbox.yml push cloudflare/wrangler-action '{workingDirectory: examples/dev-sandbox, command: deploy, postCommands: x}'
 expect "more commands after it" "deploys by itself" triggers deploy-dev-sandbox.yml
+workflow deploy-dev-sandbox.yml push cloudflare/wrangler-action '{workingDirectory: examples/dev-sandbox, command: deploy, preCommands: x}'
+expect "more commands before it" "deploys by itself" triggers deploy-dev-sandbox.yml
+workflow deploy-dev-sandbox.yml push cloudflare/wrangler-action '{workingDirectory: examples/pages-sandbox, command: deploy}'
+expect "another directory on a merge" "deploys by itself" triggers deploy-dev-sandbox.yml
+workflow deploy-demo.yml push peaceiris/actions-gh-pages '{external_repository: impresspress/impresspress-demo}'
+expect "the demo on a merge" pass triggers deploy-demo.yml
+workflow deploy-demo.yml push peaceiris/actions-gh-pages '{external_repository: impresspress/site}'
+expect "another repository's pages on a merge" "deploys by itself" triggers deploy-demo.yml
 workflow other.yml push cloudflare/wrangler-action "$good"
 expect "another workflow on a merge" "deploys by itself" triggers other.yml
 workflow other.yml '{schedule: [{cron: "0 0 * * *"}]}' cloudflare/wrangler-action "$good"
 expect "another workflow by the clock" "deploys by itself" triggers other.yml
 workflow other.yml workflow_dispatch cloudflare/wrangler-action "$good"
 expect "another workflow by hand" pass triggers other.yml
-printf 'on: push\njobs: {a: {steps: [{run: "npx wrangler@4 deploy"}]}}\n' >other.yml
-expect "a command on a merge" "wrangler@4 deploy" triggers other.yml
+workflow other.yml workflow_call cloudflare/wrangler-action "$good"
+expect "another workflow that others call" "deploys by itself" triggers other.yml
+workflow other.yml '[workflow_dispatch, workflow_call]' cloudflare/wrangler-action "$good"
+expect "another workflow by hand and called" "deploys by itself" triggers other.yml
+
+command_on_push() { # COMMAND, as YAML text in double quotes
+  printf 'on: push\njobs: {a: {steps: [{name: Run, run: "%s"}]}}\n' "$1" >other.yml
+  triggers other.yml
+}
+for command in 'npx wrangler@4 deploy' 'wrangler -c x deploy' 'wrangler --env bootstrap deploy' \
+  'wrangler ${{ inputs.what }}' 'wrangler $WHAT' 'wrangler \\\n  deploy' 'cd x && wrangler versions upload' \
+  'wrangler deploy --dry-run=false' 'wrangler deploy --dry-run && wrangler deploy' \
+  'impresspress --release deploy' 'impresspress $WHAT' 'gh workflow run deploy-pages-sandbox.yml' 'gh -R a/b workflow run x.yml'; do
+  expect "on a merge: $command" "deploys by itself" command_on_push "$command"
+done
+for command in 'wrangler deploy --dry-run' 'wrangler --version; echo deploy' 'cargo build -p impresspress --target $TARGET' \
+  'cargo install --path crates/impresspress\ncargo test deploy' 'gh run list'; do
+  expect "on a merge, and no deploy: $command" pass command_on_push "$command"
+done
 workflow deploy-pages-sandbox.yml workflow_dispatch cloudflare/wrangler-action '{command: deploy}'
 expect "the pages sandbox by hand" pass triggers deploy-pages-sandbox.yml
 workflow deploy-pages-sandbox.yml '[push, workflow_dispatch]' cloudflare/wrangler-action '{command: deploy}'
 expect "the pages sandbox on a merge" "deployed by hand only" triggers deploy-pages-sandbox.yml
+workflow deploy-pages-sandbox.yml workflow_dispatch cloudflare/wrangler-action '{command: deploy}'
+workflow deploy-dev-sandbox.yml push cloudflare/wrangler-action "$good"
+workflow deploy-demo.yml push peaceiris/actions-gh-pages '{external_repository: impresspress/impresspress-demo}'
+expect "the three together" pass triggers deploy-pages-sandbox.yml deploy-dev-sandbox.yml deploy-demo.yml
+expect "without the pages sandbox" "deploy-pages-sandbox.yml: not found" triggers deploy-dev-sandbox.yml deploy-demo.yml
+expect "without the dev sandbox" "deploy-dev-sandbox.yml: not found" triggers deploy-pages-sandbox.yml deploy-demo.yml
+expect "without the demo" "deploy-demo.yml: not found" triggers deploy-pages-sandbox.yml deploy-dev-sandbox.yml
 
 [ "$failures" -eq 0 ] || { echo "test-deploy-checks.sh: $failures failure(s)" >&2; exit 1; }
 echo "test-deploy-checks.sh: all cases pass"
