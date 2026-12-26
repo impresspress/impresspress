@@ -31,7 +31,7 @@ pub async fn build(repo_root: &Path) -> Result<()> {
 async fn build_artifacts(repo_root: &Path, password_hasher: PasswordHasherMode) -> Result<()> {
     let cfg = env::load(repo_root)?;
 
-    let out_dir = repo_root.join("target/impresspress-cloudflare");
+    let out_dir = wrangler::out_dir(repo_root);
     if out_dir.exists() {
         std::fs::remove_dir_all(&out_dir)?;
     }
@@ -114,7 +114,7 @@ pub async fn serve(repo_root: &Path, port: Option<u16>) -> Result<()> {
     let wrangler = first_create::Wrangler::default();
     build_artifacts(repo_root, PasswordHasherMode::Deploy).await?;
 
-    let out_dir = repo_root.join("target/impresspress-cloudflare");
+    let out_dir = wrangler::out_dir(repo_root);
     run_wrangler_dev(&wrangler, &out_dir, port.unwrap_or(8787)).await
 }
 
@@ -302,17 +302,18 @@ async fn run_deploy(
         first_create::generate_placeholder(&cfg, &repo_root.join(first_create::FIRST_CREATE_DIR))?;
     let worker_secrets =
         first_create::resolve_worker_secrets(|name| std::env::var(name).ok(), random_secret_bytes)?;
+    let site = first_create::Worker::main(&cfg);
     let main_worker = first_create::plan_main_worker(
         &wrangler_cli,
         &placeholder_toml,
-        &cfg.worker_name,
+        &site,
         &worker_secrets,
         std::env::var(token_key).ok(),
     )?;
 
     build_artifacts(repo_root, password_hasher_mode).await?;
 
-    let out_dir = repo_root.join("target/impresspress-cloudflare");
+    let out_dir = wrangler::out_dir(repo_root);
     let wrangler_toml = out_dir.join("wrangler.toml");
     // `build()` emits a developer config with a Wrangler build hook for
     // `wrangler dev`. A deploy consumes the artifact already produced by
@@ -373,7 +374,7 @@ async fn run_deploy(
             let deploy_token = first_create::create_main_worker(
                 &wrangler_cli,
                 &placeholder_toml,
-                &cfg.worker_name,
+                &site,
                 &worker_secrets,
             )?;
             println!(
@@ -392,15 +393,17 @@ async fn run_deploy(
     let leftovers = password_hasher::check_pepper_placement(
         &cf_deploy::wrangler_secret_names(&wrangler_cli, &wrangler_toml)?,
         &cf_deploy::wrangler_secret_names(&wrangler_cli, &hasher_toml)?,
-        &cfg.worker_name,
-        &cfg.password_hasher.worker_name,
+        &first_create::Worker::password_hasher(&cfg),
     )?;
     deployment_gate.pepper_placement_checked()?;
     for name in leftovers {
         eprintln!(
             "-> note: {name} is on the password-hasher Worker and still on {} too, which no \
-             longer reads it; delete it there: npx wrangler secret delete {name} --name {}",
-            cfg.worker_name, cfg.worker_name
+             longer reads it once this deploy is live. Delete it there then, or when you no longer \
+             need to go back to a release that hashes in the main Worker, {}:\n     {}",
+            cfg.worker_name,
+            first_create::in_the_account(&cfg.account_id),
+            password_hasher::delete_leftover_command(name, &site)
         );
     }
 
@@ -614,6 +617,7 @@ async fn run_deploy(
         &wrangler_cli,
         &final_upload.version_id,
         &final_upload.wrangler_toml,
+        &site,
     )?;
     deployment_gate.promoted(&final_upload.version_id)?;
     println!("-> promoted {}", final_upload.version_id);
@@ -645,8 +649,8 @@ async fn run_deploy(
     Ok(())
 }
 
-/// `impresspress deploy secret`: set the worker secrets the deploy funnel
-/// needs (`IMPRESSPRESS_DEPLOY_TOKEN` + the auth JWT secret) via `wrangler
+/// `impresspress deploy --target cloudflare secret`: set the worker secrets the
+/// deploy funnel needs (`IMPRESSPRESS_DEPLOY_TOKEN` + the auth JWT secret) via `wrangler
 /// secret put`. Each value is taken from the same-named env var when set
 /// (a JWT secret of fewer than 32 bytes is refused), otherwise a fresh 32-byte
 /// hex token is generated — for the JWT secret that signs every user out.
@@ -655,7 +659,7 @@ async fn run_deploy(
 /// `impresspress build --target cloudflare` first), and works in the account
 /// that names; another one in the environment is refused.
 pub async fn deploy_secret(repo_root: &Path) -> Result<()> {
-    let out_dir = repo_root.join("target/impresspress-cloudflare");
+    let out_dir = wrangler::out_dir(repo_root);
     let wrangler_toml = out_dir.join("wrangler.toml");
     if !wrangler_toml.exists() {
         bail!(
@@ -666,11 +670,17 @@ pub async fn deploy_secret(repo_root: &Path) -> Result<()> {
 
     let secrets =
         first_create::resolve_worker_secrets(|name| std::env::var(name).ok(), random_secret_bytes)?;
-    let account = wrangler::account_of(&wrangler_toml)?;
+    let worker = wrangler::worker_of(&wrangler_toml)?;
+    let account = &worker.account_id;
     let exported = std::env::var(env::ACCOUNT_ID_VAR).ok();
-    env::refuse_account_not_built_for(exported.as_deref(), &account, &wrangler_toml)?;
+    env::refuse_account_not_built_for(exported.as_deref(), account, &wrangler_toml)?;
     println!("-> Cloudflare account {account}");
-    first_create::put_worker_secrets(&first_create::Wrangler::default(), &wrangler_toml, &secrets)
+    first_create::put_worker_secrets(
+        &first_create::Wrangler::default(),
+        &wrangler_toml,
+        &worker,
+        &secrets,
+    )
 }
 
 /// 32 random bytes for a generated worker secret (64 hex characters).

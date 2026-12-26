@@ -18,7 +18,7 @@ use cloudflare_cli::{calls, fake_wrangler, project, run_cli, run_in, stand_ins};
 use impresspress::cli::helpers::cloudflare::{
     first_create::{
         create_main_worker, generate_placeholder, plan_main_worker, resolve_worker_secrets,
-        MainWorkerPlan, Wrangler, PLACEHOLDER_MODULE,
+        MainWorkerPlan, Worker, Wrangler, PLACEHOLDER_MODULE,
     },
     wrangler::{CloudflareConfig, D1Config, PasswordHasherConfig, R2Config},
 };
@@ -54,6 +54,10 @@ fn sample_cfg() -> CloudflareConfig {
             pepper_required: false,
         },
     }
+}
+
+fn site() -> Worker {
+    Worker::main(&sample_cfg())
 }
 
 /// The existence check is `wrangler deployments status` on the placeholder
@@ -96,11 +100,11 @@ fn a_first_deploy_creates_the_worker_and_the_next_one_needs_its_token() {
 
     let secrets = resolve_worker_secrets(|_| None, || Ok([0x5a; 32])).unwrap();
     assert_eq!(
-        plan_main_worker(&wrangler, &placeholder, "site", &secrets, None).unwrap(),
+        plan_main_worker(&wrangler, &placeholder, &site(), &secrets, None).unwrap(),
         MainWorkerPlan::Create
     );
 
-    let token = create_main_worker(&wrangler, &placeholder, "site", &secrets).unwrap();
+    let token = create_main_worker(&wrangler, &placeholder, &site(), &secrets).unwrap();
     assert_eq!(token, "5a".repeat(32));
 
     let config = placeholder.display();
@@ -122,7 +126,7 @@ fn a_first_deploy_creates_the_worker_and_the_next_one_needs_its_token() {
     );
 
     let next = resolve_worker_secrets(|_| None, || Ok([0x77; 32])).unwrap();
-    let err = plan_main_worker(&wrangler, &placeholder, "site", &next, None)
+    let err = plan_main_worker(&wrangler, &placeholder, &site(), &next, None)
         .unwrap_err()
         .to_string();
     assert!(
@@ -130,7 +134,7 @@ fn a_first_deploy_creates_the_worker_and_the_next_one_needs_its_token() {
         "{err}"
     );
     assert_eq!(
-        plan_main_worker(&wrangler, &placeholder, "site", &next, Some(token.clone())).unwrap(),
+        plan_main_worker(&wrangler, &placeholder, &site(), &next, Some(token.clone())).unwrap(),
         MainWorkerPlan::Existing {
             deploy_token: token
         }
@@ -199,6 +203,25 @@ fn a_short_exported_token_secret_stops_both_deploy_commands_before_they_run_anyt
     );
 }
 
+/// Only a Cloudflare site is deployed. For another target, both deploy commands
+/// say the whole command that does it.
+#[test]
+fn a_deploy_to_another_target_names_the_command_for_cloudflare() {
+    for (action, whole) in [
+        (&[][..], "impresspress deploy --target cloudflare\n"),
+        (
+            &["secret"][..],
+            "impresspress deploy --target cloudflare secret\n",
+        ),
+    ] {
+        let command = [&["deploy", "--target", "native"][..], action].concat();
+        let (ok, said, commands) = run_cli(stand_ins().path(), "", &command, &[]);
+        assert!(!ok, "{said}");
+        assert!(said.contains(whole), "{whole} missing from: {said}");
+        assert_eq!(commands, [] as [&str; 0]);
+    }
+}
+
 /// `deploy secret` sets the secrets in the account the project was built for,
 /// and needs none of the project's other settings.
 #[test]
@@ -220,6 +243,8 @@ fn deploy_secret_needs_only_the_account_of_the_built_config() {
         "{accounts}"
     );
     assert!(said.contains("-> Cloudflare account acct\n"), "{said}");
+    let again = "\n     wrangler secret put IMPRESSPRESS_DEPLOY_TOKEN --name site\n";
+    assert!(said.contains(again), "{said}");
 }
 
 /// `deploy secret` works in the account of the built config. An exported other
