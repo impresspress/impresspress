@@ -19,6 +19,18 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Plain logs outside a terminal, and a shorter menu
+
+**What changes.** The server's log has colours only on a terminal. In a file,
+in `docker logs` or in another program it is plain text. `NO_COLOR` still
+switches the colours off everywhere.
+
+The admin menu and the search (⌘K) show "Vector indexes" only where the server
+has a vector store. The page itself stays at `/b/vector/`.
+
+**Who has to act.** Nobody. A script that takes the colour codes out of the log
+can stop doing so.
+
 ### Cloudflare: the secrets for the first administrator work on every site
 
 **What changes.** A Worker now uses these three of its secrets by itself while
