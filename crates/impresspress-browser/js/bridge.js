@@ -51,7 +51,7 @@ const ERASE_MARK = 'impresspress.erasing';
  *   here before: the browser has lost it. Rejects with an `Error` whose `name`
  *   is `'DatabaseMissing'` and whose message is for the person who opened the
  *   app. A new database would hide the loss, and be saved over what may be left
- *   to look at. sw.js reports it as the non-erasing stage `content`, keyed on
+ *   to look at. sw.js reports it as the stage `content`, keyed on
  *   that `name`, where the person decides (`STAGE_CONTENT` in `sw.js.tmpl`).
  * - **Unreadable.** Anything else that fails before a statement reads the bytes:
  *   loading sql.js, the turn (`oneStartAtATime`),
@@ -60,7 +60,7 @@ const ERASE_MARK = 'impresspress.erasing';
  *   `Error` whose `name` is `'DatabaseUnreadable'` and whose `cause` is the
  *   original. This says nothing about the data — the file may be whole and
  *   readable next time — so the database is neither opened empty nor ever
- *   written over: sw.js reports it as the non-erasing stage `open`, keyed on
+ *   written over: sw.js reports it as the stage `open`, keyed on
  *   that `name` (`STAGE_OPEN` in `sw.js.tmpl`). (`arrayBuffer()` resolves
  *   with the whole file or rejects; there is no short read to detect.)
  * - **Corrupt.** The bytes were read but are not a database SQLite can use.
@@ -69,8 +69,7 @@ const ERASE_MARK = 'impresspress.erasing';
  *   reads the schema throws SQLite's own error ("file is not a database").
  *   At boot that is the block-settings load in `BrowserServices::builder`
  *   (`src/boot/mod.rs`), before any migration runs. That fails the runtime's
- *   `initialize()`, which sw.js reports as stage `initialize`: the one failure
- *   that is evidence the stored data is unusable.
+ *   `initialize()`, which sw.js reports as stage `start`.
  *
  * Where the database is not marked as saved yet (`SAVED_MARK`), it is saved
  * before this resolves: a new one, so that no file is ever stored without a

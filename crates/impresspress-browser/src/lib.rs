@@ -108,7 +108,7 @@ pub use storage::make_storage_service;
 /// The rejected value is passed through untouched: a database that could not
 /// be read is an `Error` named `DatabaseUnreadable` (`dbInit` in
 /// `js/bridge.js`), and `sw.js` keys on that `name` to report the failure as
-/// its non-erasing `open` stage rather than `initialize` (`STAGE_OPEN` in
+/// its `open` stage rather than `start` (`STAGE_OPEN` in
 /// `impresspress-bundle`'s `sw.js.tmpl`), so it must reach `initialize()`'s
 /// caller as the same object, never re-wrapped or turned into a string. The
 /// same holds for a database that was saved before and is gone, an `Error`

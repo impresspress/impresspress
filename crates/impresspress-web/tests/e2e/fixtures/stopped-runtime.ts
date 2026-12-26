@@ -4,7 +4,7 @@ import { expect, type Page } from '@playwright/test';
  * What the specs about a DEAD runtime share: the one way a test can kill it,
  * and the two ways it can watch the boot shell deal with that.
  * (`dev-auth-errors.spec.ts`, `dev-stopped-navigation.spec.ts`,
- * `recovery-wipe.spec.ts`, and the exported bundle in `dev-workspace.spec.ts`.)
+ * `recovery.spec.ts`, and the exported bundle in `dev-workspace.spec.ts`.)
  */
 
 /** Stop every service worker, as a browser does with an idle one. The next

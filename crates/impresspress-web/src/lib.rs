@@ -157,7 +157,7 @@ pub async fn initialize(options: JsValue) -> Result<(), JsValue> {
     // The error passes through as it is: `sw.js` reads its `name` to tell a
     // database that could not be read (`DatabaseUnreadable`, its stage
     // `open`) or is gone (`DatabaseMissing`, its stage `content`) from one
-    // that was read and failed (`initialize`). The same holds for
+    // that was read and failed (`start`). The same holds for
     // `factory.build` below: a migration the runtime refused is an `Error`
     // named `MigrationRefused` (its stage `migration`).
     impresspress_browser::db_init().await?;
@@ -353,7 +353,7 @@ mod initialize_tests {
 
     /// **The worker sees the open failure by name.** `sw.js` reports an
     /// `initialize()` rejection whose `name` is `DatabaseUnreadable` as its
-    /// non-erasing stage `open`, so the rejection must reach it as the error
+    /// stage `open`, so the rejection must reach it as the error
     /// `dbInit` made, not re-wrapped or turned into text on the way.
     #[wasm_bindgen_test]
     async fn an_unreadable_database_rejects_initialize_by_name() {
@@ -396,8 +396,8 @@ mod initialize_tests {
     /// a newer bundle migrated — is refused by the pre-build pass over every
     /// block's migrations (`impresspress_browser::boot`'s
     /// `pre_ledger_migrations` tests cover the history's refusals), and `sw.js` reports an
-    /// `initialize()` rejection named `MigrationRefused` as its non-erasing
-    /// stage `migration`; so the rejection must reach it as that error, not
+    /// `initialize()` rejection named `MigrationRefused` as its stage
+    /// `migration`; so the rejection must reach it as that error, not
     /// re-wrapped or turned into text, and the database must be left as it
     /// was.
     #[wasm_bindgen_test]
@@ -456,7 +456,7 @@ mod initialize_tests {
     /// **An offer this runtime does not know stops the start, before the
     /// database is opened.** Starting with everything instead would open what
     /// the bundle meant to keep shut. The worker reports the rejection by its
-    /// name as its non-erasing stage `build`, which is only true of a failure
+    /// name as its stage `build`, which is only true of a failure
     /// that came before anything was read: with a database that cannot be
     /// read, the offer is still what the start is refused for.
     #[cfg(feature = "browser-devtools")]

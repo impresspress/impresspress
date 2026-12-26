@@ -1168,9 +1168,8 @@ fn rendered_shell(app: AppConfig) -> tempfile::TempDir {
     tmp
 }
 
-/// `node --test` on one file of `tests/sw/`, against four renderings of
-/// `rendered` (`sw.js` or `loader.js`): the default, in `{var}`; the
-/// `opfs_wipe_on_recovery` one, in `{var}_WIPE`; and one whose boot shell is
+/// `node --test` on one file of `tests/sw/`, against three renderings of
+/// `rendered` (`sw.js` or `loader.js`): the default, in `{var}`; one whose boot shell is
 /// not at `/` — `shell_path = "/chat"`, with `boot_redirect = "/b/home"`
 /// (`NON_ROOT_SHELL` in `loader_harness.mjs`) and `/` on the bypass list, as
 /// an app that keeps a landing page there has it — in `{var}_SHELL`; and the
@@ -1178,10 +1177,6 @@ fn rendered_shell(app: AppConfig) -> tempfile::TempDir {
 /// (gizza.ai's shape, `SHELL_IS_BOOT`), in `{var}_SHELL_IS_BOOT`.
 fn node_test(test_file: &str, rendered: &str, var: &str) {
     let plain = rendered_shell(AppConfig::default());
-    let wipe = rendered_shell(AppConfig {
-        opfs_wipe_on_recovery: true,
-        ..AppConfig::default()
-    });
     let shell = rendered_shell(AppConfig {
         shell_path: chat_shell(),
         boot_redirect: Some("/b/home".to_string()),
@@ -1197,13 +1192,12 @@ fn node_test(test_file: &str, rendered: &str, var: &str) {
     let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/sw")
         .join(test_file);
-    let (wipe_var, shell_var) = (format!("{var}_WIPE"), format!("{var}_SHELL"));
+    let shell_var = format!("{var}_SHELL");
     let shell_is_boot_var = format!("{var}_SHELL_IS_BOOT");
     node(
         &["--test".as_ref(), tests.as_os_str()],
         &[
             (var, &plain.path().join(rendered)),
-            (&wipe_var, &wipe.path().join(rendered)),
             (&shell_var, &shell.path().join(rendered)),
             (&shell_is_boot_var, &shell_is_boot.path().join(rendered)),
         ],
@@ -1262,9 +1256,9 @@ fn the_worker_and_the_loader_agree_on_where_the_stop_cause_is_left() {
         // Rendered into both from the bundler's one `shell_path` (see
         // `a_shell_path_is_rendered_into_both_scripts_from_one_value`).
         "const SHELL_URL = \"/\";",
-        // The stage only an `initialize()` failure carries: the worker
-        // states it, the loader's wipe gate asks for it.
-        "const STAGE_INITIALIZE = 'initialize';",
+        // The two stages the loader's stopped screen tells apart.
+        "const STAGE_OPEN = 'open';",
+        "const STAGE_CONTENT = 'content';",
         // The Web Lock the erase and the runtime's start take turns on.
         "const ERASE_LOCK = '__impresspress_erase';",
     ] {
@@ -1639,8 +1633,7 @@ fn the_worker_keeps_the_runtime_its_glue_loads() {
 }
 
 /// The boot shell acts on a cause only when it is about this load, erases
-/// local data only for a failure of the runtime's `initialize()` on the
-/// data it read (never for a database it could not read), never
+/// local data only when a person presses the reset, never
 /// restarts a boot that is merely slow, recovers automatically
 /// once per failure, and does not mistake a probe the runtime died on for a
 /// boot that worked — `tests/sw/loader_recovery.test.mjs`.
@@ -1721,21 +1714,23 @@ fn the_shell_and_the_worker_name_the_page_engines_from_their_one_list() {
     }
 }
 
-/// `sw.js` states what a reload costs from the same build-time flag
-/// `loader.js` acts on: one `AppConfig` field, rendered into both.
+/// The word `initialize` is reserved: no stage of the worker is called so.
 #[test]
-fn the_worker_and_the_loader_are_rendered_with_the_same_wipe_flag() {
-    for wipe in [false, true] {
-        let tmp = rendered_shell(AppConfig {
-            opfs_wipe_on_recovery: wipe,
-            ..AppConfig::default()
-        });
-        let declaration = format!("const OPFS_WIPE_ON_RECOVERY = {wipe};");
-        for file in ["sw.js", "loader.js"] {
-            let body = fs::read_to_string(tmp.path().join(file)).unwrap();
-            assert_eq!(body.matches(&declaration).count(), 1, "{file} = {body}");
-        }
-    }
+fn the_stage_word_initialize_stays_reserved() {
+    let tmp = rendered_shell(AppConfig::default());
+    let sw = fs::read_to_string(tmp.path().join("sw.js")).unwrap();
+    let stages: Vec<&str> = sw
+        .lines()
+        .filter(|line| line.starts_with("const STAGE_") && line.ends_with("';"))
+        .collect();
+    assert!(
+        stages.contains(&"const STAGE_START = 'start';"),
+        "{stages:?}"
+    );
+    assert!(
+        stages.iter().all(|line| !line.contains("'initialize'")),
+        "{stages:?}"
+    );
 }
 
 /// The boot shell's erase and the worker's start speak of the same files:

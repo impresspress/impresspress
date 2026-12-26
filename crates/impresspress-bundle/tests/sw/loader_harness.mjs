@@ -2,9 +2,7 @@
 // (`loader_recovery.test.mjs`, `loader_preflight.test.mjs`). The counterpart
 // of `harness.mjs`, and run the same way: the tests in
 // `tests/bundle_integration.rs` that name the two files render the shipped
-// `loader.js.tmpl` with the real bundler — once per value of
-// `opfs_wipe_on_recovery` — and pass the two paths in `LOADER_JS` and
-// `LOADER_JS_WIPE`.
+// `loader.js.tmpl` with the real bundler and pass the path in `LOADER_JS`.
 //
 // `loader.js` is a classic script whose last statement is `boot();`. One
 // substitution is made: that statement becomes `return boot();`, so a test can
@@ -27,7 +25,7 @@ function source(variable) {
   return rendered.replace(/\nboot\(\);\n$/, '\nreturn boot();\n');
 }
 
-const SOURCES = { plain: source('LOADER_JS'), wipe: source('LOADER_JS_WIPE') };
+const SOURCE = source('LOADER_JS');
 // The rendering with a shell path of its own (`[app] shell_path`), read the
 // first time a test asks for it — see `NON_ROOT_SHELL`.
 let nonRootShellSource;
@@ -70,6 +68,7 @@ function timerDelays(rendered) {
   };
   const delays = {
     control: value('CONTROL_WAIT_MS'),
+    eraseLock: value('ERASE_WAIT_MS'),
     runtimeAnswer: value('RUNTIME_ANSWER_MS'),
     deadline: value('BOOT_PROBE_TIMEOUT_MS'),
     retry: value('PROBE_RETRY_MS'),
@@ -108,7 +107,7 @@ function setTimeoutDelays(source) {
   return delays;
 }
 
-const DELAYS = timerDelays(SOURCES.plain);
+const DELAYS = timerDelays(SOURCE);
 
 export const ORIGIN = 'https://app.example';
 export const STOP_CACHE = '__impresspress_sw_stopped';
@@ -116,6 +115,7 @@ export const STOP_KEY = '/__impresspress_sw_stopped';
 export const BREAKER = '__impresspress_sw_recover';
 export const RECOVERY_DONE = '__impresspress_recovery_done';
 export const RECOVERY_LOCK = '__impresspress_recovery';
+export const ERASE_LOCK = '__impresspress_erase';
 export const RECOVERED_CACHE = '__impresspress_recovered';
 export const RECOVERED_KEY = '/__impresspress_recovered';
 /// The cache the worker keeps its runtime binary in (`RUNTIME_CACHE` in
@@ -140,7 +140,7 @@ function answerRuntime(message, ports, runtime) {
   if (message.type === 'impresspress-runtime') ports[0].postMessage({ runtime });
 }
 
-function storage(initial = {}) {
+function storage(initial = {}, cleared = () => {}) {
   const map = new Map(Object.entries(initial));
   // Every value a key was set to, in order: a recovery and the probe that
   // ends it happen on one load now, so what a flag WAS is read here.
@@ -153,7 +153,10 @@ function storage(initial = {}) {
       map.set(k, String(v));
     },
     removeItem: (k) => map.delete(k),
-    clear: () => map.clear(),
+    clear: () => {
+      cleared();
+      map.clear();
+    },
     map
   };
 }
@@ -181,7 +184,6 @@ function element() {
 ///                 the browser would not make or finish: WebKit rejects every
 ///                 request a document makes once a navigation away from it
 ///                 has begun, the request under way included
-/// - `wipe`      — the `opfs_wipe_on_recovery` rendering
 /// - `nonRootShell` — the rendering whose shell is not at `/`
 ///                 (`NON_ROOT_SHELL`)
 /// - `shellIsBoot` — the rendering whose shell is not at `/` and is its boot
@@ -214,7 +216,10 @@ function element() {
 ///                 registered, if it has one; or `{ installing, waiting,
 ///                 active }`, a script URL for each version there is
 /// - `installs`  — whether a newly registered worker installs; `false` is one
-///                 the browser discards (its state is `redundant`)
+///                 the browser discards (its state is `redundant`), and
+///                 `'after one'` a host whose first answer is such a one
+/// - `eraseLockTaken` — whether another tab holds the erase lock, for longer
+///                 than this one waits for it; `giveEraseLock` lets it go
 /// - `eraseFails` — OPFS entries that cannot be removed
 /// - `opfsFiles` — the OPFS entries there are
 /// - `onProbe`   — called when the probe is made, with `post` (sw.js posting a
@@ -232,8 +237,6 @@ function element() {
 ///                 shell's question about its version; `false` is a worker
 ///                 from before the question existed, and the wait for its
 ///                 answer runs out at once
-/// - `heldElsewhere` — the Web Locks another tab holds: a request for one
-///                 asked only if available gets `null`
 /// - `installs: 'stalls'` — a newly registered worker that installs and then
 ///                 never activates (as Chromium has been seen to leave one);
 ///                 the wait for it runs out at once. Where the origin has a
@@ -275,7 +278,6 @@ export function loadShell({
   session = {},
   stop,
   probe,
-  wipe = false,
   nonRootShell: atNonRootShell = false,
   shellIsBoot: atShellIsBoot = false,
   now = 1_000_000,
@@ -291,9 +293,9 @@ export function loadShell({
   eraseFails = [],
   registeredUrl,
   installs = true,
+  eraseLockTaken = false,
   update,
   answersRuntime = true,
-  heldElsewhere = [],
   opfsFiles = ['app.sqlite'],
   title = 'Kiln & Co',
   documentTitle = title,
@@ -306,8 +308,10 @@ export function loadShell({
 } = {}) {
   // A newly registered version that never activates, either way.
   const stalls = installs === 'stalls' || installs === 'stalls-installing';
-  const sessionStorage = storage(session);
-  const localStorage = storage();
+  // Registrations, erasures and clearings, in the order they happened.
+  const events = [];
+  const sessionStorage = storage(session, () => events.push('clear sessionStorage'));
+  const localStorage = storage({ theme: 'dark' }, () => events.push('clear localStorage'));
   // `#status`, keeping every line written to it.
   const statusLines = [];
   const status = {
@@ -319,8 +323,18 @@ export function loadShell({
       statusLines.push(text);
     }
   };
-  const card = { innerHTML: '' };
+  // The card's elements, new ones each time it is drawn.
   const ui = new Map();
+  let markup = '';
+  const card = {
+    get innerHTML() {
+      return markup;
+    },
+    set innerHTML(html) {
+      markup = html;
+      ui.clear();
+    }
+  };
   const document = {
     getElementById: (id) => {
       if (id === 'status') return status;
@@ -400,8 +414,6 @@ export function loadShell({
   let registered = 0;
   let unregistered = 0;
   const controlListeners = [];
-  // Registrations and erasures, in the order they happened.
-  const events = [];
   const registeredUrls = [];
   // What `register()` was called with: the addresses, whether the browser went
   // on to register them or refused, and what was no address at all.
@@ -529,6 +541,7 @@ export function loadShell({
       registered += 1;
       registeredUrls.push(url);
       events.push(`register ${url}`);
+      if (installs === 'after one') worker.state = registered === 1 ? 'redundant' : 'activated';
       if (stalls && registeredUrl !== undefined) {
         const current = await serviceWorker.getRegistration();
         const installing = installs === 'stalls-installing';
@@ -641,18 +654,27 @@ export function loadShell({
   if (writable === true) FileHandle.prototype.createWritable = async () => {};
   // The Web Locks this tab holds now, by name.
   const held = new Set();
+  // Each request, with the locks held when it was made.
+  const asking = [];
+  let takenElsewhere = eraseLockTaken;
+  let giveEraseLock = () => {};
   if (locks) {
     // One tab, so a lock is always free: what a test reads is that the
     // work was done holding it. The recovery lock's requests are recorded
     // with the state they were made in.
     navigator.locks = {
-      request: async (name, options, callback) => {
-        const act = typeof options === 'function' ? options : callback;
-        const ifAvailable = typeof options === 'object' && options.ifAvailable;
-        if (heldElsewhere.includes(name) || held.has(name)) {
-          if (ifAvailable) return act(null);
-          throw new Error(`the lock ${name} was requested while held`);
+      request: async (name, ...rest) => {
+        const act = rest.pop();
+        const [{ signal } = {}] = rest;
+        asking.push({ name, holding: [...held] });
+        if (name === ERASE_LOCK && takenElsewhere) {
+          if (signal?.aborted) throw new DOMException('The request was aborted.', 'AbortError');
+          await new Promise((given, refused) => {
+            giveEraseLock = given;
+            signal?.addEventListener('abort', () => refused(new DOMException('The request was aborted.', 'AbortError')));
+          });
         }
+        if (held.has(name)) throw new Error(`the lock ${name} was requested while held`);
         if (name === RECOVERY_LOCK) {
           lockRequests.push({ name, registrations: registered, unregistered, opfs: [...opfs] });
         }
@@ -702,6 +724,13 @@ export function loadShell({
   // A 60 s timer that is not fired at once is kept, so a test can run it out
   // when it chooses (`deadline`); `clearTimeout` forgets it.
   const deadlines = [];
+  // The same for the wait for the erase lock (`eraseWait`).
+  const eraseWaits = [];
+  const keep = (fn, ms, kept) => {
+    const handle = setTimeout(fn, ms).unref();
+    kept.push({ handle, fn });
+    return handle;
+  };
   const setTimeoutStub = (fn, ms) => {
     if (ms === DELAYS.retry) return setTimeout(fn, 0);
     if (ms === DELAYS.browserAnswer && [directory, noAddress].includes('hangs')) {
@@ -710,18 +739,19 @@ export function loadShell({
     let now;
     if (ms === 0) now = true;
     else if (ms === DELAYS.control) now = !claims || stalls || installs === 'late';
+    else if (ms === DELAYS.eraseLock) return keep(fn, ms, eraseWaits);
     else if (ms === DELAYS.runtimeAnswer) now = !answersRuntime;
     else if (ms === DELAYS.browserAnswer) now = false;
     else if (ms === DELAYS.deadline) now = probeTimesOut(probes.length);
     else throw new Error(`loader.js set a timer this harness does not know: ${ms} ms`);
     if (now) return (fn(), 0);
-    const handle = setTimeout(fn, ms).unref();
-    if (ms === DELAYS.deadline) deadlines.push({ handle, fn });
-    return handle;
+    return ms === DELAYS.deadline ? keep(fn, ms, deadlines) : setTimeout(fn, ms).unref();
   };
   const clearTimeoutStub = (handle) => {
-    const kept = deadlines.findIndex((d) => d.handle === handle);
-    if (kept !== -1) deadlines.splice(kept, 1);
+    for (const waits of [deadlines, eraseWaits]) {
+      const kept = waits.findIndex((d) => d.handle === handle);
+      if (kept !== -1) waits.splice(kept, 1);
+    }
     clearTimeout(handle);
   };
   const DateStub = { now: () => now };
@@ -750,7 +780,7 @@ export function loadShell({
       ? shellIsBoot()
       : atNonRootShell
         ? nonRootShell()
-        : SOURCES[wipe ? 'wipe' : 'plain']
+        : SOURCE
   );
   const booted = run(
     window,
@@ -776,6 +806,7 @@ export function loadShell({
     written: (key) => sessionStorage.writes.filter(([k]) => k === key).map(([, v]) => v),
     location,
     session: sessionStorage,
+    local: localStorage,
     probes,
     /// The stuck UI's element with this id, or `null` if it is not shown.
     stuck: (id) => document.getElementById(id),
@@ -795,6 +826,18 @@ export function loadShell({
     erasedHolding,
     registeredHolding,
     heldNow: () => [...held],
+    asking,
+    /// The other tab letting go of the erase lock (`eraseLockTaken`).
+    giveEraseLock: () => {
+      takenElsewhere = false;
+      giveEraseLock();
+    },
+    /// The wait for the erase lock running out; `false` when there is none.
+    eraseWaitOver: () => {
+      const wait = eraseWaits.pop();
+      if (wait) wait.fn();
+      return wait !== undefined;
+    },
     /// What the page asked the registered worker.
     asked,
     /// Another tab recording, in the origin's Cache Storage, that it has
@@ -803,8 +846,8 @@ export function loadShell({
       const cache = await caches.open(RECOVERED_CACHE);
       await cache.put(RECOVERED_KEY, new Response(JSON.stringify({ deaths: [{ id, at: now }] })));
     },
-    /// Registrations (`register <url>`) and OPFS removals (`erase <name>`),
-    /// in the order they happened.
+    /// Registrations (`register <url>`), OPFS removals (`erase <name>`) and
+    /// clearings (`clear localStorage`), in the order they happened.
     events,
     /// The script URLs this load registered.
     registeredUrls,
@@ -844,10 +887,11 @@ export function loadShell({
 }
 
 /// sw.js's answer to a request for a dead runtime. `stage` is left out of the
-/// body when not given, as a worker from before stages existed would.
-export function stoppedResponse(cause, stage) {
+/// body when not given, as a worker from before stages existed would; `death`
+/// is the death's `id` and `runtime`.
+export function stoppedResponse(cause, stage, death = {}) {
   return new Response(
-    JSON.stringify({ error: 'Unavailable', message: 'x', code: 'runtime_stopped', cause, stage }),
+    JSON.stringify({ error: 'Unavailable', message: 'x', code: 'runtime_stopped', cause, stage, ...death }),
     { status: 503, headers: { 'Content-Type': 'application/json' } }
   );
 }
