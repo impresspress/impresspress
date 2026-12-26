@@ -2770,7 +2770,10 @@ mod entry_wiring_tests {
         };
         assert_eq!(*level, "warn");
         assert!(
-            line.contains("npx wrangler secret put WAFER_RUN__AUTH__JWT_SECRET"),
+            line.contains(
+                "wrangler secret put WAFER_RUN__AUTH__JWT_SECRET \
+                 --config target/impresspress-cloudflare/wrangler.toml"
+            ),
             "{line}"
         );
         assert!(!line.contains("0123456789"), "{line}");
@@ -2868,7 +2871,8 @@ mod entry_wiring_tests {
         assert_eq!(
             response.text().await.expect("the body"),
             "WAFER_RUN__AUTH__JWT_SECRET is missing or too short (0 bytes, need at least 32); \
-             set it with: npx wrangler secret put WAFER_RUN__AUTH__JWT_SECRET"
+             set it with, in the folder of the built project: wrangler secret put \
+             WAFER_RUN__AUTH__JWT_SECRET --config target/impresspress-cloudflare/wrangler.toml"
         );
         assert_eq!(kv_calls, 0.0, "the guard comes before any backend");
         assert_eq!(captured.costs, [database::D1Cost::default()]);

@@ -123,7 +123,9 @@ async fn dispatch_deploy(
         (Mode::Sealed, Target::Cloudflare) => anyhow::bail!(
             "--target cloudflare requires a Cargo package; sealed mode not yet implemented"
         ),
-        _ => anyhow::bail!("impresspress deploy is only implemented for --target cloudflare in v1"),
+        _ => anyhow::bail!(
+            "only a Cloudflare site can be deployed: impresspress deploy --target cloudflare"
+        ),
     }
 }
 
@@ -136,7 +138,8 @@ async fn dispatch_deploy_secret(ctx: &ModeContext, target: Target) -> anyhow::Re
         ),
         _ => {
             anyhow::bail!(
-                "impresspress deploy secret is only implemented for --target cloudflare in v1"
+                "only a Cloudflare site has these secrets: impresspress deploy --target \
+                 cloudflare secret"
             )
         }
     }

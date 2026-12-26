@@ -57,14 +57,8 @@ for example in "${EXAMPLES[@]}"; do
   # Clean up any previous data
   rm -rf "$EXAMPLE_DIR/data"
 
-  # Copy frontend files to the web block's storage path
-  if [ -d "$EXAMPLE_DIR/frontend/build" ]; then
-    mkdir -p "$EXAMPLE_DIR/data/storage/wafer-run/web/site"
-    cp -r "$EXAMPLE_DIR/frontend/build/"* "$EXAMPLE_DIR/data/storage/wafer-run/web/site/"
-  fi
-
   # Start impresspress in the example directory. The example ships a static
-  # landing page (copied into storage above), so declare it via
+  # landing page (in frontend/build), so declare it via
   # WAFER_RUN_SHARED__HAS_LANDING_PAGE so routing serves it at `/`.
   cd "$EXAMPLE_DIR"
   WAFER_RUN__AUTH__JWT_SECRET="$WAFER_RUN__AUTH__JWT_SECRET" IMPRESSPRESS__PRODUCTS__WEBHOOK_SECRET="test-webhook-secret" WAFER_RUN_SHARED__HAS_LANDING_PAGE=true "$BINARY" serve &

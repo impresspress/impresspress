@@ -67,6 +67,9 @@ function installMemoryOpfs() {
             }
             return handle(name);
         },
+        async getDirectoryHandle() { throw new DOMException('no such folder', 'NotFoundError'); },
+        async removeEntry(name) { files.delete(name); },
+        async *entries() { yield* files; },
     };
     Object.defineProperty(globalThis.navigator, 'storage', {
         configurable: true,

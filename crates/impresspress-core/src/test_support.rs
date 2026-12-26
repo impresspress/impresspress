@@ -5218,7 +5218,8 @@ pub async fn output_is_error(out: OutputStream, code: &str) -> bool {
 /// the same endpoints: the runtime impresspress itself serves (no
 /// application hooks) registers every manifest block as declared and adds
 /// only the service and middleware blocks (`wafer-run/*`,
-/// `impresspress/router`, `impresspress/body-limit`), none of which declares
+/// `impresspress/router`, `impresspress/body-limit`,
+/// `impresspress/page-policy`), none of which declares
 /// an endpoint — `impresspress/tests/boot_lifecycle.rs`
 /// (`the_block_manifest_declares_every_endpoint_the_native_runtime_publishes`)
 /// holds it to that, and pins nothing beyond native. The other runtimes

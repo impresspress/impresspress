@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     assets::ReleaseManifest,
-    first_create::Wrangler,
+    first_create::{command_to_copy, in_the_account, Worker, Wrangler},
     prepared::{
         parse_prepare_response, parse_verify_response, PrepareResponse, VerifyResponse,
         PREPARE_ENDPOINT, VERIFY_ENDPOINT,
@@ -216,10 +216,7 @@ fn free_plan_ten_ms_compatible_config(
 /// An error names the whole command: when it is all that is left of a deploy,
 /// it can be run by hand ([`super::prepared::TwoStageDeploymentGate::explain`]).
 pub fn wrangler_triggers_deploy(wrangler: &Wrangler, wrangler_toml: &Path) -> Result<()> {
-    let command = format!(
-        "wrangler triggers deploy --config {}",
-        wrangler_toml.display()
-    );
+    let command = command_to_copy("triggers deploy", wrangler_toml);
     let status = wrangler
         .command()
         .args(["triggers", "deploy", "--config"])
@@ -267,8 +264,8 @@ pub fn wrangler_versions_upload(
     let preview_url = attempt.preview_url.with_context(|| {
         format!(
             "still no Version Preview URL after applying settings; run \
-             `wrangler triggers deploy --config {}` manually, then retry the deploy",
-            wrangler_toml.display()
+             `{}` manually, then retry the deploy",
+            command_to_copy("triggers deploy", wrangler_toml)
         )
     })?;
     Ok(VersionUpload {
@@ -293,6 +290,7 @@ pub fn wrangler_versions_promote(
     wrangler: &Wrangler,
     version_id: &str,
     wrangler_toml: &Path,
+    worker: &Worker,
 ) -> Result<()> {
     let status = wrangler
         .command()
@@ -308,10 +306,11 @@ pub fn wrangler_versions_promote(
         .context("run wrangler versions deploy")?;
     if !status.success() {
         bail!(
-            "wrangler versions deploy failed (exit {:?}); `wrangler deployments status --config \
-             {}` says which version is live",
+            "wrangler versions deploy failed (exit {:?}). To see which version is live, run \
+             this {}:\n  {}",
             status.code(),
-            wrangler_toml.display()
+            in_the_account(&worker.account_id),
+            worker.command("deployments status")
         );
     }
     Ok(())

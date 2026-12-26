@@ -137,13 +137,13 @@ const STAGE_INITIALIZE = 'initialize';
 // And the one the stopped screen adds a sentence for (`renderStoppedUI`).
 const STAGE_OPEN = 'open';
 // The one stage that does say something about the stored data, and is not
-// recovered from: the files of the site this browser keeps are not what was
-// stored, and there is nothing left to put them right from (`STAGE_CONTENT` in
-// sw.js). A restart would find the same, so none is made, and the stopped
-// screen comes at once. What else is stored may well be good, so it is not
-// erased either: that is the person's to say, with "Reset". The cause is a
-// sentence for them, shown without the words around it that every other cause
-// needs (`stoppedText`).
+// recovered from: the database this browser kept is gone, or the files of the
+// site it keeps are not what was stored, and there is nothing left to put them
+// right from (`STAGE_CONTENT` in sw.js). A restart would find the same, so
+// none is made, and the stopped screen comes at once. What else is stored may
+// well be good, so it is not erased either: that is the person's to say, with
+// "Reset". The cause is a sentence for them, shown without the words around it
+// that every other cause needs (`stoppedText`).
 const STAGE_CONTENT = 'content';
 // How long the shell waits for the app to answer, each time it asks
 // (`askApp`) — however many probes that takes. A pending Service Worker
@@ -334,15 +334,46 @@ function holdIfFree(names) {
     });
 }
 
+// An empty file that says an erase was begun, for as long as it has not got to
+// its end: the page can be closed in the middle of one. And the app's database.
+// Both by the names impresspress-browser's bridge.js has for them.
+const ERASE_MARK = 'impresspress.erasing';
+const DATABASE = 'impresspress.db';
+
 // Erase the data this browser stores for the app (OPFS). Called holding
 // ERASE_LOCK. Answers whether the erase COMPLETED: `true` only if every
 // entry was removed. An entry that could not be removed (a file something
 // still holds open) does not stop the others being tried.
+//
+// The database goes first, and ERASE_MARK stands from before that until
+// everything is gone. One that cannot be removed ends the erase, with nothing
+// else touched: the files belong to it, and "Continue without erasing" goes on
+// with both. So a start that finds the mark and no database knows
+// that the rest was to go as well, removes it and starts anew. And one that
+// finds a database keeps it (`dbInit` in bridge.js): with the mark or without,
+// it is the data somebody goes on with ("Continue without erasing").
 async function eraseData() {
     try {
         const root = await navigator.storage.getDirectory();
         const names = [];
-        for await (const [name] of root.entries()) names.push(name);
+        for await (const [name] of root.entries()) if (name !== ERASE_MARK) names.push(name);
+        names.sort((a, b) => (b === DATABASE) - (a === DATABASE));
+        try {
+            await root.getFileHandle(ERASE_MARK, { create: true });
+        } catch (e) {
+            // No room for it, say. What makes room is the erase.
+            console.warn('[__APP_NAME__] could not note that an erase has begun:', e);
+        }
+        const removeMark = async () => {
+            try {
+                await root.removeEntry(ERASE_MARK);
+            } catch (e) {
+                // The next start does it.
+                if (e?.name !== 'NotFoundError') {
+                    console.warn('[__APP_NAME__] could not note that no erase is under way:', e);
+                }
+            }
+        };
         let left = 0;
         for (const name of names) {
             try {
@@ -350,9 +381,15 @@ async function eraseData() {
             } catch (e) {
                 left += 1;
                 console.error('[__APP_NAME__] OPFS wipe failed:', e);
+                if (name === DATABASE) {
+                    await removeMark();
+                    return false;
+                }
             }
         }
-        return left === 0;
+        if (left > 0) return false;
+        await removeMark();
+        return true;
     } catch (e) {
         console.error('[__APP_NAME__] OPFS wipe failed:', e);
         return false;
