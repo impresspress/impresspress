@@ -36,7 +36,7 @@ const PRIMARY: &str = "btn--primary";
 /// the stylesheets by `ui::tests::card_level_covers_every_framed_surface`:
 /// every class a stylesheet draws as a framed surface (any background, a
 /// solid border and a radius) is here or is named there as not card-level.
-pub const CARD_LEVEL: [&str; 17] = [
+pub const CARD_LEVEL: [&str; 18] = [
     "card",
     "stat",
     "empty",
@@ -53,6 +53,7 @@ pub const CARD_LEVEL: [&str; 17] = [
     "callout",
     "detail-meta",
     "dev-step",
+    "dev-signed-out",
     "var-warning-banner",
 ];
 

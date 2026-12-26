@@ -12,9 +12,12 @@
   const NAME = 'impresspress-draft-bar';
   // A page that was copied from what the sandbox shows holds the script twice.
   if (customElements.get(NAME)) return;
-  // The contact form says more about a message where this name is defined. The
-  // element does nothing by itself: one that was copied with a page is empty.
-  customElements.define(NAME, class extends HTMLElement {});
+  // The contact form says more about a message where this name is defined, and
+  // leads to the bar where one is drawn. The element does nothing by itself:
+  // one that was copied with a page is empty.
+  class Bar extends HTMLElement {}
+  Bar.drawn = false;
+  customElements.define(NAME, Bar);
   // The workspace shows the site in a frame, with all of this around it.
   if (window !== window.top) return;
 
@@ -68,6 +71,7 @@
         </details>
         <div>
           <a href="/b/dev/enter">Change this site</a>
+          <a href="/b/dev/enter?to=messages">Messages</a>
           <a href="/b/dev/enter?to=download">Download</a>
         </div>
       </nav>
@@ -132,6 +136,7 @@
 
   const mount = () => {
     page.append(bar);
+    Bar.drawn = true;
     document.adoptedStyleSheets = [...document.adoptedStyleSheets, rest];
     fit();
     const sizes = new ResizeObserver(fit);

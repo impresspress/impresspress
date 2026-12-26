@@ -75,6 +75,12 @@ test('"Open workspace" lands on /b/dev signed in, with no form', async ({ page }
   await page.goto('/b/dev/enter', { waitUntil: 'commit' });
   await page.waitForURL((url) => url.pathname === '/b/dev', { timeout: 60_000 });
   expect(logins).toEqual([]);
+
+  // The messages page is there in a sandbox that offers pages only. Here the
+  // name of it leads where every other does, and its address has nothing.
+  await page.goto('/b/dev/enter?to=messages', { waitUntil: 'commit' });
+  await page.waitForURL((url) => url.pathname === '/b/dev', { timeout: 60_000 });
+  expect(await page.evaluate(async () => (await fetch('/b/dev/messages')).status)).toBe(404);
 });
 
 test('once the admin password is changed, entry falls back to the login page and says why', async ({

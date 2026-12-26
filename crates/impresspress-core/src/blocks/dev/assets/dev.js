@@ -40,9 +40,30 @@ var abort = new AbortController();
 // cannot answer, and the human would see no reason why.
 function check(response) {
   if (response.status === 401 || response.status === 403) {
-    abort.abort();
+    sessionGone(response.status);
+  } else if (signedOut) {
+    signedOut.hidden = true;
   }
   return response;
+}
+
+// What a sandbox of pages says about it, with the way back (`page.rs`): nobody
+// there was told a password. The way opens another tab, because the text in
+// the editor is only in this one. A session begun there is this page's too, so
+// Save works again; the tools come back with a reload.
+var signedOut = document.getElementById('dev-signed-out');
+
+function sessionGone(status) {
+  if (signedOut && status === 401) {
+    signedOut.hidden = false;
+  }
+  abort.abort();
+}
+
+// Tell the human how what they just clicked was answered. Without a session
+// that is the same for every click, and the notice has the words.
+function tell(words) {
+  window.alert(signedOut && !signedOut.hidden ? signedOut.textContent : words);
 }
 
 var api = {
@@ -127,7 +148,13 @@ var lastActiveGeneration = null;
 // (`idle`, `failed`) leaves every step `pending` — what happened to the
 // activation as a whole is stated on the list's own `data-phase`, which is
 // what the stylesheet's `[data-phase='failed']` rule reads.
+//
+// A sandbox of pages has no ladder: a change there is live before one could be
+// read, and the log says when it was.
 function drawLadder(phase, finished) {
+  if (!steps) {
+    return;
+  }
   var reached = -1;
   PHASES.forEach(function (entry, index) {
     if (entry[0] === phase) {
@@ -663,8 +690,9 @@ function withSessionCheck(execute) {
   return async function (args) {
     var result = await execute(args);
     var first = result && result.isError && result.content && result.content[0];
-    if (first && typeof first.text === 'string' && SESSION_GONE.test(first.text)) {
-      abort.abort();
+    var gone = first && typeof first.text === 'string' && SESSION_GONE.exec(first.text);
+    if (gone) {
+      sessionGone(Number(gone[1]));
     }
     return result;
   };
@@ -1062,8 +1090,9 @@ window.addEventListener('impresspress:webmcp-loaded', function () {
 });
 
 // The tools are fetched whether or not the browser has WebMCP: the console
-// needs them either way.
-api
+// needs them either way. Settles once they, or why there are none, are on the
+// page.
+var toolsShown = api
   .get('/b/dev/api/tools.json')
   .then(json)
   .then(function (manifest) {
@@ -1134,8 +1163,13 @@ abort.signal.addEventListener('abort', function () {
   // of them would now be refused.
   pageTools = [];
   renderConsole();
-  webmcpStatus.textContent = 'The session expired and the workspace tools were removed. Sign in again.';
-  log('session expired — workspace tools removed; sign in again');
+  webmcpStatus.textContent =
+    'The session expired and the workspace tools were removed. ' +
+    (signedOut ? 'Open /b/dev/enter: the tools are there again.' : 'Sign in again.');
+  log(
+    'session expired — workspace tools removed; ' +
+      (signedOut ? 'open /b/dev/enter for a new one' : 'sign in again')
+  );
 });
 
 // ---- files and the editor -------------------------------------------------
@@ -1221,7 +1255,7 @@ async function damagedFile(entry, response) {
   if (!body || body.error !== 'DataLoss') {
     throw new Error(said);
   }
-  window.alert(said);
+  tell(said);
   return { path: entry.path, sha256: entry.sha256, encoding: 'utf8', content: '' };
 }
 
@@ -1304,11 +1338,11 @@ var writeOpenFile = withProgress(async function () {
   if (!response.ok) {
     var body = await refusalBody(response);
     if (isFileConflict(body)) {
-      window.alert('Changed elsewhere (now ' + body.current_sha256 + '). Reopen the file.');
+      tell('Changed elsewhere (now ' + body.current_sha256 + '). Reopen the file.');
     } else {
       // Not a hash conflict — show the server's own explanation rather
       // than a `current_sha256` this body never carries.
-      window.alert(refusalMessage(body, 'Save refused (' + response.status + ').'));
+      tell(refusalMessage(body, 'Save refused (' + response.status + ').'));
     }
     return;
   }
@@ -1352,9 +1386,9 @@ var deleteOpenFile = withProgress(async function () {
   if (!response.ok) {
     var body = await refusalBody(response);
     if (isFileConflict(body)) {
-      window.alert('Changed elsewhere since it was opened. Reopen ' + path + ' before deleting.');
+      tell('Changed elsewhere since it was opened. Reopen ' + path + ' before deleting.');
     } else {
-      window.alert(
+      tell(
         refusalMessage(body, 'Delete of ' + path + ' was refused (' + response.status + ').')
       );
     }
@@ -1376,7 +1410,12 @@ var deleteOpenFile = withProgress(async function () {
 });
 
 function create() {
-  var path = window.prompt('New file path (site/... or blocks/<name>/...)');
+  // Without the compiler's pane there are no blocks, only the site's files.
+  var path = window.prompt(
+    compileSelect
+      ? 'New file path (site/... or blocks/<name>/...)'
+      : 'Name of the new file, for example site/news.html'
+  );
   if (!path) {
     return Promise.resolve();
   }
@@ -1400,9 +1439,9 @@ var createFile = withProgress(async function (path) {
   if (!response.ok) {
     var body = await refusalBody(response);
     if (isFileConflict(body)) {
-      window.alert(path + ' already exists. Open it from the file list instead.');
+      tell(path + ' already exists. Open it from the file list instead.');
     } else {
-      window.alert(
+      tell(
         refusalMessage(body, path + ' was refused (' + response.status + ').')
       );
     }
@@ -1429,6 +1468,8 @@ var createFile = withProgress(async function (path) {
 // compiler overlay simply 404s.
 var COMPILER_MANIFEST_URL = '/__impresspress_dev/compiler/manifest.json';
 
+// The compiler's pane is there only where blocks are compiled. In a sandbox of
+// pages it is not, and nothing below asks for a toolchain or draws one.
 var compileButton = document.getElementById('dev-compile');
 var compilerVersionEl = document.getElementById('dev-compiler-version');
 
@@ -1556,6 +1597,9 @@ function updateCompileButton() {
 // listing arrives in path order, so the names come out sorted without
 // sorting.
 function renderBlockChoices(files) {
+  if (!compileSelect) {
+    return;
+  }
   var names = [];
   files.forEach(function (file) {
     if (file.path.indexOf(BLOCKS_PREFIX) !== 0) {
@@ -2548,7 +2592,17 @@ document.addEventListener('click', function (event) {
 
 // ---- first paint ----------------------------------------------------------
 
-loadFiles().catch(logError);
+// An address can name a pane, as the bar's Download does. The browser went
+// there before the panes above it were filled and pushed it down, so the page
+// goes there once more when they are.
+function showNamedPane() {
+  var pane = window.location.hash && document.getElementById(window.location.hash.slice(1));
+  if (pane) {
+    pane.scrollIntoView();
+  }
+}
+
+Promise.all([toolsShown, loadFiles().catch(logError)]).then(showNamedPane);
 api.get('/b/dev/api/status').then(json).then(observe).catch(logError);
 // The adapter is imported ahead of this file only in a sandbox that compiles
 // blocks (`assets.rs`). In one that does not, the name does not exist and

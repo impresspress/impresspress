@@ -87,7 +87,8 @@ pub enum SandboxShell {
     /// wants its pages free to embed a third-party iframe.
     Site,
     /// The development sandbox itself: the runtime half plus `/b/dev`. The
-    /// service worker bypasses [`SEED_BYPASS_PREFIX`]. Where blocks compile
+    /// service worker bypasses [`SEED_BYPASS_PREFIX`], unless it offers pages
+    /// only ([`BypassRules::for_bundle`]). Where blocks compile
     /// ([`SandboxOffer::Everything`]) it also answers every bypassed
     /// same-origin request itself, adding the cross-origin-isolation headers
     /// the in-browser compiler's worker needs.
