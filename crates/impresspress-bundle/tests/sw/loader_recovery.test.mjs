@@ -2256,3 +2256,43 @@ for (const button of ['restart', 'reset']) {
     );
   });
 }
+
+// While an install does not end, a browser settles no `update()` and no
+// `register()`. The page goes on to the screen that asks, each time, and does not
+// hold the recovery lock meanwhile.
+async function asked(shell) {
+  const asks = () =>
+    shell.stuck('impresspress-stopped-cause')?.textContent ===
+      'The new version has not started yet, after 10 seconds.' && !shell.stuck('impresspress-restart').disabled;
+  for (let turn = 0; turn < 1_000 && !asks(); turn += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  assert.ok(asks());
+  for (const id of ['impresspress-wait', 'impresspress-reset']) assert.equal(shell.stuck(id).disabled, false, id);
+  assert.ok(!shell.heldNow().includes(RECOVERY_LOCK));
+}
+
+for (const [what, options, press] of [
+  ['"Restart it"', { timesOut: 2 }, 'impresspress-restart'],
+  ['"Reset"', { timesOut: 2 }, 'impresspress-reset'],
+  ['a restart by itself', { stop: left('request', NOW, DEATH) }, null]
+]) {
+  test(`${what}, while another version goes on installing, ends on buttons that work`, async () => {
+    const shell = loadShell({ registeredUrl: `${ORIGIN}/sw.js`, update: 'never ends', now: NOW, ...options });
+    if (press !== null) {
+      await asked(shell);
+      shell.stuck(press).click();
+    }
+    await asked(shell);
+    assert.ok(!shell.registeredUrls.includes(REPLACEMENT), 'the other version is not given up by itself');
+
+    shell.stuck('impresspress-restart').click();
+    await asked(shell);
+    assert.ok(shell.registeredUrls.includes(REPLACEMENT));
+    assert.deepEqual(shell.opfs(), ['app.sqlite']);
+  });
+}
+
+test('a first start whose version goes on installing asks', async () => {
+  await asked(loadShell({ update: 'never ends', now: NOW }));
+});

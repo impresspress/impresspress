@@ -706,6 +706,30 @@ test('"Keep waiting" leads into the app after another tab has reset it', async (
   }, true);
 });
 
+// The replacement another tab has registered goes on installing, as the host does
+// not finish its answer. "Restart it" here ends on buttons that work, and they
+// lead into the app once the host answers.
+test('"Restart it" while the replacement of another tab does not finish installing asks again', async ({ browser }) => {
+  test.setTimeout(180_000);
+  await withSlowStart(browser, async ({ page, context, server }) => {
+    const other = context.pages()[1];
+    await other.getByRole('button', { name: 'Restart it' }).click();
+    await expect.poll(() => server.held(), { timeout: 30_000 }).toBe(2);
+
+    const restart = page.getByRole('button', { name: 'Restart it' });
+    await restart.click();
+    // Ten seconds for the install, and ten for the version to start.
+    await expect(page.getByText(/^The new version has not started yet/)).toBeVisible({ timeout: 40_000 });
+    await expect(restart).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Reset local data and reload' })).toBeEnabled();
+
+    await restart.click();
+    server.release();
+    await expect(page.locator('input#email')).toBeVisible({ timeout: 60_000 });
+    expect(await stored(page)).toContain(WITNESS);
+  }, true);
+});
+
 test('a start that does not answer in time is waited for, and keeps the local data', async ({
   browser,
 }) => {

@@ -26,8 +26,13 @@ export let goneOnRead = new Set();
 export let failNextRead = new Map();
 /** The error `getFileHandle()` of a name rejects with, once. */
 export let failNextOpen = new Map();
+/** The error `removeEntry()` of a name rejects with, once. */
+export let failNextRemove = new Map();
 /** Set to a function: the names it answers `true` for cannot be made, as on a full disk. */
 export const full = { refuses: null };
+
+/** Set to `true`: a file that is being written can be removed, as in WebKit. */
+export const webkit = { removesWritten: false };
 
 /** Every change of a name: where it lies in the log, and what it did. */
 let log = [];
@@ -151,9 +156,12 @@ function makeDir(dirName) {
             } finally {
                 removals -= 1;
             }
+            const error = failNextRemove.get(name);
+            failNextRemove.delete(name);
+            if (error) throw failure(error, `could not be removed: ${name}`);
             const entry = entries.get(name);
             if (gone || !entry) throw notFound(name);
-            if (entry.written()) throw locked(name);
+            if (entry.written() && !(webkit.removesWritten && entry.handle.kind === 'file')) throw locked(name);
             if (entry.size?.() && !recursive) throw failure('InvalidModificationError', `not empty: ${name}`);
             entry.remove();
             entries.delete(name);
@@ -246,6 +254,7 @@ function makeFile(name, beside, ofWrite = () => false) {
                     await pass('commit', name);
                     committing = false;
                     close();
+                    if (gone) throw notFound(name);
                     // OPFS commits the swap file here, so this is where a quota
                     // failure lands, and the swap file's contents are NOT
                     // applied when it does.
@@ -277,10 +286,13 @@ function makeLocks() {
     return {
         request(name, ...rest) {
             const work = rest.pop();
-            const { mode } = rest[0] ?? {};
+            const { mode, ifAvailable } = rest[0] ?? {};
             const before = asked.get(name) ?? { alone: Promise.resolve(), all: Promise.resolve() };
-            const turn = (mode === 'shared' ? before.alone : before.all).then(work);
-            const over = Promise.allSettled([before.all, turn]);
+            if (ifAvailable && asked.has(name)) return Promise.resolve().then(() => work(null));
+            const turn = (mode === 'shared' ? before.alone : before.all).then(() => work({ name }));
+            const over = Promise.allSettled([before.all, turn]).then(() => {
+                if (asked.get(name)?.all === over) asked.delete(name);
+            });
             asked.set(name, { alone: mode === 'shared' ? before.alone : over, all: over });
             return turn;
         },
@@ -293,7 +305,9 @@ export function installMemoryOpfs() {
     goneOnRead = new Set();
     failNextRead = new Map();
     failNextOpen = new Map();
+    failNextRemove = new Map();
     full.refuses = null;
+    webkit.removesWritten = false;
     log = [];
     logSize = 0;
     damaged = [];

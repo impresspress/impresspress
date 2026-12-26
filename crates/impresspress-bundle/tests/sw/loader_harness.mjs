@@ -231,9 +231,12 @@ function element() {
 /// - `update`    — what the registration's update check finds: `'installs'`,
 ///                 a newer version that installs and then activates (taking
 ///                 the page); `'fails'`, one the browser discards while
-///                 installing; `'active'`, a newer version that had already
-///                 activated before this page asked — and, where the page
-///                 is `controlled`, already took it; nothing, by default
+///                 installing; `'never ends'`, one that goes on installing,
+///                 so that no `update()` or `register()` settles any
+///                 more, and each wait runs out in the next turn;
+///                 `'active'`, a newer version that had already activated
+///                 before this page asked — and, where the page is
+///                 `controlled`, already took it; nothing, by default
 /// - `answersRuntime` — whether the registered (older) worker answers the
 ///                 shell's question about its version; `false` is a worker
 ///                 from before the question existed, and the wait for its
@@ -562,7 +565,8 @@ export function loadShell({
           [...workerListeners].forEach((l) => l({}));
         }, 20);
       }
-      made = { active: worker, update: async () => {} };
+      if (update === 'never ends' && registeredUrl !== undefined) return new Promise(() => {});
+      made = { active: worker, update: () => (update === 'never ends' ? new Promise(() => {}) : Promise.resolve()) };
       return made;
     },
     // The registration the origin already has, if any: `registeredUrl` is
@@ -594,6 +598,10 @@ export function loadShell({
       registration.update = async () => {
         updates += 1;
         if (update === 'installs' || update === 'fails') registration.installing = incoming();
+        if (update === 'never ends') {
+          registration.installing ??= version('installing');
+          return new Promise(() => {});
+        }
       };
       return registration;
     },
@@ -719,8 +727,8 @@ export function loadShell({
   // ask it belongs to is the one that makes the next probe: fired at once
   // for an ask that is to run out of time (`timesOut`), real otherwise — but
   // never holding the process open.
-  // The 10 s wait for control runs out at once for a worker that never
-  // claims.
+  // The 10 s a wait for the browser has run out in the next turn, after every
+  // answer it does give, for a worker that never claims or does not start.
   //
   // In a browser that hangs, the 3 s it has for an answer run out in the next
   // turn: after every answer it does give.
@@ -745,9 +753,12 @@ export function loadShell({
     if (ms === DELAYS.browserAnswer && [directory, noAddress].includes('hangs')) {
       return setTimeout(fn, 0);
     }
+    if (ms === DELAYS.control && (!claims || stalls || installs === 'late' || update === 'never ends')) {
+      return setTimeout(fn, 0);
+    }
     let now;
     if (ms === 0) now = true;
-    else if (ms === DELAYS.control) now = !claims || stalls || installs === 'late';
+    else if (ms === DELAYS.control) now = false;
     else if (ms === DELAYS.eraseLock) return keep(fn, ms, eraseWaits);
     else if (ms === DELAYS.runtimeAnswer) now = !answersRuntime;
     else if (ms === DELAYS.browserAnswer) now = false;

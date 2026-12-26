@@ -275,7 +275,7 @@ mod tests {
             "something other than a reported cause runs the automatic recovery"
         );
         assert!(
-            body.contains("return navigator.locks.request(RECOVERY_LOCK, act);"),
+            body.contains("return navigator.locks.request(RECOVERY_LOCK, limited);"),
             "the recovery is not serialized across tabs"
         );
         assert!(

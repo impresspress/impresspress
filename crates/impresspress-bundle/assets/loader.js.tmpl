@@ -354,14 +354,22 @@ async function eraseData() {
     }
 }
 
-// Run `act` holding RECOVERY_LOCK, where the browser has Web Locks; without
-// them, just run it: two tabs may then both replace the worker, which costs a
-// second restart and nothing that is stored.
+// Run `act(limit)` holding RECOVERY_LOCK, where the browser has Web Locks;
+// without them, just run it: two tabs may then both replace the worker, which
+// costs a second restart and nothing that is stored.
+//
+// `limit` resolves after CONTROL_WAIT_MS, and ends every wait of `act` for the
+// browser to fetch or install a version. A host can stop in the middle of an
+// answer, and a browser does one such job after the other: until that one is
+// over, `register()` and `update()` do not settle in any tab. Whoever goes on
+// waits in `whenActivated`, which asks the person; in here every tab would wait,
+// without a button.
 function underRecoveryLock(act) {
+    const limited = () => act(new Promise((resolve) => setTimeout(resolve, CONTROL_WAIT_MS)));
     if (navigator.locks && navigator.locks.request) {
-        return navigator.locks.request(RECOVERY_LOCK, act);
+        return navigator.locks.request(RECOVERY_LOCK, limited);
     }
-    return act();
+    return limited();
 }
 
 // The deaths recovered from on this origin, most recent last, without the
@@ -587,14 +595,35 @@ function registerWorker(url) {
     });
 }
 
+// Ask the host for a newer version. One that cannot be asked has none.
+async function checkForUpdate(registration) {
+    try {
+        await registration.update();
+    } catch (e) {
+        console.warn('[__APP_NAME__] SW update check failed:', e);
+    }
+}
+
+// `registerWorker` for whoever holds RECOVERY_LOCK: it fails if that fails, and
+// otherwise answers `{ coming }`, the registration or, once `limit` is over, the
+// promise of it. In an object, as a promise answered by itself would be waited
+// for.
+async function registering(url, limit) {
+    const coming = registerWorker(url);
+    await Promise.race([coming, limit]);
+    return { coming };
+}
+
 // The worker `registration` is bringing in — its newest version — once it
 // has activated. Fails if that version is discarded instead (its script
 // could not be fetched or evaluated).
-// Once `registration`'s newest version has activated, `go(worker)`;
-// `fail(error)` if it cannot be installed, or `go` throws.
+// Once the newest version of the registration that `coming` settles to has
+// activated, `go(worker)`; `fail(error)` if it cannot be registered or
+// installed, or `go` throws.
 //
 // A version can install and then not activate for a long time — Chromium
-// has been seen to leave one `installed` with nothing in its way — and a
+// has been seen to leave one `installed` with nothing in its way — or not even
+// be registered, behind an install that does not end (`underRecoveryLock`). A
 // page waiting on it without a word says "Loading…" for ever. So if it has
 // not activated within CONTROL_WAIT_MS the person is told and offered the
 // choice (`renderNotStartedUI`), again every CONTROL_WAIT_MS they keep
@@ -603,16 +632,17 @@ function registerWorker(url) {
 // the erase lock its replacement is waiting for, so nothing may depend on a
 // click to carry on. Only "Restart it" or the reset end it: `leave` lets go
 // of what the wait holds, and `go` and `fail` are not called.
-async function whenActivated(registration, status, go, fail, leave = () => {}) {
+async function whenActivated(coming, status, go, fail, leave = () => {}) {
     let abandoned = false;
     let timer = null;
+    let registration = null;
     const ask = (waitedMs) => {
         timer = setTimeout(() => {
             const waited = waitedMs + CONTROL_WAIT_MS;
             renderNotStartedUI(
                 status,
                 waited,
-                newest(registration),
+                registration && newest(registration),
                 () => ask(waited),
                 () => {
                     abandoned = true;
@@ -621,9 +651,10 @@ async function whenActivated(registration, status, go, fail, leave = () => {}) {
             );
         }, CONTROL_WAIT_MS);
     };
-    if (newest(registration).state !== 'activated') ask(0);
+    ask(0);
     let worker;
     try {
+        registration = await coming;
         worker = await activated(registration);
     } catch (error) {
         clearTimeout(timer);
@@ -656,22 +687,24 @@ async function activated(registration) {
     return sw;
 }
 
-// Whether `worker`, a version of the registration that is coming in, has
-// installed: `true` once it is past `installing`, `false` if the browser
-// discarded it instead (its install failed — its runtime binary could not
-// be kept, say). Waits for the INSTALL, never for activation: a version that
-// has installed activates once the worker it replaces is between events,
-// and this runs in a page, not in that worker.
-function hasInstalled(worker) {
-    return new Promise((resolve) => {
-        const settle = () => {
-            if (worker.state === 'installing') return;
-            worker.removeEventListener('statechange', settle);
-            resolve(worker.state !== 'redundant');
+// Whether `worker`, a version of the registration that is coming in, is still on
+// its way: `false` if the browser discarded it (its install failed — its runtime
+// binary could not be kept, say), `true` once it has installed, or if it is
+// still installing when `limit` is over. Waits for the INSTALL, never for
+// activation: a version that has installed activates once the worker it replaces
+// is between events, and this runs in a page, not in that worker.
+async function isComingIn(worker, limit) {
+    let settle;
+    const installed = new Promise((resolve) => {
+        settle = () => {
+            if (worker.state !== 'installing') resolve();
         };
         worker.addEventListener('statechange', settle);
         settle();
     });
+    await Promise.race([installed, limit]);
+    worker.removeEventListener('statechange', settle);
+    return worker.state !== 'redundant';
 }
 
 // How long `runtimeOf` waits for a worker to say which version it is. It
@@ -711,11 +744,11 @@ function runtimeOf(worker) {
 // Asked of the host first (`registration.update()`, which joins a check the
 // browser already has in flight rather than starting a second), so a
 // deployment the dead worker never heard of counts. A version still
-// INSTALLING is waited for: if its install fails, nothing is replacing the
-// dead worker after all, and the recovery must — a dead worker left to an
-// update that never lands would leave this page with no way out. A check
-// that cannot reach the host finds nothing. `status` says which of the two
-// waits this is; there is no timer here — a browser settles an install.
+// INSTALLING is waited for (`isComingIn`), until `limit` is over: if its
+// install fails, nothing is replacing the dead worker after all, and the
+// recovery must — a dead worker left to an update that never lands would leave
+// this page with no way out. A check that cannot reach the host finds nothing. `status` says
+// which of the two waits this is.
 //
 // "Already taken its place" is a question about VERSIONS, not about which
 // worker controls this page: a shell opened fresh, or one an update's
@@ -743,18 +776,14 @@ function runtimeOf(worker) {
 // more wait for that same activation, which Chromium can lose for good;
 // registering a replacement over it is what gives the browser a new install
 // to activate.
-async function updateUnderway(registration, failure, status, { alreadyIn = true, notStarting = null } = {}) {
+async function updateUnderway(registration, failure, status, limit, { alreadyIn = true, notStarting = null } = {}) {
     status.textContent = 'Checking for a new version…';
-    try {
-        await registration.update();
-    } catch (e) {
-        console.warn('[__APP_NAME__] SW update check failed:', e);
-    }
+    await Promise.race([checkForUpdate(registration), limit]);
     for (;;) {
         const incoming = registration.installing || registration.waiting;
         if (!incoming || incoming === notStarting) break;
         status.textContent = 'Updating the app…';
-        if (await hasInstalled(incoming)) return true;
+        if (await isComingIn(incoming, limit)) return true;
         if ((registration.installing || registration.waiting) === incoming) break;
     }
     if (!alreadyIn) return false;
@@ -765,7 +794,8 @@ async function updateUnderway(registration, failure, status, { alreadyIn = true,
 // Replace the worker in place (WORKER_URL says how and why): drop the
 // app's own caches (`dropCaches`), note that a recovery ran, and register the
 // replacement over the live registration. Called holding RECOVERY_LOCK. Answers
-// the registration, whose newest version is the replacement.
+// `{ coming }`, which settles to the registration, whose newest version is the
+// replacement (`registering`).
 //
 // Nothing is erased here. Whoever erases holds ERASE_LOCK from before this
 // registers until its erase is done, and erases only once the replacement
@@ -775,10 +805,10 @@ async function updateUnderway(registration, failure, status, { alreadyIn = true,
 // flush, and activation is when the old version is done with events for
 // good. A replacement that cannot be registered (WORKER_URL's CDN case)
 // replaces nothing, and its caller lets the lock go having erased nothing.
-async function replaceWorker() {
+async function replaceWorker(limit) {
     sessionStorage.setItem(RECOVERY_DONE_KEY, RECOVERY_RESTARTED);
     await dropCaches();
-    return registerWorker(replacementWorkerUrl());
+    return registering(replacementWorkerUrl(), limit);
 }
 
 // A recovery started from a button, then the app from its boot URL — on this
@@ -829,23 +859,23 @@ async function recoverFromButton({ erase, failure, notStarting = null }, status)
         // — so none can load the data before the erase; and before
         // RECOVERY_LOCK (`holdEraseLock` says why).
         if (erase) release = await holdEraseLock();
-        const registration = await underRecoveryLock(async () => {
+        const { coming } = await underRecoveryLock(async (limit) => {
             if (!erase && failure !== null && (await recoveryOf(failure)) !== null) {
-                return registerWorker((await registeredWorkerUrl()) ?? WORKER_URL);
+                return registering((await registeredWorkerUrl()) ?? WORKER_URL, limit);
             }
             // An update already bringing a new worker in is that
             // replacement: registering another over it would discard it.
             const current = await navigator.serviceWorker.getRegistration();
             if (
                 current &&
-                (await updateUnderway(current, failure, status, { alreadyIn: !erase, notStarting }))
+                (await updateUnderway(current, failure, status, limit, { alreadyIn: !erase, notStarting }))
             ) {
-                return current;
+                return { coming: current };
             }
-            return replaceWorker();
+            return replaceWorker(limit);
         });
         await whenActivated(
-            registration,
+            coming,
             status,
             async (worker) => {
                 if (failure !== null) await recordRecovered(failure);
@@ -1185,12 +1215,13 @@ function renderNotStartedUI(status, waitedMs, notStarting, resume, leave) {
 //               (`spent` says which it was), or none could help
 //               (`STAGE_CONTENT`; `spent` is `null`). Show the cause and wait.
 // - `updating`  an update owns the transition (`updateUnderway`): a newer
-//               version is installed and on its way in, or already in.
+//               version is on its way in, or already in.
 //               Nothing is replaced or erased — the new version may well
 //               start on the data the dead one could not.
-//               `registration` is bringing that version in.
+//               `coming` is the registration bringing that version in.
 // - `recovered` the worker was replaced; the data stored here is kept.
-//               `registration` is bringing the replacement in.
+//               `coming` settles to the registration bringing the
+//               replacement in (`registering`).
 // - `unreplaced` the replacement could not be registered (`error`): the
 //               stopped screen is shown (`startFailed`).
 //
@@ -1199,7 +1230,7 @@ function renderNotStartedUI(status, waitedMs, notStarting, resume, leave) {
 // the same (`enterApp`), going on again would only come back here.
 let wentOnFrom = '';
 async function recoverIfStopped(status) {
-    return underRecoveryLock(async () => {
+    return underRecoveryLock(async (limit) => {
         const failure = await takeStopCause();
         if (failure === null) return { kind: 'none' };
         if ((await recoveryOf(failure)) !== null) {
@@ -1209,20 +1240,20 @@ async function recoverIfStopped(status) {
         const spent = sessionStorage.getItem(RECOVERY_DONE_KEY);
         if (spent) return { kind: 'stopped', failure, spent };
         const current = await navigator.serviceWorker.getRegistration();
-        if (current && (await updateUnderway(current, failure, status))) {
+        if (current && (await updateUnderway(current, failure, status, limit))) {
             status.textContent =
                 stoppedText(failure) +
                 ' — a new version of the app is starting; the data stored locally in this browser is kept…';
             wentOnFrom = failure.id;
-            return { kind: 'updating', registration: current, failure };
+            return { kind: 'updating', coming: current, failure };
         }
         if (failure.stage === STAGE_CONTENT) return { kind: 'stopped', failure, spent };
         status.textContent =
             stoppedText(failure) +
             ' — restarting it; the data stored locally in this browser is kept…';
         try {
-            const registration = await replaceWorker();
-            return { kind: 'recovered', registration, failure };
+            const { coming } = await replaceWorker(limit);
+            return { kind: 'recovered', coming, failure };
         } catch (error) {
             return { kind: 'unreplaced', failure, error };
         }
@@ -1497,6 +1528,19 @@ async function whatIsMissing() {
     return null;
 }
 
+// The registration of an ordinary start, with the newest version the host has.
+//
+// `register()` only checks when the script bytes differ from the cached copy,
+// and even then browsers may delay the check up to 24h. Calling update()
+// explicitly means a deploy is picked up the next time the user visits the
+// page, not the next time the browser feels like polling.
+async function registerNewest() {
+    // WORKER_URL says which script URL, and why it is not always the same.
+    const registration = await registerWorker((await registeredWorkerUrl()) ?? WORKER_URL);
+    await checkForUpdate(registration);
+    return registration;
+}
+
 async function boot() {
     const status = document.getElementById('status');
     try {
@@ -1531,29 +1575,18 @@ async function boot() {
             }
         });
 
-        let registration;
+        let coming;
         if (recovery.kind === 'recovered' || recovery.kind === 'updating') {
-            registration = recovery.registration;
+            coming = recovery.coming;
         } else {
             status.textContent = 'Registering Service Worker...';
-            // WORKER_URL says which script URL, and why it is not always the
-            // same.
-            registration = await registerWorker((await registeredWorkerUrl()) ?? WORKER_URL);
-            // Force an update check on every page load. `register()` only
-            // checks when the script bytes differ from the cached copy, and
-            // even then browsers may delay the check up to 24h. Calling
-            // update() explicitly means a deploy is picked up the next time
-            // the user visits the page, not the next time the browser feels
-            // like polling.
-            try { await registration.update(); } catch (e) {
-                console.warn('[__APP_NAME__] SW update check failed:', e);
-            }
+            coming = registerNewest();
         }
         await whenActivated(
-            registration,
+            coming,
             status,
             async (worker) => {
-                if (recovery.registration) await recordRecovered(recovery.failure);
+                if (recovery.coming) await recordRecovered(recovery.failure);
                 status.textContent = `Loading ${appTitle()}...`;
                 await enterApp(destination(), worker, status, 0);
             },
