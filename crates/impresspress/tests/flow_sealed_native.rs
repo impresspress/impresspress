@@ -9,22 +9,18 @@ async fn build_in_empty_dir_succeeds_with_no_work() {
     sealed_native::build(tmp.path(), false).await.unwrap();
 }
 
+/// `build` is for the machine it runs on: it makes no storage folder and does
+/// not read the server's settings, also when the project has pages.
 #[tokio::test]
-async fn build_copies_frontend_to_data_storage_site() {
+async fn build_reads_no_settings_and_makes_no_storage_folder() {
     let tmp = tempdir().unwrap();
-    let fe = tmp.path().join("frontend/build");
-    fs::create_dir_all(&fe).unwrap();
-    fs::write(fe.join("index.html"), "placeholder-frontend-asset").unwrap();
+    fs::create_dir(tmp.path().join("public")).unwrap();
+    fs::write(tmp.path().join("public/index.html"), "home").unwrap();
+    fs::write(tmp.path().join(".env"), "not a setting\n").unwrap();
 
     sealed_native::build(tmp.path(), false).await.unwrap();
 
-    let copied = tmp
-        .path()
-        .join("data/storage/wafer-run/web/site/index.html");
-    assert!(
-        copied.is_file(),
-        "expected frontend file copied to {copied:?}"
-    );
+    assert!(!tmp.path().join("data").exists());
 }
 
 /// A present-but-malformed `impresspress.toml` is refused, not treated as

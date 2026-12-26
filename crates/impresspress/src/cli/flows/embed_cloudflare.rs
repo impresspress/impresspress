@@ -4,16 +4,16 @@
 use std::path::Path;
 
 use anyhow::{bail, Result};
-use impresspress_core::{blocks::auth::JWT_SECRET_KEY, config_vars::DEPLOY_TOKEN_KEY};
+use impresspress_core::{
+    blocks::auth::JWT_SECRET_KEY, config_vars::DEPLOY_TOKEN_KEY, flows::SITE_STORAGE_FOLDER,
+};
+use impresspress_server::PAGE_FOLDERS;
 
-use crate::cli::helpers::{
-    cloudflare::{
-        analytics, assets, build as cf_build, deploy as cf_deploy, env, first_create,
-        password_hasher::{self, PasswordHasherMode},
-        prepared::TwoStageDeploymentGate,
-        profile_check, wrangler,
-    },
-    frontend,
+use crate::cli::helpers::cloudflare::{
+    analytics, assets, build as cf_build, deploy as cf_deploy, env, first_create,
+    password_hasher::{self, PasswordHasherMode},
+    prepared::TwoStageDeploymentGate,
+    profile_check, wrangler,
 };
 
 pub async fn build(repo_root: &Path) -> Result<()> {
@@ -90,11 +90,11 @@ async fn build_artifacts(repo_root: &Path, password_hasher: PasswordHasherMode) 
         Some(dir) => println!(
             "  (site {} staged under {})",
             dir.display(),
-            frontend::SITE_STORAGE_FOLDER,
+            SITE_STORAGE_FOLDER,
         ),
         None => println!(
             "  (no site: neither {} exists)",
-            frontend::FRONTEND_DIRS.join("/ nor ") + "/",
+            PAGE_FOLDERS.join("/ nor ") + "/",
         ),
     }
     if !report.dirs_skipped.is_empty() {

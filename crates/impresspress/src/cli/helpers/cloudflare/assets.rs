@@ -17,9 +17,10 @@ use anyhow::{Context, Result};
 pub use impresspress_core::release_inventory::{
     ReleaseAssetEntry, ReleaseManifest, RELEASES_ROOT, RELEASE_MANIFEST_SCHEMA_VERSION,
 };
-use impresspress_core::{routing::STATIC_PREFIX, ui::assets as ui_assets};
-
-use crate::cli::helpers::frontend::{self, SITE_STORAGE_FOLDER};
+use impresspress_core::{
+    flows::SITE_STORAGE_FOLDER, routing::STATIC_PREFIX, ui::assets as ui_assets,
+};
+use impresspress_server::page_folder;
 
 /// Source dirs (relative to repo_root) mirrored into out_dir/assets/ under
 /// their own names, i.e. as the storage folders `dist` and `content`. Nothing
@@ -149,7 +150,7 @@ pub fn release_manifest_from_staged_dir(assets_root: &Path) -> Result<ReleaseMan
 #[derive(Debug, Default)]
 pub struct StageReport {
     /// The site directory staged under [`SITE_STORAGE_FOLDER`], if the repo
-    /// has one (`helpers::frontend::find_frontend_dir`).
+    /// has one (`impresspress_server::page_folder`).
     pub site_dir: Option<PathBuf>,
     pub files_copied: usize,
     pub bytes_copied: u64,
@@ -187,9 +188,9 @@ pub fn stage(
 
     let mut report = StageReport::default();
     // The site lands where `wafer-run/web` serves it from, the same folder
-    // the native flows copy it into — the one choice of directory and the
-    // one destination both come from `helpers::frontend`.
-    if let Some(src) = frontend::find_frontend_dir(repo_root) {
+    // a native server answers for from the directory itself: both take it from
+    // `page_folder`.
+    if let Some(src) = page_folder(repo_root)? {
         let dst = assets_dir.join(SITE_STORAGE_FOLDER);
         copy_dir_recursive(&src, &dst, SITE_STORAGE_FOLDER, exclude, &mut report)?;
         report.site_dir = Some(src);
