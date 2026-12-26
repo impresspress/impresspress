@@ -2,10 +2,10 @@ use std::{fs, path::Path};
 
 #[cfg(feature = "embed-assets")]
 use impresspress::cli::helpers::cloudflare::assets::ui_asset_entries;
-use impresspress::cli::helpers::{
-    cloudflare::assets::{release_manifest_from_staged_dir, resolve_asset_base_url, stage},
-    frontend,
+use impresspress::cli::helpers::cloudflare::assets::{
+    release_manifest_from_staged_dir, resolve_asset_base_url, stage,
 };
+use impresspress_core::flows::SITE_STORAGE_FOLDER;
 use tempfile::tempdir;
 
 /// A release asset is uploaded, and served, with the type its manifest entry
@@ -106,11 +106,10 @@ fn stage_puts_the_public_site_where_the_web_block_serves_it() {
     );
 }
 
-/// The Cloudflare deploy and the native flows agree on both halves: the
-/// same directory is the site (`frontend/build/` over `public/`), and it
-/// lands in the same storage folder.
+/// A deploy takes the site from the folder a native server takes it from
+/// (`frontend/build/` over `public/`), and puts it in the same storage folder.
 #[test]
-fn stage_and_native_flows_share_the_site_dir_and_its_folder() {
+fn the_site_is_the_page_folder_of_a_native_server() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     fs::create_dir_all(root.join("frontend/build")).unwrap();
@@ -120,27 +119,15 @@ fn stage_and_native_flows_share_the_site_dir_and_its_folder() {
     let out = root.join("target/impresspress-cloudflare");
 
     let report = stage(root, &out, None, Path::new(""), &[]).unwrap();
-    frontend::stage_native_site(root).unwrap();
 
-    assert_eq!(report.site_dir, frontend::find_frontend_dir(root));
+    assert_eq!(
+        report.site_dir,
+        impresspress_server::page_folder(root).unwrap()
+    );
     assert!(report.site_dir.unwrap().ends_with("frontend/build"));
     assert_eq!(
         staged_keys(&out),
-        vec![format!("{}/index.html", frontend::SITE_STORAGE_FOLDER)]
-    );
-    let native = frontend::native_site_dir(root);
-    assert_eq!(
-        native.strip_prefix(root.join("data/storage")).unwrap(),
-        Path::new(frontend::SITE_STORAGE_FOLDER)
-    );
-    assert_eq!(
-        fs::read(native.join("index.html")).unwrap(),
-        fs::read(
-            out.join("assets")
-                .join(frontend::SITE_STORAGE_FOLDER)
-                .join("index.html")
-        )
-        .unwrap()
+        vec![format!("{SITE_STORAGE_FOLDER}/index.html")]
     );
 }
 
@@ -154,13 +141,13 @@ fn stage_refuses_a_release_assets_dir_overwriting_the_site() {
     fs::create_dir_all(root.join("site-release")).unwrap();
     fs::write(root.join("site-release/index.html"), "release").unwrap();
     let out = root.join("target/impresspress-cloudflare");
-    let prefix = Path::new(frontend::SITE_STORAGE_FOLDER);
+    let prefix = Path::new(SITE_STORAGE_FOLDER);
 
     let report = stage(root, &out, Some(Path::new("site-release")), prefix, &[]).unwrap();
     assert!(report.site_dir.is_none());
     assert_eq!(
         staged_keys(&out),
-        vec![format!("{}/index.html", frontend::SITE_STORAGE_FOLDER)]
+        vec![format!("{SITE_STORAGE_FOLDER}/index.html")]
     );
 
     fs::create_dir_all(root.join("public")).unwrap();
