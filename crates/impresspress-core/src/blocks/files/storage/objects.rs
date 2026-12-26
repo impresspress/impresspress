@@ -381,7 +381,8 @@ pub(in crate::blocks::files) async fn handle_upload_object(
             // reported as one that failed. The blob is in place, but the row
             // stays `pending`, so the key stays held — a retry by this user is
             // told so (`ReserveError::HeldByOwnEarlierUpload`) — until the
-            // reservation is stale and a retry can claim the key.
+            // reservation is stale and a retry can claim the key. In a browser
+            // that is at once (`StoredRow::is_stale`).
             match repo::objects::mark_complete(ctx, &reservation).await {
                 // The row names this upload's blob now, so the blobs it
                 // superseded are named by nothing, once that row is on disk.
@@ -474,9 +475,10 @@ pub(in crate::blocks::files) async fn handle_upload_object(
 /// is what the caller wanted, and any other failure is logged and left, the
 /// caller having already decided its answer.
 ///
-/// Only for blob keys no row serves — a settled upload's superseded blobs, a
-/// failed or lost claim's own, a deleted row's — which is what makes deleting
-/// them safe without holding the object key: no other upload stores under them.
+/// Only for blob keys no row serves — a settled upload's superseded blobs, the
+/// abandoned one of a claim that was taken over, a failed or lost claim's own, a
+/// deleted row's — which is what makes deleting them safe without holding the
+/// object key: no other upload stores under them.
 pub(in crate::blocks::files) async fn delete_blobs<B: AsRef<str>>(
     ctx: &dyn Context,
     bucket: &str,
@@ -3859,9 +3861,12 @@ mod integration_tests {
         let blobs = storage.blob_keys("assets");
         assert_eq!(blobs.len(), 1, "one file, one blob: {blobs:?}");
 
+        // Two of its own that are under way.
+        let quota = crate::blocks::files::models::QuotaConfig::effective_default();
         for key in ["a.txt", "new.txt"] {
-            let broken = alice_uploads_bytes(&unrecorded, key, b"broken").await;
-            assert_eq!(crate::test_support::output_http_status(broken).await, 500);
+            repo::objects::reserve_upload(&ctx, "assets", key, 6, "text/plain", "alice", &quota)
+                .await
+                .expect(key);
         }
         // The same worker starting its runtime again is no other worker.
         crate::host_database::kept_in_memory(|| Box::pin(std::future::ready(Ok(()))));

@@ -23,6 +23,10 @@ What is real and what is not:
   trade as `DB`.
 - `STORAGE` (R2) is Miniflare's native local R2, seeded with what the deploy's
   own upload code wrote.
+- The harness's port is answered by a small Worker (`workers/door.mjs`) that
+  passes on only the harness's own requests and the CLI's smoke. Other programs
+  on a machine may call every port that opens, and a scenario counts checks and
+  builds.
 - The Worker's console (workerd's stdout and stderr) is captured line by line.
   Scenarios find a refused request's cause under the reference its body names
   (`correlation_id=<ref>`), and the retry window a runtime armed.

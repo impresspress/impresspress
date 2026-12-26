@@ -9,11 +9,15 @@
  * empty admin tables). */
 [hidden] { display: none !important; }
 html, body {
-	height: 100%;
 	font-family: var(--font-ui);
 	background: var(--bg-secondary);
 	color: var(--text-primary);
 }
+html { height: 100%; }
+/* At least a screen, and as high as what is on it: the document has a
+ * background of its own, which shows below a body that ends before its page
+ * does. */
+body { min-height: 100%; }
 /* Form controls don't inherit the body's font-family by default -- browsers
  * apply their own UA form-control stack instead (most visibly, `textarea`'s
  * UA default is `monospace`, which reads as a jarring mismatch next to a

@@ -144,6 +144,48 @@ for (const [how, held] of [
   });
 }
 
+test('what a broken-off write left is removed after a start, and nothing else', async ({ page }) => {
+  await boot(page);
+  await stopWorkers(page);
+  // Chromium's own names for a write that is under way, as they are left when it
+  // ends there; and a write that really is under way, in another tab.
+  const other = await page.context().newPage();
+  await other.goto('/manifest.json');
+  await other.evaluate(async (database) => {
+    const root = await navigator.storage.getDirectory();
+    const site = await (await root.getDirectoryHandle('storage', { create: true })).getDirectoryHandle('site', {
+      create: true,
+    });
+    const make = (folder: FileSystemDirectoryHandle, name: string) => folder.getFileHandle(name, { create: true });
+    for (const name of [`${database}.crswap`, `${database}.1.crswap`, 'somebody-elses.crswap']) await make(root, name);
+    for (const name of ['a', 'a.__meta__', 'a.crswap', 'a.__meta__.crswap']) await make(site, name);
+    (window as any).__writing = await (await make(site, 'busy')).createWritable();
+    await (window as any).__writing.write('whole');
+  }, DATABASE);
+  const siteFiles = () =>
+    other.evaluate(async () => {
+      const root = await navigator.storage.getDirectory();
+      const site = await (await root.getDirectoryHandle('storage')).getDirectoryHandle('site');
+      const names: string[] = [];
+      for await (const [name] of (site as any).entries()) names.push(name);
+      return names.sort();
+    });
+  expect(await siteFiles()).toEqual(['a', 'a.__meta__', 'a.__meta__.crswap', 'a.crswap', 'busy', 'busy.crswap']);
+
+  await page.goto('/b/auth/login', { waitUntil: 'commit' });
+  await expect(page.locator('input#email')).toBeVisible({ timeout: 60_000 });
+  await expect.poll(siteFiles, { timeout: 30_000 }).toEqual(['a', 'a.__meta__', 'busy', 'busy.crswap']);
+  expect(await stored(page)).toEqual([DATABASE, SAVED_MARK, 'somebody-elses.crswap', 'storage'].sort());
+
+  const written = await other.evaluate(async () => {
+    await (window as any).__writing.close();
+    const root = await navigator.storage.getDirectory();
+    const site = await (await root.getDirectoryHandle('storage')).getDirectoryHandle('site');
+    return (await (await site.getFileHandle('busy')).getFile()).text();
+  });
+  expect(written, 'the write that was under way ends well').toBe('whole');
+});
+
 /** The folder in which Chromium keeps the names of this profile's stored files, as a LevelDB. */
 const namesOf = (profile: string) => path.join(profile, 'Default', 'File System', '000', 't', 'Paths');
 

@@ -228,10 +228,10 @@ fn pending_reservation_cutoff() -> String {
 
 thread_local! {
     /// The claims this worker has given out, where it is the only one that
-    /// writes ([`crate::host_database::only_writer`]); empty elsewhere.
-    /// [`release_reservation`] takes its claim out, as a row it puts back
-    /// keeps it. The others stay: they are few and small, and end with the
-    /// worker.
+    /// writes ([`crate::host_database::only_writer`]); empty elsewhere. A claim
+    /// is taken out when its upload ends, however it does ([`give_back`]), as a
+    /// row may go on carrying it. Only that of an upload that was dropped
+    /// halfway stays, for the hour a row holds its key at most.
     static GIVEN_OUT: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
@@ -242,6 +242,11 @@ fn new_claim_id() -> String {
         GIVEN_OUT.with_borrow_mut(|claims| claims.insert(claim_id.clone()));
     }
     claim_id
+}
+
+/// The upload that got `claim_id` has ended.
+fn give_back(claim_id: &str) {
+    GIVEN_OUT.with_borrow_mut(|claims| claims.remove(claim_id));
 }
 
 /// The row of the stored object a [`Reservation`] took the place of, as it
@@ -396,18 +401,27 @@ pub async fn reserve_upload(
         claim_id: &claim_id,
         quota,
     };
-
-    if let Some(existing) = find_stored(ctx, bucket, key).await? {
-        return claim_existing(ctx, existing, &claim).await;
+    let reserved = reserve(ctx, &claim).await;
+    if reserved.is_err() {
+        give_back(&claim_id);
     }
-    let not_inserted = match insert_reservation(ctx, &claim).await? {
+    reserved
+}
+
+/// [`reserve_upload`]'s claim, under its rules.
+async fn reserve(ctx: &dyn Context, claim: &PendingClaim<'_>) -> Result<Reservation, ReserveError> {
+    let PendingClaim { bucket, key, .. } = *claim;
+    if let Some(existing) = find_stored(ctx, bucket, key).await? {
+        return claim_existing(ctx, existing, claim).await;
+    }
+    let not_inserted = match insert_reservation(ctx, claim).await? {
         Inserted::Created(id) => {
             return Ok(Reservation {
                 id,
                 bucket: bucket.to_string(),
                 key: key.to_string(),
                 blob_key: claim.blob_key(),
-                claim_id,
+                claim_id: claim.claim_id.to_string(),
                 replaced: None,
                 abandoned_blob: None,
                 superseded_blobs: Vec::new(),
@@ -420,7 +434,7 @@ pub async fn reserve_upload(
     // by now: an insert is refused on the caps before the unique index is
     // consulted, and a take-over of that row may fit where a new row did not.
     match find_stored(ctx, bucket, key).await? {
-        Some(existing) => claim_existing(ctx, existing, &claim).await,
+        Some(existing) => claim_existing(ctx, existing, claim).await,
         None => Err(not_inserted),
     }
 }
@@ -563,9 +577,9 @@ impl StoredRow {
     ///
     /// A `Pending` row says so by its age ([`PENDING_RESERVATION_TTL_SECONDS`]).
     /// Where one worker at a time has the database, it is over as well when
-    /// its claim is not one this worker gave out: it ended with the worker that
-    /// did. By the claim and not by the time, as the device's clock may have
-    /// been set since.
+    /// its claim is not one this worker has given out and not got back: it
+    /// ended with the worker that gave it out, or in this one. By the claim and
+    /// not by the time, as the device's clock may have been set since.
     pub fn is_stale(&self) -> bool {
         let of_an_ended_worker = || {
             crate::host_database::only_writer()
@@ -874,7 +888,7 @@ pub async fn release_reservation(
     ctx: &dyn Context,
     reservation: &Reservation,
 ) -> Result<(), WaferError> {
-    GIVEN_OUT.with_borrow_mut(|claims| claims.remove(&reservation.claim_id));
+    give_back(&reservation.claim_id);
     let mine = still_claimed_by(&reservation.id, Some(&reservation.claim_id));
     let touched = match &reservation.replaced {
         None => {
@@ -937,6 +951,13 @@ pub async fn mark_complete(
     ctx: &dyn Context,
     reservation: &Reservation,
 ) -> Result<Completion, WaferError> {
+    let completed = complete(ctx, reservation).await;
+    give_back(&reservation.claim_id);
+    completed
+}
+
+/// [`mark_complete`]'s writes.
+async fn complete(ctx: &dyn Context, reservation: &Reservation) -> Result<Completion, WaferError> {
     let data = crate::util::json_map(serde_json::json!({
         "status": ObjectStatus::Complete,
         "blob_key": reservation.blob_key,
@@ -1626,6 +1647,115 @@ mod tests {
             matches!(refused, Err(ReserveError::Held)),
             "carol's upload holds the key: {refused:?}"
         );
+    }
+
+    /// The same when the upload the row was read with has completed since: the
+    /// claim on the row is still the one read, and its status is not.
+    #[tokio::test]
+    async fn a_refused_take_over_of_a_row_completed_since_it_was_read_is_held() {
+        let ctx = crate::test_support::TestContext::with_files().await;
+        let quota = QuotaConfig::effective_default();
+        let slow = reserve_upload(&ctx, "assets", "a.txt", 5, "text/plain", "alice", &quota)
+            .await
+            .expect("the slow upload's");
+        backdate_upload(&ctx, "assets", "a.txt", "2026-01-01T00:00:00Z")
+            .await
+            .expect("age it");
+        let stale_read = find_stored(&ctx, "assets", "a.txt")
+            .await
+            .expect("read")
+            .expect("the row");
+        mark_complete(&ctx, &slow).await.expect("complete");
+
+        let bob = PendingClaim {
+            bucket: "assets",
+            key: "a.txt",
+            size: 9,
+            content_type: "text/plain",
+            uploaded_by: "bob",
+            uploaded_at: "2026-05-06T10:00:02Z",
+            claim_id: "claim-bob",
+            quota: &QuotaConfig {
+                max_storage_bytes: 1,
+                ..quota
+            },
+        };
+        let refused = claim_existing(&ctx, stale_read, &bob).await;
+
+        assert!(matches!(refused, Err(ReserveError::Held)), "{refused:?}");
+    }
+
+    /// A claim is this worker's while its upload runs, and no longer.
+    #[tokio::test]
+    async fn an_upload_that_ended_leaves_no_claim_given_out() {
+        crate::host_database::kept_in_memory(|| Box::pin(std::future::ready(Ok(()))));
+        let given_out = || GIVEN_OUT.with_borrow(HashSet::len);
+        let ctx = crate::test_support::TestContext::with_files().await;
+        let failing = crate::test_support::FailingDbOpContext::new(
+            ctx.clone(),
+            vec![("database.update_where_count", TABLE)],
+        );
+        let quota = QuotaConfig::effective_default();
+        let reserve = |key| reserve_upload(&ctx, "assets", key, 5, "text/plain", "alice", &quota);
+
+        for (key, completes, releases) in [
+            ("complete.txt", &ctx as &dyn Context, false),
+            ("not-recorded.txt", &failing, false),
+            ("not-stored.txt", &ctx, true),
+        ] {
+            let reservation = reserve(key).await.expect(key);
+            assert_eq!(given_out(), 1, "{key}");
+            assert!(matches!(
+                reserve(key).await,
+                Err(ReserveError::HeldByOwnEarlierUpload { .. })
+            ));
+            assert_eq!(given_out(), 1, "the refused one gave its own back: {key}");
+            if releases {
+                release_reservation(completes, &reservation)
+                    .await
+                    .expect(key);
+            } else {
+                let _ = mark_complete(completes, &reservation).await;
+            }
+            assert_eq!(given_out(), 0, "{key}");
+        }
+        reserve("not-recorded.txt")
+            .await
+            .expect("the key of an upload that was not recorded is free");
+    }
+
+    /// The claim is this worker's until the row says that the upload is
+    /// complete: without it the row would read as one of an ended worker, and
+    /// another upload could take the key.
+    #[tokio::test]
+    async fn a_claim_is_given_back_only_once_the_row_is_complete() {
+        crate::host_database::kept_in_memory(|| Box::pin(std::future::ready(Ok(()))));
+        let ctx = crate::test_support::TestContext::with_files().await;
+        let quota = QuotaConfig::effective_default();
+        let reservation = reserve_upload(&ctx, "assets", "a", 5, "text/plain", "alice", &quota)
+            .await
+            .expect("reserve");
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let at_the_write = seen.clone();
+        let observed = crate::test_support::AfterDbOpContext::new(
+            ctx.clone(),
+            "database.update_where_count",
+            TABLE,
+            async move {
+                at_the_write.store(
+                    GIVEN_OUT.with_borrow(HashSet::len),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            },
+        );
+
+        mark_complete(&observed, &reservation)
+            .await
+            .expect("complete");
+
+        assert!(observed.fired());
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(GIVEN_OUT.with_borrow(HashSet::len), 0);
     }
 
     /// Which rows are a first upload that never completed, and so hold no

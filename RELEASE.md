@@ -83,7 +83,8 @@ administrator, with the commands to run.
 person does. When the app cannot start in a browser, it restarts once where that
 can help. If it still cannot, its page says why and offers two things: "Try
 again", which keeps everything, and "Reset local data and reload", which starts
-anew. This is the same in every build.
+anew. This is the same in every build. A tab that waits for a reset in another
+tab says so, and "Keep waiting" leads into the app once that reset is done.
 
 The setting `opfs_wipe_on_recovery` under `[assets]` in `impresspress.toml` is
 gone, whatever its value.
@@ -145,6 +146,20 @@ As in a Cloudflare deploy, links among the pages are passed over. Hidden files
 For an app with its own binary, `impresspress serve` becomes that binary once
 it is built (not on Windows): a SIGTERM stops the server, and its exit code is
 the one you get.
+
+### Browser: what a broken-off write left is tidied up
+
+**What changes.** While a Chromium browser writes a file, it keeps the new
+content in a second file beside it, whose name ends in `.crswap`. That file stays
+when the browser ends during the write. After each start of the app's worker,
+such files beside the app's database and among its stored files are now removed.
+One that is in use stays, and so does everything else.
+
+An upload that was stored, but could not be entered in the app's list of files,
+no longer holds its name for an hour in the browser: it can be uploaded again at
+once.
+
+**Who has to act.** Nobody.
 
 ### Tickets: the report form's page may load its challenge
 
