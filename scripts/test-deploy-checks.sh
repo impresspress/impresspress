@@ -105,7 +105,7 @@ for command in 'npx wrangler@4 deploy' 'wrangler -c x deploy' 'wrangler --env bo
   expect "on a merge: $command" "deploys by itself" command_on_push "$command"
 done
 for command in 'wrangler deploy --dry-run' 'wrangler --version; echo deploy' 'cargo build -p impresspress --target $TARGET' \
-  'cargo install --path crates/impresspress\ncargo test deploy' 'gh run list'; do
+  'cargo build -p impresspress\ncargo test deploy' 'gh run list'; do
   expect "on a merge, and no deploy: $command" pass command_on_push "$command"
 done
 workflow deploy-pages-sandbox.yml workflow_dispatch cloudflare/wrangler-action '{command: deploy}'
