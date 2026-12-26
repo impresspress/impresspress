@@ -4,8 +4,10 @@
 /// shared impresspress-core pipeline (JWT validation, feature gates, admin checks,
 /// block dispatch). Non-API requests fall through to wafer-run/web for SPA serving.
 ///
-/// Infrastructure blocks (security headers, CORS, readonly guard, the
-/// request-body limit) are applied inline before routing. `body-limit` is
+/// Infrastructure blocks (security headers, the policy of single pages, CORS,
+/// readonly guard, the request-body limit) are applied inline before routing.
+/// `page-policy` adds to the policy security-headers leaves on the message, so
+/// it follows it ([`crate::blocks::page_policy`]). `body-limit` is
 /// ahead of the router on purpose: a request whose body the transport refused
 /// must be answered 413 whichever route it would have matched, and the `/**`
 /// fallback below hands unclaimed paths to `wafer-run/web`, which would serve
@@ -17,6 +19,7 @@ pub const JSON: &str = r#"{
     "description": "Top-level HTTP dispatch — API router + frontend SPA",
     "steps": [
         { "id": "security-headers", "block": "wafer-run/security-headers" },
+        { "id": "page-policy", "block": "impresspress/page-policy" },
         { "id": "cors", "block": "wafer-run/cors" },
         { "id": "readonly-guard", "block": "wafer-run/readonly-guard" },
         { "id": "body-limit", "block": "impresspress/body-limit" },

@@ -14,10 +14,12 @@ pub mod rest;
 pub mod service;
 pub mod turnstile;
 
+use std::sync::atomic::AtomicBool;
+
 use wafer_run::{BlockInfo, HttpMethod, InstanceMode};
 
 use crate::{
-    blocks::rate_limit::UserRateLimiter,
+    blocks::{page_policy::PagePolicy, rate_limit::UserRateLimiter},
     endpoint_match::{self, request_schema_of, response_schema_of, EndpointRoute},
     http::{ok_json, redirect},
 };
@@ -52,6 +54,19 @@ pub(crate) enum Route {
     ApiPrune,
 }
 
+/// The page with the report form.
+const SUBMIT_PAGE: &str = "/b/tickets/submit";
+
+/// The form's challenge: a script, and the frame it opens.
+pub(crate) const PAGE_POLICIES: &[PagePolicy] = &[EndpointRoute::public(
+    HttpMethod::Get,
+    SUBMIT_PAGE,
+    CHALLENGE_POLICY,
+)];
+
+const CHALLENGE_POLICY: &str =
+    "script-src https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com";
+
 /// The block's HTTP surface: what `handle()` dispatches on and what
 /// `info().endpoints` is generated from. Sub-resource templates
 /// (`.../{id}/notes`, `.../{id}/analyses`) precede the generic `.../{id}`
@@ -65,7 +80,7 @@ pub(crate) enum Route {
 /// becomes a tool; the twelve admin JSON endpoints carry theirs.
 pub(crate) const ROUTES: &[EndpointRoute<Route>] = &[
     // Public reporting
-    EndpointRoute::public(HttpMethod::Get, "/b/tickets/submit", Route::PublicSubmit)
+    EndpointRoute::public(HttpMethod::Get, SUBMIT_PAGE, Route::PublicSubmit)
         .summary("Public ticket submission form"),
     EndpointRoute::public(
         HttpMethod::Get,
@@ -271,7 +286,7 @@ fn id_path_schema() -> serde_json::Value {
 crate::impresspress_feature_block! {
     /// Ticket intake and triage (impresspress/tickets).
     pub struct TicketsBlock;
-    fields: { limiter: UserRateLimiter },
+    fields: { limiter: UserRateLimiter, blocked_challenge_said: AtomicBool },
     name: "impresspress/tickets",
     info: |_this| {
         use wafer_run::CollectionSchema;
@@ -319,7 +334,7 @@ crate::impresspress_feature_block! {
             Err(not_found) => return not_found,
         };
         match route {
-            Route::PublicSubmit => public::form(ctx, &msg).await,
+            Route::PublicSubmit => public::form(&this.blocked_challenge_said, ctx, &msg).await,
             Route::PublicSubmitted => public::submitted(ctx, &msg).await,
             Route::PublicCreate => public::submit(&this.limiter, ctx, &msg, input).await,
             Route::AdminRoot => redirect(302, "/b/tickets/admin/tickets"),
@@ -373,6 +388,19 @@ mod tests {
             assert_eq!(ep.method, row.method, "{}", row.template);
             assert_eq!(ep.path, row.template);
             assert_eq!(ep.auth, row.auth, "{}", row.template);
+        }
+    }
+
+    #[test]
+    fn every_page_with_a_policy_is_a_route() {
+        for policy in PAGE_POLICIES {
+            assert!(
+                ROUTES
+                    .iter()
+                    .any(|row| row.template == policy.template && row.method == policy.method),
+                "{}",
+                policy.template
+            );
         }
     }
 

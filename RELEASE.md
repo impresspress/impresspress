@@ -73,6 +73,25 @@ For an app with its own binary, `impresspress serve` becomes that binary once
 it is built (not on Windows): a SIGTERM stops the server, and its exit code is
 the one you get.
 
+### Tickets: the report form's page may load its challenge
+
+**What changes.** The page with the public report form (`/b/tickets/submit`)
+allows the script and the frame of its challenge, from
+`https://challenges.cloudflare.com`, in its own content policy. The policy of
+every other page stays as it is.
+
+**Why.** The form works with the default settings.
+
+**Who has to act.** Nobody has to.
+
+- Whoever added that host to `WAFER_RUN_SHARED__CSP_DIRECTIVES` for this form
+  may take it out again, and then only the form's page allows it.
+- An application that serves these pages through a flow of its own needs one more
+  step in it, right after `wafer-run/security-headers`:
+  `{ "id": "page-policy", "block": "impresspress/page-policy" }`. Open the form
+  once after the upgrade and look at the log: it says so when the step is
+  missing.
+
 ### The password for the first administrator is used once and not kept
 
 **What changes.** `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD` and

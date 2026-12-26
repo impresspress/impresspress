@@ -1,6 +1,9 @@
 //! Public ticket form and protected submission flow.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use maud::{html, Markup};
 use wafer_core::clients::config as config_client;
@@ -11,12 +14,13 @@ use super::{
     config::{self, SecurityReadiness},
     contracts::{PublicSubmissionRequest, SubmissionAck},
     models::{ActorType, CreateTicketInput, TicketSource},
-    repo, service, turnstile,
+    repo, service, turnstile, CHALLENGE_POLICY, SUBMIT_PAGE,
 };
 use crate::{
     blocks::{
         crud,
         form_trap::{self, HIDDEN_FIELD},
+        page_policy::{self, without_page_policy},
         rate_limit::{CountOutcome, UserRateLimiter},
     },
     csrf::{request_origin, Origin},
@@ -63,7 +67,20 @@ fn settings_unavailable(error: &wafer_run::WaferError) -> OutputStream {
     public_error(503, "Public reporting is temporarily unavailable")
 }
 
-pub async fn form(ctx: &dyn Context, msg: &Message) -> OutputStream {
+/// Log once that a flow without the `page-policy` step serves the form.
+fn name_a_blocked_challenge(said: &AtomicBool, msg: &Message) {
+    if page_policy::allows(msg, CHALLENGE_POLICY) || said.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    tracing::warn!(
+        "the challenge of the report form does not load, so nobody can send the form: the \
+         content policy of {SUBMIT_PAGE} does not allow it. Add the step `{}` to the flow that \
+         serves it, right after `wafer-run/security-headers`",
+        page_policy::BLOCK_NAME
+    );
+}
+
+pub async fn form(said: &AtomicBool, ctx: &dyn Context, msg: &Message) -> OutputStream {
     let (readiness, chrome) = match async {
         Ok::<_, wafer_run::WaferError>((
             SecurityReadiness::load(ctx, msg).await?,
@@ -80,12 +97,19 @@ pub async fn form(ctx: &dyn Context, msg: &Message) -> OutputStream {
         back_url,
         support_email,
     } = chrome;
+    // Without the form there is no challenge to load.
+    let answer = if readiness.ready {
+        ResponseBuilder::new()
+    } else {
+        without_page_policy(msg, ResponseBuilder::new())
+    };
     let body = if readiness.ready {
         let types = match repo::list_types(ctx, true, 100, 0).await {
             Ok(rows) => rows.records,
             Err(error) => {
                 tracing::warn!(error = %error, "public ticket type list failed");
                 return unavailable_page(
+                    msg,
                     &site,
                     &back_url,
                     &support_email,
@@ -105,6 +129,7 @@ pub async fn form(ctx: &dyn Context, msg: &Message) -> OutputStream {
                 return crud::db_error_page(msg, e, "public ticket form: key read failed");
             }
         };
+        name_a_blocked_challenge(said, msg);
         let form_token = abuse::issue_form_token(&secret, abuse::now_secs());
         let source_path = safe_prefill(msg.query("page"), super::models::validate_source_path);
         let subject_type = safe_prefill(msg.query("subject_type"), |value| {
@@ -137,7 +162,6 @@ pub async fn form(ctx: &dyn Context, msg: &Message) -> OutputStream {
     } else {
         unavailable_markup(&readiness.reasons, &support_email)
     };
-    let answer = ResponseBuilder::new();
     public_page_response(answer, &site, "Report a problem", &back_url, body)
 }
 
@@ -475,6 +499,7 @@ fn unavailable_markup(reasons: &[String], support_email: &str) -> Markup {
 }
 
 fn unavailable_page(
+    msg: &Message,
     site: &SiteConfig,
     back_url: &str,
     support_email: &str,
@@ -485,7 +510,7 @@ fn unavailable_page(
         .map(|value| (*value).to_string())
         .collect::<Vec<_>>();
     public_page_response(
-        ResponseBuilder::new(),
+        without_page_policy(msg, ResponseBuilder::new()),
         site,
         "Reporting unavailable",
         back_url,

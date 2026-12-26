@@ -7,7 +7,14 @@
 
 pub mod site_main;
 
+use std::sync::Arc;
+
 use wafer_run::{RuntimeError, Wafer};
+
+use crate::blocks::{
+    all_page_policies,
+    page_policy::{self, PagePolicyBlock},
+};
 
 /// The blocks whose config this module contributes to, named once.
 const ROUTER_BLOCK: &str = "wafer-run/router";
@@ -64,6 +71,9 @@ pub fn site_storage_folder_absolute() -> String {
 /// declaration for one block name silently replaces the first. See
 /// [`site_main_block_configs`] for what that cost and what is done about it.
 ///
+/// It registers the `page-policy` step's block itself, which needs nothing but
+/// the build's own declarations.
+///
 /// # Errors
 ///
 /// Returns the underlying `RuntimeError` if the runtime rejects the
@@ -82,6 +92,10 @@ pub fn register_site_main(
         w.add_block_config(&name, config);
     }
 
+    w.register_block(
+        page_policy::BLOCK_NAME,
+        Arc::new(PagePolicyBlock::new(all_page_policies())),
+    )?;
     w.add_flow_json(site_main::JSON)
 }
 
