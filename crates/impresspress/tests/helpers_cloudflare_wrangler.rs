@@ -440,8 +440,7 @@ service = "wafer-search"
 /// `[vars]` and in an environment's own vars, and never echoes a value. All
 /// that are there come in one list of steps, which sets the email and the
 /// password together, between two deploys, and deletes the password (or the
-/// token) at the end: with one of the two, a site gets no
-/// administrator, and with the email alone it does not start.
+/// token) at the end: with one of the two, a site gets no administrator.
 #[test]
 fn values_for_the_first_admin_in_vars_are_refused_with_one_list_of_steps() {
     use impresspress_core::blocks::auth::config::{
@@ -459,16 +458,12 @@ fn values_for_the_first_admin_in_vars_are_refused_with_one_list_of_steps() {
     let deploy = "deploy".to_string();
     let put = |var: &str| format!("secret put {var}");
 
-    for (set, first, secrets) in [
-        (vec![EMAIL, PASSWORD], None, vec![EMAIL, PASSWORD]),
-        (vec![EMAIL], None, vec![EMAIL, PASSWORD]),
-        (vec![PASSWORD], Some(EMAIL), vec![EMAIL, PASSWORD]),
-        (vec![TOKEN], None, vec![TOKEN]),
-        (
-            vec![EMAIL, PASSWORD, TOKEN],
-            None,
-            vec![EMAIL, PASSWORD, TOKEN],
-        ),
+    for (set, secrets) in [
+        (vec![EMAIL, PASSWORD], vec![EMAIL, PASSWORD]),
+        (vec![EMAIL], vec![EMAIL, PASSWORD]),
+        (vec![PASSWORD], vec![EMAIL, PASSWORD]),
+        (vec![TOKEN], vec![TOKEN]),
+        (vec![EMAIL, PASSWORD, TOKEN], vec![EMAIL, PASSWORD, TOKEN]),
     ] {
         for table in ["[vars]", "[env.staging.vars]"] {
             let vars: String = set.iter().map(|v| format!("{v} = \"{value}\"\n")).collect();
@@ -498,7 +493,6 @@ fn values_for_the_first_admin_in_vars_are_refused_with_one_list_of_steps() {
                     })
                     .collect();
                 let mut expected: Vec<String> = Vec::new();
-                expected.extend(first.map(|var| format!("secret delete {var}")));
                 expected.push(deploy.clone());
                 expected.extend(secrets.iter().map(|var| put(var)));
                 expected.push(deploy.clone());
@@ -507,14 +501,83 @@ fn values_for_the_first_admin_in_vars_are_refused_with_one_list_of_steps() {
                 assert_eq!(steps, expected, "{err}");
                 for part in [
                     "If the site has an administrator, that was all.",
-                    "only if the site's own code hands each of them on",
-                    "examples/webmcp-demo#the-first-admin",
                     "When the administrator can sign in, delete",
+                    "asks the database whether there is an administrator",
                 ] {
                     assert!(err.contains(part), "{part:?} missing from: {err}");
                 }
+                // A token has to be entered, unless there is a password too.
+                assert_eq!(
+                    err.contains("enter the token at /b/auth/bootstrap"),
+                    secrets == [TOKEN],
+                    "{err}"
+                );
             }
         }
+    }
+}
+
+/// A deploy says at its end how a site without an administrator gets one, by
+/// what the Worker has among the secrets for it: what to set, on which Worker
+/// and in which account.
+#[test]
+fn a_site_without_an_administrator_is_told_what_to_set() {
+    use impresspress::cli::helpers::cloudflare::wrangler::first_admin_advice;
+    use impresspress_core::{
+        blocks::auth::bootstrap::NoAdministrator as Why, config_vars::FIRST_ADMIN_KEYS,
+    };
+
+    let [email, password, token] = FIRST_ADMIN_KEYS;
+    let put = |name: &str| format!("  wrangler secret put {name} --name wafer-site");
+    let enter = "Then enter the token at /b/auth/bootstrap within 24 hours.".to_string();
+    for (why, says, then) in [
+        (
+            Why::NothingSet,
+            "Set the address and the password",
+            vec![put(email), put(password)],
+        ),
+        (
+            Why::PasswordMissing,
+            "PASSWORD is not set or empty",
+            vec![put(password)],
+        ),
+        (
+            Why::AddressMissing,
+            "EMAIL is not set or empty",
+            vec![put(email)],
+        ),
+        (Why::AddressTaken, "Set another address", vec![put(email)]),
+        (
+            Why::StoredAddressTaken,
+            "That address goes before a secret, so use a token",
+            vec![
+                format!("  wrangler secret delete {password} --name wafer-site"),
+                put(token),
+                format!(
+                    "If there is no secret {password}, an earlier version stored the password: \
+                     delete its row from `impresspress__admin__variables` in D1, then deploy again."
+                ),
+                enter.clone(),
+            ],
+        ),
+        (
+            Why::TokenTooShort,
+            "too short to be used. Set a random text of at least 32 characters",
+            vec![put(token), enter],
+        ),
+        (
+            Why::TokenNotEntered,
+            "at /b/auth/bootstrap within 24 hours of the deploy that first read it",
+            vec![put(token)],
+        ),
+    ] {
+        let advice = first_admin_advice(why, &sample_cfg());
+        assert!(advice.contains(says), "{why:?}: {advice}");
+        assert!(
+            advice.contains("CLOUDFLARE_ACCOUNT_ID set to test-acct, and deploy again:"),
+            "{advice}"
+        );
+        assert_eq!(advice.lines().skip(1).collect::<Vec<_>>(), then, "{why:?}");
     }
 }
 

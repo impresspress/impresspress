@@ -646,6 +646,9 @@ async fn run_deploy(
         ),
         None => println!("deploy complete"),
     }
+    if let Some(why) = prepared_response.init_report.no_administrator {
+        println!("\n{}", wrangler::first_admin_advice(why, &cfg));
+    }
     Ok(())
 }
 

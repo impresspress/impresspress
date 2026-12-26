@@ -2,8 +2,7 @@
 //! to Cloudflare so a WebMCP-capable browser can register the storefront
 //! tools from a public URL.
 //!
-//! There is deliberately nothing here but the three Worker entry points and
-//! the bootstrap-admin secrets they pass on.
+//! There is deliberately nothing here but the three Worker entry points.
 //! Every page of this site carries `ui/assets/webmcp.js`, which fetches
 //! `/b/webmcp/manifest.json` (filtered to the visitor's auth level) and
 //! registers each tool on every WebMCP registry the browser provides
@@ -11,34 +10,9 @@
 //! are the products block's storefront endpoints, annotated with
 //! `.agent_tool(...)` in `impresspress-core/src/blocks/products/mod.rs`.
 
-/// The first-admin credentials, from the Worker secrets of the same names
-/// when they are set, for [`impresspress_cloudflare::run_with_config`].
-///
-/// On Cloudflare a `WAFER_RUN_SHARED__*` key is read from D1's variables
-/// table, which an admin edits and which has no rows before the first deploy
-/// creates it. Request config is how a consumer hands its blocks a Worker
-/// secret instead: with both set, the auth block's `Init`, in the next
-/// `/_deploy/prepare` or cold isolate, creates this account as the admin (the
-/// same bootstrap `impresspress serve` runs from the process environment),
-/// and does nothing once the site has an administrator.
-#[cfg(feature = "target-cloudflare")]
-fn bootstrap_admin_config(env: &worker::Env) -> std::collections::HashMap<String, String> {
-    use impresspress_core::blocks::auth::config::{
-        BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY,
-    };
-    [BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY]
-        .into_iter()
-        .filter_map(|key| {
-            let value = env.secret(key).ok()?.to_string();
-            (!value.is_empty()).then(|| (key.to_string(), value))
-        })
-        .collect()
-}
-
 /// Cloudflare Worker `fetch` entrypoint. Defers everything to
-/// [`impresspress_cloudflare::run_with_config`]: D1-backed config, R2
-/// storage, the `/_deploy/*` funnel, then WAFER dispatch, with the
-/// bootstrap-admin secrets as request config ([`bootstrap_admin_config`]).
+/// [`impresspress_cloudflare::run`]: D1-backed config, R2 storage, the
+/// `/_deploy/*` funnel, then WAFER dispatch.
 /// No consumer blocks are registered and no post-build wiring is needed, so
 /// both hooks are no-ops.
 #[cfg(feature = "target-cloudflare")]
@@ -48,17 +22,12 @@ async fn fetch_main(
     env: worker::Env,
     ctx: worker::Context,
 ) -> worker::Result<worker::Response> {
-    let config = bootstrap_admin_config(&env);
-    impresspress_cloudflare::run_with_config(req, env, ctx, config, Ok, |_wafer, _storage| Ok(()))
-        .await
+    impresspress_cloudflare::run(req, env, ctx, Ok, |_wafer, _storage| Ok(())).await
 }
 
 /// Cloudflare Worker `scheduled` entrypoint. Defers to
-/// [`impresspress_cloudflare::run_scheduled_with_config`], which runs the
-/// auth retention sweep and nothing else, with the same request config as
-/// `fetch_main`: that config is part of the runtime's identity, so a
-/// different map here would rebuild the isolate's runtime on every cron and
-/// every fetch after it.
+/// [`impresspress_cloudflare::run_scheduled`], which runs the auth retention
+/// sweep and nothing else.
 ///
 /// This export is step 1 of 2; step 2 is `[cloudflare].crons` in
 /// `impresspress.toml` (this demo sets `17 3 * * *`). The sweep is opt-in
@@ -77,16 +46,7 @@ async fn scheduled_main(
     env: worker::Env,
     ctx: worker::ScheduleContext,
 ) {
-    let config = bootstrap_admin_config(&env);
-    impresspress_cloudflare::run_scheduled_with_config(
-        event,
-        env,
-        ctx,
-        config,
-        Ok,
-        |_wafer, _storage| Ok(()),
-    )
-    .await
+    impresspress_cloudflare::run_scheduled(event, env, ctx, Ok, |_wafer, _storage| Ok(())).await
 }
 
 /// Cloudflare Worker `start` entrypoint: one-time isolate initialization

@@ -110,19 +110,8 @@ with `--config target/impresspress-cloudflare/wrangler-triggers.toml`. The
 
 ## The first admin
 
-The same bootstrap `impresspress serve` runs from the process environment
-(`auth::bootstrap`): with `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL` and
-`..._PASSWORD` set, the auth block's `Init` creates that account as the admin
-while the site has no administrator, and does nothing once it has one. The
-address must not belong to an account that signed up before. On Workers the two
-are Worker secrets, which `src/lib.rs` hands to
-`impresspress_cloudflare::run_with_config` as request config
-(`bootstrap_admin_config`); a `WAFER_RUN_SHARED__*` key is otherwise read from
-D1's variables table, which nobody can edit before there is an admin.
-
-Set them in this folder, with the config that the last build wrote, before a
-deploy, whose `/_deploy/prepare` creates the admin — the
-first deploy, or any later one while there is no administrator:
+A Worker takes it from its secrets, like every impresspress site on Cloudflare.
+After the first deploy, set these two in this folder and deploy once more:
 
 ```sh
 wrangler secret put WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL --config target/impresspress-cloudflare/wrangler.toml
@@ -130,25 +119,12 @@ wrangler secret put WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD --config ta
 impresspress deploy --target cloudflare --release
 ```
 
-On a site's first deploy the Worker does not exist yet, so run that deploy
-first (it creates the Worker; the database gets no accounts from it), then the
-three commands above. Sign in at `/b/auth/login` with that email and password.
-
-Then delete the password secret and deploy again: it is a plaintext copy of
-the admin's password, and nothing reads it once the admin exists:
+Sign in at `/b/auth/login` with that email and password, and then delete the
+password, which is of no more use:
 
 ```sh
 wrangler secret delete WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD --config target/impresspress-cloudflare/wrangler.toml
-impresspress deploy --target cloudflare --release
 ```
-
-The email secret is spent too, and deleting it is optional tidying: no sign-in
-grants a role from it, so leaving it set opens nothing. If you do, delete it
-the same way (`wrangler secret delete
-WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL --config target/impresspress-cloudflare/wrangler.toml`).
-Do not set the email again without the password on a database with no
-accounts: that first boot refuses to start, because nothing would create the
-admin.
 
 Further admins are granted in the admin UI (`/b/admin`), which records them
 in `impresspress__admin__user_roles`; editing the database by hand is not a

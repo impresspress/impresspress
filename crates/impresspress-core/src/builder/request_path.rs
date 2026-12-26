@@ -143,6 +143,9 @@ pub async fn boot_request_runtime(
 /// - **`InitPolicy::Reported`**, because a deploy funnel's whole product is
 ///   the per-step report; it captures every outcome instead of aborting on
 ///   the first failure.
+/// - **It ends by asking for an administrator** ([`BootReport::no_administrator`]):
+///   a site runs without one, and the deploy tells whoever runs it. A read that
+///   fails is logged and leaves that out; it does not stop a deploy.
 ///
 /// The caller's runtime must carry `RUN_MIGRATIONS_KEY = "1"` on its config
 /// snapshot: that, not this function, is what makes each block's `Init`
@@ -153,14 +156,24 @@ pub async fn boot_deploy_runtime(
     block_settings: &Arc<RwLock<BlockSettings>>,
     config: Arc<dyn ConfigService>,
 ) -> Result<BootReport, BootError> {
-    let hooks = DeployBootHooks::new(db.clone(), block_settings.clone(), config);
-    boot(
+    let hooks = DeployBootHooks::new(db.clone(), block_settings.clone(), config.clone());
+    let mut report = boot(
         wafer,
         &hooks,
         GrantSource::Database(db),
         InitPolicy::Reported,
     )
-    .await
+    .await?;
+    if report.ok {
+        match crate::blocks::auth::bootstrap::why_no_administrator(db, &*config).await {
+            Ok(why) => report.no_administrator = why,
+            Err(error) => tracing::warn!(
+                error = %error,
+                "could not ask whether the site has an administrator"
+            ),
+        }
+    }
+    Ok(report)
 }
 
 /// `/_deploy/prepare`'s closing sequence, run after a successful
