@@ -452,6 +452,19 @@ mod worker_entry {
         }
     }
 
+    /// Cloudflare Worker `scheduled` entrypoint of the `impresspress-site`
+    /// shape, with the hooks its `fetch` passes. No other shape has a cron.
+    #[worker::event(scheduled)]
+    async fn scheduled_main(
+        event: worker::ScheduledEvent,
+        env: worker::Env,
+        ctx: worker::ScheduleContext,
+    ) {
+        let shape = env.var(SHAPE_VAR).map(|v| v.to_string());
+        assert_eq!(shape.ok().as_deref(), Some("impresspress-site"));
+        impresspress_cloudflare::run_scheduled(event, env, ctx, Ok, |_wafer, _storage| Ok(())).await
+    }
+
     /// One-time isolate initialization before the first fetch event.
     #[worker::event(start)]
     fn start() {

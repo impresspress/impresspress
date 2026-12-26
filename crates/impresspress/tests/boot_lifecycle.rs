@@ -1310,50 +1310,90 @@ async fn an_env_export_the_seeder_refuses_does_not_reach_a_blocks_init() {
     );
 }
 
-/// A bootstrap token that is too short creates nobody, so it stops a site that
-/// has no account yet, and the last line names the setting.
+/// Settings that create no administrator, an address alone and a token that is
+/// too short, do not stop a new site: it starts, and one error names what to
+/// set.
 ///
-/// The seeder keeps such a value out of the variables table, and the start
+/// The seeder keeps such a token out of the variables table, and the start
 /// reads it all the same: with no stored row, `config.get` answers from the
 /// process environment. Only a server's own process has that, so this runs
 /// the binary.
 #[tokio::test]
-async fn a_bootstrap_token_that_is_too_short_stops_a_new_site() {
+async fn a_new_site_starts_without_an_administrator_and_says_what_to_set() {
     use impresspress_core::{
-        blocks::auth::config::{BOOTSTRAP_ADMIN_TOKEN_KEY, BOOTSTRAP_ADMIN_TOKEN_MIN_LEN},
-        test_support::{bootstrap_token, SERVER_PATIENCE},
+        blocks::auth::config::{
+            BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY,
+        },
+        test_support::bootstrap_token,
     };
 
-    let tmp = tempfile::tempdir().expect("tempdir");
     let token = bootstrap_token("short");
     let short = &token[1..];
-    let server = tokio::process::Command::new(env!("CARGO_BIN_EXE_impresspress"))
-        .current_dir(tmp.path())
-        .env("IMPRESSPRESS_LISTEN", "127.0.0.1:0")
-        .env("IMPRESSPRESS_DB_PATH", tmp.path().join("site.sqlite3"))
-        .env("IMPRESSPRESS_STORAGE_ROOT", tmp.path().join("storage"))
-        .env(BOOTSTRAP_ADMIN_TOKEN_KEY, short)
-        .kill_on_drop(true)
-        .output();
-    let stopped = tokio::time::timeout(SERVER_PATIENCE, server)
-        .await
-        .expect("the server stops by itself")
-        .expect("run the server");
+    for (key, value, names) in [
+        (
+            BOOTSTRAP_ADMIN_EMAIL_KEY,
+            "root@example.com",
+            BOOTSTRAP_ADMIN_PASSWORD_KEY,
+        ),
+        (BOOTSTRAP_ADMIN_TOKEN_KEY, short, "must be at least"),
+    ] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (_server, log, address) = start_the_binary(tmp.path(), &[(key, value)]).await;
+        let said: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("ERROR") && line.contains("no administrator"))
+            .collect();
+        assert_eq!(said.len(), 1, "{log}");
+        assert!(said[0].contains(key) && said[0].contains(names), "{log}");
+        assert!(!log.contains(short), "never the token itself: {log}");
+        let page = reqwest::get(format!("http://{address}/b/auth/login"))
+            .await
+            .expect("the site answers");
+        assert_eq!(page.status(), 200);
+    }
+}
 
-    let log = String::from_utf8_lossy(&stopped.stdout);
-    let error = String::from_utf8_lossy(&stopped.stderr);
-    assert_eq!(stopped.status.code(), Some(1), "{log}{error}");
-    assert!(
-        error.contains(&format!(
-            "{BOOTSTRAP_ADMIN_TOKEN_KEY} must be at least {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} \
-             characters long"
-        )),
-        "{error}"
-    );
-    assert!(
-        !log.contains(short) && !error.contains(short),
-        "never the token itself: {log}{error}"
-    );
+/// The program in `folder`, with `settings` in its environment, once it
+/// listens: the process, which ends when it is dropped, what it logged so far,
+/// and its address.
+async fn start_the_binary(
+    folder: &std::path::Path,
+    settings: &[(&str, &str)],
+) -> (tokio::process::Child, String, String) {
+    let log = folder.join("server.log");
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_impresspress"))
+        .current_dir(folder)
+        .env("NO_COLOR", "1")
+        .env("IMPRESSPRESS_LISTEN", "127.0.0.1:0")
+        .env("IMPRESSPRESS_DB_PATH", folder.join("site.sqlite3"))
+        .env("IMPRESSPRESS_STORAGE_ROOT", folder.join("storage"))
+        .env("IMPRESSPRESS_MODEL_CACHE_DIR", folder.join("models"))
+        .envs(settings.iter().copied())
+        .stdout(std::fs::File::create(&log).expect("create the log"))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start the server");
+    // The last line of a start names the address that is open.
+    let (log, address) =
+        tokio::time::timeout(impresspress_core::test_support::SERVER_PATIENCE, async {
+            loop {
+                let log = std::fs::read_to_string(&log).expect("read the log");
+                let listening = log
+                    .lines()
+                    .find(|line| line.contains("event=\"listening\""));
+                if let Some((_, address)) = listening.and_then(|line| line.split_once("addr=")) {
+                    let address = address.to_string();
+                    return (log, address);
+                }
+                if let Some(status) = server.try_wait().expect("ask for the server's status") {
+                    panic!("the server stopped, {status}: {log}");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("the server listens");
+    (server, log, address)
 }
 
 /// An address no link can start with does not stop a site. The start says once
@@ -1365,51 +1405,20 @@ async fn a_bootstrap_token_that_is_too_short_stops_a_new_site() {
 /// answers from when there is no stored row, so this runs the binary.
 #[tokio::test]
 async fn a_start_names_an_address_the_site_cannot_use_and_goes_on_without_it() {
-    use std::time::Duration;
-
     use impresspress_core::{
         blocks::auth::config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
         config_vars::FRONTEND_URL_KEY,
-        test_support::SERVER_PATIENCE,
     };
     const EMAIL: &str = "admin@example.com";
     const PASSWORD: &str = "correct-horse-battery-staple";
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let log = tmp.path().join("server.log");
-    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_impresspress"))
-        .current_dir(tmp.path())
-        .env("NO_COLOR", "1")
-        .env("IMPRESSPRESS_LISTEN", "127.0.0.1:0")
-        .env("IMPRESSPRESS_DB_PATH", tmp.path().join("site.sqlite3"))
-        .env("IMPRESSPRESS_STORAGE_ROOT", tmp.path().join("storage"))
-        .env("IMPRESSPRESS_MODEL_CACHE_DIR", tmp.path().join("models"))
-        .env(BOOTSTRAP_ADMIN_EMAIL_KEY, EMAIL)
-        .env(BOOTSTRAP_ADMIN_PASSWORD_KEY, PASSWORD)
-        .env(FRONTEND_URL_KEY, "http://app.example")
-        .stdout(std::fs::File::create(&log).expect("create the log"))
-        .kill_on_drop(true)
-        .spawn()
-        .expect("start the server");
-    // The last line of a start names the address that is open.
-    let (log, address) = tokio::time::timeout(SERVER_PATIENCE, async {
-        loop {
-            let log = std::fs::read_to_string(&log).expect("read the log");
-            let listening = log
-                .lines()
-                .find(|line| line.contains("event=\"listening\""));
-            if let Some((_, address)) = listening.and_then(|line| line.split_once("addr=")) {
-                let address = address.to_string();
-                return (log, address);
-            }
-            if let Some(status) = server.try_wait().expect("ask for the server's status") {
-                panic!("the server stopped, {status}: {log}");
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .expect("the server listens");
+    let settings = [
+        (BOOTSTRAP_ADMIN_EMAIL_KEY, EMAIL),
+        (BOOTSTRAP_ADMIN_PASSWORD_KEY, PASSWORD),
+        (FRONTEND_URL_KEY, "http://app.example"),
+    ];
+    let (_server, log, address) = start_the_binary(tmp.path(), &settings).await;
 
     let named: Vec<&str> = log
         .lines()

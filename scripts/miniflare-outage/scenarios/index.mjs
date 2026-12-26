@@ -9,6 +9,7 @@ import d1Conformance from "./d1-conformance.mjs";
 import dynamicGate from "./dynamic-gate.mjs";
 import dynamicPath from "./dynamic-path.mjs";
 import deploySmoke from "./deploy-smoke.mjs";
+import firstAdmin from "./first-admin.mjs";
 import gateOutage from "./gate-outage.mjs";
 import healthBlockInit from "./health-block-init.mjs";
 import healthDegraded from "./health-degraded.mjs";
@@ -36,6 +37,7 @@ export default [
   healthFailed,
   healthBlockInit,
   networkLimits,
+  firstAdmin,
   d1Conformance,
   deploySmoke,
 ];

@@ -323,28 +323,8 @@ pub async fn find_by_email(ctx: &dyn Context, email: &str) -> Result<Option<User
     }
 }
 
-/// Whether the table holds any account, live or not: one row read, never a
-/// `COUNT(*)` over the table (`limit 1`, `skip_count`). What tells a new site
-/// from one in use when the configured values create no administrator
-/// (`auth::bootstrap::run`); whether there is an administrator is
-/// [`crate::platform_state::user_roles::admin_exists`].
-pub async fn any_exists(ctx: &dyn Context) -> Result<bool, WaferError> {
-    let page = db::list(
-        ctx,
-        TABLE,
-        &ListOptions {
-            limit: Some(1),
-            skip_count: true,
-            ..Default::default()
-        },
-    )
-    .await
-    .map_err(|e| db_failed("users any_exists", e))?;
-    Ok(!page.records.is_empty())
-}
-
-/// Whether an account, live or not, was created after `since`: one row read,
-/// as [`any_exists`] is.
+/// Whether an account, live or not, was created after `since`: one row read
+/// (`limit 1`, `skip_count`), never a `COUNT(*)`.
 ///
 /// `since` is in the format of the column ([`super::now_iso`]), which counts
 /// whole seconds, so an account made within the second of `since` is not
@@ -378,8 +358,8 @@ pub async fn any_created_after(ctx: &dyn Context, since: &str) -> Result<bool, W
 }
 
 /// The number of rows in `wafer_run__auth__users`: a `COUNT(*)` that reads
-/// every account. Nothing on a boot or request path asks it — "is there an
-/// account" is [`any_exists`]; tests count accounts with it.
+/// every account. Nothing on a boot or request path asks it; tests count
+/// accounts with it.
 pub async fn count(ctx: &dyn Context) -> Result<u64, WaferError> {
     let n = db::count(ctx, TABLE, &[])
         .await
