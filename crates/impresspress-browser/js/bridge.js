@@ -521,16 +521,27 @@ const META_SUFFIX = '.__meta__';
 // spaces.
 const INVALID_SEGMENT_CHARS = /[\\/\x00-\x1f\x7f]/;
 
+/**
+ * The error for a folder or a key that cannot be stored under its name. It has
+ * a `name` of its own, by which `storage.rs` tells it from the `TypeError` of a
+ * fault in this file.
+ */
+function invalidName(message) {
+    const error = new Error(message);
+    error.name = 'InvalidStorageName';
+    return error;
+}
+
 export function validateSegments(segments) {
     if (!Array.isArray(segments) || segments.length === 0) {
-        throw new TypeError('storage path must have at least one segment');
+        throw invalidName('storage path must have at least one segment');
     }
     for (const s of segments) {
         if (typeof s !== 'string' || s === '' || s === '.' || s === '..') {
-            throw new TypeError(`invalid storage path segment: ${JSON.stringify(s)}`);
+            throw invalidName(`invalid storage path segment: ${JSON.stringify(s)}`);
         }
         if (INVALID_SEGMENT_CHARS.test(s)) {
-            throw new TypeError(`storage path segment contains an invalid character: ${JSON.stringify(s)}`);
+            throw invalidName(`storage path segment contains an invalid character: ${JSON.stringify(s)}`);
         }
         // EVERY segment, not just the leaf: a DIRECTORY named `page.html.__meta__`
         // lands in the same OPFS directory as the sidecar of a sibling file
@@ -539,7 +550,7 @@ export function validateSegments(segments) {
         // (`paths.rs::validate_path`); this is the same rule at the boundary
         // that owns the sidecars.
         if (s.endsWith(META_SUFFIX)) {
-            throw new TypeError(`storage path segment may not name a metadata sidecar: ${JSON.stringify(s)}`);
+            throw invalidName(`storage path segment may not name a metadata sidecar: ${JSON.stringify(s)}`);
         }
     }
     return segments;
@@ -548,7 +559,7 @@ export function validateSegments(segments) {
 /** @returns {{dirs: string[], leaf: string}} */
 export function splitKey(key) {
     if (typeof key !== 'string' || key === '' || key.endsWith('/')) {
-        throw new TypeError(`invalid storage key: ${JSON.stringify(key)}`);
+        throw invalidName(`invalid storage key: ${JSON.stringify(key)}`);
     }
     // `validateSegments` refuses META_SUFFIX on every segment, the leaf
     // included, so there is no separate leaf check here.
@@ -578,14 +589,18 @@ async function getStorageRoot(create = false) {
     return root.getDirectoryHandle(STORAGE_DIR, { create });
 }
 
-function storageFolderSegments(folder) {
+export function storageFolderSegments(folder) {
     // StorageService folder names are logical paths. Native storage resolves
     // `wafer-run/web/site` below its storage root, but OPFS rejects `/` in a
     // single getDirectoryHandle() name. Walk each component so browser
     // storage has the same nested-folder semantics as the other backends.
     const segments = folder.split('/');
-    if (segments.some((segment) => !segment || segment === '.' || segment === '..')) {
-        throw new TypeError(`invalid storage folder: ${folder}`);
+    // The names the storage handler refuses in a folder, and no others: a
+    // folder of any other name may be in use.
+    const unusable = (segment) =>
+        !segment || segment === '.' || segment === '..' || segment.includes('\\');
+    if (segments.some(unusable)) {
+        throw invalidName(`invalid storage folder: ${folder}`);
     }
     return segments;
 }

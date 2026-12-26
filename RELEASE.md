@@ -239,6 +239,75 @@ nor on the database.
 A `metadata` that is already stored and was only `true` or `false` comes back as
 `1` or `0`, except on PostgreSQL, and one that is deeper than 64 as a text.
 
+### Native: a stopped server leaves its SQLite database in one file
+
+**What changes.** When a server is stopped with Ctrl+C or SIGTERM and no other
+program has the database open, everything is in `data/impresspress.db`, and the
+files `impresspress.db-wal` and `impresspress.db-shm` beside it are gone. While
+the server runs, and after it was ended by force, all three belong together, as
+before.
+
+SQLite puts everything in the one file when the last program closes it. While a
+backup tool, a `sqlite3` shell or a second server has the database open,
+`impresspress.db-wal` stays and holds the newest rows.
+
+A stop gives a write to the database that is still running 5 seconds. One that
+takes longer is rolled back, and the writes that wait behind it are dropped. The
+vector store has 5 seconds of its own. So a stop takes at most 10 seconds longer
+than `IMPRESSPRESS_SHUTDOWN_GRACE_SECS`, 20 in all by default. A stop with
+nothing left to do takes no longer than before.
+
+**Who copies the file of a stopped server.** Look whether `impresspress.db-wal`
+is still there. If it is, close the other program first, or copy all the files
+together.
+
+**Who has to act.** Whoever stops the server through something that ends it by
+force after a time. That time has to be more than 20 seconds, or than your own
+`IMPRESSPRESS_SHUTDOWN_GRACE_SECS` and 10. Docker's is 10 by default: use
+`docker stop -t 30`, or `stop_grace_period: 30s` in a Compose file. systemd's
+is 90, which is enough.
+
+A server that was ended by force keeps every write it had finished: the next
+start reads all three files.
+
+### Storage: a folder's address, and a full disk
+
+**What changes.** On a server and in the browser, `/guide` shows
+`guide/index.html`. Otherwise it is answered like any address that does not exist:
+with the site's home page, or 404 if there is none.
+
+A block that calls storage gets a fixed sentence when storage fails: "the storage is
+full" when the disk is full or a quota is used up, with the detail code
+`storage.full`, and "internal storage error" for anything else. The detail is in
+the log. Whoever uploads a file to a full storage reads "The storage is full", with
+the status 507.
+
+On a server, a link in the storage folder that leads to a file is listed with the
+size of that file, and one that leads to a folder is not listed. Deleting a link
+removes the link, and never what it leads to.
+
+**Who has to act.** Whoever has written a storage service of their own. Return
+`StorageError::Full` where there is no more room. The text of
+`StorageError::Internal` goes to the log only.
+
+### HTTPS: `Strict-Transport-Security` is for the site's own host
+
+**What changes.** The header is `max-age=31536000`. It was
+`max-age=31536000; includeSubDomains; preload`, which also spoke for every
+subdomain of the site's domain. A browser that has seen the old one forgets the
+subdomains at its next visit over https.
+
+**Who has to act.** Whoever has the domain on the browsers' preload list, or wants
+https for its subdomains too.
+
+**What to do.** Send the longer value from the web server in front of
+Impresspress. It has to replace the header, not add a second one: a browser reads
+only the first. A site on Cloudflare Workers has no web server in front: use the
+zone's own HSTS setting there (SSL/TLS, Edge Certificates), with "Apply HSTS
+policy to subdomains" and "Preload". Look at an answer of the site afterwards.
+If the header is in it twice, use a response header transform rule that sets it
+instead.
+
 ### Browser: a site survives a crash of the browser
 
 **What changes.** What an app that runs in the browser saves and stores after a
@@ -3952,7 +4021,12 @@ listener; each is unset by default, which keeps the listener's own default.
 - `IMPRESSPRESS_MAX_CONNECTIONS` — connections open at once; further clients
   wait in the accept backlog.
 - `IMPRESSPRESS_SHUTDOWN_GRACE_SECS` — how long a stopping server lets open
-  requests finish. Shutdown may now wait up to this long.
+  requests finish, 10 by default. Shutdown may now wait up to this long, and
+  after it up to 10 seconds more for SQLite: 5 for the database, 5 for the
+  vector store. A write that takes longer is rolled back, and those that wait
+  behind it are dropped. Whatever stops the server by force after a time of its own has
+  to allow more than the sum, 20 seconds by default. Docker allows 10
+  (`docker stop -t`, `stop_grace_period` in a Compose file), systemd 90.
 
 A value the listener cannot use stops the server at boot, with a message naming
 the setting.

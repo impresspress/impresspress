@@ -5,9 +5,10 @@
 
 use futures::StreamExt;
 use impresspress_core::streaming::UploadPartBuffer;
-use wafer_block::{common::ErrorCode, InputStream, OutputStream, WaferError};
-use wafer_core::interfaces::storage::service::{
-    FolderInfo, ListOptions, ObjectInfo, ObjectList, StorageError, StorageService,
+use wafer_block::{InputStream, OutputStream};
+use wafer_core::interfaces::storage::{
+    handler::storage_error_to_wafer,
+    service::{FolderInfo, ListOptions, ObjectInfo, ObjectList, StorageError, StorageService},
 };
 use worker::*;
 
@@ -338,10 +339,9 @@ impl StorageService for R2StorageService {
                     }
                     Some(Err(e)) => {
                         let _ = sink
-                            .error(WaferError::new(
-                                ErrorCode::Internal,
-                                format!("R2 read body {r2_key}: {e}"),
-                            ))
+                            .error(storage_error_to_wafer(StorageError::Internal(format!(
+                                "R2 read body {r2_key}: {e}"
+                            ))))
                             .await;
                         return;
                     }
@@ -582,8 +582,10 @@ impl StorageService for R2StorageService {
 /// No `worker::Env` is needed, so these run under the `cloudflare-wasm-test`
 /// job with the rest of this crate's wasm tests.
 #[cfg(all(test, target_arch = "wasm32"))]
-mod put_streaming_tests {
-    use wafer_block::{common::ErrorCode, InputStream, WaferError};
+mod scripted_bucket_tests {
+    use wafer_block::{
+        common::ErrorCode, streams::output::TerminalNotResponse, InputStream, WaferError,
+    };
     use wafer_core::interfaces::storage::service::{StorageError, StorageService};
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_test::wasm_bindgen_test;
@@ -606,6 +608,13 @@ mod put_streaming_tests {
                 calls,
                 put: () => { calls.put++; return Promise.resolve({}); },
                 createMultipartUpload: () => { calls.create++; return Promise.resolve(upload); },
+                get: (key) => Promise.resolve({
+                    key, size: 10, uploaded: new Date(0), httpMetadata: {}, bodyUsed: false,
+                    body: new ReadableStream({
+                        start: (body) => body.enqueue(new Uint8Array(5)),
+                        pull: (body) => body.error(new Error("the bucket went away")),
+                    }),
+                }),
             };
             "#,
         )
@@ -677,5 +686,19 @@ mod put_streaming_tests {
         assert_eq!(calls(&bucket, "abort"), 1, "the upload must be aborted");
         assert_eq!(calls(&bucket, "complete"), 0, "the upload must not commit");
         assert_eq!(calls(&bucket, "put"), 0);
+    }
+
+    /// What R2 says about it is for the log.
+    #[wasm_bindgen_test]
+    async fn a_read_that_fails_midway_ends_with_a_fixed_sentence() {
+        let svc = R2StorageService::new(scripted_bucket().unchecked_into());
+        let (stream, _) = svc.get_streaming("f", "k").await.expect("a stream");
+        match stream.collect_buffered().await {
+            Err(TerminalNotResponse::Error(e)) => assert_eq!(
+                e,
+                WaferError::new(ErrorCode::Internal, "internal storage error")
+            ),
+            other => panic!("expected an error, got {other:?}"),
+        }
     }
 }
