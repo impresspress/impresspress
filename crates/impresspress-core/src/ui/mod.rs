@@ -4681,6 +4681,11 @@ mod tests {
     /// them.
     const COLOUR_LITERALS: &[(&str, usize, &str)] = &[
         (
+            "blocks/contact/assets/form.js",
+            3,
+            "the contact form's focus ring, white and black so that one shows on any site's page, where no token exists",
+        ),
+        (
             "blocks/dev/assets/bar.js",
             4,
             "the draft bar's own look, inside its shadow root on a site's pages",
