@@ -329,6 +329,28 @@ async fn a_log_that_is_not_read_on_a_terminal_has_no_colours() {
     assert!(coloured.is_empty(), "{coloured:#?}");
 }
 
+/// A log that cannot be written, here because its disk is full, says so on
+/// standard error, and the server runs on.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_log_that_cannot_be_written_says_so() {
+    let project = Project::new();
+    let port = free_port();
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+    let listen = OsString::from(format!("127.0.0.1:{port}"));
+    let mut program = project.serve(&[("IMPRESSPRESS_LISTEN", &listen)]);
+    program.stdout(full);
+    let mut server = healthy(program, port).await;
+
+    server.kill().await.expect("stop the server");
+    let ended = server.wait_with_output().await.expect("read its errors");
+    let errors = String::from_utf8_lossy(&ended.stderr);
+    assert!(errors.contains("Unable to write an event"), "{errors}");
+}
+
 /// The JSON log ends with it as well, and all of its lines are JSON.
 #[tokio::test]
 async fn a_start_logged_as_json_ends_with_the_address_to_open() {

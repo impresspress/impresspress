@@ -49,12 +49,16 @@ pub fn init_tracing(log_format: &str) -> Result<()> {
     Ok(())
 }
 
-/// The layer that writes the log to standard output.
+/// The layer that writes the log to standard output, and says on standard
+/// error when it cannot.
 fn stdout_layer<S>(log_format: &str) -> Box<dyn Layer<S> + Send + Sync>
 where
     S: Subscriber + for<'span> LookupSpan<'span>,
 {
-    let mut layer = fmt::layer().with_target(true).with_thread_ids(false);
+    let mut layer = fmt::layer()
+        .with_target(true)
+        .with_thread_ids(false)
+        .log_internal_errors(true);
     // Only ever switched off here: the layer itself starts without colours
     // when `NO_COLOR` is set, and `with_ansi(true)` would override that.
     if !std::io::stdout().is_terminal() {
