@@ -1738,6 +1738,22 @@ fn the_worker_and_the_loader_are_rendered_with_the_same_wipe_flag() {
     }
 }
 
+/// The boot shell's erase and the worker's start speak of the same files:
+/// `loader.js` names the database and the mark as `bridge.js` does.
+#[test]
+fn the_loader_erases_by_the_names_the_worker_starts_from() {
+    let bridge = include_str!("../../impresspress-browser/js/bridge.js");
+    let tmp = rendered_shell(AppConfig::default());
+    let loader = fs::read_to_string(tmp.path().join("loader.js")).unwrap();
+    for (in_bridge, in_loader, name) in [
+        ("DB_FILENAME", "DATABASE", "impresspress.db"),
+        ("ERASE_MARK", "ERASE_MARK", "impresspress.erasing"),
+    ] {
+        assert!(bridge.contains(&format!("const {in_bridge} = '{name}';")));
+        assert!(loader.contains(&format!("const {in_loader} = '{name}';")));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The boot shell's text, and what the bundler does NOT put in a bundle
 // ---------------------------------------------------------------------------

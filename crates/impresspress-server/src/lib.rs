@@ -15,7 +15,12 @@
 //! with the integration tests so the runtime they exercise is the one the
 //! binary builds.
 
-use std::{collections::HashMap, error::Error, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    error::Error,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{anyhow, Context};
 use impresspress_core::{
@@ -72,6 +77,9 @@ pub const IMPRESSPRESS_LISTENER_FLOW: &str = "site-main";
 
 mod declared_keys;
 pub use declared_keys::filter_to_declared_keys;
+mod pages;
+use pages::Pages;
+pub use pages::{page_folder, PAGE_FOLDERS};
 
 /// Boot the native server end-to-end and serve until shutdown.
 ///
@@ -81,6 +89,9 @@ pub use declared_keys::filter_to_declared_keys;
 /// defaults are, whatever folder the process was started in. A relative
 /// `IMPRESSPRESS_ENV_FILE`, which names another env file, starts at the
 /// process's current directory.
+///
+/// The project's own pages are served from `frontend/build`, or else `public`,
+/// whichever is there at the start. They are read where they are.
 ///
 /// `listener_flow` is the flow the HTTP listener dispatches every request to
 /// ([`IMPRESSPRESS_LISTENER_FLOW`] for impresspress itself); `hooks` add the
@@ -105,11 +116,40 @@ pub async fn run(
     hooks: AppHooks,
     port: Option<u16>,
 ) -> anyhow::Result<()> {
+    run_with_overlays(repo_root, listener_flow, hooks, port, Vec::new()).await
+}
+
+/// The settings, beside the server's own, that name a file which a library of
+/// the server reads: wafer-run's lock file, what the AWS SDK of the S3 storage
+/// takes its credentials from, and the PostgreSQL client's passwords.
+///
+/// The check of the pages does not know the key and certificate files of a
+/// PostgreSQL connection: `sslkey`, `sslcert` and `sslrootcert` in
+/// `IMPRESSPRESS_DB_URL`, which only the client takes apart, and `PGSSLKEY`,
+/// `PGSSLCERT` and `PGSSLROOTCERT`, which can hold the key itself.
+const FILES_NAMED_BY_A_SETTING: &[&str] = &[
+    "WAFER_LOCKFILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "PGPASSFILE",
+];
+
+/// [`run`] with `overlays`: files and folders laid over the project's pages,
+/// each at a path from the site's root. A later one lies over an earlier one.
+pub async fn run_with_overlays(
+    repo_root: &Path,
+    listener_flow: &str,
+    hooks: AppHooks,
+    port: Option<u16>,
+    overlays: Vec<(PathBuf, String)>,
+) -> anyhow::Result<()> {
     // 1. Load .env file (before reading any env vars). Anchored to
     // `repo_root` so the boot path doesn't depend on the process cwd —
     // mutating cwd globally would leak into anything else this binary
     // (or a future caller) spawns.
-    load_dotenv(repo_root).context("refusing to start: the env file cannot be loaded")?;
+    let env_file =
+        load_dotenv(repo_root).context("refusing to start: the env file cannot be loaded")?;
 
     // 2. Initialize tracing / logging
     let log_format = env_value("IMPRESSPRESS_LOG_FORMAT")?.unwrap_or_else(|| "text".into());
@@ -131,6 +171,23 @@ pub async fn run(
         storage = %infra.storage_type,
         "infrastructure config loaded"
     );
+
+    // 3b. The project's pages. Before anything is opened or made: a setting
+    // that puts a file of the server among them has to leave none there.
+    let serves = || "refusing to start: the project's pages cannot be served";
+    let pages =
+        Pages::new(page_folder(repo_root).with_context(serves)?, overlays).with_context(serves)?;
+    let mut private = vec![
+        env_file,
+        PathBuf::from(&infra.db_path),
+        PathBuf::from(&infra.storage_root),
+        PathBuf::from(&infra.model_cache_dir),
+    ];
+    private.extend(FILES_NAMED_BY_A_SETTING.iter().filter_map(|setting| {
+        let path = std::env::var_os(setting).filter(|path| !path.is_empty())?;
+        Some(PathBuf::from(path))
+    }));
+    pages.refuse(repo_root, &private).with_context(serves)?;
 
     // 4. Collect app config vars from env (every key carrying `__`; the
     // declared ones are seeded into the variables table below).
@@ -157,13 +214,14 @@ pub async fn run(
     .context("construct database service")?;
 
     // 5b-7b. Seed, load, and build the runtime (shared with the tests).
-    let wafer = start_native(
+    let wafer = start_with_pages(
         &infra,
         database,
         &app_env,
         password_peppers,
         listener_flow,
         hooks,
+        pages,
     )
     .await?;
     // For port 0 the listener's own line names the port it got.
@@ -206,6 +264,29 @@ pub async fn start_native(
     listener_flow: &str,
     hooks: AppHooks,
 ) -> anyhow::Result<Arc<Wafer>> {
+    let pages = Pages::default();
+    start_with_pages(
+        infra,
+        database,
+        app_env,
+        password_peppers,
+        listener_flow,
+        hooks,
+        pages,
+    )
+    .await
+}
+
+/// [`start_native`] with the project's pages in front of the storage.
+async fn start_with_pages(
+    infra: &InfraConfig,
+    database: Arc<dyn DatabaseService>,
+    app_env: &HashMap<String, String>,
+    password_peppers: PasswordPeppers,
+    listener_flow: &str,
+    hooks: AppHooks,
+    pages: Pages,
+) -> anyhow::Result<Arc<Wafer>> {
     let lock = MigrationLock::acquire(infra)
         .await
         .context("take the database's migration lock")?;
@@ -217,6 +298,7 @@ pub async fn start_native(
             password_peppers,
             listener_flow,
             hooks,
+            pages,
         ) => booted,
         () = lock.lost() => Err(anyhow!(
             "refusing to start: this process lost the database's migration lock while \
@@ -247,9 +329,17 @@ async fn build_and_boot(
     password_peppers: PasswordPeppers,
     listener_flow: &str,
     hooks: AppHooks,
+    pages: Pages,
 ) -> anyhow::Result<Wafer> {
-    let mut wafer =
-        build_native_runtime(infra, database.clone(), app_env, password_peppers, hooks).await?;
+    let mut wafer = build_with_pages(
+        infra,
+        database.clone(),
+        app_env,
+        password_peppers,
+        hooks,
+        pages,
+    )
+    .await?;
 
     // 8. Native-only: register http-listener on the consumer's flow.
     register_http_listener(&mut wafer, &infra.listen, listener_flow, &infra.listener);
@@ -299,7 +389,8 @@ async fn build_and_boot(
 ///
 /// `hooks.register_blocks` runs on the builder once the platform services,
 /// config and block settings are installed, and `hooks.register_post_build`
-/// on the built runtime, with the platform storage service.
+/// on the built runtime, with the platform storage service. [`run`] has the
+/// project's pages in front of that service.
 ///
 /// `run()` calls this with the service it built from `infra`; the integration
 /// tests call it with a service they seeded first, so what they exercise is
@@ -310,6 +401,19 @@ pub async fn build_native_runtime(
     app_env: &HashMap<String, String>,
     password_peppers: PasswordPeppers,
     hooks: AppHooks,
+) -> anyhow::Result<Wafer> {
+    let pages = Pages::default();
+    build_with_pages(infra, database, app_env, password_peppers, hooks, pages).await
+}
+
+/// [`build_native_runtime`] with `pages` in front of the storage.
+async fn build_with_pages(
+    infra: &InfraConfig,
+    database: Arc<dyn DatabaseService>,
+    app_env: &HashMap<String, String>,
+    password_peppers: PasswordPeppers,
+    hooks: AppHooks,
+    pages: Pages,
 ) -> anyhow::Result<Wafer> {
     // Apply admin's pending migrations pre-wafer: the variables /
     // block_settings tables they create are read below to build the runtime.
@@ -456,6 +560,7 @@ pub async fn build_native_runtime(
         impresspress_native::make_storage_service(&infra.storage_type, &infra.storage_root)
             .await
             .context("construct storage service")?;
+    let storage = pages.in_front_of(storage);
 
     // 10. Load admin-created WRAP grants through the platform database
     //     service — the same reader the Cloudflare target uses — so every

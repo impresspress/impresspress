@@ -713,3 +713,34 @@ test('a reset whose erase cannot complete says so instead of starting the app', 
     expect(await stored(page)).not.toContain(WITNESS);
   });
 });
+
+// The database goes first, and the rest belongs to it: one that cannot be
+// removed keeps everything, so "Continue without erasing" goes on with an app
+// that is whole.
+test('a reset that cannot remove the database removes nothing', async ({ browser }) => {
+  await withSlowStart(browser, async ({ page, context, server }) => {
+    const other = await context.newPage();
+    await other.goto('/manifest.json');
+    await other.evaluate(async (name) => {
+      const root = await navigator.storage.getDirectory();
+      (window as any).__held = await (await root.getFileHandle(name)).createWritable();
+    }, DATABASE);
+    // Without Chromium's own file for the write that is open.
+    const kept = async () => (await stored(other)).filter((name) => !name.endsWith('.crswap'));
+    const before = await kept();
+
+    await page.getByRole('button', { name: 'Reset local data and reload' }).click();
+    server.release();
+    await expect(page.locator('#impresspress-stopped-title')).toHaveText(
+      /local data could not be erased$/,
+      { timeout: 60_000 },
+    );
+    expect(await kept()).toEqual(before);
+
+    await other.evaluate(() => (window as any).__held.abort());
+    await page.getByRole('button', { name: 'Continue without erasing' }).click();
+    await page.waitForURL(/\/b\/auth\/login/, { timeout: 60_000 });
+    await expect(page.locator('input#email')).toBeVisible();
+    expect(await kept()).toEqual(before);
+  });
+});

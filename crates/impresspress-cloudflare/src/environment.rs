@@ -139,11 +139,14 @@ pub(crate) struct CfEnvironment {
 }
 
 /// What an operator reads when this Worker has no usable token secret: what is
-/// wrong, and the command that sets one.
+/// wrong, and the command that sets one. A Worker cannot say which account it
+/// is in, so the command reads the config that the project was built with.
 pub(crate) fn jwt_secret_fix(error: &JwtSecretError) -> String {
     format!(
-        "{error}; set it with: npx wrangler secret put {}",
-        impresspress_core::blocks::auth::JWT_SECRET_KEY
+        "{error}; set it with, in the folder of the built project: wrangler secret put {} \
+         --config {}",
+        impresspress_core::blocks::auth::JWT_SECRET_KEY,
+        impresspress_core::release_inventory::MAIN_WORKER_CONFIG
     )
 }
 

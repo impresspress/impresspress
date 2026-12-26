@@ -1,5 +1,5 @@
-//! `run` keeps a project's data in the folder it is given, whatever folder the
-//! process was started in.
+//! `run` keeps a project's data in the folder it is given, and serves the pages
+//! that are there, whatever folder the process was started in.
 //!
 //! The server is a process of its own, because the folder a process is in
 //! belongs to all of its threads: the test runs this test binary again as the
@@ -22,6 +22,8 @@ async fn relative_paths_start_at_the_folder_run_is_given() {
     for folder in [&project, &elsewhere] {
         std::fs::create_dir(folder).expect("create a folder");
     }
+    std::fs::create_dir(project.join("public")).expect("create public");
+    std::fs::write(project.join("public/about.html"), "about these pages").expect("a page");
     // A port nothing listens on right now.
     let address = TcpListener::bind("127.0.0.1:0")
         .and_then(|port| port.local_addr())
@@ -54,6 +56,10 @@ async fn relative_paths_start_at_the_folder_run_is_given() {
     .await
     .expect("the server did not answer");
     assert_eq!(status, 200);
+
+    let page = client.get(format!("http://{address}/about.html"));
+    let page = page.send().await.expect("ask for the page");
+    assert_eq!(page.text().await.expect("the page"), "about these pages");
 
     assert!(project.join("data/impresspress.db").is_file());
     assert!(project.join("data/storage").is_dir());
