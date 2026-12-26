@@ -118,6 +118,8 @@ async function ringPixels(page: Page, element: Locator): Promise<number> {
 for (const [ground, css, more = ''] of [
   ['light', ''],
   ['light', 'impresspress-contact-form::part(button) { box-shadow: 0 1px 3px #0006; }', ' that gives the button a shadow'],
+  // Custom properties of the page reach into the form, so its styles use none.
+  ['light', ':root { --wrong: #c00; }', ' that has custom properties'],
   [
     'dark',
     `body { background: #14100d; color: #f5efe6; }
