@@ -690,10 +690,13 @@ pub struct DevShared {
     /// the faster one had already removed. One at a time, each pass reads
     /// what the previous one left.
     ///
-    /// Taken first and held for the whole pass; the collector takes
-    /// [`Self::workspace_manifest`] inside it, and nothing takes this while
+    /// Taken first and held for the whole pass; the prune and the collector take
+    /// [`Self::workspace_manifest`] inside it, one after the other, and nothing takes this while
     /// holding that, or while waiting on the activation queue.
     pub maintenance: futures::lock::Mutex<()>,
+    /// The versions that a rollback or a download reads at the moment. None of
+    /// them is dropped, for its age or for the room a change needs.
+    pub reading: retention::Reading,
     /// What only the workspace half uses: the host's workspace calls, the
     /// export shell the export copies, and the compile lock.
     ///
@@ -752,9 +755,6 @@ pub struct Workspace {
     /// behind a compile, and `ActivationIntent::SiteOnly` composes its block
     /// half at dequeue precisely so it does not have to.
     pub compile: futures::lock::Mutex<()>,
-    /// The versions that a rollback or a download reads at the moment. None of
-    /// them is dropped for the room a change needs ([`room`]).
-    reading: room::Reading,
     /// The site files that were saved since they were last published, by the
     /// path the site has them at.
     ///
@@ -806,6 +806,7 @@ impl DevShared {
             activation: activation::ActivationQueue::new(),
             workspace_manifest: futures::lock::Mutex::new(()),
             maintenance: futures::lock::Mutex::new(()),
+            reading: retention::Reading::default(),
         })
     }
 
@@ -831,12 +832,12 @@ impl DevShared {
             activation: activation::ActivationQueue::new(),
             workspace_manifest: futures::lock::Mutex::new(()),
             maintenance: futures::lock::Mutex::new(()),
+            reading: retention::Reading::default(),
             workspace: Workspace {
                 control,
                 offer,
                 export_shell,
                 compile: futures::lock::Mutex::new(()),
-                reading: room::Reading::default(),
                 saved: std::sync::Mutex::default(),
                 login_check: Default::default(),
             },

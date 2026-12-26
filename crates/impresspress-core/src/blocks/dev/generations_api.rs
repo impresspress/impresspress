@@ -190,7 +190,7 @@ pub async fn handle_rollback(
     let (target, _held) = {
         let _serialized = shared.workspace_manifest.lock().await;
         match readable(ctx, &id, "dev generation rollback").await {
-            Ok((row, manifest)) => (manifest, shared.workspace.reading.hold(&row.id)),
+            Ok((row, manifest)) => (manifest, shared.reading.hold(&row.id)),
             Err(refusal) => return refusal,
         }
     };

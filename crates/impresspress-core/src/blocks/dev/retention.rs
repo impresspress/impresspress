@@ -8,7 +8,7 @@
 //!
 //! # What "retained" means
 //!
-//! Three things, and each is load-bearing:
+//! Four things, and each is load-bearing:
 //!
 //! * the [`RETAINED_GENERATIONS`] most recent rows — the set the ledger view
 //!   shows and a rollback can target;
@@ -17,7 +17,11 @@
 //!   one collectable: it is what the site currently *is*;
 //! * every **in-flight** row (staged, validating, activating). The journal may
 //!   name one and boot convergence re-runs it (design §7.3), so deleting one
-//!   turns an interrupted activation into an unrecoverable one.
+//!   turns an interrupted activation into an unrecoverable one;
+//! * every row that is being **read** ([`Reading`]): a rollback that waits for
+//!   its turn, or a download that collects its files, still needs the content
+//!   of a version that others have pushed out of the window meanwhile. It goes
+//!   with the first pass after they are done.
 //!
 //! A `Failed` row that the journal still names, because what it changed is not
 //! all put back, needs no rule of its own: nothing is staged before that is
@@ -57,6 +61,8 @@
 //! than every generation the sandbox has ever published with 20 of them
 //! unmarked.
 
+use std::collections::BTreeMap;
+
 use wafer_run::{context::Context, WaferError};
 
 use super::repo::generations::{self, GenerationRow};
@@ -67,13 +73,62 @@ use super::repo::generations::{self, GenerationRow};
 /// listing is exactly the set that can still be rolled back to.
 pub const RETAINED_GENERATIONS: usize = 20;
 
+/// The versions somebody reads at the moment, by id, and how many do. Only a
+/// workspace has readers that hold one; elsewhere this stays empty.
+#[derive(Default)]
+pub struct Reading(std::sync::Mutex<BTreeMap<String, usize>>);
+
+/// Keeps one version, row and content, for as long as it lives.
+#[cfg(feature = "block-dev")]
+pub(super) struct Held<'a> {
+    reading: &'a Reading,
+    id: String,
+}
+
+impl Reading {
+    /// Keep the version `id` until the answer is dropped. To be called under
+    /// `DevShared::workspace_manifest`, in the hold the version was read in:
+    /// whatever drops a version does so under it too, so it cannot go between
+    /// the two.
+    #[cfg(feature = "block-dev")]
+    pub(super) fn hold(&self, id: &str) -> Held<'_> {
+        *self.versions().entry(id.to_string()).or_default() += 1;
+        Held {
+            reading: self,
+            id: id.to_string(),
+        }
+    }
+
+    /// The versions that are held.
+    pub(super) fn ids(&self) -> Vec<String> {
+        self.versions().keys().cloned().collect()
+    }
+
+    fn versions(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, usize>> {
+        self.0.lock().expect("versions being read")
+    }
+}
+
+#[cfg(feature = "block-dev")]
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let mut versions = self.reading.versions();
+        if let Some(readers) = versions.get_mut(&self.id) {
+            *readers -= 1;
+            if *readers == 0 {
+                versions.remove(&self.id);
+            }
+        }
+    }
+}
+
 /// The rows retention keeps.
 ///
 /// The newest [`RETAINED_GENERATIONS`], then the generation that is serving,
-/// then whatever is still in flight — deduplicated by id, so a caller can
+/// then whatever is still in flight, then what is being read — deduplicated by id, so a caller can
 /// treat the result as a set, which is what the collector needs it to be.
 ///
-/// # Why three queries and not one
+/// # Why a query for each and not one
 ///
 /// A single `status IN (…)` listing would be capped by a page, and the two
 /// kinds of row behind that cap are not equally safe to lose. The serving
@@ -87,10 +142,13 @@ pub const RETAINED_GENERATIONS: usize = 20;
 /// Without that retirement, a crash loop would accumulate staged rows that
 /// pinned blobs against the workspace quota forever and, past the cap, would
 /// start pushing the serving generation out of this set.
-pub async fn retained(ctx: &dyn Context) -> Result<Vec<GenerationRow>, WaferError> {
+pub async fn retained(
+    ctx: &dyn Context,
+    reading: &Reading,
+) -> Result<Vec<GenerationRow>, WaferError> {
     let mut rows = generations::list_recent(ctx, RETAINED_GENERATIONS as u32).await?;
     if rows.len() < RETAINED_GENERATIONS {
-        // The whole ledger is inside the window: the other two queries could
+        // The whole ledger is inside the window: the other queries could
         // only return rows this one already holds.
         return Ok(rows);
     }
@@ -102,6 +160,13 @@ pub async fn retained(ctx: &dyn Context) -> Result<Vec<GenerationRow>, WaferErro
     for row in older {
         if !rows.iter().any(|kept| kept.id == row.id) {
             rows.push(row);
+        }
+    }
+    for id in reading.ids() {
+        if !rows.iter().any(|kept| kept.id == id) {
+            if let Some(row) = generations::lookup(ctx, &id).await? {
+                rows.push(row?);
+            }
         }
     }
     Ok(rows)
@@ -121,16 +186,22 @@ pub async fn retained(ctx: &dyn Context) -> Result<Vec<GenerationRow>, WaferErro
 /// is deleted — in one write, [`generations::delete_many`] — before the next
 /// page is asked for, so an empty page means done and a ledger far past the
 /// window is collected in full rather than down to one page's worth of rows.
-pub async fn prune(ctx: &dyn Context) -> Result<Vec<GenerationRow>, WaferError> {
+///
+/// The caller holds `DevShared::workspace_manifest`: a version is read and held
+/// under it ([`Reading::hold`]), so none is taken between the two. And the
+/// caller has the ledger saved before the content of these rows goes; the
+/// collector does that itself (`super::gc`).
+pub async fn prune(ctx: &dyn Context, reading: &Reading) -> Result<Vec<GenerationRow>, WaferError> {
     let newest = generations::list_recent(ctx, RETAINED_GENERATIONS as u32).await?;
     let Some(boundary) = newest.get(RETAINED_GENERATIONS - 1) else {
         // Fewer rows than the window holds: nothing is outside it.
         return Ok(Vec::new());
     };
 
+    let read = reading.ids();
     let mut pruned = Vec::new();
     loop {
-        let page = generations::list_prunable(ctx, boundary).await?;
+        let page = generations::list_prunable(ctx, boundary, &read).await?;
         if page.is_empty() {
             return Ok(pruned);
         }
@@ -201,7 +272,10 @@ mod tests {
         }
         let (ctx, log) = ctx.record_writes();
 
-        assert_eq!(prune(&ctx).await.expect("prune").len(), 5);
+        assert_eq!(
+            prune(&ctx, &Reading::default()).await.expect("prune").len(),
+            5
+        );
 
         {
             let log = log.lock().expect("log");
@@ -217,10 +291,16 @@ mod tests {
         for _ in 0..RETAINED_GENERATIONS {
             row(&ctx, GenerationStatus::Superseded).await;
         }
-        assert!(prune(&ctx).await.expect("prune").is_empty());
+        assert!(prune(&ctx, &Reading::default())
+            .await
+            .expect("prune")
+            .is_empty());
         assert_eq!(ledger(&ctx).await.len(), RETAINED_GENERATIONS);
         assert_eq!(
-            retained(&ctx).await.expect("retained").len(),
+            retained(&ctx, &Reading::default())
+                .await
+                .expect("retained")
+                .len(),
             RETAINED_GENERATIONS
         );
     }
@@ -233,14 +313,17 @@ mod tests {
             ids.push(row(&ctx, GenerationStatus::Superseded).await.id);
         }
 
-        let pruned = prune(&ctx).await.expect("prune");
+        let pruned = prune(&ctx, &Reading::default()).await.expect("prune");
         assert_eq!(
             pruned.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
             vec![ids[2].clone(), ids[1].clone(), ids[0].clone()],
             "the three oldest went, newest of them first",
         );
         assert_eq!(ledger(&ctx).await.len(), RETAINED_GENERATIONS);
-        assert!(prune(&ctx).await.expect("prune again").is_empty());
+        assert!(prune(&ctx, &Reading::default())
+            .await
+            .expect("prune again")
+            .is_empty());
     }
 
     /// The pass is not bounded by one listing page: a ledger far past the
@@ -254,7 +337,10 @@ mod tests {
         for _ in 0..250 {
             row(&ctx, GenerationStatus::Superseded).await;
         }
-        assert_eq!(prune(&ctx).await.expect("prune").len(), 230);
+        assert_eq!(
+            prune(&ctx, &Reading::default()).await.expect("prune").len(),
+            230
+        );
         assert_eq!(ledger(&ctx).await.len(), RETAINED_GENERATIONS);
     }
 
@@ -269,7 +355,7 @@ mod tests {
             row(&ctx, GenerationStatus::Failed).await;
         }
 
-        let pruned = prune(&ctx).await.expect("prune");
+        let pruned = prune(&ctx, &Reading::default()).await.expect("prune");
         assert_eq!(pruned.len(), 5, "only the failed rows past the window");
         assert!(pruned.iter().all(|r| r.status == GenerationStatus::Failed));
 
@@ -282,7 +368,7 @@ mod tests {
 
         // And the collector's view of "retained" holds them too, even though
         // the window alone would not.
-        let retained_ids: Vec<String> = retained(&ctx)
+        let retained_ids: Vec<String> = retained(&ctx, &Reading::default())
             .await
             .expect("retained")
             .into_iter()
@@ -319,7 +405,7 @@ mod tests {
             row(&ctx, GenerationStatus::Staged).await;
         }
 
-        let retained_ids: Vec<String> = retained(&ctx)
+        let retained_ids: Vec<String> = retained(&ctx, &Reading::default())
             .await
             .expect("retained")
             .into_iter()
@@ -335,7 +421,7 @@ mod tests {
 
         // And the pass leaves it alone: only the superseded rows past the
         // window are retention's to delete.
-        let pruned = prune(&ctx).await.expect("prune");
+        let pruned = prune(&ctx, &Reading::default()).await.expect("prune");
         assert_eq!(pruned.len(), 20);
         assert!(pruned
             .iter()
@@ -357,7 +443,7 @@ mod tests {
         for _ in 0..(RETAINED_GENERATIONS - 1) {
             row(&ctx, GenerationStatus::Superseded).await;
         }
-        prune(&ctx).await.expect("prune");
+        prune(&ctx, &Reading::default()).await.expect("prune");
         assert_eq!(
             generations::get(&ctx, &failed.id)
                 .await

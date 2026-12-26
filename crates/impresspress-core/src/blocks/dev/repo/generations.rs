@@ -523,15 +523,24 @@ pub async fn list_in_flight(ctx: &dyn Context) -> Result<Vec<GenerationRow>, Waf
 /// A query rather than a listing walked in memory: the rows to delete are the
 /// ones a `list_recent` page would *not* return, and asking the database for
 /// them directly is what stops the pass being bounded by [`MAX_LIST_LIMIT`].
+/// For the same reason the ids in `except` are left out here and not by the
+/// caller, whose pass ends with an empty page.
 pub async fn list_prunable(
     ctx: &dyn Context,
     boundary: &GenerationRow,
+    except: &[String],
 ) -> Result<Vec<GenerationRow>, WaferError> {
+    let mut filters = vec![status_in(|status| !status.survives_retention())];
+    filters.extend(except.iter().map(|id| Filter {
+        field: "id".into(),
+        operator: FilterOp::NotEqual,
+        value: serde_json::json!(id),
+    }));
     let list = db::list(
         ctx,
         TABLE,
         &ListOptions {
-            filters: vec![status_in(|status| !status.survives_retention())],
+            filters,
             // AND-ed onto the status filter by the client: an OR group is the
             // one shape a flat filter list cannot express, and the tiebreaker
             // needs it.
@@ -935,7 +944,7 @@ mod tests {
         }
         // Oldest first as inserted: [0] [1] [2] [3]. Everything is `Staged`,
         // which survives retention — so nothing is prunable yet.
-        assert!(list_prunable(&ctx, &rows[2])
+        assert!(list_prunable(&ctx, &rows[2], &[])
             .await
             .expect("list")
             .is_empty());
@@ -946,7 +955,7 @@ mod tests {
                 .expect("supersede");
         }
         // The boundary is row 2, so rows 0 and 1 go and row 2 stays.
-        let prunable = list_prunable(&ctx, &rows[2]).await.expect("list");
+        let prunable = list_prunable(&ctx, &rows[2], &[]).await.expect("list");
         assert_eq!(
             prunable.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
             vec![rows[1].id.as_str(), rows[0].id.as_str()],
@@ -958,7 +967,13 @@ mod tests {
         set_status(&ctx, &rows[0].id, GenerationStatus::Failed, None, None)
             .await
             .expect("fail");
-        assert_eq!(list_prunable(&ctx, &rows[2]).await.expect("list").len(), 2);
+        assert_eq!(
+            list_prunable(&ctx, &rows[2], &[])
+                .await
+                .expect("list")
+                .len(),
+            2
+        );
     }
 
     /// A `created_at` tie is broken by id in `list_prunable` exactly as it is
@@ -990,7 +1005,7 @@ mod tests {
         }
 
         let boundary = get(&ctx, "b").await.expect("get");
-        let prunable = list_prunable(&ctx, &boundary).await.expect("list");
+        let prunable = list_prunable(&ctx, &boundary, &[]).await.expect("list");
         assert_eq!(
             prunable.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
             vec!["a"],

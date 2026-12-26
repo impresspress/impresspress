@@ -39,6 +39,12 @@
 //! memory of the program that stored it. A few of those would take the whole
 //! 64 MiB, and with it the room of the site's own files and versions.
 //!
+//! # The ledger is saved before anything goes
+//!
+//! What a pass deletes is what the ledger has stopped naming, so the ledger is
+//! saved first, wherever a host holds its database back ([`save_ledger`]). If
+//! that fails nothing is deleted, and the next pass tries again.
+//!
 //! # The ordering invariant
 //!
 //! **List first, then read the roots.** The candidate set is fixed by the
@@ -208,15 +214,15 @@ pub async fn collect_interleaved(
     interleave.after_listing().await;
 
     // 2. The roots, all read after the listings.
-    let (live_blobs, live_artifacts) = named_by_generations(ctx).await?;
+    let (live_blobs, live_artifacts) = named_by_generations(ctx, shared).await?;
 
     // 3. The deletes. The artifact half needs no workspace lock — nothing in
     //    `workspace.json` describes an artifact — so it is released first.
     let mut report = GcReport::default();
-    collect_blobs(ctx, blob_objects, live_blobs, &mut report).await?;
+    collect_blobs(ctx, shared, blob_objects, live_blobs, &mut report).await?;
     drop(serialized);
     let stale = stale_build_rows(settled, &artifact_objects);
-    collect_artifacts(ctx, artifact_objects, &live_artifacts, &mut report).await?;
+    collect_artifacts(ctx, shared, artifact_objects, &live_artifacts, &mut report).await?;
     for id in stale {
         repo::builds::delete(ctx, &id).await?;
         report.build_rows_dropped += 1;
@@ -229,8 +235,9 @@ pub async fn collect_interleaved(
 /// no generation, only in the workspace.
 pub(super) async fn named_by_generations(
     ctx: &dyn Context,
+    shared: &DevShared,
 ) -> Result<(BTreeSet<String>, BTreeSet<String>), WaferError> {
-    let retained = retention::retained(ctx).await?;
+    let retained = retention::retained(ctx, &shared.reading).await?;
     let mut live_blobs = BTreeSet::new();
     let mut live_artifacts = BTreeSet::new();
     for row in &retained {
@@ -332,7 +339,27 @@ pub async fn storage_usage(
         artifacts: artifacts.len() as u32,
         artifacts_bytes: artifacts.values().sum(),
         workspace_files: ws.files.len() as u32,
-        retained_generations: retention::retained(ctx).await?.len() as u32,
+        retained_generations: retention::retained(ctx, &shared.reading).await?.len() as u32,
+    })
+}
+
+/// Save the ledger, before the first object goes that it does not name.
+///
+/// A store may be durable at once and the database only when it is saved
+/// ([`super::RuntimeControl::persist`]). The rows of a dropped version are gone
+/// in memory by now; if the sandbox stopped with its content gone and the rows
+/// still in the saved database, the next start would list a version that has
+/// no content.
+///
+/// Asked whenever something goes, not only by a pass that dropped rows itself:
+/// an earlier one may have dropped them and then failed to save. A host that
+/// has nothing unsaved has nothing to do here.
+async fn save_ledger(shared: &DevShared) -> Result<(), WaferError> {
+    shared.control.persist().await.map_err(|e| {
+        WaferError::new(
+            ErrorCode::Internal,
+            format!("saving the generation ledger failed: {e}"),
+        )
     })
 }
 
@@ -352,9 +379,11 @@ pub async fn storage_usage(
 /// yet deleted, the failed one included, are still in the store and are
 /// counted as such, and the counters are saved before the failure is
 /// returned. Returning first would discard the credit for every blob this
-/// pass had already freed.
+/// pass had already freed. A ledger that cannot be saved ([`save_ledger`]) is
+/// such a failure, before the first delete.
 pub(super) async fn collect_blobs(
     ctx: &dyn Context,
+    shared: &DevShared,
     candidates: Vec<ObjectInfo>,
     mut live: BTreeSet<String>,
     report: &mut GcReport,
@@ -364,11 +393,16 @@ pub(super) async fn collect_blobs(
 
     let mut stored_bytes = 0u64;
     let mut stored_count = 0u32;
+    let keep = |object: &ObjectInfo| {
+        live.contains(&object.key) && size_of(object) <= paths::MAX_FILE_BYTES as u64
+    };
     let mut failure = None;
+    if !candidates.iter().all(keep) {
+        failure = save_ledger(shared).await.err();
+    }
     for object in candidates {
         let size = size_of(&object);
-        let keep = live.contains(&object.key) && size <= paths::MAX_FILE_BYTES as u64;
-        if failure.is_none() && !keep {
+        if failure.is_none() && !keep(&object) {
             match blobs::delete(ctx, &object.key).await {
                 Ok(()) => {
                     report.blobs_deleted += 1;
@@ -425,10 +459,12 @@ fn stale_build_rows(settled: Vec<repo::builds::SettledRow>, listed: &[ObjectInfo
 /// Delete the unreachable artifacts and the build rows that named them.
 async fn collect_artifacts(
     ctx: &dyn Context,
+    shared: &DevShared,
     candidates: Vec<ObjectInfo>,
     live: &BTreeSet<String>,
     report: &mut GcReport,
 ) -> Result<(), WaferError> {
+    let mut saved = false;
     for object in candidates {
         // A key this block did not write is left alone. Nothing else writes
         // the folder, so this arm is unreachable in practice — but deleting an
@@ -445,6 +481,10 @@ async fn collect_artifacts(
         // read would not be in it. Only a deletion pays for this query.
         if repo::builds::is_in_flight_for_artifact(ctx, sha).await? {
             continue;
+        }
+        if !saved {
+            save_ledger(shared).await?;
+            saved = true;
         }
         artifacts::delete(ctx, sha).await?;
         // The rows go with the bytes, and in that order: a row claiming an

@@ -920,7 +920,9 @@ async fn retention_keeps_the_serving_generation_and_its_blobs_under_a_run_of_fai
 
     // Retention runs on a successful activation, and the serving generation is
     // by then far outside the newest twenty.
-    let pruned = retention::prune(&ctx).await.expect("prune");
+    let pruned = retention::prune(&ctx, &ctx.dev_shared().reading)
+        .await
+        .expect("prune");
     assert!(!pruned.is_empty(), "the ledger is past the window");
     assert!(
         pruned.iter().all(|row| row.id != active),

@@ -11,7 +11,7 @@
 //! * The version that is live, and the one before it, which is what a rollback
 //!   is for most of the time.
 //! * One that is being activated, or that the journal names.
-//! * One that somebody reads ([`Reading`]): a rollback that waits for its
+//! * One that somebody reads ([`retention::Reading`]): a rollback that waits for its
 //!   turn, or a download that collects its files.
 //!
 //! # First the decision, then the drop
@@ -20,10 +20,14 @@
 //! dropping every version that may go is not enough, the change is refused and
 //! nothing has happened.
 //!
-//! Then the ledger forgets the versions, in one write, and after that their
-//! content goes and the counters are set to what is left. A sandbox that stops
-//! in between has content that nothing names, which the next collection takes
-//! ([`super::gc`]), and counters that say too much and never too little.
+//! Then the ledger forgets the versions, in one write, and is saved
+//! ([`super::RuntimeControl::persist`]). After that their content goes and the
+//! counters are set to what is left. The order matters where the database is
+//! in memory and stored content is not: a sandbox that stops before the ledger
+//! is saved starts again with the versions and their content, and one that
+//! stops after it with content that nothing names, which the next collection
+//! takes ([`super::gc`]), and counters that say too much and never too little.
+//! A ledger that cannot be saved stops the change with every content there.
 //!
 //! All of it runs under `DevShared::workspace_manifest`. A generation is
 //! staged under that lock too, so none can appear while this looks.
@@ -42,49 +46,6 @@ use super::{
     workspace::Workspace,
     DevShared,
 };
-
-/// The versions somebody reads at the moment, by id, and how many do.
-#[derive(Default)]
-pub(super) struct Reading(std::sync::Mutex<BTreeMap<String, usize>>);
-
-/// Keeps one version from being dropped for as long as it lives.
-pub(super) struct Held<'a> {
-    reading: &'a Reading,
-    id: String,
-}
-
-impl Reading {
-    /// Keep the version `id` until the answer is dropped. To be called under
-    /// `DevShared::workspace_manifest`, in the hold the version was read in:
-    /// before it the version could go between the two.
-    pub(super) fn hold(&self, id: &str) -> Held<'_> {
-        *self.versions().entry(id.to_string()).or_default() += 1;
-        Held {
-            reading: self,
-            id: id.to_string(),
-        }
-    }
-
-    fn holds(&self, id: &str) -> bool {
-        self.versions().contains_key(id)
-    }
-
-    fn versions(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, usize>> {
-        self.0.lock().expect("versions being read")
-    }
-}
-
-impl Drop for Held<'_> {
-    fn drop(&mut self) {
-        let mut versions = self.reading.versions();
-        if let Some(readers) = versions.get_mut(&self.id) {
-            *readers -= 1;
-            if *readers == 0 {
-                versions.remove(&self.id);
-            }
-        }
-    }
-}
 
 /// Why there is no room.
 #[derive(Debug)]
@@ -201,18 +162,19 @@ pub(super) async fn make(
     let journal = runtime_state::read(ctx).await?;
     // Newest first. Only the last ones, which are kept whatever their age, may
     // be out of order, and none of those may go.
-    let rows = retention::retained(ctx).await?;
+    let rows = retention::retained(ctx, &shared.reading).await?;
     let before = rows
         .iter()
         .find(|row| row.status == GenerationStatus::Superseded)
         .map(|row| row.id.as_str());
+    let held = shared.reading.ids();
     let stays = |row: &generations::GenerationRow| {
         let id = Some(row.id.as_str());
         row.status.survives_retention()
             || id == before
             || id == journal.active_generation_id.as_deref()
             || id == journal.desired_generation_id.as_deref()
-            || shared.workspace.reading.holds(&row.id)
+            || held.contains(&row.id)
     };
     let mut versions = Vec::with_capacity(rows.len());
     for row in rows.iter().rev() {
@@ -243,10 +205,10 @@ pub(super) async fn make(
 
     // What is past the window is in no version above, so its content goes
     // too, and its row has to go before that.
-    retention::prune(ctx).await?;
+    retention::prune(ctx, &shared.reading).await?;
     generations::delete_many(ctx, &dropped).await?;
     let mut report = gc::GcReport::default();
-    let collected = gc::collect_blobs(ctx, stored, kept, &mut report).await;
+    let collected = gc::collect_blobs(ctx, shared, stored, kept, &mut report).await;
     tracing::info!(
         versions = dropped.len(),
         blobs = report.blobs_deleted,
@@ -347,7 +309,14 @@ mod tests {
 
     /// A site whose one page was written `versions` times.
     async fn site(versions: usize) -> (TestContext, Arc<DevShared>) {
-        let ctx = TestContext::with_dev(FakeControl::new()).await;
+        site_over(FakeControl::new(), versions).await
+    }
+
+    async fn site_over(
+        control: Arc<FakeControl>,
+        versions: usize,
+    ) -> (TestContext, Arc<DevShared>) {
+        let ctx = TestContext::with_dev(control).await;
         for n in 1..=versions {
             write(&ctx, n).await;
         }
@@ -367,6 +336,10 @@ mod tests {
         let mut ws = workspace::load(ctx).await?;
         make(ctx, shared, &mut ws, change, max).await?;
         Ok(ws)
+    }
+
+    fn holds(shared: &DevShared, id: &str) -> bool {
+        shared.reading.ids().iter().any(|held| held == id)
     }
 
     /// The ids of the versions the ledger has, oldest first.
@@ -468,7 +441,7 @@ mod tests {
     async fn a_version_somebody_reads_stays_until_they_are_done() {
         let (ctx, shared) = site(5).await;
         let before = ids(&ctx).await;
-        let reading = &shared.workspace.reading;
+        let reading = &shared.reading;
         let (one, two) = (reading.hold(&before[0]), reading.hold(&before[0]));
         drop(one);
 
@@ -510,7 +483,7 @@ mod tests {
         let path = format!("/b/dev/api/generations/{}/rollback", before[0]);
         let rollback = dev_post(&ctx, &path, json!({}));
         let meanwhile = async {
-            while !shared.workspace.reading.holds(&before[0]) {
+            while !holds(&shared, &before[0]) {
                 tokio::task::yield_now().await;
             }
             make_room(&ctx, &shared, &change(6), 400)
@@ -523,7 +496,7 @@ mod tests {
         assert_eq!(stored(&ctx, 5).await, [1, 4, 5]);
         let ws = workspace::load(&ctx).await.expect("load");
         assert_eq!(ws.get("site/index.html").expect("the page").sha256, sha(1));
-        assert!(!shared.workspace.reading.holds(&before[0]));
+        assert!(!holds(&shared, &before[0]));
     }
 
     /// A shell whose files come once the gate is open.
@@ -546,10 +519,8 @@ mod tests {
         }
     }
 
-    /// A download is of the version that was live when it began, whatever
-    /// becomes of it before the last file is read.
-    #[tokio::test]
-    async fn a_download_keeps_its_version_until_it_has_every_file() {
+    /// A site of one version, whose download waits for its shell.
+    async fn downloadable() -> (TestContext, Arc<GatedShell>) {
         let shell = Arc::new(GatedShell {
             shell: FakeShell::new(),
             open: false.into(),
@@ -561,11 +532,19 @@ mod tests {
             .with_dev_added_and_shell(FakeControl::new(), shell.clone())
             .await;
         write(&ctx, 1).await;
+        (ctx, shell)
+    }
+
+    /// A download is of the version that was live when it began, whatever
+    /// becomes of it before the last file is read.
+    #[tokio::test]
+    async fn a_download_keeps_its_version_until_it_has_every_file() {
+        let (ctx, shell) = downloadable().await;
         let shared = ctx.dev_shared();
         let live = ids(&ctx).await.remove(0);
         let download = dev_get(&ctx, "/b/dev/api/export");
         let meanwhile = async {
-            while !shared.workspace.reading.holds(&live) {
+            while !holds(&shared, &live) {
                 tokio::task::yield_now().await;
             }
             for n in 2..=4 {
@@ -579,7 +558,136 @@ mod tests {
         let (answer, ()) = futures::join!(download, meanwhile);
         assert_eq!(collect_http_response(answer).await.status, 200);
         assert_eq!(stored(&ctx, 4).await, [1, 3, 4]);
-        assert!(!shared.workspace.reading.holds(&live));
+        assert!(!holds(&shared, &live));
+    }
+
+    /// A sandbox that stops while the ledger is being saved starts with the
+    /// one from before: every version in that has its content.
+    #[tokio::test]
+    async fn no_content_goes_before_the_ledger_is_saved() {
+        let control = FakeControl::new();
+        let (ctx, shared) = site_over(control.clone(), 5).await;
+        let before = ids(&ctx).await;
+        let (saves, save) = (control.persists(), control.gate_next_persist());
+        let change = change(6);
+        let room = make_room(&ctx, &shared, &change, 400);
+        let meanwhile = async {
+            for _ in 0..10_000 {
+                if control.persists() > saves {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(ids(&ctx).await, before[2..]);
+            assert_eq!(stored(&ctx, 5).await, [1, 2, 3, 4, 5]);
+            save.send(()).expect("nothing asked for a save");
+        };
+        let (room, ()) = futures::join!(room, meanwhile);
+        room.expect("room");
+        assert_eq!(stored(&ctx, 5).await, [3, 4, 5]);
+    }
+
+    /// Also by the next change, which finds the versions gone from the ledger
+    /// already and still has to have that saved.
+    #[tokio::test]
+    async fn a_ledger_that_cannot_be_saved_stops_the_change_with_all_content_there() {
+        let control = FakeControl::new();
+        let (ctx, shared) = site_over(control.clone(), 5).await;
+        for _ in 0..2 {
+            control.fail_next_persist("the disk is full");
+            match make_room(&ctx, &shared, &change(6), 400).await {
+                Err(NoRoom::Storage(e)) => {
+                    assert!(e.message.contains("the disk is full"), "{}", e.message);
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(stored(&ctx, 5).await, [1, 2, 3, 4, 5]);
+            let ws = workspace::load(&ctx).await.expect("load");
+            assert_eq!((ws.blob_bytes, ws.blob_count), (500, 5));
+        }
+        make_room(&ctx, &shared, &change(6), 400)
+            .await
+            .expect("room");
+        assert_eq!(stored(&ctx, 5).await, [3, 4, 5]);
+    }
+
+    /// The same order after an activation, for the version that its age drops.
+    #[tokio::test]
+    async fn what_age_drops_goes_after_the_ledger_is_saved_too() {
+        let control = FakeControl::new();
+        let window = retention::RETAINED_GENERATIONS;
+        let (ctx, _) = site_over(control.clone(), window).await;
+        write(&ctx, window + 1).await;
+        control.fail_next_persist("the disk is full");
+        ctx.drain_deferred().await;
+        assert_eq!(ids(&ctx).await.len(), window);
+        assert_eq!(stored(&ctx, 2).await, [1, 2]);
+
+        write(&ctx, window + 2).await;
+        ctx.drain_deferred().await;
+        assert_eq!(stored(&ctx, 3).await, [3]);
+    }
+
+    /// A download of a version that more than a window of later ones follow
+    /// before it has its last file.
+    #[tokio::test]
+    async fn a_download_keeps_a_version_past_the_window() {
+        let window = retention::RETAINED_GENERATIONS;
+        let (ctx, shell) = downloadable().await;
+        let shared = ctx.dev_shared();
+        let live = ids(&ctx).await.remove(0);
+        let download = dev_get(&ctx, "/b/dev/api/export");
+        let meanwhile = async {
+            while !holds(&shared, &live) {
+                tokio::task::yield_now().await;
+            }
+            for n in 2..=window + 2 {
+                write(&ctx, n).await;
+                ctx.drain_deferred().await;
+            }
+            assert_eq!(stored(&ctx, 3).await, [1, 3]);
+            shell.open.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        let (answer, ()) = futures::join!(download, meanwhile);
+        assert_eq!(collect_http_response(answer).await.status, 200);
+        write(&ctx, window + 3).await;
+        ctx.drain_deferred().await;
+        assert!(!ids(&ctx).await.contains(&live));
+    }
+
+    /// A rollback to the oldest version there is waits for a compile while a
+    /// change publishes one more than are kept.
+    #[tokio::test]
+    async fn a_rollback_that_waits_keeps_a_version_past_the_window() {
+        let window = retention::RETAINED_GENERATIONS;
+        let (ctx, shared) = site(window).await;
+        let oldest = ids(&ctx).await.remove(0);
+        let compiling = shared.workspace.compile.lock().await;
+        let path = format!("/b/dev/api/generations/{oldest}/rollback");
+        let rollback = dev_post(&ctx, &path, json!({}));
+        let meanwhile = async {
+            while !holds(&shared, &oldest) {
+                tokio::task::yield_now().await;
+            }
+            write(&ctx, window + 1).await;
+            ctx.drain_deferred().await;
+            assert_eq!(stored(&ctx, 2).await, [1, 2], "the pass of the change");
+            // The room of another change asks the same.
+            let room = (window + 1) * PAGE;
+            make_room(&ctx, &shared, &change(window + 2), room as u64)
+                .await
+                .expect("room");
+            assert_eq!(stored(&ctx, 2).await, [1]);
+            drop(compiling);
+        };
+        let (answer, ()) = futures::join!(rollback, meanwhile);
+        assert_eq!(collect_http_response(answer).await.status, 200);
+        let ws = workspace::load(&ctx).await.expect("load");
+        assert_eq!(ws.get("site/index.html").expect("the page").sha256, sha(1));
+
+        // Its row goes with the next pass.
+        ctx.drain_deferred().await;
+        assert!(!ids(&ctx).await.contains(&oldest));
     }
 
     /// Stopped after the ledger forgot the versions and before their content

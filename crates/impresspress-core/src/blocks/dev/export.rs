@@ -352,7 +352,7 @@ async fn assemble(ctx: &dyn Context, shared: &DevShared) -> Result<Assembled, Re
         let Some((row, manifest)) = live else {
             return Err(Refusal::NothingPublished);
         };
-        let held = shared.workspace.reading.hold(&row.id);
+        let held = shared.reading.hold(&row.id);
         (row, manifest, held)
     };
     if !shared.workspace.offer.compiles() {
