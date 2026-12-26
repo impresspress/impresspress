@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 360">
+  <!-- pavement and wall -->
+  <rect x="0" y="326" width="480" height="8" rx="4" fill="#d9c5a3"/>
+  <rect x="40" y="40" width="400" height="288" rx="6" fill="#f3dfb9"/>
+  <rect x="30" y="28" width="420" height="22" rx="6" fill="#7a4a2b"/>
+  <!-- window with bread -->
+  <rect x="68" y="136" width="224" height="146" rx="6" fill="#7a4a2b"/>
+  <rect x="78" y="146" width="204" height="126" rx="2" fill="#fff8e6"/>
+  <rect x="78" y="204" width="204" height="6" fill="#b9854f"/>
+  <rect x="78" y="264" width="204" height="8" fill="#b9854f"/>
+  <g fill="#c9803a">
+    <path d="M92 204c0-22 12-30 28-30s28 8 28 30z"/>
+    <path d="M156 204c0-22 12-30 28-30s28 8 28 30z"/>
+    <circle cx="236" cy="192" r="12"/>
+    <circle cx="260" cy="192" r="12"/>
+    <circle cx="106" cy="252" r="12"/>
+    <circle cx="130" cy="252" r="12"/>
+    <circle cx="154" cy="252" r="12"/>
+    <path d="M178 264c0-20 16-28 44-28s44 8 44 28z"/>
+  </g>
+  <g fill="none" stroke="#fbe6bd" stroke-width="4" stroke-linecap="round">
+    <path d="M112 184l6 10M126 184l6 10M176 184l6 10M190 184l6 10"/>
+    <path d="M202 246l6 10M218 244l6 10M234 246l6 10"/>
+  </g>
+  <!-- door -->
+  <rect x="322" y="136" width="88" height="192" rx="6" fill="#4e6b4a"/>
+  <rect x="336" y="150" width="60" height="84" rx="4" fill="#fff8e6"/>
+  <rect x="336" y="250" width="60" height="60" rx="4" fill="#5f7f5a"/>
+  <circle cx="400" cy="244" r="5" fill="#f0ad2e"/>
+  <!-- awning -->
+  <g fill="#f0ad2e">
+    <path d="M52 62h47v44a23.5 23.5 0 0 1-47 0z"/>
+    <path d="M146 62h47v44a23.5 23.5 0 0 1-47 0z"/>
+    <path d="M240 62h47v44a23.5 23.5 0 0 1-47 0z"/>
+    <path d="M334 62h47v44a23.5 23.5 0 0 1-47 0z"/>
+  </g>
+  <g fill="#ffffff">
+    <path d="M99 62h47v44a23.5 23.5 0 0 1-47 0z"/>
+    <path d="M193 62h47v44a23.5 23.5 0 0 1-47 0z"/>
+    <path d="M287 62h47v44a23.5 23.5 0 0 1-47 0z"/>
+    <path d="M381 62h47v44a23.5 23.5 0 0 1-47 0z"/>
+  </g>
+  <rect x="46" y="54" width="388" height="12" rx="6" fill="#d68f17"/>
+  <!-- marigolds by the wall -->
+  <path d="M84 312v-20M106 312v-26M128 312v-20" stroke="#4e6b4a" stroke-width="4" stroke-linecap="round"/>
+  <g fill="#f0ad2e">
+    <circle cx="84" cy="290" r="9"/>
+    <circle cx="106" cy="284" r="10"/>
+    <circle cx="128" cy="290" r="9"/>
+  </g>
+  <g fill="#b9601c">
+    <circle cx="84" cy="290" r="3.5"/>
+    <circle cx="106" cy="284" r="4"/>
+    <circle cx="128" cy="290" r="3.5"/>
+  </g>
+  <path d="M68 304h76l-7 24H75z" fill="#b5532a"/>
+</svg>

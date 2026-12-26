@@ -1,0 +1,294 @@
+import { execFileSync } from 'node:child_process';
+import { readdirSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { fileURLToPath } from 'node:url';
+import { test, expect, type Page } from '@playwright/test';
+import { bootServiceWorker, publishedPageTools, runFromConsole } from './fixtures/dev-sandbox';
+import { execute, structured, waitForTool } from './fixtures/webmcp-helpers';
+
+/**
+ * The sandbox with an example site of plain pages, as a newcomer and an agent
+ * use it: the bundle `examples/pages-sandbox/build.sh` makes, served on
+ * `TEST_PORT` by a plain static host (`playwright.pages.config.ts`).
+ *
+ * Each test has a browser context of its own, and so a site of its own.
+ */
+
+const PAGES = ['/', '/about.html', '/contact.html'];
+const HOURS = 'Sunday: 8:00 to 13:00';
+
+/** Every tool of a sandbox of pages, those the page carries out itself included. */
+const TOOLS = [
+  'dev_delete_file',
+  'dev_export',
+  'dev_export_manifest',
+  'dev_get_generation',
+  'dev_list_files',
+  'dev_list_generations',
+  'dev_read_file',
+  'dev_read_reference',
+  'dev_rollback',
+  'dev_status',
+  'dev_write_file',
+  'dev_write_files',
+  'site_read_messages',
+];
+
+/** The files of the example, from the seed it is built from. */
+function exampleFiles(): string[] {
+  const site = fileURLToPath(
+    new URL('../../../../examples/pages-sandbox/seeds/bakery/site', import.meta.url),
+  );
+  return readdirSync(site, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => `${entry.parentPath}/${entry.name}`.slice(site.length + 1));
+}
+
+/** Go to the workspace the way the bar's link does, and wait for its tools. */
+async function enter(page: Page) {
+  await page.goto('/b/dev/enter', { waitUntil: 'commit' });
+  await page.waitForURL((url) => url.pathname === '/b/dev', { timeout: 60_000 });
+  await expect(page.locator('#dev-console-run')).toBeEnabled({ timeout: 60_000 });
+}
+
+/** Run a tool in the Tool console that has to succeed. */
+async function run(page: Page, tool: string, args: Record<string, unknown>) {
+  const { isError, result } = await runFromConsole(page, tool, args);
+  expect(isError, JSON.stringify(result)).toBe(false);
+  return result;
+}
+
+/** What pages were not allowed to do, from here on: the part of the policy each time. */
+async function recordRefusals(page: Page): Promise<string[]> {
+  const refusals: string[] = [];
+  await page.exposeFunction('refused', (directive: string) => refusals.push(directive));
+  await page.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', (event) => {
+      (window as any).refused(event.effectiveDirective);
+    });
+  });
+  return refusals;
+}
+
+test('a newcomer sends a message and finds it back', async ({ page }) => {
+  test.setTimeout(180_000);
+  const refusals = await recordRefusals(page);
+  await bootServiceWorker(page);
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Marigold Lane Bakery');
+  await expect(page.getByText('Only in this browser')).toBeVisible();
+
+  await page.getByRole('link', { name: 'Contact', exact: true }).click();
+  await page.getByLabel('Your name').fill('Ada');
+  await page.getByLabel('Your e-mail address').fill('ada@example.com');
+  await page.getByLabel('Your message').fill('A cake for twelve, please.');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await expect(page.locator('impresspress-contact-form').getByRole('status')).toHaveText(
+    'Thank you. Your message was sent. This site is a draft, so the message stayed in this ' +
+      'browser. Open Messages in the bar at the bottom to read it.',
+  );
+  expect(refusals).toEqual([]);
+
+  await page.getByRole('link', { name: 'Messages', exact: true }).click();
+  await page.waitForURL((url) => url.pathname === '/b/dev/messages', { timeout: 60_000 });
+  const message = page.locator('#dev-messages li');
+  await expect(message).toHaveCount(1);
+  for (const part of ['Ada', 'ada@example.com', 'A cake for twelve, please.']) {
+    await expect(message).toContainText(part);
+  }
+});
+
+test('an agent changes the opening hours in the Tool console', async ({ page }) => {
+  test.setTimeout(180_000);
+  await bootServiceWorker(page);
+  await expect(page.locator('main')).toContainText(HOURS);
+  await enter(page);
+  const { content, sha256 } = await run(page, 'dev_read_file', { path: 'site/index.html' });
+  await run(page, 'dev_write_file', {
+    path: 'site/index.html',
+    content: content.replace(HOURS, 'Sunday: closed'),
+    expected_sha256: sha256,
+  });
+  await page.goto('/');
+  await expect(page.locator('main')).toContainText('Sunday: closed');
+  await expect(page.locator('main')).not.toContainText(HOURS);
+});
+
+test('an agent changes the opening hours through WebMCP', async ({ page }, { project }) => {
+  test.skip(project.name !== 'desktop-chrome', 'the same registry whatever the size of the window');
+  test.setTimeout(180_000);
+  await bootServiceWorker(page);
+  await enter(page);
+  await waitForTool(page, 'dev_write_file');
+  const { content, sha256 } = structured<{ content: string; sha256: string }>(
+    await execute(page, 'dev_read_file', { path: 'site/index.html' }),
+  );
+  structured(
+    await execute(page, 'dev_write_file', {
+      path: 'site/index.html',
+      content: content.replace(HOURS, 'Sunday: closed'),
+      expected_sha256: sha256,
+    }),
+  );
+  await page.goto('/');
+  await expect(page.locator('main')).toContainText('Sunday: closed');
+});
+
+test("the example breaks none of the site's rules", async ({ page }) => {
+  test.setTimeout(180_000);
+  const refusals = await recordRefusals(page);
+  await bootServiceWorker(page);
+  for (const path of PAGES) {
+    await page.goto(path, { waitUntil: 'networkidle' });
+    await expect(page.getByText('Only in this browser')).toBeVisible();
+    for (const picture of await page.locator('main img').all()) {
+      expect(await picture.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
+    }
+    // A handler written into a tag, such as `onclick`, is held against the
+    // policy when something first asks for it.
+    await page.evaluate(() => {
+      for (const element of document.querySelectorAll('*')) {
+        for (const { name } of element.attributes) Reflect.get(element, name);
+      }
+    });
+    // The event of a refusal comes in a task of its own.
+    await page.evaluate(() => new Promise((done) => setTimeout(done, 100)));
+    expect(refusals, path).toEqual([]);
+  }
+  // The last of them is the page with the form.
+  await expect(page.getByRole('button', { name: 'Send message' })).toBeVisible();
+});
+
+test('a page runs no script of its own, loads no picture from elsewhere and sends no form', async ({
+  page,
+}) => {
+  test.setTimeout(180_000);
+  const refusals = await recordRefusals(page);
+  await bootServiceWorker(page);
+  await enter(page);
+  await run(page, 'dev_write_file', {
+    path: 'site/test.html',
+    content: `<!DOCTYPE html><html lang="en"><head><title>As written</title></head><body>
+<script>document.title = 'Changed by a script';</script>
+<img src="https://example.invalid/picture.png" alt="">
+<form action="https://example.invalid/" method="post"><button>Go</button></form>
+</body></html>`,
+    expected_sha256: null,
+  });
+  const script = await runFromConsole(page, 'dev_write_file', {
+    path: 'site/app.js',
+    content: 'document.title = 1;',
+    expected_sha256: null,
+  });
+  expect(script.isError).toBe(true);
+  expect(String(script.result)).toContain(
+    'This sandbox keeps what can go online as a site of pages: pages, styles, pictures, fonts ' +
+      'and PDF files. `site/app.js` is not one of those.',
+  );
+
+  await page.goto('/test.html');
+  await expect.poll(() => refusals).toEqual(expect.arrayContaining(['script-src-elem', 'img-src']));
+  await expect(page).toHaveTitle('As written');
+  // Last, and in one call: Playwright takes a form that is sent for the start
+  // of a navigation, and waits for it before it does anything else.
+  const after = await page.evaluate(async () => {
+    const refused = new Promise((done) => {
+      document.addEventListener('securitypolicyviolation', (event) => done(event.effectiveDirective));
+    });
+    document.querySelector<HTMLButtonElement>('form button')!.click();
+    return [await refused, location.pathname];
+  });
+  expect(after).toEqual(['form-action', '/test.html']);
+});
+
+test('nothing of the sandbox is in the site', async ({ page }, testInfo) => {
+  test.setTimeout(180_000);
+  await bootServiceWorker(page);
+  await expect(page.getByText('Only in this browser')).toBeVisible();
+  await enter(page);
+  const { content } = await run(page, 'dev_read_file', { path: 'site/index.html' });
+  expect(content).toContain('Marigold Lane Bakery');
+  expect(content).not.toContain('bar.js');
+
+  await page.goto('/');
+  await page.getByRole('link', { name: 'Download', exact: true }).click();
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Download the site' }).click();
+  const zip = testInfo.outputPath('site.zip');
+  await (await download).saveAs(zip);
+  // Python's `zipfile`, as `dev-workspace.spec.ts` reads its export.
+  const files: Record<string, string> = JSON.parse(
+    execFileSync(
+      'python3',
+      [
+        '-c',
+        'import json, sys, zipfile\n' +
+          'z = zipfile.ZipFile(sys.argv[1])\n' +
+          'print(json.dumps({n: z.read(n).decode() for n in z.namelist()}))',
+        zip,
+      ],
+      { encoding: 'utf8' },
+    ),
+  );
+  expect(Object.keys(files).sort()).toEqual([...exampleFiles(), 'README.txt'].sort());
+  expect(files['index.html']).toBe(content);
+});
+
+test('the tools are the tools of a site of pages', async ({ page }) => {
+  test.setTimeout(180_000);
+  await bootServiceWorker(page);
+  await enter(page);
+  expect((await publishedPageTools(page)).all).toEqual(TOOLS);
+});
+
+test("the pages and the bar fit a phone's width", async ({ page }) => {
+  test.setTimeout(180_000);
+  await page.setViewportSize({ width: 320, height: 640 });
+  await bootServiceWorker(page);
+  for (const path of PAGES) {
+    await page.goto(path);
+    const bar = page.getByRole('navigation', { name: 'This draft' });
+    await expect(bar).toBeVisible();
+    expect((await bar.boundingBox())!.height, path).toBeLessThanOrEqual(100);
+    expect(
+      await page.evaluate(() => {
+        const { scrollWidth, clientWidth } = document.documentElement;
+        return scrollWidth - clientWidth;
+      }),
+      path,
+    ).toBe(0);
+  }
+});
+
+/** Prints what a first visit takes. No limit: the number is there to be compared. */
+test('the first visit ends on the example', async ({ browser, baseURL }) => {
+  test.setTimeout(180_000);
+  // In front of the static host, because what a service worker fetches is no
+  // request of the page.
+  let bytes = 0;
+  const counting = createServer(async (request, response) => {
+    const answer = await fetch(new URL(request.url!, baseURL));
+    const body = Buffer.from(await answer.arrayBuffer());
+    bytes += body.length;
+    response.writeHead(answer.status, {
+      'Content-Type': answer.headers.get('content-type') ?? 'application/octet-stream',
+    });
+    response.end(body);
+  });
+  await new Promise<void>((listening) => counting.listen(0, '127.0.0.1', listening));
+  const { port } = counting.address() as AddressInfo;
+  const context = await browser.newContext({ baseURL: `http://127.0.0.1:${port}` });
+  try {
+    const page = await context.newPage();
+    const started = Date.now();
+    await page.goto('/', { waitUntil: 'commit' });
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('Marigold Lane Bakery', {
+      timeout: 120_000,
+    });
+    const took = Date.now() - started;
+    console.log(`pages-sandbox: first visit ${took} ms, ${bytes} bytes fetched, not compressed`);
+  } finally {
+    await context.close();
+    counting.close();
+  }
+});

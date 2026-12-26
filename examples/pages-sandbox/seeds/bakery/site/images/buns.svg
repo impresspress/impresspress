@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180">
+  <!-- plate -->
+  <ellipse cx="160" cy="146" rx="146" ry="20" fill="#e6d3b1"/>
+  <ellipse cx="160" cy="140" rx="146" ry="20" fill="#ffffff"/>
+  <ellipse cx="160" cy="140" rx="112" ry="12" fill="#f6ead2"/>
+  <!-- three buns -->
+  <g fill="#c9803a">
+    <circle cx="84" cy="102" r="42"/>
+    <circle cx="236" cy="102" r="42"/>
+    <circle cx="160" cy="80" r="50"/>
+  </g>
+  <g fill="#e2a65c">
+    <circle cx="84" cy="102" r="35"/>
+    <circle cx="236" cy="102" r="35"/>
+    <circle cx="160" cy="80" r="42"/>
+  </g>
+  <g fill="none" stroke="#8c4a1f" stroke-width="6" stroke-linecap="round">
+    <path d="M84 102c0-6 9-6 9 2 0 11-19 11-19-3 0-18 29-18 29 3 0 21-34 25-40 6"/>
+    <path d="M236 102c0-6 9-6 9 2 0 11-19 11-19-3 0-18 29-18 29 3 0 21-34 25-40 6"/>
+    <path d="M160 80c0-7 11-7 11 2 0 13-23 13-23-3 0-22 35-22 35 3 0 26-42 31-49 8"/>
+  </g>
+</svg>

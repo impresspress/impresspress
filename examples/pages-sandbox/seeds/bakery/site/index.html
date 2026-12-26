@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Marigold Lane Bakery</title>
+  <meta name="description" content="Bread, buns and cakes, baked every morning on Marigold Lane.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <nav aria-label="Pages">
+      <a href="index.html" aria-current="page">Home</a>
+      <a href="about.html">About</a>
+      <a href="contact.html">Contact</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="welcome">
+      <div>
+        <h1>Marigold Lane Bakery</h1>
+        <p class="lead">Bread, buns and cakes, baked every morning on Marigold Lane.</p>
+      </div>
+      <img src="images/shopfront.svg" width="480" height="360" alt="The front of the bakery: a striped awning over a window full of bread, and a green door.">
+    </section>
+
+    <div class="columns">
+      <section class="opening-hours">
+        <h2>Opening hours</h2>
+        <ul>
+          <li>Tuesday to Friday: 7:00 to 17:00</li>
+          <li>Saturday: 7:00 to 15:00</li>
+          <li>Sunday: 8:00 to 13:00</li>
+          <li>Monday: closed</li>
+        </ul>
+      </section>
+
+      <section class="this-week">
+        <h2>This week</h2>
+        <ul>
+          <li><strong>Sourdough loaf.</strong> Three days in the making.</li>
+          <li><strong>Cinnamon buns.</strong> Out of the oven at eight.</li>
+          <li><strong>Apple cake.</strong> By the slice or whole.</li>
+        </ul>
+        <img src="images/buns.svg" width="320" height="180" alt="Three cinnamon buns on a plate.">
+      </section>
+    </div>
+
+    <!-- The same facts for search engines. Change them together with the page. -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Bakery",
+      "name": "Marigold Lane Bakery",
+      "address": "12 Marigold Lane",
+      "telephone": "555 0142",
+      "email": "hello@example.com",
+      "openingHours": ["Tu-Fr 07:00-17:00", "Sa 07:00-15:00", "Su 08:00-13:00"]
+    }
+    </script>
+  </main>
+
+  <footer class="site-footer">
+    <p>Marigold Lane Bakery · 12 Marigold Lane · <a href="tel:5550142">555 0142</a> · <a href="mailto:hello@example.com">hello@example.com</a></p>
+  </footer>
+</body>
+</html>

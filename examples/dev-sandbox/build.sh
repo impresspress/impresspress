@@ -77,11 +77,7 @@
 # checkout silently builds a bundle without the recursive-directory overlay
 # (`cli/helpers/overlays.rs`), so `dist/seed/` never appears and the sanity
 # check below fails with no hint that the CLI is the problem. Build a current
-# one with `scripts/check-cargo-lock.sh crates/impresspress`, then
-# `cargo install --path crates/impresspress --locked` (add `--root ./out` to
-# keep it out of `~/.cargo/bin`), and point this at it. The check comes first
-# because `cargo install --locked` builds against a stale lock without an
-# error.
+# one with `just build-debug` and point this at it: `target/debug/impresspress`.
 #
 # `--check` verifies every `seeds/<name>/manifest.json` against its `site/**`
 # and, when the seed has them, its `sandbox.json` (which names the title its
@@ -116,7 +112,7 @@ log() { printf '==> %s\n' "$*" >&2; }
 
 # Resolved at this point, while the caller's cwd is still current: the build
 # below runs
-# from `$HERE`, so a relative override (`IMPRESSPRESS=./out/bin/impresspress`,
+# from `$HERE`, so a relative override (`IMPRESSPRESS=target/debug/impresspress`,
 # typed from the repo root) would otherwise be looked up against
 # `examples/dev-sandbox/` and not be found. `|| true` because `set -e` is on
 # and "not found" is reported by the check further down, with instructions.
@@ -134,57 +130,15 @@ check_seed() {
   python3 "$HERE/seeds/check-seeds.py"
 }
 
-# Copy the chosen seed into seed/, the directory impresspress.toml overlays
-# onto dist/seed/. `[[assets.overlay]]` takes no parameters and the CLI has
-# no environment substitution for it, so choosing a seed means staging it
-# under the one name the overlay knows. Only what the manifest describes is
-# staged: seeds/<name>/ may carry source files (a vendor pin, say) that are
-# not bundle content.
+# Put the chosen seed where impresspress.toml looks for one: seed/, which it
+# overlays onto dist/seed/, and boot-title.txt. seeds/stage-seed.py says what
+# is staged and why.
 stage_seed() {
-  local src="$HERE/seeds/$SEED"
-  if [ ! -f "$src/manifest.json" ]; then
-    local available
-    available="$(python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import seedlib; print(" ".join(p.name for p in seedlib.seed_dirs() if (p / "manifest.json").is_file()))' "$HERE/seeds")"
-    echo "build.sh: no seed named '$SEED' under $HERE/seeds/ — available: ${available:-(none)}" >&2
-    exit 1
-  fi
   log "staging seeds/$SEED into seed/"
-  rm -rf "$HERE/seed" "$HERE/boot-title.txt"
-  mkdir -p "$HERE/seed"
-  cp "$src/manifest.json" "$HERE/seed/manifest.json"
-  cp -R "$src/site" "$HERE/seed/site"
-  # The guide rides the bundle when the seed carries a sandbox block; the
-  # manifest names it, so a seed with one and no file fails the check above.
-  if [ -f "$src/guide.md" ]; then cp "$src/guide.md" "$HERE/seed/guide.md"; fi
-  # llms.txt is generated, not copied: seedlib builds it from
-  # seeds/llms-preamble.md and the seed's guide, exactly as it hashed it for
-  # the manifest. It is staged at seed/llms.txt, which the bundle then carries
-  # twice (impresspress.toml): at /seed/llms.txt, where the importer fetches
-  # and verifies it like the guide, and at /llms.txt, where the static host
-  # answers a reader that has no service worker. A seed with no sandbox block
-  # has none — and impresspress.toml's overlay of it then fails the build,
-  # which is right: this deployment is the sandbox.
-  #
-  # The boot page's title is staged the same way and for the same reason: it
-  # is the seed's (sandbox.json), and impresspress.toml's `[app] title_file`
-  # names the one file it is staged to. Beside seed/, not inside it — seed/ is
-  # overlaid onto the bundle wholesale, and the title is the boot page's, not
-  # a file anything fetches.
-  python3 -B - "$HERE/seeds" "$SEED" "$HERE/seed/llms.txt" "$HERE/boot-title.txt" <<'STAGESANDBOX'
-import pathlib, sys
-sys.path.insert(0, sys.argv[1])
-import seedlib
-try:
-    seed = seedlib.seed_dir(sys.argv[2])
-    text = seedlib.staged_llms(seed)
-    title = seedlib.boot_title(seed)
-except seedlib.SeedError as e:
-    raise SystemExit(f"build.sh: {e}")
-if text is not None:
-    pathlib.Path(sys.argv[3]).write_bytes(text)
-if title is not None:
-    pathlib.Path(sys.argv[4]).write_text(title + "\n", encoding="utf-8")
-STAGESANDBOX
+  python3 -B "$HERE/seeds/stage-seed.py" "$SEED" "$HERE" || {
+    echo "build.sh: could not stage the seed '$SEED'" >&2
+    exit 1
+  }
 }
 
 # The browser toolchain (`compiler/`) is 365 MiB of composed wasm and takes
@@ -426,9 +380,8 @@ node "$HERE/check-runtime-markers.mjs" "$SITE_PKG_DIR/impresspress_web_bg.wasm" 
 #    impresspress-web itself, and copies the wasm from it unchanged.
 [ -n "$IMPRESSPRESS_BIN" ] || {
   echo "build.sh: no impresspress CLI on PATH (or at \$IMPRESSPRESS='${IMPRESSPRESS:-}')." >&2
-  echo "  '$REPO/scripts/check-cargo-lock.sh' '$REPO/crates/impresspress'" >&2
-  echo "  cargo install --path '$REPO/crates/impresspress' --locked --root '$REPO/out'" >&2
-  echo "  IMPRESSPRESS='$REPO/out/bin/impresspress' examples/dev-sandbox/build.sh" >&2
+  echo "  just build-debug    (in $REPO)" >&2
+  echo "  IMPRESSPRESS='$REPO/target/debug/impresspress' examples/dev-sandbox/build.sh" >&2
   exit 1
 }
 

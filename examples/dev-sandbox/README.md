@@ -65,6 +65,12 @@ A seed is what a fresh origin boots with (generation 0). Each lives under
 - `seeds/check-seeds.py` — what `build.sh --check` runs: every manifest
   equals what the generator would write, and every vendored file matches its
   pin.
+- `seeds/stage-seed.py` — what `build.sh` puts the chosen seed in place with.
+
+`write-manifest.py`, `check-seeds.py` and `stage-seed.py` take `--seeds-dir DIR`
+for the seeds of another sandbox.
+[`examples/pages-sandbox/`](../pages-sandbox/README.md) keeps its own that way,
+with a preamble of its own.
 
 **Bumping Bootstrap:** edit `version` and the three URLs in
 `seeds/bootstrap/vendor.json`, and the version the guide and the welcome
@@ -84,11 +90,13 @@ together.
 
 ## Build
 
+With the tools the [README of the repository](../../README.md) installs, from
+its root:
+
 ```sh
-scripts/check-cargo-lock.sh crates/impresspress                 # cargo install --locked alone takes a stale lock
-cargo install --path crates/impresspress --locked --root ./out   # a current CLI
-examples/dev-sandbox/compiler/fetch-dist.sh                      # the compiler tree PIN.json pins
-IMPRESSPRESS=./out/bin/impresspress examples/dev-sandbox/build.sh
+just build-debug                               # a current CLI, with the plain wasm it carries
+examples/dev-sandbox/compiler/fetch-dist.sh    # the compiler tree PIN.json pins
+IMPRESSPRESS=target/debug/impresspress examples/dev-sandbox/build.sh
 ```
 
 `fetch-dist.sh` downloads and verifies the compiler tree published for
@@ -99,7 +107,7 @@ A pin with no published tree yet (a pin bump) has to be composed with
 stale tree and names these two commands.
 
 `build.sh` assembles the bundle with whatever `impresspress` is on `PATH`
-unless `IMPRESSPRESS` names one. Install first: a stale binary from an older
+unless `IMPRESSPRESS` names one. Build it first: a stale binary from an older
 checkout (a `~/.cargo/bin/impresspress` left over from months ago, say) builds
 without the recursive-directory overlay `[[assets.overlay]]` needs, so
 `dist/seed/` never appears — the script's own sanity check catches that and
@@ -179,7 +187,7 @@ the build fast rather than shipping a bundle that cannot seed itself.
 ## Serve locally
 
 ```sh
-IMPRESSPRESS=./out/bin/impresspress examples/dev-sandbox/build.sh
+IMPRESSPRESS=target/debug/impresspress examples/dev-sandbox/build.sh
 python3 -m http.server 8080 -d examples/dev-sandbox/dist
 ```
 
