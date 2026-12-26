@@ -192,13 +192,6 @@
 	margin: 0 0 var(--space-4);
 }
 
-/* As high as what is on it: these pages are longer than a screen, and below
-   the first one the document's own, darker background would show. */
-.public-page-body:has(.dev-plain__head) {
-	height: auto;
-	min-height: 100%;
-}
-
 .public-page #dev-guide a {
 	color: var(--primary-button);
 }

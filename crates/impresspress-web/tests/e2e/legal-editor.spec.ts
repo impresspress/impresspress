@@ -316,6 +316,40 @@ test.describe('legal editor', () => {
     }
   });
 
+  test('on a long public page, a link at the top edge of the screen gets the click', async ({
+    page,
+  }) => {
+    await loginAsAdmin(page);
+    await page.goto(TERMS, { waitUntil: 'networkidle' });
+    const clauses = Array.from(
+      { length: 60 },
+      (_, i) => `[Clause ${i}](/b/legalpages/privacy?clause=${i})\n\n${'Some words. '.repeat(30)}`,
+    );
+    await page.getByLabel('Content', { exact: true }).fill(clauses.join('\n\n'));
+    await page.getByRole('button', { name: 'Publish' }).click();
+    await expect(page.locator('#document-status .badge')).toHaveText('Published');
+
+    for (const width of [1200, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      await page.goto('/b/legalpages/terms', { waitUntil: 'networkidle' });
+      // The way back is there at the top, and the page is one screen after another.
+      await expect(page.getByRole('link', { name: 'Go back' })).toBeInViewport();
+      const [body, whole] = await page.evaluate(() => [
+        Math.round(document.body.getBoundingClientRect().height),
+        document.documentElement.scrollHeight,
+      ]);
+      expect(body).toBe(whole);
+      expect(whole).toBeGreaterThan(3 * 844);
+
+      const link = page.getByRole('link', { name: 'Clause 30', exact: true });
+      await link.evaluate((a) => a.scrollIntoView({ block: 'start', behavior: 'instant' }));
+      const box = (await link.boundingBox())!;
+      expect(box.y).toBeLessThan(10);
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await expect(page).toHaveURL(/\/b\/legalpages\/privacy\?clause=30$/);
+    }
+  });
+
   test('Ctrl+S saves on the editor and is left alone once the editor is gone', async ({
     page,
   }) => {
