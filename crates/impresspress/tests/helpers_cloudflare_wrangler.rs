@@ -553,6 +553,10 @@ fn a_site_without_an_administrator_is_told_what_to_set() {
             vec![
                 format!("  wrangler secret delete {password} --name wafer-site"),
                 put(token),
+                format!(
+                    "If there is no secret {password}, an earlier version stored the password: \
+                     delete its row from `impresspress__admin__variables` in D1, then deploy again."
+                ),
                 enter.clone(),
             ],
         ),

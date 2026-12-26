@@ -917,6 +917,7 @@ pub fn first_admin_advice(why: NoAdministrator, cfg: &CloudflareConfig) -> Strin
     use impresspress_core::{
         blocks::auth::config::{BOOTSTRAP_ADMIN_TOKEN_HOURS, BOOTSTRAP_ADMIN_TOKEN_MIN_LEN},
         config_vars::FIRST_ADMIN_KEYS,
+        platform_state::variables::TABLE as VARIABLES_TABLE,
     };
     let [email, password, token] = FIRST_ADMIN_KEYS;
     let put = |name: &str| format!("secret put {name}");
@@ -975,15 +976,19 @@ pub fn first_admin_advice(why: NoAdministrator, cfg: &CloudflareConfig) -> Strin
         .iter()
         .map(|arguments| format!("\n  {}", worker.command(arguments)))
         .collect();
-    let enter = match why {
-        NoAdministrator::StoredAddressTaken | NoAdministrator::TokenTooShort => format!(
-            "\nThen enter the token at /b/auth/bootstrap within {BOOTSTRAP_ADMIN_TOKEN_HOURS} \
-             hours."
+    let enter = format!(
+        "\nThen enter the token at /b/auth/bootstrap within {BOOTSTRAP_ADMIN_TOKEN_HOURS} hours."
+    );
+    let then = match why {
+        NoAdministrator::StoredAddressTaken => format!(
+            "\nIf there is no secret {password}, an earlier version stored the password: delete \
+             its row from `{VARIABLES_TABLE}` in D1, then deploy again.{enter}"
         ),
+        NoAdministrator::TokenTooShort => enter,
         _ => String::new(),
     };
     format!(
-        "The site has no administrator yet. {says}, {}, and deploy again:{commands}{enter}",
+        "The site has no administrator yet. {says}, {}, and deploy again:{commands}{then}",
         in_the_account(&cfg.account_id)
     )
 }

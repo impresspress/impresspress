@@ -44,9 +44,8 @@
 /// caught by its `sw.js`, which states the mode it was built for
 /// (`const SANDBOX`) and compares it with `compiled_sandbox_mode()`
 /// (exported by `impresspress-browser`) before it calls `initialize()` at
-/// all; the worker stops there, with stage `build`, which no recovery erases
-/// data for: nothing has opened the database yet, and nothing about the
-/// stored data is in question.
+/// all; the worker stops there, with stage `build`: nothing has opened the
+/// database yet, and nothing about the stored data is in question.
 ///
 /// It used to be a request. A devtools build booted with any mode other than
 /// `'workspace'` ran as an exported site, the workspace compiled in and

@@ -714,7 +714,7 @@ mod pre_ledger_migrations {
     /// nothing is erased.** Its admin record is a list the history table
     /// marks unsupported (its tables were `solobase__*`), so the pass rejects
     /// with an `Error` named [`MIGRATION_REFUSED`] — the name `sw.js` keys its
-    /// non-erasing `migration` stage on — and runs and records nothing.
+    /// `migration` stage on — and runs and records nothing.
     #[wasm_bindgen_test]
     async fn a_database_file_from_before_2026_07_13_is_refused_by_name() {
         let db: Arc<dyn DatabaseService> = Arc::new(fresh_db().await);
@@ -822,9 +822,8 @@ mod pre_ledger_migrations {
     }
 
     /// **A file that fails on the data is not a refusal.** The pass rejects
-    /// with a plain error — `sw.js`'s `initialize` stage, the one stage a
-    /// build rendered to erase on recovery may erase for — and the failed
-    /// file is not recorded. Here admin's 001 meets a `variables` table some
+    /// with a plain error — `sw.js`'s `start` stage — and the failed file is
+    /// not recorded. Here admin's 001 meets a `variables` table some
     /// other code created without the column its index names.
     #[wasm_bindgen_test]
     async fn a_file_that_fails_on_the_data_is_an_ordinary_error() {

@@ -23,8 +23,6 @@ const trap = (message = 'unreachable executed') => async () => {
 
 // What the answer says a reload of the page does — see `runtimeStopped`.
 const RESTART = 'Reload the page to restart it; the data this browser stores for the app is kept.';
-const ERASES =
-  'Reloading the page may run a recovery that erases the data this browser stores for the app.';
 
 const TRAPPED = 'error handling request: Error: unreachable executed';
 
@@ -231,7 +229,7 @@ test('a deep link opened after the runtime failed to start gets the boot shell t
   const { response } = await worker.request('/b/products/42', { mode: 'navigate' });
 
   await assertAnsweredWithBootShell(worker, response);
-  assert.equal(worker.leftForBootShell().stage, 'initialize');
+  assert.equal(worker.leftForBootShell().stage, 'start');
   assert.equal(starts, 1, 'this instance does not try the runtime again');
 });
 
@@ -298,26 +296,21 @@ test('a host with no shell at its address is passed on as it answered', async (t
   assert.equal(await response.text(), 'no such file');
 });
 
-// The last sentence of the answer says what a reload does, and it follows
-// the same gate as the loader's recovery: only a failure of `initialize()`
-// on the data it read (stage `initialize`, not `open`), in a build rendered
-// to erase, costs data.
-test('the answer says what a reload will do, and erasing is said only where it happens', async (t) => {
+// The last sentence of the answer says what a reload does: it starts the app
+// again and keeps what is stored, wherever the runtime failed.
+test('the answer says what a reload will do', async (t) => {
   captureConsole(t);
   const post = (worker) => worker.request(LOGIN, { method: 'POST' });
   const cases = [
     [{ handle_request: trap() }, TRAPPED, 'request'],
     [{ init: trap() }, 'wasm module load failed: Error: unreachable executed', 'load'],
-    [{ initialize: trap() }, 'runtime initialize() failed: Error: unreachable executed', 'initialize'],
+    [{ initialize: trap() }, 'runtime initialize() failed: Error: unreachable executed', 'start'],
     [{ initialize: unreadable() }, UNREADABLE, 'open'],
     [{ compiledSandboxMode: 'workspace' }, builtFor('workspace'), 'build']
   ];
   for (const [runtime, cause, stage] of cases) {
-    for (const wipe of [false, true]) {
-      const worker = await loadWorker(runtime, { wipe });
-      const next = wipe && stage === 'initialize' ? ERASES : RESTART;
-      await assertStoppedAnswer((await post(worker)).response, cause, stage, next);
-    }
+    const worker = await loadWorker(runtime);
+    await assertStoppedAnswer((await post(worker)).response, cause, stage, RESTART);
   }
 });
 
@@ -329,94 +322,82 @@ test('a runtime that fails to initialize answers with the cause and sends the pa
   // The boot shell's probe is the usual first request: not a navigation.
   const { response } = await worker.request('/', { method: 'GET' });
 
-  await assertStoppedAnswer(response, cause, 'initialize');
-  assertSentToBootShell(worker, cause, 'initialize');
+  await assertStoppedAnswer(response, cause, 'start');
+  assertSentToBootShell(worker, cause, 'start');
 });
 
 // A database that could not be read is not one found unusable: nothing was
-// learned about it, so it is stage `open`, which no recovery erases for —
-// in a build rendered to erase on recovery too.
-test('a database that could not be read stops the worker at stage `open`, and erases nothing', async (t) => {
+// learned about it, so it is stage `open`.
+test('a database that could not be read stops the worker at stage `open`', async (t) => {
   captureConsole(t);
-  for (const wipe of [false, true]) {
-    const worker = await loadWorker({ initialize: unreadable() }, { wipe });
+  const worker = await loadWorker({ initialize: unreadable() });
 
-    const { response } = await worker.request('/', { method: 'GET' });
+  const { response } = await worker.request('/', { method: 'GET' });
 
-    await assertStoppedAnswer(response, UNREADABLE, 'open', RESTART);
-    assertSentToBootShell(worker, UNREADABLE, 'open');
-    assert.equal(worker.leftForBootShell().stage, 'open');
-  }
+  await assertStoppedAnswer(response, UNREADABLE, 'open', RESTART);
+  assertSentToBootShell(worker, UNREADABLE, 'open');
+  assert.equal(worker.leftForBootShell().stage, 'open');
 });
 
 // The two failures whose cause is a sentence for the person who opened the
 // site. It is passed on as it is, on every road, and a reload is said to lead
-// to a choice: it neither restarts nor erases anything, whatever the build.
+// to a choice: it neither restarts nor erases anything.
 for (const [what, initialize, sentence] of [
   ['files that can no longer be read', filesLost, FILES_LOST],
   ['a database that is gone', databaseGone, DATABASE_GONE]
 ]) {
   test(`${what}: the worker stops at stage \`content\`, in words for the person`, async (t) => {
     captureConsole(t);
-    for (const wipe of [false, true]) {
-      const worker = await loadWorker({ initialize: initialize() }, { wipe });
+    const worker = await loadWorker({ initialize: initialize() });
 
-      const { response } = await worker.request('/', { method: 'GET' });
+    const { response } = await worker.request('/', { method: 'GET' });
 
-      assert.equal(response.status, 503);
-      const { message, code, cause, stage } = await response.json();
-      assert.equal(
-        message,
-        `${sentence}. Reload the page to see what you can do; the data this browser stores for the app is kept.`
-      );
-      assert.deepEqual({ code, cause, stage }, { code: 'runtime_stopped', cause: sentence, stage: 'content' });
-      assertSentToBootShell(worker, sentence, 'content');
-    }
+    assert.equal(response.status, 503);
+    const { message, code, cause, stage } = await response.json();
+    assert.equal(
+      message,
+      `${sentence}. Reload the page to see what you can do; the data this browser stores for the app is kept.`
+    );
+    assert.deepEqual({ code, cause, stage }, { code: 'runtime_stopped', cause: sentence, stage: 'content' });
+    assertSentToBootShell(worker, sentence, 'content');
   });
 }
 
 // The `open` stage rests on the error's `name`, which `dbInit` sets, not on
 // its text: an initialize() failure whose message happens to say
-// "DatabaseUnreadable" is still stage `initialize`.
+// "DatabaseUnreadable" is still stage `start`.
 test('the open stage comes from the error’s name, not its message', async (t) => {
   captureConsole(t);
   const worker = await loadWorker({ initialize: trap(`DatabaseUnreadable: ${UNREADABLE_MESSAGE}`) });
 
   await worker.request('/', { method: 'GET' });
 
-  assert.equal(worker.leftForBootShell().stage, 'initialize');
+  assert.equal(worker.leftForBootShell().stage, 'start');
 });
 
 // A migration the runtime refused is the code's verdict against the record
-// of what ran, not a finding about the data: stage `migration`, which no
-// recovery erases for — in a build rendered to erase on recovery too, where
-// a database started afresh would run the refused migration cleanly and hide
-// the error.
-test('a refused migration stops the worker at stage `migration`, and erases nothing', async (t) => {
+// of what ran, not a finding about the data: stage `migration`.
+test('a refused migration stops the worker at stage `migration`', async (t) => {
   captureConsole(t);
-  for (const wipe of [false, true]) {
-    const worker = await loadWorker({ initialize: refusedMigration() }, { wipe });
+  const worker = await loadWorker({ initialize: refusedMigration() });
 
-    const { response } = await worker.request('/', { method: 'GET' });
+  const { response } = await worker.request('/', { method: 'GET' });
 
-    await assertStoppedAnswer(response, REFUSED, 'migration', RESTART);
-    assertSentToBootShell(worker, REFUSED, 'migration');
-  }
+  await assertStoppedAnswer(response, REFUSED, 'migration', RESTART);
+  assertSentToBootShell(worker, REFUSED, 'migration');
 });
 
 // An offer the runtime does not know is a bundle put together wrong, found
 // before the database is opened: stage `build`, like a runtime of another
-// sandbox mode, which no recovery erases for.
-test('an offer the runtime does not know stops the worker at stage `build`, and erases nothing', async (t) => {
+// sandbox mode.
+test('an offer the runtime does not know stops the worker at stage `build`', async (t) => {
   captureConsole(t);
-  for (const wipe of [false, true]) {
-    const worker = await loadWorker({ initialize: unknownOffer() }, { wipe });
+  const worker = await loadWorker({ initialize: unknownOffer() });
 
-    const { response } = await worker.request('/', { method: 'GET' });
+  const { response } = await worker.request('/', { method: 'GET' });
 
-    await assertStoppedAnswer(response, UNKNOWN_OFFER, 'build', RESTART);
-    assertSentToBootShell(worker, UNKNOWN_OFFER, 'build');
-  }
+  await assertStoppedAnswer(response, UNKNOWN_OFFER, 'build', RESTART);
+  assertSentToBootShell(worker, UNKNOWN_OFFER, 'build');
 });
 
 // Like `open`, the `migration` stage rests on the error's name, not its text.
@@ -426,7 +407,7 @@ test('the migration stage comes from the error’s name, not its message', async
 
   await worker.request('/', { method: 'GET' });
 
-  assert.equal(worker.leftForBootShell().stage, 'initialize');
+  assert.equal(worker.leftForBootShell().stage, 'start');
 });
 
 test('a wasm module that fails to load does the same, as its own stage', async (t) => {
@@ -443,40 +424,36 @@ test('a wasm module that fails to load does the same, as its own stage', async (
 // A worker built for one sandbox mode over a runtime compiled as another is a
 // bundle assembled from the wrong runtime. It is found before `initialize()`
 // is ever called — so before anything opens the database — and reported as
-// stage `build`, which no recovery erases data for: nothing about the data
-// is in question, and only a rebuild fixes it.
+// stage `build`: nothing about the data is in question, and only a rebuild
+// fixes it.
 test('a runtime compiled for another sandbox mode is never initialized', async (t) => {
   captureConsole(t);
-  for (const wipe of [false, true]) {
-    let initialized = 0;
-    const worker = await loadWorker(
-      {
-        compiledSandboxMode: 'site',
-        initialize: async () => {
-          initialized += 1;
-        }
-      },
-      { wipe }
-    );
-    const cause = builtFor('site');
+  let initialized = 0;
+  const worker = await loadWorker(
+    {
+      compiledSandboxMode: 'site',
+      initialize: async () => {
+        initialized += 1;
+      }
+    }
+  );
+  const cause = builtFor('site');
 
-    const { response } = await worker.request('/', { method: 'GET' });
+  const { response } = await worker.request('/', { method: 'GET' });
 
-    assert.equal(initialized, 0, 'initialize() must not be called over the wrong runtime');
-    assert.ok(!worker.timeline.includes('initialize'));
-    // Asked once, after the module was loaded — the binding only exists then.
-    assert.deepEqual(worker.modeChecks, [1]);
-    // The cause names both modes, and the answer promises no erase even in a
-    // build rendered to erase.
-    assert.match(cause, /'none'.*'site'/);
-    await assertStoppedAnswer(response, cause, 'build', RESTART);
-    assertSentToBootShell(worker, cause, 'build');
+  assert.equal(initialized, 0, 'initialize() must not be called over the wrong runtime');
+  assert.ok(!worker.timeline.includes('initialize'));
+  // Asked once, after the module was loaded — the binding only exists then.
+  assert.deepEqual(worker.modeChecks, [1]);
+  // The cause names both modes.
+  assert.match(cause, /'none'.*'site'/);
+  await assertStoppedAnswer(response, cause, 'build', RESTART);
+  assertSentToBootShell(worker, cause, 'build');
 
-    // Poisoned: a later request neither asks again nor initializes.
-    await worker.request(LOGIN, { method: 'POST' });
-    assert.equal(initialized, 0);
-    assert.deepEqual(worker.modeChecks, [1]);
-  }
+  // Poisoned: a later request neither asks again nor initializes.
+  await worker.request(LOGIN, { method: 'POST' });
+  assert.equal(initialized, 0);
+  assert.deepEqual(worker.modeChecks, [1]);
 });
 
 // The stage is stated by the code that caught the failure, never read back
@@ -485,8 +462,7 @@ test('a runtime compiled for another sandbox mode is never initialized', async (
 test('the stage does not come from the wording of the cause', async (t) => {
   captureConsole(t);
   const worker = await loadWorker(
-    { handle_request: trap('runtime initialize() failed: not really') },
-    { wipe: true }
+    { handle_request: trap('runtime initialize() failed: not really') }
   );
 
   const { response } = await worker.request(LOGIN, { method: 'POST' });
@@ -507,9 +483,9 @@ test('every road carries the same death id, however often it is taken', async (t
   const first = await assertStoppedAnswer(
     (await worker.request('/', { method: 'GET' })).response,
     cause,
-    'initialize'
+    'start'
   );
-  const told = assertSentToBootShell(worker, cause, 'initialize');
+  const told = assertSentToBootShell(worker, cause, 'start');
   assert.equal(told, first);
 
   // Later: another tab's navigation, another request. `at` on the entry is
@@ -523,7 +499,7 @@ test('every road carries the same death id, however often it is taken', async (t
   const again = await assertStoppedAnswer(
     (await worker.request(LOGIN, { method: 'POST' })).response,
     cause,
-    'initialize'
+    'start'
   );
   assert.equal(again, first);
 

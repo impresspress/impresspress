@@ -25,8 +25,8 @@ import { killRuntime, recordShellStatus, served } from './fixtures/stopped-runti
  * it. `tests/sw/` in `impresspress-bundle` pins the worker and the loader
  * against stubs; this is the real worker, the real wasm and a real host
  * together. `dev-workspace.spec.ts` does the same on an exported bundle,
- * whose worker is rendered with the sandbox off, and `recovery-wipe.spec.ts`
- * on a bundle that is allowed to erase.
+ * whose worker is rendered with the sandbox off, and `recovery.spec.ts`
+ * on the ordinary bundle.
  *
  * What this cannot cover, because no worker can: a FIRST visit straight to
  * `/b/auth/login` on such a host. Nothing is registered yet, so the host's

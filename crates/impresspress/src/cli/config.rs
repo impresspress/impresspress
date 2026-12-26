@@ -1,3 +1,5 @@
+use std::convert::Infallible;
+
 use serde::Deserialize;
 
 /// `impresspress.toml`, as the web and native flows read it.
@@ -293,16 +295,27 @@ pub struct AssetsConfig {
     pub extra_bypass_exact: Vec<String>,
     #[serde(default)]
     pub overlay: Vec<OverlayEntry>,
-    /// Whether `loader.js`'s recovery path wipes OPFS when the SW
-    /// self-destructs. Defaults to **false** — apps that store user data
-    /// in OPFS shouldn't lose it on a transient init failure. Set to
-    /// `true` for throwaway-data deployments like `demo.impresspress.org`
-    /// where a stale-schema loop should self-resolve without manual
-    /// `chrome://settings/siteData` cleanup. See
-    /// `crates/impresspress-bundle/assets/loader.js.tmpl` for the runtime
-    /// behavior this controls.
-    #[serde(default)]
-    pub opfs_wipe_on_recovery: bool,
+    /// A setting there is no more: a start never erases what a browser stores.
+    /// A project that still has it is told so ([`refuse_opfs_wipe_on_recovery`])
+    /// instead of only that the name is unknown.
+    #[serde(
+        default,
+        rename = "opfs_wipe_on_recovery",
+        deserialize_with = "refuse_opfs_wipe_on_recovery"
+    )]
+    _opfs_wipe_on_recovery: Option<Infallible>,
+}
+
+/// Refuses `[assets] opfs_wipe_on_recovery`, whatever its value.
+fn refuse_opfs_wipe_on_recovery<'de, D>(_: D) -> Result<Option<Infallible>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Err(serde::de::Error::custom(
+        "`opfs_wipe_on_recovery` is gone, take this line out: a start never erases what the app \
+         stored in a browser. When the app cannot start, its page says so and offers a reset, \
+         and only the person there erases",
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -363,7 +376,6 @@ impl Config {
             shell_path: self.app.shell_path.clone(),
             extra_bypass_prefix: self.assets.extra_bypass_prefix.clone(),
             extra_bypass_exact: self.assets.extra_bypass_exact.clone(),
-            opfs_wipe_on_recovery: self.assets.opfs_wipe_on_recovery,
             sandbox: self.sandbox.mode,
             offer: self.sandbox.offer,
             export_shell: self.sandbox.export_shell.is_some(),
@@ -462,6 +474,26 @@ boot_redirect = "/b/system/"
         assert_eq!(cfg.assets.extra_bypass_prefix, Vec::<String>::new());
         assert!(cfg.assets.overlay.is_empty());
         assert_eq!(cfg.wasm.out_dir, "pkg");
+    }
+
+    /// A project from before the setting went is told what to do, whatever the
+    /// setting was, and at the line it is on.
+    #[test]
+    fn the_setting_to_erase_on_recovery_is_refused_with_what_happens_now() {
+        for value in ["true", "false", "\"yes\""] {
+            let input = format!(
+                "[app]\nname = \"a\"\ntitle = \"A\"\nboot_redirect = \"/\"\n\n\
+                 [assets]\nopfs_wipe_on_recovery = {value}\n"
+            );
+            let error = parse(&input).unwrap_err().to_string();
+            assert!(error.contains("line 7"), "{error}");
+            assert!(
+                error.contains("`opfs_wipe_on_recovery` is gone, take this line out"),
+                "{error}"
+            );
+            assert!(error.contains("a start never erases"), "{error}");
+            assert!(!error.contains("unknown field"), "{error}");
+        }
     }
 
     #[test]

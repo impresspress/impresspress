@@ -1255,11 +1255,10 @@ jobs:
             sleep 1
           done
 
-      # `recovery-wipe.spec.ts` is here because this is the one served bundle
-      # built with `opfs_wipe_on_recovery = true`: what a recovery may erase
-      # can only be shown where erasing is allowed. It uses this job's server
-      # (a static host with no fallback) and, for its slow-start test, one of
-      # its own on 8094 over the same `pkg/`. `stored-data-stays.spec.ts` is
+      # `recovery.spec.ts` is what a start that fails and a recovery do to the
+      # data stored in the browser: they keep it. It uses this job's server
+      # (a static host with no fallback) and, for a slow start and a browser
+      # that fails at one write, one of its own on 8094 over the same `pkg/`. `stored-data-stays.spec.ts` is
       # what a start finds after a crash of the browser, in a Chromium with a
       # profile of its own, and what it says when its database is gone.
       # `insecure-origin.spec.ts` is
@@ -1276,7 +1275,7 @@ jobs:
       # are local-only too (`E2E_WEBKIT`, `E2E_FIREFOX`).
       - name: Run smoke tests (browser WASM, port 8080)
         working-directory: crates/impresspress-web
-        run: npx playwright test --config=tests/playwright.config.ts tests/e2e/smoke.spec.ts tests/e2e/insecure-origin.spec.ts tests/e2e/boot-preflight.spec.ts tests/e2e/recovery-wipe.spec.ts tests/e2e/stored-data-stays.spec.ts tests/e2e/boot-navigation.spec.ts tests/e2e/page-engines.spec.ts tests/e2e/draft-bar.spec.ts
+        run: npx playwright test --config=tests/playwright.config.ts tests/e2e/smoke.spec.ts tests/e2e/insecure-origin.spec.ts tests/e2e/boot-preflight.spec.ts tests/e2e/recovery.spec.ts tests/e2e/stored-data-stays.spec.ts tests/e2e/boot-navigation.spec.ts tests/e2e/page-engines.spec.ts tests/e2e/draft-bar.spec.ts
 
       - name: Stop server
         if: always()

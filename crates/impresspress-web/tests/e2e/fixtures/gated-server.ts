@@ -14,6 +14,11 @@ import path from 'node:path';
  * The hold is how a spec gets a runtime that is SLOW to start without
  * touching the worker: the worker's first act is to fetch the wasm module,
  * and while that answer is held the boot probe behind it stays unanswered.
+ *
+ * It can also REFUSE some requests for a while: a host that has a bad moment.
+ *
+ * And it can put a script of the test's before a script it serves: how a spec
+ * gets a browser that fails at one thing, with the app's own code unchanged.
  */
 
 const TYPES: Record<string, string> = {
@@ -35,16 +40,31 @@ export interface GatedServer {
   release(): void;
   /** Answer the request held last, and go on holding the others. */
   releaseNewest(): void;
+  /** Answer every path ending in `suffix` with a 503, until `null`. */
+  refuse(suffix: string | null): void;
+  /** How many requests have been refused. */
+  refused(): number;
+  /** Serve the file named `name` with `script` before it, from here on. */
+  before(name: string, script: string): void;
   close(): Promise<void>;
 }
 
 export async function serveGated(dir: string, port: number): Promise<GatedServer> {
   let holding: string | null = null;
+  let refusing: string | null = null;
+  let refusals = 0;
   let waiting: Array<() => void> = [];
+  const first = new Map<string, string>();
 
   const server: Server = createServer((request, response) => {
     const pathname = decodeURIComponent(new URL(request.url ?? '/', 'http://x').pathname);
     const file = path.join(dir, pathname === '/' ? 'index.html' : pathname);
+    if (refusing !== null && pathname.endsWith(refusing)) {
+      refusals += 1;
+      response.writeHead(503, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+      response.end('not now');
+      return;
+    }
     const answer = () => {
       const inside = path.resolve(file).startsWith(path.resolve(dir) + path.sep);
       if (!inside || !existsSync(file) || !statSync(file).isFile()) {
@@ -56,6 +76,7 @@ export async function serveGated(dir: string, port: number): Promise<GatedServer
         'Content-Type': TYPES[path.extname(file)] ?? 'application/octet-stream',
         'Cache-Control': 'no-store',
       });
+      response.write(first.get(path.basename(file)) ?? '');
       createReadStream(file).pipe(response);
     };
     if (holding !== null && pathname.endsWith(holding)) {
@@ -83,6 +104,13 @@ export async function serveGated(dir: string, port: number): Promise<GatedServer
     releaseNewest: () => {
       const answer = waiting.pop();
       if (answer) answer();
+    },
+    refuse: (suffix) => {
+      refusing = suffix;
+    },
+    refused: () => refusals,
+    before: (name, script) => {
+      first.set(name, `${script}\n`);
     },
     close: () =>
       new Promise<void>((resolve) => {

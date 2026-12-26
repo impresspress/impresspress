@@ -209,8 +209,7 @@ mod tests {
 
     // Regression: the loader's recovery path must include a loop-guard that
     // stops the `self-destruct → recover → self-destruct`
-    // cycle that traps production builds (OPFS_WIPE_ON_RECOVERY=false) when
-    // initialize() keeps failing after a wipe — and must surface a manual
+    // cycle when initialize() keeps failing — and must surface a manual
     // reset UI instead. Render the actual template and assert the loop-guard
     // wiring is present.
     #[test]
@@ -225,7 +224,6 @@ mod tests {
         let mut vars = BTreeMap::new();
         vars.insert("APP_NAME".into(), "demo-app".into());
         vars.insert("BOOT_REDIRECT".into(), "\"/\"".into());
-        vars.insert("OPFS_WIPE_ON_RECOVERY".into(), "false".into());
         vars.insert("SHELL_URL".into(), "\"/\"".into());
 
         template::render_to_file(&src, &out, &vars).unwrap();
@@ -240,7 +238,6 @@ mod tests {
             body.contains("label: 'Reset local data and reload'"),
             "missing manual reset button label"
         );
-        assert!(body.contains("const OPFS_WIPE_ON_RECOVERY = false;"));
         assert!(body.contains("const SHELL_URL = \"/\";"));
         assert!(
             body.contains("const BOOT_PROBE_TIMEOUT_MS = 60_000;"),
@@ -262,17 +259,15 @@ mod tests {
             ),
             "the cause is not set as text"
         );
-        // A recovery's OPFS wipe has one gate, and it asks for the one stage
-        // that can mean the stored data is unusable. A module that failed to
-        // load, a request the runtime died on and a probe that ran out of
-        // time do not pass it. (`tests/sw/loader_recovery.test.mjs` drives
-        // every road into it.)
+        // One thing erases, and it runs for a button only: no start does.
+        // (`tests/sw/loader_recovery.test.mjs` drives every road.)
+        assert_eq!(body.matches("await eraseData()").count(), 1);
         assert!(
-            body.contains("return OPFS_WIPE_ON_RECOVERY && failure.stage === STAGE_INITIALIZE;"),
-            "the wipe is not gated on an initialize() failure"
+            body.contains("if (erase) {\n                    const erased = await eraseData();"),
+            "something other than the reset erases"
         );
         // The automatic recovery runs from exactly one place — a cause the
-        // worker reported — and it reads the cause, decides and wipes holding
+        // worker reported — and it reads the cause, decides and restarts holding
         // one lock. A timeout never reaches it.
         assert_eq!(
             body.matches("await recoverIfStopped(").count(),
