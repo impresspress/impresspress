@@ -144,6 +144,15 @@ test("the example breaks none of the site's rules", async ({ page }) => {
     for (const picture of await page.locator('main img').all()) {
       expect(await picture.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
     }
+    // A handler written into a tag, such as `onclick`, is held against the
+    // policy when something first asks for it.
+    await page.evaluate(() => {
+      for (const element of document.querySelectorAll('*')) {
+        for (const { name } of element.attributes) Reflect.get(element, name);
+      }
+    });
+    // The event of a refusal comes in a task of its own.
+    await page.evaluate(() => new Promise((done) => setTimeout(done, 100)));
     expect(refusals, path).toEqual([]);
   }
   // The last of them is the page with the form.

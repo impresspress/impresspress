@@ -1,11 +1,11 @@
-/* The colours of the whole site. Change them here. */
+/* The colours of the whole site. Change them here. The drawings have their own. */
 :root {
-  --text: #3b2a20;
-  --background: #fffdf8;
-  --panel: #fbf0da;
-  --line: #e6d3b1;
-  --accent: #9a3f18;
-  --awning: #f0ad2e;
+  --text: #3b2a20; /* words, and the edges of the form's fields */
+  --background: #fffdf8; /* the page and the fields, and the words on the button */
+  --panel: #fbf0da; /* behind the opening hours and the bottom of the page */
+  --line: #e6d3b1; /* thin lines */
+  --accent: #9a3f18; /* links and the button */
+  --awning: #f0ad2e; /* the stripes at the top and the line under the open page */
 }
 
 * {
@@ -59,7 +59,7 @@ img {
 /* Top of every page: a striped awning and the links to the pages. */
 .site-header {
   padding-top: 14px;
-  background: repeating-linear-gradient(90deg, var(--awning) 0 28px, #ffffff 28px 56px) top / 100% 14px no-repeat;
+  background: repeating-linear-gradient(90deg, var(--awning) 0 28px, var(--background) 28px 56px) top / 100% 14px no-repeat;
   border-bottom: 1px solid var(--line);
 }
 
@@ -140,14 +140,15 @@ impresspress-contact-form {
 }
 
 impresspress-contact-form::part(field) {
-  border-color: #8a7460;
-  background: #ffffff;
+  border-color: var(--text);
+  background: var(--background);
+  color: var(--text);
 }
 
 impresspress-contact-form::part(button) {
   border-color: var(--accent);
   background: var(--accent);
-  color: #ffffff;
+  color: var(--background);
   font-weight: 600;
 }
 

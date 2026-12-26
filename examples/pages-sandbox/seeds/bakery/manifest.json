@@ -34,8 +34,8 @@
     },
     {
       "path": "styles.css",
-      "sha256": "a89e92b2a7b8efc5dc487df73c9511dae090faf2c625fd8e6e6284afca694dd8",
-      "size": 2905
+      "sha256": "4bbcd14a22d131e5c5dcfb115600b0d07b4c9cc571b5164ecdce943a896a6dd6",
+      "size": 3261
     }
   ],
   "blocks": [],
@@ -45,13 +45,13 @@
     "suggested_prompt": "This is an example site for a bakery. Make it mine: ask me for the name of my business, what I offer and my opening hours. Then change the words, the colours and the opening hours. Keep the contact form.",
     "guide": {
       "path": "guide.md",
-      "sha256": "c42495671962457067de0d335c773a54702c074972eb0347f987a72a1ddebcc5",
-      "size": 1345
+      "sha256": "b0d334ace4d90b00aeb8654e28c8ae98a45053e1c95cc3886371cedcada7f88d",
+      "size": 1519
     },
     "llms": {
       "path": "llms.txt",
-      "sha256": "766671ec1ec1b5d72167112e639bf349ab204f8bac7bf1e396eb6866ba011cc9",
-      "size": 3828
+      "sha256": "187f19eb0a5b16fa33e607d6112d7c2b4575f866203aedaa73b0f11ca668d969",
+      "size": 4002
     }
   }
 }

@@ -115,6 +115,27 @@ fn the_pages_point_to_files_of_the_example_by_relative_addresses() {
     }
 }
 
+/// The guide and the file itself say that a change at the top of the styles
+/// changes every colour. One further down would stay behind.
+#[test]
+fn every_colour_of_the_pages_is_at_the_top_of_the_styles() {
+    let styles = fs::read_to_string(seed_dir().join("site/styles.css")).expect("the styles");
+    let (top, rest) = styles.split_once("\n}\n").expect("a first rule");
+    assert!(top.contains(":root {") && top.contains("--background: #"));
+    for colour in ["#", "rgb", "hsl", "white", "black"] {
+        for line in rest.lines().filter(|line| line.contains(colour)) {
+            // `nowrap` is said as `white-space`, which is no colour.
+            assert!(line.contains("white-space"), "{line}");
+        }
+    }
+    for (path, html) in pages() {
+        assert!(
+            !html.contains("<style") && !html.contains("style=\""),
+            "{path}"
+        );
+    }
+}
+
 /// The limits stand in the guide in words.
 #[test]
 fn the_guide_names_the_limits() {
