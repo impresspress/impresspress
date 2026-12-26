@@ -295,7 +295,8 @@ const ROUTES: &[EndpointRoute<Route>] = &[
     .summary("Upload file")
     .description(
         "Stores the request body, or the file part of a multipart body, under `?key=`. A key \
-         that ends in `/` or has an empty folder name is refused with a 400.",
+         that ends in `/` or has an empty folder name is refused with a 400, and a file the \
+         storage has no room for with a 507.",
     )
     .path_params(list_objects_path_schema)
     .output(response_schema_of::<contracts::ObjectUploadedResponse>)

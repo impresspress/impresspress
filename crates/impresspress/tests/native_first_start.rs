@@ -475,6 +475,68 @@ async fn the_database_belongs_to_the_server_alone() {
     );
 }
 
+/// Whoever copies the database of a stopped server copies one file, if no other
+/// program has it open: SQLite's other two are gone, and what they held is in
+/// it.
+///
+/// That needs every connection closed before the program ends, so it fails for
+/// whatever keeps the database's service, or another connection to the file,
+/// past the end of the runtime.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stopped_server_leaves_its_database_in_one_file() {
+    use impresspress_core::blocks::auth::{
+        config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
+        repo::users,
+    };
+
+    const EMAIL: &str = "admin@example.com";
+    let project = Project::new();
+    let mut server = project
+        .started(&[
+            (BOOTSTRAP_ADMIN_EMAIL_KEY, OsStr::new(EMAIL)),
+            (
+                BOOTSTRAP_ADMIN_PASSWORD_KEY,
+                OsStr::new("correct-horse-battery"),
+            ),
+        ])
+        .await;
+    let log = project.path("data/impresspress.db-wal");
+    assert!(
+        log.is_file(),
+        "a running server has a log beside its database"
+    );
+
+    let pid = server.id().expect("a running server").to_string();
+    let sent = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send the signal");
+    assert!(sent.success(), "{sent}");
+    let ended = tokio::time::timeout(SERVER_PATIENCE, server.wait())
+        .await
+        .expect("the server did not stop")
+        .expect("wait for the server");
+    assert!(ended.success(), "{ended}");
+
+    let mut left: Vec<_> = std::fs::read_dir(project.path("data"))
+        .expect("list the data folder")
+        .map(|entry| entry.expect("an entry").file_name())
+        .filter(|name| name.to_string_lossy().starts_with("impresspress.db"))
+        .collect();
+    left.sort();
+    assert_eq!(left, ["impresspress.db", "impresspress.db.migrate.lock"]);
+
+    let copy = project.around.path().join("copy.db");
+    std::fs::copy(project.path("data/impresspress.db"), &copy).expect("copy the file");
+    let copy = copy.to_str().expect("a path that is text");
+    let copy = impresspress_native::make_sqlite_database_service(copy).expect("open the copy");
+    let user = users::TABLE;
+    let found = copy.list(user, &Default::default()).await.expect("read it");
+    let emails: Vec<_> = found.records.iter().map(|it| &it.data["email"]).collect();
+    assert_eq!(emails, [EMAIL]);
+}
+
 #[tokio::test]
 async fn an_absolute_database_path_is_used_as_it_is() {
     let project = Project::new();

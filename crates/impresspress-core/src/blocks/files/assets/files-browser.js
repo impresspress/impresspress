@@ -29,12 +29,13 @@
   // Upload `files` (a FileList or array of File) to `bucket`/`prefix`.
   // Shared by drag-drop and every "Upload" button. The listing is then
   // re-fetched in place rather than the page reloaded, so the outcome stays
-  // on screen: the toast, and the bar's live region, say how many went up
-  // and name the ones that did not.
+  // on screen: the toast, and the bar's live region, say how many went up,
+  // name the ones that did not, and say so if the storage is full.
   async function uploadFiles(files, bucket, prefix) {
     const list = Array.from(files || []);
     if (list.length === 0) return;
     const failed = [];
+    let full = '';
     for (const f of list) {
       const key = (prefix || '') + f.name;
       const fd = new FormData();
@@ -47,6 +48,7 @@
       try {
         const resp = await fetch(url, { method: 'POST', body: fd });
         if (!resp.ok) failed.push(f.name);
+        if (resp.status === 507) full = '. The storage is full.';
       } catch (err) {
         failed.push(f.name);
       }
@@ -54,7 +56,7 @@
     const done = list.length - failed.length;
     let message = plural(done, 'file') + ' uploaded';
     if (failed.length > 0) {
-      message += ', ' + failed.length + " couldn't be uploaded: " + failed.join(', ');
+      message += ', ' + failed.length + " couldn't be uploaded: " + failed.join(', ') + full;
     }
     await refreshListing([]);
     announce(message, failed.length > 0 ? 'error' : 'success');

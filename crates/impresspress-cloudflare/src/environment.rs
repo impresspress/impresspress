@@ -28,8 +28,8 @@
 //!
 //! # Security
 //!
-//! This struct holds raw secret material (`jwt_secret`, `deploy_token`). It
-//! deliberately derives neither `Debug` nor `Deserialize`; the one thing that
+//! This struct holds raw secret material (`jwt_secret`, `deploy_token`,
+//! `first_admin`). It deliberately derives neither `Debug` nor `Deserialize`; the one thing that
 //! serialises it is [`identity`], which hashes the bytes and drops them. Do not
 //! log a `CfEnvironment`, and do not put one in a `ReadyRuntime` — the hash is
 //! what is safe to keep.
@@ -85,12 +85,13 @@ pub(crate) use impresspress_core::config_vars::{
 
 /// Every `worker::Env` var and secret this crate reads, as one value.
 ///
-/// One field per key, `None` when the binding is absent. The field order is
-/// load-bearing in exactly one place — [`identity`](Self::identity) hashes the
-/// serialised struct, so reordering or renaming fields changes the hash and
-/// costs every isolate one rebuild. That is the correct trade for the property
-/// it buys: a new key cannot be added to the Worker's surface without also
-/// entering the identity.
+/// One field per key, `None` when the binding is absent; the keys of core's
+/// `FIRST_ADMIN_KEYS` share one, which has those that are bound. The field
+/// order is load-bearing in exactly one place — [`identity`](Self::identity)
+/// hashes the serialised struct, so reordering or renaming fields changes the
+/// hash and costs every isolate one rebuild. That is the correct trade for the
+/// property it buys: a new key cannot be added to the Worker's surface without
+/// also entering the identity.
 ///
 /// See the module docs for why this must not be logged.
 #[derive(Clone, serde::Serialize)]
@@ -108,6 +109,10 @@ pub(crate) struct CfEnvironment {
     cors_allowed_origins: Option<String>,
     csp_directives: Option<String>,
     request_log: Option<String>,
+
+    // ── the first administrator: handed on as request config ────────────────
+    /// See [`Self::hand_on_first_admin`]. An empty value is no value.
+    first_admin: std::collections::BTreeMap<&'static str, String>,
 
     // ── operational knobs read by a service constructor or a request guard ───
     cf_log_level: Option<String>,
@@ -183,6 +188,12 @@ impl CfEnvironment {
             ),
             csp_directives: var(env, impresspress_core::config_vars::CSP_DIRECTIVES_KEY),
             request_log: var(env, impresspress_core::config_vars::REQUEST_LOG_CONFIG_KEY),
+
+            first_admin: impresspress_core::config_vars::FIRST_ADMIN_KEYS
+                .into_iter()
+                .filter_map(|key| Some((key, secret(env, key)?)))
+                .filter(|(_, value)| !value.is_empty())
+                .collect(),
 
             cf_log_level: var(env, CF_LOG_LEVEL_KEY),
             asset_base_url: var(env, impresspress_core::ui::assets::ASSET_BASE_URL_VAR),
@@ -274,6 +285,26 @@ impl CfEnvironment {
             return None;
         };
         field.as_deref()
+    }
+
+    /// `request_config` with this Worker's secrets for the first administrator
+    /// in it, for `auth::bootstrap`. A value the site's own code gave stays.
+    ///
+    /// Both entry points call this, so that a cron and a fetch find the same
+    /// runtime ([`Self::identity`]). As request config the values reach no
+    /// snapshot, plan or row, and the address stays a setting: a stored one goes
+    /// before it (`impresspress_core::blocks::config`). They are not in
+    /// [`PROTECTED_ENV_KEYS`], whose values nobody can change in the settings.
+    pub(crate) fn hand_on_first_admin(
+        &self,
+        mut request_config: HashMap<String, String>,
+    ) -> HashMap<String, String> {
+        for (key, value) in &self.first_admin {
+            request_config
+                .entry((*key).to_string())
+                .or_insert_with(|| value.clone());
+        }
+        request_config
     }
 
     /// Every config key this environment owns that is actually bound, at the
@@ -629,6 +660,7 @@ pub(crate) mod test_support {
             cors_allowed_origins: None,
             csp_directives: None,
             request_log: None,
+            first_admin: Default::default(),
             cf_log_level: None,
             asset_base_url: None,
             allow_workers_dev: None,
@@ -676,6 +708,9 @@ pub(crate) mod test_support {
                 e.csp_directives = Some("v".to_string())
             }),
             ("request_log", |e| e.request_log = Some("v".to_string())),
+            ("first_admin", |e| {
+                e.first_admin = [("key", "v".to_string())].into()
+            }),
             ("cf_log_level", |e| e.cf_log_level = Some("v".to_string())),
             ("asset_base_url", |e| {
                 e.asset_base_url = Some("v".to_string())
@@ -732,6 +767,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use impresspress_core::config_vars::FIRST_ADMIN_KEYS;
     use impresspress_password::pepper::{
         PASSWORD_PEPPER_KEY_VAR, PASSWORD_PEPPER_PREVIOUS_KEYS_VAR, PASSWORD_PEPPER_REQUIRED_VAR,
     };
@@ -825,6 +861,9 @@ mod tests {
                 impresspress_core::config_vars::REQUEST_LOG_CONFIG_KEY,
                 "errors",
             ),
+            (FIRST_ADMIN_KEYS[0], "root@example.test"),
+            (FIRST_ADMIN_KEYS[1], "the password"),
+            (FIRST_ADMIN_KEYS[2], "the token"),
             (CF_LOG_LEVEL_KEY, "debug"),
             (
                 impresspress_core::ui::assets::ASSET_BASE_URL_VAR,
@@ -899,6 +938,7 @@ mod tests {
             captured.jwt_secret().expect("a usable secret").expose(),
             TEST_JWT_SECRET
         );
+        assert_eq!(captured.first_admin.len(), FIRST_ADMIN_KEYS.len());
         assert_eq!(captured.cf_log_level(), Some("debug"));
         assert_eq!(
             captured.asset_base_url().as_deref(),
@@ -918,6 +958,41 @@ mod tests {
             .prepared_runtime_identity()
             .expect("a fully bound prepared-runtime contract parses");
         assert_eq!(prepared.application_id, "app");
+    }
+
+    /// The Worker hands its secrets for the first administrator on by itself.
+    /// What the site's own code gave stays, and an empty secret is none.
+    #[wasm_bindgen_test]
+    fn the_secrets_for_the_first_administrator_are_handed_on() {
+        let [email, password, token] = FIRST_ADMIN_KEYS;
+        let env = RecordingEnv::new(&[
+            (email, "root@example.test"),
+            (password, "the password"),
+            (token, ""),
+        ]);
+        let captured = CfEnvironment::capture(&env.env);
+        let given = |values: &[(&str, &str)]| -> HashMap<String, String> {
+            let pairs = values.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            pairs.collect()
+        };
+        assert_eq!(
+            captured.hand_on_first_admin(given(&[("OWN", "1")])),
+            given(&[
+                ("OWN", "1"),
+                (email, "root@example.test"),
+                (password, "the password")
+            ])
+        );
+        assert_eq!(
+            captured.hand_on_first_admin(given(&[(email, "own@example.test")]))[email],
+            "own@example.test"
+        );
+        // Not the environment's own keys: those cannot be changed in the settings.
+        for key in FIRST_ADMIN_KEYS {
+            assert!(!impresspress_core::builder::environment_owns_config_key(
+                key
+            ));
+        }
     }
 
     /// The `d1_cost` rows threshold: unset is the default 1000, a whole

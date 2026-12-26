@@ -19,13 +19,60 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Cloudflare: the secrets for the first administrator work on every site
+
+**What changes.** A Worker now uses these three of its secrets by itself while
+the site has no administrator. Until now it did so only if the site's own code
+handed them on.
+
+- `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL` and
+  `..._BOOTSTRAP_ADMIN_PASSWORD`: the next deploy creates the administrator with
+  that address and password. An address in the settings, and a password that an
+  earlier version stored, go before these secrets.
+- `..._BOOTSTRAP_ADMIN_TOKEN`: whoever enters it at `/b/auth/bootstrap` within
+  24 hours becomes the administrator.
+
+A site that has an administrator does not change. The address can still be
+changed in the settings.
+
+**Who has to act.** Whoever has one of the three set on a Worker whose site has
+no administrator:
+- Do you want the administrator that they give? Then deploy.
+- If not, delete them before you deploy this version, with
+  `wrangler secret delete <name> --name <your Worker's name>` and the environment
+  variable `CLOUDFLARE_ACCOUNT_ID` set to the project's account.
+- Is only the address set, or does it belong to an account? Then there is still
+  nobody. The deploy goes on and says at its end why, and what to set.
+
+**What you may do.** Delete the password or the token once the administrator can
+sign in. While one is set, each new instance of the Worker asks the database
+whether there is an administrator. A site whose own code hands these secrets on
+can take that code out.
+
+### A site starts without its first administrator
+
+**What changes.** With only the address set
+(`WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL`), or with a
+`..._BOOTSTRAP_ADMIN_TOKEN` that is too short, a site without any account did
+not start, and a Cloudflare deploy stopped. Now it starts, without an
+administrator, and logs an error that says what to set. After that, the next
+start or deploy sets the administrator up. This holds for a native server, on
+Cloudflare and in the browser.
+
+`impresspress deploy --target cloudflare` says at its end when the site has no
+administrator, with the commands to run.
+
+**Who has to act.** Whoever relied on the failed start to notice this: look for
+"the site has no administrator" in the log.
+
 ### A start never erases what the app stored in a browser
 
 **What changes.** A start of the app never erases what is stored; only the
 person does. When the app cannot start in a browser, it restarts once where that
 can help. If it still cannot, its page says why and offers two things: "Try
 again", which keeps everything, and "Reset local data and reload", which starts
-anew. This is the same in every build.
+anew. This is the same in every build. A tab that waits for a reset in another
+tab says so, and "Keep waiting" leads into the app once that reset is done.
 
 The setting `opfs_wipe_on_recovery` under `[assets]` in `impresspress.toml` is
 gone, whatever its value.
@@ -87,6 +134,20 @@ As in a Cloudflare deploy, links among the pages are passed over. Hidden files
 For an app with its own binary, `impresspress serve` becomes that binary once
 it is built (not on Windows): a SIGTERM stops the server, and its exit code is
 the one you get.
+
+### Browser: what a broken-off write left is tidied up
+
+**What changes.** While a Chromium browser writes a file, it keeps the new
+content in a second file beside it, whose name ends in `.crswap`. That file stays
+when the browser ends during the write. After each start of the app's worker,
+such files beside the app's database and among its stored files are now removed.
+One that is in use stays, and so does everything else.
+
+An upload that was stored, but could not be entered in the app's list of files,
+no longer holds its name for an hour in the browser: it can be uploaded again at
+once.
+
+**Who has to act.** Nobody.
 
 ### Tickets: the report form's page may load its challenge
 
@@ -192,6 +253,75 @@ nor on the database.
 
 A `metadata` that is already stored and was only `true` or `false` comes back as
 `1` or `0`, except on PostgreSQL, and one that is deeper than 64 as a text.
+
+### Native: a stopped server leaves its SQLite database in one file
+
+**What changes.** When a server is stopped with Ctrl+C or SIGTERM and no other
+program has the database open, everything is in `data/impresspress.db`, and the
+files `impresspress.db-wal` and `impresspress.db-shm` beside it are gone. While
+the server runs, and after it was ended by force, all three belong together, as
+before.
+
+SQLite puts everything in the one file when the last program closes it. While a
+backup tool, a `sqlite3` shell or a second server has the database open,
+`impresspress.db-wal` stays and holds the newest rows.
+
+A stop gives a write to the database that is still running 5 seconds. One that
+takes longer is rolled back, and the writes that wait behind it are dropped. The
+vector store has 5 seconds of its own. So a stop takes at most 10 seconds longer
+than `IMPRESSPRESS_SHUTDOWN_GRACE_SECS`, 20 in all by default. A stop with
+nothing left to do takes no longer than before.
+
+**Who copies the file of a stopped server.** Look whether `impresspress.db-wal`
+is still there. If it is, close the other program first, or copy all the files
+together.
+
+**Who has to act.** Whoever stops the server through something that ends it by
+force after a time. That time has to be more than 20 seconds, or than your own
+`IMPRESSPRESS_SHUTDOWN_GRACE_SECS` and 10. Docker's is 10 by default: use
+`docker stop -t 30`, or `stop_grace_period: 30s` in a Compose file. systemd's
+is 90, which is enough.
+
+A server that was ended by force keeps every write it had finished: the next
+start reads all three files.
+
+### Storage: a folder's address, and a full disk
+
+**What changes.** On a server and in the browser, `/guide` shows
+`guide/index.html`. Otherwise it is answered like any address that does not exist:
+with the site's home page, or 404 if there is none.
+
+A block that calls storage gets a fixed sentence when storage fails: "the storage is
+full" when the disk is full or a quota is used up, with the detail code
+`storage.full`, and "internal storage error" for anything else. The detail is in
+the log. Whoever uploads a file to a full storage reads "The storage is full", with
+the status 507.
+
+On a server, a link in the storage folder that leads to a file is listed with the
+size of that file, and one that leads to a folder is not listed. Deleting a link
+removes the link, and never what it leads to.
+
+**Who has to act.** Whoever has written a storage service of their own. Return
+`StorageError::Full` where there is no more room. The text of
+`StorageError::Internal` goes to the log only.
+
+### HTTPS: `Strict-Transport-Security` is for the site's own host
+
+**What changes.** The header is `max-age=31536000`. It was
+`max-age=31536000; includeSubDomains; preload`, which also spoke for every
+subdomain of the site's domain. A browser that has seen the old one forgets the
+subdomains at its next visit over https.
+
+**Who has to act.** Whoever has the domain on the browsers' preload list, or wants
+https for its subdomains too.
+
+**What to do.** Send the longer value from the web server in front of
+Impresspress. It has to replace the header, not add a second one: a browser reads
+only the first. A site on Cloudflare Workers has no web server in front: use the
+zone's own HSTS setting there (SSL/TLS, Edge Certificates), with "Apply HSTS
+policy to subdomains" and "Preload". Look at an answer of the site afterwards.
+If the header is in it twice, use a response header transform rule that sets it
+instead.
 
 ### Browser: a site survives a crash of the browser
 
@@ -3906,7 +4036,12 @@ listener; each is unset by default, which keeps the listener's own default.
 - `IMPRESSPRESS_MAX_CONNECTIONS` — connections open at once; further clients
   wait in the accept backlog.
 - `IMPRESSPRESS_SHUTDOWN_GRACE_SECS` — how long a stopping server lets open
-  requests finish. Shutdown may now wait up to this long.
+  requests finish, 10 by default. Shutdown may now wait up to this long, and
+  after it up to 10 seconds more for SQLite: 5 for the database, 5 for the
+  vector store. A write that takes longer is rolled back, and those that wait
+  behind it are dropped. Whatever stops the server by force after a time of its own has
+  to allow more than the sum, 20 seconds by default. Docker allows 10
+  (`docker stop -t`, `stop_grace_period` in a Compose file), systemd 90.
 
 A value the listener cannot use stops the server at boot, with a message naming
 the setting.

@@ -5,7 +5,8 @@ real `worker::Env` path: the fixture Worker (`fixture/`) is built and packaged
 by the CLI's own deploy code (`crates/impresspress/examples/miniflare_deploy.rs`),
 then served by Miniflare over a real local D1 that a control Worker can put into
 an outage. `harness.mjs` says how; each scenario's header says what it covers.
-Two of them need no outage: `network-limits` uses the same deployment to check
+Three of them need no outage: `first-admin` uses the deployment's secrets for the
+first administrator, `network-limits` uses the same deployment to check
 the limits on what the Worker fetches, and `d1-conformance` runs wafer-run's
 shared database suite through the D1 adapter, on the same local D1.
 
@@ -22,10 +23,15 @@ What is real and what is not:
   trade as `DB`.
 - `STORAGE` (R2) is Miniflare's native local R2, seeded with what the deploy's
   own upload code wrote.
+- The harness's port is answered by a small Worker (`workers/door.mjs`) that
+  passes on only the harness's own requests and the CLI's smoke. Other programs
+  on a machine may call every port that opens, and a scenario counts checks and
+  builds.
 - The Worker's console (workerd's stdout and stderr) is captured line by line.
   Scenarios find a refused request's cause under the reference its body names
   (`correlation_id=<ref>`), and the retry window a runtime armed.
-- The password-hasher Worker is not run, because no scenario hashes a password.
+- The password-hasher Worker is not run. A scenario that comes to a password
+  expects the operation to fail where it is hashed.
 
 CI runs it as the `miniflare-outage` job in `.github/workflows/ci-shared.yml`.
 
@@ -88,7 +94,7 @@ fetches: Miniflare hands it each request the Worker sends out and passes its
 `run` gets a fresh `Deployment` (`harness.mjs`): `deploy()`, `start()`/`restart()`
 for cold isolates, `setMode()` for the outage, `hold()`/`release()` to keep D1
 calls in flight, `fetchCounted()` for a request with its D1 and KV calls,
-`logLine()` for the Worker's console, and `smoke()` for the CLI's
+`cron()` for a cron event, `rows()` to look into D1, `logLine()` for the Worker's console, and `smoke()` for the CLI's
 pre-promotion smoke. It fails by throwing.
 
 Count runtime builds from the `d1_cost` lines (`buildsSince()` in

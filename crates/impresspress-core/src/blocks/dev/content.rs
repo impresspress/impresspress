@@ -22,7 +22,7 @@ use std::sync::Arc;
 use futures::{Stream, StreamExt};
 use wafer_core::{
     clients::storage,
-    interfaces::storage::service::{StorageError, StorageService},
+    interfaces::storage::{handler::storage_error_to_wafer, service::StorageService},
 };
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
@@ -53,13 +53,10 @@ pub async fn read_direct(
     sha256: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, WaferError> {
-    let (body, info) = storage.get_streaming(folder, key).await.map_err(|e| {
-        let code = match e {
-            StorageError::NotFound => ErrorCode::NotFound,
-            _ => ErrorCode::Internal,
-        };
-        WaferError::new(code, e.to_string())
-    })?;
+    let (body, info) = storage
+        .get_streaming(folder, key)
+        .await
+        .map_err(storage_error_to_wafer)?;
     check(info.size, body.body_stream_or_error(), sha256, max_bytes).await
 }
 
@@ -136,7 +133,10 @@ pub fn lost(what: &str, error: &WaferError) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{blocks::dev::test_support::FakeControl, test_support::TestContext};
+    use crate::{
+        blocks::dev::test_support::FakeControl,
+        test_support::{InMemoryStorageService, TestContext},
+    };
 
     const CONTENT: &[u8] = b"hello";
 
@@ -198,6 +198,22 @@ mod tests {
             assert!(!is_lost(&error));
             assert_eq!(lost("site/a.css", &error), None);
         }
+    }
+
+    /// A read past the storage block answers as one through it does: what the
+    /// store says about its failure is for the log.
+    #[tokio::test]
+    async fn a_direct_read_that_fails_says_a_fixed_sentence() {
+        let store = Arc::new(InMemoryStorageService::new());
+        store.fail_next_read("read /srv/data/k: denied");
+        let storage: Arc<dyn StorageService> = store;
+        let error = read_direct(&storage, "files", "k", "", 0)
+            .await
+            .expect_err("a failed read");
+        assert_eq!(
+            error,
+            WaferError::new(ErrorCode::Internal, "internal storage error")
+        );
     }
 
     /// The size is asked first, so an object of any length costs no more than

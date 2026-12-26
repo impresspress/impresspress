@@ -7,6 +7,7 @@ use wafer_block::OutputStream;
 use wafer_core::interfaces::network::service::{
     NetworkError, NetworkService, Request, Response, ResponseHead,
 };
+use wafer_run::{ErrorCode, WaferError};
 
 use crate::{
     bridge,
@@ -238,8 +239,9 @@ impl NetworkService for BrowserNetworkService {
         let body_stream = match started.stream_id {
             Some(stream_id) => {
                 let what = format!("reading response body from {}", req.url);
+                let failed = |text| WaferError::new(ErrorCode::Internal, text);
                 OutputStream::from_producer(move |sink, cancel| async move {
-                    drain_reader_into(stream_id, Some(cap), &what, sink, cancel).await;
+                    drain_reader_into(stream_id, Some(cap), &what, failed, sink, cancel).await;
                 })
             }
             None => OutputStream::respond(Vec::new()),

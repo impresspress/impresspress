@@ -832,7 +832,11 @@ async fn a_start_that_was_cut_short_is_made_up_for() {
     let error = lost_list::on_boot(&ctx, &ctx.dev_shared(), &no_seed())
         .await
         .expect_err("the list cannot be saved");
-    assert!(error.message.contains("no room"), "{}", error.message);
+    assert!(
+        error.message.contains("the storage is full"),
+        "{}",
+        error.message
+    );
 
     assert_eq!(start(&ctx, &no_seed()).await, Found::Relisted(relisted(3)));
     assert_eq!(sandbox(&ctx).await, before);

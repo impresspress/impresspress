@@ -5,8 +5,8 @@
 //
 // It is as strict as Chromium: no read of a file whose write is just being
 // committed, or that was written or removed since it was opened, no removal of a
-// file or a folder that is being written to, no write into a folder that is
-// gone. While `x` is written, `x.crswap` stands beside it, or `x.1.crswap` when
+// file or a folder that is being written to, or of its swap file, or of a folder
+// one of whose entries is just being removed, no write into a folder that is gone. While `x` is written, `x.crswap` stands beside it, or `x.1.crswap` when
 // that name is taken, and it stays when the browser ends in the middle of the
 // write. And it fails where OPFS fails: `close()` is what commits a write, so it
 // is where a quota error surfaces.
@@ -24,6 +24,8 @@ export let goneOnRead = new Set();
 
 /** The error `getFile()` of a name rejects with, once. */
 export let failNextRead = new Map();
+/** The error `getFileHandle()` of a name rejects with, once. */
+export let failNextOpen = new Map();
 /** Set to a function: the names it answers `true` for cannot be made, as on a full disk. */
 export const full = { refuses: null };
 
@@ -111,6 +113,8 @@ const locked = (name) => failure('NoModificationAllowedError', `being written to
 function makeDir(dirName) {
     const entries = new Map();
     let gone = false;
+    // How many of its entries are just being removed.
+    let removals = 0;
     const own = (name, kind) => {
         if (gone) throw notFound(name);
         const entry = entries.get(name);
@@ -129,6 +133,9 @@ function makeDir(dirName) {
         },
         async getFileHandle(name, { create = false } = {}) {
             if (create) await pass('open', name);
+            const error = failNextOpen.get(name);
+            failNextOpen.delete(name);
+            if (error) throw failure(error, `could not be opened: ${name}`);
             if (!own(name, 'file')) {
                 if (!create) throw notFound(name);
                 if (full.refuses?.(name)) throw failure('QuotaExceededError', `no room for ${name}`);
@@ -138,7 +145,12 @@ function makeDir(dirName) {
             return entries.get(name).handle;
         },
         async removeEntry(name, { recursive = false } = {}) {
-            await pass('remove', name);
+            removals += 1;
+            try {
+                await pass('remove', name);
+            } finally {
+                removals -= 1;
+            }
             const entry = entries.get(name);
             if (gone || !entry) throw notFound(name);
             if (entry.written()) throw locked(name);
@@ -156,7 +168,7 @@ function makeDir(dirName) {
     return {
         handle,
         size: () => entries.size,
-        written: () => [...entries.values()].some((entry) => entry.written()),
+        written: () => removals > 0 || [...entries.values()].some((entry) => entry.written()),
         remove: () => {
             gone = true;
             for (const [name, entry] of entries) {
@@ -172,7 +184,8 @@ function makeDir(dirName) {
     };
 }
 
-function makeFile(name, beside) {
+/** @param {() => boolean} [ofWrite] - for a swap file: whether its write goes on */
+function makeFile(name, beside, ofWrite = () => false) {
     let bytes = new Uint8Array(0);
     let writers = 0;
     let committing = false;
@@ -202,11 +215,11 @@ function makeFile(name, beside) {
             writers += 1;
             let swap = `${name}.crswap`;
             for (let n = 1; beside.has(swap); n++) swap = `${name}.${n}.crswap`;
-            const swapFile = makeFile(swap, beside);
-            beside.set(swap, swapFile);
-            note(beside, swap, swapFile, making(swap));
             const parts = [];
             let closed = false;
+            const swapFile = makeFile(swap, beside, () => !closed);
+            beside.set(swap, swapFile);
+            note(beside, swap, swapFile, making(swap));
             const letGo = () => {
                 closed = true;
                 writers -= 1;
@@ -250,7 +263,7 @@ function makeFile(name, beside) {
     };
     const entry = {
         handle,
-        written: () => writers > 0,
+        written: () => writers > 0 || ofWrite(),
         remove: () => { gone = true; },
         version: () => version,
         restore: (named) => !gone && named === version,
@@ -258,11 +271,28 @@ function makeFile(name, beside) {
     return entry;
 }
 
+/** Web Locks, whichever worker asks: in the order asked, those that share side by side. */
+function makeLocks() {
+    const asked = new Map();
+    return {
+        request(name, ...rest) {
+            const work = rest.pop();
+            const { mode } = rest[0] ?? {};
+            const before = asked.get(name) ?? { alone: Promise.resolve(), all: Promise.resolve() };
+            const turn = (mode === 'shared' ? before.alone : before.all).then(work);
+            const over = Promise.allSettled([before.all, turn]);
+            asked.set(name, { alone: mode === 'shared' ? before.alone : over, all: over });
+            return turn;
+        },
+    };
+}
+
 /** A fresh, empty OPFS behind `navigator.storage`, with nothing failing or held. */
 export function installMemoryOpfs() {
     failCloseOn = new Set();
     goneOnRead = new Set();
     failNextRead = new Map();
+    failNextOpen = new Map();
     full.refuses = null;
     log = [];
     logSize = 0;
@@ -275,6 +305,6 @@ export function installMemoryOpfs() {
     // rather than assigned.
     Object.defineProperty(globalThis, 'navigator', {
         configurable: true,
-        value: { storage: { getDirectory: async () => root } },
+        value: { storage: { getDirectory: async () => root }, locks: makeLocks() },
     });
 }

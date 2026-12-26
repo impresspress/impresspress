@@ -15,7 +15,8 @@
 // What Miniflare does not get, on purpose:
 // - the password-hasher Worker. Its Durable Object binding is left out; a
 //   missing binding fails only password operations
-//   (`impresspress-cloudflare/src/crypto_service.rs`), and no scenario hashes.
+//   (`impresspress-cloudflare/src/crypto_service.rs`), and a scenario that
+//   comes to one expects that.
 //
 // `DB` is Miniflare's real local D1 behind a wrapped binding
 // (`workers/d1-outage.mjs`) that asks a control Worker
@@ -25,6 +26,7 @@
 // to the same control Worker.
 
 import { execFile, execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,6 +41,8 @@ export const FIXTURE = join(HERE, "fixture");
 
 /** The deploy token and JWT secret every harness deployment binds. */
 const DEPLOY_TOKEN = "miniflare-outage-deploy-token";
+/** What this run's own requests carry, for `workers/door.mjs`. */
+const MARK = randomUUID();
 const JWT_SECRET = "miniflare-outage-jwt-secret-0123456789abcdef0123456789abcdef";
 
 /** The Worker version ids the candidate and the final version carry. */
@@ -300,6 +304,15 @@ export class Deployment {
       host: "127.0.0.1",
       port: 0,
       workers: [
+        // The first Worker is the one behind the port.
+        {
+          name: "door",
+          modules: true,
+          scriptPath: join(HERE, "workers/door.mjs"),
+          compatibilityDate: worker.compatibilityDate,
+          bindings: { MARK, DEPLOY_TOKEN },
+          serviceBindings: { FIXTURE: worker.name },
+        },
         worker,
         {
           name: "d1-outage",
@@ -350,7 +363,7 @@ export class Deployment {
 
   /** Load what the deploy driver uploaded into Miniflare's R2. */
   async seedR2(binding) {
-    const r2 = await this.mf.getR2Bucket(binding);
+    const r2 = await this.mf.getR2Bucket(binding, "fixture");
     const contentTypes = JSON.parse(
       readFileSync(join(this.candidate.r2, "content-types.json"), "utf8"),
     );
@@ -446,13 +459,30 @@ export class Deployment {
 
   /** GET (or `init`) `path` on the fixture Worker. */
   async fetch(path, init = {}) {
+    const headers = new Headers(init.headers);
+    headers.set("x-harness", MARK);
     const sentAt = Date.now();
     const response = await this.mf.dispatchFetch(`http://localhost${path}`, {
       redirect: "manual",
       ...init,
+      headers,
     });
     const body = await response.text();
     return new Answer(response.status, response.headers, body, sentAt, Date.now());
+  }
+
+  /** `GET /` as another program on this machine sends it; resolves to the status. */
+  async fetchAsAStranger() {
+    const response = await fetch(this.url);
+    await response.arrayBuffer();
+    return response.status;
+  }
+
+  /** Send the fixture Worker a cron event; resolves when it has been handled. */
+  async cron() {
+    const fixture = await this.mf.getWorker("fixture");
+    const { outcome } = await fixture.scheduled({ cron: "17 3 * * *", scheduledTime: new Date() });
+    if (outcome !== "ok") throw new Error(`the cron ended as ${outcome}\n${this.tail()}`);
   }
 
   /** `fetch(path)`, and the D1 and KV calls it made. */
@@ -463,6 +493,12 @@ export class Deployment {
     answer.d1Calls = (await this.calls()).slice(before);
     answer.kvCalls = (await this.kvCalls()).slice(kvBefore);
     return answer;
+  }
+
+  /** The rows `sql` finds in the local D1, past the outage toggle and the ledger. */
+  async rows(sql) {
+    const d1 = await this.mf.getD1Database("INNER", "d1-outage");
+    return (await d1.prepare(sql).all()).results;
   }
 
   /** Move the KV config stamp, as an admin settings save does. */

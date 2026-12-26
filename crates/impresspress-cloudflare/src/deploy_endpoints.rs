@@ -543,6 +543,7 @@ mod tests {
             seed,
             blocks,
             degraded: Vec::new(),
+            no_administrator: None,
             ok,
         }
     }

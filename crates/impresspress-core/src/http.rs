@@ -128,6 +128,14 @@ pub fn err_payload_too_large(message: &str) -> OutputStream {
     err_with_status(ErrorCode::ResourceExhausted, 413, message)
 }
 
+/// `507` — there is no room to store what the request carries.
+///
+/// An `Internal` error whose status is overridden to 507: no `ErrorCode` maps
+/// to it.
+pub fn err_insufficient_storage(message: &str) -> OutputStream {
+    err_with_status(ErrorCode::Internal, 507, message)
+}
+
 /// An error answered with `status` instead of the one its code maps to.
 fn err_with_status(code: ErrorCode, status: u16, message: &str) -> OutputStream {
     let mut error = WaferError::new(code, message);

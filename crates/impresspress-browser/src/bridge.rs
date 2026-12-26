@@ -152,6 +152,11 @@ extern "C" {
         offset: u32,
     ) -> Result<JsValue, JsValue>;
 
+    /// Remove the swap files Chromium left beside our files when it ended in
+    /// the middle of a write. One in use stays.
+    #[wasm_bindgen(catch, js_name = removeLeftSwapFiles)]
+    pub async fn remove_left_swap_files() -> Result<JsValue, JsValue>;
+
     /// Create an OPFS directory under the storage root.
     #[wasm_bindgen(catch, js_name = storageCreateFolder)]
     pub async fn storage_create_folder(name: &str) -> Result<JsValue, JsValue>;

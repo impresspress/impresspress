@@ -21726,7 +21726,7 @@ export interface paths {
         put?: never;
         /**
          * Upload file
-         * @description Stores the request body, or the file part of a multipart body, under `?key=`. A key that ends in `/` or has an empty folder name is refused with a 400.
+         * @description Stores the request body, or the file part of a multipart body, under `?key=`. A key that ends in `/` or has an empty folder name is refused with a 400, and a file the storage has no room for with a 507.
          */
         post: {
             parameters: {

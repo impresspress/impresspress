@@ -948,10 +948,14 @@ let reads = 0;
 let writes = 0;
 let failNextWrite = false;
 let failNextRead = null;
+let failNextChunk = false;
+let failNextStream = null;
 export function opfsReads() { return reads; }
 export function opfsWrites() { return writes; }
 export function failNextOpfsWrite() { failNextWrite = true; }
 export function failNextOpfsRead(file, error) { failNextRead = { file, error }; }
+export function failNextOpfsChunk() { failNextChunk = true; }
+export function failNextOpfsStream(file) { failNextStream = file; }
 export async function removeOpfsFile(file) {
     await (await navigator.storage.getDirectory()).removeEntry(file);
 }
@@ -969,12 +973,24 @@ function makeFile(name) {
                 throw new DOMException('the file could not be read', error);
             }
             reads += 1;
-            return new Blob([bytes]);
+            const file = new Blob([bytes]);
+            if (failNextStream === name) {
+                failNextStream = null;
+                file.stream = () => new ReadableStream({
+                    start(body) { body.enqueue(bytes); },
+                    pull(body) { body.error(new DOMException('the disk went away', 'NotReadableError')); },
+                });
+            }
+            return file;
         },
         async createWritable() {
             const parts = [];
             return {
                 async write(chunk) {
+                    if (failNextChunk) {
+                        failNextChunk = false;
+                        throw new DOMException('quota exceeded', 'QuotaExceededError');
+                    }
                     const { byteLength, buffer } = chunk;
                     if (buffer && buffer.byteLength !== byteLength) {
                         throw new TypeError(`write() got a view: ${byteLength} of ${buffer.byteLength} bytes`);
@@ -1032,6 +1048,8 @@ export function installMemoryOpfs() {
     writes = 0;
     failNextWrite = false;
     failNextRead = null;
+    failNextChunk = false;
+    failNextStream = null;
     const root = makeDirectory();
     Object.defineProperty(globalThis.navigator, 'storage', {
         configurable: true,
@@ -1071,6 +1089,16 @@ export function installMemoryOpfs() {
         /// uncounted. One-shot.
         #[wasm_bindgen(js_name = failNextOpfsRead)]
         pub fn fail_next_opfs_read(file: &str, error: &str);
+
+        /// Make the next `write()` to a file of the OPFS installed last fail
+        /// for want of room. One-shot.
+        #[wasm_bindgen(js_name = failNextOpfsChunk)]
+        pub fn fail_next_opfs_chunk();
+
+        /// Make the stream of the next file named `file` that is read fail
+        /// after the file's bytes. One-shot.
+        #[wasm_bindgen(js_name = failNextOpfsStream)]
+        pub fn fail_next_opfs_stream(file: &str);
     }
 
     /// An in-memory OPFS, starting empty: `navigator.storage.getDirectory()`

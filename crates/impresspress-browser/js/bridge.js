@@ -521,16 +521,27 @@ const META_SUFFIX = '.__meta__';
 // spaces.
 const INVALID_SEGMENT_CHARS = /[\\/\x00-\x1f\x7f]/;
 
+/**
+ * The error for a folder or a key that cannot be stored under its name. It has
+ * a `name` of its own, by which `storage.rs` tells it from the `TypeError` of a
+ * fault in this file.
+ */
+function invalidName(message) {
+    const error = new Error(message);
+    error.name = 'InvalidStorageName';
+    return error;
+}
+
 export function validateSegments(segments) {
     if (!Array.isArray(segments) || segments.length === 0) {
-        throw new TypeError('storage path must have at least one segment');
+        throw invalidName('storage path must have at least one segment');
     }
     for (const s of segments) {
         if (typeof s !== 'string' || s === '' || s === '.' || s === '..') {
-            throw new TypeError(`invalid storage path segment: ${JSON.stringify(s)}`);
+            throw invalidName(`invalid storage path segment: ${JSON.stringify(s)}`);
         }
         if (INVALID_SEGMENT_CHARS.test(s)) {
-            throw new TypeError(`storage path segment contains an invalid character: ${JSON.stringify(s)}`);
+            throw invalidName(`storage path segment contains an invalid character: ${JSON.stringify(s)}`);
         }
         // EVERY segment, not just the leaf: a DIRECTORY named `page.html.__meta__`
         // lands in the same OPFS directory as the sidecar of a sibling file
@@ -539,7 +550,7 @@ export function validateSegments(segments) {
         // (`paths.rs::validate_path`); this is the same rule at the boundary
         // that owns the sidecars.
         if (s.endsWith(META_SUFFIX)) {
-            throw new TypeError(`storage path segment may not name a metadata sidecar: ${JSON.stringify(s)}`);
+            throw invalidName(`storage path segment may not name a metadata sidecar: ${JSON.stringify(s)}`);
         }
     }
     return segments;
@@ -548,7 +559,7 @@ export function validateSegments(segments) {
 /** @returns {{dirs: string[], leaf: string}} */
 export function splitKey(key) {
     if (typeof key !== 'string' || key === '' || key.endsWith('/')) {
-        throw new TypeError(`invalid storage key: ${JSON.stringify(key)}`);
+        throw invalidName(`invalid storage key: ${JSON.stringify(key)}`);
     }
     // `validateSegments` refuses META_SUFFIX on every segment, the leaf
     // included, so there is no separate leaf check here.
@@ -578,14 +589,18 @@ async function getStorageRoot(create = false) {
     return root.getDirectoryHandle(STORAGE_DIR, { create });
 }
 
-function storageFolderSegments(folder) {
+export function storageFolderSegments(folder) {
     // StorageService folder names are logical paths. Native storage resolves
     // `wafer-run/web/site` below its storage root, but OPFS rejects `/` in a
     // single getDirectoryHandle() name. Walk each component so browser
     // storage has the same nested-folder semantics as the other backends.
     const segments = folder.split('/');
-    if (segments.some((segment) => !segment || segment === '.' || segment === '..')) {
-        throw new TypeError(`invalid storage folder: ${folder}`);
+    // The names the storage handler refuses in a folder, and no others: a
+    // folder of any other name may be in use.
+    const unusable = (segment) =>
+        !segment || segment === '.' || segment === '..' || segment.includes('\\');
+    if (segments.some(unusable)) {
+        throw invalidName(`invalid storage folder: ${folder}`);
     }
     return segments;
 }
@@ -681,7 +696,8 @@ function reading(folder, key, work) {
 
 /** Write a file and its metadata. */
 function writing(folder, key, work) {
-    return inTurn(WHOLE_STORAGE, true, () => inTurn(`${folder}/${key}`, false, () => startNewBlock().then(work)));
+    const write = key.endsWith(SWAP_SUFFIX) ? () => holdingSwapNames('shared', work) : work;
+    return inTurn(WHOLE_STORAGE, true, () => inTurn(`${folder}/${key}`, false, () => startNewBlock().then(write)));
 }
 
 /** Remove a file or a folder. */
@@ -923,6 +939,20 @@ async function sizeOf(entry) {
 const SWAP_SUFFIX = '.crswap';
 
 /**
+ * The Web Lock between the write of an object that is called like a swap file,
+ * which has no sidecar until its end, and the look `removeLeftSwapFiles` takes
+ * at such a name. Turns are this worker's alone, and two workers can run at once
+ * while a new version of the app takes over. No other write asks for it. Without
+ * Web Locks it is as in `oneStartAtATime`.
+ *
+ * @param {'shared' | 'exclusive'} mode - shared for the writes
+ */
+function holdingSwapNames(mode, work) {
+    const locks = globalThis.navigator?.locks;
+    return locks ? locks.request('__impresspress_swap_names', { mode }, () => work()) : work();
+}
+
+/**
  * Whether Chromium has this file for a write that is under way. It keeps what
  * is written to `x` in `x.crswap` until the write is committed, or in
  * `x.1.crswap` when that name is taken.
@@ -932,7 +962,7 @@ const SWAP_SUFFIX = '.crswap';
  * folder was read is gone. Any other belongs to no write of this worker:
  * Chromium leaves it when the browser ends in the middle of a write, and nobody
  * uses it any more. So it is listed, and whoever cleans the folder up can remove
- * it.
+ * it, as `removeLeftSwapFiles` does.
  *
  * @param {string} path
  * @param {FileSystemFileHandle} entry
@@ -947,6 +977,71 @@ async function isSwapFile(path, entry) {
         if (inUse) return true;
     }
     return false;
+}
+
+/**
+ * Remove the swap files (`isSwapFile`) an earlier browser session left behind:
+ * those of the database, and those in `storage/`. Files outside of the two are
+ * not ours to judge. They only take up space, but Chromium refuses to write a
+ * file that has a hundred of them.
+ *
+ * One that is in use stays, whichever worker uses it: Chromium refuses to
+ * remove it. A folder is read in one turn, so nothing waits for the whole pass.
+ */
+export async function removeLeftSwapFiles() {
+    const root = await navigator.storage.getDirectory();
+    const ofDatabase = [];
+    let storage = null;
+    for await (const [name, entry] of root.entries()) {
+        if (name === STORAGE_DIR) storage = entry;
+        const written = name.endsWith(SWAP_SUFFIX) && name.slice(0, -SWAP_SUFFIX.length).replace(/\.\d+$/, '');
+        if (written === DB_FILENAME) ofDatabase.push(name);
+    }
+    for (const name of ofDatabase) await removeUnused(root, name);
+
+    const folders = storage ? [storage] : [];
+    while (folders.length > 0) {
+        const folder = folders.pop();
+        const names = [];
+        await inTurn(WHOLE_STORAGE, true, async () => {
+            try {
+                for await (const [name, entry] of folder.entries()) {
+                    if (entry.kind === 'directory') folders.push(entry);
+                    else if (name.endsWith(SWAP_SUFFIX)) names.push(name);
+                }
+            } catch (e) {
+                // The folder was removed since its parent was read.
+                if (e?.name !== 'NotFoundError') throw e;
+            }
+        });
+        for (const name of names) {
+            // An object may be called like a swap file, and has its sidecar at
+            // the end of its write.
+            await inTurn(WHOLE_STORAGE, true, () => holdingSwapNames('exclusive', async () => {
+                if (!(await hasSidecar(folder, name))) await removeUnused(folder, name);
+            }));
+        }
+    }
+}
+
+async function hasSidecar(parent, name) {
+    try {
+        await parent.getFileHandle(metaName(name));
+        return true;
+    } catch (e) {
+        if (e?.name === 'NotFoundError') return false;
+        throw e;
+    }
+}
+
+/** Remove a file, unless it is being used or already gone. */
+async function removeUnused(parent, name) {
+    await startNewBlock();
+    try {
+        await parent.removeEntry(name);
+    } catch (e) {
+        if (e?.name !== 'NoModificationAllowedError' && e?.name !== 'NotFoundError') throw e;
+    }
 }
 
 /**

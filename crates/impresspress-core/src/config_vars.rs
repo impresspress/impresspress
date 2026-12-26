@@ -989,13 +989,23 @@ pub fn is_instance_owned_key(key: &str) -> bool {
     key == crate::blocks::auth::JWT_SECRET_KEY || is_runtime_owned_key(key)
 }
 
-/// Whether `key` is a secret for the first administrator: the bootstrap
-/// password or the bootstrap token.
+/// The settings a site gets its first administrator from (`auth::bootstrap`):
+/// the address, the password that goes with it, and the token. This is the one
+/// list of them. A Worker cannot enumerate its secrets, so it asks for each of
+/// these by name.
+pub const FIRST_ADMIN_KEYS: [&str; 3] = [
+    crate::blocks::auth::config::BOOTSTRAP_ADMIN_EMAIL_KEY,
+    crate::blocks::auth::config::BOOTSTRAP_ADMIN_PASSWORD_KEY,
+    crate::blocks::auth::config::BOOTSTRAP_ADMIN_TOKEN_KEY,
+];
+
+/// Whether `key` is a secret for the first administrator: any of
+/// [`FIRST_ADMIN_KEYS`] but the address.
 ///
 /// Such a value is used once, by the start that sets the administrator up
 /// (`auth::bootstrap`), and it is never stored. It comes from the environment
-/// of a start (`impresspress_server::build_native_runtime`), from the request
-/// config a Worker forwards, or from the app a browser build ships, and each
+/// of a start (`impresspress_server::build_native_runtime`), from the secrets
+/// of a Worker, or from the app a browser build ships, and each
 /// of them hands it to the running program alone. So a start that was cut off
 /// has it again the next time, and no table, export or backup holds it.
 ///
@@ -1009,9 +1019,7 @@ pub fn is_instance_owned_key(key: &str) -> bool {
 /// The address beside them, `BOOTSTRAP_ADMIN_EMAIL`, is no secret and is
 /// stored like any other setting.
 pub fn is_first_admin_secret(key: &str) -> bool {
-    use crate::blocks::auth::config::{BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY};
-
-    [BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY].contains(&key)
+    key != crate::blocks::auth::config::BOOTSTRAP_ADMIN_EMAIL_KEY && FIRST_ADMIN_KEYS.contains(&key)
 }
 
 /// `Err` for a key [`is_first_admin_secret`] names, with the sentence every

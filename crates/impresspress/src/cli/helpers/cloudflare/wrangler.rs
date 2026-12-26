@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use impresspress_core::blocks::auth::bootstrap::NoAdministrator;
 pub use impresspress_core::{
     config_vars::{D1_CALLS_PER_INVOCATION_DEFAULT, D1_CALLS_PER_INVOCATION_KEY},
     release_inventory::MAIN_WORKER_CONFIG,
@@ -775,12 +776,10 @@ fn set_pepper_command(name: &str, out_dir: &Path) -> String {
 /// - The pepper settings: the main Worker does not read them, because the
 ///   pepper belongs to the password-hasher Worker. A key put here would
 ///   pepper nothing, and a `REQUIRED` here would require nothing.
-/// - The bootstrap-admin email and password: a consumer that forwards them
-///   to the auth block (the webmcp demo reads them with `Env::secret`, which
-///   returns a `[vars]` entry of the same name as well) creates the first
-///   admin from them, so the pair is an admin login and goes in as Worker
-///   secrets.
-/// - The bootstrap token, which a consumer may forward instead: whoever has it
+/// - The bootstrap-admin email and password: the Worker creates the first admin
+///   from them (`Env::secret` returns a `[vars]` entry of the same name as
+///   well), so the pair is an admin login and goes in as Worker secrets.
+/// - The bootstrap token, which may be set instead: whoever has it
 ///   creates the first admin at `/b/auth/bootstrap`, with a password of their
 ///   own.
 /// - The token secret, which signs every session, and the deploy token, which
@@ -847,27 +846,19 @@ fn refuse_secrets_in_vars(value: &toml::Value, cfg: &CloudflareConfig) -> Result
     Ok(())
 }
 
-/// Where one reads how a site's own code hands these secrets to the auth block.
-const FIRST_ADMIN_GUIDE: &str =
-    "https://github.com/impresspress/impresspress/tree/main/examples/webmcp-demo#the-first-admin";
-
 /// Refuse the values for the first administrator in `tables`, the var tables of
 /// the overrides, with one list of steps for all of them. The email and the
 /// password work only as a pair, so the steps never leave a deploy with one of
 /// the two. A deploy without them comes first: no secret can be set while the
-/// live Worker has a variable of its name. The Worker hands no such secret to
-/// the auth block by itself (`impresspress_core::blocks::auth::bootstrap`), so
-/// the steps name the page that says how the site's own code does it.
+/// live Worker has a variable of its name.
 fn refuse_first_admin_in_vars(
     tables: &[(String, &toml::Value)],
     cfg: &CloudflareConfig,
 ) -> Result<()> {
-    use impresspress_core::blocks::auth::config::{
-        BOOTSTRAP_ADMIN_EMAIL_KEY as EMAIL, BOOTSTRAP_ADMIN_PASSWORD_KEY as PASSWORD,
-        BOOTSTRAP_ADMIN_TOKEN_KEY as TOKEN,
-    };
+    use impresspress_core::config_vars::FIRST_ADMIN_KEYS;
+    let [email, password, token] = FIRST_ADMIN_KEYS;
     let mut found = Vec::new();
-    for var in [EMAIL, PASSWORD, TOKEN] {
+    for var in FIRST_ADMIN_KEYS {
         for (table, vars) in tables {
             if vars.get(var).is_some() {
                 found.push((var, table));
@@ -881,25 +872,24 @@ fn refuse_first_admin_in_vars(
     let worker = Worker::main(cfg);
     let line = |arguments: String| format!("\n     {}", worker.command(&arguments));
 
-    let mut remove = "Take them out of the overrides.".to_string();
-    if has(PASSWORD) && !has(EMAIL) {
-        remove += &format!(
-            " If the site has no accounts yet and {EMAIL} is a secret of the Worker, delete \
-             that too, because such a site does not start with the email alone:{}",
-            line(format!("secret delete {EMAIL}"))
-        );
-    }
     let mut set = String::new();
     let mut spent = String::new();
-    if has(EMAIL) || has(PASSWORD) {
-        set += &line(format!("secret put {EMAIL}"));
-        set += &line(format!("secret put {PASSWORD}"));
-        spent += &line(format!("secret delete {PASSWORD}"));
+    let token_alone = !has(email) && !has(password);
+    if !token_alone {
+        set += &line(format!("secret put {email}"));
+        set += &line(format!("secret put {password}"));
+        spent += &line(format!("secret delete {password}"));
     }
-    if has(TOKEN) {
-        set += &line(format!("secret put {TOKEN}"));
-        spent += &line(format!("secret delete {TOKEN}"));
+    if has(token) {
+        set += &line(format!("secret put {token}"));
+        spent += &line(format!("secret delete {token}"));
     }
+    // An email with a password goes before a token.
+    let enter = if token_alone {
+        " Then enter the token at /b/auth/bootstrap within 24 hours."
+    } else {
+        ""
+    };
     let found: Vec<String> = found
         .iter()
         .map(|(var, table)| format!("{var} (under {table})"))
@@ -908,15 +898,97 @@ fn refuse_first_admin_in_vars(
         "the wrangler overrides set {}, for the first administrator. There it is plain text, in \
          the file and in the Cloudflare dashboard, and whoever reads it can become that \
          administrator. Run the wrangler commands of these steps {}.\n\
-         1. {remove}\n\
+         1. Take them out of the overrides.\n\
          2. Run `impresspress deploy --target cloudflare`. If the site has an administrator, \
          that was all.\n\
          3. If it has none, set as secrets:{set}\n\
-         4. Run `impresspress deploy --target cloudflare` again. It uses them only if the \
-         site's own code hands each of them on, which {FIRST_ADMIN_GUIDE} shows for the email \
-         and the password.\n\
-         5. When the administrator can sign in, delete what was only for that:{spent}",
+         4. Run `impresspress deploy --target cloudflare` again, which uses them.{enter}\n\
+         5. When the administrator can sign in, delete what was only for that. While it is set, \
+         each new instance of the Worker asks the database whether there is an administrator:\
+         {spent}",
         found.join(", "),
+        in_the_account(&cfg.account_id)
+    )
+}
+
+/// What a deploy says at its end about a site without an administrator, for
+/// each reason the Worker gives.
+pub fn first_admin_advice(why: NoAdministrator, cfg: &CloudflareConfig) -> String {
+    use impresspress_core::{
+        blocks::auth::config::{BOOTSTRAP_ADMIN_TOKEN_HOURS, BOOTSTRAP_ADMIN_TOKEN_MIN_LEN},
+        config_vars::FIRST_ADMIN_KEYS,
+        platform_state::variables::TABLE as VARIABLES_TABLE,
+    };
+    let [email, password, token] = FIRST_ADMIN_KEYS;
+    let put = |name: &str| format!("secret put {name}");
+    let (says, commands) = match why {
+        NoAdministrator::NothingSet => (
+            "Set the address and the password for the first one".to_string(),
+            vec![put(email), put(password)],
+        ),
+        NoAdministrator::PasswordMissing => (
+            format!(
+                "It has an address for the first one, and {password} is not set or empty. Set it"
+            ),
+            vec![put(password)],
+        ),
+        NoAdministrator::AddressMissing => (
+            format!("It has a password for the first one, and {email} is not set or empty. Set it"),
+            vec![put(email)],
+        ),
+        NoAdministrator::AddressTaken => (
+            format!(
+                "The address in {email} belongs to an account, and the first administrator is \
+                 always a new one. Set another address"
+            ),
+            vec![put(email)],
+        ),
+        // The stored address goes before a new secret, and an address with a
+        // password goes before a token.
+        NoAdministrator::StoredAddressTaken => (
+            format!(
+                "The address in its settings belongs to an account, and the first administrator \
+                 is always a new one. That address goes before a secret, so use a token: delete \
+                 {password}, set {token} to a random text of at least \
+                 {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters"
+            ),
+            vec![format!("secret delete {password}"), put(token)],
+        ),
+        NoAdministrator::TokenTooShort => (
+            format!(
+                "The value of {token} is too short to be used. Set a random text of at least \
+                 {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters"
+            ),
+            vec![put(token)],
+        ),
+        NoAdministrator::TokenNotEntered => (
+            format!(
+                "Whoever enters the value of {token} at /b/auth/bootstrap within \
+                 {BOOTSTRAP_ADMIN_TOKEN_HOURS} hours of the deploy that first read it becomes \
+                 the administrator. When those hours have passed, set another random text of at \
+                 least {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters"
+            ),
+            vec![put(token)],
+        ),
+    };
+    let worker = Worker::main(cfg);
+    let commands: String = commands
+        .iter()
+        .map(|arguments| format!("\n  {}", worker.command(arguments)))
+        .collect();
+    let enter = format!(
+        "\nThen enter the token at /b/auth/bootstrap within {BOOTSTRAP_ADMIN_TOKEN_HOURS} hours."
+    );
+    let then = match why {
+        NoAdministrator::StoredAddressTaken => format!(
+            "\nIf there is no secret {password}, an earlier version stored the password: delete \
+             its row from `{VARIABLES_TABLE}` in D1, then deploy again.{enter}"
+        ),
+        NoAdministrator::TokenTooShort => enter,
+        _ => String::new(),
+    };
+    format!(
+        "The site has no administrator yet. {says}, {}, and deploy again:{commands}{then}",
         in_the_account(&cfg.account_id)
     )
 }

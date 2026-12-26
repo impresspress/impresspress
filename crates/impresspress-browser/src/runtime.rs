@@ -283,10 +283,31 @@ fn after_response_work(after: &AfterResponse) -> js_sys::Promise {
     let audit_row = after.take_audit_row();
     let tasks = after.take_tasks();
     let final_writes = after.take_final_writes();
+    let work = after_response_work_future(audit_row, tasks, final_writes);
     wasm_bindgen_futures::future_to_promise(after_response::scope_root_outside_request(
-        after_response_work_future(audit_row, tasks, final_writes),
+        async move {
+            futures::future::join(work, remove_left_swap_files_once())
+                .await
+                .0
+        },
         after_response_found_stale,
     ))
+}
+
+/// Remove what Chromium left beside our files when it ended in the middle of a
+/// write ([`bridge::remove_left_swap_files`]): once in a worker, after its first
+/// response. A failure is logged, and the next worker tries again.
+async fn remove_left_swap_files_once() {
+    thread_local! {
+        static BEGUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if BEGUN.replace(true) {
+        return;
+    }
+    next_task().await;
+    if let Err(cause) = bridge::remove_left_swap_files().await {
+        tracing::warn!(cause = %bridge::describe(&cause), "left swap files were not removed");
+    }
 }
 
 /// The `found_stale` hook of this host's after-response roots: a request's
