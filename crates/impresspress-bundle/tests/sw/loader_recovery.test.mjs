@@ -2040,21 +2040,63 @@ test('continuing with data that could not be erased, when the app cannot be aske
     session: { [RECOVERY_DONE]: 'restarted' },
     eraseFails: ['app.sqlite'],
     now: NOW,
-    probe: () => ({
-      get status() {
-        throw new Error('no answer to read');
-      }
-    })
+    probe: unreadable
   });
   await shell.booted;
   await shell.stuck('impresspress-reset').click();
   assert.deepEqual(shell.heldNow(), []);
   assert.equal(shell.local.getItem('theme'), 'dark', 'nothing else is emptied either');
   await shell.stuck('impresspress-continue').click();
+  assertUnreadableSaid(shell);
+});
+
+// An answer nothing can be read from: the step after the question fails.
+const unreadable = () => ({
+  get status() {
+    throw new Error('no answer to read');
+  }
+});
+
+/// The page says that, with two buttons that work.
+function assertUnreadableSaid(shell) {
   assert.equal(
     shell.stuck('impresspress-stopped-cause').textContent,
     'The app could not be loaded: no answer to read'
   );
+  assertChoices(shell);
+}
+
+test('"Keep waiting", when the app cannot be asked, ends on the buttons', async () => {
+  const shell = loadShell({ timesOut: 2, now: NOW, probe: unreadable });
+  await shell.booted;
+  await shell.stuck('impresspress-wait').click();
+  assertUnreadableSaid(shell);
+});
+
+test('a page that waited for a reset, and cannot ask the app after it, ends on the buttons', async () => {
+  let asked = 0;
+  const shell = loadShell({
+    registeredUrl: `${ORIGIN}/sw.js`,
+    now: NOW,
+    probe: () => {
+      asked += 1;
+      return asked > 1
+        ? unreadable()
+        : new Response(JSON.stringify({ code: 'app_resetting' }), { status: 503 });
+    }
+  });
+  await shell.booted;
+  assert.equal(asked, 2);
+  assertUnreadableSaid(shell);
+});
+
+test('a new version in place, and still the answer of the one before it: asked about, not loaded for ever', async () => {
+  const { shell, loads } = await untilItStays(
+    { stop: left('request', NOW, { ...DEATH, runtime: OLD_RUNTIME }) },
+    { registeredUrl: `${ORIGIN}/sw.js`, update: 'active', now: NOW, probe: deadAnswer }
+  );
+  assert.equal(loads, 2);
+  assert.equal(shell.stuck('impresspress-stopped-cause').textContent, STOPPED);
   assertChoices(shell);
 });
 
@@ -2076,6 +2118,10 @@ test('the erase lock is asked for first, and never while the recovery lock is he
     { name: RECOVERY_LOCK, holding: [ERASE_LOCK] }
   ]);
 });
+
+const RESET_ELSEWHERE =
+  'The app is being reset in another tab, and that has not finished. ' +
+  'Finish it in that tab, or close that tab.';
 
 /// Let everything that can go on without a timer go on.
 const settled = () => new Promise((resolve) => setTimeout(resolve, 5));
@@ -2105,6 +2151,8 @@ test('a reset waits for the one in another tab, and says so when that one does n
   assert.equal(never.shell.eraseWaitOver(), true);
   await never.pressed;
   assertChoices(never.shell);
+  assert.equal(never.shell.stuck('impresspress-stopped-cause').textContent, RESET_ELSEWHERE);
+  assert.match(never.shell.stuck('impresspress-stopped-next').textContent, /^You can try again, /);
   assert.deepEqual(never.shell.opfs(), ['app.sqlite']);
 });
 
@@ -2136,7 +2184,34 @@ test('a page told the app is being reset waits for that reset, and asks the pers
   assert.equal(never.eraseWaitOver(), true);
   await never.booted;
   assert.equal(never.location.reloads, 0);
+  assert.equal(never.stuck('impresspress-stopped-cause').textContent, RESET_ELSEWHERE);
+  assert.match(never.stuck('impresspress-stopped-next').textContent, /^You can keep waiting\. /);
   never.giveEraseLock();
   await never.stuck('impresspress-wait').click();
   assert.equal(never.location.reloads, 1);
 });
+
+for (const button of ['restart', 'reset']) {
+  test(`a reset that waits for its replacement lets the erase lock go when the person starts over ("${button}")`, async () => {
+    const shell = loadShell({
+      stop: left('request', NOW, DEATH),
+      session: { [RECOVERY_DONE]: 'restarted' },
+      installs: 'stalls',
+      now: NOW
+    });
+    await shell.booted;
+    shell.stuck('impresspress-reset').click();
+    await shown(shell, 'impresspress-restart');
+    assert.deepEqual(shell.heldNow(), [ERASE_LOCK]);
+    assert.equal(shell.registeredHolding.length, 1);
+
+    shell.stuck(`impresspress-${button}`).click();
+    for (let turn = 0; turn < 1_000 && shell.registeredHolding.length < 2; turn += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.deepEqual(
+      shell.registeredHolding[1],
+      button === 'reset' ? [ERASE_LOCK, RECOVERY_LOCK] : [RECOVERY_LOCK]
+    );
+  });
+}

@@ -25,7 +25,8 @@ what it did happens on every native boot.
 person does. When the app cannot start in a browser, it restarts once where that
 can help. If it still cannot, its page says why and offers two things: "Try
 again", which keeps everything, and "Reset local data and reload", which starts
-anew. This is the same in every build.
+anew. This is the same in every build. A tab that waits for a reset in another
+tab says so.
 
 The setting `opfs_wipe_on_recovery` under `[assets]` in `impresspress.toml` is
 gone, whatever its value.

@@ -674,6 +674,8 @@ export function loadShell({
             signal?.addEventListener('abort', () => refused(new DOMException('The request was aborted.', 'AbortError')));
           });
         }
+        // One that is just being let go is free a moment later.
+        if (held.has(name)) await new Promise((resolve) => setImmediate(resolve));
         if (held.has(name)) throw new Error(`the lock ${name} was requested while held`);
         if (name === RECOVERY_LOCK) {
           lockRequests.push({ name, registrations: registered, unregistered, opfs: [...opfs] });

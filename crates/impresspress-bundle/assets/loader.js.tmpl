@@ -116,9 +116,6 @@ const STAGE_OPEN = 'open';
 // at once. The cause is a sentence for the person, shown without the words
 // around it that every other cause needs (`stoppedText`).
 const STAGE_CONTENT = 'content';
-// Not one of the worker's: a step of this script failed, before any worker
-// said anything.
-const STAGE_SHELL = 'shell';
 // How long the shell waits for the app to answer, each time it asks
 // (`askApp`) — however many probes that takes. A pending Service Worker
 // response has no browser-level deadline, and a probe that could not be made
@@ -267,6 +264,17 @@ function holdEraseLock() {
     });
 }
 
+// Another tab is erasing, and has not finished. The words are a page's, for the
+// person (`startFailed`, `renderWaitingUI`).
+class ResetElsewhere extends Error {
+    constructor() {
+        super(
+            'The app is being reset in another tab, and that has not finished. ' +
+                'Finish it in that tab, or close that tab.',
+        );
+    }
+}
+
 // Run `act` holding ERASE_LOCK. Another tab may hold it for as long as somebody
 // leaves that tab's question open, so this fails after ERASE_WAIT_MS without
 // it: whoever waits here has a page that must go on to say something.
@@ -280,7 +288,7 @@ async function withEraseLock(act) {
         });
     } catch (e) {
         if (!controller.signal.aborted) throw e;
-        throw new Error('the app is being reset in another tab');
+        throw new ResetElsewhere();
     }
 }
 
@@ -417,7 +425,6 @@ async function writeRecovered(failure, records) {
 // What every surface here says about a dead runtime.
 function stoppedText(failure) {
     if (failure.stage === STAGE_CONTENT) return failure.cause;
-    if (failure.stage === STAGE_SHELL) return 'The app could not be loaded: ' + failure.cause;
     return "The app's runtime stopped: " + failure.cause;
 }
 
@@ -877,13 +884,17 @@ async function recoverFromButton({ erase, failure, notStarting = null }, status)
 // says when a CDN does), or the browser discarded it while installing (its
 // runtime binary could not be fetched or kept). The dead worker is still the
 // one in place then, and "Try again" registers under another new URL.
+//
+// Or it is a reset that waited for the one in another tab: nothing was tried
+// then, so the page says only that.
 function startFailed(failure, error, status) {
     console.error('[__APP_NAME__] the app could not be started:', error);
-    renderStoppedUI(
-        failure ?? reported(error.message, STAGE_SHELL),
-        sessionStorage.getItem(RECOVERY_DONE_KEY),
-        status,
-    );
+    if (error instanceof ResetElsewhere) {
+        renderStoppedUI(failure, null, status, error.message);
+        return;
+    }
+    const said = failure === null ? 'The app could not be loaded: ' + error.message : stoppedText(failure);
+    renderStoppedUI(failure, sessionStorage.getItem(RECOVERY_DONE_KEY), status, said);
 }
 
 // `enterApp`, from a button.
@@ -983,14 +994,15 @@ function resetButton(failure, status, busy = 'Resetting…') {
 // and not from this page, which one return to has already failed on. `spent`
 // is the recovery that did not help (RECOVERY_DONE_KEY's value), so the first
 // sentence is about what was actually done; `null`, and it says nothing, when
-// nothing was.
+// nothing was. `failure` is `null` where the worker reported none; `said` is
+// what the page says happened.
 //
 // Where the database could not be read, the person is told about private
 // windows too. In Safari's, `getDirectory()` fails with the `UnknownError` that
 // a failing disk gives as well, so `whatIsMissing` cannot say it up front: it
 // would send somebody whose disk fails to another window, and keep these two
 // buttons from them.
-function renderStoppedUI(failure, spent, status) {
+function renderStoppedUI(failure, spent, status, said) {
     // Read before the card is replaced: the title lives inside it.
     const name = appTitle();
     let tried = "Restarting it didn't help. ";
@@ -999,11 +1011,11 @@ function renderStoppedUI(failure, spent, status) {
     } else if (spent === RECOVERY_ERASE_FAILED) {
         tried = "The data stored locally in this browser could not be erased, and restarting didn't help. ";
     }
-    const elsewhere = failure.stage === STAGE_OPEN ? `${LEAVE_PRIVATE_WINDOW} ` : '';
+    const elsewhere = failure?.stage === STAGE_OPEN ? `${LEAVE_PRIVATE_WINDOW} ` : '';
     const offered = `You can try again, which keeps the data stored locally in this browser, or reset, which erases it. Both start the app from its first page. ${MODELS_KEPT}`;
     renderChoices({
         title: `${name} couldn't start`,
-        said: stoppedText(failure) + (failure.stage === STAGE_CONTENT ? '.' : ''),
+        said: said + (said === failure?.cause ? '.' : ''),
         next: `${tried}${elsewhere}${offered}`,
         buttons: [
             {
@@ -1053,6 +1065,9 @@ function renderEraseFailedUI(worker, status) {
 // its own (`enterApp`). Nothing reported a failure, and the person decides
 // what that is worth.
 //
+// `resetting` is what the page says instead where the app waits for a reset in
+// another tab (`ResetElsewhere`).
+//
 // "Keep waiting" asks the SAME worker again, so a start that is only slow
 // gets to finish. "Restart it" is `recoverFromButton` without erasing — the
 // way out for a worker that is truly stuck, and no help for one that is only
@@ -1062,13 +1077,15 @@ function renderEraseFailedUI(worker, status) {
 // browser lets the replacement take over only once the old worker has
 // finished the event it is in (`recoverFromButton`). The text says so, and
 // their busy label is what is actually happening meanwhile.
-function renderWaitingUI(target, worker, status, waitedMs) {
+function renderWaitingUI(target, worker, status, waitedMs, resetting = null) {
     const name = appTitle();
+    const SLOW =
+        'It may only be slow: a first start, a large update or a slow device can take longer than this. ';
     const STOPPING = 'Waiting for the app to stop…';
     renderChoices({
         title: `${name} is taking a long time to start`,
-        said: `The app has not answered for ${waitedMs / 1000} seconds.`,
-        next: `It may only be slow: a first start, a large update or a slow device can take longer than this. You can keep waiting. Or restart it, which keeps the data stored locally in this browser, or reset, which erases it; both start the app from its first page, and neither helps an app that is only slow. A restart or reset takes effect only once the app has finished what it is doing now, or the browser has given up on it; nothing is erased before then. ${MODELS_KEPT}`,
+        said: resetting ?? `The app has not answered for ${waitedMs / 1000} seconds.`,
+        next: `${resetting === null ? SLOW : ''}You can keep waiting. Or restart it, which keeps the data stored locally in this browser, or reset, which erases it; both start the app from its first page, and neither helps an app that is only slow. A restart or reset takes effect only once the app has finished what it is doing now, or the browser has given up on it; nothing is erased before then. ${MODELS_KEPT}`,
         buttons: [
             {
                 id: 'impresspress-wait',
@@ -1338,8 +1355,8 @@ async function enterApp(target, worker, status, waitedMs) {
             try {
                 await withEraseLock(() => {});
             } catch (e) {
-                console.warn('[__APP_NAME__] still waiting for the reset:', e);
-                renderWaitingUI(target, worker, status, waitedMs + ERASE_WAIT_MS);
+                if (!(e instanceof ResetElsewhere)) throw e;
+                renderWaitingUI(target, worker, status, waitedMs + ERASE_WAIT_MS, e.message);
                 return;
             }
         }
@@ -1492,7 +1509,7 @@ async function boot() {
         // kept: only the person erases it, with "Reset".
         const recovery = await recoverIfStopped(status);
         if (recovery.kind === 'stopped') {
-            renderStoppedUI(recovery.failure, recovery.spent, status);
+            renderStoppedUI(recovery.failure, recovery.spent, status, stoppedText(recovery.failure));
             return;
         }
         if (recovery.kind === 'unreplaced') {
