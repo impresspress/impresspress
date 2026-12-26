@@ -2927,6 +2927,35 @@ mod tests {
         }
     }
 
+    /// Below a body that ends before its page does, the document's own
+    /// background shows, which a public page's is not. So no rule makes a body
+    /// exactly as high as something, and every one is a screen high at least.
+    #[cfg(feature = "embed-assets")]
+    #[test]
+    fn a_body_is_as_high_as_what_is_on_it() {
+        let blocks = css_leaf_blocks(super::css());
+        let mut at_least = Vec::new();
+        for (selectors, declarations) in &blocks {
+            let of_a_body = selectors.split(',').map(str::trim).any(|selector| {
+                let last = selector.rsplit([' ', '>']).next().unwrap_or_default();
+                last == "body" || last.starts_with(".public-page-body")
+            });
+            if !of_a_body {
+                continue;
+            }
+            for declaration in declarations.split(';') {
+                let Some((property, value)) = declaration.split_once(':') else {
+                    continue;
+                };
+                assert_ne!(property.trim(), "height", "{selectors}");
+                if property.trim() == "min-height" {
+                    at_least.push(value.trim().to_string());
+                }
+            }
+        }
+        assert_eq!(at_least, ["100%", "100vh"]);
+    }
+
     #[cfg(feature = "embed-assets")]
     #[test]
     fn css_bundle_includes_all_layers_in_order() {
