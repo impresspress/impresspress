@@ -156,9 +156,10 @@ pub async fn initialize(options: JsValue) -> Result<(), JsValue> {
 
     // The error passes through as it is: `sw.js` reads its `name` to tell a
     // database that could not be read (`DatabaseUnreadable`, its stage
-    // `open`) from one that was read and failed (`initialize`). The same
-    // holds for `factory.build` below: a migration the runtime refused is an
-    // `Error` named `MigrationRefused` (its stage `migration`).
+    // `open`) or is gone (`DatabaseMissing`, its stage `content`) from one
+    // that was read and failed (`initialize`). The same holds for
+    // `factory.build` below: a migration the runtime refused is an `Error`
+    // named `MigrationRefused` (its stage `migration`).
     impresspress_browser::db_init().await?;
 
     let factory = RuntimeFactory::new(
@@ -342,7 +343,9 @@ pub async fn handle_request(request: web_sys::Request) -> Result<JsValue, JsValu
 /// and cannot be read this time.
 #[cfg(all(test, target_arch = "wasm32"))]
 mod initialize_tests {
-    use impresspress_browser::database::test_support::{fail_next_opfs_read, fresh_db, DB_FILE};
+    use impresspress_browser::database::test_support::{
+        fail_next_opfs_read, fresh_db, remove_opfs_file, DB_FILE,
+    };
     use wafer_core::interfaces::database::service::DatabaseService;
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -366,6 +369,25 @@ mod initialize_tests {
 
         let name = js_sys::Reflect::get(&err, &"name".into()).expect("an Error");
         assert_eq!(name.as_string().as_deref(), Some("DatabaseUnreadable"));
+        assert!(!impresspress_browser::is_initialized());
+    }
+
+    /// The same for a database that was saved before and is gone: `sw.js` asks
+    /// the person, and no runtime starts on an empty one.
+    #[wasm_bindgen_test]
+    async fn a_missing_database_rejects_initialize_by_name() {
+        let db = fresh_db().await;
+        db.exec_raw("CREATE TABLE initialize_missing_t (id TEXT)", &[])
+            .await
+            .expect("a saved database");
+
+        remove_opfs_file(DB_FILE).await;
+        let err = initialize(JsValue::UNDEFINED)
+            .await
+            .expect_err("a missing database fails initialize()");
+
+        let name = js_sys::Reflect::get(&err, &"name".into()).expect("an Error");
+        assert_eq!(name.as_string().as_deref(), Some("DatabaseMissing"));
         assert!(!impresspress_browser::is_initialized());
     }
 

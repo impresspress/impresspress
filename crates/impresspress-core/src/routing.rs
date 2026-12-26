@@ -177,6 +177,9 @@ pub struct ExtraRoute {
     /// [`Self::refined`], whose names say which semantics the registrar
     /// wanted.
     refine_undeclared: bool,
+    /// The page that signs a visitor in for this route, where that is not the
+    /// login page. See [`Self::signing_in_at`].
+    sign_in_page: Option<String>,
 }
 
 impl ExtraRoute {
@@ -194,6 +197,7 @@ impl ExtraRoute {
             access,
             block_name: block_name.into(),
             refine_undeclared: false,
+            sign_in_page: None,
         }
     }
 
@@ -214,7 +218,26 @@ impl ExtraRoute {
             access,
             block_name: block_name.into(),
             refine_undeclared: true,
+            sign_in_page: None,
         }
+    }
+
+    /// This route, with `page` for whoever opens a page of it without a
+    /// session, in place of the login page.
+    ///
+    /// For a block with a way in of its own: the login page asks for an address
+    /// and a password, and a visitor of the dev sandbox was never told one.
+    /// `page` knows by itself where it leads afterwards. An API caller gets
+    /// the `401` as everywhere.
+    pub fn signing_in_at(mut self, page: impl Into<String>) -> ExtraRoute {
+        self.sign_in_page = Some(page.into());
+        self
+    }
+
+    /// The page [`Self::signing_in_at`] named. Exposed within the crate for the
+    /// deployment-plan export, like [`Self::refines_undeclared`].
+    pub(crate) fn sign_in_page(&self) -> Option<&str> {
+        self.sign_in_page.as_deref()
     }
 
     /// Whether an undeclared path under this route falls back to
@@ -713,15 +736,20 @@ pub fn feature_gate_name(block_name: &str) -> &str {
 
 /// Enforce a route's [`RouteAccess`] tier against the request. Returns
 /// `Some(refusal)` when the caller fails the tier, or `None` to proceed.
-/// Shared by the built-in and extra-route dispatch loops.
+/// Shared by the built-in and extra-route dispatch loops; `sign_in_page` is the
+/// route's own ([`ExtraRoute::signing_in_at`]), which no built-in one has.
 async fn check_access(
     ctx: &dyn Context,
     access: RouteAccess,
+    sign_in_page: Option<&str>,
     msg: &Message,
 ) -> Option<OutputStream> {
-    match denial(access, msg)? {
-        Denial::Unauthenticated => Some(crate::ui::unauthenticated_response(msg)),
-        Denial::Forbidden => Some(
+    match (denial(access, msg)?, sign_in_page) {
+        (Denial::Unauthenticated, Some(page)) if crate::ui::wants_page(msg) => {
+            Some(crate::http::redirect(302, page))
+        }
+        (Denial::Unauthenticated, _) => Some(crate::ui::unauthenticated_response(msg)),
+        (Denial::Forbidden, _) => Some(
             crate::ui::forbidden_response(
                 ctx,
                 msg,
@@ -859,7 +887,7 @@ pub async fn route_to_block<B: std::borrow::Borrow<BlockInfo>>(
         let access = route
             .access
             .max(declared_access(block_infos, route.block, &msg));
-        if let Some(denied) = check_access(ctx, access, &msg).await {
+        if let Some(denied) = check_access(ctx, access, None, &msg).await {
             return denied;
         }
 
@@ -883,8 +911,13 @@ pub async fn route_to_block<B: std::borrow::Borrow<BlockInfo>>(
 
         // Access gate, refined by the target block's own declarations exactly
         // as the built-in loop above does — see `extra_route_access`.
-        if let Some(denied) =
-            check_access(ctx, extra_route_access(block_infos, route, &msg), &msg).await
+        if let Some(denied) = check_access(
+            ctx,
+            extra_route_access(block_infos, route, &msg),
+            route.sign_in_page(),
+            &msg,
+        )
+        .await
         {
             return denied;
         }

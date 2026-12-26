@@ -707,6 +707,23 @@ fn a_site_or_workspace_bundle_bypasses_the_seed_prefix() {
     }
 }
 
+/// A sandbox of pages holds everything a visitor can ask it for to the site's
+/// policy, so the seed's files have no address of their own there: `/seed/` is
+/// the site's like any other. The worker fetches the seed itself, and what a
+/// worker fetches does not come back to it.
+#[test]
+fn a_sandbox_of_pages_answers_for_the_seed_prefix_itself() {
+    let app = AppConfig {
+        offer: SandboxOffer::Pages,
+        ..AppConfig::default()
+    };
+    let sw = rendered_sw(SandboxShell::Workspace, app);
+    assert!(!bypasses(&sw, "/seed/manifest.json"), "sw.js = {sw}");
+    assert!(!bypasses(&sw, "/seed/site/index.html"), "sw.js = {sw}");
+    // The reader sees the rules that are there.
+    assert!(bypasses(&sw, "/sw.js"), "sw.js = {sw}");
+}
+
 /// And only then: a bundle with no sandbox serves no seed, so intercepting
 /// `/seed/` is the correct (and unchanged) behaviour.
 #[test]
@@ -1718,6 +1735,22 @@ fn the_worker_and_the_loader_are_rendered_with_the_same_wipe_flag() {
             let body = fs::read_to_string(tmp.path().join(file)).unwrap();
             assert_eq!(body.matches(&declaration).count(), 1, "{file} = {body}");
         }
+    }
+}
+
+/// The boot shell's erase and the worker's start speak of the same files:
+/// `loader.js` names the database and the mark as `bridge.js` does.
+#[test]
+fn the_loader_erases_by_the_names_the_worker_starts_from() {
+    let bridge = include_str!("../../impresspress-browser/js/bridge.js");
+    let tmp = rendered_shell(AppConfig::default());
+    let loader = fs::read_to_string(tmp.path().join("loader.js")).unwrap();
+    for (in_bridge, in_loader, name) in [
+        ("DB_FILENAME", "DATABASE", "impresspress.db"),
+        ("ERASE_MARK", "ERASE_MARK", "impresspress.erasing"),
+    ] {
+        assert!(bridge.contains(&format!("const {in_bridge} = '{name}';")));
+        assert!(loader.contains(&format!("const {in_loader} = '{name}';")));
     }
 }
 

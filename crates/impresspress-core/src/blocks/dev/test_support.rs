@@ -65,11 +65,20 @@ pub fn fake_shared(control: Arc<dyn WorkspaceControl>, offer: Offer) -> Arc<DevS
 /// [`TestContext::request`].
 #[cfg(feature = "block-dev")]
 pub async fn dev_with_accounts(control: Arc<dyn WorkspaceControl>) -> TestContext {
+    dev_with_accounts_offering(control, Offer::Everything).await
+}
+
+/// [`dev_with_accounts`] for a sandbox that offers `offer`.
+#[cfg(feature = "block-dev")]
+pub async fn dev_with_accounts_offering(
+    control: Arc<dyn WorkspaceControl>,
+    offer: Offer,
+) -> TestContext {
     TestContext::with_admin()
         .await
         .with_auth_added()
         .await
-        .with_dev_added(control)
+        .with_dev_added_offering(control, offer)
         .await
         .with_sign_in_added()
 }

@@ -121,6 +121,10 @@ const PAGE_TOOLS = [{ name: 'dev_compile_block' }, { name: 'dev_export' }];
  *   request parks on this promise, so a test can fire more poll ticks WHILE
  *   one is still outstanding — the only way to see the poll's in-flight
  *   guard, since nothing else in this harness yields.
+ * @param {string[]} [options.absent]  the ids the document does not have. A
+ *   sandbox of pages is served without the compiler's pane and the ladder
+ *   (`page.rs`'s `pages_body`).
+ * @param {string} [options.hash]  what the page's address ends with.
  */
 /** A Node timer that does not hold the process open. */
 const unref = (timer) => {
@@ -180,6 +184,9 @@ export function instantiate({
   toolsFailure = null,
   endpoint = () => undefined,
   statusGate = null,
+  // Only a sandbox of pages has the notice of an ended session.
+  absent = ['dev-signed-out'],
+  hash = '',
   exportManifest = null,
   exportZip = { status: 200, body: 'PK\u0003\u0004zip' },
   exportGate = null,
@@ -270,7 +277,12 @@ export function instantiate({
         ownText = String(value);
         this.children.length = 0;
       },
-      addEventListener() {}
+      addEventListener() {},
+      // How far the page above it was when the page was scrolled to it.
+      scrolledTo: [],
+      scrollIntoView() {
+        this.scrolledTo.push(elements.get('dev-file-list').children.length);
+      }
     };
     Object.defineProperty(element, 'innerHTML', {
       enumerable: true,
@@ -302,6 +314,9 @@ export function instantiate({
   // returned so a test can assert on what the tail did to the document.
   const elements = new Map();
   const elementById = (id) => {
+    if (absent.includes(id)) {
+      return null;
+    }
     if (!elements.has(id)) {
       elements.set(id, Object.assign(fakeElement(), MARKUP[id]));
     }
@@ -364,6 +379,7 @@ export function instantiate({
       ...(registries && registries.document ? { modelContext: registries.document } : {})
     },
     window: {
+      location: { hash },
       addEventListener(type, listener) {
         windowListeners.push({ type, listener });
       },

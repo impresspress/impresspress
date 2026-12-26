@@ -183,6 +183,106 @@ async fn healthy(mut program: tokio::process::Command, port: u16) -> Child {
     .expect("the server did not answer")
 }
 
+/// The pages in `public`, and what `impresspress.toml` lays over them, are
+/// served as they are at that moment, and none is stored. The storage is in
+/// the folder the `.env` file names, which nobody else on the machine can look
+/// into.
+#[tokio::test]
+async fn the_projects_pages_are_served_from_their_folder() {
+    let project = Project::new();
+    for folder in ["public/docs", "public/blog"] {
+        std::fs::create_dir_all(project.path(folder)).expect("create a folder of pages");
+    }
+    for (file, text) in [
+        ("public/about.html", "about these pages"),
+        ("public/docs/index.html", "the docs"),
+        ("public/blog.html", "the blog"),
+        ("public/blog/first.html", "a first post"),
+        ("banner.txt", "hello"),
+        ("impresspress.toml", OVERLAY),
+        (
+            ".env",
+            "KEPT=kept\nIMPRESSPRESS_STORAGE_ROOT=${KEPT}/files\nKEPT=later\n",
+        ),
+    ] {
+        std::fs::write(project.path(file), text).expect("write a file of the project");
+    }
+
+    let port = free_port();
+    let mut program = project.serve(&[]);
+    program.env("IMPRESSPRESS_LISTEN", format!("127.0.0.1:{port}"));
+    let _server = healthy(program, port).await;
+    std::fs::write(project.path("public/late.html"), "a new page").expect("add a page");
+    for (page, text) in [
+        ("about.html", "about these pages"),
+        ("about", "about these pages"),
+        ("docs", "the docs"),
+        ("docs/", "the docs"),
+        ("blog", "the blog"),
+        ("blog/first", "a first post"),
+        ("late.html", "a new page"),
+        ("lines/top.txt", "hello"),
+    ] {
+        let answer = reqwest::get(format!("http://127.0.0.1:{port}/{page}"))
+            .await
+            .expect("ask for the page");
+        assert_eq!(answer.status(), 200, "{page}");
+        assert_eq!(answer.text().await.expect("the page"), text);
+    }
+    assert!(!project.path("data/storage").exists());
+    assert!(!project.path("kept/files/wafer-run/web/site").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::fs::metadata(project.path("kept/files")).expect("the storage folder");
+        assert_eq!(root.permissions().mode() & 0o777, 0o700);
+    }
+}
+
+const OVERLAY: &str = r#"
+[app]
+name = "x"
+title = "X"
+boot_redirect = "/"
+
+[[assets.overlay]]
+from = "banner.txt"
+to = "lines/top.txt"
+"#;
+
+/// A file of the server's own in `public` would be a page: the start is
+/// refused before the server makes anything, there or in its data folder.
+#[tokio::test]
+async fn the_servers_files_in_public_are_refused() {
+    for (setting, place) in [
+        ("IMPRESSPRESS_STORAGE_ROOT", "public/files"),
+        ("IMPRESSPRESS_DB_PATH", "public/site.db"),
+        ("IMPRESSPRESS_DB_PATH", "public/new/site.db"),
+        ("IMPRESSPRESS_MODEL_CACHE_DIR", "public/models"),
+        ("IMPRESSPRESS_ENV_FILE", "public/site.env"),
+        ("WAFER_LOCKFILE", "public/wafer.lock"),
+        ("AWS_SHARED_CREDENTIALS_FILE", "public/credentials"),
+        ("AWS_CONFIG_FILE", "public/config"),
+        ("AWS_WEB_IDENTITY_TOKEN_FILE", "public/token"),
+        ("PGPASSFILE", "public/pgpass"),
+    ] {
+        let project = Project::new();
+        std::fs::create_dir(project.path("public")).expect("create public");
+        std::fs::write(project.path("public/site.env"), "A=b").expect("write an env file");
+        let printed = project.refused(&[(setting, OsStr::new(place))]).await;
+        for part in [place, "anybody can read as pages"] {
+            assert!(printed.contains(part), "{part} missing from: {printed}");
+        }
+        let names = |folder: &str| {
+            let entries = std::fs::read_dir(project.path(folder)).expect("read the folder");
+            let name = |entry: std::io::Result<std::fs::DirEntry>| entry.unwrap().file_name();
+            entries.map(name).collect::<Vec<_>>()
+        };
+        assert_eq!(names("public"), ["site.env"], "{setting}");
+        assert!(!project.path("data").exists(), "{setting}");
+    }
+}
+
 /// The first start of a new site: an empty folder, and only an address to
 /// listen on.
 #[tokio::test]

@@ -120,12 +120,13 @@ are Worker secrets, which `src/lib.rs` hands to
 (`bootstrap_admin_config`); a `WAFER_RUN_SHARED__*` key is otherwise read from
 D1's variables table, which nobody can edit before there is an admin.
 
-Set them before a deploy, whose `/_deploy/prepare` creates the admin — the
+Set them in this folder, with the config that the last build wrote, before a
+deploy, whose `/_deploy/prepare` creates the admin — the
 first deploy, or any later one while there is no administrator:
 
 ```sh
-npx wrangler secret put WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL --name impresspress-webmcp-demo
-npx wrangler secret put WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD --name impresspress-webmcp-demo
+wrangler secret put WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL --config target/impresspress-cloudflare/wrangler.toml
+wrangler secret put WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD --config target/impresspress-cloudflare/wrangler.toml
 impresspress deploy --target cloudflare --release
 ```
 
@@ -137,14 +138,14 @@ Then delete the password secret and deploy again: it is a plaintext copy of
 the admin's password, and nothing reads it once the admin exists:
 
 ```sh
-npx wrangler secret delete WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD --name impresspress-webmcp-demo
+wrangler secret delete WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD --config target/impresspress-cloudflare/wrangler.toml
 impresspress deploy --target cloudflare --release
 ```
 
 The email secret is spent too, and deleting it is optional tidying: no sign-in
 grants a role from it, so leaving it set opens nothing. If you do, delete it
-the same way (`npx wrangler secret delete
-WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL --name impresspress-webmcp-demo`).
+the same way (`wrangler secret delete
+WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL --config target/impresspress-cloudflare/wrangler.toml`).
 Do not set the email again without the password on a database with no
 accounts: that first boot refuses to start, because nothing would create the
 admin.

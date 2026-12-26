@@ -238,6 +238,10 @@ const STAGE_MIGRATION = 'migration';
 // again, so `loader.js` makes none by itself. And no recovery erases for it:
 // whether all the other data this browser stores for the app goes with the
 // files is for the person to say.
+//
+// The same holds, word for word, for a database that was saved in this browser
+// and is not there any more: an `Error` named `DatabaseMissing`
+// (impresspress-browser's `dbInit`).
 const STAGE_CONTENT = 'content';
 // The runtime's `initialize()` failed after the database was read: opening
 // it (bytes that are not a database), migrating it, importing the seed. The
@@ -255,7 +259,8 @@ const STAGE_OF_ERROR = new Map([
     ['DatabaseUnreadable', STAGE_OPEN],
     ['MigrationRefused', STAGE_MIGRATION],
     ['OfferUnknown', STAGE_BUILD],
-    ['SiteUnreadable', STAGE_CONTENT]
+    ['SiteUnreadable', STAGE_CONTENT],
+    ['DatabaseMissing', STAGE_CONTENT]
 ]);
 
 // Whether `loader.js`'s recovery may erase the data this browser stores for
@@ -650,7 +655,8 @@ self.addEventListener('fetch', (event) => {
     // own script, the boot loader, the PWA and asset manifests, the wasm-pack
     // / bundler output, the shell's vendored files, Cloudflare's `/cdn-cgi/`
     // namespace, and whatever the app adds (`--extra-bypass-prefix`,
-    // `--extra-bypass-exact`; `/seed/` in a 'site' or 'workspace' bundle).
+    // `--extra-bypass-exact`; `/seed/` in a 'site' bundle and in a
+    // 'workspace' that offers everything).
     // `/` and `/index.html` are intentionally INTERCEPTED unless the app
     // lists them, so the consumer's router can render a UI block at root.
     // An app that lists `/` keeps a document of its own there and serves the

@@ -45,10 +45,13 @@ use super::{
 use crate::{
     http::ResponseBuilder,
     ui,
-    ui::components::{Action, ActionTarget, Card},
+    ui::{
+        components::{confirm_dialog, Action, ActionTarget, Card},
+        templates::{public_page, PublicPage},
+    },
 };
 
-/// Serve the workspace document.
+/// Serve the workspace document, as the sandbox's offer has it.
 pub async fn handle(ctx: &dyn Context, shared: &DevShared, msg: &Message) -> OutputStream {
     let seed = match seed_info::read(ctx).await {
         Ok(seed) => seed,
@@ -56,6 +59,9 @@ pub async fn handle(ctx: &dyn Context, shared: &DevShared, msg: &Message) -> Out
             return super::no_store_db_error_internal(e, "workspace page: seed info read failed")
         }
     };
+    if shared.workspace.offer.frames_site() {
+        return plain(ctx, "Change this site", pages_body(seed.as_ref())).await;
+    }
     // The guide prints the credentials the entry page signs in with
     // (`enter.rs`), while they still open the account.
     let credentials =
@@ -163,127 +169,17 @@ fn body(seed: Option<&SeedInfo>, credentials: Option<(&str, &str)>) -> Markup {
                     }
                 }
             }).id("dev-guide").render())
-            (Card::titled("Tool console", html! {
-                // The same tools, for an agent whose browser has no WebMCP
-                // and can only drive the page: pick one, edit its arguments,
-                // press Run, read the result. Every control is filled in by
-                // `dev.js` from the list it publishes to WebMCP, and Run
-                // calls the same function an agent's tool call would — so
-                // this pane cannot offer a tool the page does not have, or
-                // run one differently.
-                p {
-                    "Every tool this page publishes, runnable by hand. Choose a tool, edit its \
-                     arguments as JSON, and press Run; the result appears below. A tool that \
-                     changes the site refreshes this page exactly as an agent's call would."
-                }
-                // Two columns from 900px: what the tool is (select,
-                // description, schema) beside what to call it with (the
-                // arguments, Run, the result).
-                div .dev-console__grid {
-                    div {
-                        div .form-group {
-                            label .form-label for="dev-console-tool" { "Tool" }
-                            select #dev-console-tool .form-select {}
-                        }
-                        p #dev-console-description {}
-                        details .dev-disclosure {
-                            summary { "Input schema" }
-                            pre #dev-console-schema {}
-                        }
-                    }
-                    div {
-                        div .form-group {
-                            label .form-label for="dev-console-args" { "Arguments (JSON)" }
-                            textarea #dev-console-args spellcheck="false" {}
-                        }
-                        div .dev-editor-actions {
-                            // Ships `disabled`: there is nothing to run until
-                            // `dev.js` has fetched the tools. A secondary:
-                            // the page's one primary is the editor's Save.
-                            (Action::secondary("Run", ActionTarget::Delegated("dev-console-run"))
-                                .id("dev-console-run")
-                                .disabled(true)
-                                .render())
-                        }
-                        // What a screen reader hears when a run ends: one
-                        // short sentence ("Run finished: ok" / "…: error"),
-                        // written by `dev.js`. Always rendered — a live
-                        // region that only appears with its text is not
-                        // reliably announced.
-                        div #dev-console-status .sr-only role="status" {}
-                        // `output` rather than `pre` because it is labelable,
-                        // so the "Result" label names it. `aria-live="off"`
-                        // overrides the implicit status role an `output`
-                        // carries: the result can be pages of JSON, which is
-                        // for reading, not for announcing — the run's outcome
-                        // is announced by `#dev-console-status` above. The
-                        // block around it stays hidden while it is empty
-                        // (dev.css), so no "Result" label stands over nothing.
-                        div .dev-console__result {
-                            label .form-label for="dev-console-result" { "Result" }
-                            output #dev-console-result for="dev-console-args" aria-live="off" {}
-                        }
-                    }
-                }
-            }).id("dev-console").render())
-            (Card::titled("Files", html! {
-                // Each entry is a `button` (`dev.js`'s `loadFiles`): opening
-                // a file is an action on this page, not a navigation.
-                ul #dev-file-list aria-label="Workspace files" {}
-            })
-            .action(Action::secondary("New file", ActionTarget::Delegated("dev-new-file")))
-            .id("dev-files")
-            .render())
-            (Card::titled("Editor", html! {
-                // The open file's path, which `dev.js` writes here, is the
-                // textarea's label: "site/index.html" is what the box holds.
-                label #dev-editor-title .dev-editor__path for="dev-editor-text" { "No file open" }
-                textarea #dev-editor-text spellcheck="false" {}
-                div .dev-editor-actions {
-                    (Action::primary("Save", ActionTarget::Delegated("dev-save")).id("dev-save").render())
-                    (Action::quiet_danger("Delete", ActionTarget::Delegated("dev-delete")).render())
-                }
-            }).id("dev-editor").render())
-            (Card::titled("Live site", html! {
-                // `sandbox` is NOT a prompt-injection boundary, and cannot
-                // be one while this frame carries `allow-same-origin` on
-                // same-origin content: the framed page can read and write
-                // the parent's WebMCP registries (`parent.navigator.modelContext`,
-                // `parent.document.modelContext`, including `registerTool`)
-                // and `parent.__impresspressWebmcp` (set by `webmcp.js`,
-                // which every SSR page — this one included — loads), and
-                // per the HTML spec a same-origin frame with both
-                // `allow-scripts` and `allow-same-origin` can drop its own
-                // `sandbox` attribute and re-navigate itself out of the
-                // sandbox altogether. `allow-same-origin` is unavoidable
-                // without a distinct preview origin: without it the framed
-                // site's own `/b/products/*` calls are cross-origin and
-                // CORS-blocked, and the storefront widget dies. What this
-                // attribute actually buys is narrower — no top-level
-                // navigation of the parent, no modals, no downloads, no
-                // pointer-lock/presentation — and needs none of the above
-                // reasoning to justify: any script on `/` already runs
-                // same-origin with the admin's session cookie regardless of
-                // this iframe. What the sandbox actually relies on: the
-                // framed content IS the admin's own site (design §2 — the
-                // `shop_*`/`dev_*` tools exist only on this trusted,
-                // browser-local instance) and every tool call is authorized
-                // server-side, not the browser tab it happens to render in.
-                // A distinct preview origin (or a credentialless frame,
-                // which would lose the service worker `webmcp.js` needs) is
-                // the real fix and is a tracked follow-up — this attribute
-                // does not provide isolation from the parent today.
-                iframe #dev-preview-frame
-                    src="/"
-                    sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-                    title="Live site" {}
-            }).id("dev-preview").render())
+            (console_pane(
+                "Every tool this page publishes, runnable by hand. Choose a tool, edit its \
+                 arguments as JSON, and press Run; the result appears below. A tool that \
+                 changes the site refreshes this page exactly as an agent's call would."
+            ))
+            (files_pane())
+            (editor_pane())
+            (preview_pane("Live site"))
             (Card::titled("Progress", html! {
                 ol #dev-progress-steps {}
-                // Focusable so its scroll can be driven from the keyboard;
-                // `role="log"` because new lines are appended at the end and
-                // only those are news.
-                pre #dev-log role="log" aria-label="Activity log" tabindex="0" {}
+                (log_box())
             }).id("dev-progress").render())
             (Card::titled("Build and export", html! {
                 // Both ship `disabled`, and that is the honest default: this
@@ -344,6 +240,294 @@ fn body(seed: Option<&SeedInfo>, credentials: Option<(&str, &str)>) -> Markup {
     }
 }
 
+/// The pane an agent whose browser has no WebMCP runs the tools from, with the
+/// `words` that say what it is for.
+fn console_pane(words: &str) -> Markup {
+    Card::titled(
+        "Tool console",
+        html! {
+            // The same tools, for an agent whose browser has no WebMCP
+            // and can only drive the page: pick one, edit its arguments,
+            // press Run, read the result. Every control is filled in by
+            // `dev.js` from the list it publishes to WebMCP, and Run
+            // calls the same function an agent's tool call would — so
+            // this pane cannot offer a tool the page does not have, or
+            // run one differently.
+            p { (words) }
+            // Two columns from 900px: what the tool is (select,
+            // description, schema) beside what to call it with (the
+            // arguments, Run, the result).
+            div .dev-console__grid {
+                div {
+                    div .form-group {
+                        label .form-label for="dev-console-tool" { "Tool" }
+                        select #dev-console-tool .form-select {}
+                    }
+                    p #dev-console-description {}
+                    details .dev-disclosure {
+                        summary { "Input schema" }
+                        pre #dev-console-schema {}
+                    }
+                }
+                div {
+                    div .form-group {
+                        label .form-label for="dev-console-args" { "Arguments (JSON)" }
+                        textarea #dev-console-args spellcheck="false" {}
+                    }
+                    div .dev-editor-actions {
+                        // Ships `disabled`: there is nothing to run until
+                        // `dev.js` has fetched the tools. A secondary:
+                        // the page's one primary is the editor's Save.
+                        (Action::secondary("Run", ActionTarget::Delegated("dev-console-run"))
+                            .id("dev-console-run")
+                            .disabled(true)
+                            .render())
+                    }
+                    // What a screen reader hears when a run ends: one
+                    // short sentence ("Run finished: ok" / "…: error"),
+                    // written by `dev.js`. Always rendered — a live
+                    // region that only appears with its text is not
+                    // reliably announced.
+                    div #dev-console-status .sr-only role="status" {}
+                    // `output` rather than `pre` because it is labelable,
+                    // so the "Result" label names it. `aria-live="off"`
+                    // overrides the implicit status role an `output`
+                    // carries: the result can be pages of JSON, which is
+                    // for reading, not for announcing — the run's outcome
+                    // is announced by `#dev-console-status` above. The
+                    // block around it stays hidden while it is empty
+                    // (dev.css), so no "Result" label stands over nothing.
+                    div .dev-console__result {
+                        label .form-label for="dev-console-result" { "Result" }
+                        output #dev-console-result for="dev-console-args" aria-live="off" {}
+                    }
+                }
+            }
+        },
+    )
+    .id("dev-console")
+    .render()
+}
+
+/// The list of the files, one of which [`editor_pane`] holds.
+fn files_pane() -> Markup {
+    Card::titled(
+        "Files",
+        html! {
+            // Each entry is a `button` (`dev.js`'s `loadFiles`): opening
+            // a file is an action on this page, not a navigation.
+            ul #dev-file-list aria-label="Workspace files" {}
+        },
+    )
+    .action(Action::secondary(
+        "New file",
+        ActionTarget::Delegated("dev-new-file"),
+    ))
+    .id("dev-files")
+    .render()
+}
+
+/// The file that is open.
+fn editor_pane() -> Markup {
+    Card::titled("Editor", html! {
+        // The open file's path, which `dev.js` writes here, is the
+        // textarea's label: "site/index.html" is what the box holds.
+        label #dev-editor-title .dev-editor__path for="dev-editor-text" { "No file open" }
+        textarea #dev-editor-text spellcheck="false" {}
+        div .dev-editor-actions {
+            (Action::primary("Save", ActionTarget::Delegated("dev-save")).id("dev-save").render())
+            (Action::quiet_danger("Delete", ActionTarget::Delegated("dev-delete")).render())
+        }
+    }).id("dev-editor").render()
+}
+
+/// The site as it is now, in a frame, under `title`.
+fn preview_pane(title: &str) -> Markup {
+    Card::titled(
+        title,
+        html! {
+            // `sandbox` is NOT a prompt-injection boundary, and cannot
+            // be one while this frame carries `allow-same-origin` on
+            // same-origin content: the framed page can read and write
+            // the parent's WebMCP registries (`parent.navigator.modelContext`,
+            // `parent.document.modelContext`, including `registerTool`)
+            // and `parent.__impresspressWebmcp` (set by `webmcp.js`,
+            // which every SSR page — this one included — loads), and
+            // per the HTML spec a same-origin frame with both
+            // `allow-scripts` and `allow-same-origin` can drop its own
+            // `sandbox` attribute and re-navigate itself out of the
+            // sandbox altogether. `allow-same-origin` is unavoidable
+            // without a distinct preview origin: without it the framed
+            // site's own `/b/products/*` calls are cross-origin and
+            // CORS-blocked, and the storefront widget dies. What this
+            // attribute actually buys is narrower — no top-level
+            // navigation of the parent, no modals, no downloads, no
+            // pointer-lock/presentation — and needs none of the above
+            // reasoning to justify: any script on `/` already runs
+            // same-origin with the admin's session cookie regardless of
+            // this iframe. What the sandbox actually relies on: the
+            // framed content IS the admin's own site (design §2 — the
+            // `shop_*`/`dev_*` tools exist only on this trusted,
+            // browser-local instance) and every tool call is authorized
+            // server-side, not the browser tab it happens to render in.
+            // A distinct preview origin (or a credentialless frame,
+            // which would lose the service worker `webmcp.js` needs) is
+            // the real fix and is a tracked follow-up — this attribute
+            // does not provide isolation from the parent today.
+            iframe #dev-preview-frame
+                src="/"
+                sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+                title=(title) {}
+        },
+    )
+    .id("dev-preview")
+    .render()
+}
+
+/// The id of the pane with the download, in a sandbox of pages. The bar over
+/// the site leads to it ([`super::enter`]).
+pub(super) const DOWNLOAD_PANE_ID: &str = "dev-download";
+
+/// The body in a sandbox of pages: the panes for the site's files, and none for
+/// what is not offered there.
+///
+/// Whoever reads it had a site made and wants to change it. So it speaks to
+/// that person first and to their agent second, prints no password, and is no
+/// page of the administration ([`plain`]). `dev.js` leaves alone what a pane
+/// that is not here would hold.
+fn pages_body(seed: Option<&SeedInfo>) -> Markup {
+    html! {
+        // Shown by `dev.js` when the session has ended.
+        div #dev-signed-out .dev-signed-out role="alert" hidden {
+            "You were signed out because this page was open for a while. What you typed is still \
+             here. "
+            a href=(super::ENTER_PATH) target="_blank" { "Open the workspace in a new tab" }
+            ", then come back to this one and press Save. After that, reload this page."
+        }
+        div .dev-workspace {
+            (Card::titled("How this works", html! {
+                p {
+                    "Change the site here yourself, or let an AI agent do it. Every change is \
+                     on " a href="/" { "the site" } " at once. The site is a draft: it is kept \
+                     only in this browser."
+                }
+                ul .dev-guide__facts {
+                    li {
+                        strong { "Yourself: " }
+                        "choose a file below, change it and press Save. For a new page press \
+                         New file and give it a name such as " code { "site/news.html" } "."
+                    }
+                    li {
+                        strong { "With an agent: " }
+                        "the site is in this browser only, so the agent has to work in this same \
+                         browser. Let it open " code { (super::ENTER_PATH) } " on this site, and \
+                         tell it what the site is for."
+                    }
+                    li {
+                        strong { "What visitors wrote " }
+                        "with the contact form is under "
+                        a href=(super::messages::PATH) { "Messages" } "."
+                    }
+                    li {
+                        strong { "For the agent: " }
+                        "start with " code { "dev_status" } ". Before you write, read what "
+                        code { "dev_read_reference" } " returns: " code { "markdown" }
+                        " has the rules for a page"
+                        @if seed.is_some() {
+                            ", " code { "site_markdown" } " is about this site"
+                        }
+                        ". " code { "dev_rollback" } " brings an earlier version back, and "
+                        code { "site_read_messages" } " lists what visitors wrote. "
+                        // Written by `dev.js`, which knows what this browser has.
+                        span #dev-webmcp-status {}
+                    }
+                }
+                @if let Some(seed) = seed {
+                    details .dev-disclosure {
+                        summary { "What you can tell your agent" }
+                        pre #dev-suggested-prompt { (seed.suggested_prompt) }
+                    }
+                }
+            }).id("dev-guide").render())
+            (console_pane(
+                "For an agent. The tools it changes the site with, for one that is not handed \
+                 them by the browser: choose a tool, edit its arguments as JSON and press Run. \
+                 The result appears below."
+            ))
+            (files_pane())
+            (editor_pane())
+            (preview_pane("Your site"))
+            (Card::titled("Download", html! {
+                p { "A zip file with your site's pages, styles and pictures as they are now." }
+                // Disabled until `dev.js` knows that there is a site.
+                (Action::secondary("Download the site", ActionTarget::Delegated("dev-export"))
+                    .id("dev-export")
+                    .disabled(true)
+                    .render())
+            }).id(DOWNLOAD_PANE_ID).render())
+            (Card::titled("Log", html! {
+                p {
+                    "What this page did, line by line. It is there to look a problem up; you do \
+                     not need it to change the site."
+                }
+                (log_box())
+            }).id("dev-log-pane").render())
+        }
+        script type="module" src="/b/dev/static/dev.js" {}
+        // Delete asks in the dialog every page of the administration has, and
+        // through its script. A plain page has neither.
+        (confirm_dialog())
+        script src=(ui::assets::chrome_js_url()) defer {}
+    }
+}
+
+/// What the page did, a line each.
+fn log_box() -> Markup {
+    html! {
+        // Focusable so its scroll can be driven from the keyboard;
+        // `role="log"` because new lines are appended at the end and
+        // only those are news.
+        pre #dev-log role="log" aria-label="Activity log" tabindex="0" {}
+    }
+}
+
+/// Serve a page for whoever has the site made, in a sandbox of pages: `title`
+/// over `body`, and the way back to the site. No navigation of the
+/// administration, and nothing that leads there.
+pub(super) async fn plain(ctx: &dyn Context, title: &str, body: Markup) -> OutputStream {
+    let config = match ui::SiteConfig::load(ctx).await {
+        Ok(config) => config,
+        Err(e) => {
+            return super::no_store_db_error_internal(e, "sandbox page: site config read failed")
+        }
+    };
+    let page = PublicPage {
+        title,
+        config: &config,
+        meta_description: None,
+        // In words, below: the template's own is an arrow.
+        back_url: None,
+        bg_color: None,
+        accent_color: None,
+        footer: None,
+    };
+    let markup = public_page(
+        page,
+        html! {
+            link rel="stylesheet" href="/b/dev/static/dev.css";
+            div .public-page__head .dev-plain__head {
+                p { a href="/" { "Back to the site" } }
+                h1 { (title) }
+            }
+            (body)
+        },
+    );
+    no_store().body(
+        markup.into_string().into_bytes(),
+        "text/html; charset=utf-8",
+    )
+}
+
 /// Serve `/b/dev/static/dev.js`, as the sandbox's offer has it.
 pub fn handle_script(shared: &DevShared, msg: &Message) -> OutputStream {
     let offer = shared.workspace.offer;
@@ -392,8 +576,18 @@ pub fn handle_bar_script(msg: &Message) -> OutputStream {
     )
 }
 
-/// The three page assets and the bar's script are the block's only responses
-/// that are not `no-store`.
+/// Serve [`super::messages::SCRIPT_PATH`].
+pub fn handle_messages_script(msg: &Message) -> OutputStream {
+    asset(
+        msg,
+        assets::messages_js().as_bytes(),
+        "application/javascript; charset=utf-8",
+        assets::messages_js_hash(),
+    )
+}
+
+/// The pages' scripts, their stylesheet and the bar's script are the block's
+/// only responses that are not `no-store`.
 ///
 /// `no-cache` still means "revalidate before every use", so a rebuilt bundle
 /// is never served from a stale cache — these URLs carry no content hash, so
@@ -421,42 +615,116 @@ fn asset(msg: &Message, bytes: &'static [u8], content_type: &str, hash: &str) ->
 mod tests {
     use super::{super::Offer, *};
 
+    /// The body of the workspace page in a sandbox that offers `offer`.
+    fn body_of(offer: Offer) -> String {
+        match offer {
+            Offer::Everything => body(None, None),
+            Offer::Pages => pages_body(None),
+        }
+        .into_string()
+    }
+
     /// The ids `dev.js` looks up must exist in the markup it is served with.
     /// The two halves ship in the same crate and are only ever deployed
     /// together, so a rename that hits one and not the other is a defect this
     /// test can see without a browser.
+    ///
+    /// Some belong to a pane that only a sandbox that offers everything has:
+    /// the ladder of an activation, and the compiler's row. The script asks
+    /// whether they are there.
     #[test]
     fn every_id_dev_js_looks_up_is_in_the_document() {
-        let html = body(None, None).into_string();
-        for id in [
-            "dev-log",
-            "dev-progress-steps",
-            "dev-preview-frame",
-            "dev-file-list",
-            "dev-editor-text",
-            "dev-editor-title",
-            "dev-save",
-            "dev-compile",
-            "dev-compile-block",
-            "dev-compiler-version",
-            "dev-webmcp-status",
-            "dev-console-tool",
-            "dev-console-description",
-            "dev-console-schema",
-            "dev-console-args",
-            "dev-console-run",
-            "dev-console-result",
-            "dev-console-status",
+        let everywhere = [
+            ("dev-guide", vec!["dev-webmcp-status"]),
+            (
+                "dev-console",
+                vec![
+                    "dev-console-tool",
+                    "dev-console-description",
+                    "dev-console-schema",
+                    "dev-console-args",
+                    "dev-console-run",
+                    "dev-console-result",
+                    "dev-console-status",
+                ],
+            ),
+            ("dev-files", vec!["dev-file-list"]),
+            (
+                "dev-editor",
+                vec!["dev-editor-text", "dev-editor-title", "dev-save"],
+            ),
+            ("dev-preview", vec!["dev-preview-frame"]),
+        ];
+        let everything = [
+            ("dev-progress", vec!["dev-progress-steps", "dev-log"]),
+            (
+                "dev-actions",
+                vec![
+                    "dev-compile",
+                    "dev-compile-block",
+                    "dev-compiler-version",
+                    "dev-export",
+                ],
+            ),
+        ];
+        let pages = [
+            ("dev-log-pane", vec!["dev-log"]),
+            (DOWNLOAD_PANE_ID, vec!["dev-export"]),
+        ];
+        for (offer, own, others) in [
+            (Offer::Everything, &everything, &pages),
+            (Offer::Pages, &pages, &everything),
         ] {
-            assert!(
-                assets::dev_js(Offer::Everything).contains(&format!("'{id}'")),
-                "{id} is not looked up by dev.js — drop it or wire it"
-            );
-            assert!(
-                html.contains(&format!("id=\"{id}\"")),
-                "{id} missing from the document"
+            let html = body_of(offer);
+            let js = assets::dev_js(offer);
+            for (pane, ids) in everywhere.iter().chain(own) {
+                let start = html
+                    .find(&format!(r#"<section class="card" id="{pane}">"#))
+                    .unwrap_or_else(|| panic!("{offer:?} has no {pane}; {html}"));
+                let end = start + html[start..].find("</section>").expect("a closed pane");
+                for id in ids {
+                    assert!(
+                        js.contains(&format!("'{id}'")),
+                        "{id} is not looked up by dev.js — drop it or wire it"
+                    );
+                    assert!(
+                        html[start..end].contains(&format!("id=\"{id}\"")),
+                        "{offer:?}: {id} missing from {pane}"
+                    );
+                }
+            }
+            for (pane, _) in others {
+                assert!(
+                    !html.contains(&format!("id=\"{pane}\"")),
+                    "{offer:?}: {pane}"
+                );
+            }
+        }
+        // The notice of a sandbox of pages stands over the panes.
+        for offer in Offer::ALL {
+            assert_eq!(
+                body_of(offer).contains(r#"id="dev-signed-out""#),
+                offer == Offer::Pages
             );
         }
+        // And is not seen until `dev.js` shows it.
+        let notice = r#"<div class="dev-signed-out" id="dev-signed-out" role="alert" hidden>"#;
+        assert!(body_of(Offer::Pages).contains(notice));
+        // And there is no other id it looks up.
+        let known: std::collections::BTreeSet<&str> = everywhere
+            .iter()
+            .chain(&everything)
+            .chain(&pages)
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .chain(["dev-signed-out"])
+            .collect();
+        let looked_up = regex::Regex::new(r"document\.getElementById\('([^']+)'\)").unwrap();
+        let js = assets::dev_js(Offer::Everything);
+        let asked: std::collections::BTreeSet<&str> = looked_up
+            .captures_iter(js)
+            .map(|c| c.get(1).expect("an id").as_str())
+            .collect();
+        assert_eq!(asked, known);
     }
 
     /// Every form control in the document has an accessible name, and every
@@ -473,7 +741,15 @@ mod tests {
             guide_markdown: String::new(),
             llms_text: None,
         };
-        let html = body(Some(&seed), Some(("a@example.com", "pw"))).into_string();
+        for html in [
+            body(Some(&seed), Some(("a@example.com", "pw"))).into_string(),
+            pages_body(Some(&seed)).into_string(),
+        ] {
+            assert_controls_are_labelled(&html);
+        }
+    }
+
+    fn assert_controls_are_labelled(html: &str) {
         let element = regex::Regex::new(r#"<(\w+)\b([^>]*)>"#).unwrap();
         let attr = |attrs: &str, name: &str| {
             regex::Regex::new(&format!(r#"\b{name}="([^"]*)""#))
@@ -484,7 +760,7 @@ mod tests {
         let mut tags_by_id = std::collections::HashMap::new();
         let mut label_targets = Vec::new();
         let mut controls = Vec::new();
-        for c in element.captures_iter(&html) {
+        for c in element.captures_iter(html) {
             let (tag, attrs) = (c[1].to_string(), c[2].to_string());
             if let Some(id) = attr(&attrs, "id") {
                 tags_by_id.insert(id, tag.clone());
@@ -509,7 +785,7 @@ mod tests {
             );
         }
         assert!(
-            controls.len() >= 5,
+            controls.len() >= 4,
             "only {} controls found",
             controls.len()
         );
@@ -558,16 +834,18 @@ mod tests {
             );
         }
         assert!(!html.contains("dev-pane"), "{html}");
-        assert_eq!(
-            crate::test_support::dom::visible_primaries(&html).0,
-            vec![r#"button.btn.btn--primary "Save""#.to_string()],
-            "{html}"
-        );
-        assert!(
-            crate::test_support::dom::card_level_inside_card(&html).is_empty(),
-            "{html}"
-        );
-        assert!(!html.contains("<h2>"), "a bare h2 is left; {html}");
+        for html in Offer::ALL.map(body_of) {
+            assert_eq!(
+                crate::test_support::dom::visible_primaries(&html).0,
+                vec![r#"button.btn.btn--primary "Save""#.to_string()],
+                "{html}"
+            );
+            assert!(
+                crate::test_support::dom::card_level_inside_card(&html).is_empty(),
+                "{html}"
+            );
+            assert!(!html.contains("<h2>"), "a bare h2 is left; {html}");
+        }
         assert!(
             html.contains(r#"<select class="form-select" id="dev-console-tool">"#),
             "{html}"
@@ -705,15 +983,16 @@ mod tests {
     /// the other is there.
     #[test]
     fn the_script_tag_is_a_module() {
-        let html = body(None, None).into_string();
-        assert!(
-            html.contains(r#"<script type="module" src="/b/dev/static/dev.js">"#),
-            "{html}"
-        );
-        assert!(
-            !html.contains("dev.js\" defer"),
-            "a module script must not also be marked defer"
-        );
+        for html in Offer::ALL.map(body_of) {
+            assert!(
+                html.contains(r#"<script type="module" src="/b/dev/static/dev.js">"#),
+                "{html}"
+            );
+            assert!(
+                !html.contains("dev.js\" defer"),
+                "a module script must not also be marked defer"
+            );
+        }
         assert!(
             assets::dev_js(Offer::Everything).starts_with("import "),
             "the composed script must be the module this tag promises"
@@ -805,6 +1084,25 @@ mod tests {
         in_js.sort();
         assert_eq!(in_markup, in_js);
         assert_eq!(in_markup.len(), 7, "{in_markup:?}");
+        // A sandbox of pages has the buttons for a file, a tool and the
+        // download, and no other.
+        let pages = body_of(Offer::Pages);
+        let own = &pages[..pages.find("<dialog").expect("the shared dialog")];
+        let of_pages: Vec<&str> = verb
+            .captures_iter(own)
+            .map(|c| c.get(1).expect("a verb").as_str())
+            .collect();
+        assert_eq!(
+            of_pages,
+            [
+                "dev-console-run",
+                "dev-new-file",
+                "dev-save",
+                "dev-delete",
+                "dev-export"
+            ]
+        );
+        assert_eq!(own.matches("<button").count(), of_pages.len(), "{own}");
         // Every button the markup ships carries one.
         assert_eq!(
             html.matches("<button").count() - html.matches(r#"data-action="dev-"#).count(),

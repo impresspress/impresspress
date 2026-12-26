@@ -19,6 +19,60 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Your own pages: a native server serves them from their folder
+
+**What changes.** A native server reads the project's pages in
+`frontend/build/`, or else `public/`, where they are, whatever storage it is
+set up with. Nothing is copied: a changed page is there at the next request,
+and a removed one is gone. The server chooses the folder when it starts, in the
+folder it is given (for an app that passes `.`, the one it is started in), and
+logs it. `impresspress build` makes no storage folder and reads no `.env`. An
+app's own binary, started without `impresspress serve`, serves the same pages.
+
+The files of `[[assets.overlay]]` in `impresspress.toml` lie over the pages,
+also with S3. Only the downloaded program reads that file, not an app's own
+binary. A `to` that is absolute, has `..` or a hidden name, or puts a file where
+there is a folder, stops the start.
+
+As in a Cloudflare deploy, links among the pages are passed over. Hidden files
+(`.env`, `.git`) are not pages; `.well-known` is. `/guide` serves
+`guide/index.html`, and `/blog` serves `blog.html` also beside a folder `blog`.
+
+**Who has to act.**
+- Whoever deploys `data/storage` after `impresspress build`, or a binary on its
+  own: take the pages' folder along, next to where the server starts. Without
+  one of the two folders, a server serves the pages that are in its storage, as
+  before. With copies of an earlier build there, these are also the pages that
+  the project no longer has.
+- Whoever put files into `wafer-run/web/site/` in the storage by hand, and has a
+  pages' folder too: move them to that folder, which is now the whole site. If
+  your build makes that folder anew, put them where the build takes them from.
+- Whoever ran an earlier build and has a pages' folder where the server starts:
+  you can then delete `wafer-run/web/site/` in the storage folder, whose copies
+  are no longer used. Do not delete it on a server without a pages' folder:
+  there it is the site.
+- Whoever has pages that are links: put the files themselves there.
+- Whoever has a file of the server's own in the pages' folder: the storage
+  folder, the database, the model cache, the file that `IMPRESSPRESS_ENV_FILE`
+  names, wafer's lock file, a file with AWS credentials, or the one that
+  `PGPASSFILE` names. The server does not start, and makes nothing there. It
+  does not know the key files of a PostgreSQL connection (`sslkey`): keep them
+  out of there yourself. Move the file itself out of the folder, and
+  then change the setting. With only the setting changed, the file that stays
+  there is a page like any other. Move a database together with the files beside
+  it whose names begin with its own (`-wal`, `-shm`): they can hold its latest
+  changes.
+- Whoever has the project's own folder as the pages' folder, through a link:
+  give the pages a folder of their own.
+- Whoever runs the server as a user that may not read the pages' folder: the
+  server does not start, and says why.
+- Whoever embeds a server of their own, not `impresspress_server::run`: put
+  the pages in its storage yourself.
+
+For an app with its own binary, `impresspress serve` becomes that binary once
+it is built (not on Windows): a SIGTERM stops the server, and its exit code is
+the one you get.
+
 ### Tickets: the report form's page may load its challenge
 
 **What changes.** The page with the public report form (`/b/tickets/submit`)
@@ -185,6 +239,32 @@ https for its subdomains too.
 **What to do.** Send the longer value from the web server in front of
 Impresspress. It has to replace the header, not add a second one: a browser reads
 only the first.
+
+### Browser: a site survives a crash of the browser
+
+**What changes.** What an app that runs in the browser saves and stores after a
+crash of the browser is there at every later start, in every Chromium too: the
+database, the stored files and the folders they are in. For that, each start of
+the app's worker makes and removes sixty empty files before it writes anything
+else. That takes some milliseconds and leaves nothing. While the browser has no
+room left for the app, this can fail. It is tried again before every write, and
+what is stored before it succeeds may still be lost after a crash.
+
+An empty file `impresspress.saved` now lies beside `impresspress.db`. It says
+that a database was saved here. A start that finds it, or a stored file, but no
+database does not begin with an empty one: the app stops, says what is missing,
+and offers "Try again" and "Reset local data and reload". It erases nothing by
+itself. A reset that was cut short, because the page was closed say, is finished
+by the next start.
+
+**Why.** Chromium up to 160 can lose what is written after a crash.
+
+**Who has to act.** Nobody, once the new build is online: a visitor's browser
+gets both at the next start of the app. Data that was lost before cannot come
+back. A browser that has stored files but had lost its database shows the screen
+above; the reset removes those files too, and the app starts as on a first visit.
+So does a browser in which another app at the same address (protocol, host and
+port) keeps files in a folder `storage`, and yours was never opened.
 
 ### Browser: a stored file holds the bytes it was given
 
@@ -3350,8 +3430,9 @@ build refuses them in its `[vars]`. They are the hasher's:
   both Workers' secret NAMES (never values), and if the main Worker holds
   `IMPRESSPRESS_PASSWORD_PEPPER_KEY` or `…_PREVIOUS_KEYS` that the hasher
   does not, it stops before uploading any main Worker version and prints the
-  `wrangler secret put … --name <hasher>` and `wrangler secret delete …
-  --name <worker_name>` commands to run. To do it ahead of time, after
+  `wrangler secret put … --name <hasher>` commands to run. The next deploy
+  prints the `wrangler secret delete … --name <worker_name>` ones, for when it
+  is live. To do it ahead of time, after
   `impresspress build --target cloudflare`:
   1. `npx wrangler deploy --config
      target/impresspress-cloudflare/wrangler-password-hasher.toml` (creates

@@ -31,6 +31,11 @@ use crate::isolate_cell::IsolateCell;
 /// and the runtime refuses any release prefix that does not start here.
 pub const RELEASES_ROOT: &str = ".impresspress/releases/v1";
 
+/// The config of a site's main Worker that a Cloudflare build writes, from the
+/// project's folder. It names the Worker and its account, so a wrangler
+/// command given it with `--config` works there.
+pub const MAIN_WORKER_CONFIG: &str = "target/impresspress-cloudflare/wrangler.toml";
+
 /// Schema version of the `manifest.json` object written under a release
 /// prefix. Part of the asset-set digest, so a bump changes every prefix.
 pub const RELEASE_MANIFEST_SCHEMA_VERSION: u32 = 1;

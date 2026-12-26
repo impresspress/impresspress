@@ -433,6 +433,7 @@ async fn no_workspace_path_answers() {
         "/b/dev",
         "/b/dev/enter",
         "/b/dev/static/bar.js",
+        "/b/dev/messages",
         "/b/dev/api/status",
         "/b/dev/api/files",
         "/b/dev/api/export",

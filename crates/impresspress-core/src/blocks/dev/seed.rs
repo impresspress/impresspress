@@ -144,9 +144,9 @@ pub const SCHEMA_VERSION: u32 = 1;
 ///
 /// Also the service worker's bypass prefix (`impresspress-bundle`'s
 /// `BypassRules::for_bundle` adds it for a `[sandbox] mode` of `"site"` or
-/// `"workspace"`), because these files
-/// are served by the static host and must not be answered from the published
-/// site the runtime owns.
+/// `"workspace"`): these files are served by the static host and not from the
+/// published site the runtime owns. In a workspace that offers pages only the
+/// worker alone fetches them, and there the prefix is not on the list.
 pub const ROOT: &str = "/seed/";
 
 /// The one file whose presence decides whether there is a seed at all.

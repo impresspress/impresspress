@@ -2,7 +2,7 @@
 //!
 //! `cli_args` + `mode` define the parser and mode/target detection.
 //! `flows` contains the four (mode × target) handlers. `helpers` holds
-//! the cross-flow utilities (block discovery, frontend copy, overlay
+//! the cross-flow utilities (block discovery, overlay
 //! application, wasm resolution, static-file HTTP server). `config` is
 //! the `impresspress.toml` schema + walk-up loader. The in-process native
 //! server boot the sealed × native flow runs is `impresspress_server::run`.

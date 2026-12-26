@@ -176,7 +176,8 @@ fn deploy_with(
 ) -> (bool, String, Vec<String>) {
     fs::write(
         answers.join("secrets"),
-        "IMPRESSPRESS_DEPLOY_TOKEN\nWAFER_RUN__AUTH__JWT_SECRET\n",
+        "IMPRESSPRESS_DEPLOY_TOKEN\nWAFER_RUN__AUTH__JWT_SECRET\n\
+         IMPRESSPRESS_PASSWORD_PEPPER_KEY\n",
     )
     .unwrap();
     fs::write(answers.join("preview"), spawn_preview(prepare)).unwrap();
@@ -253,6 +254,20 @@ fn every_wrangler_command_of_a_deploy_works_in_the_projects_account() {
     }
 }
 
+/// Both Workers of these deploys hold a password pepper, which only the
+/// password hasher reads. The deploy goes on, and says how to delete the main
+/// Worker's.
+#[test]
+fn a_deploy_names_the_command_that_deletes_a_pepper_nothing_reads() {
+    let (_, said, _) = deploy(prepared(), Some("/wrangler-candidate.toml"));
+    let command = "with the environment variable CLOUDFLARE_ACCOUNT_ID set to acct:\n     \
+                   wrangler secret delete IMPRESSPRESS_PASSWORD_PEPPER_KEY --name site\n";
+    assert_says(
+        &said,
+        &["once this deploy is live. Delete it there then", command],
+    );
+}
+
 /// Every one of `parts` is in `said`.
 fn assert_says(said: &str, parts: &[&str]) {
     for part in parts {
@@ -316,15 +331,16 @@ fn a_deploy_whose_promotion_failed_names_the_command_that_says_what_is_live() {
     let (ok, said, commands) = deploy(prepared(), Some("versions deploy"));
     assert!(!ok, "{said}");
     let promotion = commands.last().unwrap();
-    let config = promotion
-        .strip_prefix("versions deploy final-1@100% --yes --config ")
-        .unwrap_or_else(|| panic!("{commands:?}\n{said}"));
+    assert!(
+        promotion.starts_with("versions deploy final-1@100% --yes --config "),
+        "{commands:?}\n{said}"
+    );
     assert_says(
         &said,
         &[
             "the database is already migrated for this release",
             "either version final-1 or the previous version is live",
-            &format!("`wrangler deployments status --config {config}`"),
+            "CLOUDFLARE_ACCOUNT_ID set to acct:\n  wrangler deployments status --name site\n",
             "run the deploy again",
         ],
     );

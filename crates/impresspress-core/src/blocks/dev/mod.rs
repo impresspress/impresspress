@@ -85,6 +85,8 @@ pub mod files;
 #[cfg(feature = "block-dev")]
 pub mod generations_api;
 #[cfg(feature = "block-dev")]
+pub mod messages;
+#[cfg(feature = "block-dev")]
 pub mod page;
 #[cfg(feature = "block-dev")]
 pub mod scaffold;
@@ -160,7 +162,8 @@ pub const ENTER_PATH: &str = "/b/dev/enter";
 /// prefix matches, and `/b/dev/enter` also matches `/b/dev`. The two `Public`
 /// rows have to come first, or the `Admin` prefix would claim them: the page
 /// whose whole purpose is to sign a visitor in would demand a session, and so
-/// would the script that the pages of the site ask for.
+/// would the script that the pages of the site ask for. The messages page has a
+/// row for its own way back after a sign-in ([`workspace_route`]).
 ///
 /// A build without `block-dev` has no such list, and registers none of them.
 #[cfg(feature = "block-dev")]
@@ -170,8 +173,24 @@ pub const WORKSPACE_ROUTES: &[(&str, crate::routing::RouteAccess)] = &[
         site_frame::BAR_SCRIPT_PATH,
         crate::routing::RouteAccess::Public,
     ),
+    (messages::PATH, crate::routing::RouteAccess::Admin),
     (ROUTE_PREFIX, crate::routing::RouteAccess::Admin),
 ];
+
+/// One row of [`WORKSPACE_ROUTES`] as the router takes it, in a sandbox that
+/// offers `offer`. In one of pages, whoever opens a page of it without a session
+/// goes through the entry page ([`enter::page_for`]).
+#[cfg(feature = "block-dev")]
+pub fn workspace_route(
+    (prefix, access): &(&str, crate::routing::RouteAccess),
+    offer: Offer,
+) -> crate::routing::ExtraRoute {
+    let route = crate::routing::ExtraRoute::new(*prefix, BLOCK_NAME, *access);
+    match enter::page_for(prefix, offer) {
+        Some(page) => route.signing_in_at(page),
+        None => route,
+    }
+}
 
 /// ABI version of the guest SDK crate (`crates/wafer-guest`) that scaffolded
 /// blocks depend on. Must equal `wafer_guest::WAFER_GUEST_VERSION`, which the
@@ -195,6 +214,10 @@ pub enum Route {
     PageCompilerAdapter,
     /// `GET /b/dev/static/bar.js` — the bar at the end of the site's pages.
     BarScript,
+    /// `GET /b/dev/messages` — the messages sent with the site's contact form.
+    Messages,
+    /// `GET /b/dev/static/messages.js`
+    MessagesScript,
     /// `GET /b/dev/api/status`
     ApiStatus,
     /// `GET /b/dev/api/files`
@@ -249,10 +272,10 @@ pub enum Route {
 /// travels in the JSON body, where it needs no encoding at all.
 #[cfg(feature = "block-dev")]
 pub const ROUTES: &[EndpointRoute<Route>] = &[
-    // The document, its three assets and the bar's script carry no schemas —
-    // there is no JSON contract to describe, and `has_schema()` therefore
-    // keeps all five out of `/openapi.json` exactly as it keeps the HTML pages
-    // of every other block out.
+    // The two documents, their scripts and stylesheet and the bar's script
+    // carry no schemas — there is no JSON contract to describe, and
+    // `has_schema()` therefore keeps them all out of `/openapi.json` exactly
+    // as it keeps the HTML pages of every other block out.
     EndpointRoute::admin(HttpMethod::Get, "/b/dev", Route::Page)
         .summary("The workspace document")
         .description(
@@ -286,13 +309,21 @@ pub const ROUTES: &[EndpointRoute<Route>] = &[
     )
     .summary("The page half of the in-browser compiler protocol"),
     // `Public`, and registered ahead of the prefix, like the entry page: the
-    // pages of the site ask for it, and it holds nothing but two links.
+    // pages of the site ask for it, and it holds nothing but links.
     EndpointRoute::public(
         HttpMethod::Get,
         site_frame::BAR_SCRIPT_PATH,
         Route::BarScript,
     )
     .summary("The bar at the end of the site's pages"),
+    EndpointRoute::admin(HttpMethod::Get, messages::PATH, Route::Messages)
+        .summary("The messages sent with the site's contact form, as a page"),
+    EndpointRoute::admin(
+        HttpMethod::Get,
+        messages::SCRIPT_PATH,
+        Route::MessagesScript,
+    )
+    .summary("The messages page's script"),
     EndpointRoute::admin(HttpMethod::Get, "/b/dev/api/status", Route::ApiStatus)
         .summary("Sandbox status")
         .output(response_schema_of::<contracts::StatusResponse>),
@@ -906,11 +937,13 @@ impl Block for DevBlock {
         // the router; handlers do not re-check the caller's role.
         match route {
             Route::Page => page::handle(ctx, shared, &msg).await,
-            Route::Enter => enter::handle(ctx).await,
+            Route::Enter => enter::handle(ctx, shared.workspace.offer, &msg).await,
             Route::PageScript => page::handle_script(shared, &msg),
             Route::PageStylesheet => page::handle_stylesheet(&msg),
             Route::PageCompilerAdapter => page::handle_compiler_adapter(&msg),
             Route::BarScript => page::handle_bar_script(&msg),
+            Route::Messages => messages::handle(ctx).await,
+            Route::MessagesScript => page::handle_messages_script(&msg),
             Route::ApiStatus => status::handle(ctx, shared).await,
             Route::ApiFilesList => files::handle_list(ctx, shared, &msg).await,
             Route::ApiFilesRead => files::handle_read(ctx, shared, input).await,
@@ -1190,7 +1223,12 @@ mod tests {
         let registered: Vec<&str> = WORKSPACE_ROUTES.iter().map(|(path, _)| *path).collect();
         assert_eq!(
             registered,
-            [ENTER_PATH, site_frame::BAR_SCRIPT_PATH, ROUTE_PREFIX]
+            [
+                ENTER_PATH,
+                site_frame::BAR_SCRIPT_PATH,
+                messages::PATH,
+                ROUTE_PREFIX
+            ]
         );
         for path in public {
             assert!(path.starts_with(ROUTE_PREFIX), "{path}");
