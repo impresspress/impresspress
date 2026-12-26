@@ -228,6 +228,9 @@ function element() {
 ///                 this page beginning — a link, the address bar, an agent's
 ///                 `goto`), before the probe is answered
 /// - `registerFails` — `navigator.serviceWorker.register` rejects with this
+/// - `recoveryLockTaken` — another tab has the recovery lock until
+///                 `giveRecoveryLock()`; waits run out in the next turn
+/// - `onErase`   — called, and waited for, before each removal from OPFS
 /// - `update`    — what the registration's update check finds: `'installs'`,
 ///                 a newer version that installs and then activates (taking
 ///                 the page); `'fails'`, one the browser discards while
@@ -307,6 +310,8 @@ export function loadShell({
   serviceWorkers = true,
   moduleWorkers = true,
   noAddress = 'refuses',
+  onErase,
+  recoveryLockTaken = false,
   directory = 'resolves',
   writable = true
 } = {}) {
@@ -336,6 +341,11 @@ export function loadShell({
     set innerHTML(html) {
       markup = html;
       ui.clear();
+    },
+    // What it held as the page was loaded is no markup here.
+    childNodes: [],
+    replaceChildren() {
+      this.innerHTML = '';
     }
   };
   const document = {
@@ -577,7 +587,10 @@ export function loadShell({
           [...workerListeners].forEach((l) => l({}));
         }, 20);
       }
-      if (update === 'never ends') await installEnd;
+      if (update === 'never ends' && !installEnded) {
+        if (registration) registration.installing ??= version('installing');
+        await installEnd;
+      }
       made = { active: worker, update: async () => {} };
       return made;
     },
@@ -660,6 +673,7 @@ export function loadShell({
           },
           removeEntry: async (name) => {
             events.push(`erase ${name}`);
+            await onErase?.();
             erasedHolding.push([...held]);
             if (eraseFails.includes(name)) {
               throw new DOMException('the file is in use', 'NoModificationAllowedError');
@@ -680,6 +694,8 @@ export function loadShell({
   const held = new Set();
   // The end of the last request for each lock.
   const turns = new Map();
+  let giveRecoveryLock;
+  if (recoveryLockTaken) turns.set(RECOVERY_LOCK, new Promise((given) => (giveRecoveryLock = given)));
   // Each request, with the locks held when it was made.
   const asking = [];
   let takenElsewhere = eraseLockTaken;
@@ -771,7 +787,7 @@ export function loadShell({
     if (ms === DELAYS.browserAnswer && [directory, noAddress].includes('hangs')) {
       return setTimeout(fn, 0);
     }
-    if (ms === DELAYS.control && (!claims || stalls || installs === 'late' || update === 'never ends')) {
+    if (ms === DELAYS.control && (!claims || stalls || installs === 'late' || update === 'never ends' || recoveryLockTaken)) {
       return setTimeout(fn, 0);
     }
     let now;
@@ -865,6 +881,7 @@ export function loadShell({
     registeredHolding,
     heldNow: () => [...held],
     endInstall,
+    giveRecoveryLock,
     asking,
     /// Another tab bringing in a new worker, which takes this page as well. The
     /// one there was takes no page again.

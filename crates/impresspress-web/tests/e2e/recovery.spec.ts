@@ -756,10 +756,16 @@ test('a start that does not answer in time is waited for, and keeps the local da
     expect(await stored(page)).toEqual(expect.arrayContaining([DATABASE, WITNESS]));
     expect(statusLines.filter((line) => line.includes('runtime stopped'))).toEqual([]);
 
-    // The start finishes, and "Keep waiting" is what lets it: the same
-    // worker answers the next probe and the app loads, data intact.
-    server.release();
+    // "Keep waiting" goes back to the page that says what is going on, with
+    // nothing to press.
     await keepWaiting.click();
+    await expect(page.locator('#status')).toBeVisible();
+    await expect(page.locator('#status')).toHaveText(/^Loading /);
+    await expect(page.getByRole('button')).toHaveCount(0);
+
+    // The start finishes, and the same worker answers the probe: the app loads,
+    // data intact.
+    server.release();
     await page.waitForURL(/\/b\/auth\/login/, { timeout: 60_000 });
     await expect(page.locator('input#email')).toBeVisible();
     expect(await stored(page)).toEqual(expect.arrayContaining([DATABASE, WITNESS]));

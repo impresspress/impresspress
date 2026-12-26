@@ -590,15 +590,16 @@ function registerWorker(url) {
 // The worker `registration` is bringing in — its newest version — once it
 // has activated. Fails if that version is discarded instead (its script
 // could not be fetched or evaluated).
-// Once `coming` — all that has to happen before there is a registration to wait
-// for — has settled to it, and its newest version has activated, `go(worker)`;
-// `fail(error)` if one of them fails, or `go` throws. Where `coming` settles to
-// `null` there is nothing to wait for: `go(null)`.
+// One attempt to get a version of the worker in place. Once `bring(attempt)` —
+// all that has to happen before there is a registration to wait for — has settled
+// to it, and its newest version has activated, `go(worker, attempt)`;
+// `fail(error, attempt)` if one of them fails, or `go` throws. Where `bring`
+// settles to `null` there is nothing to wait for: `go(null, attempt)`.
 //
 // A version can install and then not activate for a long time — Chromium
 // has been seen to leave one `installed` with nothing in its way — and a
 // page waiting on it without a word says "Loading…" for ever. The same goes for
-// `coming`: a host can stop in the middle of an answer, and a browser fetches and
+// `bring`: a host can stop in the middle of an answer, and a browser fetches and
 // installs one version after the other, so until that one is over no
 // `register()` and no `update()` settles in any tab. Nothing a page does gets past
 // it, so RECOVERY_LOCK is held all the while, and the others wait for it and ask
@@ -607,43 +608,49 @@ function registerWorker(url) {
 // So if it has not activated within CONTROL_WAIT_MS the person is told and
 // offered the choice (`renderNotStartedUI`), again every CONTROL_WAIT_MS they keep
 // waiting. The wait itself goes on underneath: the moment the version
-// activates, `go` runs, whatever is on screen — a reset waiting here holds
-// the erase lock its replacement is waiting for, so nothing may depend on a
-// click to carry on. Only "Restart it" or the reset end it: `leave` lets go
-// of what the wait holds, and `go` and `fail` are not called.
-async function whenActivated(coming, status, go, fail, leave = () => {}) {
-    let abandoned = false;
+// activates, `go` runs — a reset waiting here holds the erase lock its
+// replacement is waiting for, so nothing may depend on a click to carry on.
+//
+// The question is there only while the attempt waits. When the wait ends it goes
+// (`showLoader`), so nothing can be pressed against `go`. Or "Restart it" or the
+// reset gives the attempt up and starts the next one: `leave` lets go of what this
+// one holds, `go` and `fail` are not called, and `bring` changes nothing any more
+// (`attempt.givenUp`). `attempt.failure` is the death it is about, or `null`,
+// which the next one takes over.
+async function whenActivated(status, bring, go, fail, { failure = null, leave = () => {} } = {}) {
+    const attempt = { failure, givenUp: false };
     let timer = null;
     const ask = (waitedMs) => {
         timer = setTimeout(() => {
             const waited = waitedMs + CONTROL_WAIT_MS;
             renderNotStartedUI(
-                status,
                 waited,
                 () => ask(waited),
-                () => {
-                    abandoned = true;
+                (erase) => {
+                    attempt.givenUp = true;
                     leave();
+                    return recoverFromButton({ erase, after: attempt }, status);
                 },
             );
         }, CONTROL_WAIT_MS);
     };
     ask(0);
-    let worker;
+    let end;
     try {
-        const registration = await coming;
-        worker = registration && (await activated(registration));
+        const registration = await bring(attempt);
+        const worker = registration && (await activated(registration));
+        end = () => go(worker, attempt);
     } catch (error) {
-        clearTimeout(timer);
-        if (!abandoned) fail(error);
-        return;
+        end = () => fail(error, attempt);
     }
+    if (attempt.givenUp) return;
     clearTimeout(timer);
-    if (abandoned) return;
+    showLoader();
+    status.textContent = `Loading ${appTitle()}...`;
     try {
-        await go(worker);
+        await end();
     } catch (error) {
-        fail(error);
+        fail(error, attempt);
     }
 }
 
@@ -802,8 +809,9 @@ async function replaceWorker() {
 
 // A recovery started from a button, then the app from its boot URL — on this
 // same document. `erase` (the reset) says whether it takes the local data
-// with it, and what else this browser keeps for the app; `notStarting` says
-// that it is a button of the not-started screen: a version that is installed and
+// with it, and what else this browser keeps for the app; `failure` is the death
+// the button is about. `after` is the attempt that a button of the not-started
+// screen gave up: its death is this one's, and a version that is installed and
 // waiting then is replaced, never waited for again (`updateUnderway`). If another tab has
 // meanwhile recovered from the same death, a button that keeps the data
 // replaces nothing again: this tab boots onto what that tab left. The reset
@@ -836,7 +844,7 @@ async function replaceWorker() {
 //
 // A step that fails lets the lock go and ends on the stopped screen
 // (`startFailed`), where the person can try again.
-async function recoverFromButton({ erase, failure, notStarting = false }, status) {
+async function recoverFromButton({ erase, failure = null, after = null }, status) {
     // The erase's lock, while this button holds it (see below).
     let release = () => {};
     const letGo = () => {
@@ -848,32 +856,33 @@ async function recoverFromButton({ erase, failure, notStarting = false }, status
         const pressed = await navigator.serviceWorker.getRegistration();
         const at = {
             before: pressed?.active ?? null,
-            notStarting: notStarting && pressed ? pressed.waiting : null,
+            notStarting: (after && pressed?.waiting) ?? null,
         };
         // Before any replacement exists — this button's own, or an update's
         // — so none can load the data before the erase; and before
         // RECOVERY_LOCK (`holdEraseLock` says why).
         if (erase) release = await holdEraseLock();
-        const coming = underRecoveryLock(async () => {
-            if (!erase && failure !== null && (await recoveryOf(failure)) !== null) {
-                return registerWorker((await registeredWorkerUrl()) ?? WORKER_URL);
-            }
-            // An update already bringing a new worker in is that
-            // replacement: registering another over it would discard it.
-            const current = await navigator.serviceWorker.getRegistration();
-            if (
-                current &&
-                (await updateUnderway(current, failure, status, { alreadyIn: !erase, ...at }))
-            ) {
-                return current;
-            }
-            return replaceWorker();
-        });
         await whenActivated(
-            coming,
             status,
-            async (worker) => {
-                if (failure !== null) await recordRecovered(failure);
+            (attempt) => underRecoveryLock(async () => {
+                // The one before has had its turn, and knows by now.
+                if (after) attempt.failure = after.failure;
+                if (!erase && attempt.failure !== null && (await recoveryOf(attempt.failure)) !== null) {
+                    return registerWorker((await registeredWorkerUrl()) ?? WORKER_URL);
+                }
+                // An update already bringing a new worker in is that
+                // replacement: registering another over it would discard it.
+                const current = await navigator.serviceWorker.getRegistration();
+                if (
+                    current &&
+                    (await updateUnderway(current, attempt.failure, status, { alreadyIn: !erase, ...at }))
+                ) {
+                    return current;
+                }
+                return attempt.givenUp ? null : replaceWorker();
+            }),
+            async (worker, attempt) => {
+                if (attempt.failure !== null) await recordRecovered(attempt.failure);
                 if (erase) {
                     const erased = await eraseData();
                     letGo();
@@ -887,15 +896,15 @@ async function recoverFromButton({ erase, failure, notStarting = false }, status
                 }
                 await enterApp(bootUrl(), worker, status, 0);
             },
-            (error) => {
+            (error, attempt) => {
                 letGo();
-                startFailed(failure, error, status);
+                startFailed(attempt.failure, error, status);
             },
-            letGo,
+            { failure, leave: letGo },
         );
     } catch (error) {
         letGo();
-        startFailed(failure, error, status);
+        startFailed(after ? after.failure : failure, error, status);
     }
 }
 
@@ -930,8 +939,8 @@ async function enterWithNewest(target, status, waitedMs) {
         const registration = await navigator.serviceWorker.getRegistration();
         if (!registration) throw new Error('its service worker is no longer registered');
         await whenActivated(
-            registration,
             status,
+            async () => registration,
             (worker) => enterApp(target, worker, status, waitedMs),
             (error) => startFailed(null, error, status),
         );
@@ -952,6 +961,19 @@ function appTitle() {
     return (shown && shown.textContent) || document.title || 'The app';
 }
 
+function loaderCard() {
+    return document.querySelector('.loader') || document.body;
+}
+
+// What the card held before `renderChoices` first replaced it: `#status`, which
+// says what is going on, and the app's name.
+let loader = null;
+
+// Show that again, in the place of a question that is over.
+function showLoader() {
+    if (loader !== null) loaderCard().replaceChildren(...loader);
+}
+
 // Replace the loader card with a title, what happened, what the buttons do,
 // and the buttons. It stays until one of them is clicked — nothing here
 // navigates on its own. A click disables every button, relabels the one
@@ -960,7 +982,8 @@ function appTitle() {
 // Everything is set with `textContent`: a cause is an error string from
 // wherever the runtime failed, not markup.
 function renderChoices({ title, said, next, buttons }) {
-    const card = document.querySelector('.loader') || document.body;
+    const card = loaderCard();
+    loader ??= [...card.childNodes];
     const styles = {
         primary: 'background:#1f6feb;color:#fff;border:0;',
         plain: 'background:#fff;color:#1f2328;border:1px solid #8c959f;',
@@ -1151,11 +1174,10 @@ function renderWaitingUI(target, status, waitedMs, resetting = null) {
 // wait for it again: a wait Chromium has lost the activation of is what they are
 // the way out of. One that is still installing they wait for, and ask again.
 //
-// `leave` ends the wait and lets go of what it was holding — a reset's erase
-// lock — before "Restart it" or the reset starts over: a reset held up
-// behind its own predecessor's lock would wait for ever. "Keep waiting"
-// keeps it.
-function renderNotStartedUI(status, waitedMs, resume, leave) {
+// Those two are `startOver(erase)`: the attempt lets go of what it was holding — a
+// reset's erase lock — before the next one begins, as a reset held up behind its
+// own predecessor's lock would wait for ever. "Keep waiting" keeps it.
+function renderNotStartedUI(waitedMs, resume, startOver) {
     const name = appTitle();
     const STOPPING = 'Waiting for the app to stop…';
     renderChoices({
@@ -1175,24 +1197,9 @@ function renderNotStartedUI(status, waitedMs, resume, leave) {
                 label: 'Restart it',
                 busy: STOPPING,
                 style: 'plain',
-                act: () => {
-                    leave();
-                    return recoverFromButton(
-                        { erase: false, failure: null, notStarting: true },
-                        status,
-                    );
-                },
+                act: () => startOver(false),
             },
-            {
-                ...resetButton(null, status, STOPPING),
-                act: () => {
-                    leave();
-                    return recoverFromButton(
-                        { erase: true, failure: null, notStarting: true },
-                        status,
-                    );
-                },
-            },
+            { ...resetButton(null, null, STOPPING), act: () => startOver(true) },
         ],
     });
 }
@@ -1200,7 +1207,8 @@ function renderNotStartedUI(status, waitedMs, resume, leave) {
 // What this load does about a dead runtime, decided — and, where it is a
 // recovery, done — holding RECOVERY_LOCK:
 //
-// - `none`      nothing was reported: an ordinary boot.
+// - `none`      nothing was reported: an ordinary boot. Or the person has given
+//               this attempt up: the next one does what there is to do.
 // - `joined`    the death reported has already been recovered from by
 //               another tab. Nothing is replaced or erased; the worker that
 //               tab registered has taken this page too, or will when asked,
@@ -1223,9 +1231,10 @@ function renderNotStartedUI(status, waitedMs, resume, leave) {
 // way out. `wentOnFrom` keeps which death that was: if the same one answers all
 // the same (`enterApp`), going on again would only come back here.
 let wentOnFrom = '';
-async function recoverIfStopped(status) {
+async function recoverIfStopped(status, attempt) {
     return underRecoveryLock(async () => {
         const failure = await takeStopCause();
+        attempt.failure = failure;
         if (failure === null) return { kind: 'none' };
         if ((await recoveryOf(failure)) !== null) {
             wentOnFrom = failure.id;
@@ -1241,6 +1250,7 @@ async function recoverIfStopped(status) {
             wentOnFrom = failure.id;
             return { kind: 'updating', registration: current, failure };
         }
+        if (attempt.givenUp) return { kind: 'none' };
         if (failure.stage === STAGE_CONTENT) return { kind: 'stopped', failure, spent };
         status.textContent =
             stoppedText(failure) +
@@ -1537,8 +1547,8 @@ async function boot() {
         // caches (`dropCaches`). What the app stored in this browser is
         // kept: only the person erases it, with "Reset".
         let recovery;
-        const start = async () => {
-            recovery = await recoverIfStopped(status);
+        const start = async (attempt) => {
+            recovery = await recoverIfStopped(status, attempt);
             if (recovery.kind === 'stopped') return null;
             if (recovery.kind === 'unreplaced') throw recovery.error;
 
@@ -1555,6 +1565,7 @@ async function boot() {
             if (recovery.kind === 'recovered' || recovery.kind === 'updating') {
                 return recovery.registration;
             }
+            if (attempt.givenUp) return null;
             status.textContent = 'Registering Service Worker...';
             // WORKER_URL says which script URL, and why it is not always the
             // same.
@@ -1571,18 +1582,17 @@ async function boot() {
             return registration;
         };
         await whenActivated(
-            start(),
             status,
+            start,
             async (worker) => {
                 if (recovery.kind === 'stopped') {
                     renderStoppedUI(recovery.failure, recovery.spent, status, stoppedText(recovery.failure));
                     return;
                 }
                 if (recovery.registration) await recordRecovered(recovery.failure);
-                status.textContent = `Loading ${appTitle()}...`;
                 await enterApp(destination(), worker, status, 0);
             },
-            (error) => startFailed(recovery?.failure ?? null, error, status),
+            (error, { failure }) => startFailed(failure, error, status),
         );
     } catch (error) {
         startFailed(null, error, status);
