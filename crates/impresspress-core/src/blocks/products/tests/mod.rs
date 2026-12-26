@@ -10,6 +10,7 @@ mod offer_pricing_tests;
 mod offer_schema_tests;
 mod page_chrome_tests;
 mod page_link_tests;
+mod product_check_tests;
 mod provider_tests;
 mod purchase_tests;
 mod repo_door_test;

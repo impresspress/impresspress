@@ -1,6 +1,23 @@
 var productWizardStep=1;
 var productWizardVariableIndex=0;
 var productWizardComponentIndex=0;
+// Set while a check or a save is on its way: the buttons are off.
+var productWizardBusy=false;
+// The button that had the keyboard focus when they were turned off.
+var productWizardPressed=null;
+// Set once a save is complete and the browser is on its way to the next page.
+var productWizardFinished=false;
+// Whether leaving the page would lose something typed.
+var productWizardDirty=false;
+// The offer in words, from the server's last check: what the review shows.
+var productWizardReview=null;
+// The draft an unfinished save already created, and the ids of the offers it
+// wrote there. A retry carries on with them instead of making others; how they
+// stand and what they charge is the server's to say. `unansweredSlug` and
+// `unansweredOffer` are the web address and the pricing of a create that got no
+// usable answer, so the server may hold one whose id never arrived.
+var productWizardDraft=productWizardNoDraft();
+function productWizardNoDraft(){return {productId:'',offerIds:[],unansweredSlug:'',unansweredOffer:null}}
 
 function wizardById(id){return document.getElementById(id)}
 function productWizardTemplate(){
@@ -9,29 +26,87 @@ function productWizardTemplate(){
 }
 function productWizardIsSubscription(){return productWizardTemplate().indexOf('subscription')!==-1}
 function productWizardIsConfigurable(){return productWizardTemplate().indexOf('configurable')===0}
-function productWizardShowError(message,focus){
+// A refusal about one field carries it as `focus`, so whoever shows the
+// message can put it there. `wizardAt` names the field for a parser that only
+// sees the text.
+function wizardRefuse(message,field){throw Object.assign(new Error(message),{focus:field})}
+function wizardAt(field,read){try{return read()}catch(error){if(!error.focus)error.focus=field;throw error}}
+// The text of `field` as a request sends it: without the spaces around it.
+// The field is left showing exactly that, so what is checked, by this script
+// or by the browser, is what is sent and what the author sees.
+function wizardFieldText(field){var text=field.value.trim();if(text!==field.value)field.value=text;return text}
+// Show `message` at `field`, on the step that holds it, or above the steps
+// when it is about no one field.
+function productWizardShowError(message,field){
+  var step=field&&field.closest('[data-wizard-step]');
+  if(step){productWizardShowStep(Number(step.dataset.wizardStep),{field:field,message:message});return}
+  productWizardClearErrors(wizardById('product-wizard-form'));
   var error=wizardById('product-wizard-error');
-  error.textContent=message;error.hidden=false;
-  if(focus&&typeof focus.focus==='function')focus.focus();
-  error.scrollIntoView({block:'center'});
+  error.textContent=message;error.hidden=false;error.scrollIntoView({block:'center'});
 }
-function productWizardClearError(){var error=wizardById('product-wizard-error');error.textContent='';error.hidden=true}
+// Show `message` under `field` and go there, opening the closed sections it
+// is in: a field in one cannot take focus.
+function wizardFieldError(field,message){
+  for(var details=field.closest('details');details;details=details.parentElement.closest('details'))details.open=true;
+  var text=document.createElement('p');
+  text.className='form-error';text.id=field.id+'-error';text.setAttribute('role','alert');text.textContent=message;
+  field.setAttribute('aria-invalid','true');field.setAttribute('aria-describedby',text.id);
+  field.insertAdjacentElement('afterend',text);
+  field.focus({preventScroll:true});field.scrollIntoView({block:'center'});
+}
+function wizardClearFieldErrors(scope){
+  scope.querySelectorAll('.form-error').forEach(function(text){text.remove()});
+  scope.querySelectorAll('[aria-invalid="true"]').forEach(function(field){field.removeAttribute('aria-invalid');field.removeAttribute('aria-describedby')});
+}
+function productWizardClearErrors(scope){
+  var error=wizardById('product-wizard-error');error.textContent='';error.hidden=true;
+  wizardClearFieldErrors(scope);
+}
+// An edit answers the errors beside it: those of its price row, customer
+// field or group of optional fields, else of its step. A limit is often
+// fixed from its other end, so not only the edited field's own.
+function productWizardEdited(field){
+  productWizardDirty=true;
+  productWizardClearErrors(field.closest('.offer-row,.products-form-grid,[data-wizard-step]')||wizardById('product-wizard-form'));
+}
 function productWizardSlug(value){
-  return value.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,160).replace(/-+$/,'');
+  return value.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,wizardById('wizard-slug').maxLength).replace(/-+$/,'');
 }
-function productWizardTemplateChanged(){
+// The most a billing interval may count depends on its unit, so each unit's
+// option carries it and `wizardIntervalCount` reads the chosen one's. The count
+// field's `max` is only the browser's hint.
+function wizardIntervalChanged(select){wizardById(select.dataset.countField).max=select.selectedOptions[0].dataset.maxCount}
+function wizardIntervalCount(select){return wizardWholeNumber(wizardById(select.dataset.countField),'Every',select.selectedOptions[0].dataset.maxCount)}
+// Show the fields the picked template uses. It writes nothing into them.
+function productWizardShowTemplateFields(){
   var subscription=productWizardIsSubscription();
   var configurable=productWizardIsConfigurable();
   document.querySelectorAll('[data-subscription-field]').forEach(function(el){el.hidden=!subscription});
+  document.querySelectorAll('[data-one-time-field]').forEach(function(el){el.hidden=subscription});
   document.querySelectorAll('[data-simple-pricing]').forEach(function(el){el.hidden=configurable});
   wizardById('wizard-advanced-pricing').hidden=!configurable;
-  if(configurable&&wizardById('wizard-variables').children.length===0){
-    addWizardVariable({key:'quantity',label:'Quantity',kind:'integer',required:true,minimum:'1',maximum:'100',step:'1'});
-    addWizardComponent({key:'base',label:'Base price',amount_type:'fixed',amount:'0.00',required:true});
-    addWizardComponent({key:'quantity',label:'Quantity',amount_type:'per_unit',amount:'0.00',input:'quantity',required:true});
-  }
 }
-function productWizardShowStep(step,scrollToStep){
+// Start a configurable template off with an input and the two price rows that
+// use it. Rows the author already has are left as they are, in either list:
+// the three belong together.
+function productWizardSeedTemplateRows(){
+  if(!productWizardIsConfigurable()||wizardById('wizard-variables').children.length>0||wizardById('wizard-components').children.length>0)return;
+  addWizardVariable({key:'quantity',label:'Quantity',kind:'integer',required:true,minimum:'1',maximum:'100',step:'1'});
+  addWizardComponent({key:'base',label:'Base price',amount_type:'fixed',amount:'0.00',required:true});
+  addWizardComponent({key:'quantity',label:'Quantity',amount_type:'per_unit',amount:'0.00',input:'quantity',required:true});
+}
+// A template has been picked: by the author, or by the page for a new product.
+function productWizardTemplatePicked(){productWizardShowTemplateFields();productWizardSeedTemplateRows()}
+// Show `step` and put the keyboard focus on it: at the field of `refusal`
+// (`field`, `message`) when that is why it is shown, else on its heading, from
+// where Tab enters its first control.
+function productWizardShowStep(step,refusal){
+  productWizardDisplayStep(step);
+  if(refusal){wizardFieldError(refusal.field,refusal.message);return}
+  var heading=document.querySelector('[data-wizard-step="'+productWizardStep+'"] h2');
+  heading.tabIndex=-1;heading.focus({preventScroll:true});heading.closest('[data-wizard-step]').scrollIntoView({block:'start'});
+}
+function productWizardDisplayStep(step){
   productWizardStep=Math.max(1,Math.min(5,step));
   document.querySelectorAll('[data-wizard-step]').forEach(function(el){el.hidden=Number(el.dataset.wizardStep)!==productWizardStep});
   // The current step is `aria-current="step"`; a finished one shows its
@@ -51,28 +126,104 @@ function productWizardShowStep(step,scrollToStep){
   wizardById('wizard-save-draft').hidden=productWizardStep!==5;
   wizardById('wizard-publish').hidden=productWizardStep!==5;
   if(productWizardStep===5)renderProductWizardReview();
-  productWizardClearError();
-  var current=document.querySelector('[data-wizard-step="'+productWizardStep+'"]');
-  if(current&&scrollToStep!==false)current.scrollIntoView({block:'start'});
+  productWizardClearErrors(wizardById('product-wizard-form'));
 }
-function productWizardValidateStep(step){
-  if(step===2){
-    var name=wizardById('wizard-name');
-    if(!name.value.trim()){productWizardShowError('Product name is required.',name);return false}
-    var slug=wizardById('wizard-slug');
-    if(slug.value.trim()&&!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug.value.trim())){
-      productWizardShowError('URL slug may contain lowercase letters, numbers, and single hyphens.',slug);return false
+// Ask the server whether it would accept everything up to `step`, and show the
+// first refusal at its field. The browser only refuses what it cannot turn
+// into a request; every limit is the server's, from the same code its create
+// endpoints run.
+async function productWizardCheckStep(step){
+  productWizardClearErrors(wizardById('product-wizard-form'));
+  try{
+    var body={product:productWizardProduct()};
+    if(step>=3)body.offer=step===3?productWizardPricing():buildProductWizardOffer();
+    var checked=await productWizardCheck(body);
+    // A later step's field is not up for judgement yet.
+    var problem=checked.problems.find(function(problem){
+      var field=productWizardFieldFor(problem.field);
+      return !field||Number(field.closest('[data-wizard-step]').dataset.wizardStep)<=step;
+    });
+    if(problem){
+      productWizardShowError(problem.message,productWizardFieldFor(problem.field));
+      if(problem.draft_id)productWizardOfferDraft(problem.draft_id,body.product.slug);
+      return false;
     }
-    var image=wizardById('wizard-image');
-    if(image.value&&!image.checkValidity()){productWizardShowError('Image URL must be a valid absolute URL.',image);return false}
-  }
-  if(step===3){
-    try{buildProductWizardOffer()}catch(error){productWizardShowError(error.message,error.focus);return false}
-  }
-  return true;
+    productWizardReview=checked.review;return true;
+  }catch(error){productWizardShowError(error.message,error.focus);return false}
 }
-function productWizardNext(){if(productWizardValidateStep(productWizardStep))productWizardShowStep(productWizardStep+1)}
-function productWizardPrevious(){productWizardShowStep(productWizardStep-1)}
+// Ask about `body`, as an update of the draft an earlier save left. When that
+// draft has been deleted since, it is forgotten and `body` is a new product.
+async function productWizardCheck(body){
+  var ask=function(id){return productWizardRequest(window.__productWizardConfig.check_url,'POST',id?Object.assign({product_id:id},body):body)};
+  if(!productWizardDraft.productId)return ask();
+  try{return await ask(productWizardDraft.productId)}
+  catch(error){
+    if(error.status!==404)throw error;
+    productWizardDraft=productWizardNoDraft();productWizardShowDraft();
+    wizardById('product-wizard-draft-gone').hidden=false;
+    return ask();
+  }
+}
+// The web address `slug` belongs to one of the user's own drafts: link to it
+// beside the error. When an unanswered create here sent that address, and the
+// fields still give it, the draft may be the one it made, so the user may also
+// carry on with it. The choice is theirs, by the age the error states: an
+// older draft at that address looks the same.
+function productWizardOfferDraft(id,slug){
+  var text=wizardById('wizard-slug-error'),link=document.createElement('a');
+  link.href=window.__productWizardConfig.detail_base_url+encodeURIComponent(id);link.target='_blank';link.rel='noopener';link.textContent='Open the draft';
+  text.append(' ',link);
+  if(slug!==productWizardDraft.unansweredSlug||slug!==productWizardAddress())return;
+  var resume=document.createElement('button');
+  resume.type='button';resume.className='btn btn--secondary btn--sm';resume.dataset.action='pw-continue-draft';resume.dataset.draftId=id;resume.textContent='Continue with that draft';
+  text.append(' ',resume);
+}
+function productWizardContinueDraft(id){
+  if(productWizardBusy)return;
+  productWizardDraft=Object.assign(productWizardNoDraft(),{productId:id});
+  productWizardShowDraft();return productWizardNext();
+}
+// The field a member of the check request came from, or undefined.
+function productWizardFieldFor(path){
+  var fields={'product.name':'wizard-name','product.slug':'wizard-slug','product.currency':'wizard-currency','offer.currency':'wizard-currency','offer.name':'wizard-name','offer.recurring_interval':'wizard-interval','offer.interval_count':'wizard-interval-count','offer.checkout.minimum_total_minor':'wizard-minimum-total','offer.checkout.maximum_total_minor':'wizard-maximum-total','offer.checkout.trial_days':'wizard-trial-days','offer.checkout.collect_shipping_address':'wizard-shipping-address','offer.checkout.allowed_shipping_countries':'wizard-shipping-countries','offer.checkout.shipping_options':'wizard-shipping-options'};
+  var id=fields[path.replace(/\[\d+\]$/,'')];
+  if(id)return wizardById(id);
+  if(path.indexOf('offer.components')===0&&path!=='offer.components'&&!productWizardIsConfigurable())return wizardById('wizard-price');
+  return wizardRowFieldFor(path.replace(/^offer\./,''));
+}
+// The field of the offer editor's rows a member of the offer came from, e.g.
+// `variables.nights.maximum` or `components[1].key`; undefined when the rows
+// have none for it.
+function wizardRowFieldFor(path){
+  var parts=/^(variable|component)s(?:\.(\w+)|\[(\d+)\])\.(.+)$/.exec(path);
+  if(!parts)return undefined;
+  var kind=parts[1],rows=Array.from(document.querySelectorAll('[data-'+kind+'-row]'));
+  var row=parts[3]?rows[Number(parts[3])]:rows.find(function(row){return row.querySelector('[data-'+kind+'-key]').value.trim()===parts[2]});
+  if(!row)return undefined;
+  var members=kind==='variable'
+    ?{key:'variable-key',label:'variable-label',allowed_values:'variable-options',minimum:'variable-min',maximum:'variable-max',step:'variable-step',maximum_length:'variable-length',default_value:'variable-default'}
+    :{key:'component-key',label:'component-label',condition:'condition-input',amount:'component-amount','amount.base_amount_minor':'component-base','amount.units_per_package':'component-package-size','amount.input':'component-input','amount.prices':'component-details','amount.tiers':'component-details'};
+  var member=members[parts[4]];
+  if(parts[4]==='amount'&&['lookup','graduated','volume'].indexOf(row.querySelector('[data-component-type]').value)!==-1)member='component-details';
+  if(parts[4]==='condition'&&row.querySelector('[data-component-condition]').value==='advanced_preserved')member='component-condition';
+  return member&&row.querySelector('[data-'+member+']');
+}
+// Turn the wizard's buttons off while the server is asked, and on again. A
+// button loses the keyboard focus when it is turned off, so it gets it back
+// unless something else has taken it since.
+function productWizardSetBusy(busy){
+  var buttons=['wizard-previous','wizard-next','wizard-save-draft','wizard-publish'].map(wizardById);
+  if(busy)productWizardPressed=buttons.find(function(button){return button===document.activeElement})||null;
+  productWizardBusy=busy;
+  buttons.forEach(function(button){button.disabled=busy});
+  if(!busy&&productWizardPressed&&!productWizardPressed.hidden&&document.activeElement===document.body)productWizardPressed.focus({preventScroll:true});
+}
+async function productWizardNext(){
+  if(productWizardBusy||productWizardStep===5)return;
+  var step=productWizardStep;productWizardSetBusy(true);
+  try{if(step===1||await productWizardCheckStep(step))productWizardShowStep(step+1)}finally{productWizardSetBusy(false)}
+}
+function productWizardPrevious(){if(!productWizardBusy)productWizardShowStep(productWizardStep-1)}
 
 // One row of the offer editor, cloned from the `<template>` the page renders
 // once (`offer_row_templates` in pages.rs), so the row's markup has one
@@ -152,8 +303,24 @@ function wizardMoneyToMinor(raw,currency){
 // and either refusal carries the field (`focus`) so the caller can mark and
 // focus it.
 function wizardFieldMoney(field,currency){
-  if(!field.value.trim())throw Object.assign(new Error('Enter an amount'),{focus:field});
-  try{return wizardMoneyToMinor(field.value,currency)}catch(error){throw Object.assign(error,{focus:field})}
+  var raw=wizardFieldText(field);
+  if(!raw)throw Object.assign(new Error('Enter an amount'),{focus:field});
+  return wizardAt(field,function(){return wizardMoneyToMinor(raw,currency)});
+}
+// A whole number within the field's own `min` and `max`, which the page
+// renders from the server's limits; `most` is the maximum when the field's own
+// does not decide it. A blank field is refused like any other.
+function wizardWholeNumber(field,label,most){
+  var raw=wizardFieldText(field),minimum=field.getAttribute('min'),maximum=most===undefined?field.getAttribute('max'):most;
+  var value=Number(raw);
+  if(raw===''||!Number.isSafeInteger(value)||(minimum!==null&&value<Number(minimum))||(maximum!==null&&value>Number(maximum)))
+    wizardRefuse(label+' must be a whole number'+(minimum!==null&&maximum!==null?' from '+minimum+' to '+maximum:minimum!==null?' of at least '+minimum:'')+'.',field);
+  return value;
+}
+// The same for a field whose placeholder says what leaving it blank means:
+// `blank` then. A browser reports text it cannot read as blank too.
+function wizardOptionalWholeNumber(field,label,blank){
+  return wizardFieldText(field)===''&&!field.validity.badInput?blank:wizardWholeNumber(field,label);
 }
 function wizardMinorToDisplay(minor,currency){
   var exponent=wizardCurrencyExponent(currency),raw=String(minor).padStart(exponent+1,'0');
@@ -162,25 +329,25 @@ function wizardMinorToDisplay(minor,currency){
 function collectWizardVariables(){
   var variables=[],keys=new Set();
   document.querySelectorAll('[data-variable-row]').forEach(function(row,index){
-    var key=row.querySelector('[data-variable-key]').value.trim();var label=row.querySelector('[data-variable-label]').value.trim();var kind=row.querySelector('[data-variable-kind]').value;
-    if(!/^[A-Za-z0-9_]+$/.test(key))throw new Error('Each customer input needs a unique key using letters, numbers, and underscores.');
-    if(keys.has(key))throw new Error('Customer input keys must be unique: '+key);keys.add(key);
-    if(!label)throw new Error('Each customer input needs a label.');
+    var key=wizardFieldText(row.querySelector('[data-variable-key]'));var label=wizardFieldText(row.querySelector('[data-variable-label]'));var kind=row.querySelector('[data-variable-kind]').value;
+    if(!/^[A-Za-z0-9_]+$/.test(key))wizardRefuse('Each customer input needs a unique key using letters, numbers, and underscores.',row.querySelector('[data-variable-key]'));
+    if(keys.has(key))wizardRefuse('Customer input keys must be unique: '+key,row.querySelector('[data-variable-key]'));keys.add(key);
+    if(!label)wizardRefuse('Each customer input needs a label.',row.querySelector('[data-variable-label]'));
     var variable={key:key,kind:kind,label:label,required:row.querySelector('[data-variable-required]').checked,visibility:row.querySelector('[data-variable-visibility]').value,sort_order:index};
-    var minimum=row.querySelector('[data-variable-min]').value.trim(),maximum=row.querySelector('[data-variable-max]').value.trim(),step=row.querySelector('[data-variable-step]').value.trim();
+    var minimum=wizardFieldText(row.querySelector('[data-variable-min]')),maximum=wizardFieldText(row.querySelector('[data-variable-max]')),step=wizardFieldText(row.querySelector('[data-variable-step]'));
     if((kind==='integer'||kind==='number'||kind==='date'||kind==='date_time')&&minimum)variable.minimum=minimum;
     if((kind==='integer'||kind==='number'||kind==='date'||kind==='date_time')&&maximum)variable.maximum=maximum;
     if((kind==='integer'||kind==='number')&&step)variable.step=step;
     if(kind==='select'||kind==='multi_select'){
-      variable.allowed_values=row.querySelector('[data-variable-options]').value.split(',').map(function(v){return v.trim()}).filter(Boolean);
-      if(variable.allowed_values.length===0)throw new Error('Choice input '+key+' needs at least one allowed value.');
+      variable.allowed_values=wizardFieldText(row.querySelector('[data-variable-options]')).split(',').map(function(v){return v.trim()}).filter(Boolean);
+      if(variable.allowed_values.length===0)wizardRefuse('Choice input '+key+' needs at least one allowed value.',row.querySelector('[data-variable-options]'));
     }
-    var help=row.querySelector('[data-variable-help]').value.trim(),defaultRaw=row.querySelector('[data-variable-default]').value.trim(),maximumLength=Number(row.querySelector('[data-variable-length]').value||0);
+    var help=wizardFieldText(row.querySelector('[data-variable-help]')),defaultRaw=wizardFieldText(row.querySelector('[data-variable-default]'));
     if(help)variable.help_text=help;
-    if(maximumLength){if(!Number.isSafeInteger(maximumLength)||maximumLength<1||maximumLength>10000)throw new Error('Maximum text length on '+key+' must be between 1 and 10000.');variable.maximum_length=maximumLength}
+    if(kind==='text'){var maximumLength=wizardOptionalWholeNumber(row.querySelector('[data-variable-length]'),'Maximum text length',null);if(maximumLength!==null)variable.maximum_length=maximumLength}
     if(defaultRaw!==''){
       if(kind==='multi_select')variable.default_value=defaultRaw.split(',').map(function(value){return value.trim()}).filter(Boolean);
-      else variable.default_value=wizardConditionValue(defaultRaw,variable);
+      else variable.default_value=wizardAt(row.querySelector('[data-variable-default]'),function(){return wizardConditionValue(defaultRaw,variable)});
     }
     variables.push(variable);
   });
@@ -189,13 +356,13 @@ function collectWizardVariables(){
 function wizardConditionValue(raw,variable){
   if(!variable)return raw;
   if(variable.kind==='boolean'){
-    if(raw!=='true'&&raw!=='false')throw new Error('Boolean conditions must use true or false.');return raw==='true';
+    if(raw!=='true'&&raw!=='false')throw new Error('Yes / no values must be true or false.');return raw==='true';
   }
   if(variable.kind==='integer'){
-    if(!/^-?\d+$/.test(raw))throw new Error('Integer condition values must be whole numbers.');return Number(raw);
+    if(!/^-?\d+$/.test(raw))throw new Error('Whole number values must have no decimals.');return Number(raw);
   }
   if(variable.kind==='number'){
-    if(!/^-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw))throw new Error('Number condition values must be decimal numbers.');return raw;
+    if(!/^-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw))throw new Error('Number values must be plain decimal numbers.');return raw;
   }
   if(variable.kind==='date'&&!/^\d{4}-\d{2}-\d{2}$/.test(raw))throw new Error('Date values must use YYYY-MM-DD.');
   if(variable.kind==='date_time'&&!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(raw))throw new Error('Date and time values must use YYYY-MM-DDTHH:MM.');
@@ -233,7 +400,6 @@ function productWizardShippingChanged(){
 function wizardParseShippingCountries(raw){
   var seen=new Set(),countries=String(raw).split(',').map(function(value){return value.trim().toUpperCase()}).filter(Boolean);
   if(countries.length===0)throw new Error('Add at least one allowed shipping country.');
-  if(countries.length>50)throw new Error('At most 50 shipping countries may be configured.');
   countries.forEach(function(country){if(!/^[A-Z]{2}$/.test(country))throw new Error('Shipping countries must use two-letter codes.');if(seen.has(country))throw new Error('Shipping countries must be unique.');seen.add(country)});
   return countries;
 }
@@ -244,7 +410,7 @@ function wizardParseShippingOptions(raw,currency,taxBehavior){
     if(parts.length<2||parts.length>6)throw new Error('Shipping options must use name | amount | minimum | maximum | unit | optional Stripe rate ID.');
     while(parts.length<6)parts.push('');
     var name=parts[0],minimum=parts[2]===''?undefined:Number(parts[2]),maximum=parts[3]===''?undefined:Number(parts[3]),unit=parts[4],stripeId=parts[5];
-    if(!name||name.length>100)throw new Error('Shipping option names must contain between 1 and 100 characters.');
+    if(!name)throw new Error('Each shipping option needs a name.');
     if(minimum!==undefined&&(!Number.isSafeInteger(minimum)||minimum<1))throw new Error('Shipping estimate minimums must be positive whole numbers.');
     if(maximum!==undefined&&(!Number.isSafeInteger(maximum)||maximum<1))throw new Error('Shipping estimate maximums must be positive whole numbers.');
     if(minimum!==undefined&&maximum!==undefined&&minimum>maximum)throw new Error('Shipping estimate minimums must not exceed maximums.');
@@ -255,129 +421,285 @@ function wizardParseShippingOptions(raw,currency,taxBehavior){
     if(minimum!==undefined||maximum!==undefined){option.delivery_estimate={minimum:minimum,maximum:maximum,unit:unit}}
     return option;
   });
-  if(options.length>5)throw new Error('Stripe Checkout supports at most five shipping options.');
   return options;
 }
 function collectWizardComponents(variables,currency,subscription,interval,intervalCount){
   var components=[],keys=new Set(),byKey={};variables.forEach(function(v){byKey[v.key]=v});
   document.querySelectorAll('[data-component-row]').forEach(function(row,index){
-    var key=row.querySelector('[data-component-key]').value.trim(),label=row.querySelector('[data-component-label]').value.trim();
-    if(!/^[A-Za-z][A-Za-z0-9_]*$/.test(key)||keys.has(key))throw new Error('Each price row needs a unique key using letters, numbers, and underscores.');keys.add(key);
-    if(!label)throw new Error('Each price row needs a label.');
-    var type=row.querySelector('[data-component-type]').value,input=row.querySelector('[data-component-input]').value.trim(),amount;
+    var key=wizardFieldText(row.querySelector('[data-component-key]')),label=wizardFieldText(row.querySelector('[data-component-label]'));
+    if(!/^[A-Za-z][A-Za-z0-9_]*$/.test(key)||keys.has(key))wizardRefuse('Each price row needs a unique key using letters, numbers, and underscores.',row.querySelector('[data-component-key]'));keys.add(key);
+    if(!label)wizardRefuse('Each price row needs a label.',row.querySelector('[data-component-label]'));
+    var type=row.querySelector('[data-component-type]').value,inputField=row.querySelector('[data-component-input]'),input=wizardFieldText(inputField),details=row.querySelector('[data-component-details]'),amount;
     var numeric=type==='per_unit'||type==='flat_plus_per_unit'||type==='graduated'||type==='volume'||type==='package';
-    if(type!=='fixed'&&!byKey[input])throw new Error('Price row '+key+' must reference an existing input.');
-    if(numeric&&byKey[input].kind!=='integer'&&byKey[input].kind!=='number')throw new Error('Price row '+key+' must reference a number input.');
+    if(type!=='fixed'&&!byKey[input])wizardRefuse('Price row '+key+' must reference an existing input.',inputField);
+    if(numeric&&byKey[input].kind!=='integer'&&byKey[input].kind!=='number')wizardRefuse('Price row '+key+' must reference a number input.',inputField);
     if(type==='fixed')amount={type:'fixed',unit_amount_minor:wizardFieldMoney(row.querySelector('[data-component-amount]'),currency)};
     else if(type==='per_unit')amount={type:'per_unit',input:input,unit_amount_minor:wizardFieldMoney(row.querySelector('[data-component-amount]'),currency)};
     else if(type==='flat_plus_per_unit')amount={type:'flat_plus_per_unit',base_amount_minor:wizardFieldMoney(row.querySelector('[data-component-base]'),currency),input:input,unit_amount_minor:wizardFieldMoney(row.querySelector('[data-component-amount]'),currency)};
     else if(type==='lookup'){
-      if(byKey[input].kind!=='select'&&byKey[input].kind!=='text')throw new Error('Lookup row '+key+' must reference a choice or text input.');
-      amount={type:'lookup',input:input,prices:wizardParseLookup(row.querySelector('[data-component-details]').value,currency,key)};
-    }else if(type==='graduated'||type==='volume')amount={type:type,input:input,tiers:wizardParseTiers(row.querySelector('[data-component-details]').value,currency,key)};
+      if(byKey[input].kind!=='select'&&byKey[input].kind!=='text')wizardRefuse('Lookup row '+key+' must reference a choice or text input.',inputField);
+      amount={type:'lookup',input:input,prices:wizardAt(details,function(){return wizardParseLookup(wizardFieldText(details),currency,key)})};
+    }else if(type==='graduated'||type==='volume')amount={type:type,input:input,tiers:wizardAt(details,function(){return wizardParseTiers(wizardFieldText(details),currency,key)})};
     else if(type==='package'){
-      var packageSize=Number(row.querySelector('[data-component-package-size]').value);
-      if(!Number.isSafeInteger(packageSize)||packageSize<1)throw new Error('Package size on '+key+' must be a positive whole number.');
+      var packageSize=wizardWholeNumber(row.querySelector('[data-component-package-size]'),'Units per package');
       amount={type:'package',input:input,units_per_package:packageSize,package_amount_minor:wizardFieldMoney(row.querySelector('[data-component-amount]'),currency),rounding:row.querySelector('[data-component-rounding]').value};
     }else throw new Error('Price row '+key+' uses an unknown calculation.');
-    var conditionType=row.querySelector('[data-component-condition]').value,conditionInput=row.querySelector('[data-condition-input]').value.trim(),rawCondition=row.querySelector('[data-condition-value]').value.trim();var condition={op:'always'};
+    var conditionType=row.querySelector('[data-component-condition]').value,conditionField=row.querySelector('[data-condition-input]'),conditionInput=wizardFieldText(conditionField),valueField=row.querySelector('[data-condition-value]'),rawCondition=wizardFieldText(valueField);var condition={op:'always'};
     if(conditionType==='advanced_preserved'){
       try{condition=JSON.parse(row.dataset.preservedCondition)}catch(_error){throw new Error('Advanced condition on '+key+' could not be preserved.')}
     }else if(conditionType!=='always'){
-      if(!byKey[conditionInput])throw new Error('Condition on '+key+' must reference an existing input.');
+      if(!byKey[conditionInput])wizardRefuse('Condition on '+key+' must reference an existing input.',conditionField);
       if(conditionType==='present')condition={op:'present',input:conditionInput};
       else if(conditionType==='in'){
         var conditionValues=rawCondition.split(',').map(function(value){return value.trim()}).filter(Boolean);
-        if(conditionValues.length===0)throw new Error('Condition on '+key+' needs at least one comparison value.');
-        condition={op:'in',input:conditionInput,values:conditionValues.map(function(value){return wizardConditionValue(value,byKey[conditionInput])})};
+        if(conditionValues.length===0)wizardRefuse('Condition on '+key+' needs at least one comparison value.',valueField);
+        condition={op:'in',input:conditionInput,values:wizardAt(valueField,function(){return conditionValues.map(function(value){return wizardConditionValue(value,byKey[conditionInput])})})};
       }else{
-        if(rawCondition==='')throw new Error('Condition on '+key+' needs a comparison value.');
-        condition={op:conditionType,input:conditionInput,value:wizardConditionValue(rawCondition,byKey[conditionInput])};
+        if(rawCondition==='')wizardRefuse('Condition on '+key+' needs a comparison value.',valueField);
+        condition={op:conditionType,input:conditionInput,value:wizardAt(valueField,function(){return wizardConditionValue(rawCondition,byKey[conditionInput])})};
       }
     }
     var quantity={type:'fixed',value:1},metadata={};
     if(row.dataset.preservedQuantity){try{quantity=JSON.parse(row.dataset.preservedQuantity)}catch(_error){throw new Error('Advanced quantity rule on '+key+' could not be preserved.')}}
     if(row.dataset.preservedMetadata){try{metadata=JSON.parse(row.dataset.preservedMetadata)}catch(_error){throw new Error('Metadata on '+key+' could not be preserved.')}}
-    var component={key:key,label:label,description:row.querySelector('[data-component-description]').value.trim(),sort_order:index,required:row.querySelector('[data-component-required]').checked,amount:amount,quantity:quantity,condition:condition,metadata:metadata};
+    var component={key:key,label:label,description:wizardFieldText(row.querySelector('[data-component-description]')),sort_order:index,required:row.querySelector('[data-component-required]').checked,amount:amount,quantity:quantity,condition:condition,metadata:metadata};
     if(subscription)component.recurrence={interval:interval,interval_count:intervalCount};
     components.push(component);
   });
   if(components.length===0)throw new Error('Add at least one itemized price row.');return components;
 }
-function buildProductWizardOffer(){
-  var template=productWizardTemplate(),subscription=productWizardIsSubscription(),configurable=productWizardIsConfigurable();
-  var currency=wizardById('wizard-currency').value.trim().toUpperCase();
-  if(!/^[A-Z]{3}$/.test(currency))throw new Error('Currency must be a three-letter ISO code.');
-  var interval=wizardById('wizard-interval').value,intervalCount=Number(wizardById('wizard-interval-count').value||1);
-  if(subscription&&(!Number.isInteger(intervalCount)||intervalCount<1||intervalCount>36))throw new Error('Billing interval count must be between 1 and 36.');
+// What the pricing step decides: the offer, with the item-total limits as its
+// only checkout options.
+function productWizardPricing(){
+  var subscription=productWizardIsSubscription(),configurable=productWizardIsConfigurable();
+  var currency=wizardFieldText(wizardById('wizard-currency')).toUpperCase();
+  if(!/^[A-Z]{3}$/.test(currency))wizardRefuse('Currency must be a three-letter ISO code.',wizardById('wizard-currency'));
+  var unit=wizardById('wizard-interval'),interval=unit.value,intervalCount=subscription?wizardIntervalCount(unit):1;
   var variables=[],components=[];
   if(configurable){variables=collectWizardVariables();components=collectWizardComponents(variables,currency,subscription,interval,intervalCount)}
   else{
     var amount=wizardFieldMoney(wizardById('wizard-price'),currency);
-    var component={key:'price',label:wizardById('wizard-name').value.trim()||'Price',sort_order:0,required:true,amount:{type:'fixed',unit_amount_minor:amount},quantity:{type:'fixed',value:1},condition:{op:'always'}};
+    var component={key:'price',label:wizardFieldText(wizardById('wizard-name'))||'Price',sort_order:0,required:true,amount:{type:'fixed',unit_amount_minor:amount},quantity:{type:'fixed',value:1},condition:{op:'always'}};
     if(subscription)component.recurrence={interval:interval,interval_count:intervalCount};components=[component];
   }
   var tiered=components.some(function(component){return component.amount.type==='graduated'||component.amount.type==='volume'});
-  var taxBehavior=wizardById('wizard-tax-behavior').value,collectShipping=wizardById('wizard-shipping-address').checked;
-  var shippingCountries=collectShipping?wizardParseShippingCountries(wizardById('wizard-shipping-countries').value):[];
-  var shippingOptions=collectShipping?wizardParseShippingOptions(wizardById('wizard-shipping-options').value,currency,taxBehavior):[];
-  var minimumRaw=wizardById('wizard-minimum-total').value.trim(),maximumRaw=wizardById('wizard-maximum-total').value.trim();
-  var minimumTotal=minimumRaw?wizardMoneyToMinor(minimumRaw,currency):null,maximumTotal=maximumRaw?wizardMoneyToMinor(maximumRaw,currency):null;
-  if(maximumTotal!==null&&maximumTotal<=0)throw new Error('Maximum item total must be greater than zero.');
-  if(minimumTotal!==null&&maximumTotal!==null&&minimumTotal>maximumTotal)throw new Error('Minimum item total must not exceed maximum item total.');
-  var checkout={allow_promotion_codes:wizardById('wizard-promotions').checked,automatic_tax:wizardById('wizard-automatic-tax').checked,collect_billing_address:wizardById('wizard-billing-address').checked,collect_shipping_address:collectShipping,allowed_shipping_countries:shippingCountries,shipping_options:shippingOptions,create_customer:wizardById('wizard-create-customer').checked,require_terms_consent:wizardById('wizard-terms').checked,trial_days:subscription?Number(wizardById('wizard-trial-days').value||0):0};
-  if(minimumTotal!==null)checkout.minimum_total_minor=minimumTotal;if(maximumTotal!==null)checkout.maximum_total_minor=maximumTotal;
-  return {name:wizardById('wizard-name').value.trim()||'New offer',mode:subscription?'subscription':'payment',currency:currency,pricing_model:configurable?'components':'fixed',recurring_interval:subscription?interval:null,interval_count:subscription?intervalCount:1,usage_type:'licensed',billing_scheme:tiered?'tiered':'per_unit',tax_behavior:taxBehavior,variables:variables,components:components,checkout:checkout};
+  var minimumField=wizardById('wizard-minimum-total'),maximumField=wizardById('wizard-maximum-total'),checkout={};
+  if(wizardFieldText(minimumField))checkout.minimum_total_minor=wizardFieldMoney(minimumField,currency);
+  if(wizardFieldText(maximumField))checkout.maximum_total_minor=wizardFieldMoney(maximumField,currency);
+  return {name:wizardFieldText(wizardById('wizard-name'))||'New offer',mode:subscription?'subscription':'payment',currency:currency,pricing_model:configurable?'components':'fixed',recurring_interval:subscription?interval:null,interval_count:intervalCount,usage_type:'licensed',billing_scheme:tiered?'tiered':'per_unit',tax_behavior:wizardById('wizard-tax-behavior').value,variables:variables,components:components,checkout:checkout};
 }
-function buildProductWizardPayload(){
-  var name=wizardById('wizard-name').value.trim();if(!name)throw new Error('Product name is required.');
-  var slug=wizardById('wizard-slug').value.trim()||productWizardSlug(name);if(!slug)throw new Error('Product name must contain at least one letter or number.');
-  var offer=buildProductWizardOffer();var tags=wizardById('wizard-tags').value.split(',').map(function(v){return v.trim()}).filter(Boolean);
-  var product={name:name,slug:slug,description:wizardById('wizard-description').value.trim(),image_url:wizardById('wizard-image').value.trim(),tags:tags,currency:offer.currency,fulfillment_kind:wizardById('wizard-fulfillment').value,product_template_id:productWizardTemplate(),metadata:{impresspress_template:productWizardTemplate()}};
-  return {product:product,offer:offer};
+// The whole offer: the pricing step's, with the checkout step's options.
+function buildProductWizardOffer(){
+  var offer=productWizardPricing(),subscription=productWizardIsSubscription(),collectShipping=wizardById('wizard-shipping-address').checked;
+  var countries=wizardById('wizard-shipping-countries'),options=wizardById('wizard-shipping-options');
+  Object.assign(offer.checkout,{
+    allow_promotion_codes:wizardById('wizard-promotions').checked,
+    automatic_tax:wizardById('wizard-automatic-tax').checked,
+    collect_billing_address:wizardById('wizard-billing-address').checked,
+    collect_shipping_address:collectShipping,
+    allowed_shipping_countries:collectShipping?wizardAt(countries,function(){return wizardParseShippingCountries(wizardFieldText(countries))}):[],
+    shipping_options:collectShipping?wizardAt(options,function(){return wizardParseShippingOptions(wizardFieldText(options),offer.currency,offer.tax_behavior)}):[],
+    create_customer:!subscription&&wizardById('wizard-create-customer').checked,
+    require_terms_consent:wizardById('wizard-terms').checked,
+    trial_days:subscription?wizardOptionalWholeNumber(wizardById('wizard-trial-days'),'Free trial days',0):0
+  });
+  return offer;
+}
+// The web address the fields give: typed, or made from the name.
+function productWizardAddress(){return wizardFieldText(wizardById('wizard-slug'))||productWizardSlug(wizardFieldText(wizardById('wizard-name')))}
+function productWizardProduct(){
+  var nameField=wizardById('wizard-name'),slugField=wizardById('wizard-slug'),imageField=wizardById('wizard-image'),name=wizardFieldText(nameField),slug=productWizardAddress();
+  if(!name)wizardRefuse('Product name is required.',nameField);
+  if(wizardFieldText(slugField)&&!slugField.checkValidity())wizardRefuse('Web address may contain only lowercase letters, numbers, and single hyphens between them.',slugField);
+  if(!slug)wizardRefuse('Product name must contain at least one letter or number.',nameField);
+  if(wizardFieldText(imageField)&&!imageField.checkValidity())wizardRefuse('Image URL must be a valid absolute URL.',imageField);
+  var tags=wizardFieldText(wizardById('wizard-tags')).split(',').map(function(v){return v.trim()}).filter(Boolean);
+  return {name:name,slug:slug,description:wizardFieldText(wizardById('wizard-description')),image_url:wizardFieldText(imageField),tags:tags,currency:wizardFieldText(wizardById('wizard-currency')).toUpperCase(),fulfillment_kind:wizardById('wizard-fulfillment').value,product_template_id:productWizardTemplate(),metadata:{impresspress_template:productWizardTemplate()}};
 }
 function renderProductWizardReview(){
-  var target=wizardById('wizard-review');target.replaceChildren();
-  try{
-    var built=buildProductWizardPayload(),offer=built.offer;
-    var title=document.createElement('h4');title.textContent=built.product.name;target.appendChild(title);
-    var summary=document.createElement('p');summary.className='text-muted text-sm';summary.textContent=(offer.mode==='subscription'?'Subscription':'One-time payment')+' · '+offer.currency+' · '+(offer.pricing_model==='fixed'?'Fixed price':'Configurable rows');target.appendChild(summary);
-    var list=document.createElement('ul');
-    offer.components.forEach(function(component){var item=document.createElement('li'),rule=component.amount,description='';
-      if(rule.type==='fixed')description=wizardMinorToDisplay(rule.unit_amount_minor,offer.currency)+' '+offer.currency;
-      else if(rule.type==='per_unit')description=wizardMinorToDisplay(rule.unit_amount_minor,offer.currency)+' '+offer.currency+' per '+rule.input;
-      else if(rule.type==='flat_plus_per_unit')description=wizardMinorToDisplay(rule.base_amount_minor,offer.currency)+' + '+wizardMinorToDisplay(rule.unit_amount_minor,offer.currency)+' '+offer.currency+' per '+rule.input;
-      else if(rule.type==='lookup')description=Object.keys(rule.prices).length+' lookup price(s) selected by '+rule.input;
-      else if(rule.type==='graduated'||rule.type==='volume')description=rule.tiers.length+' '+rule.type+' tier(s) based on '+rule.input;
-      else if(rule.type==='package')description=wizardMinorToDisplay(rule.package_amount_minor,offer.currency)+' '+offer.currency+' per '+rule.units_per_package+' '+rule.input;
-      item.textContent=component.label+': '+description+(component.condition.op!=='always'?' when '+component.condition.input+' '+component.condition.op.replace(/_/g,' ')+' '+String(component.condition.value||component.condition.values||''):'');list.appendChild(item)});
-    target.appendChild(list);
-    var options=document.createElement('p');options.className='text-muted text-sm';options.textContent=offer.variables.length+' customer input(s), '+offer.components.length+' price row(s)'+(offer.checkout.minimum_total_minor!==undefined?', minimum '+wizardMinorToDisplay(offer.checkout.minimum_total_minor,offer.currency)+' '+offer.currency:'')+(offer.checkout.maximum_total_minor!==undefined?', maximum '+wizardMinorToDisplay(offer.checkout.maximum_total_minor,offer.currency)+' '+offer.currency:'')+(offer.checkout.automatic_tax?', automatic tax':'')+(offer.checkout.allow_promotion_codes?', promotion codes':'');target.appendChild(options);
-  }catch(error){productWizardShowError(error.message,error.focus)}
+  var target=wizardById('wizard-review'),review=productWizardReview;target.replaceChildren();
+  if(!review)return;
+  var line=function(tag,text,className){var el=document.createElement(tag);if(className)el.className=className;el.textContent=text;return el};
+  var rows=document.createElement('ul');rows.className='product-wizard-review__rows';review.price_rows.forEach(function(row){rows.appendChild(line('li',row))});
+  target.append(line('h4',wizardFieldText(wizardById('wizard-name'))),line('p',review.terms,'text-muted text-sm'),rows,line('p',review.checkout,'text-muted text-sm'));
 }
 async function productWizardRequest(path,method,body){
-  var response=await fetch(path,{method:method,credentials:'same-origin',headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});var data={};try{data=await response.json()}catch(_){}
-  if(!response.ok)throw new Error(data.message||data.error||'The server rejected the product configuration.');return data;
+  var response;
+  try{response=await fetch(path,{method:method,credentials:'same-origin',headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)})}
+  catch(_){throw new Error('The server did not answer. Check your connection and try again.')}
+  var data={};try{data=await response.json()}catch(_){}
+  if(!response.ok)throw Object.assign(new Error(data.message||data.error||'The server rejected the product configuration.'),{status:response.status});return data;
 }
-async function submitProductWizard(intent){
-  productWizardClearError();var buttons=[wizardById('wizard-save-draft'),wizardById('wizard-publish')];var productId='';
-  try{
-    var built=buildProductWizardPayload();buttons.forEach(function(button){button.disabled=true});
-    var config=window.__productWizardConfig;var created=await productWizardRequest(config.product_collection,'POST',built.product);productId=created.id;
-    if(!productId)throw new Error('Product creation returned no product ID.');
-    var offerCollection=config.product_collection+'/'+encodeURIComponent(productId)+'/offers';var managed=await productWizardRequest(offerCollection,'POST',built.offer);var offerId=managed.offer&&managed.offer.id;
-    if(!offerId)throw new Error('Pricing creation returned no offer ID.');
-    if(intent==='publish'){
-      await productWizardRequest(offerCollection+'/'+encodeURIComponent(offerId)+'/publish','POST',{});
-      await productWizardRequest(config.product_collection+'/'+encodeURIComponent(productId),'PATCH',{status:'active'});
-    }
-    window.location.assign(config.return_url+'?created='+encodeURIComponent(productId)+(intent==='publish'?'&published=1':''));
-  }catch(error){
-    productWizardShowError((productId?'Product draft '+productId+' was created, but setup did not finish. ':'')+(error.message||'Product setup failed.'),error.focus);
-    buttons.forEach(function(button){button.disabled=false});
+// Whether `stored`, an offer the server answered with, is what `wanted` asks
+// for. The server adds its own ids and spells out as an empty value what a
+// request leaves out.
+function wizardOfferIs(wanted,stored){
+  var own=['id','product_id','version','stripe_product_id','stripe_price_id'];
+  var plain=function(value,drop){
+    if(Array.isArray(value))return value.map(function(item){return plain(item,[])});
+    if(value===null||typeof value!=='object')return value;
+    var kept={};
+    Object.keys(value).sort().forEach(function(key){
+      var member=plain(value[key],[]);
+      if(drop.indexOf(key)===-1&&member!==undefined&&member!==null&&member!==''&&(typeof member!=='object'||Object.keys(member).length>0))kept[key]=member;
+    });
+    return kept;
+  };
+  var text=function(offer){return JSON.stringify([plain(Object.assign({},offer,{components:undefined}),own),offer.components.map(function(component){return plain(component,own)})])};
+  return text(wanted)===text(stored);
+}
+// The offers of the product that nobody has archived, as the server has them
+// now: all as `listed`, and those this wizard wrote as `written`. It wrote the
+// ones whose create it has an answer to, and one known by its pricing when a
+// create it sent went unanswered. Any other was added on the product's page.
+async function productWizardOffers(offers){
+  var draft=productWizardDraft,listed=(await productWizardRequest(offers,'GET')).offers.filter(function(managed){return managed.status!=='archived'});
+  if(draft.unansweredOffer){
+    var arrived=listed.find(function(managed){return draft.offerIds.indexOf(managed.offer.id)===-1&&wizardOfferIs(draft.unansweredOffer,managed.offer)});
+    if(arrived){draft.offerIds.push(arrived.offer.id);draft.unansweredOffer=null}
+  }
+  return {listed:listed,written:listed.filter(function(managed){return draft.offerIds.indexOf(managed.offer.id)!==-1})};
+}
+async function productWizardCreateOffer(offers,offer){
+  productWizardDraft.unansweredOffer=offer;
+  var managed;
+  try{managed=await productWizardRequest(offers,'POST',offer)}
+  catch(error){if(error.status&&error.status<500)productWizardDraft.unansweredOffer=null;throw error}
+  if(!managed.offer||!managed.offer.id)throw new Error('Pricing creation returned no offer ID.');
+  productWizardDraft.offerIds.push(managed.offer.id);productWizardDraft.unansweredOffer=null;return managed;
+}
+// Leave the product with `offer` as the wizard's one offer, published for
+// "publish", whatever an earlier attempt left there. A published offer cannot
+// be edited and the server has no request that replaces one, but it lets
+// several be active. So the replacement is finished first and the offer it
+// replaces is archived last: a product on sale always has one to buy, and a
+// retry finds whichever of these steps are left.
+async function productWizardSaveOffer(offers,offer,resumed,intent){
+  var url=function(managed){return offers+'/'+encodeURIComponent(managed.offer.id)};
+  var statusOf=function(managed){return async function(){
+    var now=(await productWizardRequest(offers,'GET')).offers.find(function(listed){return listed.offer.id===managed.offer.id});
+    return now&&now.status;
+  }};
+  var written=resumed?(await productWizardOffers(offers)).written:[];
+  var current=written.find(function(managed){return managed.status==='active'&&wizardOfferIs(offer,managed.offer)});
+  if(!current){
+    var draft=written.find(function(managed){return managed.status==='draft'});
+    current=draft?await productWizardRequest(url(draft),'PATCH',offer):await productWizardCreateOffer(offers,offer);
+    if(!current.offer||!current.offer.id)throw new Error('Pricing update returned no offer ID.');
+    if(intent==='publish')await productWizardConfirm(function(){return productWizardRequest(url(current)+'/publish','POST',{})},statusOf(current),['active']);
+  }
+  for(var managed of written){
+    if(managed.offer.id===current.offer.id)continue;
+    await productWizardConfirm(function(){return productWizardRequest(url(managed),'DELETE')},statusOf(managed),['archived']);
   }
 }
-function initProductWizard(){productWizardTemplateChanged();productWizardShippingChanged();productWizardShowStep(1,false)}
+// What the server says the product's status is.
+async function productWizardStatus(productUrl){
+  var status=(await productWizardRequest(productUrl,'GET')).status;
+  if(!status)throw new Error('The server did not say whether the product is published. Try again.');
+  return status;
+}
+// Make a change and return the status the server confirms. When its answer is
+// lost or cut off the change may have been made all the same, so `ask` finds
+// out before anything is said about it; `wanted` are the statuses that mean it
+// was.
+async function productWizardConfirm(change,ask,wanted){
+  var failure=new Error('The server did not confirm the change. Try again.'),status;
+  try{status=(await change()).status}
+  catch(error){if(error.status&&error.status<500)throw error;failure=error}
+  if(!status)status=await ask();
+  if(wanted.indexOf(status)===-1)throw failure;
+  return status;
+}
+// Write the product, its offer and, for "publish", their publication.
+// Returns the address of the page to end on, which carries the status the
+// server gave: an earlier attempt may have got further than its answers did.
+async function productWizardSave(intent){
+  var config=window.__productWizardConfig,product=productWizardProduct(),offer=buildProductWizardOffer(),resumed=productWizardDraft.productId!=='',status;
+  if(resumed)status=(await productWizardRequest(config.product_collection+'/'+encodeURIComponent(productWizardDraft.productId),'PATCH',product)).status;
+  else{
+    var created;
+    try{
+      created=await productWizardRequest(config.product_collection,'POST',product);
+      if(!created.id)throw new Error('Product creation returned no product ID.');
+    }catch(error){if(!error.status||error.status>=500)productWizardDraft.unansweredSlug=product.slug;throw error}
+    productWizardDraft.productId=created.id;productWizardDraft.unansweredSlug='';status=created.status;
+  }
+  var id=encodeURIComponent(productWizardDraft.productId),productUrl=config.product_collection+'/'+id,offers=productUrl+'/offers',page=config.detail_base_url+id;
+  if(!status)status=await productWizardStatus(productUrl);
+  if(intent==='draft'&&status!=='draft'){
+    // The product page has no way back to a draft, so neither has this: its
+    // status and its offer stay as they are.
+    var now=await productWizardOffers(offers),active=function(managed){return managed.status==='active'},entered=function(managed){return wizardOfferIs(offer,managed.offer)};
+    var earlier=now.written.filter(active).some(function(managed){return !entered(managed)});
+    if(!now.listed.filter(active).some(entered))throw new Error(productWizardStanding(status)+' Its pricing is not the pricing entered here. Use \u201cCreate and publish\u201d to '+(earlier?'replace it':'add the pricing entered here')+', or change prices on the product\u2019s page.');
+    if(earlier)throw new Error(productWizardStanding(status)+' Its earlier pricing is still active beside the pricing entered here. Use \u201cCreate and publish\u201d to finish replacing it.');
+    return page+'?already='+encodeURIComponent(status);
+  }
+  await productWizardSaveOffer(offers,offer,resumed,intent);
+  if(intent==='publish'){
+    var published=['active','pending_review'];
+    if(published.indexOf(status)===-1)status=await productWizardConfirm(function(){return productWizardRequest(productUrl,'PATCH',{status:'active'})},function(){return productWizardStatus(productUrl)},published);
+  }
+  return page+'?created='+encodeURIComponent(status);
+}
+async function submitProductWizard(intent){
+  if(productWizardBusy)return;
+  productWizardSetBusy(true);
+  var destination='';
+  try{
+    // Everything is checked again before anything is written, so a value the
+    // server refuses never leaves a draft behind.
+    if(await productWizardCheckStep(5)){
+      try{destination=await productWizardSave(intent)}
+      catch(error){
+        if(error.status!==404)throw error;
+        // Something was deleted under the save. The check finds out whether
+        // it was the draft; the save then runs once more on what is left.
+        if(await productWizardCheckStep(5))destination=await productWizardSave(intent);
+      }
+    }
+  }catch(error){
+    productWizardShowDraft();
+    productWizardShowError(error.message||'Product setup failed.',error.focus);
+  }
+  if(!destination){productWizardSetBusy(false);return}
+  // Saved: the page stays busy until the browser has left it.
+  productWizardDirty=false;productWizardFinished=true;
+  window.location.assign(destination);
+}
+// Once a save has got as far as a product, the page links to it until the
+// wizard is finished.
+function productWizardShowDraft(){
+  var notice=wizardById('product-wizard-draft'),id=productWizardDraft.productId;
+  notice.hidden=!id;
+  if(id)wizardById('product-wizard-draft-gone').hidden=true;
+  if(id)notice.querySelector('a').href=window.__productWizardConfig.detail_base_url+encodeURIComponent(id);
+}
+// Where a product stands when "Save draft" finds it is no draft any more.
+function productWizardStanding(status){
+  return {active:'This product is already published.',pending_review:'This product is already submitted for review.',archived:'This product is archived.'}[status]||'This product is no longer a draft.';
+}
+// The product page the wizard ends on says what happened, once: `created` is
+// the status the save gave the product, `already` the one it found and left.
+// Both are dropped from the address so a reload stays quiet. The toast
+// listener is in chrome.js, a deferred script.
+function productWizardAnnounceCreated(){
+  var url=new URL(window.location.href),already=url.searchParams.get('already'),message=already?productWizardStanding(already):{draft:'Product saved as a draft.',active:'Product created and published.',pending_review:'Product created and submitted for review.'}[url.searchParams.get('created')];
+  if(!message)return;
+  url.searchParams.delete('created');url.searchParams.delete('already');window.history.replaceState(window.history.state,'',url);
+  document.body.dispatchEvent(new CustomEvent('showToast',{detail:{message:message,type:already?'info':'success'}}));
+}
+// Bring what the page derives from its fields in line with the values they
+// hold: which fields show, and the limit a count takes. A browser may put back
+// earlier values without a change event, and only after this script has run.
+// This runs whenever the page is shown again, so it never writes to a field
+// or a list.
+function productWizardDeriveFromFields(){
+  document.querySelectorAll('select[data-count-field]').forEach(wizardIntervalChanged);
+  if(window.__productWizardConfig){productWizardShowTemplateFields();productWizardShippingChanged()}
+}
+function initProductWizard(){productWizardTemplatePicked();productWizardDisplayStep(1)}
 // The wizard's controls, delegated. They used to be `onclick`/`onchange`
 // attributes; see the rule in ui/assets/chrome.js. The verbs are `pw-`
 // prefixed because `data-action` is one namespace shared by every script on
@@ -392,7 +714,7 @@ function initProductWizard(){productWizardTemplateChanged();productWizardShippin
   if(window.__productWizardDelegated)return;
   window.__productWizardDelegated=true;
   document.addEventListener('submit',function(e){
-    if(e.target&&e.target.id==='product-wizard-form')e.preventDefault();
+    if(e.target&&e.target.id==='product-wizard-form'){e.preventDefault();productWizardNext()}
   });
   document.addEventListener('click',function(e){
     if(!(e.target instanceof Element))return;
@@ -400,25 +722,37 @@ function initProductWizard(){productWizardTemplateChanged();productWizardShippin
     if(!el)return;
     var action=el.getAttribute('data-action');
     if(action==='pw-add-variable')addWizardVariable();
+    else if(action==='pw-continue-draft')productWizardContinueDraft(el.dataset.draftId);
     else if(action==='pw-add-component')addWizardComponent();
-    else if(action==='pw-remove-row')el.closest('.offer-row').remove();
+    else if(action==='pw-remove-row'){productWizardDirty=true;el.closest('.offer-row').remove()}
     else if(action==='pw-previous')productWizardPrevious();
-    else if(action==='pw-next')productWizardNext();
     else if(action==='pw-submit')submitProductWizard(el.getAttribute('data-wizard-intent'));
+  });
+  // Back to a wizard that finished, restored as it was left: start afresh.
+  window.addEventListener('pageshow',function(e){
+    if(e.persisted&&window.__productWizardConfig&&productWizardFinished)window.location.reload();
+    else productWizardDeriveFromFields();
+  });
+  document.addEventListener('input',function(e){
+    if(e.target instanceof Element&&e.target.closest('#product-wizard-form'))productWizardEdited(e.target);
+  });
+  window.addEventListener('beforeunload',function(e){
+    if(window.__productWizardConfig&&productWizardDirty)e.preventDefault();
   });
   document.addEventListener('change',function(e){
     var el=e.target;
     if(!(el instanceof Element))return;
     var action=el.getAttribute('data-action');
-    if(action==='pw-template-changed')productWizardTemplateChanged();
+    if(action==='pw-template-changed')productWizardTemplatePicked();
     else if(action==='pw-variable-kind-changed')wizardVariableKindChanged(el.closest('.offer-row'));
+    else if(action==='pw-interval-changed')wizardIntervalChanged(el);
     else if(action==='pw-shipping-changed')productWizardShippingChanged();
   });
 })();
 // This file is loaded by two pages. The wizard page bootstraps
 // `window.__productWizardConfig` and wants the wizard initialised; the product
-// manager loads the same file only for the helper functions its visual offer
-// editor reuses (`addWizardVariable`, `addWizardComponent`,
+// manager, where the wizard ends, announces what it created and otherwise
+// loads the file only for the helper functions its visual offer editor reuses (`addWizardVariable`, `addWizardComponent`,
 // `collectWizardComponents`, `wizardMinorToDisplay`) and has no wizard DOM to
 // initialise. The init call used to sit in the page's inline `<script>` after
 // the source; now that the source is an external file it has to live here,
@@ -431,4 +765,7 @@ function initProductWizard(){productWizardTemplateChanged();productWizardShippin
 // htmx-boosted, loading the wizard and then swapping to the manager would
 // leave a stale truthy global and init the wizard against the manager's DOM.
 // Today both pages are reached by plain links, so each gets a fresh document.
+productWizardDeriveFromFields();
 if(window.__productWizardConfig)initProductWizard();
+else if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',productWizardAnnounceCreated);
+else productWizardAnnounceCreated();

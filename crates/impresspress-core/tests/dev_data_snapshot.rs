@@ -2228,8 +2228,8 @@ async fn import_refuses_an_offer_variable_the_offer_writers_refuse() {
     assert_eq!(
         err.message,
         "the data snapshot carries a variable of offer \"offer_imported\" that this build \
-         refuses, so nothing was imported: kilo-grams: variable key may contain only letters, \
-         numbers, and underscores"
+         refuses, so nothing was imported: variables[0].key: the key \"kilo-grams\" may contain \
+         only letters, numbers, and underscores"
     );
     assert!(db::list_all(&ctx, OFFERS_TABLE, Vec::new())
         .await

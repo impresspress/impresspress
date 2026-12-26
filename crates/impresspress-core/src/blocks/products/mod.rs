@@ -5,6 +5,7 @@ mod handlers;
 pub(crate) mod migrations;
 pub mod money;
 pub mod offer_pricing;
+mod offer_summary;
 pub(crate) mod pages;
 mod purchase;
 mod repo;
@@ -38,8 +39,8 @@ mod tests;
 // The data snapshot's import, and nothing else, uses the three offer helpers
 // below, so they are `site-runtime`-gated with the import:
 // `validate_imported_variables` is the import-side twin of the offer write's
-// variable check, for the one write path that bypasses
-// `repo::offers::build_offer`; `unarchived_offer_ids` and
+// variable-key check, for variables that arrive without passing the checks of
+// an offer create or update; `unarchived_offer_ids` and
 // `archive_offers_write` find and archive the offers a product the import
 // carries no longer has, by the same write `repo::offers::archive` makes.
 #[cfg(feature = "site-runtime")]
@@ -115,35 +116,6 @@ pub(crate) fn stripe_secret_operations_allowed(ctx: &dyn wafer_run::context::Con
     !crate::runtime_kind::is_browser(ctx)
 }
 
-/// The products block's own declared config vars. Single source of truth for
-/// both `BlockInfo::config_keys` and the admin settings page (which renders
-/// these via `ui::settings_form` rather than a parallel tuple table).
-/// Stripe presentment currencies offered for the platform default. Values
-/// are ISO 4217; the storefront still accepts any valid currency configured
-/// per product — this list only drives the admin default select.
-const CURRENCY_OPTIONS: &[(&str, &str)] = &[
-    ("USD", "USD — US Dollar"),
-    ("EUR", "EUR — Euro"),
-    ("GBP", "GBP — British Pound"),
-    ("AUD", "AUD — Australian Dollar"),
-    ("CAD", "CAD — Canadian Dollar"),
-    ("NZD", "NZD — New Zealand Dollar"),
-    ("JPY", "JPY — Japanese Yen"),
-    ("CHF", "CHF — Swiss Franc"),
-    ("SEK", "SEK — Swedish Krona"),
-    ("NOK", "NOK — Norwegian Krone"),
-    ("DKK", "DKK — Danish Krone"),
-    ("SGD", "SGD — Singapore Dollar"),
-    ("HKD", "HKD — Hong Kong Dollar"),
-    ("INR", "INR — Indian Rupee"),
-    ("BRL", "BRL — Brazilian Real"),
-    ("MXN", "MXN — Mexican Peso"),
-    ("PLN", "PLN — Polish Zloty"),
-    ("CZK", "CZK — Czech Koruna"),
-    ("AED", "AED — UAE Dirham"),
-    ("ZAR", "ZAR — South African Rand"),
-];
-
 /// Countries where Stripe supports platform accounts (ISO 3166-1 alpha-2).
 /// The leading empty value renders as "Not set" so the optional var can be
 /// cleared from the select widget.
@@ -199,6 +171,9 @@ const COUNTRY_OPTIONS: &[(&str, &str)] = &[
     ("US", "United States"),
 ];
 
+/// The products block's own declared config vars. Single source of truth for
+/// both `BlockInfo::config_keys` and the admin settings page (which renders
+/// these via `ui::settings_form` rather than a parallel tuple table).
 pub(crate) fn config_vars() -> Vec<ConfigVar> {
     vec![
         ConfigVar::new(
@@ -246,7 +221,7 @@ pub(crate) fn config_vars() -> Vec<ConfigVar> {
         )
         .name("Default currency")
         .input_type(InputType::Select)
-        .options(CURRENCY_OPTIONS),
+        .options(money::CURRENCY_OPTIONS),
         ConfigVar::new(
             config::PLATFORM_COUNTRY,
             "Country of the platform Stripe account; also the seller onboarding default",

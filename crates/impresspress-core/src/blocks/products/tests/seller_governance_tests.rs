@@ -782,8 +782,12 @@ async fn admin_seller_policy_is_enforced_by_apis_and_reflected_in_the_wizard() {
     assert!(html.contains("value=\"simple_product\""));
     assert!(!html.contains("value=\"simple_subscription\""));
     assert!(!html.contains("value=\"configurable_product\""));
-    assert!(html.contains("Allowed seller currencies: NZD"));
-    assert!(html.contains("id=\"wizard-currency-options\""));
+    // Only the allowed currency can be picked.
+    assert!(
+        html.contains("<option value=\"NZD\">NZD — New Zealand Dollar</option></select>"),
+        "{html}"
+    );
+    assert!(!html.contains("<option value=\"USD\""), "{html}");
 
     let (msg, _) = admin_get_msg("/b/products/admin/settings");
     let html = output_to_html(super::super::pages::settings(&test_ctx, &msg).await).await;

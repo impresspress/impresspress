@@ -149,10 +149,144 @@ test.describe.serial('products admin pages', () => {
     await page.getByLabel('Product name').fill('One primary');
     for (let step = 2; step < 5; step++) {
       await expect(visiblePrimaries(page)).resolves.toEqual({ page: ['Continue'], dialogs: [] });
+      if (step === 3) await page.locator('#wizard-price').fill('5.00');
       await page.getByRole('button', { name: 'Continue' }).click();
+      await expect(page.locator(`[data-wizard-step="${step + 1}"]`)).toBeVisible();
     }
     await expect(page.locator('[data-wizard-step="5"]')).toBeVisible();
     await expect(visiblePrimaries(page)).resolves.toEqual({ page: ['Create and publish'], dialogs: [] });
+  });
+
+  test('the wizard refuses a bad trial at its field and the corrected retry succeeds', async ({ page }) => {
+    await loginAsAdmin(page);
+    const slug = `wizard-trial-${Date.now()}`;
+    const saves: string[] = [];
+    page.on('request', (request) => {
+      if (request.method() === 'POST' && request.url().endsWith('/api/admin/products')) saves.push(request.url());
+    });
+    await page.goto('/b/products/admin/new', { waitUntil: 'networkidle' });
+    const next = page.getByRole('button', { name: 'Continue' });
+    await page.locator('label', { hasText: /^Subscription$/ }).click();
+    await next.click();
+    await page.getByLabel('Product name').fill('Wizard trial');
+    await page.getByText('More product details (optional)').click();
+    // Pasted with a space: the spaces around a field are not part of it.
+    await page.locator('#wizard-slug').fill(`${slug} `);
+    await next.click();
+
+    // A price nobody can be charged is refused on the pricing step.
+    const price = page.locator('#wizard-price');
+    await expect(price).toBeVisible();
+    await next.click();
+    await expect(price).toHaveAttribute('aria-invalid', 'true');
+    await expect(page.locator('#wizard-price-error')).toBeVisible();
+    await price.fill('9.99');
+    await expect(page.locator('#wizard-price-error')).toHaveCount(0);
+    await next.click();
+
+    const trial = page.locator('#wizard-trial-days');
+    await expect(trial).toBeVisible();
+    await expect(page.locator('#wizard-create-customer')).toBeHidden();
+    for (const bad of ['-1', '9999']) {
+      await trial.fill(bad);
+      await next.click();
+      await expect(page.locator('#wizard-trial-days-error')).toContainText('730');
+      await expect(trial).toBeFocused();
+      await expect(page.locator('[data-wizard-step="4"]')).toBeVisible();
+    }
+    await trial.fill('14');
+    await expect(trial).not.toHaveAttribute('aria-invalid', /.*/);
+    await next.click();
+    await expect(page.locator('#wizard-review')).toContainText('every month');
+    await expect(page.locator('#wizard-review')).toContainText('14-day free trial');
+    expect(saves).toEqual([]);
+
+    await page.getByRole('button', { name: 'Create and publish' }).click();
+    await expect(page).toHaveURL(/\/b\/products\/admin\/products\/[^/?]+$/);
+    await expect(page.locator('h1')).toHaveText('Wizard trial');
+    await expect(page.locator('#manager-product-slug')).toHaveValue(slug);
+    await expect(page.getByText('Product created and published.')).toBeVisible();
+    expect(saves).toHaveLength(1);
+  });
+
+  test('the wizard refuses a customer field whose minimum exceeds its maximum', async ({ page }) => {
+    await loginAsAdmin(page);
+    await page.goto('/b/products/admin/new', { waitUntil: 'networkidle' });
+    const next = page.getByRole('button', { name: 'Continue' });
+    await page.locator('label', { hasText: /^Configurable one-time product$/ }).click();
+    await next.click();
+    await page.getByLabel('Product name').fill(`Wizard range ${Date.now()}`);
+    await next.click();
+    await page.locator('[data-component-amount]').first().fill('5.00');
+    const row = page.locator('[data-variable-row]').first();
+    await row.locator('[data-variable-min]').fill('200');
+    await row.locator('[data-variable-max]').fill('100');
+    await next.click();
+    const maximum = row.locator('[data-variable-max]');
+    await expect(maximum).toHaveAttribute('aria-invalid', 'true');
+    await expect(row.locator('.form-error')).toBeVisible();
+    // Fixing the other end answers it too.
+    await row.locator('[data-variable-min]').fill('1');
+    await expect(row.locator('.form-error')).toHaveCount(0);
+    await next.click();
+    await expect(page.locator('[data-wizard-step="4"]')).toBeVisible();
+  });
+
+  test('a maximum item total of zero is refused at the maximum, not the minimum', async ({ page }) => {
+    await loginAsAdmin(page);
+    await page.goto('/b/products/admin/new', { waitUntil: 'networkidle' });
+    const next = page.getByRole('button', { name: 'Continue' });
+    await next.click();
+    await page.locator('#wizard-name').fill(`Zero maximum ${Date.now()}`);
+    await next.click();
+    await page.locator('#wizard-price').fill('9.00');
+    await page.getByText('Advanced price settings (optional)').click();
+    const maximum = page.locator('#wizard-maximum-total');
+    const minimum = page.locator('#wizard-minimum-total');
+    await maximum.fill('0');
+    await next.click();
+    await expect(page.locator('#wizard-maximum-total-error')).toHaveText('The maximum item total must be greater than zero.');
+    await expect(maximum).toBeFocused();
+    await expect(maximum).toHaveAttribute('aria-invalid', 'true');
+    await expect(minimum).not.toHaveAttribute('aria-invalid');
+    await minimum.fill('20');
+    await maximum.fill('10');
+    await next.click();
+    await expect(page.locator('#wizard-maximum-total-error')).toContainText('greater than or equal to the minimum item total');
+    await expect(minimum).not.toHaveAttribute('aria-invalid');
+  });
+
+  test('the wizard asks before it loses what was typed', async ({ page }) => {
+    await loginAsAdmin(page);
+    const asked: string[] = [];
+    page.on('dialog', (dialog) => {
+      asked.push(dialog.type());
+      return dialog.dismiss();
+    });
+    await page.goto('/b/products/admin/new', { waitUntil: 'networkidle' });
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.getByLabel('Product name').fill('Half a product');
+    await page.getByRole('link', { name: 'Cancel', exact: true }).click();
+    await expect.poll(() => asked).toEqual(['beforeunload']);
+    await expect(page.getByLabel('Product name')).toHaveValue('Half a product');
+  });
+
+  test('at 390px the wizard buttons share a row and nothing shows below them', async ({ page }) => {
+    await loginAsAdmin(page);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/b/products/admin/new', { waitUntil: 'networkidle' });
+    await page.getByRole('button', { name: 'Continue' }).click();
+    // Taller than the screen, so the buttons float over the step.
+    await page.getByText('More product details (optional)').click();
+    await page.locator('#wizard-name').scrollIntoViewIfNeeded();
+    const back = (await page.getByRole('button', { name: 'Back' }).boundingBox())!;
+    const next = (await page.getByRole('button', { name: 'Continue' }).boundingBox())!;
+    expect(back.y).toBe(next.y);
+    const footer = await page.locator('.product-wizard-actions').evaluate((el) => {
+      const scroller = el.closest('.shell__body')!.getBoundingClientRect();
+      return Math.round(scroller.bottom - el.getBoundingClientRect().bottom);
+    });
+    expect(footer).toBeLessThanOrEqual(0);
   });
 
   test('the group editor is a dialog with its own primary', async ({ page }) => {
@@ -332,6 +466,72 @@ test.describe.serial('products admin pages', () => {
     await offer.getByRole('button', { name: 'Publish' }).click();
     await expect(page.locator('#product-pricing [data-offer-card] .badge', { hasText: 'active' })).toBeVisible();
     await expect(page.locator('#product-pricing [data-offer-card]').getByRole('button', { name: 'Publish' })).toHaveCount(0);
+  });
+
+  test('the pricing editor takes the longest billing interval the server does', async ({ page }) => {
+    const api = await playwrightRequest.newContext({
+      baseURL: test.info().project.use.baseURL,
+      storageState: { cookies: [], origins: [] },
+    });
+    const headers = { Authorization: await adminBearer(api) };
+    const made = await api.post(`/b/products/api/admin/products/${productId}/offers`, {
+      headers,
+      data: {
+        ...SHOP_OFFER,
+        recurring_interval: 'day',
+        interval_count: 90,
+        name: 'Every 90 days',
+        mode: 'subscription',
+        components: [
+          {
+            key: 'price',
+            label: 'Price',
+            required: true,
+            amount: { type: 'fixed', unit_amount_minor: 900 },
+            recurrence: { interval: 'day', interval_count: 90 },
+          },
+        ],
+        variables: [],
+        pricing_model: 'fixed',
+        checkout: {},
+      },
+    });
+    expect(made.status(), await made.text()).toBe(200);
+    await api.dispose();
+
+    await loginAsAdmin(page);
+    await page.goto(`/b/products/admin/products/${encodeURIComponent(productId)}`, { waitUntil: 'networkidle' });
+    const editor = page.locator('#product-manager-visual-editor');
+    const count = page.locator('#manager-visual-interval-count');
+    const save = editor.getByRole('button', { name: 'Save visual changes' });
+    const alert = editor.getByRole('alert');
+    const edit = page
+      .locator('[data-offer-card]', { hasText: 'Every 90 days' })
+      .getByRole('button', { name: 'Edit visually' });
+    await edit.click();
+    await expect(count).toHaveValue('90');
+    await save.click();
+    await expect(page.locator('.toast-success')).toContainText('Pricing draft saved');
+
+    // The limit is the chosen unit's.
+    await edit.click();
+    await page.locator('#manager-visual-interval').selectOption('week');
+    await count.fill('157');
+    await save.click();
+    await expect(alert).toHaveText('Every must be a whole number from 1 to 156.');
+    await page.locator('#manager-visual-interval').selectOption('day');
+    await count.fill('1096');
+    await save.click();
+    await expect(alert).toHaveText('Every must be a whole number from 1 to 1095.');
+    await expect(count).toBeFocused();
+
+    // A page that does not know the limit shows the server's refusal there.
+    await page.locator('#manager-visual-interval option:checked').evaluate((unit) => delete (unit as HTMLElement).dataset.maxCount);
+    await count.evaluate((field) => field.removeAttribute('max'));
+    await save.click();
+    await expect(alert).toHaveText('Every must be at most 1095 for this billing interval');
+    await expect(count).toBeFocused();
+    await expect(count).toHaveAttribute('aria-invalid', 'true');
   });
 
   test('Manage filters with view links and searches in the filter row', async ({ page }) => {

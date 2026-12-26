@@ -37,6 +37,25 @@ pub fn timestamp(raw: &str) -> Markup {
     }
 }
 
+/// When `raw` was, seen from `now`, to end a sentence with: "2 minutes ago"
+/// within a day, else the UTC date ("on 12 Dec 2026"). A value that is no
+/// date-time is given as stored.
+pub fn when(raw: &str, now: chrono::DateTime<chrono::Utc>) -> String {
+    let Some(at) = parse_utc(raw) else {
+        return raw.to_string();
+    };
+    let ago = |count: i64, unit: &str| {
+        let plural = if count == 1 { "" } else { "s" };
+        format!("{count} {unit}{plural} ago")
+    };
+    match (now - at).num_minutes() {
+        ..1 => "less than a minute ago".to_string(),
+        minutes @ 1..60 => ago(minutes, "minute"),
+        minutes @ 60..1440 => ago(minutes / 60, "hour"),
+        _ => at.format("on %-d %b %Y").to_string(),
+    }
+}
+
 /// `raw` as a UTC date-time: RFC 3339 with any offset, or a zone-less
 /// date-time taken to be UTC.
 fn parse_utc(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -57,6 +76,24 @@ fn parse_utc(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn when_counts_back_a_day_and_then_names_the_date() {
+        let now = parse_utc("2026-12-22T12:00:00Z").unwrap();
+        for (raw, expected) in [
+            ("2026-12-22T12:00:05Z", "less than a minute ago"),
+            ("2026-12-22T11:59:01Z", "less than a minute ago"),
+            ("2026-12-22T11:59:00Z", "1 minute ago"),
+            ("2026-12-22T11:00:01Z", "59 minutes ago"),
+            ("2026-12-22T11:00:00Z", "1 hour ago"),
+            ("2026-12-21T12:00:01Z", "23 hours ago"),
+            ("2026-12-21T12:00:00Z", "on 21 Dec 2026"),
+            ("2025-01-02T03:04:05Z", "on 2 Jan 2025"),
+            ("soon", "soon"),
+        ] {
+            assert_eq!(when(raw, now), expected, "{raw}");
+        }
+    }
 
     #[test]
     fn timestamp_renders_minutes_with_the_full_iso_in_datetime_and_title() {

@@ -100,6 +100,7 @@ function configurableManagerHtml() {
       </section>
     </main>
     ${confirmChrome}
+    <script>${bundle("products-wizard.js")}</script>
     <script>${bundle("products-manager.js")}</script>
   </body>
 </html>`;
@@ -207,8 +208,8 @@ function visualDraftManagerHtml(savedName?: string) {
       <label for="manager-visual-offer-name">Offer name</label><input id="manager-visual-offer-name">
       <label for="manager-visual-mode">Charge type</label><select id="manager-visual-mode" data-action="pm-visual-mode-changed"><option value="payment">Payment</option><option value="subscription">Subscription</option></select>
       <label for="manager-visual-currency">Currency</label><input id="manager-visual-currency">
-      <div data-manager-recurring><label for="manager-visual-interval">Billing interval</label><select id="manager-visual-interval"><option value="month">Month</option><option value="year">Year</option></select></div>
-      <div data-manager-recurring><label for="manager-visual-interval-count">Every</label><input id="manager-visual-interval-count" type="number"></div>
+      <div data-manager-recurring><label for="manager-visual-interval">Billing interval</label><select id="manager-visual-interval" data-action="pw-interval-changed" data-count-field="manager-visual-interval-count"><option value="month" data-max-count="36">Month</option><option value="day" data-max-count="1095">Day</option><option value="year" data-max-count="3">Year</option></select></div>
+      <div data-manager-recurring><label for="manager-visual-interval-count">Every</label><input id="manager-visual-interval-count" type="number" min="1" max="36"></div>
       <button type="button" data-action="pw-add-variable">Add input</button>
       <div id="wizard-variables"></div>
       <button type="button" data-action="pw-add-component">Add row</button>
@@ -262,8 +263,8 @@ function addPriceManagerHtml(offerName?: string) {
       <label for="manager-visual-offer-name">Offer name</label><input id="manager-visual-offer-name">
       <label for="manager-visual-mode">Charge type</label><select id="manager-visual-mode" data-action="pm-visual-mode-changed"><option value="payment">Payment</option><option value="subscription">Subscription</option></select>
       <label for="manager-visual-currency">Currency</label><input id="manager-visual-currency">
-      <div data-manager-recurring><label for="manager-visual-interval">Billing interval</label><select id="manager-visual-interval"><option value="month">Month</option><option value="year">Year</option></select></div>
-      <div data-manager-recurring><label for="manager-visual-interval-count">Every</label><input id="manager-visual-interval-count" type="number"></div>
+      <div data-manager-recurring><label for="manager-visual-interval">Billing interval</label><select id="manager-visual-interval" data-action="pw-interval-changed" data-count-field="manager-visual-interval-count"><option value="month" data-max-count="36">Month</option><option value="day" data-max-count="1095">Day</option><option value="year" data-max-count="3">Year</option></select></div>
+      <div data-manager-recurring><label for="manager-visual-interval-count">Every</label><input id="manager-visual-interval-count" type="number" min="1" max="36"></div>
       <div id="wizard-variables"></div>
       <div id="wizard-components"></div>
       <p id="manager-visual-error" role="alert" hidden></p>
@@ -672,6 +673,149 @@ test.describe("products manager Stripe catalog actions", () => {
       maximum_total_minor: 100000,
     });
   });
+  test("a blank number is refused at its field and a refusal is shown at the field it names", async ({ page }) => {
+    const bodies: any[] = [];
+    let refusal = "";
+    await page.route(`${adminOrigin}/**`, async (route) => {
+      const request = route.request();
+      if (request.method() !== "PATCH") {
+        return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: visualDraftManagerHtml() });
+      }
+      bodies.push(request.postDataJSON());
+      return json(route, { message: refusal }, 400);
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/products/product_1`);
+    await page.getByRole("button", { name: "Edit visually" }).click();
+    const save = page.getByRole("button", { name: "Save visual changes" });
+    const alert = page.locator("#product-manager-visual-editor").getByRole("alert");
+    const row = page.locator("[data-component-row]").first();
+    const size = row.locator("[data-component-package-size]");
+    await row.locator("[data-component-type]").selectOption("package");
+    await row.locator("[data-component-input]").fill("seats");
+    // In a closed section, which the refusal opens.
+    await expect(size).toBeHidden();
+    for (const [field, value, message] of [
+      [size, "12", "Units per package must be a whole number of at least 1."],
+      [page.locator("#manager-visual-interval-count"), "1", "Every must be a whole number from 1 to 36."],
+    ] as const) {
+      await field.evaluate((input: HTMLInputElement) => (input.value = ""));
+      await save.click();
+      await expect(alert).toHaveText(message);
+      await expect(field).toBeFocused();
+      expect(bodies).toEqual([]);
+      await field.fill(value);
+    }
+
+    for (const [answer, shown, field] of [
+      ["components.base.amount.units_per_package: must be at least 1", "Units per package must be at least 1", size],
+      ["components[1].key: the key \"base\" is used by an earlier price row", 'The key "base" is used by an earlier price row', page.locator("[data-component-key]").nth(1)],
+      ["variables.seats.maximum: must not be below the minimum", "Maximum must not be below the minimum", page.locator("[data-variable-max]").first()],
+      ["currency: currency must be a three-letter ISO code", "Currency must be a three-letter ISO code", page.locator("#manager-visual-currency")],
+      ["checkout.maximum_total_minor: the maximum item total must be greater than zero", "The maximum item total must be greater than zero", null],
+    ] as const) {
+      refusal = answer;
+      await save.click();
+      await expect(alert).toHaveText(shown);
+      if (field) {
+        await expect(field).toBeFocused();
+        // Under the field, not at the end of the editor.
+        await expect(field.locator("+ .form-error")).toHaveText(shown);
+      }
+      await expect(page.locator('#product-manager-visual-editor [aria-invalid="true"]')).toHaveCount(field ? 1 : 0);
+    }
+    expect(bodies[0].components[0].amount.units_per_package).toBe(12);
+  });
+
+  test("a field is checked, sent and shown without the spaces around it", async ({ page }) => {
+    const sent: Array<[string, any]> = [];
+    const form = `<form id="product-manager-form">
+      <label for="manager-product-name">Product name</label><input id="manager-product-name" maxlength="160" required value="Team plan">
+      <textarea id="manager-product-description"></textarea>
+      <input id="manager-product-slug" maxlength="160" value="team-plan">
+      <input id="manager-product-image" type="url">
+      <select id="manager-product-fulfillment"><option value="manual">By hand</option></select>
+      <button type="submit">Save product details</button></form>
+      <script>window.__productManagerConfig={product_url:"/b/products/api/admin/products/product_1"}</script>`;
+    await page.route(`${adminOrigin}/**`, async (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (request.resourceType() === "document") {
+        const body = path.endsWith("/visual") ? visualDraftManagerHtml() : configurableManagerHtml().replace("<main>", `${form}<main>`);
+        return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body });
+      }
+      if (request.method() === "GET") return json(route, { presets: [], payment_links: [] });
+      sent.push([path.split("/product_1")[1], request.postDataJSON()]);
+      return json(route, { id: "preset_1", status: "draft" });
+    });
+    const paste = (id: string, text: string) =>
+      page.locator(id).evaluate((field: HTMLInputElement, text) => (field.value = text), text);
+
+    await page.goto(`${adminOrigin}/b/products/admin/products/product_1`);
+    await paste("#preset-name", " Five seats ");
+    await paste("#preset-slug", " team-five ");
+    await page.locator("#preset-seats").fill("5");
+    await page.getByRole("button", { name: "Create or reuse payment link" }).click();
+    await expect.poll(() => sent.length).toBe(2);
+    expect(sent[0]).toEqual(["/offers/offer_1/presets", { name: "Five seats", slug: "team-five", inputs: { seats: 5 } }]);
+    await expect(page.locator("#preset-slug")).toHaveValue("team-five");
+
+    // The product's own fields: a name of spaces is no name, and a padded
+    // address is the address.
+    sent.length = 0;
+    const save = page.getByRole("button", { name: "Save product details" });
+    await paste("#manager-product-name", "   ");
+    await save.click();
+    await expect(page.locator("#manager-product-name")).toBeFocused();
+    await expect(save).toBeEnabled();
+    expect(sent).toEqual([]);
+    await paste("#manager-product-name", " Team plan ");
+    await paste("#manager-product-slug", " team-plan ");
+    // The page reloads once the save is answered.
+    const reloaded = page.waitForEvent("load");
+    await save.click();
+    await reloaded;
+    expect(sent).toHaveLength(1);
+    expect(sent[0][1]).toMatchObject({ name: "Team plan", slug: "team-plan" });
+
+    sent.length = 0;
+    await page.goto(`${adminOrigin}/b/products/admin/products/product_1/visual`);
+    await page.getByRole("button", { name: "Edit visually" }).click();
+    await paste("#manager-visual-offer-name", " Team plan ");
+    await paste("#manager-visual-currency", " nzd ");
+    await page.locator("[data-component-label]").first().fill(" Base fee ");
+    await page.getByRole("button", { name: "Save visual changes" }).click();
+    await expect.poll(() => sent.length).toBe(1);
+    expect(sent[0][1]).toMatchObject({ name: "Team plan", currency: "NZD" });
+    expect(sent[0][1].components[0].label).toBe("Base fee");
+    await expect(page.locator("#manager-visual-currency")).toHaveValue("NZD");
+  });
+
+  test("a restored billing interval is held to the limit of the unit it shows", async ({ page }) => {
+    const bodies: any[] = [];
+    await page.route(`${adminOrigin}/**`, async (route) => {
+      const request = route.request();
+      if (request.method() === "PATCH") {
+        bodies.push(request.postDataJSON());
+        return json(route, { status: "draft" });
+      }
+      return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: visualDraftManagerHtml() });
+    });
+    await page.goto(`${adminOrigin}/b/products/admin/products/product_1`);
+    await page.getByRole("button", { name: "Edit visually" }).click();
+    const count = page.locator("#manager-visual-interval-count");
+    await expect(count).toHaveAttribute("max", "36");
+    // As a browser restores them: values, and no change event.
+    await page.evaluate(() => {
+      (document.getElementById("manager-visual-interval") as HTMLSelectElement).value = "day";
+      (document.getElementById("manager-visual-interval-count") as HTMLInputElement).value = "90";
+    });
+    await page.getByRole("button", { name: "Save visual changes" }).click();
+    await expect.poll(() => bodies.length).toBe(1);
+    expect(bodies[0]).toMatchObject({ recurring_interval: "day", interval_count: 90 });
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow")));
+    await expect(count).toHaveAttribute("max", "1095");
+  });
+
   test("adds a price in create mode: inline refusal, then the refreshed section and a toast", async ({
     page,
   }) => {
@@ -721,12 +865,12 @@ test.describe("products manager Stripe catalog actions", () => {
     await page.getByRole("button", { name: "Add a price" }).click();
     await expect(amount).toBeFocused();
 
-    // A client-side refusal: no amount yet. Inline, beside Save, on the
+    // A client-side refusal: no amount yet. Shown under the
     // field; nothing sent.
     await page.getByRole("button", { name: "Create price" }).click();
-    await expect(page.locator("#manager-visual-error")).toHaveText("Enter an amount");
+    await expect(page.locator("#product-manager-visual-editor").getByRole("alert")).toHaveText("Enter an amount");
     await expect(amount).toHaveAttribute("aria-invalid", "true");
-    await expect(amount).toHaveAttribute("aria-describedby", "manager-visual-error");
+    await expect(amount).toHaveAccessibleDescription("Enter an amount");
     await expect(amount).toBeFocused();
     expect(bodies).toHaveLength(0);
 
@@ -734,7 +878,7 @@ test.describe("products manager Stripe catalog actions", () => {
     await page.locator("#manager-visual-offer-name").fill("Poster print");
     await amount.fill("25.00");
     await page.getByRole("button", { name: "Create price" }).click();
-    await expect(page.locator("#manager-visual-error")).toHaveText(
+    await expect(page.locator("#product-manager-visual-editor").getByRole("alert")).toHaveText(
       "This currency is not allowed for sellers",
     );
     await expect(page.locator("#product-manager-error")).toBeHidden();

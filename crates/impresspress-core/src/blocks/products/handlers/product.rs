@@ -380,7 +380,7 @@ async fn refuse_new_invalid_slug(
 /// fetching/editing a soft-deleted row. Mirrors `crud::verify_owner`'s
 /// response shape: 401 unauthenticated, 404 for both "missing" and "not
 /// yours" (existence must not leak to a non-owner).
-async fn verify_product_owner(
+pub(super) async fn verify_product_owner(
     ctx: &dyn Context,
     id: &str,
     user_id: &str,
@@ -770,36 +770,48 @@ async fn restore_slug_conflict(ctx: &dyn Context, id: &str) -> SlugProbe {
     if slug.is_empty() {
         return SlugProbe::Unknown;
     }
-    match slug_is_claimed(ctx, &deleted, &slug).await {
-        Ok(true) => SlugProbe::Claimed(slug),
-        Ok(false) => SlugProbe::Clear(slug),
+    let owner = (
+        deleted.str_field("owner_kind"),
+        deleted.str_field("owner_id"),
+    );
+    match slug_holder(ctx, owner, &slug, None).await {
+        Ok(Some(_)) => SlugProbe::Claimed(slug),
+        Ok(None) => SlugProbe::Clear(slug),
         Err(_) => SlugProbe::Unknown,
     }
 }
 
-/// Whether a LIVE product of the same owner already holds `slug`, the
-/// non-empty slug `deleted` would re-claim on restore.
+/// The LIVE product of `owner` (`owner_kind`, `owner_id`), other than the one
+/// with the id `except`, that already holds the non-empty `slug`.
 ///
 /// Keyed on `(owner_kind, owner_id, slug)` because that is the unique index's
 /// own key.
 ///
-/// A read failure is returned, not folded into `Ok(false)`: "no collision"
+/// A read failure is returned, not folded into `Ok(None)`: "no collision"
 /// and "could not tell" are different answers, and only the caller knows what
 /// to do with the second one.
-async fn slug_is_claimed(
+pub(super) async fn slug_holder(
     ctx: &dyn Context,
-    deleted: &db::Record,
+    (owner_kind, owner_id): (&str, &str),
     slug: &str,
-) -> Result<bool, wafer_run::WaferError> {
-    let filters = vec![
-        eq_filter("owner_kind", deleted.str_field("owner_kind")),
-        eq_filter("owner_id", deleted.str_field("owner_id")),
+    except: Option<&str>,
+) -> Result<Option<db::Record>, wafer_run::WaferError> {
+    let mut filters = vec![
+        eq_filter("owner_kind", owner_kind),
+        eq_filter("owner_id", owner_id),
         eq_filter("slug", slug),
     ];
-    // `count` appends the live-only filter, so a second soft-deleted row
-    // sharing the slug is correctly not a collision. A count, not a row read:
-    // the question is only whether the key is taken.
-    Ok(repo::products::count(ctx, &filters).await? > 0)
+    if let Some(id) = except {
+        filters.push(Filter {
+            field: "id".to_string(),
+            operator: FilterOp::NotEqual,
+            value: serde_json::Value::String(id.to_string()),
+        });
+    }
+    // `list_page` appends the live-only filter, so a second soft-deleted row
+    // sharing the slug is correctly not a collision.
+    let page = repo::products::list_page(ctx, 1, 1, filters, None).await?;
+    Ok(page.records.into_iter().next())
 }
 
 fn eq_filter(field: &str, value: &str) -> Filter {
@@ -1009,6 +1021,24 @@ pub(super) async fn handle_user_get_product(ctx: &dyn Context, msg: &Message) ->
     }
 }
 
+/// Refuse a seller's product in a group that is not theirs. No group, or a
+/// blank one, is fine.
+pub(super) async fn verify_group(
+    ctx: &dyn Context,
+    group_id: Option<&str>,
+    user_id: &str,
+) -> Result<(), OutputStream> {
+    let Some(group_id) = group_id.filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+    match repo::groups::get(ctx, group_id).await {
+        Ok(group) if field_as_string(&group, "user_id") == user_id => Ok(()),
+        Ok(_) => Err(err_bad_request("You don't own this group")),
+        Err(error) if error.code == ErrorCode::NotFound => Err(err_bad_request("Group not found")),
+        Err(error) => Err(crud::db_error_internal(error, "Could not load group")),
+    }
+}
+
 pub(super) async fn handle_user_create_product(
     ctx: &dyn Context,
     msg: &Message,
@@ -1037,19 +1067,8 @@ pub(super) async fn handle_user_create_product(
         return response;
     }
 
-    // Verify user owns the group (if provided)
-    if let Some(group_id) = request.group_id.as_deref().filter(|id| !id.is_empty()) {
-        match repo::groups::get(ctx, group_id).await {
-            Ok(group) => {
-                if field_as_string(&group, "user_id") != user_id {
-                    return err_bad_request("You don't own this group");
-                }
-            }
-            Err(error) if error.code == ErrorCode::NotFound => {
-                return err_bad_request("Group not found")
-            }
-            Err(error) => return crud::db_error_internal(error, "Could not load group"),
-        }
+    if let Err(response) = verify_group(ctx, request.group_id.as_deref(), &user_id).await {
+        return response;
     }
 
     let mut data = request.into_columns();

@@ -53,7 +53,7 @@ const wizardFixture = `<!doctype html>
     <input id="wizard-shipping-address" type="checkbox">
     <input id="wizard-create-customer" type="checkbox" checked>
     <input id="wizard-terms" type="checkbox">
-    <input id="wizard-trial-days" value="0">
+    <input id="wizard-trial-days" type="number" min="0" max="730" value="0">
     <section id="wizard-shipping-settings" hidden>
       <input id="wizard-shipping-countries" value="nz, AU">
       <textarea id="wizard-shipping-options">Standard | 5.00 | 3 | 5 | business_day |
@@ -151,22 +151,7 @@ test.describe("products guided wizard", () => {
     expect(estimateError).toBe(
       "Shipping estimate minimums must not exceed maximums.",
     );
-
-    await page
-      .locator("#wizard-shipping-options")
-      .fill("Express | 15.00 | 1 | 2 | day | shr_express_123");
-    await page.locator("#wizard-minimum-total").fill("50.01");
-    const totalError = await page.evaluate(() => {
-      try {
-        (window as any).buildProductWizardOffer();
-        return null;
-      } catch (cause) {
-        return cause instanceof Error ? cause.message : String(cause);
-      }
-    });
-    expect(totalError).toBe(
-      "Minimum item total must not exceed maximum item total.",
-    );
+    // The item-total range, like every other limit, is the server's to judge.
   });
 
   test("offers native date controls and serializes typed booking fields", async ({

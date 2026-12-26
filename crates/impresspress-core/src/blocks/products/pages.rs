@@ -14,24 +14,17 @@ use super::{
         STRIPE_WEBHOOK_SECRET, WEBHOOK_SECRET, WEBHOOK_URL,
     },
     contracts::{
-        AmountRule, ApprovalStatus, BillingScheme, CheckoutPolicy, CommerceAnalytics, ManagedOffer,
+        ApprovalStatus, BillingScheme, CheckoutPolicy, CommerceAnalytics, ManagedOffer,
         OfferDefinitionRequest, OfferMode, OfferStatus, OfferSyncStatus, PricingModel,
-        ProductStatus, SellerAccount, SellerFailureSummary, SellerStatus, StripeConnectionState,
-        StripeConnectionStatus, StripeEventType, TaxBehavior, UsageType, VariableDefinition,
-        VariableKind, PRODUCT_SLUG_MAX_LEN, PRODUCT_SLUG_PATTERN,
+        ProductStatus, RecurringInterval, SellerAccount, SellerFailureSummary, SellerStatus,
+        StripeConnectionState, StripeConnectionStatus, StripeEventType, TaxBehavior, UsageType,
+        VariableDefinition, VariableKind, PRODUCT_SLUG_MAX_LEN, PRODUCT_SLUG_PATTERN,
     },
-    money, repo, stripe_provider,
+    money, offer_pricing,
+    offer_summary::{self, amount_rule_summary, commerce_wire, count_noun, display_money},
+    repo, stripe_provider,
 };
 use crate::config_vars::{ALLOW_USER_PRODUCTS_KEY, FRONTEND_URL_KEY};
-
-/// A stored amount and its stored currency, which every writer keeps in the
-/// canonical upper-case ISO 4217 spelling, so it is shown as stored.
-fn display_money(amount_minor: i64, currency: &str) -> String {
-    match money::format_amount_minor(amount_minor, currency) {
-        Ok(amount) => format!("{amount} {currency}"),
-        Err(_) => format!("{amount_minor} minor units ({currency})"),
-    }
-}
 
 /// One currency's four headline figures. The rest of its analytics are a
 /// key/value list under them: a stat row holds headlines, not every number.
@@ -381,16 +374,6 @@ async fn record_error_page(
         return ui::not_found_response(ctx, msg).await;
     }
     error_page(ctx, msg, sections, title, error, context).await
-}
-
-/// `count` followed by `noun`, pluralised with an `s` ("1 listing",
-/// "3 listings").
-fn count_noun(count: i64, noun: &str) -> String {
-    if count == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{count} {noun}s")
-    }
 }
 
 /// The new-product trigger's one label: the topbar's primary on the
@@ -1504,8 +1487,6 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
                 .await
             }
         };
-    let mut default_currency = super::money::normalize_currency(&configured_currency)
-        .unwrap_or_else(|_| "USD".to_string());
     let template_definitions = [
         (
             "simple_product",
@@ -1558,11 +1539,11 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
         .first()
         .map(|(id, _, _)| *id)
         .unwrap_or("");
-    let mut seller_currencies = if admin {
-        Vec::new()
+    let seller_currencies = if admin {
+        std::collections::HashSet::new()
     } else {
         match super::handlers::seller_policy::allowed_currencies(ctx).await {
-            Ok(currencies) => currencies.into_iter().collect::<Vec<_>>(),
+            Ok(currencies) => currencies,
             Err(e) => {
                 return error_page(
                     ctx,
@@ -1580,10 +1561,9 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
             }
         }
     };
-    seller_currencies.sort();
-    if !seller_currencies.is_empty() && !seller_currencies.contains(&default_currency) {
-        default_currency = seller_currencies[0].clone();
-    }
+    // A malformed default is left out: the server would refuse it.
+    let default_currency = money::normalize_currency(&configured_currency).ok();
+    let currencies = wizard_currencies(default_currency.as_deref(), &seller_currencies);
     let automatic_tax = match super::stripe::automatic_tax_enabled(ctx).await {
         Ok(enabled) => enabled,
         Err(e) => {
@@ -1625,6 +1605,8 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
         @if !template_definitions.is_empty() { (wizard_progress()) }
         form #product-wizard-form novalidate {
             p #product-wizard-error .text-sm role="alert" aria-live="assertive" hidden .text-danger .mt-0 {}
+            p #product-wizard-draft .text-sm .mt-0 hidden { "Setup did not finish, but the product was saved. Try again here, or " a { "open the product" } "." }
+            p #product-wizard-draft-gone .text-sm .mt-0 role="status" hidden { "The draft from your last attempt was deleted, so this will be saved as a new product." }
 
             (step("1", "What are you selling?", html! {
                 @if template_definitions.is_empty() {
@@ -1700,10 +1682,10 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
                 div .grid .grid-auto-180 .gap-4 {
                     div .form-group {
                         label .form-label .required for="wizard-currency" { "Currency" }
-                        input #wizard-currency .form-input type="text" value=(default_currency) maxlength="3" list="wizard-currency-options" required;
-                        @if !seller_currencies.is_empty() {
-                            datalist #wizard-currency-options { @for currency in &seller_currencies { option value=(currency) {} } }
-                            p .text-muted .text-sm { "Allowed seller currencies: " (seller_currencies.join(", ")) }
+                        select #wizard-currency .form-select required {
+                            @for (code, label) in &currencies {
+                                option value=(code) selected[Some(code) == default_currency.as_ref()] { (label) }
+                            }
                         }
                     }
                     div .form-group data-simple-pricing {
@@ -1735,16 +1717,16 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
                     }
                     div .form-group data-subscription-field hidden {
                         label .form-label for="wizard-interval" { "Billing interval" }
-                        select #wizard-interval .form-select {
-                            option value="month" { "Monthly" }
-                            option value="year" { "Yearly" }
-                            option value="week" { "Weekly" }
-                            option value="day" { "Daily" }
-                        }
+                        (billing_interval_select("wizard-interval", "wizard-interval-count", &[
+                            (RecurringInterval::Month, "Monthly"),
+                            (RecurringInterval::Year, "Yearly"),
+                            (RecurringInterval::Week, "Weekly"),
+                            (RecurringInterval::Day, "Daily"),
+                        ]))
                     }
                     div .form-group data-subscription-field hidden {
                         label .form-label for="wizard-interval-count" { "Every" }
-                        input #wizard-interval-count .form-input type="number" min="1" max="36" value="1";
+                        (billing_interval_count("wizard-interval-count", RecurringInterval::Month))
                     }
                 }
                 div #wizard-advanced-pricing hidden {
@@ -1772,14 +1754,15 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
                         // sentence under it; the label stretches over the
                         // tile (form.css), so the whole tile toggles it.
                         @let described = format!("{id}-help");
-                        div .products-choice {
+                        // Every subscription has a Stripe customer.
+                        div .products-choice data-one-time-field[id == "wizard-create-customer"] {
                             input id=(id) type="checkbox" checked[checked] aria-describedby=(described) data-action="pw-shipping-changed";
                             span { label for=(id) { (label) } small #(described) .text-muted { (help) } }
                         }
                     }
                     div .form-group data-subscription-field hidden {
                         label .form-label for="wizard-trial-days" { "Free trial days" }
-                        input #wizard-trial-days .form-input type="number" min="0" max="730" value="0";
+                        input #wizard-trial-days .form-input type="number" min="0" max=(offer_pricing::MAX_TRIAL_DAYS) value="0" placeholder="No free trial";
                     }
                 }
                 // A part of this step, not a card of its own: a divided
@@ -1822,7 +1805,9 @@ pub async fn product_wizard(ctx: &dyn Context, msg: &Message, admin: bool) -> Ou
             div .product-wizard-actions {
                 (Action::secondary("Back", ActionTarget::Delegated("pw-previous")).id("wizard-previous").hidden(true).render())
                 div .product-wizard-actions__buttons {
-                    (Action::primary("Continue", ActionTarget::Delegated("pw-next")).id("wizard-next").render())
+                    // The form's submit button, and the only one: Enter in a
+                    // field presses it, and never one of the two that save.
+                    (Action::primary("Continue", ActionTarget::Submit { form: None }).id("wizard-next").render())
                     (Action::secondary("Save draft", ActionTarget::Delegated("pw-submit")).id("wizard-save-draft").data("wizard-intent", "draft").hidden(true).render())
                     (Action::primary(if admin { "Create and publish" } else { "Submit for publication" }, ActionTarget::Delegated("pw-submit")).id("wizard-publish").data("wizard-intent", "publish").hidden(true).render())
                 }
@@ -1946,9 +1931,9 @@ pub(super) fn offer_row_templates() -> Markup {
                             }
                         }
                     }))
-                    div .form-group data-variable-min-wrap { label .form-label for="wizard-variable-min" { "Minimum" } input #wizard-variable-min .form-input data-variable-min inputmode="decimal"; }
-                    div .form-group data-variable-max-wrap { label .form-label for="wizard-variable-max" { "Maximum" } input #wizard-variable-max .form-input data-variable-max inputmode="decimal"; }
-                    div .form-group data-variable-step-wrap { label .form-label for="wizard-variable-step" { "Step" } input #wizard-variable-step .form-input data-variable-step inputmode="decimal"; }
+                    div .form-group data-variable-min-wrap { label .form-label for="wizard-variable-min" { "Minimum" } input #wizard-variable-min .form-input data-variable-min inputmode="decimal" placeholder="No minimum"; }
+                    div .form-group data-variable-max-wrap { label .form-label for="wizard-variable-max" { "Maximum" } input #wizard-variable-max .form-input data-variable-max inputmode="decimal" placeholder="No maximum"; }
+                    div .form-group data-variable-step-wrap { label .form-label for="wizard-variable-step" { "Step" } input #wizard-variable-step .form-input data-variable-step inputmode="decimal" placeholder="Any step"; }
                     div .form-group data-variable-options-wrap { label .form-label for="wizard-variable-options" { "Choices" } input #wizard-variable-options .form-input data-variable-options placeholder="small, medium, large"; }
                     (field("wizard-variable-visibility", "Visibility", false, html! {
                         select #wizard-variable-visibility .form-select data-variable-visibility {
@@ -1958,7 +1943,7 @@ pub(super) fn offer_row_templates() -> Markup {
                         }
                     }))
                     (field("wizard-variable-default", "Default value", false, html! { input #wizard-variable-default .form-input data-variable-default placeholder="Optional"; }))
-                    div .form-group data-variable-length-wrap { label .form-label for="wizard-variable-length" { "Maximum text length" } input #wizard-variable-length .form-input data-variable-length type="number" min="1" max="10000"; }
+                    div .form-group data-variable-length-wrap { label .form-label for="wizard-variable-length" { "Maximum text length" } input #wizard-variable-length .form-input data-variable-length type="number" min="1" max=(offer_pricing::MAX_TEXT_LENGTH) placeholder=(format!("Up to {}", offer_pricing::MAX_TEXT_LENGTH)); }
                 }
                 label .offer-row__check { input type="checkbox" data-variable-required; "Required" }
                 (field("wizard-variable-help", "Help text", false, html! { input #wizard-variable-help .form-input data-variable-help maxlength="500" placeholder="Shown beside this input"; }))
@@ -2012,7 +1997,7 @@ pub(super) fn offer_row_templates() -> Markup {
                     (field("wizard-component-details", "Lookup prices or tiers", false, html! {
                         textarea #wizard-component-details .form-textarea data-component-details rows="4" placeholder="Lookup: small = 10.00\nTier: 10 | 1.00 | 0.00\nFinal tier: * | 0.80 | 0.00" {}
                         p .text-muted .text-sm {
-                            "Lookup rows use " code { "choice = amount" } ". Tier rows use " code { "upper bound | unit amount | flat amount" } "; use " code { "*" } " for the final open tier."
+                            "Lookup rows use " code { "choice = amount" } ". Tier rows use " code { "upper bound | unit amount | optional flat amount" } "; use " code { "*" } " for the final open tier."
                         }
                     }))
                 }
@@ -2022,11 +2007,79 @@ pub(super) fn offer_row_templates() -> Markup {
     }
 }
 
+/// The unit of a billing interval, its first option selected. Every option
+/// carries the most of its unit an offer may take. That is the limit
+/// `products-wizard.js` holds the `count_id` field to; the field's own `max`
+/// ([`billing_interval_count`]) is the browser's hint.
+fn billing_interval_select(
+    id: &str,
+    count_id: &str,
+    options: &[(RecurringInterval, &str)],
+) -> Markup {
+    html! {
+        select #(id) .form-select data-action="pw-interval-changed" data-count-field=(count_id) {
+            @for (interval, label) in options {
+                option value=(util::wire_str(interval)) data-max-count=(offer_pricing::max_interval_count(*interval)) { (label) }
+            }
+        }
+    }
+}
+
+/// How many units of a billing interval pass between two charges; `unit` is
+/// the one its [`billing_interval_select`] starts on.
+fn billing_interval_count(id: &str, unit: RecurringInterval) -> Markup {
+    html! {
+        input #(id) .form-input type="number" min="1" max=(offer_pricing::max_interval_count(unit)) step="1" value="1";
+    }
+}
+
+/// The currencies the wizard's Currency field lists, as `(code, label)`:
+/// exactly the seller policy's when it names any, else the shop's default
+/// followed by the common ones. A code without a name is its own label.
+fn wizard_currencies(
+    default: Option<&str>,
+    policy: &std::collections::HashSet<String>,
+) -> Vec<(String, String)> {
+    let common = money::CURRENCY_OPTIONS;
+    let mut codes: Vec<&str> = if policy.is_empty() {
+        let rest = common.iter().map(|(code, _)| *code);
+        default
+            .into_iter()
+            .chain(rest.filter(|code| Some(*code) != default))
+            .collect()
+    } else {
+        policy.iter().map(String::as_str).collect()
+    };
+    if !policy.is_empty() {
+        codes.sort_unstable();
+    }
+    codes
+        .into_iter()
+        .map(|code| {
+            let named = common.iter().find(|(common, _)| *common == code);
+            (
+                code.to_string(),
+                named.map_or(code, |(_, label)| label).to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Where a product's own page lives; its id follows.
+fn product_detail_base(admin: bool) -> &'static str {
+    if admin {
+        "/b/products/admin/products/"
+    } else {
+        "/b/products/my-products/"
+    }
+}
+
 fn product_wizard_bootstrap(admin: bool) -> String {
     let config = ui::script_json(&serde_json::json!({
         "admin": admin,
         "product_collection": if admin { "/b/products/api/admin/products" } else { "/b/products/api/products" },
-        "return_url": if admin { "/b/products/admin/manage" } else { "/b/products/my-products" },
+        "check_url": if admin { "/b/products/api/admin/products/check" } else { "/b/products/api/products/check" },
+        "detail_base_url": product_detail_base(admin),
     }));
     format!("window.__productWizardConfig={config};")
 }
@@ -2034,54 +2087,6 @@ fn product_wizard_bootstrap(admin: bool) -> String {
 // ---------------------------------------------------------------------------
 // Shared admin/seller product lifecycle manager
 // ---------------------------------------------------------------------------
-
-fn commerce_wire<T: serde::Serialize>(value: &T) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-fn amount_rule_summary(amount: &AmountRule, currency: &str) -> String {
-    match amount {
-        AmountRule::Fixed { unit_amount_minor } => display_money(*unit_amount_minor, currency),
-        AmountRule::PerUnit {
-            input,
-            unit_amount_minor,
-        } => format!(
-            "{} per {input}",
-            display_money(*unit_amount_minor, currency)
-        ),
-        AmountRule::FlatPlusPerUnit {
-            base_amount_minor,
-            input,
-            unit_amount_minor,
-        } => format!(
-            "{} + {} per {input}",
-            display_money(*base_amount_minor, currency),
-            display_money(*unit_amount_minor, currency)
-        ),
-        AmountRule::Lookup { input, prices } => {
-            format!("{} configured prices selected by {input}", prices.len())
-        }
-        AmountRule::Graduated { input, tiers } => {
-            format!("{} graduated tiers based on {input}", tiers.len())
-        }
-        AmountRule::Volume { input, tiers } => {
-            format!("{} volume tiers based on {input}", tiers.len())
-        }
-        AmountRule::Package {
-            input,
-            units_per_package,
-            package_amount_minor,
-            rounding,
-        } => format!(
-            "{} per {units_per_package} {input} ({})",
-            display_money(*package_amount_minor, currency),
-            commerce_wire(rounding)
-        ),
-    }
-}
 
 fn offer_definition_json(managed: &ManagedOffer) -> String {
     let Ok(mut value) = serde_json::to_value(&managed.offer) else {
@@ -2226,23 +2231,7 @@ fn render_managed_offer(managed: &ManagedOffer, product_api_url: &str) -> Markup
     );
     let embedded_snippet =
         hosted_snippet.replace("presentation=\"hosted\"", "presentation=\"embedded\"");
-    let charge_label = if commerce_wire(&offer.mode) == "subscription" {
-        "Subscription"
-    } else {
-        "One-time payment"
-    };
-    let pricing_label = commerce_wire(&offer.pricing_model).replace('_', " ");
-    let mut summary = format!(
-        "{charge_label} · {pricing_label} pricing · {}",
-        offer.currency
-    );
-    if let Some(interval) = offer.recurring_interval {
-        summary.push_str(&format!(
-            " · every {} {}",
-            offer.interval_count,
-            commerce_wire(&interval)
-        ));
-    }
+    let mut summary = offer_summary::charge_terms(offer);
     if managed.sync_status == OfferSyncStatus::Failed {
         summary.push_str(" · Stripe needs attention");
     } else if managed.sync_status == OfferSyncStatus::Synced {
@@ -2332,12 +2321,7 @@ fn render_managed_offer(managed: &ManagedOffer, product_api_url: &str) -> Markup
             div {
                 h3 .products-subheading .my-1 { "Checkout" }
                 p .text-muted .text-sm {
-                    (offer.components.len()) " row(s), " (offer.variables.len()) " input(s)"
-                    @if let Some(minimum) = offer.checkout.minimum_total_minor { ", minimum " (display_money(minimum, &offer.currency)) }
-                    @if let Some(maximum) = offer.checkout.maximum_total_minor { ", maximum " (display_money(maximum, &offer.currency)) }
-                    @if offer.checkout.automatic_tax { ", automatic tax" }
-                    @if offer.checkout.allow_promotion_codes { ", promotion codes" }
-                    @if offer.checkout.trial_days > 0 { ", " (offer.checkout.trial_days) " trial days" }
+                    (offer_summary::checkout_terms(offer))
                 }
             }
         }
@@ -2531,14 +2515,9 @@ pub async fn product_manager(
     } else {
         "/b/products/my-products"
     };
-    let detail_base_url = if admin {
-        "/b/products/admin/products/"
-    } else {
-        "/b/products/my-products/"
-    };
     let page_config = ui::script_json(&serde_json::json!({
         "product_url": product_api_url,
-        "detail_base_url": detail_base_url,
+        "detail_base_url": product_detail_base(admin),
         "new_offer": new_offer_definition(
             product.str_field("name"),
             product.str_field("currency"),
@@ -2666,11 +2645,16 @@ pub async fn product_manager(
             }
             div .form-group data-manager-recurring hidden {
                 label .form-label for="manager-visual-interval" { "Billing interval" }
-                select #manager-visual-interval .form-select { option value="day" { "Day" } option value="week" { "Week" } option value="month" { "Month" } option value="year" { "Year" } }
+                (billing_interval_select("manager-visual-interval", "manager-visual-interval-count", &[
+                    (RecurringInterval::Day, "Day"),
+                    (RecurringInterval::Week, "Week"),
+                    (RecurringInterval::Month, "Month"),
+                    (RecurringInterval::Year, "Year"),
+                ]))
             }
             div .form-group data-manager-recurring hidden {
                 label .form-label for="manager-visual-interval-count" { "Every" }
-                input #manager-visual-interval-count .form-input type="number" min="1" max="36" step="1" value="1";
+                (billing_interval_count("manager-visual-interval-count", RecurringInterval::Day))
             }
         }
         (offer_rows_editor(
@@ -2678,8 +2662,8 @@ pub async fn product_manager(
             "Fixed, per-unit, lookup, tiered, package, and conditional rows are supported.",
         ))
         p .text-muted .text-sm { "Checkout collection, shipping, tax, and fulfillment settings remain unchanged. Advanced nested conditions and quantity rules are preserved when saved." }
-        // The editor's own outcome, next to the button that caused
-        // it, in both modes: what to fix, or why the server refused.
+        // A refusal about no one field, next to the button that caused it,
+        // in both modes. One about a field is shown under that field.
         p #manager-visual-error .login-error .mt-4 role="alert" hidden {}
         div .form-actions .mt-4 {
             (Action::secondary("Save visual changes", ActionTarget::Delegated("pm-save-visual-offer")).id("manager-visual-save").render())

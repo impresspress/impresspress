@@ -39,6 +39,7 @@ pub(super) enum Route {
     // ── A. Admin JSON API, `/b/products/api/admin/...` ──
     AdminListProducts,
     AdminCreateProduct,
+    AdminCheckProduct,
     AdminGetProduct,
     AdminUpdateProduct,
     AdminDeleteProduct,
@@ -86,6 +87,7 @@ pub(super) enum Route {
     // ── B. Seller JSON API, `/b/products/api/...` ──
     ListOwnProducts,
     CreateOwnProduct,
+    CheckOwnProduct,
     GetOwnProduct,
     UpdateOwnProduct,
     DeleteOwnProduct,
@@ -493,6 +495,16 @@ pub(super) const ROUTES: &[EndpointRoute<Route>] = &[
     .summary("Create product")
     .input(request_schema_of::<contracts::CreateProductRequest>)
     .output(response_schema_of::<contracts::ProductView>)
+    .tags(&["products", "admin"]),
+    EndpointRoute::admin(
+        HttpMethod::Post,
+        "/b/products/api/admin/products/check",
+        Route::AdminCheckProduct,
+    )
+    .summary("Check a new product and its first offer without saving")
+    .description("Answers with the values the create endpoints would refuse, each with the field it is about, and the offer's terms in words. Writes nothing.")
+    .input(request_schema_of::<contracts::ProductCheckRequest>)
+    .output(response_schema_of::<contracts::ProductCheckResponse>)
     .tags(&["products", "admin"]),
     EndpointRoute::admin(
         HttpMethod::Get,
@@ -927,6 +939,16 @@ pub(super) const ROUTES: &[EndpointRoute<Route>] = &[
     .summary("Create own product")
     .input(request_schema_of::<contracts::CreateProductRequest>)
     .output(response_schema_of::<contracts::ProductView>)
+    .tags(&["products", "seller"]),
+    EndpointRoute::authenticated(
+        HttpMethod::Post,
+        "/b/products/api/products/check",
+        Route::CheckOwnProduct,
+    )
+    .summary("Check a new product and its first offer without saving")
+    .description("Answers with the values the create endpoints would refuse, each with the field it is about, and the offer's terms in words. Writes nothing.")
+    .input(request_schema_of::<contracts::ProductCheckRequest>)
+    .output(response_schema_of::<contracts::ProductCheckResponse>)
     .tags(&["products", "seller"]),
     EndpointRoute::authenticated(
         HttpMethod::Get,
@@ -1447,6 +1469,7 @@ pub(super) const fn user_products_refusal(route: Route) -> Option<&'static str> 
         | Route::SellingOrderPage => Some("User product selling is disabled"),
         Route::ListOwnProducts
         | Route::CreateOwnProduct
+        | Route::CheckOwnProduct
         | Route::GetOwnProduct
         | Route::UpdateOwnProduct
         | Route::DeleteOwnProduct
@@ -1484,6 +1507,7 @@ pub(super) const fn user_products_refusal(route: Route) -> Option<&'static str> 
         | Route::OwnGroupProducts => Some("user products are not enabled"),
         Route::AdminListProducts
         | Route::AdminCreateProduct
+        | Route::AdminCheckProduct
         | Route::AdminGetProduct
         | Route::AdminUpdateProduct
         | Route::AdminDeleteProduct
@@ -1569,6 +1593,9 @@ pub(super) const fn requires_unsuspended_seller(route: Route) -> bool {
     matches!(
         route,
         Route::CreateOwnProduct
+            // Writes nothing, but answers whether the create would be
+            // accepted, and a suspended seller's would not.
+            | Route::CheckOwnProduct
             | Route::UpdateOwnProduct
             | Route::DeleteOwnProduct
             | Route::RestoreOwnProduct
@@ -1663,6 +1690,7 @@ pub(super) const fn rate_limit_for(route: Route) -> Option<(LimitKey, &'static s
         | Route::GetPurchase
         | Route::Subscription => Some((LimitKey::User, "api_read", RateLimit::API_READ)),
         Route::AdminCreateProduct
+        | Route::AdminCheckProduct
         | Route::AdminUpdateProduct
         | Route::AdminDeleteProduct
         | Route::AdminDuplicateProduct
@@ -1692,6 +1720,7 @@ pub(super) const fn rate_limit_for(route: Route) -> Option<(LimitKey, &'static s
         | Route::AdminSuspendSeller
         | Route::AdminReactivateSeller
         | Route::CreateOwnProduct
+        | Route::CheckOwnProduct
         | Route::UpdateOwnProduct
         | Route::DeleteOwnProduct
         | Route::RestoreOwnProduct
@@ -1794,6 +1823,12 @@ mod table_tests {
                 "create",
                 "/b/products/api/admin/products",
                 Route::AdminCreateProduct,
+                &[],
+            ),
+            (
+                "create",
+                "/b/products/api/admin/products/check",
+                Route::AdminCheckProduct,
                 &[],
             ),
             (
@@ -2082,6 +2117,12 @@ mod table_tests {
                 "create",
                 "/b/products/api/products",
                 Route::CreateOwnProduct,
+                &[],
+            ),
+            (
+                "create",
+                "/b/products/api/products/check",
+                Route::CheckOwnProduct,
                 &[],
             ),
             (
@@ -2487,7 +2528,7 @@ mod table_tests {
     #[test]
     fn every_path_the_block_served_resolves_to_a_row() {
         let cases = served_paths();
-        assert_eq!(cases.len(), 122, "one entry per declared row");
+        assert_eq!(cases.len(), 124, "one entry per declared row");
         for (action, path, expected, vars) in &cases {
             let (route, msg) = resolve(action, path);
             assert_eq!(route, Some(*expected), "{action} {path}");
@@ -2561,12 +2602,14 @@ mod gate_tests {
     use super::*;
 
     /// The 37 variants `UserRoute::requires_user_products` listed, by method
-    /// and the wire spelling `info()` declares for each. The old dispatch
+    /// and the wire spelling `info()` declares for each, and the product
+    /// check, which answers for the create endpoint and shares its gate. The old dispatch
     /// answered the refusal `"user products are not enabled"` for these when
     /// `WAFER_RUN_SHARED__ALLOW_USER_PRODUCTS` was off.
     const OLD_USER_PRODUCTS_API: &[(HttpMethod, &str)] = &[
         (Get, "/b/products/api/products"),
         (Post, "/b/products/api/products"),
+        (Post, "/b/products/api/products/check"),
         (Get, "/b/products/api/products/{id}"),
         (Patch, "/b/products/api/products/{id}"),
         (Delete, "/b/products/api/products/{id}"),
@@ -2662,9 +2705,11 @@ mod gate_tests {
         "/b/products/selling/orders/{id}",
     ];
 
-    /// The 21 variants `UserRoute::requires_unsuspended_seller` listed.
+    /// The 21 variants `UserRoute::requires_unsuspended_seller` listed, and
+    /// the product check, gated as the create it answers for.
     const OLD_UNSUSPENDED_SELLER: &[(HttpMethod, &str)] = &[
         (Post, "/b/products/api/products"),
+        (Post, "/b/products/api/products/check"),
         (Patch, "/b/products/api/products/{id}"),
         (Delete, "/b/products/api/products/{id}"),
         (Post, "/b/products/api/products/{id}/restore"),
@@ -2724,8 +2769,8 @@ mod gate_tests {
     }
 
     /// Every row's `ALLOW_USER_PRODUCTS` gate, and the refusal it answers,
-    /// is what the old dispatch gave it: the 37 API variants and the 7 page
-    /// arms are gated with their own wording, nothing else is.
+    /// is what the old dispatch gave it: the API variants and the 7 page
+    /// arms listed above are gated with their own wording, nothing else is.
     #[test]
     fn user_products_gate_is_the_old_assignment() {
         for (method, path) in OLD_USER_PRODUCTS_API {

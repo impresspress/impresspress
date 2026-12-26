@@ -2346,6 +2346,65 @@ impl CreateProductRequest {
     }
 }
 
+/// Request body of the product check endpoints: a product and, optionally,
+/// its first offer, as the create endpoints would receive them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProductCheckRequest {
+    pub product: CreateProductRequest,
+    #[serde(default)]
+    pub offer: Option<OfferDefinitionRequest>,
+    /// Id of an existing product these values will be saved to instead of a
+    /// new one. That product's own web address then does not count as taken.
+    #[serde(default)]
+    pub product_id: Option<String>,
+}
+
+/// One value of the checked product or offer that a create would refuse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProductCheckProblem {
+    /// The member of the request body the problem is about, e.g.
+    /// `product.slug`, `offer.checkout.trial_days` or
+    /// `offer.variables.quantity.maximum`.
+    pub field: String,
+    pub message: String,
+    /// Id of the caller's own draft product that holds the web address, when
+    /// that is the problem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    /// When that draft was created. RFC 3339 UTC, e.g.
+    /// `2026-08-20T09:30:00Z`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_created_at: Option<String>,
+}
+
+/// Response body of the product check endpoints. Nothing is written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProductCheckResponse {
+    /// Empty when the create endpoints would accept these values.
+    pub problems: Vec<ProductCheckProblem>,
+    /// The offer in words, when one was sent and it has no problem.
+    #[serde(default)]
+    pub review: Option<OfferReview>,
+}
+
+/// An offer's terms in words, for a person to confirm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OfferReview {
+    /// How it is charged, e.g. `"Subscription · fixed pricing · NZD ·
+    /// every month"`.
+    pub terms: String,
+    /// One line for each price component, e.g. `"Team plan: 9.99 NZD every
+    /// month"`.
+    pub price_rows: Vec<String>,
+    /// What checkout asks for and applies, e.g. a shipping address, automatic
+    /// tax or a free trial.
+    pub checkout: String,
+}
+
 /// `PATCH /b/products/api/admin/products/{id}` and
 /// `PATCH /b/products/api/products/{id}` request body. Every field is
 /// optional and only the ones present are applied. Ownership, moderation and
