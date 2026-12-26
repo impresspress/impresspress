@@ -96,7 +96,9 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
              a document (`dev_read_reference` lists what is kept). The change is live at once, \
              as a new generation. `expected_sha256` is required: the file's current hash to \
              replace it (a seeded sandbox starts with files such as `site/index.html`; \
-             `dev_list_files` lists every hash), `null` to create it.",
+             `dev_list_files` lists every hash), `null` to create it. When what is stored is \
+             full, the oldest generations go to make room; `dropped_generations` in the answer \
+             says how many did.",
         ),
     ),
     (
@@ -107,7 +109,8 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
              refuses the whole batch and lists every conflict. Each entry needs its own \
              `expected_sha256`: the current hash for a file that exists (a seeded sandbox \
              starts with `site/index.html`), `null` for a new one. Use it for several pages at \
-             once; `dev_write_file` for one file.",
+             once; `dev_write_file` for one file. `dropped_generations` in the answer says how \
+             many of the oldest generations went to make room, if any did.",
         ),
     ),
     (

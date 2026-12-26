@@ -500,9 +500,10 @@ async fn collect_artifacts(
 
 /// Every object in `folder`, walked until the listing is exhausted.
 ///
-/// The only full-listing path in the block, and it is reached only from
-/// [`collect_interleaved`] — `dev_status` reports the stores from the counters
-/// that track them, so nothing walks a folder on a poll.
+/// The only full-listing path in the block. A collection takes it, and so do a
+/// change that the counters have no room for (`super::room`) and the check for
+/// a lost list (`super::lost_list`). `dev_status` reports the stores from the
+/// counters that track them, so nothing walks a folder on a poll.
 ///
 /// Two paging modes, because the backends this runs on differ. A store that
 /// answers a `next_cursor` is paged by that token, which is what keeps a deep

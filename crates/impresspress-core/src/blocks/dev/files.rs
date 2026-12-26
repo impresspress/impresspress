@@ -300,7 +300,7 @@ pub async fn handle_write(
     // that predates the other. The guard is dropped before the publish below:
     // the mutation is what has to be serialized, not the activation it asks
     // for.
-    let entry = {
+    let (entry, dropped_generations) = {
         let _serialized = match lock_for_edit(ctx, shared, &area).await {
             Ok(held) => held,
             Err(refusal) => return refusal,
@@ -316,12 +316,12 @@ pub async fn handle_write(
 
         // Every check, the store and the save are those of a batch of one.
         let files = [(request.path.as_str(), bytes.as_slice())];
-        let entry = match store_files(ctx, shared, &mut ws, &area, &files).await {
-            Ok(mut written) => written.remove(0),
+        let (entry, dropped) = match store_files(ctx, shared, &mut ws, &area, &files).await {
+            Ok(mut written) => (written.files.remove(0), written.dropped),
             Err(refusal) => return refusal,
         };
         shared.workspace.was_saved(&entry);
-        entry
+        (entry, dropped)
     };
 
     // Publish, if the file that changed is one the site serves. The order is
@@ -340,6 +340,7 @@ pub async fn handle_write(
         size: entry.size,
         generation,
         progress,
+        dropped_generations,
     })
 }
 
@@ -515,12 +516,12 @@ pub async fn handle_write_batch(
             Ok(written) => written,
             Err(refusal) => return refusal,
         };
-        for entry in &written {
+        for entry in &written.files {
             shared.workspace.was_saved(entry);
         }
         written
     };
-    written.sort_by(|a, b| a.path.cmp(&b.path));
+    written.files.sort_by(|a, b| a.path.cmp(&b.path));
 
     // One publish for the whole batch, after the save, for the reason
     // `handle_write` gives for its own.
@@ -530,10 +531,19 @@ pub async fn handle_write_batch(
     };
     let (generation, progress) = split_outcome(outcome);
     no_store().json(&FileWriteBatchResponse {
-        files: written,
+        files: written.files,
         generation,
         progress,
+        dropped_generations: written.dropped,
     })
+}
+
+/// What [`store_files`] did.
+pub(super) struct Written {
+    /// The entry of each file, in the order the files were given.
+    pub files: Vec<FileEntry>,
+    /// How many of the oldest generations went to make room for them, if any.
+    pub dropped: Option<usize>,
 }
 
 /// Write several files into the loaded workspace `ws` as one change, and
@@ -543,7 +553,7 @@ pub async fn handle_write_batch(
 /// The caller holds `DevShared::workspace_manifest` and loaded `ws` under it; `files`
 /// are workspace-relative paths in `area`, each with its bytes, with no path
 /// twice. `offer` is the sandbox's, whose limits the workspace is held to.
-/// Returns the written entries in `files` order, or the refusal to send.
+/// Returns what was written, or the refusal to send.
 ///
 /// # Every check before any store
 ///
@@ -590,7 +600,7 @@ pub(super) async fn store_files(
     ws: &mut Workspace,
     area: &WorkspaceArea,
     files: &[(&str, &[u8])],
-) -> Result<Vec<FileEntry>, OutputStream> {
+) -> Result<Written, OutputStream> {
     let offer = shared.workspace.offer;
     let limits = offer.limits();
     let mut projected = ws.clone();
@@ -616,13 +626,13 @@ pub(super) async fn store_files(
         .map(|(_, sha, bytes)| (sha.clone(), bytes.len() as u64))
         .collect();
     let max = limits.max_stored_bytes;
-    match room::make(ctx, shared, ws, &change, max).await {
-        Ok(()) => {}
+    let dropped = match room::make(ctx, shared, ws, &change, max).await {
+        Ok(dropped) => (dropped > 0).then_some(dropped),
         Err(NoRoom::Full { needed }) => return Err(too_large(&room::refusal(needed, max))),
         Err(NoRoom::Storage(e)) => {
             return Err(no_store_db_error_internal(e, "dev workspace room"));
         }
-    }
+    };
 
     for (_, sha, bytes) in &planned {
         match blobs::put_hashed(ctx, sha, bytes).await {
@@ -642,14 +652,14 @@ pub(super) async fn store_files(
             }
         }
     }
-    let written = planned
+    let files = planned
         .into_iter()
         .map(|(path, sha, bytes)| ws.insert(path, sha, bytes.len() as u64))
         .collect();
     if let Err(e) = workspace::save(ctx, ws).await {
         return Err(no_store_db_error_internal(e, "dev workspace save"));
     }
-    Ok(written)
+    Ok(Written { files, dropped })
 }
 
 /// The part of the workspace a write to `path` changes, or the sentence that

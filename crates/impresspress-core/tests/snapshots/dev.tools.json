@@ -9694,7 +9694,7 @@
       }
     },
     {
-      "description": "Write a workspace file under `site/` or `blocks/<name>/`. Writing under `site/` publishes a new generation immediately, live on the sandbox; writing under `blocks/` only stages source — nothing serves it until the block is compiled and staged. `expected_sha256` is required: the file's current hash to replace it (a seeded sandbox starts with files such as `site/index.html`; `dev_list_files` lists every hash), `null` to create it.",
+      "description": "Write a workspace file under `site/` or `blocks/<name>/`. Writing under `site/` publishes a new generation immediately, live on the sandbox; writing under `blocks/` only stages source — nothing serves it until the block is compiled and staged. `expected_sha256` is required: the file's current hash to replace it (a seeded sandbox starts with files such as `site/index.html`; `dev_list_files` lists every hash), `null` to create it. When what is stored is full, the oldest generations go to make room; `dropped_generations` in the answer says how many did.",
       "inputSchema": {
         "properties": {
           "content": {
@@ -9753,6 +9753,15 @@
         "additionalProperties": false,
         "description": "Response of `POST /b/dev/api/files/write`.",
         "properties": {
+          "dropped_generations": {
+            "description": "How many of the oldest generations went to make room for this change.\nNot there when none did.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "generation": {
             "additionalProperties": false,
             "description": "The generation this write published, when it published one. A write\nunder `site/` publishes; a write under `blocks/` does not — only a\ncompile turns block source into a published block.",
@@ -9978,7 +9987,7 @@
       }
     },
     {
-      "description": "Write several workspace files as ONE change: all under `site/` (publishes one generation) or all under one `blocks/<name>/` (stages only). Every `expected_sha256` is checked before anything is written; any mismatch refuses the whole batch and lists every conflict. Each entry needs its own `expected_sha256`: the current hash for a file that exists (a seeded sandbox starts with `site/index.html`), `null` for a new one. Use it for a scaffold of several pages; `dev_write_file` for one file.",
+      "description": "Write several workspace files as ONE change: all under `site/` (publishes one generation) or all under one `blocks/<name>/` (stages only). Every `expected_sha256` is checked before anything is written; any mismatch refuses the whole batch and lists every conflict. Each entry needs its own `expected_sha256`: the current hash for a file that exists (a seeded sandbox starts with `site/index.html`), `null` for a new one. Use it for a scaffold of several pages; `dev_write_file` for one file. `dropped_generations` in the answer says how many of the oldest generations went to make room, if any did.",
       "inputSchema": {
         "properties": {
           "files": {
@@ -10049,6 +10058,15 @@
         "additionalProperties": false,
         "description": "Response of `POST /b/dev/api/files/write-batch`.",
         "properties": {
+          "dropped_generations": {
+            "description": "How many of the oldest generations went to make room for this change.\nNot there when none did.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "files": {
             "description": "Every file written, in path order, each with the hash to pass as its\nnext `expected_sha256`.",
             "items": {
@@ -10534,7 +10552,7 @@
       }
     },
     {
-      "description": "List the publication ledger, newest first: the generations the sandbox still keeps. A generation whose `status` is `failed` carries `failure_message`, saying why it failed.",
+      "description": "List the publication ledger, newest first: the generations the sandbox still keeps. Up to 20 are kept, and the oldest go first when a change needs their room. A generation whose `status` is `failed` carries `failure_message`, saying why it failed.",
       "inputSchema": {
         "properties": {
           "limit": {
@@ -11360,6 +11378,15 @@
         "additionalProperties": false,
         "description": "Response of `POST /b/dev/api/blocks`.",
         "properties": {
+          "dropped_generations": {
+            "description": "How many of the oldest generations went to make room for this change.\nNot there when none did.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "files": {
             "description": "The files that were written, in path order. Read or edit them through\nthe files API; the block does not serve until it is compiled.",
             "items": {

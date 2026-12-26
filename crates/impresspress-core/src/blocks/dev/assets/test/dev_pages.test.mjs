@@ -78,6 +78,27 @@ test('a change goes through without a ladder to draw it on', async () => {
   assert.doesNotMatch(said, /error/);
 });
 
+test('a change that took the room of earlier versions says how many went', async () => {
+  let dropped;
+  const { handle, elements } = pagesPage({
+    endpoint: (url) =>
+      url === '/b/dev/api/files/write'
+        ? { body: { ...FILES[1], generation: null, dropped_generations: dropped } }
+        : undefined,
+  });
+  await settled();
+  await handle.openFile(FILES[1]);
+  const said = elements.get('dev-log');
+  await handle.save();
+  assert.doesNotMatch(said.textContent, /to make room/);
+  dropped = 1;
+  await handle.save();
+  assert.match(said.textContent, /to make room, the oldest version was removed/);
+  dropped = 3;
+  await handle.save();
+  assert.match(said.textContent, /to make room, the 3 oldest versions were removed/);
+});
+
 test('a new file is asked for in words about the site', async () => {
   const asked = [];
   const prompt = (words) => {

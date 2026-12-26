@@ -382,6 +382,10 @@ pub struct FileWriteResponse {
     /// One entry per phase the write's activation passed through, with how
     /// long it took. The last is `active`. Empty when nothing was published.
     pub progress: Vec<ProgressStep>,
+    /// How many of the oldest generations went to make room for this change.
+    /// Not there when none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_generations: Option<usize>,
 }
 
 /// Request of `POST /b/dev/api/files/write-batch`.
@@ -407,6 +411,10 @@ pub struct FileWriteBatchResponse {
     /// One entry per phase the batch's activation passed through, with how
     /// long it took. The last is `active`. Empty when nothing was published.
     pub progress: Vec<ProgressStep>,
+    /// How many of the oldest generations went to make room for this change.
+    /// Not there when none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_generations: Option<usize>,
 }
 
 /// The `409` of a batch: every entry whose `expected_sha256` did not
@@ -586,6 +594,10 @@ pub struct CreateBlockResponse {
     /// The files that were written, in path order. Read or edit them through
     /// the files API; the block does not serve until it is compiled.
     pub files: Vec<FileEntry>,
+    /// How many of the oldest generations went to make room for this change.
+    /// Not there when none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_generations: Option<usize>,
 }
 
 /// Response of `GET /b/dev/api/reference`.

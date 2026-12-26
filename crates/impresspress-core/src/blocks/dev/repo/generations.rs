@@ -414,6 +414,20 @@ const MAX_LIST_LIMIT: u32 = 200;
 /// replaced — so `limit: 1` under the usual ordering is the whole answer, and
 /// the newest wins if a hand-edited row ever made it two.
 pub async fn find_active(ctx: &dyn Context) -> Result<Option<GenerationRow>, WaferError> {
+    find_newest(ctx, GenerationStatus::Active).await
+}
+
+/// The generation that was serving before the one that is, or `None` where
+/// there was none: the newest that a later one replaced, however many failed
+/// ones came after it.
+pub async fn find_replaced(ctx: &dyn Context) -> Result<Option<GenerationRow>, WaferError> {
+    find_newest(ctx, GenerationStatus::Superseded).await
+}
+
+async fn find_newest(
+    ctx: &dyn Context,
+    status: GenerationStatus,
+) -> Result<Option<GenerationRow>, WaferError> {
     let list = db::list(
         ctx,
         TABLE,
@@ -421,7 +435,7 @@ pub async fn find_active(ctx: &dyn Context) -> Result<Option<GenerationRow>, Waf
             filters: vec![Filter {
                 field: "status".into(),
                 operator: FilterOp::Equal,
-                value: serde_json::json!(GenerationStatus::Active.as_str()),
+                value: serde_json::json!(status.as_str()),
             }],
             sort: newest_first(),
             limit: Some(1),

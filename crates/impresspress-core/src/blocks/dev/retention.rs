@@ -8,13 +8,15 @@
 //!
 //! # What "retained" means
 //!
-//! Four things, and each is load-bearing:
+//! Five things, and each is load-bearing:
 //!
 //! * the [`RETAINED_GENERATIONS`] most recent rows — the set the ledger view
 //!   shows and a rollback can target;
 //! * the generation that is **serving**, however far down the ledger it has
 //!   fallen. Twenty refused activations after a good one do not make the good
 //!   one collectable: it is what the site currently *is*;
+//! * the generation that was serving **before** it, which is what a rollback
+//!   goes back to most of the time. Failed attempts do not push it out either;
 //! * every **in-flight** row (staged, validating, activating). The journal may
 //!   name one and boot convergence re-runs it (design §7.3), so deleting one
 //!   turns an interrupted activation into an unrecoverable one;
@@ -27,9 +29,10 @@
 //! all put back, needs no rule of its own: nothing is staged before that is
 //! done, so it is the most recent row there is.
 //!
-//! The second and third are [`GenerationStatus::survives_retention`], which
+//! The second and fourth are [`GenerationStatus::survives_retention`], which
 //! owns that half of the definition so it cannot be restated differently here
-//! and in the query that deletes.
+//! and in the query that deletes. The third and fifth are [`kept_by_id`], which
+//! the room for a change asks too ([`super::room`]).
 //!
 //! An in-flight row is kept because an activation might still finish it — not
 //! because it is immortal. `activation::converge_on_boot` retires the ones no
@@ -57,7 +60,7 @@
 //! is exactly what the collector cannot work with: the blob store's quota
 //! (design §6.6) bounds what is *stored*, and nothing stored can be reclaimed
 //! while some row still names it. Deleting is also what makes the retention
-//! window a real bound: the ledger holds 20 rows plus whatever is live, rather
+//! window a real bound: the ledger holds 20 rows plus the few above, rather
 //! than every generation the sandbox has ever published with 20 of them
 //! unmarked.
 
@@ -70,7 +73,8 @@ use super::repo::generations::{self, GenerationRow};
 /// How many generations the ledger keeps (design §7.3).
 ///
 /// Also the default page size of `GET /b/dev/api/generations`, so the default
-/// listing is exactly the set that can still be rolled back to.
+/// listing is the set that can still be rolled back to, but for the one before
+/// the live one when a whole window of failed ones came after it.
 pub const RETAINED_GENERATIONS: usize = 20;
 
 /// The versions somebody reads at the moment, by id, and how many do. Only a
@@ -122,11 +126,23 @@ impl Drop for Held<'_> {
     }
 }
 
+/// The ids of the versions that stay whatever their age and status: the one
+/// that was live before the one that is, and those somebody reads.
+pub(super) async fn kept_by_id(
+    ctx: &dyn Context,
+    reading: &Reading,
+) -> Result<Vec<String>, WaferError> {
+    let mut ids = reading.ids();
+    ids.extend(generations::find_replaced(ctx).await?.map(|row| row.id));
+    Ok(ids)
+}
+
 /// The rows retention keeps.
 ///
 /// The newest [`RETAINED_GENERATIONS`], then the generation that is serving,
-/// then whatever is still in flight, then what is being read — deduplicated by id, so a caller can
-/// treat the result as a set, which is what the collector needs it to be.
+/// then whatever is still in flight, then what is kept by its id
+/// ([`kept_by_id`]) — deduplicated, so a caller can treat the result as a set,
+/// which is what the collector needs it to be.
 ///
 /// # Why a query for each and not one
 ///
@@ -162,7 +178,7 @@ pub async fn retained(
             rows.push(row);
         }
     }
-    for id in reading.ids() {
+    for id in kept_by_id(ctx, reading).await? {
         if !rows.iter().any(|kept| kept.id == id) {
             if let Some(row) = generations::lookup(ctx, &id).await? {
                 rows.push(row?);
@@ -198,10 +214,10 @@ pub async fn prune(ctx: &dyn Context, reading: &Reading) -> Result<Vec<Generatio
         return Ok(Vec::new());
     };
 
-    let read = reading.ids();
+    let kept = kept_by_id(ctx, reading).await?;
     let mut pruned = Vec::new();
     loop {
-        let page = generations::list_prunable(ctx, boundary, &read).await?;
+        let page = generations::list_prunable(ctx, boundary, &kept).await?;
         if page.is_empty() {
             return Ok(pruned);
         }
@@ -379,6 +395,29 @@ mod tests {
         assert_eq!(retained_ids.len(), RETAINED_GENERATIONS + 2);
     }
 
+    /// A rollback goes to the version before the live one most of the time, and
+    /// a run of failed attempts does not take it away.
+    #[tokio::test]
+    async fn the_version_before_the_live_one_survives_a_window_of_failures() {
+        let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+        let older = row(&ctx, GenerationStatus::Superseded).await;
+        let before = row(&ctx, GenerationStatus::Superseded).await;
+        let active = row(&ctx, GenerationStatus::Active).await;
+        for _ in 0..RETAINED_GENERATIONS {
+            row(&ctx, GenerationStatus::Failed).await;
+        }
+
+        let pruned = prune(&ctx, &Reading::default()).await.expect("prune");
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].id, older.id, "one more back has no such place");
+
+        let retained = retained(&ctx, &Reading::default()).await.expect("retained");
+        assert_eq!(retained.len(), RETAINED_GENERATIONS + 2);
+        for kept in [before, active] {
+            assert!(retained.iter().any(|row| row.id == kept.id));
+        }
+    }
+
     /// The serving generation is fetched on its own, so no listing page can
     /// come between it and the retained set.
     ///
@@ -416,13 +455,14 @@ mod tests {
             "the serving generation is retained past any page boundary",
         );
         // The window's 20 (all staged), plus the 200 the in-flight page holds
-        // — 20 of which the window already had — plus the serving row.
-        assert_eq!(retained_ids.len(), RETAINED_GENERATIONS + 180 + 1);
+        // — 20 of which the window already had — plus the serving row and the
+        // one before it.
+        assert_eq!(retained_ids.len(), RETAINED_GENERATIONS + 180 + 2);
 
         // And the pass leaves it alone: only the superseded rows past the
-        // window are retention's to delete.
+        // window are retention's to delete, but for the newest of them.
         let pruned = prune(&ctx, &Reading::default()).await.expect("prune");
-        assert_eq!(pruned.len(), 20);
+        assert_eq!(pruned.len(), 19);
         assert!(pruned
             .iter()
             .all(|row| row.status == GenerationStatus::Superseded));

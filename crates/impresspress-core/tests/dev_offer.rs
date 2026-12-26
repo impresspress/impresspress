@@ -216,10 +216,15 @@ async fn roll_back(ctx: &TestContext, id: &str) -> HttpResponseParts {
 async fn a_change_within_the_sites_limits_is_never_refused_for_earlier_versions() {
     let ctx = sandbox(Offer::Pages).await;
     let mut first = None;
+    let mut dropped = 0;
     for fill in 'a'..='j' {
         let written = write_large_files(&ctx, FILES_IN_A_FULL_SITE, fill).await;
         assert_eq!(written.status, 200, "{fill}: {}", body(&written));
         first.get_or_insert(body(&written)["generation"]["id"].clone());
+        match body(&written).get("dropped_generations") {
+            Some(count) => dropped += count.as_u64().expect("a number, never null"),
+            None => assert!(fill <= 'f', "{fill}: the store was full"),
+        }
         ctx.drain_deferred().await;
     }
     let stored = body(&get(&ctx, "/b/dev/api/status").await)["storage"]["blobs_bytes"].clone();
@@ -227,6 +232,7 @@ async fn a_change_within_the_sites_limits_is_never_refused_for_earlier_versions(
 
     let kept = versions(&ctx).await;
     assert_eq!(kept.len(), 6, "of 10 MiB each, in 64 MiB");
+    assert_eq!(dropped, 4, "each answer says what went for it");
     let first = first.expect("a version");
     let gone = roll_back(&ctx, first.as_str().expect("an id")).await;
     assert_eq!(gone.status, 404);

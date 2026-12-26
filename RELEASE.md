@@ -149,6 +149,21 @@ once.
 
 **Who has to act.** Nobody.
 
+### Sandbox: the oldest versions of a site make room for a change
+
+**What changes.** What a sandbox stores is limited to 64 MiB, earlier versions
+of the site included. A change that needs more room than is left now gets that
+of the oldest versions, which go by themselves; before, it was refused. The
+answer of the write says how many went (`dropped_generations`), and so does the
+workspace page. Up to 20 versions are kept, as before.
+
+These never go: the version that is live, the one that was live before it, and
+one that is being downloaded or brought back. If a change does not fit even
+then, it is refused, and every version stays.
+
+**Who has to act.** Whoever wants to keep an earlier version for good: download
+the site while that version is live.
+
 ### Tickets: the report form's page may load its challenge
 
 **What changes.** The page with the public report form (`/b/tickets/submit`)

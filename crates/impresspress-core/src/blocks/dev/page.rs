@@ -436,7 +436,8 @@ fn pages_body(seed: Option<&SeedInfo>) -> Markup {
                         @if seed.is_some() {
                             ", " code { "site_markdown" } " is about this site"
                         }
-                        ". " code { "dev_rollback" } " brings an earlier version back, and "
+                        ". " code { "dev_rollback" } " brings an earlier version back: up to 20 are kept, and the oldest go first when a \
+                         change needs their room. "
                         code { "site_read_messages" } " lists what visitors wrote. "
                         // Written by `dev.js`, which knows what this browser has.
                         span #dev-webmcp-status {}

@@ -269,7 +269,8 @@ pub async fn handle_create(
 
     no_store().json(&CreateBlockResponse {
         name: request.name,
-        files: written,
+        files: written.files,
+        dropped_generations: written.dropped,
     })
 }
 

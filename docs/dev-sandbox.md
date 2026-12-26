@@ -222,13 +222,15 @@ never rewrites history, it appends a generation that copies an old one's
 files and blocks.
 
 The ledger doesn't grow forever: it keeps the 20 most recent generations,
-plus whichever one is currently live (however far it has fallen behind) and
-any generation still mid-activation. Everything else is deleted, and that's
+plus whichever one is currently live and the one that was live before it
+(however far they have fallen behind) and any generation still
+mid-activation. Everything else is deleted, and that's
 also the practical bound on how far back `dev_rollback` can reach. It is less
 where a change needs the room: stored content is limited to 64 MiB, earlier
 generations included, and the oldest go first until the change fits. The live
 one and the one before it always stay. A change that does not fit even then is
-refused, and nothing is dropped for it. A
+refused, and nothing is dropped for it. The answer of a write that dropped any
+says how many, as `dropped_generations`. A
 generation's `Superseded` status only means a later generation replaced it —
 it isn't a countdown to deletion, and a generation still shows its real
 outcome (`Active`, `Failed`, and so on) for as long as the ledger keeps it.

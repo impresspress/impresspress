@@ -11,8 +11,12 @@
 //! * The version that is live, and the one before it, which is what a rollback
 //!   is for most of the time.
 //! * One that is being activated, or that the journal names.
-//! * One that somebody reads ([`retention::Reading`]): a rollback that waits for its
-//!   turn, or a download that collects its files.
+//! * One that somebody reads ([`retention::Reading`]): a rollback that waits for
+//!   its turn, or a download that collects its files.
+//!
+//! The version before the live one and those somebody reads are
+//! [`retention::kept_by_id`]: neither its age nor the room for a change takes
+//! one of them.
 //!
 //! # First the decision, then the drop
 //!
@@ -38,10 +42,7 @@ use wafer_run::{context::Context, WaferError};
 
 use super::{
     blobs, gc, paths,
-    repo::{
-        generations::{self, GenerationStatus},
-        runtime_state,
-    },
+    repo::{generations, runtime_state},
     retention, workspace,
     workspace::Workspace,
     DevShared,
@@ -139,6 +140,9 @@ fn plan(
 /// it. Where something was collected, `ws` is loaded again, with counters that
 /// say what the store holds.
 ///
+/// The answer is how many versions were dropped for the change. One that only
+/// its age drops is not counted: it would have gone without the change too.
+///
 /// The store is only listed when the counters say that there is no room, which
 /// most writes never see. Content that was replaced and not collected yet goes
 /// first that way, before any version does.
@@ -148,14 +152,14 @@ pub(super) async fn make(
     ws: &mut Workspace,
     change: &BTreeMap<String, u64>,
     max: u64,
-) -> Result<(), NoRoom> {
+) -> Result<usize, NoRoom> {
     let new: u64 = change
         .iter()
         .filter(|(sha, _)| !ws.references(sha))
         .map(|(_, size)| size)
         .sum();
     if ws.blob_bytes.saturating_add(new) <= max {
-        return Ok(());
+        return Ok(0);
     }
 
     let stored = gc::list_all(ctx, blobs::FOLDER).await?;
@@ -163,18 +167,13 @@ pub(super) async fn make(
     // Newest first. Only the last ones, which are kept whatever their age, may
     // be out of order, and none of those may go.
     let rows = retention::retained(ctx, &shared.reading).await?;
-    let before = rows
-        .iter()
-        .find(|row| row.status == GenerationStatus::Superseded)
-        .map(|row| row.id.as_str());
-    let held = shared.reading.ids();
+    let kept = retention::kept_by_id(ctx, &shared.reading).await?;
     let stays = |row: &generations::GenerationRow| {
         let id = Some(row.id.as_str());
         row.status.survives_retention()
-            || id == before
             || id == journal.active_generation_id.as_deref()
             || id == journal.desired_generation_id.as_deref()
-            || held.contains(&row.id)
+            || kept.contains(&row.id)
     };
     let mut versions = Vec::with_capacity(rows.len());
     for row in rows.iter().rev() {
@@ -217,12 +216,12 @@ pub(super) async fn make(
     );
     collected?;
     *ws = workspace::load(ctx).await?;
-    Ok(())
+    Ok(dropped.len())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{atomic::Ordering, Arc};
 
     use serde_json::json;
     use wafer_block::http_codec::collect_http_response;
@@ -230,6 +229,7 @@ mod tests {
     use super::*;
     use crate::{
         blocks::dev::{
+            activation,
             control::ShellSource,
             test_support::{dev_get, dev_post, FakeControl, FakeShell},
         },
@@ -342,6 +342,17 @@ mod tests {
         shared.reading.ids().iter().any(|held| held == id)
     }
 
+    /// Wait until somebody reads the version `id`.
+    async fn held(shared: &DevShared, id: &str) {
+        for _ in 0..10_000 {
+            if holds(shared, id) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("nobody holds the version {id}");
+    }
+
     /// The ids of the versions the ledger has, oldest first.
     async fn ids(ctx: &TestContext) -> Vec<String> {
         let mut rows = generations::list_recent(ctx, 200)
@@ -409,6 +420,109 @@ mod tests {
             .expect("room");
         assert_eq!(ids(&ctx).await, before[3..]);
         assert_eq!(stored(&ctx, 5).await, [4, 5]);
+    }
+
+    /// Neither do failed attempts in between take the one before, whatever
+    /// their number, nor the room for a change.
+    #[tokio::test]
+    async fn the_version_before_the_live_one_stays_past_a_window_of_failures() {
+        let control = FakeControl::new();
+        let (ctx, shared) = site_over(control.clone(), 3).await;
+        let before = ids(&ctx).await;
+        for _ in 0..retention::RETAINED_GENERATIONS {
+            let failed = generations::list_recent(&ctx, 1).await.expect("the ledger")[0].clone();
+            let row = generations::NewGeneration {
+                id: super::super::repo::new_id(),
+                parent_id: None,
+                cause: failed.cause,
+                site_manifest_json: failed.site_manifest_json,
+                block_manifest_json: failed.block_manifest_json,
+                manifest_sha256: failed.manifest_sha256,
+            };
+            let row = generations::insert(&ctx, &row).await.expect("insert");
+            let status = generations::GenerationStatus::Failed;
+            generations::set_status(&ctx, &row.id, status, None, None)
+                .await
+                .expect("set status");
+        }
+        make_room(&ctx, &shared, &change(4), 300)
+            .await
+            .expect("room");
+        assert_eq!(stored(&ctx, 3).await, [2, 3]);
+        let left = ids(&ctx).await;
+        assert!(!left.contains(&before[0]));
+        assert_eq!(left[..2], before[1..]);
+    }
+
+    /// A version past the window goes with its content, not after it, and is
+    /// not counted as one that made room.
+    #[tokio::test]
+    async fn a_version_past_the_window_goes_with_its_content() {
+        let window = retention::RETAINED_GENERATIONS;
+        let (ctx, shared) = site(window).await;
+        write(&ctx, window + 1).await;
+        let before = ids(&ctx).await;
+        assert_eq!(before.len(), window + 1, "the pass has not run yet");
+
+        let _held = shared.workspace_manifest.lock().await;
+        let mut ws = workspace::load(&ctx).await.expect("load");
+        let room = ((window + 1) * PAGE) as u64;
+        let dropped = make(&ctx, &shared, &mut ws, &change(window + 2), room)
+            .await
+            .expect("room");
+        assert_eq!(dropped, 0);
+        assert_eq!(ids(&ctx).await, before[1..]);
+        assert_eq!(stored(&ctx, 2).await, [2]);
+    }
+
+    /// The pass by age waits for whoever has the workspace's lock, which is
+    /// what a version is read and held under.
+    #[tokio::test]
+    async fn age_drops_nothing_while_somebody_has_the_workspace() {
+        let window = retention::RETAINED_GENERATIONS;
+        let (ctx, shared) = site(window).await;
+        write(&ctx, window + 1).await;
+        let has_it = shared.workspace_manifest.lock().await;
+        let meanwhile = async {
+            for _ in 0..1_000 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(ids(&ctx).await.len(), window + 1);
+            drop(has_it);
+        };
+        futures::join!(activation::maintain(&ctx, &shared), meanwhile);
+        assert_eq!(ids(&ctx).await.len(), window);
+    }
+
+    /// Something larger than any file is no version's content, whatever its
+    /// name: no version goes to make room for it, it goes itself.
+    #[tokio::test]
+    async fn what_is_larger_than_any_file_takes_no_versions_room() {
+        let (ctx, shared) = site(5).await;
+        let large = vec![b' '; paths::MAX_FILE_BYTES + 1];
+        wafer_core::clients::storage::put(&ctx, blobs::FOLDER, &sha(1), &large, "text/plain")
+            .await
+            .expect("store");
+        make_room(&ctx, &shared, &change(6), 500)
+            .await
+            .expect("room");
+        assert_eq!(ids(&ctx).await.len(), 5);
+        assert_eq!(stored(&ctx, 5).await, [2, 3, 4, 5]);
+    }
+
+    /// Content the workspace has needs no room, so nothing is looked for.
+    #[tokio::test]
+    async fn content_already_in_use_needs_no_room() {
+        let (ctx, shared) = site(3).await;
+        blobs::put(&ctx, page(9).as_bytes()).await.expect("store");
+        let mut ws = workspace::load(&ctx).await.expect("load");
+        ws.record_blob_stored(PAGE as u64);
+        workspace::save(&ctx, &ws).await.expect("save");
+
+        make_room(&ctx, &shared, &change(3), 400)
+            .await
+            .expect("room");
+        assert_eq!(stored(&ctx, 9).await, [1, 2, 3, 9]);
     }
 
     /// The site can be put back to a version by a change, too.
@@ -483,9 +597,7 @@ mod tests {
         let path = format!("/b/dev/api/generations/{}/rollback", before[0]);
         let rollback = dev_post(&ctx, &path, json!({}));
         let meanwhile = async {
-            while !holds(&shared, &before[0]) {
-                tokio::task::yield_now().await;
-            }
+            held(&shared, &before[0]).await;
             make_room(&ctx, &shared, &change(6), 400)
                 .await
                 .expect("room");
@@ -512,7 +624,7 @@ mod tests {
         }
 
         async fn fetch(&self, path: &str) -> Result<Vec<u8>, String> {
-            while !self.open.load(std::sync::atomic::Ordering::SeqCst) {
+            while !self.open.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
             }
             self.shell.fetch(path).await
@@ -544,16 +656,14 @@ mod tests {
         let live = ids(&ctx).await.remove(0);
         let download = dev_get(&ctx, "/b/dev/api/export");
         let meanwhile = async {
-            while !holds(&shared, &live) {
-                tokio::task::yield_now().await;
-            }
+            held(&shared, &live).await;
             for n in 2..=4 {
                 write(&ctx, n).await;
             }
             make_room(&ctx, &shared, &change(5), 400)
                 .await
                 .expect("room");
-            shell.open.store(true, std::sync::atomic::Ordering::SeqCst);
+            shell.open.store(true, Ordering::SeqCst);
         };
         let (answer, ()) = futures::join!(download, meanwhile);
         assert_eq!(collect_http_response(answer).await.status, 200);
@@ -638,15 +748,13 @@ mod tests {
         let live = ids(&ctx).await.remove(0);
         let download = dev_get(&ctx, "/b/dev/api/export");
         let meanwhile = async {
-            while !holds(&shared, &live) {
-                tokio::task::yield_now().await;
-            }
+            held(&shared, &live).await;
             for n in 2..=window + 2 {
                 write(&ctx, n).await;
                 ctx.drain_deferred().await;
             }
             assert_eq!(stored(&ctx, 3).await, [1, 3]);
-            shell.open.store(true, std::sync::atomic::Ordering::SeqCst);
+            shell.open.store(true, Ordering::SeqCst);
         };
         let (answer, ()) = futures::join!(download, meanwhile);
         assert_eq!(collect_http_response(answer).await.status, 200);
@@ -666,9 +774,7 @@ mod tests {
         let path = format!("/b/dev/api/generations/{oldest}/rollback");
         let rollback = dev_post(&ctx, &path, json!({}));
         let meanwhile = async {
-            while !holds(&shared, &oldest) {
-                tokio::task::yield_now().await;
-            }
+            held(&shared, &oldest).await;
             write(&ctx, window + 1).await;
             ctx.drain_deferred().await;
             assert_eq!(stored(&ctx, 2).await, [1, 2], "the pass of the change");

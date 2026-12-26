@@ -79,7 +79,8 @@ pub const SELECTIONS: &[(&str, HttpMethod, &str, &str, &str)] = &[
          only stages source — nothing serves it until the block is compiled and staged. \
          `expected_sha256` is required: the file's current hash to replace it (a seeded \
          sandbox starts with files such as `site/index.html`; `dev_list_files` lists every \
-         hash), `null` to create it.",
+         hash), `null` to create it. When what is stored is full, the oldest generations go to \
+         make room; `dropped_generations` in the answer says how many did.",
     ),
     (
         "impresspress/dev",
@@ -91,7 +92,8 @@ pub const SELECTIONS: &[(&str, HttpMethod, &str, &str, &str)] = &[
          is checked before anything is written; any mismatch refuses the whole batch and lists \
          every conflict. Each entry needs its own `expected_sha256`: the current hash for a file \
          that exists (a seeded sandbox starts with `site/index.html`), `null` for a new one. Use it for a \
-         scaffold of several pages; `dev_write_file` for one file.",
+         scaffold of several pages; `dev_write_file` for one file. `dropped_generations` in the \
+         answer says how many of the oldest generations went to make room, if any did.",
     ),
     (
         "impresspress/dev",
@@ -108,6 +110,7 @@ pub const SELECTIONS: &[(&str, HttpMethod, &str, &str, &str)] = &[
         "/b/dev/api/generations",
         "dev_list_generations",
         "List the publication ledger, newest first: the generations the sandbox still keeps. \
+         Up to 20 are kept, and the oldest go first when a change needs their room. \
          A generation whose `status` is `failed` carries `failure_message`, saying why it \
          failed.",
     ),

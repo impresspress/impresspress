@@ -752,6 +752,30 @@ async fn gc_deletes_the_artifact_and_the_build_row_of_a_block_no_generation_name
     assert_eq!(storage_of(&ctx).await["artifacts"], 1);
 }
 
+/// The ledger that has stopped naming a compiled block is saved before the
+/// block goes, so a sandbox that stops in between lists no version whose block
+/// is gone. A ledger that cannot be saved keeps the block.
+#[tokio::test]
+async fn an_artifact_goes_only_after_the_ledger_is_saved() {
+    let control = FakeControl::new();
+    let ctx = TestContext::with_dev(control.clone()).await;
+    let shared = ctx.dev_shared();
+    let (spec, _) = spec_only(&ctx, "hello").await;
+
+    control.fail_next_persist("the disk is full");
+    let error = gc::collect(&ctx, &shared)
+        .await
+        .expect_err("the ledger was not saved");
+    assert!(error.message.contains("the disk is full"), "{error:?}");
+    let there = artifacts::exists(&ctx, &spec.artifact_sha256).await;
+    assert!(there.expect("exists"));
+
+    let report = gc::collect(&ctx, &shared).await.expect("collect");
+    assert_eq!(report.artifacts_deleted, 1);
+    let there = artifacts::exists(&ctx, &spec.artifact_sha256).await;
+    assert!(!there.expect("exists"));
+}
+
 /// A compile stores its artifact before any generation names it, and its build
 /// row is what protects the bytes for as long as that lasts.
 ///

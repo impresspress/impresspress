@@ -314,16 +314,20 @@ pub trait RuntimeControl: wafer_run::MaybeSend + wafer_run::MaybeSync {
 
     /// Make every write so far durable.
     ///
-    /// An activation calls this once, when its journal names the generation
-    /// it is about to publish and before it writes the first site file. Site
-    /// files are durable as they are written, so the journal has to be
-    /// durable first: then, wherever the process stops, the next start knows
-    /// what was being published and finishes it.
+    /// For whatever is durable as soon as it is done and must not be ahead of
+    /// the database, wherever the process stops:
+    ///
+    /// * an activation, when its journal names the generation it is about to
+    ///   publish and before it writes the first site file. The next start then
+    ///   knows what was being published and finishes it;
+    /// * the collector, before it deletes the first content that the ledger
+    ///   has stopped naming. The next start then lists no version whose content
+    ///   is gone.
     ///
     /// A host whose database writes are durable by the time they return
     /// answers `Ok(())`. A host that holds them back until a request ends
-    /// writes them out here. `Err` fails the activation with nothing
-    /// published.
+    /// writes them out here. After an `Err` nothing is published, and
+    /// nothing is deleted.
     ///
     /// Without a default body on purpose: which of the two a host is, only
     /// the host knows.
