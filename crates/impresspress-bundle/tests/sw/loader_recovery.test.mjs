@@ -2407,3 +2407,39 @@ test('a start that was given up while another tab had its turn registers nothing
   await until(() => shell.location.reloads + shell.location.replaced.length > 0, 'the app');
   assert.deepEqual(shell.registeredUrls, [REPLACEMENT]);
 });
+
+// The death that the attempt before was about is for the record only: a version
+// that has installed and does not start is replaced, whatever is known of it.
+for (const [what, options] of [
+  ['is on record', { stop: left('request', NOW, DEATH), recovered: [{ id: DEATH.id, at: NOW - 1_000 }] }],
+  ['was of another version', { stop: left('request', NOW, { ...DEATH, runtime: NEW_RUNTIME }) }]
+]) {
+  test(`"Restart it" replaces a version that does not start, each time, when the death ${what}`, async () => {
+    const shell = loadShell({ installs: 'stalls', registeredUrl: `${ORIGIN}/sw.js`, now: NOW, ...options });
+    await asked(shell);
+    const before = replacements(shell);
+    for (let time = 1; time <= 2; time += 1) {
+      const stuck = shell.registration().waiting;
+      shell.stuck('impresspress-restart').click();
+      await asked(shell);
+      assert.equal(replacements(shell), before + time);
+      assert.notEqual(shell.registration().waiting, stuck);
+    }
+  });
+}
+
+for (const options of [{}, { stop: left('request', NOW, DEATH) }]) {
+  test(`only the last of many attempts asks the host again (${options.stop ? 'a restart by itself' : 'a start'} first)`, async () => {
+    const shell = loadShell({ registeredUrl: `${ORIGIN}/sw.js`, recoveryLockTaken: true, now: NOW, ...options });
+    await asked(shell);
+    for (let time = 0; time < 5; time += 1) {
+      shell.stuck('impresspress-restart').click();
+      await asked(shell);
+    }
+    shell.giveRecoveryLock();
+    await until(() => shell.location.reloads + shell.location.replaced.length > 0, 'the app');
+    assert.equal(shell.updates(), 1);
+    assert.equal(replacements(shell), 1);
+    assert.deepEqual(shell.recovered(), options.stop ? [DEATH.id] : []);
+  });
+}

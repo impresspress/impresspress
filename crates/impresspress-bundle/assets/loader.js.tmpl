@@ -866,8 +866,11 @@ async function recoverFromButton({ erase, failure = null, after = null }, status
             status,
             (attempt) => underRecoveryLock(async () => {
                 // The one before has had its turn, and knows by now.
+                // Its death is taken over for the record only. The person has
+                // seen what there is, and wants another one: `failure` decides.
                 if (after) attempt.failure = after.failure;
-                if (!erase && attempt.failure !== null && (await recoveryOf(attempt.failure)) !== null) {
+                if (attempt.givenUp) return null;
+                if (!erase && failure !== null && (await recoveryOf(failure)) !== null) {
                     return registerWorker((await registeredWorkerUrl()) ?? WORKER_URL);
                 }
                 // An update already bringing a new worker in is that
@@ -875,7 +878,7 @@ async function recoverFromButton({ erase, failure = null, after = null }, status
                 const current = await navigator.serviceWorker.getRegistration();
                 if (
                     current &&
-                    (await updateUnderway(current, attempt.failure, status, { alreadyIn: !erase, ...at }))
+                    (await updateUnderway(current, failure, status, { alreadyIn: !erase, ...at }))
                 ) {
                     return current;
                 }
@@ -1235,7 +1238,7 @@ async function recoverIfStopped(status, attempt) {
     return underRecoveryLock(async () => {
         const failure = await takeStopCause();
         attempt.failure = failure;
-        if (failure === null) return { kind: 'none' };
+        if (failure === null || attempt.givenUp) return { kind: 'none' };
         if ((await recoveryOf(failure)) !== null) {
             wentOnFrom = failure.id;
             return { kind: 'joined', failure };
