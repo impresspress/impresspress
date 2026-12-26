@@ -256,7 +256,7 @@ pub async fn handle_create(
         .collect();
     let written = match files::store_files(
         ctx,
-        shared.workspace.offer,
+        shared,
         &mut ws,
         &WorkspaceArea::Block(request.name.clone()),
         &contents,
@@ -269,7 +269,8 @@ pub async fn handle_create(
 
     no_store().json(&CreateBlockResponse {
         name: request.name,
-        files: written,
+        files: written.files,
+        dropped_generations: written.dropped,
     })
 }
 

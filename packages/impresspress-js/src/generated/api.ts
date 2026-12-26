@@ -1864,6 +1864,12 @@ export interface paths {
                     content: {
                         "application/json": {
                             /**
+                             * Format: uint
+                             * @description How many of the oldest generations went to make room for this change.
+                             *     Not there when none did.
+                             */
+                            dropped_generations?: number | null;
+                            /**
                              * @description The files that were written, in path order. Read or edit them through
                              *     the files API; the block does not serve until it is compiled.
                              */
@@ -2596,6 +2602,12 @@ export interface paths {
                     content: {
                         "application/json": {
                             /**
+                             * Format: uint
+                             * @description How many of the oldest generations went to make room for this change.
+                             *     Not there when none did.
+                             */
+                            dropped_generations?: number | null;
+                            /**
                              * @description The generation this write published, when it published one. A write
                              *     under `site/` publishes; a write under `blocks/` does not — only a
                              *     compile turns block source into a published block.
@@ -2741,6 +2753,12 @@ export interface paths {
                     };
                     content: {
                         "application/json": {
+                            /**
+                             * Format: uint
+                             * @description How many of the oldest generations went to make room for this change.
+                             *     Not there when none did.
+                             */
+                            dropped_generations?: number | null;
                             /**
                              * @description Every file written, in path order, each with the hash to pass as its
                              *     next `expected_sha256`.

@@ -52,6 +52,15 @@
                   "additionalProperties": false,
                   "description": "Response of `POST /b/dev/api/blocks`.",
                   "properties": {
+                    "dropped_generations": {
+                      "description": "How many of the oldest generations went to make room for this change.\nNot there when none did.",
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
                     "files": {
                       "description": "The files that were written, in path order. Read or edit them through\nthe files API; the block does not serve until it is compiled.",
                       "items": {
@@ -1380,6 +1389,15 @@
                   "additionalProperties": false,
                   "description": "Response of `POST /b/dev/api/files/write`.",
                   "properties": {
+                    "dropped_generations": {
+                      "description": "How many of the oldest generations went to make room for this change.\nNot there when none did.",
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
                     "generation": {
                       "additionalProperties": false,
                       "description": "The generation this write published, when it published one. A write\nunder `site/` publishes; a write under `blocks/` does not — only a\ncompile turns block source into a published block.",
@@ -1692,6 +1710,15 @@
                   "additionalProperties": false,
                   "description": "Response of `POST /b/dev/api/files/write-batch`.",
                   "properties": {
+                    "dropped_generations": {
+                      "description": "How many of the oldest generations went to make room for this change.\nNot there when none did.",
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
                     "files": {
                       "description": "Every file written, in path order, each with the hash to pass as its\nnext `expected_sha256`.",
                       "items": {

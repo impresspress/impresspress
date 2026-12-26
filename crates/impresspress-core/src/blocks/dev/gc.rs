@@ -37,8 +37,13 @@
 //! be ([`paths::MAX_FILE_BYTES`]). It is not the content it is named by, no
 //! read ever answers it ([`super::content`]), and it may be as large as the
 //! memory of the program that stored it. A few of those would take the whole
-//! 64 MiB, and every write would be refused for lack of room, the ones that
-//! would put the files right among them.
+//! 64 MiB, and with it the room of the site's own files and versions.
+//!
+//! # The ledger is saved before anything goes
+//!
+//! What a pass deletes is what the ledger has stopped naming, so the ledger is
+//! saved first, wherever a host holds its database back ([`save_ledger`]). If
+//! that fails nothing is deleted, and the next pass tries again.
 //!
 //! # The ordering invariant
 //!
@@ -90,7 +95,9 @@
 //! publishing anything. Those are the two moments content stops being
 //! reachable. For a request, both run after its reply
 //! (`super::activation::Maintenance::Deferred`), outside the activation queue
-//! and possibly while the next activation is running. What makes that safe
+//! and possibly while the next activation is running. The blob half also runs
+//! before a change is stored that has no room beside what is there
+//! (`super::room`), in the hold of the lock the change has. What makes that safe
 //! is the workspace lock, not the queue. An activation composes its manifest
 //! from `workspace.json` and inserts the manifest's staged row inside one
 //! hold of that lock (`super::activation`'s `workspace_site`), and the
@@ -207,15 +214,15 @@ pub async fn collect_interleaved(
     interleave.after_listing().await;
 
     // 2. The roots, all read after the listings.
-    let (live_blobs, live_artifacts) = named_by_generations(ctx).await?;
+    let (live_blobs, live_artifacts) = named_by_generations(ctx, shared).await?;
 
     // 3. The deletes. The artifact half needs no workspace lock — nothing in
     //    `workspace.json` describes an artifact — so it is released first.
     let mut report = GcReport::default();
-    collect_blobs(ctx, blob_objects, live_blobs, &mut report).await?;
+    collect_blobs(ctx, shared, blob_objects, live_blobs, &mut report).await?;
     drop(serialized);
     let stale = stale_build_rows(settled, &artifact_objects);
-    collect_artifacts(ctx, artifact_objects, &live_artifacts, &mut report).await?;
+    collect_artifacts(ctx, shared, artifact_objects, &live_artifacts, &mut report).await?;
     for id in stale {
         repo::builds::delete(ctx, &id).await?;
         report.build_rows_dropped += 1;
@@ -228,36 +235,14 @@ pub async fn collect_interleaved(
 /// no generation, only in the workspace.
 pub(super) async fn named_by_generations(
     ctx: &dyn Context,
+    shared: &DevShared,
 ) -> Result<(BTreeSet<String>, BTreeSet<String>), WaferError> {
-    let retained = retention::retained(ctx).await?;
+    let retained = retention::retained(ctx, &shared.reading).await?;
     let mut live_blobs = BTreeSet::new();
     let mut live_artifacts = BTreeSet::new();
     for row in &retained {
-        // Through the manifest rather than the stored column text: the row's
-        // two halves ARE the manifest (`generation::from_row` rebuilds it), and
-        // reading the shas off a parsed manifest is what keeps this and the
-        // activation's own content check reading the same fields.
-        //
-        // A `failed` row whose manifest does not parse protects nothing: the
-        // detail and rollback endpoints refuse it, and nothing moves a
-        // generation out of `failed` — so the content it names is
-        // unreachable through it, and refusing to collect over it
-        // would pause collection until retention pushed it out of the window.
-        // Any other status is a generation that is (or may become) live, and
-        // collecting over its unreadable manifest could delete what it serves:
-        // that stays an error.
-        let manifest = match generation::from_row(row) {
-            Ok(manifest) => manifest,
-            Err(e) if row.status == repo::generations::GenerationStatus::Failed => {
-                tracing::warn!(
-                    generation_id = %row.id,
-                    error = %e.message,
-                    "dev sandbox: collecting past a failed generation whose manifest cannot be \
-                     read; it protects no content",
-                );
-                continue;
-            }
-            Err(e) => return Err(e),
+        let Some(manifest) = readable_manifest(row)? else {
+            continue;
         };
         live_blobs.extend(manifest.site.files.iter().map(|entry| entry.sha256.clone()));
         live_artifacts.extend(
@@ -275,6 +260,39 @@ pub(super) async fn named_by_generations(
         live_artifacts.insert(build.artifact_sha256);
     }
     Ok((live_blobs, live_artifacts))
+}
+
+/// The manifest of a version the ledger keeps, or `None` for one that protects
+/// no content.
+///
+/// Through the manifest rather than the stored column text: the row's two
+/// halves ARE the manifest (`generation::from_row` rebuilds it), and reading
+/// the shas off a parsed manifest is what keeps this and the activation's own
+/// content check reading the same fields.
+///
+/// A `failed` row whose manifest does not parse protects nothing: the detail
+/// and rollback endpoints refuse it, and nothing moves a generation out of
+/// `failed` — so the content it names is unreachable through it, and refusing
+/// to collect over it would pause collection until retention pushed it out of
+/// the window. Any other status is a generation that is (or may become) live,
+/// and collecting over its unreadable manifest could delete what it serves:
+/// that stays an error.
+pub(super) fn readable_manifest(
+    row: &repo::generations::GenerationRow,
+) -> Result<Option<generation::GenerationManifest>, WaferError> {
+    match generation::from_row(row) {
+        Ok(manifest) => Ok(Some(manifest)),
+        Err(e) if row.status == repo::generations::GenerationStatus::Failed => {
+            tracing::warn!(
+                generation_id = %row.id,
+                error = %e.message,
+                "dev sandbox: collecting past a failed generation whose manifest cannot be read; \
+                 it protects no content",
+            );
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// What the two stores, the workspace and the ledger hold.
@@ -321,7 +339,27 @@ pub async fn storage_usage(
         artifacts: artifacts.len() as u32,
         artifacts_bytes: artifacts.values().sum(),
         workspace_files: ws.files.len() as u32,
-        retained_generations: retention::retained(ctx).await?.len() as u32,
+        retained_generations: retention::retained(ctx, &shared.reading).await?.len() as u32,
+    })
+}
+
+/// Save the ledger, before the first object goes that it does not name.
+///
+/// A store may be durable at once and the database only when it is saved
+/// ([`super::RuntimeControl::persist`]). The rows of a dropped version are gone
+/// in memory by now; if the sandbox stopped with its content gone and the rows
+/// still in the saved database, the next start would list a version that has
+/// no content.
+///
+/// Asked whenever something goes, not only by a pass that dropped rows itself:
+/// an earlier one may have dropped them and then failed to save. A host that
+/// has nothing unsaved has nothing to do here.
+async fn save_ledger(shared: &DevShared) -> Result<(), WaferError> {
+    shared.control.persist().await.map_err(|e| {
+        WaferError::new(
+            ErrorCode::Internal,
+            format!("saving the generation ledger failed: {e}"),
+        )
     })
 }
 
@@ -341,9 +379,11 @@ pub async fn storage_usage(
 /// yet deleted, the failed one included, are still in the store and are
 /// counted as such, and the counters are saved before the failure is
 /// returned. Returning first would discard the credit for every blob this
-/// pass had already freed.
-async fn collect_blobs(
+/// pass had already freed. A ledger that cannot be saved ([`save_ledger`]) is
+/// such a failure, before the first delete.
+pub(super) async fn collect_blobs(
     ctx: &dyn Context,
+    shared: &DevShared,
     candidates: Vec<ObjectInfo>,
     mut live: BTreeSet<String>,
     report: &mut GcReport,
@@ -353,11 +393,16 @@ async fn collect_blobs(
 
     let mut stored_bytes = 0u64;
     let mut stored_count = 0u32;
+    let keep = |object: &ObjectInfo| {
+        live.contains(&object.key) && size_of(object) <= paths::MAX_FILE_BYTES as u64
+    };
     let mut failure = None;
+    if !candidates.iter().all(keep) {
+        failure = save_ledger(shared).await.err();
+    }
     for object in candidates {
         let size = size_of(&object);
-        let keep = live.contains(&object.key) && size <= paths::MAX_FILE_BYTES as u64;
-        if failure.is_none() && !keep {
+        if failure.is_none() && !keep(&object) {
             match blobs::delete(ctx, &object.key).await {
                 Ok(()) => {
                     report.blobs_deleted += 1;
@@ -414,10 +459,12 @@ fn stale_build_rows(settled: Vec<repo::builds::SettledRow>, listed: &[ObjectInfo
 /// Delete the unreachable artifacts and the build rows that named them.
 async fn collect_artifacts(
     ctx: &dyn Context,
+    shared: &DevShared,
     candidates: Vec<ObjectInfo>,
     live: &BTreeSet<String>,
     report: &mut GcReport,
 ) -> Result<(), WaferError> {
+    let mut saved = false;
     for object in candidates {
         // A key this block did not write is left alone. Nothing else writes
         // the folder, so this arm is unreachable in practice — but deleting an
@@ -435,6 +482,10 @@ async fn collect_artifacts(
         if repo::builds::is_in_flight_for_artifact(ctx, sha).await? {
             continue;
         }
+        if !saved {
+            save_ledger(shared).await?;
+            saved = true;
+        }
         artifacts::delete(ctx, sha).await?;
         // The rows go with the bytes, and in that order: a row claiming an
         // accepted artifact the store no longer holds is what
@@ -449,9 +500,10 @@ async fn collect_artifacts(
 
 /// Every object in `folder`, walked until the listing is exhausted.
 ///
-/// The only full-listing path in the block, and it is reached only from
-/// [`collect_interleaved`] — `dev_status` reports the stores from the counters
-/// that track them, so nothing walks a folder on a poll.
+/// The only full-listing path in the block. A collection takes it, and so do a
+/// change that the counters have no room for (`super::room`) and the check for
+/// a lost list (`super::lost_list`). `dev_status` reports the stores from the
+/// counters that track them, so nothing walks a folder on a poll.
 ///
 /// Two paging modes, because the backends this runs on differ. A store that
 /// answers a `next_cursor` is paged by that token, which is what keeps a deep
@@ -508,6 +560,6 @@ pub(super) async fn list_all(
 /// `ObjectInfo::size` is signed because the wire type is; a negative size is
 /// not a thing an object store can hold, and clamping beats a wrapping cast
 /// that would count a sixteen-exabyte object into the workspace's quota.
-fn size_of(object: &ObjectInfo) -> u64 {
+pub(super) fn size_of(object: &ObjectInfo) -> u64 {
     object.size.max(0) as u64
 }

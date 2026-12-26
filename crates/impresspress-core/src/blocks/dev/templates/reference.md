@@ -446,7 +446,7 @@ it just tried to reach. Fix the declaration in `block()`, not the call.
 | Proc macros | none |
 | Compiled artifact | ≤ 4 MiB |
 | Workspace file | ≤ 512 KiB |
-| Workspace total | ≤ 64 MiB of stored blobs |
+| Workspace total | ≤ 64 MiB of stored blobs, earlier versions included; the oldest go when a change needs their room |
 | Blocks per workspace | 16 |
 | Network | none — a block cannot make outbound requests |
 | Cross-block calls | only `wafer-run/database`, `wafer-run/storage`, `wafer-run/config` |

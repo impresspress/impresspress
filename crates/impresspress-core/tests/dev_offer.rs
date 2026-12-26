@@ -167,48 +167,137 @@ async fn fill_to_the_byte(ctx: &TestContext) {
     assert_eq!(written.status, 200, "{}", body(&written));
 }
 
-/// The versions of the site that are kept can fill the room there is, where
-/// large files are changed again and again. Then it says what still works.
-#[tokio::test]
-async fn a_store_full_of_earlier_versions_says_what_still_fits() {
-    let ctx = sandbox(Offer::Pages).await;
-    let site = |fill: char| -> Vec<(String, String)> {
-        (0..FILES_IN_A_FULL_SITE)
-            .map(|i| {
-                // No two files alike, and no two versions of one.
-                let mut content = format!("{fill}{i:02}");
-                content.extend(std::iter::repeat_n(fill, LARGEST_FILE - content.len()));
-                (format!("site/{i:02}.txt"), content)
-            })
-            .collect()
-    };
-    let first = site('a')
-        .iter()
-        .map(|(path, content)| new_file(path, content))
-        .collect();
-    assert_eq!(write_batch(&ctx, first).await.status, 200);
+/// `count` files of the largest size, no two alike and none like those of
+/// another `fill`.
+fn large_files(count: usize, fill: char) -> Vec<(String, String)> {
+    (0..count)
+        .map(|i| {
+            let mut content = format!("{fill}{i:02}");
+            content.extend(std::iter::repeat_n(fill, LARGEST_FILE - content.len()));
+            (format!("site/{i:02}.txt"), content)
+        })
+        .collect()
+}
 
-    let mut refused = None;
-    for fill in 'b'..='h' {
-        let mut changed = Vec::new();
-        for (path, content) in site(fill) {
-            changed.push(replacement(&ctx, &path, &content).await);
+/// Writes [`large_files`] over what is there, as one change.
+async fn write_large_files(ctx: &TestContext, count: usize, fill: char) -> HttpResponseParts {
+    let there = files(ctx).await;
+    let changed = large_files(count, fill)
+        .iter()
+        .map(|(path, content)| {
+            json!({"path": path, "content": content, "expected_sha256": there.get(path)})
+        })
+        .collect();
+    write_batch(ctx, changed).await
+}
+
+/// The ids of the versions that are kept, newest first.
+async fn versions(ctx: &TestContext) -> Vec<String> {
+    body(&get(ctx, "/b/dev/api/generations").await)["generations"]
+        .as_array()
+        .expect("generations")
+        .iter()
+        .map(|version| version["id"].as_str().expect("an id").to_string())
+        .collect()
+}
+
+async fn roll_back(ctx: &TestContext, id: &str) -> HttpResponseParts {
+    post(
+        ctx,
+        &format!("/b/dev/api/generations/{id}/rollback"),
+        json!({}),
+    )
+    .await
+}
+
+/// A full site can be changed as a whole again and again. The room for it is
+/// that of the oldest versions, and who asks for one of those is told so.
+#[tokio::test]
+async fn a_change_within_the_sites_limits_is_never_refused_for_earlier_versions() {
+    let ctx = sandbox(Offer::Pages).await;
+    let mut first = None;
+    let mut dropped = 0;
+    for fill in 'a'..='j' {
+        let written = write_large_files(&ctx, FILES_IN_A_FULL_SITE, fill).await;
+        assert_eq!(written.status, 200, "{fill}: {}", body(&written));
+        first.get_or_insert(body(&written)["generation"]["id"].clone());
+        match body(&written).get("dropped_generations") {
+            Some(count) => dropped += count.as_u64().expect("a number, never null"),
+            None => assert!(fill <= 'f', "{fill}: the store was full"),
         }
-        let answer = write_batch(&ctx, changed).await;
-        if answer.status != 200 {
-            refused = Some(answer);
-            break;
-        }
+        ctx.drain_deferred().await;
     }
-    let refused = refused.expect("seven versions of a full site do not fit");
+    let stored = body(&get(&ctx, "/b/dev/api/status").await)["storage"]["blobs_bytes"].clone();
+    assert!(stored.as_u64().expect("bytes") <= 64 * 1024 * 1024);
+
+    let kept = versions(&ctx).await;
+    assert_eq!(kept.len(), 6, "of 10 MiB each, in 64 MiB");
+    assert_eq!(dropped, 4, "each answer says what went for it");
+    let first = first.expect("a version");
+    let gone = roll_back(&ctx, first.as_str().expect("an id")).await;
+    assert_eq!(gone.status, 404);
+    assert_eq!(
+        message(&gone),
+        format!(
+            "generation {first} is not kept. Up to 20 are, and the oldest go first, sooner when \
+             a change needs their room. `dev_list_generations` lists the newest 20, and with \
+             `limit` 200 every one that is there."
+        )
+    );
+
+    // The one before is there.
+    let back = roll_back(&ctx, &kept[1]).await;
+    assert_eq!(back.status, 200, "{}", body(&back));
+    let before = large_files(1, 'i').remove(0).1;
+    assert_eq!(
+        files(&ctx).await["site/00.txt"],
+        impresspress_core::blocks::dev::blobs::sha256_hex(before.as_bytes())
+    );
+}
+
+/// Where nothing limits the site alone, the live version, the one before it
+/// and the change can be too much. Then nothing is dropped or written, and
+/// what the refusal says to do works.
+#[tokio::test]
+async fn a_change_that_cannot_fit_leaves_every_version_and_says_what_to_do() {
+    let ctx = sandbox(Offer::Everything).await;
+    let half = 64;
+    let small = write(&ctx, "site/small.txt", "small").await;
+    assert_eq!(small.status, 200);
+    for fill in ['a', 'b'] {
+        let written = write_large_files(&ctx, half - 1, fill).await;
+        assert_eq!(written.status, 200, "{}", body(&written));
+        ctx.drain_deferred().await;
+    }
+    let (kept, there) = (versions(&ctx).await, files(&ctx).await);
+    assert_eq!(kept.len(), 3);
+
+    let refused = write_large_files(&ctx, 3, 'c').await;
     assert_eq!(refused.status, 413);
+    let needed = (2 * (half - 1) + 3) * LARGEST_FILE + "small".len();
     assert_eq!(
         message(&refused),
-        "The earlier versions of the site leave no room for a change of this size. The last 20 \
-         are kept, and the oldest goes with each change after that. Smaller changes still fit."
+        format!(
+            "There is no room for this change. With it, what has to be kept takes {needed} bytes: \
+             the files, the version that is live, the one before it, and any version in use right \
+             now. At most 67108864 bytes are kept. Nothing was written, and no earlier version \
+             was dropped. Write less at once, or delete files that are not needed: their room is \
+             free after one more change to the site."
+        )
     );
-    let small = replace(&ctx, "site/00.txt", "a small file").await;
-    assert_eq!(small.status, 200, "{}", body(&small));
+    assert_eq!(versions(&ctx).await, kept);
+    assert_eq!(files(&ctx).await, there);
+
+    // One file less, and then the change.
+    let deleted = post(
+        &ctx,
+        "/b/dev/api/files/delete",
+        json!({"path": "site/62.txt", "expected_sha256": there["site/62.txt"]}),
+    )
+    .await;
+    assert_eq!(deleted.status, 200, "{}", body(&deleted));
+    let written = write_large_files(&ctx, 3, 'c').await;
+    assert_eq!(written.status, 200, "{}", body(&written));
 }
 
 /// Writes `count` small files, in as few calls as the batch size allows.

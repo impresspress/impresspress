@@ -1305,6 +1305,18 @@ function refusalMessage(body, fallback) {
   return (body && typeof body.message === 'string' && body.message) || fallback;
 }
 
+// Say how many of the oldest versions went to make room for a change.
+function logDropped(written) {
+  var count = written.dropped_generations;
+  if (count) {
+    log(
+      'to make room, the ' +
+        (count === 1 ? 'oldest version was' : count + ' oldest versions were') +
+        ' removed'
+    );
+  }
+}
+
 // Save, Delete and New file each decide whether there is anything to do
 // BEFORE entering `withProgress`, never inside it: a call that asked nothing
 // of the sandbox is not a mutating call, and inside the wrapper its
@@ -1353,6 +1365,7 @@ var writeOpenFile = withProgress(async function () {
       written.path +
       (written.generation ? ' — generation ' + written.generation.id : ' (staged, not published)')
   );
+  logDropped(written);
   if (written.generation) {
     renderProgress(written.generation.id, written.progress);
   }
@@ -1450,6 +1463,7 @@ var createFile = withProgress(async function (path) {
   var created = await json(response);
   await openFile(created);
   log('created ' + path);
+  logDropped(created);
   // `withProgress` reads the generation off it (`publishedGeneration`).
   return created;
 });

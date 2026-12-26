@@ -318,3 +318,65 @@ async fn the_page_tool_reader_reads_every_published_part() {
         );
     }
 }
+
+/// How many bytes the tools of a page may take in the in-app browser of Codex
+/// and ChatGPT: the names, descriptions and input schemas of all of them, as
+/// JSON, each with the page's origin and address. A page with more has no
+/// tools there at all.
+const MOST_TOOL_BYTES: usize = 64 * 1024;
+
+/// And how many tools.
+const MOST_TOOLS: usize = 100;
+
+/// What the workspace page registers stays under what that browser takes: the
+/// tools of `tools.json`, the page's own, and those of the site that an
+/// administrator gets, from every block of the build.
+#[tokio::test]
+async fn the_workspace_page_registers_no_more_than_a_browser_takes() {
+    let site = discovery_json_as(
+        &TestContext::new().await,
+        "/b/webmcp/manifest.json",
+        HOST,
+        Some(&["admin"]),
+    )
+    .await;
+    let page = dev_page_tools::dev_page_tools();
+    let list = |doc: &serde_json::Value, key: &str| doc[key].as_array().expect(key).clone();
+
+    for offer in Offer::ALL {
+        let doc = tools_json(offer).await;
+        let own = list(&doc, "page_tools").into_iter().map(|named| {
+            let mut tool = list(&page, "tools")
+                .into_iter()
+                .find(|tool| tool["name"] == named["name"])
+                .expect("a tool the page has");
+            if let Some(description) = named.get("description") {
+                tool["description"] = description.clone();
+            }
+            tool
+        });
+        let registered: Vec<_> = list(&doc, "tools")
+            .into_iter()
+            .chain(own)
+            .chain(list(&site, "tools"))
+            .map(|tool| {
+                serde_json::json!({
+                    "name": tool["name"],
+                    "description": tool["description"],
+                    "inputSchema": tool["inputSchema"],
+                    "origin": format!("https://{HOST}"),
+                    "pageUrl": format!("https://{HOST}/b/dev"),
+                })
+            })
+            .collect();
+        let bytes = serde_json::to_string(&registered).expect("JSON").len();
+        println!("{offer:?}: {} tools, {bytes} bytes", registered.len());
+        assert!(registered.len() <= MOST_TOOLS, "{offer:?}");
+        assert!(
+            bytes <= MOST_TOOL_BYTES,
+            "{offer:?}: the tools of the workspace page take {bytes} bytes, more than the \
+             {MOST_TOOL_BYTES} a browser takes. Shorten descriptions or input schemas; the \
+             largest are those of `shop_create_offer` and `shop_update_offer`."
+        );
+    }
+}

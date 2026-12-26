@@ -347,7 +347,7 @@ async fn list_unnamed(
     if shared.workspace.offer.keeps(RECOVERED, &area).is_err() {
         return Ok(unreadable);
     }
-    let (named, _) = gc::named_by_generations(ctx).await?;
+    let (named, _) = gc::named_by_generations(ctx, shared).await?;
     for object in gc::list_all(ctx, blobs::FOLDER).await? {
         let sha = object.key;
         if named.contains(&sha) {

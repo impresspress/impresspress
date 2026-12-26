@@ -11,12 +11,9 @@
 //! keeps, serves, lists or describes something asks one of its methods, so
 //! what a sandbox of pages leaves out is read here and nowhere else.
 
+use super::paths::{self, PathError, WorkspaceArea};
 #[cfg(feature = "block-dev")]
 use super::Route;
-use super::{
-    paths::{self, PathError, WorkspaceArea},
-    retention::RETAINED_GENERATIONS,
-};
 use crate::pages_site;
 
 /// What a sandbox offers whoever works in it.
@@ -39,8 +36,8 @@ pub struct Limits {
     pub max_files: usize,
     /// Most bytes one file holds.
     pub max_file_bytes: usize,
-    /// Most bytes of stored content. What was overwritten or deleted counts
-    /// until it is collected.
+    /// Most bytes of stored content, the kept earlier versions' included. The
+    /// oldest of those go when a change needs their room ([`super::room`]).
     pub max_stored_bytes: u64,
     /// Most bytes the site's files hold together, or `None` where only
     /// [`Self::max_stored_bytes`] bounds them.
@@ -99,7 +96,9 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
              a document (`dev_read_reference` lists what is kept). The change is live at once, \
              as a new generation. `expected_sha256` is required: the file's current hash to \
              replace it (a seeded sandbox starts with files such as `site/index.html`; \
-             `dev_list_files` lists every hash), `null` to create it.",
+             `dev_list_files` lists every hash), `null` to create it. When what is stored is \
+             full, the oldest generations go to make room; `dropped_generations` in the answer \
+             says how many did.",
         ),
     ),
     (
@@ -110,7 +109,8 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
              refuses the whole batch and lists every conflict. Each entry needs its own \
              `expected_sha256`: the current hash for a file that exists (a seeded sandbox \
              starts with `site/index.html`), `null` for a new one. Use it for several pages at \
-             once; `dev_write_file` for one file.",
+             once; `dev_write_file` for one file. `dropped_generations` in the answer says how \
+             many of the oldest generations went to make room, if any did.",
         ),
     ),
     (
@@ -134,7 +134,7 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
         Some(
             "Republish an earlier generation as the active one, reverting every change to the \
              site made since. Call `dev_list_generations` first to find the `id` to roll back \
-             to.",
+             to: up to 20 are kept, and the oldest go first when a change needs their room.",
         ),
     ),
     (
@@ -232,24 +232,6 @@ impl Offer {
                 self.limits().max_files
             ),
             Self::Pages => pages_site::too_many_files(),
-        }
-    }
-
-    /// What refuses a change that would take what is stored, the kept earlier
-    /// versions of the site included, to `would_be` bytes.
-    pub fn store_full(self, would_be: u64) -> String {
-        match self {
-            Self::Everything => format!(
-                "the write would take the workspace's stored blobs to {would_be} bytes; the \
-                 limit is {} bytes. Superseded and deleted content still counts until it is \
-                 collected.",
-                self.limits().max_stored_bytes
-            ),
-            Self::Pages => format!(
-                "The earlier versions of the site leave no room for a change of this size. The \
-                 last {RETAINED_GENERATIONS} are kept, and the oldest goes with each change \
-                 after that. Smaller changes still fit."
-            ),
         }
     }
 

@@ -1478,7 +1478,13 @@ fn replace_site(ws: &mut workspace::Workspace, site: &SiteManifest) {
 pub(super) async fn maintain(ctx: &dyn Context, shared: &super::DevShared) {
     // One pass at a time: see `DevShared::maintenance`.
     let _serialized = shared.maintenance.lock().await;
-    let pruned = match retention::prune(ctx).await {
+    let pruned = {
+        // A version is held against this under the same lock
+        // (`retention::Reading::hold`).
+        let _serialized = shared.workspace_manifest.lock().await;
+        retention::prune(ctx, &shared.reading).await
+    };
+    let pruned = match pruned {
         Ok(pruned) => pruned,
         Err(e) => {
             tracing::error!(
