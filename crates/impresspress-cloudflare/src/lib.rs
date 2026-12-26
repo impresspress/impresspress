@@ -312,6 +312,8 @@ async fn serve_static_asset_from_r2(
 ///
 /// Workers cannot enumerate `Env`, so consumers pass the small allowlist of
 /// application vars/secrets their blocks resolve through `wafer-run/config`.
+/// The secrets for the first administrator are not theirs to pass: every entry
+/// point hands them on (`impresspress_core::config_vars::FIRST_ADMIN_KEYS`).
 /// These values enter only this request's ConfigService and lazy ConfigSource;
 /// they are not copied into the isolate-cached Wafer snapshot. Their hash is
 /// nevertheless part of runtime identity because a builder may consume one
@@ -335,6 +337,7 @@ where
     // `worker::Env` keeps travelling alongside it for the D1/KV/R2 *bindings*,
     // which are not var reads. See `environment`'s module doc.
     let environment = CfEnvironment::capture(&env);
+    let request_config = environment.hand_on_first_admin(request_config);
     // Executor diagnostics, `None` unless `IMPRESSPRESS_EXECUTOR_TRACE=1`.
     // Taken before the first await, so its `ip-poll` line marks this
     // future's first poll; see `executor_trace`'s module doc.
@@ -928,6 +931,7 @@ pub async fn run_scheduled_with_config<F, G>(
     ) -> Result<(), Box<dyn std::error::Error>>,
 {
     let environment = CfEnvironment::capture(&env);
+    let request_config = environment.hand_on_first_admin(request_config);
     // This invocation's D1 call count and `d1_cost` line, for the
     // reasons `route_request` gives.
     let calls = invocation_call_count(&environment);

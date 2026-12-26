@@ -30,6 +30,7 @@ use impresspress::cli::helpers::cloudflare::{
     },
 };
 use impresspress_core::{
+    blocks::auth::bootstrap::NoAdministrator,
     builder::{BlockInitOutcome, BootReport, StepOutcome, DEPLOY_RESPONSE_SCHEMA_VERSION},
     flows::SITE_STORAGE_FOLDER,
     PreparedRuntimePlan, PreparedRuntimeStructure, WaferLockIdentity,
@@ -70,14 +71,21 @@ fn plan() -> PreparedRuntimePlan {
     .unwrap()
 }
 
-/// The answer to a prepare request that did everything: the status and body.
+/// The answer to a prepare request that did everything, on a site that has an
+/// administrator: the status and body.
 fn prepared() -> (u16, String) {
+    prepared_with(None)
+}
+
+/// [`prepared`], on a site that has no administrator for the reason given.
+fn prepared_with(no_administrator: Option<NoAdministrator>) -> (u16, String) {
     let report = BootReport {
         sealed: true,
         grants: StepOutcome::succeeded(),
         seed: StepOutcome::succeeded(),
         blocks: vec![BlockInitOutcome::succeeded("impresspress/admin")],
         degraded: Vec::new(),
+        no_administrator,
         ok: true,
     };
     let body = serde_json::json!({
@@ -227,6 +235,7 @@ fn every_wrangler_command_of_a_deploy_works_in_the_projects_account() {
         let programs = cloudflare_cli::stand_ins();
         let (ok, said, _) = deploy_with(programs.path(), prepared(), failing, exports);
         assert_eq!(ok, failing.is_none(), "{said}");
+        assert!(!said.contains("has no administrator"), "{said}");
         assert_says(&said, &[&format!("-> Cloudflare account {account}\n")]);
 
         let given = accounts(programs.path());
@@ -252,6 +261,24 @@ fn every_wrangler_command_of_a_deploy_works_in_the_projects_account() {
             );
         }
     }
+}
+
+/// A site without an administrator is deployed like any other, and the last
+/// words of the deploy say what to set.
+#[test]
+fn a_deploy_of_a_site_without_an_administrator_ends_with_how_to_get_one() {
+    let (ok, said, _) = deploy(prepared_with(Some(NoAdministrator::NothingSet)), None);
+    assert!(ok, "{said}");
+    let (_, end) = said.split_once("deploy complete").expect("the end");
+    assert_says(
+        end,
+        &[
+            "The site has no administrator yet. Set the address and the password",
+            "with the environment variable CLOUDFLARE_ACCOUNT_ID set to acct, and deploy again:\n  \
+             wrangler secret put WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL --name site\n  \
+             wrangler secret put WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_PASSWORD --name site\n",
+        ],
+    );
 }
 
 /// Both Workers of these deploys hold a password pepper, which only the
