@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 
 /**
  * The contact page of the example site in every engine, without the app.
@@ -64,3 +64,82 @@ test('the contact form is filled in and sent, and nothing lies over it', async (
   );
   expect(sideways).toBe(0);
 });
+
+/**
+ * How many pixels of `element` and around it change with the focus by a
+ * contrast of 3:1, which is how WCAG 2.2 measures a focus indicator.
+ */
+async function ringPixels(page: Page, element: Locator): Promise<number> {
+  await element.scrollIntoViewIfNeeded();
+  await element.blur();
+  const { x, y, width, height } = (await element.boundingBox())!;
+  const around = 6;
+  const clip = { x: x - around, y: y - around, width: width + 2 * around, height: height + 2 * around };
+  const picture = async () => (await page.screenshot({ clip, scale: 'css' })).toString('base64');
+  const without = await picture();
+  await element.focus();
+  const focused = await picture();
+  const blank = await page.context().newPage();
+  const count = await blank.evaluate(
+    async ([before, after]) => {
+      const pixels = async (png: string) => {
+        const image = new Image();
+        image.src = `data:image/png;base64,${png}`;
+        await image.decode();
+        const canvas = Object.assign(document.createElement('canvas'), { width: image.width, height: image.height });
+        const context = canvas.getContext('2d')!;
+        context.drawImage(image, 0, 0);
+        return context.getImageData(0, 0, image.width, image.height);
+      };
+      const luminance = ({ data }: ImageData, at: number) => {
+        const [r, g, b] = [0, 1, 2].map((i) => {
+          const c = data[at + i] / 255;
+          return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      };
+      const [a, b] = [await pixels(before), await pixels(after)];
+      let count = 0;
+      for (let row = 0; row < a.height; row++) {
+        for (let column = 0; column < a.width; column++) {
+          const at = 4 * (row * a.width + column);
+          const [dark, light] = [luminance(a, at), luminance(b, at)].sort((one, other) => one - other);
+          if ((light + 0.05) / (dark + 0.05) >= 3) count++;
+        }
+      }
+      return count;
+    },
+    [without, focused] as const,
+  );
+  await blank.close();
+  return count;
+}
+
+for (const [ground, css, more = ''] of [
+  ['light', ''],
+  ['light', 'impresspress-contact-form::part(button) { box-shadow: 0 1px 3px #0006; }', ' that gives the button a shadow'],
+  [
+    'dark',
+    `body { background: #14100d; color: #f5efe6; }
+     impresspress-contact-form::part(button) { background: #f5c56b; color: #14100d; }
+     impresspress-contact-form::part(field) { background: #2a211b; color: #f5efe6; }`,
+  ],
+]) {
+  test(`what has the focus shows on a ${ground} page${more}`, async ({ page }) => {
+    await openContact(page);
+    if (css) await page.addStyleTag({ content: css });
+    const form = page.locator('impresspress-contact-form');
+    // The mark of a field the server refused is a shadow too, like half of the ring.
+    await form.getByLabel('Your e-mail address').evaluate((field) => field.setAttribute('aria-invalid', 'true'));
+    for (const element of [
+      form.getByLabel('Your name'),
+      form.getByLabel('Your e-mail address'),
+      form.getByLabel('Your message'),
+      form.getByRole('button', { name: 'Send message' }),
+    ]) {
+      const { width, height } = (await element.boundingBox())!;
+      // As many as a line around it, one pixel wide, has.
+      expect(await ringPixels(page, element)).toBeGreaterThan(2 * (width + height));
+    }
+  });
+}
