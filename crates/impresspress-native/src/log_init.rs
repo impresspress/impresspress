@@ -5,16 +5,22 @@
 //! the `otel` feature and auto-activates when
 //! `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
 
+use std::io::IsTerminal;
+
 #[cfg(feature = "otel")]
 use anyhow::Context;
-use anyhow::{anyhow, Result};
-use tracing_subscriber::{fmt, EnvFilter};
+use anyhow::Result;
+use tracing::Subscriber;
+use tracing_subscriber::{
+    fmt, layer::SubscriberExt, registry::LookupSpan, util::SubscriberInitExt, EnvFilter, Layer,
+};
 
 use crate::env_value;
 
 /// Install a `tracing` subscriber for the running process. `RUST_LOG` says
 /// what is logged; unset, or when it cannot be parsed, that is `info` and
-/// above.
+/// above. The lines go to standard output, in colour only where that is a
+/// terminal and `NO_COLOR` is not set.
 ///
 /// # Errors
 ///
@@ -36,27 +42,34 @@ pub fn init_tracing(log_format: &str) -> Result<()> {
         }
     }
 
-    let installed = if log_format == "json" {
-        fmt()
-            .json()
-            .with_env_filter(filter)
-            .with_target(true)
-            .with_thread_ids(false)
-            .try_init()
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(stdout_layer(log_format))
+        .try_init()?;
+    Ok(())
+}
+
+/// The layer that writes the log to standard output.
+fn stdout_layer<S>(log_format: &str) -> Box<dyn Layer<S> + Send + Sync>
+where
+    S: Subscriber + for<'span> LookupSpan<'span>,
+{
+    let mut layer = fmt::layer().with_target(true).with_thread_ids(false);
+    // Only ever switched off here: the layer itself starts without colours
+    // when `NO_COLOR` is set, and `with_ansi(true)` would override that.
+    if !std::io::stdout().is_terminal() {
+        layer.set_ansi(false);
+    }
+    if log_format == "json" {
+        Box::new(layer.json())
     } else {
-        fmt()
-            .with_env_filter(filter)
-            .with_target(true)
-            .with_thread_ids(false)
-            .try_init()
-    };
-    installed.map_err(|e| anyhow!(e))
+        Box::new(layer)
+    }
 }
 
 #[cfg(feature = "otel")]
 fn init_tracing_with_otel(log_format: &str, filter: EnvFilter) -> Result<()> {
     use opentelemetry::trace::TracerProvider;
-    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
 
     let exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_tonic()
@@ -74,15 +87,9 @@ fn init_tracing_with_otel(log_format: &str, filter: EnvFilter) -> Result<()> {
     let tracer = provider.tracer("impresspress");
     let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
 
-    let fmt_layer: Box<dyn Layer<_> + Send + Sync> = if log_format == "json" {
-        Box::new(fmt::layer().json().with_target(true).with_thread_ids(false))
-    } else {
-        Box::new(fmt::layer().with_target(true).with_thread_ids(false))
-    };
-
     tracing_subscriber::registry()
         .with(filter)
-        .with(fmt_layer)
+        .with(stdout_layer(log_format))
         .with(otel_layer)
         .try_init()?;
 

@@ -1363,7 +1363,6 @@ async fn start_the_binary(
     let log = folder.join("server.log");
     let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_impresspress"))
         .current_dir(folder)
-        .env("NO_COLOR", "1")
         .env("IMPRESSPRESS_LISTEN", "127.0.0.1:0")
         .env("IMPRESSPRESS_DB_PATH", folder.join("site.sqlite3"))
         .env("IMPRESSPRESS_STORAGE_ROOT", folder.join("storage"))

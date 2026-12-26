@@ -98,8 +98,6 @@ impl Project {
         let mut server = self
             .serve(settings)
             .env("IMPRESSPRESS_LISTEN", format!("127.0.0.1:{port}"))
-            // The text of the lines without their colours.
-            .env("NO_COLOR", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
@@ -318,6 +316,17 @@ async fn a_start_ends_with_the_address_to_open() {
     // The next line is the one of that request: the start had said all.
     let next = server.lines_to("flow completed").await;
     assert_eq!(next.len(), 1, "{next:#?}");
+}
+
+/// A log that goes into a file or to another program is plain text: the
+/// colours are for a terminal.
+#[tokio::test]
+async fn a_log_that_is_not_read_on_a_terminal_has_no_colours() {
+    let project = Project::new();
+    let mut server = project.logged(free_port(), &[]);
+    let start = server.start().await;
+    let coloured: Vec<_> = start.iter().filter(|it| it.contains('\x1b')).collect();
+    assert!(coloured.is_empty(), "{coloured:#?}");
 }
 
 /// The JSON log ends with it as well, and all of its lines are JSON.
