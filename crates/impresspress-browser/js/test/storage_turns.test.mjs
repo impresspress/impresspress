@@ -26,7 +26,7 @@ import {
     storagePutStreamFinish,
     storagePutStreamStart,
 } from '../bridge.js';
-import { endBrowser, failCloseOn, hold, installMemoryOpfs, logged, settled } from './memory_opfs.mjs';
+import { endBrowser, failCloseOn, failNextOpen, hold, installMemoryOpfs, logged, settled } from './memory_opfs.mjs';
 
 beforeEach(installMemoryOpfs);
 
@@ -454,6 +454,71 @@ test('an object called like a swap file is kept, also while it is written', asyn
     await storagePutStreamChunk(arriving, bytes('a third'));
     await storagePutStreamFinish(arriving, 'text/plain');
     assert.deepEqual(await listed('site'), { 'a.crswap': 9, 'b.crswap': 7, 'c.crswap': 7 });
+});
+
+for (const [stored, store] of [
+    ['written', (bridge, key, text) => bridge.storagePut('site', key, bytes(text), 'text/plain')],
+    ['uploaded', async (bridge, key, text) => {
+        const id = await bridge.storagePutStreamStart('site', key);
+        await bridge.storagePutStreamChunk(id, bytes(text));
+        await bridge.storagePutStreamFinish(id, 'text/plain');
+    }],
+]) {
+    test(`an object called like a swap file is kept while another worker has just ${stored} it`, async () => {
+        const other = await import('../bridge.js?another-worker');
+        const goOn = hold('open', 'a.crswap.__meta__');
+        const written = store(other, 'a.crswap', 'an object');
+        await settled();
+        const removed = removeLeftSwapFiles();
+        await settled();
+        goOn();
+        await Promise.all([written, removed]);
+        assert.equal(await read('site', 'a.crswap'), 'an object');
+    });
+}
+
+/** Leave these files, as a write that broke off leaves its swap file. */
+const leave = async (...paths) => {
+    for (const path of paths) {
+        const names = path.split('/');
+        let dir = await navigator.storage.getDirectory();
+        for (const name of names.slice(0, -1)) dir = await dir.getDirectoryHandle(name, { create: true });
+        await dir.getFileHandle(names.at(-1), { create: true });
+    }
+};
+const leftFiles = async () => (await allFiles()).filter((name) => name.endsWith('.crswap'));
+
+test('an object called like a swap file is kept when the browser does not say whether it is one', async () => {
+    await put('site', 'a.crswap', 'an object');
+    failNextOpen.set('a.crswap.__meta__', 'UnknownError');
+    await assert.rejects(removeLeftSwapFiles(), { name: 'UnknownError' });
+    assert.equal(await read('site', 'a.crswap'), 'an object');
+});
+
+test('a folder that goes, or a file, before its turn does not stop the tidying', async () => {
+    // Read in the opposite order: `site/b`, then the two that are gone by then.
+    await leave('storage/early/a.crswap', 'storage/site/a/a.crswap', 'storage/site/b/a.crswap', 'storage/site/b/b.crswap');
+    const goOn = hold('list', 'b');
+    const tidied = removeLeftSwapFiles();
+    await settled();
+    const removed = [storageDelete('site', 'b/a.crswap'), storageDeleteFolder('site/a')];
+    await settled();
+    assert.equal((await leftFiles()).length, 4, 'a removal waits for the folder that is being read');
+    goOn();
+    await Promise.all([tidied, ...removed]);
+    assert.deepEqual(await leftFiles(), []);
+});
+
+test('a folder that is removed while it is tidied is gone', async () => {
+    await leave('storage/site/a.crswap');
+    const goOn = hold('remove', 'a.crswap');
+    const tidied = removeLeftSwapFiles();
+    await settled();
+    const removed = storageDeleteFolder('site');
+    await settled();
+    goOn();
+    await Promise.all([tidied, removed]);
+    assert.deepEqual(await storageListFolders(), []);
 });
 
 test('a write that is under way keeps its swap file, and ends well', async () => {

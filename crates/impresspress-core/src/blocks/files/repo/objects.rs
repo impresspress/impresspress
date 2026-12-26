@@ -1724,6 +1724,40 @@ mod tests {
             .expect("the key of an upload that was not recorded is free");
     }
 
+    /// The claim is this worker's until the row says that the upload is
+    /// complete: without it the row would read as one of an ended worker, and
+    /// another upload could take the key.
+    #[tokio::test]
+    async fn a_claim_is_given_back_only_once_the_row_is_complete() {
+        crate::host_database::kept_in_memory(|| Box::pin(std::future::ready(Ok(()))));
+        let ctx = crate::test_support::TestContext::with_files().await;
+        let quota = QuotaConfig::effective_default();
+        let reservation = reserve_upload(&ctx, "assets", "a", 5, "text/plain", "alice", &quota)
+            .await
+            .expect("reserve");
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let at_the_write = seen.clone();
+        let observed = crate::test_support::AfterDbOpContext::new(
+            ctx.clone(),
+            "database.update_where_count",
+            TABLE,
+            async move {
+                at_the_write.store(
+                    GIVEN_OUT.with_borrow(HashSet::len),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            },
+        );
+
+        mark_complete(&observed, &reservation)
+            .await
+            .expect("complete");
+
+        assert!(observed.fired());
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(GIVEN_OUT.with_borrow(HashSet::len), 0);
+    }
+
     /// Which rows are a first upload that never completed, and so hold no
     /// object.
     #[test]

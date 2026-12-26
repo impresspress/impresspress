@@ -854,7 +854,7 @@ async function recoverFromButton({ erase, failure, notStarting = null }, status)
                     letGo();
                     if (!erased) {
                         sessionStorage.setItem(RECOVERY_DONE_KEY, RECOVERY_ERASE_FAILED);
-                        renderEraseFailedUI(worker, status);
+                        renderEraseFailedUI(status);
                         return;
                     }
                     try { localStorage.clear(); } catch (_) {}
@@ -897,10 +897,19 @@ function startFailed(failure, error, status) {
     renderStoppedUI(failure, sessionStorage.getItem(RECOVERY_DONE_KEY), status, said);
 }
 
-// `enterApp`, from a button.
-async function enterFromButton(target, worker, status, waitedMs) {
+// `enterApp` with the worker this origin has NOW, once it is in place: for a page
+// that has waited, on a button or for a reset, while another tab may have
+// brought in another one. The worker it knew would never answer it again.
+async function enterWithNewest(target, status, waitedMs) {
     try {
-        await enterApp(target, worker, status, waitedMs);
+        const registration = await navigator.serviceWorker.getRegistration();
+        if (!registration) throw new Error('its service worker is no longer registered');
+        await whenActivated(
+            registration,
+            status,
+            (worker) => enterApp(target, worker, status, waitedMs),
+            (error) => startFailed(null, error, status),
+        );
     } catch (error) {
         startFailed(null, error, status);
     }
@@ -1033,8 +1042,8 @@ function renderStoppedUI(failure, spent, status, said) {
 // Shown when a button was to erase the local data and the erase did not
 // complete. The app is not entered as though it had: the person is told, and
 // chooses between trying the erase again and going on with the data as it
-// is. `worker` is the replacement already in place.
-function renderEraseFailedUI(worker, status) {
+// is. The replacement is already in place.
+function renderEraseFailedUI(status) {
     const name = appTitle();
     renderChoices({
         title: `${name}'s local data could not be erased`,
@@ -1055,7 +1064,7 @@ function renderEraseFailedUI(worker, status) {
                 label: 'Continue without erasing',
                 busy: 'Loading…',
                 style: 'plain',
-                act: () => enterFromButton(bootUrl(), worker, status, 0),
+                act: () => enterWithNewest(bootUrl(), status, 0),
             },
         ],
     });
@@ -1068,8 +1077,9 @@ function renderEraseFailedUI(worker, status) {
 // `resetting` is what the page says instead where the app waits for a reset in
 // another tab (`ResetElsewhere`).
 //
-// "Keep waiting" asks the SAME worker again, so a start that is only slow
-// gets to finish. "Restart it" is `recoverFromButton` without erasing — the
+// "Keep waiting" replaces nothing, so a start that is only slow gets to finish.
+// It asks the worker there is by then (`enterWithNewest`): the same one, or the
+// one another tab has brought in. "Restart it" is `recoverFromButton` without erasing — the
 // way out for a worker that is truly stuck, and no help for one that is only
 // slow, which the text says. Neither erases anything.
 //
@@ -1077,7 +1087,7 @@ function renderEraseFailedUI(worker, status) {
 // browser lets the replacement take over only once the old worker has
 // finished the event it is in (`recoverFromButton`). The text says so, and
 // their busy label is what is actually happening meanwhile.
-function renderWaitingUI(target, worker, status, waitedMs, resetting = null) {
+function renderWaitingUI(target, status, waitedMs, resetting = null) {
     const name = appTitle();
     const SLOW =
         'It may only be slow: a first start, a large update or a slow device can take longer than this. ';
@@ -1092,7 +1102,7 @@ function renderWaitingUI(target, worker, status, waitedMs, resetting = null) {
                 label: 'Keep waiting',
                 busy: 'Waiting…',
                 style: 'primary',
-                act: () => enterFromButton(target, worker, status, waitedMs),
+                act: () => enterWithNewest(target, status, waitedMs),
             },
             {
                 id: 'impresspress-restart',
@@ -1308,7 +1318,7 @@ async function enterApp(target, worker, status, waitedMs) {
     // the static host. Not being taken is, like a probe with no answer, a
     // reason to ask the person and never a reason to go on blind.
     if (!(await takeControl(worker))) {
-        renderWaitingUI(target, worker, status, waitedMs + CONTROL_WAIT_MS);
+        renderWaitingUI(target, status, waitedMs + CONTROL_WAIT_MS);
         return;
     }
     const { probe, timedOut } = await askApp(target);
@@ -1330,7 +1340,7 @@ async function enterApp(target, worker, status, waitedMs) {
             await enterApp(target, worker, status, waited);
             return;
         }
-        renderWaitingUI(target, worker, status, waited);
+        renderWaitingUI(target, status, waited);
         return;
     }
     // From here on the app has answered `probe` (`askApp` returns no other
@@ -1356,17 +1366,11 @@ async function enterApp(target, worker, status, waitedMs) {
                 await withEraseLock(() => {});
             } catch (e) {
                 if (!(e instanceof ResetElsewhere)) throw e;
-                renderWaitingUI(target, worker, status, waitedMs + ERASE_WAIT_MS, e.message);
+                renderWaitingUI(target, status, waitedMs + ERASE_WAIT_MS, e.message);
                 return;
             }
         }
-        const registration = await navigator.serviceWorker.getRegistration();
-        await whenActivated(
-            registration,
-            status,
-            (next) => enterApp(target, next, status, waitedMs),
-            (error) => startFailed(null, error, status),
-        );
+        await enterWithNewest(target, status, waitedMs);
         return;
     }
     const stopped = await stoppedCauseOf(probe);

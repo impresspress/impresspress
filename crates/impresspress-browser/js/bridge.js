@@ -681,7 +681,8 @@ function reading(folder, key, work) {
 
 /** Write a file and its metadata. */
 function writing(folder, key, work) {
-    return inTurn(WHOLE_STORAGE, true, () => inTurn(`${folder}/${key}`, false, () => startNewBlock().then(work)));
+    const write = key.endsWith(SWAP_SUFFIX) ? () => holdingSwapNames('shared', work) : work;
+    return inTurn(WHOLE_STORAGE, true, () => inTurn(`${folder}/${key}`, false, () => startNewBlock().then(write)));
 }
 
 /** Remove a file or a folder. */
@@ -923,6 +924,20 @@ async function sizeOf(entry) {
 const SWAP_SUFFIX = '.crswap';
 
 /**
+ * The Web Lock between the write of an object that is called like a swap file,
+ * which has no sidecar until its end, and the look `removeLeftSwapFiles` takes
+ * at such a name. Turns are this worker's alone, and two workers can run at once
+ * while a new version of the app takes over. No other write asks for it. Without
+ * Web Locks it is as in `oneStartAtATime`.
+ *
+ * @param {'shared' | 'exclusive'} mode - shared for the writes
+ */
+function holdingSwapNames(mode, work) {
+    const locks = globalThis.navigator?.locks;
+    return locks ? locks.request('__impresspress_swap_names', { mode }, () => work()) : work();
+}
+
+/**
  * Whether Chromium has this file for a write that is under way. It keeps what
  * is written to `x` in `x.crswap` until the write is committed, or in
  * `x.1.crswap` when that name is taken.
@@ -949,9 +964,6 @@ async function isSwapFile(path, entry) {
     return false;
 }
 
-/** How many files and folders one `removeLeftSwapFiles` looks at. */
-const ENTRIES_A_PASS = 20_000;
-
 /**
  * Remove the swap files (`isSwapFile`) an earlier browser session left behind:
  * those of the database, and those in `storage/`. Files outside of the two are
@@ -972,16 +984,14 @@ export async function removeLeftSwapFiles() {
     }
     for (const name of ofDatabase) await removeUnused(root, name);
 
-    let left = ENTRIES_A_PASS;
-    const folders = storage ? [{ handle: storage, path: '' }] : [];
-    while (folders.length > 0 && left > 0) {
-        const { handle, path } = folders.pop();
+    const folders = storage ? [storage] : [];
+    while (folders.length > 0) {
+        const folder = folders.pop();
         const names = [];
         await inTurn(WHOLE_STORAGE, true, async () => {
             try {
-                for await (const [name, entry] of handle.entries()) {
-                    left -= 1;
-                    if (entry.kind === 'directory') folders.push({ handle: entry, path: `${path}${name}/` });
+                for await (const [name, entry] of folder.entries()) {
+                    if (entry.kind === 'directory') folders.push(entry);
                     else if (name.endsWith(SWAP_SUFFIX)) names.push(name);
                 }
             } catch (e) {
@@ -990,10 +1000,10 @@ export async function removeLeftSwapFiles() {
             }
         });
         for (const name of names) {
-            // In the turn of the file of that name: an object may be called like
-            // a swap file, and has its sidecar at the end of its write.
-            await inTurn(WHOLE_STORAGE, true, () => inTurn(`${path}${name}`, false, async () => {
-                if (!(await hasSidecar(handle, name))) await removeUnused(handle, name);
+            // An object may be called like a swap file, and has its sidecar at
+            // the end of its write.
+            await inTurn(WHOLE_STORAGE, true, () => holdingSwapNames('exclusive', async () => {
+                if (!(await hasSidecar(folder, name))) await removeUnused(folder, name);
             }));
         }
     }

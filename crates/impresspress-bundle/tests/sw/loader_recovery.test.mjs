@@ -2100,6 +2100,47 @@ test('a new version in place, and still the answer of the one before it: asked a
   assertChoices(shell);
 });
 
+test('"Keep waiting" goes on with the worker another tab has brought in meanwhile', async () => {
+  const shell = loadShell({ registeredUrl: `${ORIGIN}/sw.js`, timesOut: 2, now: NOW });
+  await shell.booted;
+  await shell.replaceElsewhere();
+  const brought = shell.controller();
+  await shell.stuck('impresspress-wait').click();
+  assert.equal(shell.controller(), brought);
+  assertEntered(shell);
+  assert.equal(shell.registeredUrls.length, 1, 'nothing is replaced');
+});
+
+test('"Continue without erasing" does so too', async () => {
+  const shell = loadShell({
+    stop: left('request', NOW, DEATH),
+    session: { [RECOVERY_DONE]: 'restarted' },
+    registeredUrl: `${ORIGIN}/sw.js`,
+    eraseFails: ['app.sqlite'],
+    now: NOW
+  });
+  await shell.booted;
+  await shell.stuck('impresspress-reset').click();
+  await shell.replaceElsewhere();
+  await shell.stuck('impresspress-continue').click();
+  assertEntered(shell);
+});
+
+test('a page told the app is being reset, in a browser that gives it no lock, ends on the buttons', async () => {
+  const shell = loadShell({
+    registeredUrl: `${ORIGIN}/sw.js`,
+    eraseLockTaken: 'refused',
+    now: NOW,
+    probe: () => new Response(JSON.stringify({ code: 'app_resetting' }), { status: 503 })
+  });
+  await shell.booted;
+  assert.equal(
+    shell.stuck('impresspress-stopped-cause').textContent,
+    'The app could not be loaded: no locks here'
+  );
+  assertChoices(shell);
+});
+
 // ---------------------------------------------------------------------------
 // What a reset holds, and in what order
 // ---------------------------------------------------------------------------

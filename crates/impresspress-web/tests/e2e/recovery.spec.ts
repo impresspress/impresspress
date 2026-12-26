@@ -624,7 +624,8 @@ const PKG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../pk
 /**
  * Bring a tab to the waiting screen with the app's data in place and its
  * worker ALIVE but unfinished — held at the fetch of its wasm module — and
- * run `body` there.
+ * run `body` there. With `secondTab`, the context has another tab, opened at the
+ * same moment and at the same screen.
  */
 async function withSlowStart(
   browser: Browser,
@@ -634,6 +635,7 @@ async function withSlowStart(
     server: GatedServer;
     statusLines: string[];
   }) => Promise<void>,
+  secondTab = false,
 ) {
   const server = await serveGated(PKG, OWN_PORT);
   const context = await browser.newContext({ baseURL: `http://127.0.0.1:${OWN_PORT}` });
@@ -657,9 +659,13 @@ async function withSlowStart(
     await page.clock.install();
     const statusLines = await recordShellStatus(page);
     server.hold('.wasm');
-    await page.goto('/', { waitUntil: 'commit' });
+    if (secondTab) await context.newPage();
+    // Every tab has the shell of the host before one registers a worker.
+    const releases = await Promise.all(context.pages().map(holdLoader));
+    for (const tab of context.pages()) await tab.goto('/', { waitUntil: 'commit' });
+    for (const release of releases) release();
     await expect.poll(() => server.held(), { timeout: 60_000 }).toBeGreaterThan(0);
-    await expect(page.locator('#status')).toHaveText(/^Loading /);
+    for (const tab of context.pages()) await expect(tab.locator('#status')).toHaveText(/^Loading /);
 
     // One minute: the shell says it is still waiting, and does nothing else.
     await page.clock.fastForward(60_000);
@@ -680,6 +686,25 @@ async function withSlowStart(
     await server.close();
   }
 }
+
+// A page that waits while another tab resets the app: the worker it was waiting
+// for is gone by then, and "Keep waiting" leads into the app all the same.
+test('"Keep waiting" leads into the app after another tab has reset it', async ({ browser }) => {
+  test.setTimeout(180_000);
+  await withSlowStart(browser, async ({ page, context, server }) => {
+    const other = context.pages()[1];
+    const reset = other.getByRole('button', { name: 'Reset local data and reload' });
+    await expect(reset).toBeVisible();
+    await reset.click();
+    server.release();
+    await expect(other.locator('input#email')).toBeVisible({ timeout: 60_000 });
+    expect(await stored(other)).not.toContain(WITNESS);
+
+    await page.getByRole('button', { name: 'Keep waiting' }).click();
+    // Within the ten seconds a page waits for a worker that does not take it.
+    await expect(page.locator('input#email')).toBeVisible({ timeout: 8_000 });
+  }, true);
+});
 
 test('a start that does not answer in time is waited for, and keeps the local data', async ({
   browser,

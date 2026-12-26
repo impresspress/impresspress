@@ -219,7 +219,8 @@ function element() {
 ///                 the browser discards (its state is `redundant`), and
 ///                 `'after one'` a host whose first answer is such a one
 /// - `eraseLockTaken` — whether another tab holds the erase lock, for longer
-///                 than this one waits for it; `giveEraseLock` lets it go
+///                 than this one waits for it; `giveEraseLock` lets it go.
+///                 `'refused'` is a browser that gives none
 /// - `eraseFails` — OPFS entries that cannot be removed
 /// - `opfsFiles` — the OPFS entries there are
 /// - `onProbe`   — called when the probe is made, with `post` (sw.js posting a
@@ -439,6 +440,8 @@ export function loadShell({
   };
   let controller = null;
   let registration = null;
+  // What this load registered, where the origin had nothing.
+  let made;
   let updates = 0;
   // A version of the registration other than the stub `worker`: it keeps
   // its own state, tells its listeners when that changes, and takes the page
@@ -559,13 +562,14 @@ export function loadShell({
           [...workerListeners].forEach((l) => l({}));
         }, 20);
       }
-      return { active: worker, update: async () => {} };
+      made = { active: worker, update: async () => {} };
+      return made;
     },
     // The registration the origin already has, if any: `registeredUrl` is
     // its worker's script URL. Its active worker is the one that controls
     // the page, unless `update` is `'active'`.
     getRegistration: async () => {
-      if (registeredUrl === undefined) return undefined;
+      if (registeredUrl === undefined) return made;
       if (registration) return registration;
       const urls = typeof registeredUrl === 'string' ? { active: registeredUrl } : registeredUrl;
       registration = Object.fromEntries(
@@ -667,6 +671,9 @@ export function loadShell({
         const act = rest.pop();
         const [{ signal } = {}] = rest;
         asking.push({ name, holding: [...held] });
+        if (name === ERASE_LOCK && takenElsewhere === 'refused') {
+          throw new DOMException('no locks here', 'SecurityError');
+        }
         if (name === ERASE_LOCK && takenElsewhere) {
           if (signal?.aborted) throw new DOMException('The request was aborted.', 'AbortError');
           await new Promise((given, refused) => {
@@ -829,6 +836,13 @@ export function loadShell({
     registeredHolding,
     heldNow: () => [...held],
     asking,
+    /// Another tab bringing in a new worker, which takes this page as well. The
+    /// one there was takes no page again.
+    replaceElsewhere: async () => {
+      claims = false;
+      controller = version('activated');
+      (await serviceWorker.getRegistration()).active = controller;
+    },
     /// The other tab letting go of the erase lock (`eraseLockTaken`).
     giveEraseLock: () => {
       takenElsewhere = false;
