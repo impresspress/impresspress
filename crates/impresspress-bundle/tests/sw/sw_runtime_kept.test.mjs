@@ -145,7 +145,7 @@ test('…and where neither has it, the worker dies at stage load and sends the p
 // cache lets one request for a URL write its entry and holds a second request
 // for that URL until the first has its response headers — giving up only
 // after 20 seconds — so the restarted worker's start waited 20 s behind the
-// install (`recovery-wipe.spec.ts` measured it). The HTTP cache has nothing to
+// install (`recovery.spec.ts` measured it). The HTTP cache has nothing to
 // give these requests: the worker keeps the binary itself, in RUNTIME_CACHE,
 // and a recovery's replacement is to fetch its own afresh. So neither goes
 // through it.

@@ -2119,7 +2119,7 @@ mod sql_js_transactions {
     /// file holds a row; its next read fails (`NotReadableError`, as a
     /// browser reports a file it cannot read this time). `db_init` is an
     /// `Err` named `DatabaseUnreadable` — the name `sw.js` keys its
-    /// non-erasing `open` stage on — and leaves no database open, so the
+    /// `open` stage on — and leaves no database open, so the
     /// flush a mutation makes writes nothing over the file. The next
     /// `db_init` reads the file and the row is there.
     ///

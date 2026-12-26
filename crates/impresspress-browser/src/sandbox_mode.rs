@@ -41,9 +41,8 @@ const SPELLING: &str = SandboxMode::COMPILED.as_str();
 /// assemble one — it reads the same mode from [`SANDBOX_MODE_SECTION`] — so
 /// this catches one put together some other way (files copied between
 /// deployments, a runtime swapped on the host): the worker stops there with
-/// stage `build` — before anything has opened the database, so no recovery
-/// erases data for it — rather than boot a workspace's `sw.js` over a site
-/// build, or a site's over the workspace.
+/// stage `build` — before anything has opened the database — rather than boot
+/// a workspace's `sw.js` over a site build, or a site's over the workspace.
 ///
 /// The import is static, so a runtime without this export would fail to link
 /// the worker module before any of `sw.js` ran. That is why it lives in this

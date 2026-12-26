@@ -38,13 +38,6 @@ boot_notice = "boot-notice.html"
 # those are static files served by the host, not runtime routes, so they need
 # the same treatment.
 extra_bypass_prefix = ["/__impresspress_dev/compiler/"]
-# This deployment's only persistent state is what a visitor built in their own
-# browser. A wipe-on-recovery default would be a resilience feature for a
-# server deployment; here it would be silent data loss for whoever is mid
-# build when a transient init failure hits, so it stays off — same as every
-# other bundle's default.
-opfs_wipe_on_recovery = false
-
 # The seed being built, overlaid onto the bundle wholesale. `seed/` is a
 # build output: build.sh stages `seeds/<name>/` (default `blank`) into it,
 # because this entry takes no parameters. `apply_overlays` copies a directory

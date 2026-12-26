@@ -73,7 +73,7 @@ pub const EXPORT_SHELL_ROOT: &str = "/__impresspress_dev/export-shell/";
 /// compares them again after loading the module and before `initialize()`,
 /// for a bundle that did not come out of [`run`] whole — files hand-copied
 /// between deployments, or a runtime swapped on the host afterwards: a
-/// mismatch stops it there with stage `build`, which erases nothing.
+/// mismatch stops it there with stage `build`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SandboxShell {
@@ -202,20 +202,6 @@ pub struct AppConfig {
     /// any other path the shell would stand at) needs [`Self::shell_path`]
     /// elsewhere: [`run`] refuses a shell path a bypass rule matches.
     pub extra_bypass_exact: Vec<String>,
-    /// Whether loader.js's recovery path should wipe OPFS when the Service
-    /// Worker self-destructs. **Default: false** — for production apps that
-    /// store user data in OPFS (chat history, generated assets, settings),
-    /// wiping on a self-destruct loop is silent data loss. The demo opts in
-    /// via `impresspress build --target web --opfs-wipe-on-recovery` so the
-    /// stale-schema migration scenario self-resolves without manual user
-    /// action; other apps surface the error to the user instead and let
-    /// them choose whether to clear data. Even when true, only a failure
-    /// of the runtime's `initialize()` on the data it read is recovered from
-    /// by wiping: a module that could not be loaded, a database that could
-    /// not be read at all, a request the runtime died on and a boot that
-    /// merely runs out of time all keep the data (`erasesFor` in
-    /// `loader.js.tmpl`).
-    pub opfs_wipe_on_recovery: bool,
     /// Which half of the browser sandbox this bundle's service worker boots
     /// — [`SandboxShell`]. **Default: [`SandboxShell::None`].** Driven by
     /// `[sandbox] mode` in `impresspress.toml`.
@@ -666,14 +652,6 @@ fn build_template_vars(
     vars.insert(
         "BOOT_NOTICE".to_string(),
         app.boot_notice_html.clone().unwrap_or_default(),
-    );
-    vars.insert(
-        "OPFS_WIPE_ON_RECOVERY".to_string(),
-        if app.opfs_wipe_on_recovery {
-            "true".to_string()
-        } else {
-            "false".to_string()
-        },
     );
     // Rendered between the quotes of `const SANDBOX = '__SANDBOX__';` — one
     // of three fixed words, none of which needs escaping.

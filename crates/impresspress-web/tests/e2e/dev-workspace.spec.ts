@@ -615,7 +615,7 @@ test('an agent builds the shop on /b/dev and a shopper sees it at /', async ({
       // worker the first tab's recovery brought in. It must not — it boots
       // onto that worker. (The tabs are held before their loaders run, the second until the first
       // is done, as a throttled background tab would be;
-      // `recovery-wipe.spec.ts` does the same where erasing is allowed.)
+      // `recovery.spec.ts` does the same on the ordinary bundle.)
       const other = await exportedContext.newPage();
       await other.goto('/b/auth/login', { waitUntil: 'commit' });
       await runtimeServing(other);
