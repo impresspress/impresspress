@@ -932,7 +932,7 @@ const SWAP_SUFFIX = '.crswap';
  * folder was read is gone. Any other belongs to no write of this worker:
  * Chromium leaves it when the browser ends in the middle of a write, and nobody
  * uses it any more. So it is listed, and whoever cleans the folder up can remove
- * it.
+ * it, as `removeLeftSwapFiles` does.
  *
  * @param {string} path
  * @param {FileSystemFileHandle} entry
@@ -947,6 +947,76 @@ async function isSwapFile(path, entry) {
         if (inUse) return true;
     }
     return false;
+}
+
+/** How many files and folders one `removeLeftSwapFiles` looks at. */
+const ENTRIES_A_PASS = 20_000;
+
+/**
+ * Remove the swap files (`isSwapFile`) an earlier browser session left behind:
+ * those of the database, and those in `storage/`. Files outside of the two are
+ * not ours to judge. They only take up space, but Chromium refuses to write a
+ * file that has a hundred of them.
+ *
+ * One that is in use stays, whichever worker uses it: Chromium refuses to
+ * remove it. A folder is read in one turn, so nothing waits for the whole pass.
+ */
+export async function removeLeftSwapFiles() {
+    const root = await navigator.storage.getDirectory();
+    const ofDatabase = [];
+    let storage = null;
+    for await (const [name, entry] of root.entries()) {
+        if (name === STORAGE_DIR) storage = entry;
+        const written = name.endsWith(SWAP_SUFFIX) && name.slice(0, -SWAP_SUFFIX.length).replace(/\.\d+$/, '');
+        if (written === DB_FILENAME) ofDatabase.push(name);
+    }
+    for (const name of ofDatabase) await removeUnused(root, name);
+
+    let left = ENTRIES_A_PASS;
+    const folders = storage ? [{ handle: storage, path: '' }] : [];
+    while (folders.length > 0 && left > 0) {
+        const { handle, path } = folders.pop();
+        const names = [];
+        await inTurn(WHOLE_STORAGE, true, async () => {
+            try {
+                for await (const [name, entry] of handle.entries()) {
+                    left -= 1;
+                    if (entry.kind === 'directory') folders.push({ handle: entry, path: `${path}${name}/` });
+                    else if (name.endsWith(SWAP_SUFFIX)) names.push(name);
+                }
+            } catch (e) {
+                // The folder was removed since its parent was read.
+                if (e?.name !== 'NotFoundError') throw e;
+            }
+        });
+        for (const name of names) {
+            // In the turn of the file of that name: an object may be called like
+            // a swap file, and has its sidecar at the end of its write.
+            await inTurn(WHOLE_STORAGE, true, () => inTurn(`${path}${name}`, false, async () => {
+                if (!(await hasSidecar(handle, name))) await removeUnused(handle, name);
+            }));
+        }
+    }
+}
+
+async function hasSidecar(parent, name) {
+    try {
+        await parent.getFileHandle(metaName(name));
+        return true;
+    } catch (e) {
+        if (e?.name === 'NotFoundError') return false;
+        throw e;
+    }
+}
+
+/** Remove a file, unless it is being used or already gone. */
+async function removeUnused(parent, name) {
+    await startNewBlock();
+    try {
+        await parent.removeEntry(name);
+    } catch (e) {
+        if (e?.name !== 'NoModificationAllowedError' && e?.name !== 'NotFoundError') throw e;
+    }
 }
 
 /**

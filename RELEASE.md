@@ -88,6 +88,20 @@ For an app with its own binary, `impresspress serve` becomes that binary once
 it is built (not on Windows): a SIGTERM stops the server, and its exit code is
 the one you get.
 
+### Browser: what a broken-off write left is tidied up
+
+**What changes.** While a Chromium browser writes a file, it keeps the new
+content in a second file beside it, whose name ends in `.crswap`. That file stays
+when the browser ends during the write. After each start of the app's worker,
+such files beside the app's database and among its stored files are now removed.
+One that is in use stays, and so does everything else.
+
+An upload that was stored, but could not be entered in the app's list of files,
+no longer holds its name for an hour in the browser: it can be uploaded again at
+once.
+
+**Who has to act.** Nobody.
+
 ### Tickets: the report form's page may load its challenge
 
 **What changes.** The page with the public report form (`/b/tickets/submit`)

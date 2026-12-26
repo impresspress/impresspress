@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import {
     _turns,
     readerCancel,
+    removeLeftSwapFiles,
     storageCreateFolder,
     storageDelete,
     storageDeleteFolder,
@@ -25,7 +26,7 @@ import {
     storagePutStreamFinish,
     storagePutStreamStart,
 } from '../bridge.js';
-import { endBrowser, failCloseOn, hold, installMemoryOpfs, settled } from './memory_opfs.mjs';
+import { endBrowser, failCloseOn, hold, installMemoryOpfs, logged, settled } from './memory_opfs.mjs';
 
 beforeEach(installMemoryOpfs);
 
@@ -388,6 +389,85 @@ test('what is left of a write is listed beside the next write of the file, too',
     goOn();
     assert.deepEqual(await asked, { a: 3, 'a.crswap': 0 });
     await written;
+});
+
+/** Every file there is, by its path. */
+const allFiles = async () => {
+    const files = [];
+    const walk = async (dir, path) => {
+        for await (const [name, entry] of dir.entries()) {
+            if (entry.kind === 'directory') await walk(entry, `${path}${name}/`);
+            else files.push(path + name);
+        }
+    };
+    await walk(await navigator.storage.getDirectory(), '');
+    return files.sort();
+};
+/** Begin to write `name` beside the database, and end the browser. */
+const breakOff = async (name) => {
+    const root = await navigator.storage.getDirectory();
+    await (await root.getFileHandle(name, { create: true })).createWritable();
+    endBrowser();
+};
+
+test('what is left when the browser ends during a write is removed at the next start', async () => {
+    const first = await restart();
+    await first.storagePut('site', 'blog/a', bytes('a'), 'text/plain');
+    await first.storagePutStreamStart('site', 'blog/a');
+    await first.storagePutStreamStart('site', 'blog/a');
+    await first.storagePut('site', 'blog/b', bytes('b'), 'text/plain');
+    hold('commit', 'b.__meta__');
+    first.storagePut('site', 'blog/b', bytes('new'), 'text/plain');
+    await settled();
+    await breakOff('impresspress.db');
+    await breakOff('impresspress.db');
+    await breakOff('somebody-elses');
+
+    const next = await restart();
+    let at = logged();
+    await next.removeLeftSwapFiles();
+    assert.ok(logged() - at > 32 * 1024, 'the storage is prepared before the first removal');
+    at = logged();
+    await next.removeLeftSwapFiles();
+    assert.equal(logged(), at, 'nothing is written where nothing is left');
+    assert.deepEqual(await allFiles(), [
+        'impresspress.db',
+        'somebody-elses',
+        'somebody-elses.crswap',
+        'storage/site/blog/a',
+        'storage/site/blog/a.__meta__',
+        'storage/site/blog/b',
+        'storage/site/blog/b.__meta__',
+    ]);
+});
+
+test('an object called like a swap file is kept, also while it is written', async () => {
+    await put('site', 'a.crswap', 'an object');
+    const goOn = hold('open', 'b.crswap.__meta__');
+    const written = put('site', 'b.crswap', 'another');
+    const arriving = await storagePutStreamStart('site', 'c.crswap');
+    await settled();
+    const removed = removeLeftSwapFiles();
+    await settled();
+    goOn();
+    await Promise.all([written, removed]);
+    await storagePutStreamChunk(arriving, bytes('a third'));
+    await storagePutStreamFinish(arriving, 'text/plain');
+    assert.deepEqual(await listed('site'), { 'a.crswap': 9, 'b.crswap': 7, 'c.crswap': 7 });
+});
+
+test('a write that is under way keeps its swap file, and ends well', async () => {
+    const upload = await storagePutStreamStart('site', 'a');
+    await storagePutStreamChunk(upload, bytes('whole'));
+    await removeLeftSwapFiles();
+    assert.ok((await allFiles()).includes('storage/site/a.crswap'));
+    await storagePutStreamFinish(upload, 'text/plain');
+    assert.equal(await read('site', 'a'), 'whole');
+});
+
+test('a start without any files removes nothing and makes no folder', async () => {
+    await removeLeftSwapFiles();
+    assert.deepEqual(await Array.fromAsync((await navigator.storage.getDirectory()).entries()), []);
 });
 
 test('nothing is kept of the turns that are over', async () => {

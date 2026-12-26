@@ -5,8 +5,8 @@
 //
 // It is as strict as Chromium: no read of a file whose write is just being
 // committed, or that was written or removed since it was opened, no removal of a
-// file or a folder that is being written to, no write into a folder that is
-// gone. While `x` is written, `x.crswap` stands beside it, or `x.1.crswap` when
+// file or a folder that is being written to, or of its swap file, no write into
+// a folder that is gone. While `x` is written, `x.crswap` stands beside it, or `x.1.crswap` when
 // that name is taken, and it stays when the browser ends in the middle of the
 // write. And it fails where OPFS fails: `close()` is what commits a write, so it
 // is where a quota error surfaces.
@@ -172,7 +172,8 @@ function makeDir(dirName) {
     };
 }
 
-function makeFile(name, beside) {
+/** @param {() => boolean} [ofWrite] - for a swap file: whether its write goes on */
+function makeFile(name, beside, ofWrite = () => false) {
     let bytes = new Uint8Array(0);
     let writers = 0;
     let committing = false;
@@ -202,11 +203,11 @@ function makeFile(name, beside) {
             writers += 1;
             let swap = `${name}.crswap`;
             for (let n = 1; beside.has(swap); n++) swap = `${name}.${n}.crswap`;
-            const swapFile = makeFile(swap, beside);
-            beside.set(swap, swapFile);
-            note(beside, swap, swapFile, making(swap));
             const parts = [];
             let closed = false;
+            const swapFile = makeFile(swap, beside, () => !closed);
+            beside.set(swap, swapFile);
+            note(beside, swap, swapFile, making(swap));
             const letGo = () => {
                 closed = true;
                 writers -= 1;
@@ -250,7 +251,7 @@ function makeFile(name, beside) {
     };
     const entry = {
         handle,
-        written: () => writers > 0,
+        written: () => writers > 0 || ofWrite(),
         remove: () => { gone = true; },
         version: () => version,
         restore: (named) => !gone && named === version,
