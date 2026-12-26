@@ -62,13 +62,20 @@ fn text_value(key: &str, value: OsString) -> Result<String> {
 /// Only `dir` itself is looked in: the `.env` of a folder above it, such as a
 /// repository's root, is not found (`dotenvy::dotenv` would walk up from the
 /// process's current directory).
-pub fn load_dotenv(dir: &Path) -> Result<()> {
+///
+/// The answer is the path of the env file, also when there is none at the
+/// default one.
+pub fn load_dotenv(dir: &Path) -> Result<PathBuf> {
     // Empty is unset, as in `env_value`; but a path need not be UTF-8 text.
-    match std::env::var_os(ENV_FILE_VAR).filter(|path| !path.is_empty()) {
-        Some(path) => load_env_file(&PathBuf::from(path), Presence::Required)
-            .with_context(|| format!("{ENV_FILE_VAR} names an env file that cannot be loaded")),
-        None => load_env_file(&dir.join(".env"), Presence::Optional),
-    }
+    let named = std::env::var_os(ENV_FILE_VAR).filter(|path| !path.is_empty());
+    let Some(path) = named.map(PathBuf::from) else {
+        let path = dir.join(".env");
+        load_env_file(&path, Presence::Optional)?;
+        return Ok(path);
+    };
+    load_env_file(&path, Presence::Required)
+        .with_context(|| format!("{ENV_FILE_VAR} names an env file that cannot be loaded"))?;
+    Ok(path)
 }
 
 /// Whether a missing env file is an error.

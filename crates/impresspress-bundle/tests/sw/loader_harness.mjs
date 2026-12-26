@@ -615,6 +615,12 @@ export function loadShell({
           entries: async function* () {
             for (const name of [...opfs]) yield [name, {}];
           },
+          getFileHandle: async (name) => {
+            events.push(`create ${name}`);
+            if (eraseFails.includes(name)) throw new DOMException('no room', 'QuotaExceededError');
+            opfs.add(name);
+            return {};
+          },
           removeEntry: async (name) => {
             events.push(`erase ${name}`);
             erasedHolding.push([...held]);
