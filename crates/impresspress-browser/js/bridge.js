@@ -696,9 +696,7 @@ function reading(folder, key, work) {
 
 /** Write a file and its metadata. */
 function writing(folder, key, work) {
-    const write = key.endsWith(SWAP_SUFFIX)
-        ? () => withSwapName(`${folder}/${key}`, { mode: 'shared' }, work)
-        : work;
+    const write = key.endsWith(SWAP_SUFFIX) ? () => holdingSwapNames('shared', work) : work;
     return inTurn(WHOLE_STORAGE, true, () => inTurn(`${folder}/${key}`, false, () => startNewBlock().then(write)));
 }
 
@@ -941,32 +939,17 @@ async function sizeOf(entry) {
 const SWAP_SUFFIX = '.crswap';
 
 /**
- * Run `work` with the Web Lock of an object that is called like a swap file.
- * Whoever writes one shares it until the sidecar is there, an upload from its
- * start to its end (`holdSwapName`). `removeLeftSwapFiles` asks to have it alone,
- * and leaves a file whose lock it does not get at once. So nobody waits for an
- * upload that stops arriving. Turns would not do: they are this worker's alone,
- * and two workers can run at once while a new version of the app takes over.
+ * The Web Lock between the write of an object that is called like a swap file,
+ * which has no sidecar until its end, and the look `removeLeftSwapFiles` takes
+ * at such a name. Turns are this worker's alone, and two workers can run at once
+ * while a new version of the app takes over. No other write asks for it. Without
+ * Web Locks it is as in `oneStartAtATime`.
  *
- * No other write asks for one. Without Web Locks it is as in `oneStartAtATime`.
- *
- * @param {string} path - the folder and the key
- * @param {LockOptions} options
- * @param {(free: boolean) => Promise<T>} work
- * @returns {Promise<T>}
- * @template T
+ * @param {'shared' | 'exclusive'} mode - shared for the writes
  */
-function withSwapName(path, options, work) {
+function holdingSwapNames(mode, work) {
     const locks = globalThis.navigator?.locks;
-    if (!locks) return work(true);
-    return locks.request(`__impresspress_swap_name:${path}`, options, (lock) => work(lock !== null));
-}
-
-/** Hold it for a write that goes on; answers what lets it go. */
-function holdSwapName(path) {
-    return new Promise((held, refused) => {
-        withSwapName(path, { mode: 'shared' }, () => new Promise((letGo) => { held(letGo); })).catch(refused);
-    });
+    return locks ? locks.request('__impresspress_swap_names', { mode }, () => work()) : work();
 }
 
 /**
@@ -1016,14 +999,14 @@ export async function removeLeftSwapFiles() {
     }
     for (const name of ofDatabase) await removeUnused(root, name);
 
-    const folders = storage ? [{ handle: storage, path: '' }] : [];
+    const folders = storage ? [storage] : [];
     while (folders.length > 0) {
-        const { handle, path } = folders.pop();
+        const folder = folders.pop();
         const names = [];
         await inTurn(WHOLE_STORAGE, true, async () => {
             try {
-                for await (const [name, entry] of handle.entries()) {
-                    if (entry.kind === 'directory') folders.push({ handle: entry, path: `${path}${name}/` });
+                for await (const [name, entry] of folder.entries()) {
+                    if (entry.kind === 'directory') folders.push(entry);
                     else if (name.endsWith(SWAP_SUFFIX)) names.push(name);
                 }
             } catch (e) {
@@ -1034,8 +1017,8 @@ export async function removeLeftSwapFiles() {
         for (const name of names) {
             // An object may be called like a swap file, and has its sidecar at
             // the end of its write.
-            await inTurn(WHOLE_STORAGE, true, () => withSwapName(`${path}${name}`, { ifAvailable: true }, async (free) => {
-                if (free && !(await hasSidecar(handle, name))) await removeUnused(handle, name);
+            await inTurn(WHOLE_STORAGE, true, () => holdingSwapNames('exclusive', async () => {
+                if (!(await hasSidecar(folder, name))) await removeUnused(folder, name);
             }));
         }
     }
@@ -2096,11 +2079,9 @@ async function startUpload(folder, key) {
         created = true;
     }
     const writable = await fileHandle.createWritable();
-    // WebKit removes a file that is being written.
-    const letGo = key.endsWith(SWAP_SUFFIX) ? await holdSwapName(`${folder}/${key}`) : () => {};
 
     const id = `write-${_nextFileWriterId++}`;
-    _fileWriters.set(id, { folder, key, writable, parent, leaf, size: 0, created, letGo });
+    _fileWriters.set(id, { folder, key, writable, parent, leaf, size: 0, created });
     return id;
 }
 
@@ -2243,17 +2224,13 @@ async function discardWriter(id) {
  * stored an object under the key since this one created it. Then this one is an
  * overwrite like any other, and cleans nothing up.
  *
- * @param {{folder: string, key: string, created: boolean, letGo: () => void}} entry
+ * @param {{folder: string, key: string, created: boolean}} entry
  * @param {() => Promise<void>} work
  */
 function ending(entry, work) {
     return writing(entry.folder, entry.key, async () => {
-        try {
-            if (entry.created && (await isStored(entry))) entry.created = false;
-            await work();
-        } finally {
-            entry.letGo();
-        }
+        if (entry.created && (await isStored(entry))) entry.created = false;
+        await work();
     });
 }
 
