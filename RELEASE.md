@@ -19,6 +19,52 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Cloudflare: the secrets for the first administrator work on every site
+
+**What changes.** A Worker now uses these three of its secrets by itself while
+the site has no administrator. Until now it did so only if the site's own code
+handed them on.
+
+- `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL` and
+  `..._BOOTSTRAP_ADMIN_PASSWORD`: the next deploy creates the administrator with
+  that address and password. An address in the settings, and a password that an
+  earlier version stored, go before these secrets.
+- `..._BOOTSTRAP_ADMIN_TOKEN`: whoever enters it at `/b/auth/bootstrap` within
+  24 hours becomes the administrator.
+
+A site that has an administrator does not change. The address can still be
+changed in the settings.
+
+**Who has to act.** Whoever has one of the three set on a Worker whose site has
+no administrator:
+- Do you want the administrator that they give? Then deploy.
+- If not, delete them before you deploy this version, with
+  `wrangler secret delete <name> --name <your Worker's name>` and the environment
+  variable `CLOUDFLARE_ACCOUNT_ID` set to the project's account.
+- Is only the address set, or does it belong to an account? Then there is still
+  nobody. The deploy goes on and says at its end why, and what to set.
+
+**What you may do.** Delete the password or the token once the administrator can
+sign in. While one is set, each new instance of the Worker asks the database
+whether there is an administrator. A site whose own code hands these secrets on
+can take that code out.
+
+### A site starts without its first administrator
+
+**What changes.** With only the address set
+(`WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL`), or with a
+`..._BOOTSTRAP_ADMIN_TOKEN` that is too short, a site without any account did
+not start, and a Cloudflare deploy stopped. Now it starts, without an
+administrator, and logs an error that says what to set. After that, the next
+start or deploy sets the administrator up. This holds for a native server, on
+Cloudflare and in the browser.
+
+`impresspress deploy --target cloudflare` says at its end when the site has no
+administrator, with the commands to run.
+
+**Who has to act.** Whoever relied on the failed start to notice this: look for
+"the site has no administrator" in the log.
+
 ### A start never erases what the app stored in a browser
 
 **What changes.** A start of the app never erases what is stored; only the
