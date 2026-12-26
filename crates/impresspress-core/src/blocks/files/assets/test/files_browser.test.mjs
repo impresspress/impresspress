@@ -1,4 +1,4 @@
-// The share links, downloads and deletes of `files-browser.js`, run in a `node:vm` context with a
+// The share links, downloads, deletes and uploads of `files-browser.js`, run in a `node:vm` context with a
 // stub of the elements it reads. The stub holds the ids and attributes the
 // server renders (`pages_user::objects::render_share_modal`), whose markup the
 // Rust tests pin; chrome.js, which opens the dialog, asks a confirm and copies,
@@ -106,6 +106,7 @@ function load({ copies = true, respond } = {}) {
   };
   const dialog = new El({ found: parts, open: false });
   const body = new El();
+  const list = new El({ classList: { add() {}, remove() {} } });
   const doc = new El({
     readyState: 'complete',
     body,
@@ -114,7 +115,7 @@ function load({ copies = true, respond } = {}) {
         'share-link': dialog,
         'files-browser-bootstrap': new El({ textContent: '{"bucket":"photos"}' }),
       })[id] || null,
-    querySelector: () => null,
+    querySelector: (selector) => (selector === '.page--list' ? list : null),
     querySelectorAll: () => [],
     createElement: (tag) => new El({ tag }),
   });
@@ -151,10 +152,12 @@ function load({ copies = true, respond } = {}) {
       }
     },
     fetch: async (to, init) => {
-      requests.push(init ? { to, body: JSON.parse(init.body) } : { to });
+      const sent = init && (init.body instanceof FormData ? init.body : JSON.parse(init.body));
+      requests.push(init ? { to, body: sent } : { to });
       return respond ? respond(requests.length) : created();
     },
     encodeURIComponent,
+    FormData,
   };
   vm.runInNewContext(source, context);
 
@@ -184,6 +187,8 @@ function load({ copies = true, respond } = {}) {
     asked,
     click,
     choose,
+    drop: (...files) =>
+      list.dispatchEvent({ type: 'drop', preventDefault() {}, dataTransfer: { files } }),
     create: () => form.dispatchEvent({ type: 'submit', preventDefault() {} }),
   };
 }
@@ -338,4 +343,21 @@ test('deleting a file says its share links stop working', async () => {
   assert.deepEqual(page.asked, [
     "Delete a.txt? Share links to it stop working. This can't be undone.",
   ]);
+});
+
+test('an upload that fails is named, and a full storage is said', async () => {
+  const files = [new File(['a'], 'a.txt'), new File(['b'], 'b.txt')];
+  for (const [status, end] of [
+    [507, '. The storage is full.'],
+    [500, ''],
+  ]) {
+    const page = load({
+      respond: (n) => (n === 1 ? { ok: true, status: 200 } : { ok: false, status }),
+    });
+    await page.drop(...files);
+    assert.equal(page.requests[1].to, '/b/storage/api/buckets/photos/objects?key=b.txt');
+    assert.deepEqual(page.toasts, [
+      "1 file uploaded, 1 couldn't be uploaded: b.txt" + end,
+    ]);
+  }
 });

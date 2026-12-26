@@ -218,7 +218,7 @@ together.
 **Who has to act.** Whoever stops the server through something that ends it by
 force after a time. That time has to be more than 20 seconds, or than your own
 `IMPRESSPRESS_SHUTDOWN_GRACE_SECS` and 10. Docker's is 10 by default: use
-`docker stop --time 30`, or `stop_grace_period: 30s` in a Compose file. systemd's
+`docker stop -t 30`, or `stop_grace_period: 30s` in a Compose file. systemd's
 is 90, which is enough.
 
 A server that was ended by force keeps every write it had finished: the next
@@ -227,11 +227,14 @@ start reads all three files.
 ### Storage: a folder's address, and a full disk
 
 **What changes.** On a server and in the browser, `/guide` shows
-`guide/index.html`, and is a 404 where the folder has no such page.
+`guide/index.html`. Otherwise it is answered like any address that does not exist:
+with the site's home page, or 404 if there is none.
 
-When storage fails, the answer says "internal storage error", and the log has the
-detail in the line "storage internal error". When the disk is full, or a quota is used up, it
-says "the storage is full".
+A block that calls storage gets a fixed sentence when storage fails: "the storage is
+full" when the disk is full or a quota is used up, with the detail code
+`storage.full`, and "internal storage error" for anything else. The detail is in
+the log. Whoever uploads a file to a full storage reads "The storage is full", with
+the status 507.
 
 On a server, a link in the storage folder that leads to a file is listed with the
 size of that file, and one that leads to a folder is not listed. Deleting a link
@@ -253,7 +256,11 @@ https for its subdomains too.
 
 **What to do.** Send the longer value from the web server in front of
 Impresspress. It has to replace the header, not add a second one: a browser reads
-only the first.
+only the first. A site on Cloudflare Workers has no web server in front: use the
+zone's own HSTS setting there (SSL/TLS, Edge Certificates), with "Apply HSTS
+policy to subdomains" and "Preload". Look at an answer of the site afterwards.
+If the header is in it twice, use a response header transform rule that sets it
+instead.
 
 ### Browser: a site survives a crash of the browser
 
@@ -3973,7 +3980,7 @@ listener; each is unset by default, which keeps the listener's own default.
   vector store. A write that takes longer is rolled back, and those that wait
   behind it are dropped. Whatever stops the server by force after a time of its own has
   to allow more than the sum, 20 seconds by default. Docker allows 10
-  (`docker stop --time`, `stop_grace_period` in a Compose file), systemd 90.
+  (`docker stop -t`, `stop_grace_period` in a Compose file), systemd 90.
 
 A value the listener cannot use stops the server at boot, with a message naming
 the setting.

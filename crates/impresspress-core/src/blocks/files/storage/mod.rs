@@ -121,6 +121,9 @@ mod test_helpers {
     /// written the bytes.
     pub(super) const PUT_ONCE_STORED: &str = "put, once stored";
 
+    /// An op to [`MemStorage::refuse`]: a `put` there is no room for.
+    pub(super) const PUT_WITHOUT_ROOM: &str = "put, without room";
+
     impl MemStorage {
         /// Make every later call to `op` — `"put"`, `"create_folder"` — fail
         /// with a backend-internal error.
@@ -171,6 +174,9 @@ mod test_helpers {
         ) -> Result<(), StorageError> {
             if let Some(refusal) = self.refusal("put") {
                 return Err(refusal);
+            }
+            if self.refusal(PUT_WITHOUT_ROOM).is_some() {
+                return Err(StorageError::Full("simulated full disk".to_string()));
             }
             self.objects.lock().unwrap().insert(
                 (folder.to_string(), key.to_string()),

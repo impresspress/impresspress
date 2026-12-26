@@ -2,6 +2,7 @@
 //! extraction/validation and access control are shared with the bucket
 //! handlers via [`super::params`] / [`super::validation`] / [`super::access`].
 
+use wafer_block::wire::storage::STORAGE_FULL;
 use wafer_core::clients::storage as store;
 use wafer_run::{context::Context, ErrorCode, InputStream, Message, OutputStream};
 
@@ -24,7 +25,10 @@ use crate::{
             serving::{self, Delivery, Opened, Wanted},
         },
     },
-    http::{err_bad_request, err_conflict, err_not_found, err_unavailable, ok_json},
+    http::{
+        err_bad_request, err_conflict, err_insufficient_storage, err_not_found, err_unavailable,
+        ok_json,
+    },
     multipart::{extract_multipart_file, multipart_header, MultipartHeader},
 };
 
@@ -458,6 +462,9 @@ pub(in crate::blocks::files) async fn handle_upload_object(
                     tracing::warn!("Failed to release upload reservation: {release_err}");
                 }
             }
+            if e.detail_code() == Some(STORAGE_FULL) {
+                return err_insufficient_storage("The storage is full");
+            }
             crud::db_error_internal(e, "Upload failed")
         }
     }
@@ -548,7 +555,7 @@ mod integration_tests {
     use super::{
         super::test_helpers::{
             ctx_with_storage, ctx_with_storage_handle, seed_bucket, seed_object_row, MemStorage,
-            PUT_ONCE_STORED,
+            PUT_ONCE_STORED, PUT_WITHOUT_ROOM,
         },
         *,
     };
@@ -1663,6 +1670,41 @@ mod integration_tests {
             (rows[0].size, rows[0].uploaded_by.as_str(), rows[0].status),
             ("fresh bytes".len() as i64, "alice", ObjectStatus::Complete),
         );
+    }
+
+    /// Whoever uploads to a full storage is told so, and nothing of the
+    /// storage's own text. Any other failure of it stays unexplained.
+    #[tokio::test]
+    async fn an_upload_to_a_full_storage_says_so() {
+        let (ctx, storage) = ctx_with_storage_handle().await;
+        seed_bucket(&ctx, "assets", "alice").await;
+        for (op, status, sentence) in [
+            (PUT_WITHOUT_ROOM, 507, Some("The storage is full")),
+            ("put", 500, None),
+        ] {
+            storage.refuse(op);
+            let out = handle_upload_object(
+                &ctx,
+                &upload_msg("assets", "a.txt", "text/plain"),
+                InputStream::from_bytes(b"bytes".to_vec()),
+            )
+            .await;
+            let answer =
+                wafer_block::http_codec::terminal_to_http_response(out.collect_buffered().await);
+            assert_eq!(answer.status, status, "{op}");
+            let body: serde_json::Value = serde_json::from_slice(&answer.body).expect("JSON");
+            let message = body["message"].as_str().expect("message");
+            match sentence {
+                Some(sentence) => assert_eq!(message, sentence),
+                None => assert!(message.starts_with("Internal server error"), "{message}"),
+            }
+            assert!(!message.contains("simulated"), "{message}");
+            storage.allow(op);
+        }
+        assert!(repo::objects::list_all(&ctx)
+            .await
+            .expect("object rows")
+            .is_empty());
     }
 
     /// A failed upload over the orphan of a first upload does not put the

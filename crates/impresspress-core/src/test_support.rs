@@ -5649,6 +5649,8 @@ pub struct InMemoryStorageService {
     /// One-shot `delete` refusals, keyed and installed the same way by
     /// [`Self::fail_next_delete_of`].
     fail_deletes: Mutex<std::collections::BTreeMap<(String, String), String>>,
+    /// Set by [`Self::fail_next_read`].
+    fail_next_read: Mutex<Option<String>>,
     /// Set by [`Self::fill_after`]: how many more `put`s there is room for,
     /// and what every one after them is refused with.
     full: Mutex<Option<(usize, String)>>,
@@ -5719,6 +5721,12 @@ impl InMemoryStorageService {
             .lock()
             .expect("fail_puts mutex")
             .insert((folder.to_string(), key.to_string()), message.to_string());
+    }
+
+    /// Make the next read, buffered or streaming, fail with `message`, which is
+    /// the store's own text.
+    pub fn fail_next_read(&self, message: &str) {
+        *self.fail_next_read.lock().expect("fail_next_read mutex") = Some(message.to_string());
     }
 
     /// Leave room for `puts` more `put`s, and refuse every one after them with
@@ -5802,6 +5810,14 @@ impl InMemoryStorageService {
         ),
         wafer_core::interfaces::storage::service::StorageError,
     > {
+        let failure = self
+            .fail_next_read
+            .lock()
+            .expect("fail_next_read mutex")
+            .take();
+        if let Some(message) = failure {
+            return Err(wafer_core::interfaces::storage::service::StorageError::Internal(message));
+        }
         let guard = self.objects.lock().expect("objects mutex poisoned");
         let object = guard
             .get(&(folder.to_string(), key.to_string()))
