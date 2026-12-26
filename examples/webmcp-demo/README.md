@@ -47,8 +47,7 @@ has no custom domain, so it opts in. The opt-in admits the canonical host
 only — a version-preview host (`<8-hex>-<worker>.…workers.dev`) stays locked,
 which is what lets `impresspress deploy`'s pre-promotion lockdown check pass.
 
-Then, from this directory, with the wafer-run `[patch]` the workspace uses
-(see the repo-level `.cargo/config.toml` note) and `wrangler` logged in:
+Then, from this directory, with `wrangler` logged in:
 
 ```sh
 export CLOUDFLARE_ACCOUNT_ID=<account id from `wrangler whoami`>
