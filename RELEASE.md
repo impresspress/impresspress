@@ -27,7 +27,8 @@ handed them on.
 
 - `WAFER_RUN_SHARED__AUTH__BOOTSTRAP_ADMIN_EMAIL` and
   `..._BOOTSTRAP_ADMIN_PASSWORD`: the next deploy creates the administrator with
-  that address and password.
+  that address and password. An address in the settings, and a password that an
+  earlier version stored, go before these secrets.
 - `..._BOOTSTRAP_ADMIN_TOKEN`: whoever enters it at `/b/auth/bootstrap` within
   24 hours becomes the administrator.
 
@@ -38,10 +39,10 @@ changed in the settings.
 no administrator:
 - Do you want the administrator that they give? Then deploy.
 - If not, delete them before you deploy this version, with
-  `wrangler secret delete <name> --config target/impresspress-cloudflare/wrangler.toml`
-  in the project's folder.
-- Is only the address set? It gives nobody. The deploy goes on and says at its
-  end what to set.
+  `wrangler secret delete <name> --name <your Worker's name>` and the environment
+  variable `CLOUDFLARE_ACCOUNT_ID` set to the project's account.
+- Is only the address set, or does it belong to an account? Then there is still
+  nobody. The deploy goes on and says at its end why, and what to set.
 
 **What you may do.** Delete the password or the token once the administrator can
 sign in. While one is set, each new instance of the Worker asks the database

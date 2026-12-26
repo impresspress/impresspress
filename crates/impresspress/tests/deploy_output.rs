@@ -30,6 +30,7 @@ use impresspress::cli::helpers::cloudflare::{
     },
 };
 use impresspress_core::{
+    blocks::auth::bootstrap::NoAdministrator,
     builder::{BlockInitOutcome, BootReport, StepOutcome, DEPLOY_RESPONSE_SCHEMA_VERSION},
     flows::SITE_STORAGE_FOLDER,
     PreparedRuntimePlan, PreparedRuntimeStructure, WaferLockIdentity,
@@ -73,11 +74,11 @@ fn plan() -> PreparedRuntimePlan {
 /// The answer to a prepare request that did everything, on a site that has an
 /// administrator: the status and body.
 fn prepared() -> (u16, String) {
-    prepared_with(false)
+    prepared_with(None)
 }
 
-/// [`prepared`], on a site with `no_administrator` or with one.
-fn prepared_with(no_administrator: bool) -> (u16, String) {
+/// [`prepared`], on a site that has no administrator for the reason given.
+fn prepared_with(no_administrator: Option<NoAdministrator>) -> (u16, String) {
     let report = BootReport {
         sealed: true,
         grants: StepOutcome::succeeded(),
@@ -266,7 +267,7 @@ fn every_wrangler_command_of_a_deploy_works_in_the_projects_account() {
 /// words of the deploy say what to set.
 #[test]
 fn a_deploy_of_a_site_without_an_administrator_ends_with_how_to_get_one() {
-    let (ok, said, _) = deploy(prepared_with(true), None);
+    let (ok, said, _) = deploy(prepared_with(Some(NoAdministrator::NothingSet)), None);
     assert!(ok, "{said}");
     let (_, end) = said.split_once("deploy complete").expect("the end");
     assert_says(

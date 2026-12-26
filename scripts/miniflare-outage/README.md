@@ -5,7 +5,8 @@ real `worker::Env` path: the fixture Worker (`fixture/`) is built and packaged
 by the CLI's own deploy code (`crates/impresspress/examples/miniflare_deploy.rs`),
 then served by Miniflare over a real local D1 that a control Worker can put into
 an outage. `harness.mjs` says how; each scenario's header says what it covers.
-Two of them need no outage: `network-limits` uses the same deployment to check
+Three of them need no outage: `first-admin` uses the deployment's secrets for the
+first administrator, `network-limits` uses the same deployment to check
 the limits on what the Worker fetches, and `d1-conformance` runs wafer-run's
 shared database suite through the D1 adapter, on the same local D1.
 
@@ -25,7 +26,8 @@ What is real and what is not:
 - The Worker's console (workerd's stdout and stderr) is captured line by line.
   Scenarios find a refused request's cause under the reference its body names
   (`correlation_id=<ref>`), and the retry window a runtime armed.
-- The password-hasher Worker is not run, because no scenario hashes a password.
+- The password-hasher Worker is not run. A scenario that comes to a password
+  expects the operation to fail where it is hashed.
 
 CI runs it as the `miniflare-outage` job in `.github/workflows/ci-shared.yml`.
 

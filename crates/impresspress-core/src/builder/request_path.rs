@@ -156,7 +156,7 @@ pub async fn boot_deploy_runtime(
     block_settings: &Arc<RwLock<BlockSettings>>,
     config: Arc<dyn ConfigService>,
 ) -> Result<BootReport, BootError> {
-    let hooks = DeployBootHooks::new(db.clone(), block_settings.clone(), config);
+    let hooks = DeployBootHooks::new(db.clone(), block_settings.clone(), config.clone());
     let mut report = boot(
         wafer,
         &hooks,
@@ -165,8 +165,8 @@ pub async fn boot_deploy_runtime(
     )
     .await?;
     if report.ok {
-        match crate::platform_state::user_roles::admin_exists_via_service(db).await {
-            Ok(exists) => report.no_administrator = !exists,
+        match crate::blocks::auth::bootstrap::why_no_administrator(db, &*config).await {
+            Ok(why) => report.no_administrator = why,
             Err(error) => tracing::warn!(
                 error = %error,
                 "could not ask whether the site has an administrator"

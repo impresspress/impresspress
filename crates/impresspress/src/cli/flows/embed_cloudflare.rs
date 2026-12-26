@@ -390,9 +390,8 @@ async fn run_deploy(
     //     on the main Worker, which reads them no longer. Uploading on would
     //     lock out peppered accounts and write unpeppered hashes, so the
     //     deploy stops here until they are on the hasher (secret names only).
-    let site_secrets = cf_deploy::wrangler_secret_names(&wrangler_cli, &wrangler_toml)?;
     let leftovers = password_hasher::check_pepper_placement(
-        &site_secrets,
+        &cf_deploy::wrangler_secret_names(&wrangler_cli, &wrangler_toml)?,
         &cf_deploy::wrangler_secret_names(&wrangler_cli, &hasher_toml)?,
         &first_create::Worker::password_hasher(&cfg),
     )?;
@@ -647,8 +646,8 @@ async fn run_deploy(
         ),
         None => println!("deploy complete"),
     }
-    if prepared_response.init_report.no_administrator {
-        println!("\n{}", wrangler::first_admin_advice(&site_secrets, &cfg));
+    if let Some(why) = prepared_response.init_report.no_administrator {
+        println!("\n{}", wrangler::first_admin_advice(why, &cfg));
     }
     Ok(())
 }

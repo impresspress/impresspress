@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use impresspress_core::blocks::auth::bootstrap::NoAdministrator;
 pub use impresspress_core::{
     config_vars::{D1_CALLS_PER_INVOCATION_DEFAULT, D1_CALLS_PER_INVOCATION_KEY},
     release_inventory::MAIN_WORKER_CONFIG,
@@ -910,53 +911,79 @@ fn refuse_first_admin_in_vars(
     )
 }
 
-/// What a deploy says at its end about a site without an administrator:
-/// `secrets` are the names of the Worker's secrets, and what is missing among
-/// the ones for the first administrator is what to set.
-pub fn first_admin_advice(secrets: &[String], cfg: &CloudflareConfig) -> String {
+/// What a deploy says at its end about a site without an administrator, for
+/// each reason the Worker gives.
+pub fn first_admin_advice(why: NoAdministrator, cfg: &CloudflareConfig) -> String {
     use impresspress_core::{
         blocks::auth::config::{BOOTSTRAP_ADMIN_TOKEN_HOURS, BOOTSTRAP_ADMIN_TOKEN_MIN_LEN},
         config_vars::FIRST_ADMIN_KEYS,
     };
     let [email, password, token] = FIRST_ADMIN_KEYS;
-    let has = |key: &str| secrets.iter().any(|name| name == key);
-    let (why, set) = match (has(email), has(password), has(token)) {
-        (true, true, _) => (
+    let put = |name: &str| format!("secret put {name}");
+    let (says, commands) = match why {
+        NoAdministrator::NothingSet => (
+            "Set the address and the password for the first one".to_string(),
+            vec![put(email), put(password)],
+        ),
+        NoAdministrator::PasswordMissing => (
+            format!(
+                "It has an address for the first one, and {password} is not set or empty. Set it"
+            ),
+            vec![put(password)],
+        ),
+        NoAdministrator::AddressMissing => (
+            format!("It has a password for the first one, and {email} is not set or empty. Set it"),
+            vec![put(email)],
+        ),
+        NoAdministrator::AddressTaken => (
             format!(
                 "The address in {email} belongs to an account, and the first administrator is \
                  always a new one. Set another address"
             ),
-            vec![email],
+            vec![put(email)],
         ),
-        (_, _, true) => (
+        // The stored address goes before a new secret, and an address with a
+        // password goes before a token.
+        NoAdministrator::StoredAddressTaken => (
+            format!(
+                "The address in its settings belongs to an account, and the first administrator \
+                 is always a new one. That address goes before a secret, so use a token: delete \
+                 {password}, set {token} to a random text of at least \
+                 {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters"
+            ),
+            vec![format!("secret delete {password}"), put(token)],
+        ),
+        NoAdministrator::TokenTooShort => (
+            format!(
+                "The value of {token} is too short to be used. Set a random text of at least \
+                 {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters"
+            ),
+            vec![put(token)],
+        ),
+        NoAdministrator::TokenNotEntered => (
             format!(
                 "Whoever enters the value of {token} at /b/auth/bootstrap within \
                  {BOOTSTRAP_ADMIN_TOKEN_HOURS} hours of the deploy that first read it becomes \
-                 the administrator. If it is not accepted, set another random text of at least \
-                 {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters"
+                 the administrator. When those hours have passed, set another random text of at \
+                 least {BOOTSTRAP_ADMIN_TOKEN_MIN_LEN} characters"
             ),
-            vec![token],
-        ),
-        (true, false, _) => (
-            format!("{email} is set, but not its password. Set that too"),
-            vec![password],
-        ),
-        (false, true, _) => (
-            format!("{password} is set, but not its address. Set that too"),
-            vec![email],
-        ),
-        (false, false, _) => (
-            "Set the address and the password for the first one".to_string(),
-            vec![email, password],
+            vec![put(token)],
         ),
     };
     let worker = Worker::main(cfg);
-    let commands: String = set
+    let commands: String = commands
         .iter()
-        .map(|name| format!("\n  {}", worker.command(&format!("secret put {name}"))))
+        .map(|arguments| format!("\n  {}", worker.command(arguments)))
         .collect();
+    let enter = match why {
+        NoAdministrator::StoredAddressTaken | NoAdministrator::TokenTooShort => format!(
+            "\nThen enter the token at /b/auth/bootstrap within {BOOTSTRAP_ADMIN_TOKEN_HOURS} \
+             hours."
+        ),
+        _ => String::new(),
+    };
     format!(
-        "The site has no administrator yet. {why}, {}, and deploy again:{commands}",
+        "The site has no administrator yet. {says}, {}, and deploy again:{commands}{enter}",
         in_the_account(&cfg.account_id)
     )
 }

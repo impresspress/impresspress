@@ -17,6 +17,8 @@ use wafer_block::init_attempt::DatabaseAnswer;
 use wafer_core::interfaces::database::service::{DatabaseError, DatabaseService};
 use wafer_run::{InitError, InitWait, RuntimeError, Wafer};
 
+use crate::blocks::auth::bootstrap::NoAdministrator;
+
 /// Request-current config flag set only while an authenticated deployment
 /// candidate is exporting a prepared runtime plan.
 ///
@@ -246,11 +248,11 @@ pub struct BootReport {
     /// serialized, and an absent one reads as empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded: Vec<DegradedBlock>,
-    /// Whether the site has no administrator after this boot. Asked by the
-    /// deploy funnel alone ([`super::boot_deploy_runtime`]), and `true` alone is
-    /// serialized, as with [`Self::degraded`].
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub no_administrator: bool,
+    /// Why the site has no administrator after this boot. Asked by the deploy
+    /// funnel alone ([`super::boot_deploy_runtime`]), and serialized only when
+    /// there is none, as with [`Self::degraded`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_administrator: Option<NoAdministrator>,
     /// True iff every step and every block init succeeded.
     pub ok: bool,
 }
@@ -653,7 +655,7 @@ pub async fn boot(
         seed,
         blocks,
         degraded,
-        no_administrator: false,
+        no_administrator: None,
         ok,
     })
 }

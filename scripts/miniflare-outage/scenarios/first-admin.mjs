@@ -44,6 +44,9 @@ async function assertNowhere(d, secret, what, answers = []) {
   }
 }
 
+/** Why the site has no administrator, as a deploy reports it. */
+const whyNone = (prepared) => JSON.parse(prepared.body).init_report.no_administrator;
+
 /** Enter `value` where a token is entered, as a client without a browser does. */
 async function enter(d, value) {
   const page = await d.fetch("/b/auth/bootstrap");
@@ -72,8 +75,40 @@ export default {
     let mark = d.mark();
     const alone = await d.prepare();
     assert.equal(alone.status, 200, `prepare with an address alone: ${alone.body}`);
-    assert.equal(JSON.parse(alone.body).init_report.no_administrator, true);
+    assert.equal(whyNone(alone), "password_missing");
     await d.logLine((line) => line.includes("no administrator") && line.includes(PASSWORD_KEY), mark);
+
+    // `wrangler secret put` takes an empty value: that is no password either.
+    await d.start("candidate", { vars: { [EMAIL_KEY]: EMAIL, [PASSWORD_KEY]: "" } });
+    const empty = await d.prepare();
+    assert.equal(empty.status, 200, `prepare with an empty password: ${empty.body}`);
+    assert.equal(whyNone(empty), "password_missing");
+
+    // An address that has an account creates nobody. The one in the settings
+    // goes before the secret, and the report tells them apart.
+    const accounts = '"wafer_run__auth__users"';
+    const settings = '"impresspress__admin__variables"';
+    await d.rows(`INSERT INTO ${accounts} (id, email, display_name, created_at, updated_at) VALUES ('u9', '${EMAIL}', 'u9', '', '')`);
+    await d.start("candidate", { vars: { [EMAIL_KEY]: EMAIL, [PASSWORD_KEY]: PASSWORD } });
+    const taken = await d.prepare();
+    assert.equal(taken.status, 200, `prepare with a taken address: ${taken.body}`);
+    assert.equal(whyNone(taken), "address_taken");
+    await d.rows(`INSERT INTO ${settings} (id, key, value, created_at, updated_at) VALUES ('v9', '${EMAIL_KEY}', '${EMAIL}', '', '')`);
+    await d.start("candidate", { vars: { [EMAIL_KEY]: "other@example.test", [PASSWORD_KEY]: PASSWORD } });
+    const storedTaken = await d.prepare();
+    assert.equal(storedTaken.status, 200, `prepare with a stored address: ${storedTaken.body}`);
+    assert.equal(whyNone(storedTaken), "stored_address_taken");
+    await assertNowhere(d, PASSWORD, "deploys that create nobody", [taken, storedTaken]);
+
+    // What the deploy then says to do: a token in the password's place.
+    await d.start("candidate", { vars: { [EMAIL_KEY]: "other@example.test", [TOKEN_KEY]: token("way") } });
+    const way = await d.prepare();
+    assert.equal(way.status, 200, `prepare with a token: ${way.body}`);
+    assert.equal(whyNone(way), "token_not_entered");
+    assert.deepEqual(await installed(d), [sha256(token("way"))], "the token in the password's place");
+    await d.rows('DELETE FROM "wafer_run__auth__bootstrap_tokens"');
+    await d.rows(`DELETE FROM ${settings} WHERE id = 'v9'`);
+    await d.rows(`DELETE FROM ${accounts} WHERE id = 'u9'`);
 
     // An address and a password reach the deploy, which stops at the hasher.
     await d.start("candidate", { vars: { [EMAIL_KEY]: EMAIL, [PASSWORD_KEY]: PASSWORD } });

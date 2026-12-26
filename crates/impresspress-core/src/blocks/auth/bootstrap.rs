@@ -8,7 +8,8 @@
 //!    via `wafer-run/crypto` and create the admin account, its `admin`
 //!    grant, its `local_credentials` row and its address proof
 //!    ([`create_admin`]). It is always a new account: one that already has
-//!    the address keeps its role, and the log says to choose another address.
+//!    the address keeps its role, and the log says to choose another address
+//!    or to use a token.
 //! 2. `BOOTSTRAP_ADMIN_TOKEN` — store sha256(token) in `bootstrap_tokens`
 //!    with a 24h expiry, unless that token's row is already there, and log
 //!    where to enter the token. The holder redeems it at
@@ -90,7 +91,13 @@
 //! with it ([`bootstrap_tokens::take_all_live`]), and the redemption refuses
 //! a token once there is an administrator.
 
-use wafer_core::clients::crypto;
+use std::{collections::HashMap, sync::Arc};
+
+use serde::{Deserialize, Serialize};
+use wafer_core::{
+    clients::crypto,
+    interfaces::{config::service::ConfigService, database::service::DatabaseService},
+};
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
 use super::{
@@ -103,9 +110,115 @@ use super::{
     service::hash_token,
 };
 use crate::{
+    config_vars::FIRST_ADMIN_KEYS,
     migration_helper::{self, MigrationOutcome},
-    platform_state::user_roles,
+    // audit-allow: `why_no_administrator` runs outside every block, in the deploy funnel, over the platform database itself
+    platform_state::{user_roles, variables},
 };
+
+/// What the configuration gives a site its first administrator with: what
+/// [`run`] acts on, and what [`why_no_administrator`] explains.
+enum Configured<'a> {
+    /// An address and a password, which go before a token.
+    Login {
+        email: &'a str,
+        password: &'a str,
+    },
+    Token(&'a str),
+    /// A token its rule refuses, and why.
+    RefusedToken(String),
+    AddressAlone,
+    PasswordAlone,
+    Nothing,
+}
+
+impl<'a> Configured<'a> {
+    fn of(cfg: &'a AuthConfig) -> Self {
+        match (
+            cfg.bootstrap_admin_email.as_deref(),
+            cfg.bootstrap_admin_password.as_deref(),
+            cfg.bootstrap_admin_token.as_deref(),
+        ) {
+            (Some(email), Some(password), _) => Self::Login { email, password },
+            (_, _, Some(token)) => match check_bootstrap_admin_token(token) {
+                Ok(()) => Self::Token(token),
+                Err(why) => Self::RefusedToken(why),
+            },
+            (Some(_), None, None) => Self::AddressAlone,
+            (None, Some(_), None) => Self::PasswordAlone,
+            (None, None, None) => Self::Nothing,
+        }
+    }
+}
+
+/// Why a site that started has no administrator. A deploy reports it
+/// ([`crate::builder::BootReport::no_administrator`]) and the CLI says what to
+/// do about it: a reason, never a configured value.
+///
+/// A CLI cannot read a reason it does not know, so a new one takes a new
+/// [`crate::builder::DEPLOY_RESPONSE_SCHEMA_VERSION`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoAdministrator {
+    /// None of the settings has a value.
+    NothingSet,
+    /// There is an address, and its password has no value.
+    PasswordMissing,
+    /// There is a password, and its address has no value.
+    AddressMissing,
+    /// The address belongs to an account.
+    AddressTaken,
+    /// The address belongs to an account, and it is the one stored in the
+    /// settings, which goes before the one the deployment has.
+    StoredAddressTaken,
+    /// The token is too short to be used.
+    TokenTooShort,
+    /// The token can be entered, or its hours have passed.
+    TokenNotEntered,
+}
+
+/// Why the site over `db` has no administrator after a start in which every
+/// `Init` succeeded, or `None` when it has one. `config` is what the
+/// deployment itself configures; a stored setting goes before it, as in
+/// `CONFIG_GET`'s read order.
+pub(crate) async fn why_no_administrator(
+    db: &Arc<dyn DatabaseService>,
+    config: &dyn ConfigService,
+) -> Result<Option<NoAdministrator>, String> {
+    if user_roles::admin_exists_via_service(db)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(None);
+    }
+    let stored: HashMap<String, String> = variables::read_unfiltered(db)
+        .await
+        .map_err(|e| e.to_string())?
+        .rows
+        .into_iter()
+        .filter(|row| !row.value.is_empty() && FIRST_ADMIN_KEYS.contains(&row.key.as_str()))
+        .map(|row| (row.key, row.value))
+        .collect();
+    let address_is_stored = stored.contains_key(BOOTSTRAP_ADMIN_EMAIL_KEY);
+    let mut settings: HashMap<String, String> = FIRST_ADMIN_KEYS
+        .iter()
+        .filter_map(|key| Some(((*key).to_string(), config.get(key)?)))
+        .collect();
+    settings.extend(stored);
+    Ok(Some(
+        match Configured::of(&AuthConfig::from_map(&settings)) {
+            // `run` creates the administrator with these unless the address has an
+            // account, and fails the `Init` when it cannot.
+            Configured::Login { .. } if address_is_stored => NoAdministrator::StoredAddressTaken,
+            Configured::Login { .. } => NoAdministrator::AddressTaken,
+            Configured::Token(_) => NoAdministrator::TokenNotEntered,
+            Configured::RefusedToken(_) => NoAdministrator::TokenTooShort,
+            Configured::AddressAlone => NoAdministrator::PasswordMissing,
+            Configured::PasswordAlone => NoAdministrator::AddressMissing,
+            Configured::Nothing => NoAdministrator::NothingSet,
+        },
+    ))
+}
 
 /// Whether auth's `Init` runs [`run`] at all: on a provisioning build or an
 /// `Init` whose migrations ran now (`migration_helper::provisions`), or
@@ -127,21 +240,18 @@ pub async fn run(ctx: &dyn Context, cfg: &AuthConfig) -> Result<(), WaferError> 
         return Ok(());
     }
 
-    match (
-        cfg.bootstrap_admin_email.as_deref(),
-        cfg.bootstrap_admin_password.as_deref(),
-        cfg.bootstrap_admin_token.as_deref(),
-    ) {
-        (Some(email), Some(password), _) => {
+    match Configured::of(cfg) {
+        Configured::Login { email, password } => {
             create_configured_admin(ctx, email, password).await?;
         }
-        (_, _, Some(token)) => {
-            if let Err(why) = check_bootstrap_admin_token(token) {
-                tracing::error!(
-                    "auth: the site has no administrator. {BOOTSTRAP_ADMIN_TOKEN_KEY} {why}, so \
-                     it is not used. Set another one, which the next start reads"
-                );
-            } else if bootstrap_with_token(ctx, token).await? {
+        Configured::RefusedToken(why) => {
+            tracing::error!(
+                "auth: the site has no administrator. {BOOTSTRAP_ADMIN_TOKEN_KEY} {why}, so it is \
+                 not used. Set another one, which the next start reads"
+            );
+        }
+        Configured::Token(token) => {
+            if bootstrap_with_token(ctx, token).await? {
                 tracing::info!(
                     "auth: the site has no administrator. Whoever enters the value of \
                      {BOOTSTRAP_ADMIN_TOKEN_KEY} at /b/auth/bootstrap within \
@@ -157,7 +267,7 @@ pub async fn run(ctx: &dyn Context, cfg: &AuthConfig) -> Result<(), WaferError> 
                 );
             }
         }
-        (Some(_), None, None) => {
+        Configured::AddressAlone => {
             tracing::error!(
                 "auth: the site has no administrator. {BOOTSTRAP_ADMIN_EMAIL_KEY} alone creates \
                  none. Set {BOOTSTRAP_ADMIN_PASSWORD_KEY} too, and the next start creates it; or \
@@ -167,7 +277,7 @@ pub async fn run(ctx: &dyn Context, cfg: &AuthConfig) -> Result<(), WaferError> 
                  administrator"
             );
         }
-        _ => {
+        Configured::PasswordAlone | Configured::Nothing => {
             tracing::info!(
                 "auth: the site has no administrator. To get one, set \
                  {BOOTSTRAP_ADMIN_TOKEN_KEY} to a random text of at least \
@@ -219,7 +329,8 @@ async fn create_configured_admin(
     } else {
         tracing::error!(
             "auth: {email}, the address in {BOOTSTRAP_ADMIN_EMAIL_KEY}, belongs to an existing \
-             account, so the site still has no administrator; choose another address"
+             account, so the site still has no administrator; choose another address, or take \
+             {BOOTSTRAP_ADMIN_PASSWORD_KEY} out and set {BOOTSTRAP_ADMIN_TOKEN_KEY}"
         );
     }
     Ok(())
@@ -352,6 +463,80 @@ mod tests {
             .filter(|event| event.level == tracing::Level::ERROR)
             .map(|event| format!("{:?}", event.fields))
             .collect()
+    }
+
+    /// A deploy tells why there is no administrator, from the same settings the
+    /// start used: a stored one goes before the deployment's, and an empty one
+    /// is none.
+    #[tokio::test]
+    async fn a_deploy_knows_why_there_is_no_administrator() {
+        const EMAIL: (&str, &str) = (BOOTSTRAP_ADMIN_EMAIL_KEY, "root@x.test");
+        const PASSWORD: (&str, &str) = (BOOTSTRAP_ADMIN_PASSWORD_KEY, "correct-horse-battery");
+        const NO_EMAIL: (&str, &str) = (BOOTSTRAP_ADMIN_EMAIL_KEY, "");
+        const NO_PASSWORD: (&str, &str) = (BOOTSTRAP_ADMIN_PASSWORD_KEY, "");
+        const SHORT: (&str, &str) = (BOOTSTRAP_ADMIN_TOKEN_KEY, "short");
+        let long = "a".repeat(BOOTSTRAP_ADMIN_TOKEN_MIN_LEN);
+        let token = (BOOTSTRAP_ADMIN_TOKEN_KEY, long.as_str());
+
+        for (stored, configured, why) in [
+            (vec![], vec![], NoAdministrator::NothingSet),
+            (vec![], vec![EMAIL], NoAdministrator::PasswordMissing),
+            (
+                vec![],
+                vec![EMAIL, NO_PASSWORD],
+                NoAdministrator::PasswordMissing,
+            ),
+            (vec![EMAIL], vec![], NoAdministrator::PasswordMissing),
+            (vec![], vec![PASSWORD], NoAdministrator::AddressMissing),
+            (
+                vec![],
+                vec![NO_EMAIL, PASSWORD],
+                NoAdministrator::AddressMissing,
+            ),
+            (vec![], vec![EMAIL, PASSWORD], NoAdministrator::AddressTaken),
+            (
+                vec![],
+                vec![EMAIL, PASSWORD, token],
+                NoAdministrator::AddressTaken,
+            ),
+            (
+                vec![NO_EMAIL],
+                vec![EMAIL, PASSWORD],
+                NoAdministrator::AddressTaken,
+            ),
+            (
+                vec![EMAIL],
+                vec![EMAIL, PASSWORD],
+                NoAdministrator::StoredAddressTaken,
+            ),
+            (
+                vec![EMAIL],
+                vec![PASSWORD],
+                NoAdministrator::StoredAddressTaken,
+            ),
+            (vec![], vec![SHORT], NoAdministrator::TokenTooShort),
+            (vec![], vec![token], NoAdministrator::TokenNotEntered),
+            (vec![EMAIL], vec![token], NoAdministrator::TokenNotEntered),
+        ] {
+            let ctx = site(&[]).await;
+            let db = ctx.database_service();
+            for (key, value) in &stored {
+                variables::set(&db, key, value, "", "", None)
+                    .await
+                    .expect("store a setting");
+            }
+            let config = wafer_core::service_blocks::config::EnvConfigService::new();
+            for (key, value) in &configured {
+                config.set(key, value);
+            }
+            assert_eq!(
+                why_no_administrator(&db, &config).await,
+                Ok(Some(why)),
+                "stored {stored:?}, configured {configured:?}"
+            );
+            user_roles::grant_admin_via_service(&db).await;
+            assert_eq!(why_no_administrator(&db, &config).await, Ok(None));
+        }
     }
 
     /// The roles `user_id` holds.

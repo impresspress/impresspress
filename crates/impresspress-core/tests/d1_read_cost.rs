@@ -95,6 +95,7 @@ use std::{
 use impresspress_core::{
     after_response::{self, AfterResponse},
     blocks::auth::{
+        bootstrap::NoAdministrator,
         config::{
             BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY, BOOTSTRAP_ADMIN_TOKEN_KEY,
         },
@@ -418,7 +419,11 @@ async fn provision(db: &Arc<dyn DatabaseService>) -> PreparedRuntimePlan {
     .await
     .expect("the deploy funnel runs");
     assert!(report.ok, "provisioning must succeed: {report:#?}");
-    assert!(report.no_administrator, "a new site has none: {report:#?}");
+    assert_eq!(
+        report.no_administrator,
+        Some(NoAdministrator::NothingSet),
+        "a new site has none: {report:#?}"
+    );
     let exporter = built
         .exporter
         .as_ref()
@@ -2829,6 +2834,51 @@ async fn no_call_budget_fails_the_funnel_permanently() {
         "budgets that fail the funnel permanently:\n{}",
         permanent.join("\n")
     );
+}
+
+/// **A deploy goes on when it cannot ask about the administrator.** The funnel
+/// asks last: is there one, and if not, what is configured. With a budget that
+/// ends before any call of these two questions the report is `ok` and says
+/// nothing about an administrator.
+#[tokio::test]
+async fn a_deploy_that_cannot_ask_for_an_administrator_goes_on() {
+    let _generation = GENERATION.lock().await;
+    let ledger = Arc::new(Ledger::default());
+    let deploy = |limit: Option<usize>| {
+        let ledger = Arc::clone(&ledger);
+        async move {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let shaped = Arc::new(D1Shaped::open(&tmp.path().join("d1.sqlite3"), ledger));
+            if let Some(limit) = limit {
+                shaped.limit_calls(limit);
+            }
+            let db: Arc<dyn DatabaseService> = shaped.clone();
+            let mut built =
+                build(&db, None, true, &HashMap::new(), workers_snapshot(), false).await;
+            boot_deploy_runtime(
+                &mut built.wafer,
+                &db,
+                &built.block_settings,
+                built.config.clone(),
+            )
+            .await
+            .expect("a Reported boot runs to its report")
+        }
+    };
+
+    ledger.take();
+    let report = deploy(None).await;
+    assert_eq!(report.no_administrator, Some(NoAdministrator::NothingSet));
+    let calls = ledger.take();
+    let asked = calls
+        .iter()
+        .rposition(|call| call.sent.iter().any(|s| s.sql.contains(user_roles::TABLE)))
+        .expect("the funnel asks whether there is an administrator");
+    for limit in asked..calls.len() {
+        let report = deploy(Some(limit)).await;
+        assert!(report.ok, "{limit} of {} calls: {report:#?}", calls.len());
+        assert_eq!(report.no_administrator, None, "{limit} calls");
+    }
 }
 
 /// The budgets [`no_call_budget_fails_the_funnel_permanently`] sweeps: every

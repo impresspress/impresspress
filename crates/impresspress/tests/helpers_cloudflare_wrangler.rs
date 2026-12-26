@@ -523,32 +523,57 @@ fn values_for_the_first_admin_in_vars_are_refused_with_one_list_of_steps() {
 #[test]
 fn a_site_without_an_administrator_is_told_what_to_set() {
     use impresspress::cli::helpers::cloudflare::wrangler::first_admin_advice;
-    use impresspress_core::config_vars::FIRST_ADMIN_KEYS;
+    use impresspress_core::{
+        blocks::auth::bootstrap::NoAdministrator as Why, config_vars::FIRST_ADMIN_KEYS,
+    };
 
     let [email, password, token] = FIRST_ADMIN_KEYS;
-    for (has, set, says) in [
-        (vec![], vec![email, password], "Set the address and"),
-        (vec![email], vec![password], "but not its password"),
-        (vec![password], vec![email], "but not its address"),
-        (vec![email, password], vec![email], "belongs to an account"),
-        (vec![email, password, token], vec![email], "belongs to an"),
-        (vec![token], vec![token], "enters the value of"),
-        (vec![email, token], vec![token], "at /b/auth/bootstrap"),
+    let put = |name: &str| format!("  wrangler secret put {name} --name wafer-site");
+    let enter = "Then enter the token at /b/auth/bootstrap within 24 hours.".to_string();
+    for (why, says, then) in [
+        (
+            Why::NothingSet,
+            "Set the address and the password",
+            vec![put(email), put(password)],
+        ),
+        (
+            Why::PasswordMissing,
+            "PASSWORD is not set or empty",
+            vec![put(password)],
+        ),
+        (
+            Why::AddressMissing,
+            "EMAIL is not set or empty",
+            vec![put(email)],
+        ),
+        (Why::AddressTaken, "Set another address", vec![put(email)]),
+        (
+            Why::StoredAddressTaken,
+            "That address goes before a secret, so use a token",
+            vec![
+                format!("  wrangler secret delete {password} --name wafer-site"),
+                put(token),
+                enter.clone(),
+            ],
+        ),
+        (
+            Why::TokenTooShort,
+            "too short to be used. Set a random text of at least 32 characters",
+            vec![put(token), enter],
+        ),
+        (
+            Why::TokenNotEntered,
+            "at /b/auth/bootstrap within 24 hours of the deploy that first read it",
+            vec![put(token)],
+        ),
     ] {
-        let mut secrets = vec!["IMPRESSPRESS_DEPLOY_TOKEN".to_string()];
-        secrets.extend(has.iter().map(|name| name.to_string()));
-        let advice = first_admin_advice(&secrets, &sample_cfg());
-        assert!(advice.contains(says), "{has:?}: {advice}");
+        let advice = first_admin_advice(why, &sample_cfg());
+        assert!(advice.contains(says), "{why:?}: {advice}");
         assert!(
             advice.contains("CLOUDFLARE_ACCOUNT_ID set to test-acct, and deploy again:"),
             "{advice}"
         );
-        let commands: Vec<&str> = advice.lines().skip(1).collect();
-        let expected: Vec<String> = set
-            .iter()
-            .map(|name| format!("  wrangler secret put {name} --name wafer-site"))
-            .collect();
-        assert_eq!(commands, expected, "{has:?}");
+        assert_eq!(advice.lines().skip(1).collect::<Vec<_>>(), then, "{why:?}");
     }
 }
 

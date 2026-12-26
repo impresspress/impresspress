@@ -15,7 +15,8 @@
 // What Miniflare does not get, on purpose:
 // - the password-hasher Worker. Its Durable Object binding is left out; a
 //   missing binding fails only password operations
-//   (`impresspress-cloudflare/src/crypto_service.rs`), and no scenario hashes.
+//   (`impresspress-cloudflare/src/crypto_service.rs`), and a scenario that
+//   comes to one expects that.
 //
 // `DB` is Miniflare's real local D1 behind a wrapped binding
 // (`workers/d1-outage.mjs`) that asks a control Worker

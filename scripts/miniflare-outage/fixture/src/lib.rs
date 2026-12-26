@@ -452,7 +452,6 @@ mod worker_entry {
         }
     }
 
-    /// One-time isolate initialization before the first fetch event.
     /// Cloudflare Worker `scheduled` entrypoint of the `impresspress-site`
     /// shape, with the hooks its `fetch` passes. No other shape has a cron.
     #[worker::event(scheduled)]
@@ -466,6 +465,7 @@ mod worker_entry {
         impresspress_cloudflare::run_scheduled(event, env, ctx, Ok, |_wafer, _storage| Ok(())).await
     }
 
+    /// One-time isolate initialization before the first fetch event.
     #[worker::event(start)]
     fn start() {
         impresspress_cloudflare::init_isolate();
