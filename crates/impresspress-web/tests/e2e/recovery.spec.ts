@@ -706,6 +706,39 @@ test('"Keep waiting" leads into the app after another tab has reset it', async (
   }, true);
 });
 
+// The replacement another tab has registered goes on installing, as the host does
+// not finish its answer. "Restart it" here ends on buttons that work, each time.
+// Once the host answers, both tabs go into the app on that one replacement.
+test('"Restart it" while the replacement of another tab does not finish installing asks, and joins it', async ({ browser }) => {
+  test.setTimeout(180_000);
+  await withSlowStart(browser, async ({ page, context, server }) => {
+    const replacement = () =>
+      page.evaluate(async () => {
+        const registration = await navigator.serviceWorker.getRegistration();
+        return (registration?.installing ?? registration?.waiting ?? registration?.active)?.scriptURL;
+      });
+    const other = context.pages()[1];
+    await other.getByRole('button', { name: 'Restart it' }).click();
+    await expect.poll(() => server.held(), { timeout: 30_000 }).toBe(2);
+    const registered = await replacement();
+    expect(registered).toContain('?recovery=');
+
+    const restart = page.getByRole('button', { name: 'Restart it' });
+    for (let time = 0; time < 2; time += 1) {
+      await restart.click();
+      // The button has another label from the click until the page asks.
+      await expect(restart).toBeEnabled({ timeout: 20_000 });
+      await expect(page.getByText(/^The new version has not started yet/)).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Reset local data and reload' })).toBeEnabled();
+    }
+
+    server.release();
+    for (const tab of [page, other]) await expect(tab.locator('input#email')).toBeVisible({ timeout: 60_000 });
+    expect(await replacement()).toBe(registered);
+    expect(await stored(page)).toContain(WITNESS);
+  }, true);
+});
+
 test('a start that does not answer in time is waited for, and keeps the local data', async ({
   browser,
 }) => {
@@ -723,10 +756,16 @@ test('a start that does not answer in time is waited for, and keeps the local da
     expect(await stored(page)).toEqual(expect.arrayContaining([DATABASE, WITNESS]));
     expect(statusLines.filter((line) => line.includes('runtime stopped'))).toEqual([]);
 
-    // The start finishes, and "Keep waiting" is what lets it: the same
-    // worker answers the next probe and the app loads, data intact.
-    server.release();
+    // "Keep waiting" goes back to the page that says what is going on, with
+    // nothing to press.
     await keepWaiting.click();
+    await expect(page.locator('#status')).toBeVisible();
+    await expect(page.locator('#status')).toHaveText(/^Loading /);
+    await expect(page.getByRole('button')).toHaveCount(0);
+
+    // The start finishes, and the same worker answers the probe: the app loads,
+    // data intact.
+    server.release();
     await page.waitForURL(/\/b\/auth\/login/, { timeout: 60_000 });
     await expect(page.locator('input#email')).toBeVisible();
     expect(await stored(page)).toEqual(expect.arrayContaining([DATABASE, WITNESS]));

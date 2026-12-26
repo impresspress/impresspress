@@ -85,6 +85,8 @@ can help. If it still cannot, its page says why and offers two things: "Try
 again", which keeps everything, and "Reset local data and reload", which starts
 anew. This is the same in every build. A tab that waits for a reset in another
 tab says so, and "Keep waiting" leads into the app once that reset is done.
+When the host takes long to give out a version of the app, the page says so after
+a short while, in every tab, and its buttons work.
 
 The setting `opfs_wipe_on_recovery` under `[assets]` in `impresspress.toml` is
 gone, whatever its value.

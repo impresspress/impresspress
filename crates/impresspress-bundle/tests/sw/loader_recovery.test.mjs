@@ -837,13 +837,16 @@ for (const [branch, search, destination] of [
     // app from its boot URL once the replacement answers.
     const restarting = waiting(2);
     await restarting.booted;
-    await restarting.stuck('impresspress-restart').click();
+    const restarted = restarting.stuck('impresspress-restart').click();
     // What the button says meanwhile is what is happening: the replacement
     // waits for the worker it replaces to stop.
     assert.equal(
       restarting.stuck('impresspress-restart').textContent,
       'Waiting for the app to stop…'
     );
+    await restarted;
+    assert.equal(restarting.stuck('impresspress-restart'), null);
+    assert.equal(restarting.status.textContent, 'Loading Kiln & Co...');
     assert.deepEqual(restarting.registeredUrls, ['/sw.js', REPLACEMENT]);
     assert.deepEqual(restarting.written(RECOVERY_DONE), ['restarted']);
     assert.deepEqual(restarting.opfs(), ['app.sqlite']);
@@ -857,11 +860,12 @@ for (const [branch, search, destination] of [
     // written straight back.
     const resetting = waiting(2);
     await resetting.booted;
-    await resetting.stuck('impresspress-reset').click();
+    const reset = resetting.stuck('impresspress-reset').click();
     assert.equal(
       resetting.stuck('impresspress-reset').textContent,
       'Waiting for the app to stop…'
     );
+    await reset;
     assert.deepEqual(resetting.opfs(), []);
     assert.deepEqual(resetting.events, [
       'register /sw.js',
@@ -1775,33 +1779,27 @@ test('a new version that does not activate is waited for, then asked about', asy
 // with nothing in its way. "Restart it" and the reset there register a
 // replacement over it: one more wait for that same version is no way out.
 // (Registering anew is what gives the browser a new install to activate on.)
-// Stuck either way: installed and waiting, or still installing.
 for (const [button, label] of [
   ['impresspress-restart', 'Restart it'],
   ['impresspress-reset', 'the reset']
 ]) {
-  for (const [installs, slot, state] of [
-    ['stalls', 'waiting', 'installed'],
-    ['stalls-installing', 'installing', 'installing']
-  ]) {
-    test(`${label} on the not-started screen registers a replacement over the version that has not started (${state})`, async () => {
-      const shell = loadShell({ installs, registeredUrl: `${ORIGIN}/sw.js`, now: NOW });
-      await shown(shell, button);
-      const stalled = shell.registration()[slot];
-      assert.equal(stalled.state, state);
+  test(`${label} on the not-started screen registers a replacement over the version that has not started`, async () => {
+    const shell = loadShell({ installs: 'stalls', registeredUrl: `${ORIGIN}/sw.js`, now: NOW });
+    await shown(shell, button);
+    const stalled = shell.registration().waiting;
+    assert.equal(stalled.state, 'installed');
 
-      shell.stuck(button).click();
-      // Bounded: a button that only waits again registers nothing, ever.
-      for (let turn = 0; turn < 1_000 && shell.registeredUrls.length < 2; turn += 1) {
-        await new Promise((resolve) => setImmediate(resolve));
-      }
+    shell.stuck(button).click();
+    // Bounded: a button that only waits again registers nothing, ever.
+    for (let turn = 0; turn < 1_000 && shell.registeredUrls.length < 2; turn += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
 
-      assert.deepEqual(shell.registeredUrls, [`${ORIGIN}/sw.js`, REPLACEMENT]);
-      const replacing = shell.registration()[slot];
-      assert.notEqual(replacing, stalled);
-      assert.equal(replacing.scriptURL, `${ORIGIN}${REPLACEMENT}`);
-    });
-  }
+    assert.deepEqual(shell.registeredUrls, [`${ORIGIN}/sw.js`, REPLACEMENT]);
+    const replacing = shell.registration().waiting;
+    assert.notEqual(replacing, stalled);
+    assert.equal(replacing.scriptURL, `${ORIGIN}${REPLACEMENT}`);
+  });
 }
 
 // The erase comes BEFORE the replacement loads anything: the runtime holds
@@ -2254,5 +2252,194 @@ for (const button of ['restart', 'reset']) {
       shell.registeredHolding[1],
       button === 'reset' ? [ERASE_LOCK, RECOVERY_LOCK] : [RECOVERY_LOCK]
     );
+  });
+}
+
+// While an install does not end, a browser settles no `update()` and no
+// `register()`. The page asks meanwhile, again after each button. The recovery
+// lock stays held, so that whoever has it sees how the install ends.
+async function asked(shell) {
+  await until(
+    () =>
+      shell.stuck('impresspress-stopped-cause')?.textContent ===
+        'The new version has not started yet, after 10 seconds.' && !shell.stuck('impresspress-restart').disabled,
+    'the question'
+  );
+  for (const id of ['impresspress-wait', 'impresspress-reset']) assert.equal(shell.stuck(id).disabled, false, id);
+}
+
+const installing = (options = {}) =>
+  loadShell({ registeredUrl: `${ORIGIN}/sw.js`, update: 'never ends', now: NOW, ...options });
+const replacements = (shell) => shell.registeredUrls.filter((url) => url === REPLACEMENT).length;
+
+for (const press of ['impresspress-restart', 'impresspress-reset']) {
+  test(`${press}, while a version goes on installing, ends on buttons that work`, async () => {
+    const shell = installing();
+    await asked(shell);
+    for (let time = 0; time < 2; time += 1) {
+      shell.stuck(press).click();
+      await asked(shell);
+    }
+    assert.deepEqual(shell.opfs(), ['app.sqlite']);
+  });
+}
+
+test('a first start whose registration goes on asks', async () => {
+  await asked(loadShell({ update: 'never ends', now: NOW }));
+});
+
+test('a restart by itself asks while a version installs, and goes on by itself when that fails', async () => {
+  const shell = installing({ stop: left('request', NOW, DEATH) });
+  await asked(shell);
+  assert.ok(shell.heldNow().includes(RECOVERY_LOCK));
+  assert.equal(replacements(shell), 0);
+
+  shell.endInstall('redundant');
+  await until(() => shell.location.reloads + shell.location.replaced.length > 0, 'the app');
+  assert.equal(replacements(shell), 1);
+  assert.deepEqual(shell.opfs(), ['app.sqlite']);
+});
+
+test('"Restart it" goes into the app on the version that has started meanwhile', async () => {
+  const shell = installing();
+  await asked(shell);
+  for (let time = 0; time < 2; time += 1) {
+    shell.stuck('impresspress-restart').click();
+    await asked(shell);
+  }
+  shell.endInstall('activated');
+  await until(() => shell.location.reloads + shell.location.replaced.length > 0, 'the app');
+  assert.equal(replacements(shell), 0);
+});
+
+test('"Restart it" waits for a version that is installing, and replaces it only when it then does not start', async () => {
+  const shell = installing();
+  await asked(shell);
+  for (let time = 0; time < 2; time += 1) {
+    shell.stuck('impresspress-restart').click();
+    await asked(shell);
+  }
+  shell.endInstall('installed');
+  await until(() => !shell.heldNow().includes(RECOVERY_LOCK), 'the end of the install');
+  assert.equal(replacements(shell), 0);
+
+  shell.stuck('impresspress-restart').click();
+  await until(() => shell.registeredUrls.includes(REPLACEMENT), 'the replacement');
+  assert.equal(replacements(shell), 1);
+});
+
+// The question is there while an attempt waits, and no longer.
+const BUTTONS = ['impresspress-wait', 'impresspress-restart', 'impresspress-reset'];
+const buttons = (shell) => BUTTONS.filter((id) => shell.stuck(id) !== null);
+const turns = async (count) => {
+  for (let turn = 0; turn < count; turn += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+};
+
+for (const [what, press] of [
+  ['the question', () => {}],
+  ['the next question, after "Keep waiting",', (shell) => shell.stuck('impresspress-wait').click()]
+]) {
+  test(`${what} is gone while the app is asked`, async () => {
+    const shell = installing({ probe: () => new Promise(() => {}) });
+    await asked(shell);
+    press(shell);
+    shell.endInstall('activated');
+    await until(() => shell.probes.length > 0, 'the probe');
+    await turns(20);
+    assert.deepEqual(buttons(shell), []);
+    assert.equal(shell.status.textContent, 'Loading Kiln & Co...');
+  });
+}
+
+test('the question is gone while a reset erases, and the reset keeps its lock', async () => {
+  const during = [];
+  const shell = installing({
+    onErase: async () => {
+      during.push(buttons(shell));
+      await turns(5);
+    }
+  });
+  await asked(shell);
+  shell.stuck('impresspress-reset').click();
+  await asked(shell);
+  shell.endInstall('activated');
+  await until(() => shell.location.reloads + shell.location.replaced.length > 0, 'the app');
+  assert.ok(during.length > 0);
+  for (const shown of during) assert.deepEqual(shown, []);
+  for (const locks of shell.erasedHolding) assert.ok(locks.includes(ERASE_LOCK), locks);
+  assert.deepEqual(shell.opfs(), []);
+});
+
+test('a reset that was given up for "Restart it" replaces and erases nothing later', async () => {
+  const shell = installing();
+  await asked(shell);
+  shell.stuck('impresspress-reset').click();
+  await asked(shell);
+  shell.stuck('impresspress-restart').click();
+  await asked(shell);
+  shell.endInstall('activated');
+  await until(() => shell.location.reloads + shell.location.replaced.length > 0, 'the app');
+  assert.equal(replacements(shell), 0);
+  assert.deepEqual(shell.opfs(), ['app.sqlite']);
+});
+
+for (const [state, count] of [['activated', 0], ['redundant', 1]]) {
+  test(`"Restart it" during a restart by itself records the death it was about (${state})`, async () => {
+    const shell = installing({ stop: left('request', NOW, DEATH) });
+    await asked(shell);
+    for (let time = 0; time < 2; time += 1) {
+      shell.stuck('impresspress-restart').click();
+      await asked(shell);
+    }
+    shell.endInstall(state);
+    await until(() => shell.location.reloads + shell.location.replaced.length > 0, 'the app');
+    assert.equal(replacements(shell), count);
+    assert.deepEqual(shell.recovered(), [DEATH.id]);
+  });
+}
+
+test('a start that was given up while another tab had its turn registers nothing', async () => {
+  const shell = loadShell({ registeredUrl: `${ORIGIN}/sw.js`, recoveryLockTaken: true, now: NOW });
+  await asked(shell);
+  shell.stuck('impresspress-restart').click();
+  await asked(shell);
+  shell.giveRecoveryLock();
+  await until(() => shell.location.reloads + shell.location.replaced.length > 0, 'the app');
+  assert.deepEqual(shell.registeredUrls, [REPLACEMENT]);
+});
+
+// The death that the attempt before was about is for the record only: a version
+// that has installed and does not start is replaced, whatever is known of it.
+for (const [what, options] of [
+  ['is on record', { stop: left('request', NOW, DEATH), recovered: [{ id: DEATH.id, at: NOW - 1_000 }] }],
+  ['was of another version', { stop: left('request', NOW, { ...DEATH, runtime: NEW_RUNTIME }) }]
+]) {
+  test(`"Restart it" replaces a version that does not start, each time, when the death ${what}`, async () => {
+    const shell = loadShell({ installs: 'stalls', registeredUrl: `${ORIGIN}/sw.js`, now: NOW, ...options });
+    await asked(shell);
+    const before = replacements(shell);
+    for (let time = 1; time <= 2; time += 1) {
+      const stuck = shell.registration().waiting;
+      shell.stuck('impresspress-restart').click();
+      await asked(shell);
+      assert.equal(replacements(shell), before + time);
+      assert.notEqual(shell.registration().waiting, stuck);
+    }
+  });
+}
+
+for (const options of [{}, { stop: left('request', NOW, DEATH) }]) {
+  test(`only the last of many attempts asks the host again (${options.stop ? 'a restart by itself' : 'a start'} first)`, async () => {
+    const shell = loadShell({ registeredUrl: `${ORIGIN}/sw.js`, recoveryLockTaken: true, now: NOW, ...options });
+    await asked(shell);
+    for (let time = 0; time < 5; time += 1) {
+      shell.stuck('impresspress-restart').click();
+      await asked(shell);
+    }
+    shell.giveRecoveryLock();
+    await until(() => shell.location.reloads + shell.location.replaced.length > 0, 'the app');
+    assert.equal(shell.updates(), 1);
+    assert.equal(replacements(shell), 1);
+    assert.deepEqual(shell.recovered(), options.stop ? [DEATH.id] : []);
   });
 }
