@@ -48,6 +48,7 @@ pub mod tickets;
 pub mod llm;
 #[cfg(feature = "block-messages")]
 pub mod messages;
+pub mod page_policy;
 #[cfg(feature = "block-products")]
 pub mod products;
 pub mod rate_limit;
@@ -367,6 +368,16 @@ pub(crate) fn embedding_grant(serving_block: &str) -> wafer_run::ResourceGrant {
         &format!("{}*", wafer_block::wrap::resource_prefix(serving_block)),
     )
     .typed(wafer_run::ResourceType::Embedding)
+}
+
+/// Every page of the blocks compiled into this build that loads something from
+/// another site, with what [`page_policy`] adds to its content policy.
+pub fn all_page_policies() -> Vec<page_policy::PagePolicy> {
+    let declared: &[&[page_policy::PagePolicy]] = &[
+        #[cfg(feature = "block-tickets")]
+        tickets::PAGE_POLICIES,
+    ];
+    declared.concat()
 }
 
 /// Every block's migrations compiled into this build, in the order a boot

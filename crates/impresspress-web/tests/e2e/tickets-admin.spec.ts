@@ -73,7 +73,7 @@ test.describe('tickets admin', () => {
     typeTitle = `Content issue ${UNIQUE}`;
     const created = await api.post('/b/tickets/api/admin/types', {
       headers,
-      data: { key: `content-${UNIQUE}`.slice(0, 48), title: typeTitle, sort_order: 1 },
+      data: { key: `content-${UNIQUE}`.slice(0, 48), title: typeTitle, sort_order: 1, public_visible: true },
     });
     expect(created.status(), await created.text()).toBe(201);
     await api.dispose();
@@ -292,5 +292,40 @@ test.describe('tickets admin', () => {
     await expect(edit.getByLabel('Offered on the public report form')).toBeChecked();
     await edit.getByRole('button', { name: 'Cancel' }).click();
     await expect(edit).toBeHidden();
+  });
+
+  // The page's own content policy admits the challenge, in the browser that
+  // enforces it. The challenge itself is answered here; nothing leaves the
+  // machine.
+  test('the public form loads its challenge', async ({ page, baseURL }) => {
+    const { api, headers } = await seeder(baseURL);
+    for (const [name, value] of [
+      ['PUBLIC_SUBMISSIONS_ENABLED', 'true'],
+      ['TURNSTILE_SITE_KEY', 'site-key'],
+      ['TURNSTILE_SECRET_KEY', 'turnstile-secret'],
+      ['IDENTITY_SECRET', 'independent-identity-secret'],
+    ]) {
+      const set = await api.patch(`/b/admin/api/settings/IMPRESSPRESS__TICKETS__${name}`, {
+        headers,
+        data: { value },
+      });
+      expect(set.status(), await set.text()).toBe(200);
+    }
+    await api.dispose();
+
+    const challenge = 'https://challenges.cloudflare.com';
+    await page.route(`${challenge}/**`, (route) =>
+      route.request().url().endsWith('/api.js')
+        ? route.fulfill({
+            contentType: 'text/javascript',
+            body: `const frame = document.createElement('iframe');
+              frame.title = 'challenge';
+              frame.src = '${challenge}/frame';
+              document.querySelector('.cf-turnstile').append(frame);`,
+          })
+        : route.fulfill({ contentType: 'text/html', body: '<p>Are you human?</p>' }),
+    );
+    await page.goto('/b/tickets/submit');
+    await expect(page.frameLocator('iframe[title="challenge"]').getByText('Are you human?')).toBeVisible();
   });
 });

@@ -237,6 +237,7 @@ pub fn response_schema_of<T: schemars::JsonSchema>() -> serde_json::Value {
 /// defaults to `Public`, because the upstream `BlockEndpoint` default of
 /// `Public` is how an unmarked endpoint used to become world-readable by
 /// omission.
+#[derive(Clone, Copy)]
 pub struct EndpointRoute<H> {
     /// HTTP method this route answers (mapped to a wire action internally).
     pub method: HttpMethod,
