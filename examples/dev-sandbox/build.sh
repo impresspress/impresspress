@@ -77,11 +77,7 @@
 # checkout silently builds a bundle without the recursive-directory overlay
 # (`cli/helpers/overlays.rs`), so `dist/seed/` never appears and the sanity
 # check below fails with no hint that the CLI is the problem. Build a current
-# one with `scripts/check-cargo-lock.sh crates/impresspress`, then
-# `cargo install --path crates/impresspress --locked` (add `--root ./out` to
-# keep it out of `~/.cargo/bin`), and point this at it. The check comes first
-# because `cargo install --locked` builds against a stale lock without an
-# error.
+# one with `just build-debug` and point this at it: `target/debug/impresspress`.
 #
 # `--check` verifies every `seeds/<name>/manifest.json` against its `site/**`
 # and, when the seed has them, its `sandbox.json` (which names the title its
@@ -116,7 +112,7 @@ log() { printf '==> %s\n' "$*" >&2; }
 
 # Resolved at this point, while the caller's cwd is still current: the build
 # below runs
-# from `$HERE`, so a relative override (`IMPRESSPRESS=./out/bin/impresspress`,
+# from `$HERE`, so a relative override (`IMPRESSPRESS=target/debug/impresspress`,
 # typed from the repo root) would otherwise be looked up against
 # `examples/dev-sandbox/` and not be found. `|| true` because `set -e` is on
 # and "not found" is reported by the check further down, with instructions.
@@ -384,9 +380,8 @@ node "$HERE/check-runtime-markers.mjs" "$SITE_PKG_DIR/impresspress_web_bg.wasm" 
 #    impresspress-web itself, and copies the wasm from it unchanged.
 [ -n "$IMPRESSPRESS_BIN" ] || {
   echo "build.sh: no impresspress CLI on PATH (or at \$IMPRESSPRESS='${IMPRESSPRESS:-}')." >&2
-  echo "  '$REPO/scripts/check-cargo-lock.sh' '$REPO/crates/impresspress'" >&2
-  echo "  cargo install --path '$REPO/crates/impresspress' --locked --root '$REPO/out'" >&2
-  echo "  IMPRESSPRESS='$REPO/out/bin/impresspress' examples/dev-sandbox/build.sh" >&2
+  echo "  just build-debug    (in $REPO)" >&2
+  echo "  IMPRESSPRESS='$REPO/target/debug/impresspress' examples/dev-sandbox/build.sh" >&2
   exit 1
 }
 

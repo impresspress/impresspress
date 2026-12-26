@@ -19,8 +19,8 @@
 # downloads is the site's own files.
 #
 # `IMPRESSPRESS=/path/to/impresspress` names the CLI that assembles the bundle.
-# The default is the one on `PATH`; build a current one with
-# `cargo build --locked -p impresspress`.
+# The default is the one on `PATH`; `just build-debug` builds a current one,
+# `target/debug/impresspress`.
 #
 # The last line of stdout is the absolute path of the finished bundle.
 
@@ -67,7 +67,7 @@ if [ -n "$OUT" ]; then
   esac
 fi
 IMPRESSPRESS_BIN="$(command -v "${IMPRESSPRESS:-impresspress}" || true)"
-[ -n "$IMPRESSPRESS_BIN" ] || die "no impresspress on PATH; build one with 'cargo build --locked -p impresspress' and name it in \$IMPRESSPRESS"
+[ -n "$IMPRESSPRESS_BIN" ] || die "no impresspress on PATH; build one with 'just build-debug' in $REPO and run IMPRESSPRESS='$REPO/target/debug/impresspress' examples/pages-sandbox/build.sh"
 IMPRESSPRESS_BIN="$(absolute "$IMPRESSPRESS_BIN")"
 
 if [ -n "$PKG_DIR" ]; then

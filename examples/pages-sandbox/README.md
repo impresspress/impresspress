@@ -13,18 +13,18 @@ what such a sandbox keeps, shows and allows.
 
 ## Build and serve
 
-From the root of the repository:
+With the tools the [README of the repository](../../README.md) installs, from
+its root:
 
 ```sh
-scripts/build-sandbox-runtime.sh pkg-dev     # the program; takes minutes
-cargo build --locked -p impresspress         # the command that makes the bundle
-IMPRESSPRESS=target/debug/impresspress \
-  examples/pages-sandbox/build.sh --pkg-dir crates/impresspress-web/pkg-dev
+just build-debug     # the command that makes the bundle; takes minutes
+IMPRESSPRESS=target/debug/impresspress examples/pages-sandbox/build.sh     # compiles the program, minutes too
 python3 -m http.server 8080 -d examples/pages-sandbox/dist
 ```
 
-Then open `http://localhost:8080/`. Without `--pkg-dir` the script compiles the
-program itself. `--out DIR` puts the bundle in another directory. The last line
+Then open `http://localhost:8080/`. The next time,
+`--pkg-dir crates/impresspress-web/pkg-dev` takes the program that is compiled
+already. `--out DIR` puts the bundle in another directory. The last line
 the script prints is where the bundle is.
 
 ## Change the example
