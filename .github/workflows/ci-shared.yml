@@ -1753,6 +1753,17 @@ jobs:
           npm ci
           npx playwright install chromium webkit --with-deps
 
+      # The spec holds the bar to 100 px in a window of 320 px. The runner's own
+      # system font, DejaVu Sans, is wider than the fonts of phones: in it the
+      # bar's links take one more line at that width, 120 px in all. Noto Sans
+      # is nearer to a phone's. The check fails the job if it is not the one
+      # pages get.
+      - name: Install a system font as wide as a phone's
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-core
+          fc-match system-ui | tee /dev/stderr | grep -q 'Noto Sans'
+
       - name: Serve the bundle in background (port 8083)
         run: |
           python3 -m http.server 8083 -d "$PAGES_DIST" &
