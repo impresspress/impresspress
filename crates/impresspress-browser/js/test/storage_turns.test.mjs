@@ -26,7 +26,7 @@ import {
     storagePutStreamFinish,
     storagePutStreamStart,
 } from '../bridge.js';
-import { endBrowser, failCloseOn, failNextOpen, hold, installMemoryOpfs, logged, settled } from './memory_opfs.mjs';
+import { endBrowser, failCloseOn, failNextOpen, failNextRemove, hold, installMemoryOpfs, logged, settled, webkit } from './memory_opfs.mjs';
 
 beforeEach(installMemoryOpfs);
 
@@ -476,6 +476,32 @@ for (const [stored, store] of [
         assert.equal(await read('site', 'a.crswap'), 'an object');
     });
 }
+
+for (const [whose, importIt] of [
+    ["this worker's", () => import('../bridge.js')],
+    ["another worker's", () => import('../bridge.js?another-worker')],
+]) {
+    test(`an upload called like a swap file arrives whole where a file being written can be removed (${whose})`, async () => {
+        webkit.removesWritten = true;
+        const uploading = await importIt();
+        const id = await uploading.storagePutStreamStart('site', 'blog/a.crswap');
+        await uploading.storagePutStreamChunk(id, bytes('an '));
+        await removeLeftSwapFiles();
+        await uploading.storagePutStreamChunk(id, bytes('object'));
+        await uploading.storagePutStreamFinish(id, 'text/plain');
+        assert.equal(await read('site', 'blog/a.crswap'), 'an object');
+    });
+}
+
+test('what such an upload that ended badly could not remove is tidied up', async () => {
+    const id = await storagePutStreamStart('site', 'a.crswap');
+    failCloseOn.add('a.crswap');
+    failNextRemove.set('a.crswap', 'UnknownError');
+    await assert.rejects(storagePutStreamFinish(id, 'text/plain'), { name: 'QuotaExceededError' });
+    assert.deepEqual(await leftFiles(), ['storage/site/a.crswap']);
+    await removeLeftSwapFiles();
+    assert.deepEqual(await leftFiles(), []);
+});
 
 /** Leave these files, as a write that broke off leaves its swap file. */
 const leave = async (...paths) => {
