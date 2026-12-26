@@ -519,9 +519,9 @@ impl Context for BootContext {
 /// `web_sys::window()` is `None` in a service worker, so the global is reached
 /// as a [`web_sys::ServiceWorkerGlobalScope`]. These requests are *not* served
 /// by this worker's own fetch handler (a worker does not intercept its own
-/// outgoing requests), and the bundle additionally adds [`seed::ROOT`] to the
-/// service worker's bypass list so a page asking for the same files reaches
-/// the static host too.
+/// outgoing requests). A page that asks for the same files reaches the static
+/// host too where [`seed::ROOT`] is on the worker's bypass list, which is
+/// everywhere but in a workspace that offers pages only.
 pub(crate) struct SwFetch;
 
 impl SwFetch {

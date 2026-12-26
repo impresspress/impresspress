@@ -16,8 +16,8 @@
 
   const SEND = 'Send message';
   const SENT = 'Thank you. Your message was sent.';
-  const SENT_ON_DRAFT =
-    'This site is a draft, so the message stayed in this browser.';
+  const ON_DRAFT = 'This site is a draft, so the message stayed in this browser.';
+  const UNDER_BAR = 'Open Messages in the bar at the bottom to read it.';
   const NOT_SENT = 'Your message was not sent. Please check your connection and try again.';
   const ENOUGH = 'That is enough messages for now. Please try again in an hour.';
   const TOO_LONG = 'Your message is too long. Please keep it under 4,000 characters.';
@@ -148,10 +148,11 @@
             if (field.value === typed[name]) field.value = '';
           }
         }
-        // The bar over a draft defines this name. A mark in the page itself would
-        // go online with a copy of it.
-        const draft = customElements.get('impresspress-draft-bar');
-        status.textContent = taken && draft ? `${say} ${SENT_ON_DRAFT}` : say;
+        // The bar over a draft defines this name, and says whether it is drawn: in
+        // the workspace's preview it is not. A mark in the page itself would go
+        // online with a copy of it.
+        const bar = taken && customElements.get('impresspress-draft-bar');
+        status.textContent = [say, bar && ON_DRAFT, bar && bar.drawn && UNDER_BAR].filter(Boolean).join(' ');
         // In the next frame: Firefox first scrolls back to a field that has the
         // focus and was emptied.
         requestAnimationFrame(() => status.scrollIntoView({ block: 'nearest' }));

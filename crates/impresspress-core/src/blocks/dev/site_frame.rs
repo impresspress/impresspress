@@ -11,6 +11,9 @@
 //! [`SiteFrameBlock`] stands in front of `wafer-run/web`: it hands the request
 //! on, and [`framed`] puts both on the answer. Nothing of this is in the site.
 //! Its files, its generations and its download are what was written.
+//!
+//! One answer is not the site's: a site without a start page has nothing at
+//! `/`, and whoever opens it is told so, with the way to the workspace.
 
 use wafer_block::{
     http_codec,
@@ -19,11 +22,11 @@ use wafer_block::{
 use wafer_run::{
     context::Context,
     streams::output::{BufferedResponse, TerminalNotResponse},
-    Block, BlockCategory, BlockInfo, InputStream, InstanceMode, LifecycleEvent, Message, MetaEntry,
-    MetaGet, OutputStream, WaferError,
+    Block, BlockCategory, BlockInfo, ErrorCode, InputStream, InstanceMode, LifecycleEvent, Message,
+    MetaEntry, MetaGet, OutputStream, WaferError,
 };
 
-use crate::{builder::ImpresspressBuilder, flows::site_main, pages_site};
+use crate::{builder::ImpresspressBuilder, flows::site_main, http::ResponseBuilder, pages_site};
 
 /// Registered block name.
 pub const BLOCK_NAME: &str = "impresspress/dev-site-frame";
@@ -114,6 +117,8 @@ impl Block for SiteFrameBlock {
     async fn handle(&self, ctx: &dyn Context, msg: Message, input: InputStream) -> OutputStream {
         let method = msg.get_meta(http_codec::META_HTTP_METHOD).to_string();
         let host = msg.header("host").to_string();
+        let start = msg.path() == "/";
+        let in_a_frame = msg.header("sec-fetch-dest") == "iframe";
         let answer = ctx.call_block(SITE_BLOCK, msg, input).await;
         match answer.collect_buffered().await {
             Ok(answer) | Err(TerminalNotResponse::Halt(answer)) => {
@@ -122,6 +127,12 @@ impl Block for SiteFrameBlock {
             }
             Err(ended) => {
                 let mut error = WaferError::from(ended);
+                if start && error.code == ErrorCode::NotFound {
+                    return ResponseBuilder::new()
+                        .status(404)
+                        .set_header("Content-Security-Policy", &content_security_policy(&host))
+                        .body(no_start_page(in_a_frame), "text/html; charset=utf-8");
+                }
                 error.meta.push(policy(&host));
                 OutputStream::error(error)
             }
@@ -135,6 +146,38 @@ impl Block for SiteFrameBlock {
     ) -> Result<(), WaferError> {
         Ok(())
     }
+}
+
+/// What is at `/` in a site that has no `index.html`: that it has none, and
+/// the way to where one is made. A page of the sandbox's own, with a style of
+/// its own and no script, so that it holds to the policy it is answered with.
+///
+/// `in_a_frame` it is the workspace's preview, and the way leads to where the
+/// reader is: it would open the workspace inside itself.
+fn no_start_page(in_a_frame: bool) -> Vec<u8> {
+    let page = maud::html! {
+        (maud::DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width,initial-scale=1";
+                title { "No start page yet" }
+                style {
+                    "body { max-width: 34em; margin: 15vh auto; padding: 0 1.25em; \
+                     font: 1.0625em/1.6 system-ui, sans-serif } \
+                     h1 { font-size: 1.5em; line-height: 1.3 }"
+                }
+            }
+            body {
+                h1 { "This site has no start page yet" }
+                p { "The start page is the file " code { "site/index.html" } ". Once it is there, it opens here." }
+                @if !in_a_frame {
+                    p { a href=(super::ENTER_PATH) { "Change this site" } }
+                }
+            }
+        }
+    };
+    page.into_string().into_bytes()
 }
 
 /// The runtime's own route table with [`SiteFrameBlock`] wherever the site

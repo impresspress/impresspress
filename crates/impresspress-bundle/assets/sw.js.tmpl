@@ -648,7 +648,8 @@ self.addEventListener('fetch', (event) => {
     // own script, the boot loader, the PWA and asset manifests, the wasm-pack
     // / bundler output, the shell's vendored files, Cloudflare's `/cdn-cgi/`
     // namespace, and whatever the app adds (`--extra-bypass-prefix`,
-    // `--extra-bypass-exact`; `/seed/` in a 'site' or 'workspace' bundle).
+    // `--extra-bypass-exact`; `/seed/` in a 'site' bundle and in a
+    // 'workspace' that offers everything).
     // `/` and `/index.html` are intentionally INTERCEPTED unless the app
     // lists them, so the consumer's router can render a UI block at root.
     // An app that lists `/` keeps a document of its own there and serves the

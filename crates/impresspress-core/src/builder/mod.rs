@@ -455,6 +455,13 @@ impl ImpresspressBuilder {
         self
     }
 
+    /// Register a route that was made elsewhere: a block that knows its own
+    /// routes hands them over whole.
+    pub fn add_extra_route(mut self, route: ExtraRoute) -> Self {
+        self.extra_routes.push(route);
+        self
+    }
+
     /// Register a route whose block's endpoint declarations ARE its
     /// authorization model: `access` is a floor, and any path under `prefix`
     /// that the block has not declared a `BlockEndpoint` for requires a
