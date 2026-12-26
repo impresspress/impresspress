@@ -17,7 +17,7 @@ under seeds/ (__pycache__, a dotted directory) is not a seed and is skipped.
 Each seed is checked on its own: a seed that cannot be read or generated
 reports its own line and the next seed is still checked.
 
-Usage: seeds/check-seeds.py
+Usage: seeds/check-seeds.py [--seeds-dir DIR]
 
 Exits non-zero naming every problem. This is what `build.sh --check` runs,
 and what a plain `build.sh` runs before building anything: a manifest that
@@ -34,9 +34,10 @@ import seedlib  # noqa: E402
 
 def problems_for(seed: pathlib.Path) -> list:
     manifest_path = seed / "manifest.json"
+    rewrite = seedlib.command("write-manifest.py", seed.parent, seed.name)
     if not manifest_path.is_file():
-        return [f"{manifest_path}: missing — run seeds/write-manifest.py {seed.name}"]
-    regenerate = f"regenerate with seeds/write-manifest.py {seed.name}"
+        return [f"{manifest_path}: missing — run {rewrite}"]
+    regenerate = f"regenerate with {rewrite}"
     try:
         committed = json.loads(manifest_path.read_text())
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
@@ -76,7 +77,7 @@ def problems_for(seed: pathlib.Path) -> list:
                 source = (
                     f"{seedlib.GUIDE_PATH}"
                     if key == "guide"
-                    else f"{seedlib.LLMS_PREAMBLE.name} + {seedlib.GUIDE_PATH}"
+                    else f"{seedlib.LLMS_PREAMBLE} + {seedlib.GUIDE_PATH}"
                 )
                 problems.append(
                     f"sandbox.{key}: manifest.json declares {before}, {source} gives {after}"
@@ -128,14 +129,18 @@ def check(seeds: list) -> list:
 
 
 def main() -> None:
-    seeds = seedlib.seed_dirs()
+    seeds_dir = seedlib.argument_parser(__doc__).parse_args().seeds_dir
+    if not seeds_dir.is_dir():
+        raise SystemExit(f"{seeds_dir}: no such directory")
+    seeds = seedlib.seed_dirs(seeds_dir)
     if not seeds:
-        raise SystemExit(f"{seedlib.SEEDS_DIR}: no seed directories")
+        raise SystemExit(f"{seeds_dir}: no seed directories")
     problems = check(seeds)
     if problems:
         raise SystemExit(
             "\n".join(problems)
-            + "\n\nEach line names its fix: regenerate a manifest with seeds/write-manifest.py <name>, "
+            + "\n\nEach line names its fix: regenerate a manifest with "
+            f"{seedlib.command('write-manifest.py', seeds_dir, '<name>')}, "
             "restore a vendored file with seeds/vendor.py <name>, give a seed its own title in its "
             "sandbox.json."
         )

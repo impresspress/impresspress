@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""What check-seeds.py says about a seed's boot title.
+"""What check-seeds.py says about a seed, and that the seed commands work in
+the seeds directory they are told.
 
-The title is the one piece of a seed's `sandbox.json` that no manifest
+The boot title is the one piece of a seed's `sandbox.json` that no manifest
 carries, so nothing downstream of the check would notice it missing: the
 build would fail late, or two seeds would ship boot pages nobody can tell
 apart. These run the check's own functions over copies of the real seeds.
@@ -14,6 +15,7 @@ import io
 import json
 import pathlib
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -33,10 +35,17 @@ def check(seeds: list) -> list:
         return check_seeds.check(seeds)
 
 
+def seeds_directory(test: unittest.TestCase) -> pathlib.Path:
+    """An empty directory for seeds, with the preamble their llms.txt opens with."""
+    tmp = pathlib.Path(tempfile.mkdtemp())
+    test.addCleanup(shutil.rmtree, tmp)
+    shutil.copy(SEEDS / seedlib.LLMS_PREAMBLE, tmp)
+    return tmp
+
+
 class BootTitle(unittest.TestCase):
     def setUp(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.tmp)
+        self.tmp = seeds_directory(self)
 
     def copy(self, name: str, as_name: str = None) -> pathlib.Path:
         target = self.tmp / (as_name or name)
@@ -108,8 +117,7 @@ class LlmsText(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.tmp)
+        self.tmp = seeds_directory(self)
 
     def test_the_committed_seeds_generate_ascii(self):
         for seed in seedlib.seed_dirs():
@@ -130,6 +138,65 @@ class LlmsText(unittest.TestCase):
         self.assertIn(f"{guide}:3", problems[0])
         self.assertIn("U+00A5", problems[0])
         self.assertIn("ASCII", problems[0])
+
+
+class SeedsDirectory(unittest.TestCase):
+    """`--seeds-dir`: a sandbox elsewhere keeps its seeds, and what its llms.txt
+    opens with, in a directory of its own."""
+
+    def setUp(self):
+        self.tmp = seeds_directory(self)
+        shutil.copytree(SEEDS / "blank", self.tmp / "other")
+
+    def run_command(self, script: str, *args) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-B", SEEDS / script, "--seeds-dir", self.tmp, *args],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_the_preamble_is_the_one_beside_the_seed(self):
+        preamble = self.tmp / seedlib.LLMS_PREAMBLE
+        preamble.write_text("# Another sandbox, from {template}\n", encoding="utf-8")
+        text = seedlib.staged_llms(self.tmp / "other").decode()
+        self.assertTrue(text.startswith("# Another sandbox, from blank\n"), text[:80])
+        # The manifest says what the file was before.
+        checked = self.run_command("check-seeds.py")
+        self.assertNotEqual(checked.returncode, 0)
+        self.assertIn("other: sandbox.llms", checked.stderr)
+
+    def test_a_manifest_is_written_and_checked_there(self):
+        (self.tmp / "other" / "site" / "new.html").write_text("<p>New</p>\n", encoding="utf-8")
+        checked = self.run_command("check-seeds.py")
+        self.assertNotEqual(checked.returncode, 0)
+        self.assertIn("site/new.html", checked.stderr)
+        # The fix it names is for this directory.
+        self.assertIn(f"seeds/write-manifest.py --seeds-dir {self.tmp}", checked.stderr)
+        self.assertEqual(self.run_command("write-manifest.py", "other").returncode, 0)
+        self.assertEqual(self.run_command("check-seeds.py").returncode, 0)
+
+    def test_a_seed_is_staged_anew_from_there(self):
+        sandbox = self.tmp / "sandbox"
+        (sandbox / "seed").mkdir(parents=True)
+        (sandbox / "seed" / "old.txt").write_text("from an earlier build", encoding="utf-8")
+        staged = self.run_command("stage-seed.py", "other", sandbox)
+        self.assertEqual(staged.returncode, 0, staged.stderr)
+        seed = self.tmp / "other"
+        files = {p.relative_to(sandbox).as_posix() for p in sandbox.rglob("*") if p.is_file()}
+        site = {f"seed/{p.relative_to(seed).as_posix()}" for p in (seed / "site").rglob("*") if p.is_file()}
+        self.assertEqual(
+            files, site | {"seed/manifest.json", "seed/guide.md", "seed/llms.txt", "boot-title.txt"}
+        )
+        self.assertEqual((sandbox / "seed" / "llms.txt").read_bytes(), seedlib.staged_llms(seed))
+        self.assertEqual(
+            (sandbox / "boot-title.txt").read_text(encoding="utf-8"), seedlib.boot_title(seed) + "\n"
+        )
+
+    def test_a_seed_that_is_not_there_is_named_with_those_that_are(self):
+        staged = self.run_command("stage-seed.py", "missing", self.tmp)
+        self.assertNotEqual(staged.returncode, 0)
+        self.assertIn("no seed named 'missing'", staged.stderr)
+        self.assertIn("available: other", staged.stderr)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,10 @@
 """What a seed directory is, for the generator and the check.
 
-A seed is `seeds/<name>/`: a `site/` tree that becomes generation 0 of a
+A seed is `<seeds directory>/<name>/`. This sandbox's are here, in
+`examples/dev-sandbox/seeds/`; another sandbox has a directory of its own, and
+the commands beside this file take it as `--seeds-dir`.
+
+A seed is a `site/` tree that becomes generation 0 of a
 fresh sandbox, and a `manifest.json` that lists every file of it with the
 sha256, size and content type `impresspress-core::blocks::dev::seed` verifies
 at boot. A seed may also carry `sandbox.json` (its template name, the title
@@ -14,11 +18,12 @@ checked against it (`check-seeds.py`); it is never hand-edited.
 
 A seed with a sandbox block also has an `llms.txt` — what a reader that has
 not entered the sandbox yet is told about it. It is not a file in the seed
-directory: `llms_text` generates it from `seeds/llms-preamble.md` (what every
-sandbox says: what this is, how to get in) followed by the seed's own
-`guide.md`, so the building instructions exist once. The manifest's sandbox
+directory: `llms_text` generates it from the `llms-preamble.md` beside the seed
+(what every sandbox built from that seeds directory says: what this is, how to
+get in) followed by the seed's own `guide.md`, so the building instructions exist once. The manifest's sandbox
 block declares its hash and `build.sh` writes the file when it stages a seed.
 """
+import argparse
 import hashlib
 import json
 import pathlib
@@ -29,7 +34,33 @@ class SeedError(Exception):
     """A seed that cannot be generated or checked; the message names the file and the fix."""
 
 
+# The dev sandbox's seeds: the directory a command works in unless it is told
+# another with `--seeds-dir`.
 SEEDS_DIR = pathlib.Path(__file__).resolve().parent
+
+
+def argument_parser(doc: str) -> argparse.ArgumentParser:
+    """The argument parser of a seed command, with the one option they share."""
+    parser = argparse.ArgumentParser(
+        description=doc, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--seeds-dir",
+        metavar="DIR",
+        type=lambda given: pathlib.Path(given).resolve(),
+        default=SEEDS_DIR,
+        help="the directory the seeds are in (default: the dev sandbox's)",
+    )
+    return parser
+
+
+def command(script: str, seeds_dir: pathlib.Path, name: str = "") -> str:
+    """How to run `script` on a seed of `seeds_dir`, for a message that names the fix."""
+    words = [f"seeds/{script}"]
+    if seeds_dir != SEEDS_DIR:
+        words += ["--seeds-dir", str(seeds_dir)]
+    return " ".join(words + ([name] if name else []))
+
 
 # The runtime's block-name rule (paths::block_name_is_valid). Plan B reuses it
 # for the manifest's `template` name, so a seed directory and the template it
@@ -41,20 +72,20 @@ SEED_NAME = re.compile(r"[a-z](?!.*--)(?!.*-\Z)[a-z0-9-]{1,31}")
 MAX_FILE_BYTES = 512 * 1024
 
 
-def seed_dir(name: str) -> pathlib.Path:
-    """`seeds/<name>` for a valid seed name; a path or a bad name is refused."""
+def seed_dir(name: str, seeds_dir: pathlib.Path = SEEDS_DIR) -> pathlib.Path:
+    """`<seeds_dir>/<name>` for a valid seed name; a path or a bad name is refused."""
     if not SEED_NAME.fullmatch(name):
         raise SeedError(
             f"{name!r} is not a seed name: lowercase letters, digits and hyphens, "
             f"starting with a letter, 2 to 32 characters, no doubled or trailing hyphen"
         )
-    return SEEDS_DIR / name
+    return seeds_dir / name
 
 
-def seed_dirs() -> list:
-    """Every directory under seeds/ whose name is a seed name, in name order —
+def seed_dirs(seeds_dir: pathlib.Path = SEEDS_DIR) -> list:
+    """Every directory under `seeds_dir` whose name is a seed name, in name order —
     with or without a manifest, so a seed that has none is reported, not skipped."""
-    return sorted(p for p in SEEDS_DIR.iterdir() if p.is_dir() and SEED_NAME.fullmatch(p.name))
+    return sorted(p for p in seeds_dir.iterdir() if p.is_dir() and SEED_NAME.fullmatch(p.name))
 
 SCHEMA_VERSION = 1
 
@@ -130,31 +161,33 @@ MAX_TITLE_BYTES = 120
 LLMS_PATH = "llms.txt"
 MAX_LLMS_BYTES = 512 * 1024
 
-# What every sandbox's llms.txt opens with, whichever seed it was built from.
-LLMS_PREAMBLE = SEEDS_DIR / "llms-preamble.md"
+# What a sandbox's llms.txt opens with, whichever seed it was built from: this
+# file, beside the seeds.
+LLMS_PREAMBLE = "llms-preamble.md"
 # The one hole in it: the seed's template name.
 LLMS_TEMPLATE_HOLE = "{template}"
 
 
 def llms_text(template: str, guide: str, guide_path: pathlib.Path) -> str:
-    """The seed's llms.txt: the shared preamble, naming the template, then the
-    seed's guide verbatim. The guide is the single source of the building
+    """The seed's llms.txt: the preamble beside the seed, naming the
+    template, then the seed's guide verbatim. The guide is the single source of the building
     instructions — the same text `dev_read_reference` serves — so a reader
     that never gets as far as that tool is told exactly what one that does
-    is. `guide_path` is where `guide` was read from, for the refusals.
+    is. `guide_path` is where `guide` was read from, in the seed's directory.
 
     Plain ASCII, both halves (`require_ascii` says why)."""
+    preamble_path = guide_path.parent.parent / LLMS_PREAMBLE
     try:
-        preamble = LLMS_PREAMBLE.read_text(encoding="utf-8")
+        preamble = preamble_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
-        raise SeedError(f"{LLMS_PREAMBLE}: cannot be read ({e})")
+        raise SeedError(f"{preamble_path}: cannot be read ({e})")
     if preamble.count(LLMS_TEMPLATE_HOLE) != 1:
         raise SeedError(
-            f"{LLMS_PREAMBLE}: must name the template exactly once, as {LLMS_TEMPLATE_HOLE}"
+            f"{preamble_path}: must name the template exactly once, as {LLMS_TEMPLATE_HOLE}"
         )
     if not preamble.endswith("\n") or not guide.endswith("\n"):
-        raise SeedError(f"{LLMS_PREAMBLE} and the seed's {GUIDE_PATH} must each end with a newline")
-    require_ascii(LLMS_PREAMBLE, preamble)
+        raise SeedError(f"{preamble_path} and the seed's {GUIDE_PATH} must each end with a newline")
+    require_ascii(preamble_path, preamble)
     require_ascii(guide_path, guide)
     return preamble.replace(LLMS_TEMPLATE_HOLE, template) + "\n" + guide
 

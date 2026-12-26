@@ -1,0 +1,32 @@
+# A sandbox with an example site of plain pages.
+#
+# It runs the program of the dev sandbox (`examples/dev-sandbox/`) and offers
+# less: the pages of a site and nothing else (`[sandbox] offer` at the end).
+# `docs/dev-sandbox.md`, "A sandbox of pages only", says what that is. The
+# offer is a setting of the bundle and `impresspress build` reads one
+# impresspress.toml per directory, so this sandbox has a directory of its own.
+[app]
+name = "pages-sandbox"
+# The title of the seed being built. A build output, like `seed/`: build.sh
+# stages both from `seeds/bakery/`.
+title_file = "boot-title.txt"
+boot_redirect = "/"
+# What the boot page says under its title, for a person who waits and for an
+# agent that cannot run JavaScript.
+boot_notice = "boot-notice.html"
+
+# The site a new visitor starts with. The service worker fetches it on the
+# first visit.
+[[assets.overlay]]
+from = "seed"
+to = "seed"
+
+# The sandbox's own llms.txt, for a reader the service worker does not control
+# yet.
+[[assets.overlay]]
+from = "seed/llms.txt"
+to = "llms.txt"
+
+[sandbox]
+mode = "workspace"
+offer = "pages"

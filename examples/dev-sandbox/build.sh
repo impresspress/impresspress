@@ -134,57 +134,15 @@ check_seed() {
   python3 "$HERE/seeds/check-seeds.py"
 }
 
-# Copy the chosen seed into seed/, the directory impresspress.toml overlays
-# onto dist/seed/. `[[assets.overlay]]` takes no parameters and the CLI has
-# no environment substitution for it, so choosing a seed means staging it
-# under the one name the overlay knows. Only what the manifest describes is
-# staged: seeds/<name>/ may carry source files (a vendor pin, say) that are
-# not bundle content.
+# Put the chosen seed where impresspress.toml looks for one: seed/, which it
+# overlays onto dist/seed/, and boot-title.txt. seeds/stage-seed.py says what
+# is staged and why.
 stage_seed() {
-  local src="$HERE/seeds/$SEED"
-  if [ ! -f "$src/manifest.json" ]; then
-    local available
-    available="$(python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import seedlib; print(" ".join(p.name for p in seedlib.seed_dirs() if (p / "manifest.json").is_file()))' "$HERE/seeds")"
-    echo "build.sh: no seed named '$SEED' under $HERE/seeds/ — available: ${available:-(none)}" >&2
-    exit 1
-  fi
   log "staging seeds/$SEED into seed/"
-  rm -rf "$HERE/seed" "$HERE/boot-title.txt"
-  mkdir -p "$HERE/seed"
-  cp "$src/manifest.json" "$HERE/seed/manifest.json"
-  cp -R "$src/site" "$HERE/seed/site"
-  # The guide rides the bundle when the seed carries a sandbox block; the
-  # manifest names it, so a seed with one and no file fails the check above.
-  if [ -f "$src/guide.md" ]; then cp "$src/guide.md" "$HERE/seed/guide.md"; fi
-  # llms.txt is generated, not copied: seedlib builds it from
-  # seeds/llms-preamble.md and the seed's guide, exactly as it hashed it for
-  # the manifest. It is staged at seed/llms.txt, which the bundle then carries
-  # twice (impresspress.toml): at /seed/llms.txt, where the importer fetches
-  # and verifies it like the guide, and at /llms.txt, where the static host
-  # answers a reader that has no service worker. A seed with no sandbox block
-  # has none — and impresspress.toml's overlay of it then fails the build,
-  # which is right: this deployment is the sandbox.
-  #
-  # The boot page's title is staged the same way and for the same reason: it
-  # is the seed's (sandbox.json), and impresspress.toml's `[app] title_file`
-  # names the one file it is staged to. Beside seed/, not inside it — seed/ is
-  # overlaid onto the bundle wholesale, and the title is the boot page's, not
-  # a file anything fetches.
-  python3 -B - "$HERE/seeds" "$SEED" "$HERE/seed/llms.txt" "$HERE/boot-title.txt" <<'STAGESANDBOX'
-import pathlib, sys
-sys.path.insert(0, sys.argv[1])
-import seedlib
-try:
-    seed = seedlib.seed_dir(sys.argv[2])
-    text = seedlib.staged_llms(seed)
-    title = seedlib.boot_title(seed)
-except seedlib.SeedError as e:
-    raise SystemExit(f"build.sh: {e}")
-if text is not None:
-    pathlib.Path(sys.argv[3]).write_bytes(text)
-if title is not None:
-    pathlib.Path(sys.argv[4]).write_text(title + "\n", encoding="utf-8")
-STAGESANDBOX
+  python3 -B "$HERE/seeds/stage-seed.py" "$SEED" "$HERE" || {
+    echo "build.sh: could not stage the seed '$SEED'" >&2
+    exit 1
+  }
 }
 
 # The browser toolchain (`compiler/`) is 365 MiB of composed wasm and takes

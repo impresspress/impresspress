@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 280">
+  <!-- board -->
+  <rect x="30" y="214" width="340" height="24" rx="12" fill="#a8703d"/>
+  <!-- loaf -->
+  <path d="M70 216C54 130 112 66 200 66s146 64 130 150z" fill="#c9803a"/>
+  <path d="M96 206c-8-66 38-116 104-116s112 50 104 116z" fill="#dc9a4e"/>
+  <g fill="none" stroke="#fbe6bd" stroke-width="10" stroke-linecap="round">
+    <path d="M146 122c18 14 26 36 24 62"/>
+    <path d="M192 108c18 18 26 44 22 76"/>
+    <path d="M240 114c16 18 22 42 18 68"/>
+  </g>
+  <!-- wheat -->
+  <g fill="none" stroke="#c4921f" stroke-width="4" stroke-linecap="round">
+    <path d="M286 262C312 226 336 176 344 122"/>
+    <path d="M318 262C340 232 360 194 370 150"/>
+  </g>
+  <g fill="#f0ad2e">
+    <ellipse cx="346" cy="108" rx="7" ry="15" transform="rotate(8 346 108)"/>
+    <ellipse cx="333" cy="134" rx="7" ry="14" transform="rotate(-28 333 134)"/>
+    <ellipse cx="354" cy="138" rx="7" ry="14" transform="rotate(44 354 138)"/>
+    <ellipse cx="327" cy="160" rx="7" ry="14" transform="rotate(-24 327 160)"/>
+    <ellipse cx="372" cy="138" rx="6" ry="13" transform="rotate(12 372 138)"/>
+    <ellipse cx="359" cy="164" rx="6" ry="13" transform="rotate(-24 359 164)"/>
+    <ellipse cx="378" cy="168" rx="6" ry="13" transform="rotate(46 378 168)"/>
+    <ellipse cx="350" cy="188" rx="6" ry="13" transform="rotate(-20 350 188)"/>
+  </g>
+</svg>

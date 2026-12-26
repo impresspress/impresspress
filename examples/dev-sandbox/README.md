@@ -65,6 +65,12 @@ A seed is what a fresh origin boots with (generation 0). Each lives under
 - `seeds/check-seeds.py` — what `build.sh --check` runs: every manifest
   equals what the generator would write, and every vendored file matches its
   pin.
+- `seeds/stage-seed.py` — what `build.sh` puts the chosen seed in place with.
+
+`write-manifest.py`, `check-seeds.py` and `stage-seed.py` take `--seeds-dir DIR`
+for the seeds of another sandbox.
+[`examples/pages-sandbox/`](../pages-sandbox/README.md) keeps its own that way,
+with a preamble of its own.
 
 **Bumping Bootstrap:** edit `version` and the three URLs in
 `seeds/bootstrap/vendor.json`, and the version the guide and the welcome

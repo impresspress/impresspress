@@ -1,0 +1,67 @@
+# pages-sandbox
+
+A sandbox that opens on an example site of plain pages: a made-up bakery with a
+home page, an about page and a contact page. A visitor sends a message with its
+contact form and finds it back under **Messages**. They, or an AI agent in the
+same browser, change the pages into a site of their own.
+
+It runs in the visitor's browser, and every visitor gets a site of their own. It
+is the program of the [dev sandbox](../dev-sandbox/README.md) in a bundle that
+offers pages only (`[sandbox] offer = "pages"`).
+[`docs/dev-sandbox.md`](../../docs/dev-sandbox.md#a-sandbox-of-pages-only) says
+what such a sandbox keeps, shows and allows.
+
+## Build and serve
+
+From the root of the repository:
+
+```sh
+scripts/build-sandbox-runtime.sh pkg-dev     # the program; takes minutes
+cargo build --locked -p impresspress         # the command that makes the bundle
+IMPRESSPRESS=target/debug/impresspress \
+  examples/pages-sandbox/build.sh --pkg-dir crates/impresspress-web/pkg-dev
+python3 -m http.server 8080 -d examples/pages-sandbox/dist
+```
+
+Then open `http://localhost:8080/`. Without `--pkg-dir` the script compiles the
+program itself. `--out DIR` puts the bundle in another directory. The last line
+the script prints is where the bundle is.
+
+## Change the example
+
+| File | What it is |
+|---|---|
+| `seeds/bakery/site/` | The site a new visitor starts with |
+| `seeds/bakery/guide.md` | About the site, for whoever changes it |
+| `seeds/bakery/sandbox.json` | The title of the boot page, and the words the workspace suggests for an agent |
+| `seeds/llms-preamble.md` | What `/llms.txt` opens with; the guide follows it |
+| `boot-notice.html` | What the boot page says while the program loads |
+
+`seeds/bakery/manifest.json` is generated. Write it again after every change to
+the files above, `boot-notice.html` aside, and commit it with them:
+
+```sh
+examples/dev-sandbox/seeds/write-manifest.py --seeds-dir examples/pages-sandbox/seeds bakery
+examples/pages-sandbox/build.sh --check
+```
+
+The guide and the preamble are plain ASCII, because a static host serves
+`/llms.txt` without a character set.
+
+The site keeps to what the sandbox keeps, which
+`crates/impresspress-core/tests/pages_seed.rs` checks. Its pages link to each
+other by relative addresses, so that a downloaded copy opens from a disk.
+
+A changed example is for new visitors. In a browser that already has a site, that
+site stays as it is, also when nothing in it was changed: the example is
+imported once, on the first visit.
+
+## Test
+
+With the bundle served on port 8080:
+
+```sh
+cd crates/impresspress-web
+npm ci && npx playwright install chromium webkit
+TEST_PORT=8080 npm run e2e:pages
+```

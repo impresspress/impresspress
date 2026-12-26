@@ -1,0 +1,5 @@
+# Build outputs: the seed and the boot page's title as build.sh stages them,
+# and the finished bundle.
+/seed/
+/boot-title.txt
+/dist/

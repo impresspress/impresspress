@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "source_generation": null,
+  "site": [
+    {
+      "path": "about.html",
+      "sha256": "fcb32a3d5a954d7ce1af6f44593619c342d7627d34b0a45252e2809d02ae6101",
+      "size": 1256
+    },
+    {
+      "path": "contact.html",
+      "sha256": "d4344edbe0f36145a2a9e221c36a0bccc03031ba640c44fb25d82eccb895a09e",
+      "size": 1154
+    },
+    {
+      "path": "images/buns.svg",
+      "sha256": "cbfbdab0e9f7273482ca6ab078690ec9f80a7e4e5df0db46add11f2ab66e4b71",
+      "size": 921
+    },
+    {
+      "path": "images/loaf.svg",
+      "sha256": "4cb6010b41118ebcfd72f3627b41f2a18a617aa3779735b4e9aeaad920f328cc",
+      "size": 1395
+    },
+    {
+      "path": "images/shopfront.svg",
+      "sha256": "b7cc360b2d915e33f5d1e5fe4babc80d0b874db6108f6b360122376ab115619c",
+      "size": 2515
+    },
+    {
+      "path": "index.html",
+      "sha256": "30f6dd2792b9cb3d63604321c1af81ccac425abba8d3bd2564989ae274309ead",
+      "size": 2325
+    },
+    {
+      "path": "styles.css",
+      "sha256": "a89e92b2a7b8efc5dc487df73c9511dae090faf2c625fd8e6e6284afca694dd8",
+      "size": 2905
+    }
+  ],
+  "blocks": [],
+  "data": null,
+  "sandbox": {
+    "template": "bakery",
+    "suggested_prompt": "This is an example site for a bakery. Make it mine: ask me for the name of my business, what I offer and my opening hours. Then change the words, the colours and the opening hours. Keep the contact form.",
+    "guide": {
+      "path": "guide.md",
+      "sha256": "c42495671962457067de0d335c773a54702c074972eb0347f987a72a1ddebcc5",
+      "size": 1345
+    },
+    "llms": {
+      "path": "llms.txt",
+      "sha256": "766671ec1ec1b5d72167112e639bf349ab204f8bac7bf1e396eb6866ba011cc9",
+      "size": 3828
+    }
+  }
+}

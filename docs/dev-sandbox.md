@@ -167,6 +167,14 @@ own.
   `README.txt`: no runtime, no `seed/`, no data. A site that has a
   `README.txt` of its own keeps it.
 
+`examples/pages-sandbox/` is a sandbox of pages that starts with an example
+site: a home page, an about page and a contact page for a made-up bakery. Its
+[README](../examples/pages-sandbox/README.md) says how to build it, how to
+change the example, and what its tests run. Those run the app in Chromium, at
+the size of a desk and of a phone. The WebKit that Playwright drives has no file
+storage in a test's context, so there they cover what the boot page says in a
+browser that cannot start the app, and the contact form.
+
 A workspace that offers everything needs `export_shell`, the runtime its
 [export](#export) ships. One that offers pages must not have it.
 `impresspress build` refuses either mistake and says what to write instead.
@@ -539,3 +547,5 @@ somebody presses it.
   the full design, including every decision this guide only summarizes.
 - [`examples/dev-sandbox/README.md`](../examples/dev-sandbox/README.md) —
   building, serving and deploying the sandbox bundle itself.
+- [`examples/pages-sandbox/README.md`](../examples/pages-sandbox/README.md) —
+  the sandbox of pages with an example site.

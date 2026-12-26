@@ -1340,11 +1340,12 @@ jobs:
       - name: Clippy (no sandbox, wasm32)
         run: cargo clippy --locked -p impresspress-web --target wasm32-unknown-unknown -- -D warnings
 
-  # The two runtimes the dev-sandbox e2e jobs assemble their bundles from, built
+  # The two runtimes the sandbox e2e jobs assemble their bundles from, built
   # side by side here rather than one after the other inside those jobs:
-  # `wasm-opt` is most of what a build costs, about five minutes each, and
-  # neither e2e job needs anything else from the other. Only those two jobs
-  # depend on this one, so a failure here skips them and nothing else. It skips
+  # `wasm-opt` is most of what a build costs, about five minutes each, and no
+  # e2e job needs anything else from another. Only those three jobs
+  # (`e2e-dev-sandbox`, `e2e-dev-compile`, `e2e-pages-sandbox`) depend on this
+  # one, so a failure here skips them and nothing else. It skips
   # itself when they will not run.
   sandbox-runtime:
     name: Build sandbox runtime (${{ matrix.pkg }})
@@ -1697,6 +1698,106 @@ jobs:
             echo '```'
             grep 'dev-workspace:' /tmp/dev-sandbox-e2e.log \
               || echo '(no dev-workspace: lines — the run did not reach the site write)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The sandbox with an example site of plain pages: the workspace runtime the
+  # dev sandbox runs, in a bundle that offers pages only. Nothing is compiled
+  # here. The runtime and the CLI are the artifacts of the jobs it needs.
+  e2e-pages-sandbox:
+    name: E2E pages sandbox (browser WASM)
+    needs: [e2e-build, sandbox-runtime]
+    # Pinned for the reason `e2e-dev-sandbox` gives.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the workspace runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: impresspress-web-pkg-dev
+          path: crates/impresspress-web/pkg-dev
+
+      - name: Download impresspress binary
+        uses: actions/download-artifact@v4
+        with:
+          name: impresspress-bin
+          path: out/bin
+
+      # The script checks the seed against its manifest before it builds, and
+      # that the bundle is a sandbox of pages after. Its last stdout line is
+      # the dist path.
+      - name: Build the pages-sandbox bundle
+        run: |
+          set -o pipefail
+          chmod +x out/bin/impresspress
+          DIST="$(IMPRESSPRESS=out/bin/impresspress examples/pages-sandbox/build.sh --pkg-dir crates/impresspress-web/pkg-dev | tail -1)"
+          echo "PAGES_DIST=$DIST" >> "$GITHUB_ENV"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # A key of its own: the other jobs' entry holds Chromium alone.
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-webkit-${{ runner.os }}-${{ hashFiles('crates/impresspress-web/package-lock.json') }}
+
+      - name: Install Playwright
+        working-directory: crates/impresspress-web
+        run: |
+          npm ci
+          npx playwright install chromium webkit --with-deps
+
+      - name: Serve the bundle in background (port 8083)
+        run: |
+          python3 -m http.server 8083 -d "$PAGES_DIST" &
+          echo $! > /tmp/pages-http-pid
+          for _ in $(seq 1 30); do
+            if curl -sf http://localhost:8083/sw.js > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://localhost:8083/seed/manifest.json > /dev/null
+
+      # `pipefail` for the reason `e2e-dev-sandbox` gives at the same step.
+      - name: Run pages sandbox e2e (browser WASM, port 8083)
+        working-directory: crates/impresspress-web
+        env:
+          TEST_PORT: 8083
+        run: |
+          set -o pipefail
+          npm run e2e:pages 2>&1 | tee /tmp/pages-sandbox-e2e.log
+
+      - name: Stop server
+        if: always()
+        run: |
+          if [ -f /tmp/pages-http-pid ]; then
+            kill "$(cat /tmp/pages-http-pid)" 2>/dev/null || true
+          fi
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-pages-sandbox
+          path: crates/impresspress-web/playwright-report/
+          retention-days: 7
+
+      # A number to compare, with no threshold.
+      - name: Record the first visit
+        if: always()
+        run: |
+          {
+            echo '## Pages sandbox: first visit (no threshold)'
+            echo
+            echo '```'
+            grep 'pages-sandbox: first visit' /tmp/pages-sandbox-e2e.log || echo 'not measured'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -2544,6 +2645,7 @@ jobs:
       - sandbox-runtime
       - e2e-dev-sandbox
       - e2e-dev-compile
+      - e2e-pages-sandbox
       - e2e-visual
       - products-browser
       - product-examples

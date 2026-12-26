@@ -1,0 +1,190 @@
+/* The colours of the whole site. Change them here. */
+:root {
+  --text: #3b2a20;
+  --background: #fffdf8;
+  --panel: #fbf0da;
+  --line: #e6d3b1;
+  --accent: #9a3f18;
+  --awning: #f0ad2e;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  margin: 0;
+  background: var(--background);
+  color: var(--text);
+  font: 1.125rem/1.6 system-ui, sans-serif;
+}
+
+h1,
+h2 {
+  margin: 0 0 0.5em;
+  font-family: Georgia, serif;
+  line-height: 1.15;
+}
+
+h1 {
+  font-size: clamp(2.25rem, 7vw, 3.5rem);
+}
+
+h2 {
+  font-size: 1.625rem;
+}
+
+p {
+  margin: 0 0 1em;
+}
+
+a {
+  color: var(--accent);
+}
+
+a:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+
+img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+/* Top of every page: a striped awning and the links to the pages. */
+.site-header {
+  padding-top: 14px;
+  background: repeating-linear-gradient(90deg, var(--awning) 0 28px, #ffffff 28px 56px) top / 100% 14px no-repeat;
+  border-bottom: 1px solid var(--line);
+}
+
+.site-header nav,
+main,
+.site-footer p {
+  max-width: 64rem;
+  margin: 0 auto;
+  padding: 0 1.25rem;
+}
+
+.site-header nav {
+  display: flex;
+  gap: 1.5rem;
+}
+
+.site-header a {
+  padding: 0.75rem 0;
+  border-bottom: 3px solid transparent;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.site-header a:hover,
+.site-header a[aria-current="page"] {
+  border-bottom-color: var(--awning);
+}
+
+main {
+  flex-grow: 1;
+  width: 100%;
+  padding-top: 2.5rem;
+  padding-bottom: 3.5rem;
+}
+
+/* Home */
+.lead {
+  font-size: 1.375rem;
+}
+
+.columns {
+  display: grid;
+  gap: 2.5rem;
+  margin-top: 2.5rem;
+}
+
+.opening-hours {
+  padding: 1.5rem;
+  border-radius: 12px;
+  background: var(--panel);
+}
+
+.opening-hours ul,
+.this-week ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.opening-hours li + li,
+.this-week li + li {
+  margin-top: 0.5rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--line);
+}
+
+.this-week img {
+  margin: 1.5rem auto 0;
+}
+
+/* Contact */
+.contact {
+  max-width: 36rem;
+}
+
+impresspress-contact-form {
+  margin: 1.5rem 0 2rem;
+}
+
+impresspress-contact-form::part(field) {
+  border-color: #8a7460;
+  background: #ffffff;
+}
+
+impresspress-contact-form::part(button) {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+/* Bottom of every page */
+.site-footer {
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 1rem;
+}
+
+.site-footer p {
+  padding-top: 1.5rem;
+  padding-bottom: 1.5rem;
+}
+
+.site-footer a {
+  white-space: nowrap;
+}
+
+/* A wide window: text and picture side by side. */
+@media (min-width: 48rem) {
+  main {
+    padding-top: 4rem;
+    padding-bottom: 5rem;
+  }
+
+  .welcome,
+  .story,
+  .columns {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 3.5rem;
+    align-items: center;
+  }
+
+  .columns {
+    align-items: start;
+    margin-top: 4rem;
+  }
+}
