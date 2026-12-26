@@ -11,9 +11,12 @@
 //! keeps, serves, lists or describes something asks one of its methods, so
 //! what a sandbox of pages leaves out is read here and nowhere else.
 
-use super::paths::{self, PathError, WorkspaceArea};
 #[cfg(feature = "block-dev")]
 use super::Route;
+use super::{
+    paths::{self, PathError, WorkspaceArea},
+    retention::RETAINED_GENERATIONS,
+};
 use crate::pages_site;
 
 /// What a sandbox offers whoever works in it.
@@ -149,6 +152,7 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
              contains; use `dev_export_manifest` to see that without downloading.",
         ),
     ),
+    ("site_read_messages", None),
 ];
 
 impl Offer {
@@ -231,6 +235,24 @@ impl Offer {
         }
     }
 
+    /// What refuses a change that would take what is stored, the kept earlier
+    /// versions of the site included, to `would_be` bytes.
+    pub fn store_full(self, would_be: u64) -> String {
+        match self {
+            Self::Everything => format!(
+                "the write would take the workspace's stored blobs to {would_be} bytes; the \
+                 limit is {} bytes. Superseded and deleted content still counts until it is \
+                 collected.",
+                self.limits().max_stored_bytes
+            ),
+            Self::Pages => format!(
+                "The earlier versions of the site leave no room for a change of this size. The \
+                 last {RETAINED_GENERATIONS} are kept, and the oldest goes with each change \
+                 after that. Smaller changes still fit."
+            ),
+        }
+    }
+
     /// Whether blocks are written, compiled and run here.
     ///
     /// Everything that is there for a block's sake asks this one question:
@@ -244,6 +266,10 @@ impl Offer {
 
     /// Whether the site is shown with a bar at the end of its pages, and its
     /// answers carry the policy of a site of pages ([`super::site_frame`]).
+    ///
+    /// So is what the bar leads to: the workspace is a plain page for whoever
+    /// has the site made ([`super::page`]), and there is one with the site's
+    /// messages ([`super::messages`]).
     #[cfg(feature = "block-dev")]
     pub const fn frames_site(self) -> bool {
         matches!(self, Self::Pages)
@@ -262,7 +288,7 @@ impl Offer {
             | Route::ApiBlockCreate
             | Route::ApiBlockRemove
             | Route::ApiGuest => self.compiles(),
-            Route::BarScript => self.frames_site(),
+            Route::BarScript | Route::Messages | Route::MessagesScript => self.frames_site(),
             Route::Page
             | Route::Enter
             | Route::PageScript

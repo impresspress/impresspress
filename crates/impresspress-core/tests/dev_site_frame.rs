@@ -142,7 +142,16 @@ async fn ask(wafer: &Wafer, method: &str, path: &str) -> HttpResponseParts {
 }
 
 async fn ask_at(wafer: &Wafer, host: &str, method: &str, path: &str) -> HttpResponseParts {
-    let msg = build_http_message(method, path, "", "127.0.0.1", [("Host", host)]);
+    ask_with(wafer, method, path, &[("Host", host)]).await
+}
+
+async fn ask_with(
+    wafer: &Wafer,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> HttpResponseParts {
+    let msg = build_http_message(method, path, "", "127.0.0.1", headers.iter().copied());
     collect_http_response(wafer.run("site-main", msg, InputStream::empty()).await).await
 }
 
@@ -247,11 +256,54 @@ async fn an_answer_that_is_an_error_carries_both_policies_too() {
         assert_eq!(header(&answer, "Content-Type"), Some("application/json"));
         assert_both_policies(&wafer, &what, &answer).await;
     }
+}
 
-    let empty = runtime(stored(&[]).await, Offer::Pages).await;
-    let answer = ask(&empty, "GET", "/").await;
+/// Whoever deleted `index.html` opens `/` and finds the way back.
+#[tokio::test]
+async fn a_site_without_a_start_page_says_so_and_leads_to_the_workspace() {
+    let about = [FILES[1]];
+    let wafer = runtime(stored(&about).await, Offer::Pages).await;
+    let answer = ask(&wafer, "GET", "/").await;
     assert_eq!(answer.status, 404);
-    assert_both_policies(&empty, "a site with nothing in it", &answer).await;
+    assert_eq!(
+        header(&answer, "Content-Type"),
+        Some("text/html; charset=utf-8")
+    );
+    assert_both_policies(&wafer, "no start page", &answer).await;
+    let page = String::from_utf8(answer.body).expect("text");
+    assert!(
+        page.contains("<h1>This site has no start page yet</h1>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("<a href=\"/b/dev/enter\">Change this site</a>"),
+        "{page}"
+    );
+    assert!(!page.contains("<script"), "{page}");
+
+    // In the workspace's preview the way would open the workspace inside itself.
+    let framed = ask_with(
+        &wafer,
+        "GET",
+        "/",
+        &[("Host", HOST), ("Sec-Fetch-Dest", "iframe")],
+    )
+    .await;
+    let framed = String::from_utf8(framed.body).expect("text");
+    assert!(framed.contains("no start page yet"), "{framed}");
+    assert!(!framed.contains("<a "), "{framed}");
+
+    // Any other address that has nothing is what it was, and so is the rest
+    // of the site.
+    let hidden = ask(&wafer, "GET", "/.hidden").await;
+    assert_eq!(header(&hidden, "Content-Type"), Some("application/json"));
+    let about = ask(&wafer, "GET", "/about.html").await;
+    assert_eq!(about.body, with_the_bar(b"<h1>About</h1>"));
+
+    // The page is the draft's. A sandbox that offers everything leads to its
+    // login page, as every site does that has nothing at `/`.
+    let wafer = runtime(stored(&[]).await, Offer::Everything).await;
+    assert_eq!(ask(&wafer, "GET", "/").await.status, 302);
 }
 
 /// The same site in a sandbox that offers everything is what it was: no

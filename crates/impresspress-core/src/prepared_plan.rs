@@ -405,6 +405,10 @@ pub struct PreparedRoute {
     /// for a built-in route, whose undeclared policy is `declared_access`'s
     /// own fail-closed default.
     pub refine_undeclared: bool,
+    /// Consumer routes only: the page that signs a visitor in for this route
+    /// (`routing::ExtraRoute::signing_in_at`). Left out where there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_page: Option<String>,
 }
 
 /// Immutable, serializable ImpressPress structure.
@@ -965,6 +969,7 @@ mod tests {
                 block: "impresspress/system".into(),
                 dispatch_to: "impresspress/system".into(),
                 refine_undeclared: false,
+                sign_in_page: None,
             }],
             built_in_route_count: 1,
             block_settings: BTreeMap::new(),

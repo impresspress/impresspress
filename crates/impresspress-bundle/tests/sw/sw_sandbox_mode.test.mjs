@@ -102,14 +102,15 @@ for (const { sandbox, offer, variable } of WORKERS) {
     });
   }
 
-  test(`${built} leaves /seed/ to the static host only if it runs the site runtime`, async (t) => {
+  test(`${built} leaves /seed/ to the static host only if it runs the site runtime and offers more than pages`, async (t) => {
     captureConsole(t);
     const sw = await worker(variable);
 
     await sw.request('/seed/manifest.json');
-    // A worker with no sandbox has no seed to import, and the path is the
-    // runtime's like any other.
-    assert.deepEqual(sw.served, sandbox === 'none' ? ['/seed/manifest.json'] : []);
+    // A worker with no sandbox has no seed to import, and one of pages fetches
+    // its own. For a page the path is the runtime's like any other.
+    const runtimes = sandbox === 'none' || offer === 'pages';
+    assert.deepEqual(sw.served, runtimes ? ['/seed/manifest.json'] : []);
   });
 
   test(`${built} isolates a bypassed response only where blocks compile`, async (t) => {
