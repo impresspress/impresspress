@@ -42,15 +42,16 @@
     textarea { min-height: 9em; resize: vertical; }
     button { justify-self: start; padding-inline: 1.5em; cursor: pointer; }
     button[aria-disabled] { opacity: 0.6; cursor: default; }
-    [aria-invalid] { --wrong: inset 0 0 0 2px currentColor; box-shadow: var(--wrong); }
+    [aria-invalid] { box-shadow: inset 0 0 0 2px currentColor; }
     /* White, and black around it: one of the two shows on any page. The text
        colour would not do, as it is made for the ground inside the button.
        \`!important\` keeps the black where the page gives the part a shadow. */
     :focus-visible {
       outline: 2px solid #fff;
       outline-offset: 0;
-      box-shadow: 0 0 0 4px #000, var(--wrong, 0 0 transparent) !important;
+      box-shadow: 0 0 0 4px #000 !important;
     }
+    [aria-invalid]:focus-visible { box-shadow: 0 0 0 4px #000, inset 0 0 0 2px currentColor !important; }
     p { margin: 0; }
   `;
 
