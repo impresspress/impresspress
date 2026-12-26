@@ -45,12 +45,15 @@ const RECOVERY_RESTARTED = 'restarted';
 //   recovery all happen while holding it, so two tabs never do them at once.
 // - The record of deaths already recovered from, origin-wide in Cache
 //   Storage (RECOVERED_CACHE; the recovery's own cache wipe leaves it).
-//   sw.js gives each death an id; the tab that recovers writes it here
-//   before letting the lock go, and a tab that then finds its cause is for a
-//   recorded death does NOT replace the worker again: the one now there is
+//   sw.js gives each death an id; the tab that recovers writes it here once
+//   the replacement has ACTIVATED, and a tab that then finds its cause is for
+//   a recorded death does NOT replace the worker again: the one now there is
 //   what the first tab's recovery, or its reset, left. It boots onto it like
 //   any other load. Only "Reset" does not ask: it is there to erase, whatever
 //   another tab has done.
+//   Until the replacement has activated, the tab finds it coming in instead,
+//   and waits for it (`updateUnderway`). A replacement that never makes it
+//   leaves no record, so the next try replaces the dead worker again.
 //
 // A death is forgotten after RECOVERED_MAX_AGE_MS; nothing can still hold
 // its cause by then (a cause is acted on for STOP_CAUSE_MAX_AGE_MS).
@@ -61,6 +64,8 @@ const RECOVERED_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 // How long the shell waits to be controlled by the registered worker after
 // asking it to (`takeControl`).
 const CONTROL_WAIT_MS = 10_000;
+// How long it waits for an erase that another tab has begun (`withEraseLock`).
+const ERASE_WAIT_MS = 15_000;
 // The worker's script, and how a recovery replaces a dead worker.
 //
 // A dead worker is replaced IN PLACE: the recovery registers the same file
@@ -95,7 +100,7 @@ const CONTROL_WAIT_MS = 10_000;
 // deployment's hashed glue fails — the host no longer has that file — so the
 // browser cannot even evaluate it: `register()` rejects with a TypeError and
 // nothing is replaced. The recovery then ends on the stopped screen with the
-// cause (`recoveryFailed`), whose "Try again" registers under another new
+// cause (`startFailed`), whose "Try again" registers under another new
 // URL, one the CDN has never cached. Nothing is erased.
 const WORKER_URL = '/sw.js';
 // The stages of a failure (`STAGE_…` in sw.js) that this script tells apart.
@@ -111,6 +116,9 @@ const STAGE_OPEN = 'open';
 // at once. The cause is a sentence for the person, shown without the words
 // around it that every other cause needs (`stoppedText`).
 const STAGE_CONTENT = 'content';
+// Not one of the worker's: a step of this script failed, before any worker
+// said anything.
+const STAGE_SHELL = 'shell';
 // How long the shell waits for the app to answer, each time it asks
 // (`askApp`) — however many probes that takes. A pending Service Worker
 // response has no browser-level deadline, and a probe that could not be made
@@ -254,9 +262,26 @@ const ERASE_LOCK = '__impresspress_erase';
 // waiting for it or for an activation, so the two do not wait on each other.
 function holdEraseLock() {
     if (!(navigator.locks && navigator.locks.request)) return Promise.resolve(() => {});
-    return new Promise((held) => {
-        navigator.locks.request(ERASE_LOCK, () => new Promise((release) => held(release)));
+    return new Promise((held, refused) => {
+        withEraseLock(() => new Promise((release) => held(release))).catch(refused);
     });
+}
+
+// Run `act` holding ERASE_LOCK. Another tab may hold it for as long as somebody
+// leaves that tab's question open, so this fails after ERASE_WAIT_MS without
+// it: whoever waits here has a page that must go on to say something.
+async function withEraseLock(act) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ERASE_WAIT_MS);
+    try {
+        return await navigator.locks.request(ERASE_LOCK, { signal: controller.signal }, () => {
+            clearTimeout(timer);
+            return act();
+        });
+    } catch (e) {
+        if (!controller.signal.aborted) throw e;
+        throw new Error('the app is being reset in another tab');
+    }
 }
 
 // An empty file that says an erase was begun, for as long as it has not got to
@@ -322,7 +347,8 @@ async function eraseData() {
 }
 
 // Run `act` holding RECOVERY_LOCK, where the browser has Web Locks; without
-// them, just run it (RECOVERY_LOCK says what is given up then).
+// them, just run it: two tabs may then both replace the worker, which costs a
+// second restart and nothing that is stored.
 function underRecoveryLock(act) {
     if (navigator.locks && navigator.locks.request) {
         return navigator.locks.request(RECOVERY_LOCK, act);
@@ -357,12 +383,25 @@ async function recoveryOf(failure) {
 }
 
 // Record that the death `failure` is about has been recovered from. Called
-// holding RECOVERY_LOCK, once its replacement is registered.
+// once what replaces the dead worker has activated, and not before: until then
+// the dead worker still answers, and a tab that joined it would come back here
+// for ever.
 async function recordRecovered(failure) {
+    await writeRecovered(failure, [{ id: failure.id, at: Date.now() }]);
+}
+
+// Take that record back: the worker that died has just answered.
+async function forgetRecovered(failure) {
+    if ((await recoveryOf(failure)) !== null) await writeRecovered(failure, []);
+}
+
+// Put `records` in the place of what is recorded of the death `failure` is
+// about.
+async function writeRecovered(failure, records) {
     if (failure.id === '') return;
     try {
-        const deaths = await recoveredDeaths();
-        deaths.push({ id: failure.id, at: Date.now() });
+        const others = (await recoveredDeaths()).filter((d) => d.id !== failure.id);
+        const deaths = [...others, ...records];
         const cache = await caches.open(RECOVERED_CACHE);
         await cache.put(
             RECOVERED_KEY,
@@ -378,6 +417,7 @@ async function recordRecovered(failure) {
 // What every surface here says about a dead runtime.
 function stoppedText(failure) {
     if (failure.stage === STAGE_CONTENT) return failure.cause;
+    if (failure.stage === STAGE_SHELL) return 'The app could not be loaded: ' + failure.cause;
     return "The app's runtime stopped: " + failure.cause;
 }
 
@@ -716,11 +756,9 @@ async function updateUnderway(registration, failure, status, { alreadyIn = true,
 }
 
 // Replace the worker in place (WORKER_URL says how and why): drop the
-// app's own caches (`dropCaches`), note that a recovery ran, register the
-// replacement over the live registration, and record the death as
-// recovered. Called holding RECOVERY_LOCK. `failure` is what is being
-// recovered from, or `null` when nothing was reported. Answers the
-// registration, whose newest version is the replacement.
+// app's own caches (`dropCaches`), note that a recovery ran, and register the
+// replacement over the live registration. Called holding RECOVERY_LOCK. Answers
+// the registration, whose newest version is the replacement.
 //
 // Nothing is erased here. Whoever erases holds ERASE_LOCK from before this
 // registers until its erase is done, and erases only once the replacement
@@ -730,12 +768,10 @@ async function updateUnderway(registration, failure, status, { alreadyIn = true,
 // flush, and activation is when the old version is done with events for
 // good. A replacement that cannot be registered (WORKER_URL's CDN case)
 // replaces nothing, and its caller lets the lock go having erased nothing.
-async function replaceWorker({ failure }) {
+async function replaceWorker() {
     sessionStorage.setItem(RECOVERY_DONE_KEY, RECOVERY_RESTARTED);
     await dropCaches();
-    const registration = await registerWorker(replacementWorkerUrl());
-    if (failure !== null) await recordRecovered(failure);
-    return registration;
+    return registerWorker(replacementWorkerUrl());
 }
 
 // A recovery started from a button, then the app from its boot URL — on this
@@ -751,8 +787,8 @@ async function replaceWorker({ failure }) {
 // holds the database in memory and writes it back when it flushes:
 //
 // - the OLD worker, which a button may find ALIVE (slow, on the waiting
-//   screen, or brought in by another tab's recovery): erased under it, the data comes back the next time it writes.
-//   So the erase waits until the replacement has ACTIVATED — a browser
+//   screen, or brought in by another tab's recovery): erased under it, the
+//   data comes back the next time it writes. So the erase waits until the replacement has ACTIVATED — a browser
 //   activates a new version only once the old one is between events, and
 //   sends it none after — which is when the old worker is done writing.
 // - the REPLACEMENT, which must not load the data before it is erased. So
@@ -770,6 +806,9 @@ async function replaceWorker({ failure }) {
 // (measured in Chromium — `skipWaiting()` notwithstanding). Until then
 // nothing has been erased; after CONTROL_WAIT_MS the person is asked
 // (`renderNotStartedUI`), and the lock is let go only if they start over.
+//
+// A step that fails lets the lock go and ends on the stopped screen
+// (`startFailed`), where the person can try again.
 async function recoverFromButton({ erase, failure, notStarting = null }, status) {
     // The erase's lock, while this button holds it (see below).
     let release = () => {};
@@ -793,16 +832,15 @@ async function recoverFromButton({ erase, failure, notStarting = null }, status)
                 current &&
                 (await updateUnderway(current, failure, status, { alreadyIn: !erase, notStarting }))
             ) {
-                sessionStorage.setItem(RECOVERY_DONE_KEY, RECOVERY_RESTARTED);
-                if (failure !== null) await recordRecovered(failure);
                 return current;
             }
-            return replaceWorker({ failure });
+            return replaceWorker();
         });
         await whenActivated(
             registration,
             status,
             async (worker) => {
+                if (failure !== null) await recordRecovered(failure);
                 if (erase) {
                     const erased = await eraseData();
                     letGo();
@@ -818,19 +856,42 @@ async function recoverFromButton({ erase, failure, notStarting = null }, status)
             },
             (error) => {
                 letGo();
-                recoveryError(error, status);
+                startFailed(failure, error, status);
             },
             letGo,
         );
     } catch (error) {
         letGo();
-        recoveryError(error, status);
+        startFailed(failure, error, status);
     }
 }
 
-function recoveryError(error, status) {
-    status.textContent = 'Error: ' + error.message;
-    console.error('[__APP_NAME__] Recovery error:', error);
+// Where every start that could not go on ends, whichever step failed: the
+// stopped screen, with two buttons that work. Never a line on a page with
+// nothing to press, and never a reload by itself. `failure` is what the worker
+// had reported, which says more than the step that failed after it, or `null`.
+//
+// It can be a recovery's replacement that could not be brought in: registering
+// it failed (the host served a worker that cannot be evaluated — WORKER_URL
+// says when a CDN does), or the browser discarded it while installing (its
+// runtime binary could not be fetched or kept). The dead worker is still the
+// one in place then, and "Try again" registers under another new URL.
+function startFailed(failure, error, status) {
+    console.error('[__APP_NAME__] the app could not be started:', error);
+    renderStoppedUI(
+        failure ?? reported(error.message, STAGE_SHELL),
+        sessionStorage.getItem(RECOVERY_DONE_KEY),
+        status,
+    );
+}
+
+// `enterApp`, from a button.
+async function enterFromButton(target, worker, status, waitedMs) {
+    try {
+        await enterApp(target, worker, status, waitedMs);
+    } catch (error) {
+        startFailed(null, error, status);
+    }
 }
 
 // The app's name, for text a PERSON reads — taken from the page this script
@@ -894,8 +955,8 @@ const MODELS_KEPT = 'Any AI models already downloaded are kept.';
 const LEAVE_PRIVATE_WINDOW = 'If this is a private window, open the page in a normal one.';
 
 // "Reset local data and reload", on both screens below: erase the app's
-// local data — OPFS, whatever the failure — and its
-// own caches (`dropCaches`), clear `localStorage` and `sessionStorage`, and
+// local data — OPFS, whatever the failure — and its own caches
+// (`dropCaches`), clear `localStorage` and `sessionStorage`, and
 // start the app from its boot URL on a new worker. IndexedDB is not
 // touched, and neither are the model weights the page engines downloaded:
 // they are not the app's state (`dropCaches` says why), and the stopped
@@ -912,14 +973,16 @@ function resetButton(failure, status, busy = 'Resetting…') {
 }
 
 // Shown when the worker reports a failure and this tab's recovery has
-// already been spent, or none could help (`STAGE_CONTENT`): the cause, and the
-// two things left to try.
+// already been spent, or none could help (`STAGE_CONTENT`), and when a step of
+// the start itself failed (`startFailed`): the cause, and the two things left
+// to try.
 //
 // The retry is `recoverFromButton` for this failure — what the automatic
 // recovery would do for it, except that it starts the app from its boot URL
 // and not from this page, which one return to has already failed on. `spent`
 // is the recovery that did not help (RECOVERY_DONE_KEY's value), so the first
-// sentence is about what was actually done; `null`, and it says nothing, when nothing was.
+// sentence is about what was actually done; `null`, and it says nothing, when
+// nothing was.
 //
 // Where the database could not be read, the person is told about private
 // windows too. In Safari's, `getDirectory()` fails with the `UnknownError` that
@@ -979,7 +1042,7 @@ function renderEraseFailedUI(worker, status) {
                 label: 'Continue without erasing',
                 busy: 'Loading…',
                 style: 'plain',
-                act: () => enterApp(bootUrl(), worker, status, 0),
+                act: () => enterFromButton(bootUrl(), worker, status, 0),
             },
         ],
     });
@@ -996,8 +1059,8 @@ function renderEraseFailedUI(worker, status) {
 //
 // "Restart it" and the reset replace a worker that may be ALIVE, and a
 // browser lets the replacement take over only once the old worker has
-// finished the event it is in (`recoverFromButton`). The text says so, and their busy label is
-// what is actually happening meanwhile.
+// finished the event it is in (`recoverFromButton`). The text says so, and
+// their busy label is what is actually happening meanwhile.
 function renderWaitingUI(target, worker, status, waitedMs) {
     const name = appTitle();
     const STOPPING = 'Waiting for the app to stop…';
@@ -1011,7 +1074,7 @@ function renderWaitingUI(target, worker, status, waitedMs) {
                 label: 'Keep waiting',
                 busy: 'Waiting…',
                 style: 'primary',
-                act: () => enterApp(target, worker, status, waitedMs),
+                act: () => enterFromButton(target, worker, status, waitedMs),
             },
             {
                 id: 'impresspress-restart',
@@ -1096,19 +1159,25 @@ function renderNotStartedUI(status, waitedMs, notStarting, resume, leave) {
 // - `updating`  an update owns the transition (`updateUnderway`): a newer
 //               version is installed and on its way in, or already in.
 //               Nothing is replaced or erased — the new version may well
-//               start on the data the dead one could not — and the death is
-//               recorded as recovered from, so other tabs join it.
+//               start on the data the dead one could not.
 //               `registration` is bringing that version in.
 // - `recovered` the worker was replaced; the data stored here is kept.
 //               `registration` is bringing the replacement in.
 // - `unreplaced` the replacement could not be registered (`error`): the
-//               stopped screen is shown, `recoveryFailed`.
+//               stopped screen is shown (`startFailed`).
 //
+// `joined` and `updating` go on because the worker that died is gone, or on its
+// way out. `wentOnFrom` keeps which death that was: if the same one answers all
+// the same (`enterApp`), going on again would only come back here.
+let wentOnFrom = '';
 async function recoverIfStopped(status) {
     return underRecoveryLock(async () => {
         const failure = await takeStopCause();
         if (failure === null) return { kind: 'none' };
-        if ((await recoveryOf(failure)) !== null) return { kind: 'joined', failure };
+        if ((await recoveryOf(failure)) !== null) {
+            wentOnFrom = failure.id;
+            return { kind: 'joined', failure };
+        }
         const spent = sessionStorage.getItem(RECOVERY_DONE_KEY);
         if (spent) return { kind: 'stopped', failure, spent };
         const current = await navigator.serviceWorker.getRegistration();
@@ -1116,31 +1185,20 @@ async function recoverIfStopped(status) {
             status.textContent =
                 stoppedText(failure) +
                 ' — a new version of the app is starting; the data stored locally in this browser is kept…';
-            await recordRecovered(failure);
-            return { kind: 'updating', registration: current };
+            wentOnFrom = failure.id;
+            return { kind: 'updating', registration: current, failure };
         }
         if (failure.stage === STAGE_CONTENT) return { kind: 'stopped', failure, spent };
         status.textContent =
             stoppedText(failure) +
             ' — restarting it; the data stored locally in this browser is kept…';
         try {
-            const registration = await replaceWorker({ failure });
+            const registration = await replaceWorker();
             return { kind: 'recovered', registration, failure };
         } catch (error) {
             return { kind: 'unreplaced', failure, error };
         }
     });
-}
-
-// The automatic recovery's replacement could not be brought in: registering
-// it failed (the host served a worker that cannot be evaluated — WORKER_URL
-// says when a CDN does), or the browser discarded it while installing (its
-// runtime binary could not be kept). The dead worker is still the one in
-// place, so the app is not entered: the stopped screen shows the cause and
-// offers the retry — which registers under another new URL — and the reset.
-function recoveryFailed(failure, error, status) {
-    console.error('[__APP_NAME__] the replacement worker could not be brought in:', error);
-    renderStoppedUI(failure, sessionStorage.getItem(RECOVERY_DONE_KEY) || RECOVERY_RESTARTED, status);
 }
 
 // Have `worker` — the registration's newest, activated — control this page,
@@ -1270,26 +1328,38 @@ async function enterApp(target, worker, status, waitedMs) {
     // the recovery flag is left as it is, and nothing navigates. Wait for
     // the erase to be over — this page can wait for its lock, a worker may
     // not (sw.js's `eraseSettled`) — and for the version the erase is for
-    // to be in place, then ask again.
+    // to be in place, then ask again. An erase that is not over by
+    // ERASE_WAIT_MS waits for somebody in another tab, so here too the
+    // person is asked.
     if (await isBeingReset(probe)) {
         status.textContent = 'The app is being reset…';
         if (navigator.locks && navigator.locks.request) {
-            await navigator.locks.request(ERASE_LOCK, () => {});
+            try {
+                await withEraseLock(() => {});
+            } catch (e) {
+                console.warn('[__APP_NAME__] still waiting for the reset:', e);
+                renderWaitingUI(target, worker, status, waitedMs + ERASE_WAIT_MS);
+                return;
+            }
         }
         const registration = await navigator.serviceWorker.getRegistration();
         await whenActivated(
             registration,
             status,
             (next) => enterApp(target, next, status, waitedMs),
-            (error) => {
-                status.textContent = 'Error: ' + error.message;
-                console.error('[__APP_NAME__] Boot error:', error);
-            },
+            (error) => startFailed(null, error, status),
         );
         return;
     }
     const stopped = await stoppedCauseOf(probe);
     if (stopped !== null) {
+        // It answered, so nothing has replaced it, whatever is recorded: the
+        // next load would join a recovery that never was, and land here again.
+        await forgetRecovered(stopped);
+        // And what this load went on to was no help, so the next one asks.
+        if (stopped.id !== '' && stopped.id === wentOnFrom) {
+            sessionStorage.setItem(RECOVERY_DONE_KEY, RECOVERY_RESTARTED);
+        }
         // The breaker is in sessionStorage, so a navigation under way carries
         // it as well as this reload would: the dead worker answers it with
         // the shell, and that shell recovers.
@@ -1425,7 +1495,7 @@ async function boot() {
             return;
         }
         if (recovery.kind === 'unreplaced') {
-            recoveryFailed(recovery.failure, recovery.error, status);
+            startFailed(recovery.failure, recovery.error, status);
             return;
         }
 
@@ -1461,21 +1531,14 @@ async function boot() {
             registration,
             status,
             async (worker) => {
+                if (recovery.registration) await recordRecovered(recovery.failure);
                 status.textContent = `Loading ${appTitle()}...`;
                 await enterApp(destination(), worker, status, 0);
             },
-            (error) => {
-                if (recovery.kind === 'recovered') {
-                    recoveryFailed(recovery.failure, error, status);
-                    return;
-                }
-                status.textContent = 'Error: ' + error.message;
-                console.error('[__APP_NAME__] Boot error:', error);
-            },
+            (error) => startFailed(recovery.failure ?? null, error, status),
         );
     } catch (error) {
-        status.textContent = 'Error: ' + error.message;
-        console.error('[__APP_NAME__] Boot error:', error);
+        startFailed(null, error, status);
     }
 }
 boot();

@@ -1697,11 +1697,9 @@ fn the_shell_and_the_worker_name_the_page_engines_from_their_one_list() {
     }
 }
 
-/// A `loader.js` of an earlier build can be open in a page while this worker
-/// runs, and it could be built to erase what is stored for a failure at the
-/// stage `initialize`, and for no other. The worker reports no such stage.
+/// The word `initialize` is reserved: no stage of the worker is called so.
 #[test]
-fn the_worker_does_not_say_the_word_an_earlier_loader_erased_for() {
+fn the_stage_word_initialize_stays_reserved() {
     let tmp = rendered_shell(AppConfig::default());
     let sw = fs::read_to_string(tmp.path().join("sw.js")).unwrap();
     let stages: Vec<&str> = sw

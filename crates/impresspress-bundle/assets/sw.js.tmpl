@@ -244,9 +244,7 @@ const STAGE_CONTENT = 'content';
 // runtime on it. It can mean that the stored data is not what this build can
 // use, and just as well that the build is wrong or the storage is full.
 //
-// The word was `initialize` once. A `loader.js` from then may be open in a page
-// while this worker runs, and it could be built to erase for that word, and
-// only for that word. So the word stays unused.
+// The word `initialize` is reserved: no stage is called so.
 const STAGE_START = 'start';
 // A started runtime died handling a request. The data was good enough to
 // start on, so this says nothing about it either.

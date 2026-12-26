@@ -31,8 +31,8 @@ The setting `opfs_wipe_on_recovery` under `[assets]` in `impresspress.toml` is
 gone, whatever its value.
 
 **Who has to act.** Whoever has `opfs_wipe_on_recovery` in an
-`impresspress.toml`: take the line out. `impresspress build` stops at it and
-says so. Visitors of an app: nobody.
+`impresspress.toml`: take the line out. `impresspress build` and
+`impresspress serve` stop at it and say so. Visitors of an app: nobody.
 
 ### Your own pages: a native server serves them from their folder
 
@@ -2869,13 +2869,11 @@ removed by this change.
   An admin who wants to link a provider proves the address once with a
   verification link or a password reset (see the OAuth adoption entry below).
 
-### Browser: an unreadable database stops with its cause instead of starting empty
+### Browser: an unreadable database stops with its cause
 
-**What changes.** A browser install whose stored database could not be read
-(OPFS unavailable, or the file's read failed) used to start on an empty
-database, and its first flush wrote that empty database over the stored one.
-It now stops with a visible error at the new stage `open`, keeps the file,
-and offers "Try again".
+**What changes.** A browser install whose stored database cannot be read (OPFS
+unavailable, or the file's read fails) stops with a visible error at the new
+stage `open`, keeps the file, and offers "Try again".
 
 **Who has to act.** Nobody. The runtime and its `sw.js` must come from the same
 release, which `impresspress build` guarantees: an older `sw.js` reports the

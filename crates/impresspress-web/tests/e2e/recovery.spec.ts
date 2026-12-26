@@ -32,7 +32,10 @@ import {
  *  4. Two tabs are told of one death → one of them replaces the worker, once;
  *     the other joins the app the first one's recovery left. "Reset" in the
  *     other still erases.
- *  5. "Reset" while the worker is still starting → the data is really gone
+ *  5. The restart cannot be brought in, because the host does not give it →
+ *     the stopped screen, again after every button, and the app once the host
+ *     gives it.
+ *  6. "Reset" while the worker is still starting → the data is really gone
  *     afterwards; and an erase the browser refuses is said, not assumed.
  *
  * Neither a recovery nor a reset touches the model weights the page engines
@@ -461,6 +464,69 @@ test('a start whose one write fails restarts, and everything is there', async ({
     expect(await onTheDatabase(page, READ_BACK)).toEqual([['still here', 1]]);
     expect((await everything(page)).names).toEqual(names);
     expect(await modelWeights(page)).toEqual(models);
+  } finally {
+    await context.close();
+    await server.close();
+  }
+});
+
+// The app cannot start, and what is to replace its worker cannot be had
+// either: the page stays on the two buttons, whichever is pressed and however
+// often it is loaded, and the first press after the host is well again works.
+test('while the host does not give the app out, the page stays on two working buttons', async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  const server = await serveGated(PKG, OWN_PORT);
+  server.before('sw.js', failingWrites(`await caches.has('e2e-fail-writes')`));
+  const context = await browser.newContext({ baseURL: `http://127.0.0.1:${OWN_PORT}` });
+  try {
+    const page = await context.newPage();
+    await boot(page);
+    await plantWitness(page);
+    await plantModelWeights(page);
+    await stopWorkers(page);
+    await onTheDatabase(page, A_ROW + EARLIER);
+    const { names } = await everything(page);
+    await page.evaluate(() => caches.open('e2e-fail-writes').then(() => undefined));
+    server.refuse('.wasm');
+
+    let loads = 0;
+    page.on('framenavigated', (frame) => {
+      if (frame === page.mainFrame()) loads += 1;
+    });
+    const retry = page.getByRole('button', { name: 'Try again' });
+    const reset = page.getByRole('button', { name: 'Reset local data and reload' });
+    /** The two buttons, and a page that has stopped loading. */
+    const settled = async () => {
+      await expect(retry).toBeEnabled({ timeout: 60_000 });
+      await expect(reset).toBeEnabled();
+      expect(loads, 'page loads').toBeLessThanOrEqual(4);
+      loads = 0;
+      await page.waitForTimeout(1500);
+      expect(loads, 'page loads while nobody does anything').toBe(0);
+    };
+
+    for (const again of [
+      () => page.reload({ waitUntil: 'commit' }),
+      () => retry.click(),
+      () => reset.click(),
+      () => page.reload({ waitUntil: 'commit' }),
+      () => retry.click(),
+    ]) {
+      const refused = server.refused();
+      await again();
+      await expect.poll(() => server.refused(), { timeout: 60_000 }).toBeGreaterThan(refused);
+      await settled();
+      expect((await everything(page)).names).toEqual(names);
+    }
+
+    server.refuse(null);
+    await page.evaluate(() => caches.delete('e2e-fail-writes'));
+    await retry.click();
+    await expect(page.locator('input#email')).toBeVisible({ timeout: 60_000 });
+    await stopWorkers(page);
+    expect(await onTheDatabase(page, READ_BACK)).toEqual([['still here', 1]]);
   } finally {
     await context.close();
     await server.close();
