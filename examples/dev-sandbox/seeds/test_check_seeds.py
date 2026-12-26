@@ -14,6 +14,7 @@ import importlib.util
 import io
 import json
 import pathlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -197,6 +198,36 @@ class SeedsDirectory(unittest.TestCase):
         self.assertNotEqual(staged.returncode, 0)
         self.assertIn("no seed named 'missing'", staged.stderr)
         self.assertIn("available: other", staged.stderr)
+
+    def assert_one_sentence(self, ran: subprocess.CompletedProcess, *parts) -> None:
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertEqual(len(ran.stderr.splitlines()), 1, ran.stderr)
+        for part in parts:
+            self.assertIn(part, ran.stderr)
+
+    def test_a_seeds_directory_that_is_not_there_is_named(self):
+        self.tmp = self.tmp / "gone"
+        for script, *args in [("check-seeds.py",), ("write-manifest.py", "other"), ("stage-seed.py", "other", SEEDS)]:
+            with self.subTest(script=script):
+                self.assert_one_sentence(self.run_command(script, *args), str(self.tmp), "no such")
+
+    def test_a_seed_is_staged_over_a_directory_only(self):
+        sandbox = self.tmp / "sandbox"
+        elsewhere = self.tmp / "elsewhere"
+        self.assert_one_sentence(self.run_command("stage-seed.py", "other", sandbox), str(sandbox), "no such")
+        sandbox.mkdir()
+        elsewhere.mkdir()
+        (elsewhere / "kept.txt").write_text("kept", encoding="utf-8")
+        (sandbox / "seed").symlink_to(elsewhere)
+        self.assert_one_sentence(self.run_command("stage-seed.py", "other", sandbox), str(sandbox / "seed"), "link")
+        self.assertTrue((elsewhere / "kept.txt").is_file())
+
+    def test_a_command_with_a_space_in_its_path_can_be_pasted(self):
+        spaced = self.tmp / "my seeds"
+        self.assertEqual(
+            shlex.split(seedlib.command("write-manifest.py", spaced, "other")),
+            ["seeds/write-manifest.py", "--seeds-dir", str(spaced), "other"],
+        )
 
 
 if __name__ == "__main__":

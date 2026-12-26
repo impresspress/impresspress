@@ -35,6 +35,11 @@ def stage(seed: pathlib.Path, sandbox: pathlib.Path) -> None:
     title = seedlib.boot_title(seed)
     staged = sandbox / "seed"
     title_file = sandbox / "boot-title.txt"
+    if not sandbox.is_dir():
+        raise seedlib.SeedError(f"{sandbox}: no such directory")
+    # Only what a build left there is removed, and never what a link leads to.
+    if staged.is_symlink() or (staged.exists() and not staged.is_dir()):
+        raise seedlib.SeedError(f"{staged}: is a link or a file; remove it, the build writes a directory there")
     if staged.exists():
         shutil.rmtree(staged)
     title_file.unlink(missing_ok=True)

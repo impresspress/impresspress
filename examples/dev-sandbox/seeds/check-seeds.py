@@ -130,9 +130,10 @@ def check(seeds: list) -> list:
 
 def main() -> None:
     seeds_dir = seedlib.argument_parser(__doc__).parse_args().seeds_dir
-    if not seeds_dir.is_dir():
-        raise SystemExit(f"{seeds_dir}: no such directory")
-    seeds = seedlib.seed_dirs(seeds_dir)
+    try:
+        seeds = seedlib.seed_dirs(seeds_dir)
+    except seedlib.SeedError as e:
+        raise SystemExit(str(e))
     if not seeds:
         raise SystemExit(f"{seeds_dir}: no seed directories")
     problems = check(seeds)

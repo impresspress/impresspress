@@ -28,6 +28,7 @@ import hashlib
 import json
 import pathlib
 import re
+import shlex
 
 
 class SeedError(Exception):
@@ -58,7 +59,7 @@ def command(script: str, seeds_dir: pathlib.Path, name: str = "") -> str:
     """How to run `script` on a seed of `seeds_dir`, for a message that names the fix."""
     words = [f"seeds/{script}"]
     if seeds_dir != SEEDS_DIR:
-        words += ["--seeds-dir", str(seeds_dir)]
+        words += ["--seeds-dir", shlex.quote(str(seeds_dir))]
     return " ".join(words + ([name] if name else []))
 
 
@@ -85,6 +86,8 @@ def seed_dir(name: str, seeds_dir: pathlib.Path = SEEDS_DIR) -> pathlib.Path:
 def seed_dirs(seeds_dir: pathlib.Path = SEEDS_DIR) -> list:
     """Every directory under `seeds_dir` whose name is a seed name, in name order —
     with or without a manifest, so a seed that has none is reported, not skipped."""
+    if not seeds_dir.is_dir():
+        raise SeedError(f"{seeds_dir}: no such directory")
     return sorted(p for p in seeds_dir.iterdir() if p.is_dir() and SEED_NAME.fullmatch(p.name))
 
 SCHEMA_VERSION = 1
