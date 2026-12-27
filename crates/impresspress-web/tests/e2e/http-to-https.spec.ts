@@ -165,6 +165,28 @@ test('where https leads back to http, however late, the page tries once and stay
   });
 });
 
+for (const [what, loads, next] of [
+  ['query', 2, (n: number) => `/a/page?next=${n}`],
+  ['path', 11, (n: number) => `/a/page/${n}?next=1`],
+] as const) {
+  test(`where https leads back to another ${what} each time, the page stays in the end`, async ({ browser }) => {
+    let trips = 0;
+    const back: Answer = (request, response) => {
+      const to = request.url === '/' ? '/' : next((trips += 1));
+      response.writeHead(302, { location: `http://lan.test${to}` }).end();
+    };
+    await visit(browser, { https: back }, async ({ page, overHttp }) => {
+      await page.goto(`http://${ADDRESS}`, { waitUntil: 'commit' });
+      await expect(page.locator('#status')).toHaveText(SENTENCE, { timeout: 20_000 });
+      await page.waitForTimeout(1_000);
+      expect(overHttp.filter((url) => url.includes('next='))).toHaveLength(loads);
+      const kept = await page.evaluate(() => JSON.stringify({ ...sessionStorage }));
+      expect(kept).toContain('/a/page');
+      expect(kept).not.toMatch(/next|part/);
+    });
+  });
+}
+
 test('another http address in the same tab goes to https as well', async ({ browser }) => {
   await visit(browser, { https: arrived }, async ({ page }) => {
     for (const address of [ADDRESS, 'lan.test/b']) {

@@ -1409,9 +1409,9 @@ const BROWSER_ANSWER_MS = 3_000;
 // How long the page looks for its https address: a request, and on a phone with a
 // weak connection.
 const HTTPS_ANSWER_MS = 12_000;
-// How long an http address that was left for https is not left again. A trip that
+// How long an http path that was left for https is not left again. A trip that
 // https leads back to http is over by then, so it does not begin anew; somebody
-// who opens the address later in the same tab is taken to https again.
+// who opens the path later in the same tab is taken to https again.
 const LEFT_FOR_HTTPS_MS = 5 * 60_000;
 
 // What `question` answers, or `undefined` when it takes longer than `limit`.
@@ -1504,16 +1504,17 @@ async function whatIsMissing() {
 //
 // In a frame https alone does not make a page secure, so there it only says so.
 async function leaveInsecurePage(status) {
-    const here = window.location.href;
-    const there = new URL(here);
+    const there = new URL(window.location.href);
     there.protocol = 'https:';
     const onTop = window.top === window;
     if (onTop) {
         status.textContent = 'Looking for the https address of this page…';
-        const leftKey = `impresspress-left-for-https ${here}`;
+        const leftKey = `impresspress-left-for-https ${there.pathname}`;
         try {
             const question = { mode: 'no-cors', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' };
             if (
+                // An https that leads back to another path each time ends here.
+                Object.keys(sessionStorage).filter((key) => key.startsWith('impresspress-left-for-https')).length < 10 &&
                 Date.now() - Number(sessionStorage.getItem(leftKey)) > LEFT_FOR_HTTPS_MS &&
                 (await answerTo(fetch(there.origin, question), HTTPS_ANSWER_MS))
             ) {
