@@ -20,7 +20,21 @@ const ADDRESS = 'lan.test/a/page?next=1#part';
 
 type Answer = (request: IncomingMessage, response: ServerResponse) => void;
 
+/** The page that stays offers the way to https itself, in a size for a finger. */
+async function offersHttps(page: Page, address: string) {
+  await expect(page.locator('#status')).toHaveText(SENTENCE, { timeout: 20_000 });
+  const link = page.getByRole('link', { name: 'Open this page over https' });
+  await expect(link).toHaveJSProperty('href', `https://${address}`);
+  expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  expect(page.url()).toBe(`http://${address}`);
+}
+
 const app: Answer = (request, response) => {
+  if (request.url!.endsWith('/slow')) {
+    response.setHeader('content-type', 'text/html');
+    setTimeout(() => response.end('<p id="slow">the page asked for</p>'), 3_000);
+    return;
+  }
   const script = request.url!.endsWith('/loader.js');
   response.setHeader('content-type', script ? 'text/javascript' : 'text/html');
   response.end(readFileSync(path.join(PKG, script ? 'loader.js' : 'index.html')));
@@ -50,7 +64,7 @@ async function visit(
   const overHttp: string[] = [];
   const sockets = new Set<Socket>();
   const secure = createTlsServer(tls, (request, response) => {
-    asked.push(`${request.url} ${request.headers.referer ?? '-'}`);
+    asked.push(`${request.url} ${request.headers.referer ?? '-'} ${request.headers.cookie ?? '-'}`);
     https(request, response);
   });
   const proxy = createServer((request, response) => {
@@ -90,14 +104,21 @@ const arrived: Answer = (_, response) => {
   response.end('<p id="arrived">https</p>');
 };
 
-test('where https answers, the page goes there, and Back does not lead to it again', async ({ browser }) => {
-  await visit(browser, { https: arrived }, async ({ page, asked }) => {
+test('where https answers, if only after seconds, the page goes there, and Back does not lead to it again', async ({ browser }) => {
+  const slowly: Answer = (request, response) => {
+    setTimeout(() => arrived(request, response), request.url === '/' ? 4_000 : 0);
+  };
+  await visit(browser, { https: slowly }, async ({ page, asked }) => {
+    await page.context().addCookies([
+      { name: 'seen', value: '1', domain: 'lan.test', path: '/', secure: true, sameSite: 'None' },
+    ]);
     await page.goto('about:blank');
     await page.goto(`http://${ADDRESS}`, { waitUntil: 'commit' });
-    await expect(page.locator('#arrived')).toBeVisible();
+    await expect(page.locator('#arrived')).toBeVisible({ timeout: 20_000 });
     expect(page.url()).toBe(`https://${ADDRESS}`);
-    // The question names neither the page nor its query.
-    expect(asked[0]).toBe('/ -');
+    // The question names neither the page nor its query, and carries no cookie.
+    expect(asked[0]).toBe('/ - -');
+    expect(asked[1]).toMatch(/^\/a\/page\?next=1 .* seen=1$/);
     await page.goBack();
     expect(page.url()).toBe('about:blank');
   });
@@ -110,8 +131,7 @@ for (const [what, at] of [
   test(`where https ${what}, the page stays and says what it needs`, async ({ browser }) => {
     await visit(browser, at, async ({ page }) => {
       await page.goto(`http://${ADDRESS}`, { waitUntil: 'commit' });
-      await expect(page.locator('#status')).toHaveText(SENTENCE);
-      expect(page.url()).toBe(`http://${ADDRESS}`);
+      await offersHttps(page, ADDRESS);
     });
   });
 }
@@ -119,22 +139,58 @@ for (const [what, at] of [
 test('at a port without https the page stays', async ({ browser }) => {
   await visit(browser, { https: arrived }, async ({ page, asked }) => {
     await page.goto('http://lan.test:8080/', { waitUntil: 'commit' });
-    await expect(page.locator('#status')).toHaveText(SENTENCE);
+    await offersHttps(page, 'lan.test:8080/');
     expect(asked).toEqual([]);
   });
 });
 
-test('where https leads back to http, the page tries once and stays', async ({ browser }) => {
+test('where https leads back to http, however late, the page tries once and stays', async ({ browser }) => {
   const back: Answer = (request, response) => {
     response.writeHead(302, { location: `http://lan.test${request.url}` }).end();
   };
   await visit(browser, { https: back }, async ({ page, overHttp }) => {
+    // Each load of the page is a minute after the one before.
+    await page.addInitScript(() => {
+      const load = Number(sessionStorage.getItem('load')) + 1;
+      sessionStorage.setItem('load', String(load));
+      const now = Date.now;
+      Date.now = () => now() + load * 60_000;
+    });
     await page.goto(`http://${ADDRESS}`, { waitUntil: 'commit' });
-    await expect(page.locator('#status')).toHaveText(SENTENCE);
+    await offersHttps(page, ADDRESS);
     await page.waitForTimeout(2_000);
     // The question itself is led back too, to `/`.
     expect(overHttp.filter((url) => url.endsWith('/a/page?next=1')), String(overHttp)).toHaveLength(2);
-    await expect(page.locator('#status')).toHaveText(SENTENCE);
+    await offersHttps(page, ADDRESS);
+  });
+});
+
+test('another http address in the same tab goes to https as well', async ({ browser }) => {
+  await visit(browser, { https: arrived }, async ({ page }) => {
+    for (const address of [ADDRESS, 'lan.test/b']) {
+      await page.goto(`http://${address}`, { waitUntil: 'commit' });
+      await expect(page).toHaveURL(`https://${address}`);
+    }
+  });
+});
+
+test('a link followed while the page looks for https leads where it says', async ({ browser }) => {
+  const late: Answer = (request, response) => {
+    setTimeout(() => arrived(request, response), 1_500);
+  };
+  await visit(browser, { https: late }, async ({ page, asked }) => {
+    await page.goto(`http://${ADDRESS}`, { waitUntil: 'commit' });
+    await expect(page.locator('#status')).toHaveText('Looking for the https address of this page…');
+    await page.evaluate(() => {
+      const link = document.createElement('a');
+      link.href = '/slow';
+      link.textContent = 'elsewhere';
+      document.body.append(link);
+    });
+    await page.getByText('elsewhere').click({ noWaitAfter: true });
+    await expect(page.locator('#slow')).toBeVisible();
+    expect(page.url()).toBe('http://lan.test/slow');
+    expect(asked).toHaveLength(1);
   });
 });
 
@@ -144,6 +200,7 @@ test('in a frame the page stays', async ({ browser }) => {
       route.fulfill({ contentType: 'text/html', body: '<iframe src="http://lan.test/framed"></iframe>' }));
     await page.goto('http://other.test/');
     await expect(page.frameLocator('iframe').locator('#status')).toHaveText(SENTENCE);
+    await expect(page.frameLocator('iframe').getByRole('link')).toHaveCount(0);
     expect(asked).toEqual([]);
   });
 });

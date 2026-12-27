@@ -1406,11 +1406,19 @@ async function enterApp(target, worker, status, waitedMs) {
 // that is well answers within milliseconds.
 const BROWSER_ANSWER_MS = 3_000;
 
-// What `question` answers, or `undefined` when it takes longer than that.
-function answerTo(question) {
+// How long the page looks for its https address: a request, and on a phone with a
+// weak connection.
+const HTTPS_ANSWER_MS = 12_000;
+// How long an http address that was left for https is not left again. A trip that
+// https leads back to http is over by then, so it does not begin anew; somebody
+// who opens the address later in the same tab is taken to https again.
+const LEFT_FOR_HTTPS_MS = 5 * 60_000;
+
+// What `question` answers, or `undefined` when it takes longer than `limit`.
+function answerTo(question, limit = BROWSER_ANSWER_MS) {
     return Promise.race([
         question,
-        new Promise((goOn) => setTimeout(goOn, BROWSER_ANSWER_MS)),
+        new Promise((goOn) => setTimeout(goOn, limit)),
     ]);
 }
 
@@ -1436,30 +1444,6 @@ async function runsModuleWorkers() {
     return read && (await answerTo(refusal)) !== 'NotSupportedError';
 }
 
-// On plain http: go to the same address over https, if something answers there.
-// `false` if the page stays. It asks first, so that a connection or certificate
-// the browser does not accept ends on this page's sentence, and not on the
-// browser's error page. The question holds neither the path nor the query.
-//
-// An https that leads back here answers as well, so a page that left a moment ago
-// stays. In a frame https alone does not make a page secure.
-async function goToHttps() {
-    const there = new URL(window.location.href);
-    if (there.protocol !== 'http:' || window.top !== window) return false;
-    there.protocol = 'https:';
-    const LEFT_KEY = 'impresspress-left-for-https';
-    try {
-        if (Date.now() - Number(sessionStorage.getItem(LEFT_KEY)) < 10_000) return false;
-        const question = { mode: 'no-cors', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' };
-        if (!(await answerTo(fetch(there.origin, question)))) return false;
-        sessionStorage.setItem(LEFT_KEY, String(Date.now()));
-    } catch (_) {
-        return false;
-    }
-    window.location.replace(there.href);
-    return true;
-}
-
 // What this browser lacks, or this window refuses, that the app needs: the
 // sentence `#status` shows, or `null`. `boot` asks before it registers,
 // recovers or erases anything, so somebody who comes back in a window that
@@ -1473,17 +1457,6 @@ async function goToHttps() {
 // What the browser lacks comes before what this window refuses: in a browser
 // that is too old, a normal window would be no help.
 async function whatIsMissing() {
-    // A service worker (and WebMCP) needs a secure page: https, localhost or
-    // 127.0.0.1. On plain http anywhere else the browser has no
-    // `navigator.serviceWorker` at all, and the next sentence would blame the
-    // wrong thing.
-    if (!window.isSecureContext) {
-        if (await goToHttps()) return 'Going to the https address of this page…';
-        return (
-            'This site only runs over https or on localhost: browsers start its ' +
-            'service worker only on a secure page, and ' + window.location.origin + ' is not one.'
-        );
-    }
     const name = appTitle();
     if (!('serviceWorker' in navigator)) {
         return (
@@ -1522,9 +1495,57 @@ async function whatIsMissing() {
     return null;
 }
 
+// An insecure page. A service worker (and WebMCP) needs https, localhost or
+// 127.0.0.1; on plain http anywhere else the browser has no
+// `navigator.serviceWorker` at all. So the page goes to the same address over
+// https, if something answers there. It asks first, so that a connection or
+// certificate the browser does not accept ends on this page's sentence, and not on
+// the browser's error page. The question holds neither the path nor the query.
+//
+// In a frame https alone does not make a page secure, so there it only says so.
+async function leaveInsecurePage(status) {
+    const here = window.location.href;
+    const there = new URL(here);
+    there.protocol = 'https:';
+    const onTop = window.top === window;
+    if (onTop) {
+        status.textContent = 'Looking for the https address of this page…';
+        const leftKey = `impresspress-left-for-https ${here}`;
+        try {
+            const question = { mode: 'no-cors', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' };
+            if (
+                Date.now() - Number(sessionStorage.getItem(leftKey)) > LEFT_FOR_HTTPS_MS &&
+                (await answerTo(fetch(there.origin, question), HTTPS_ANSWER_MS))
+            ) {
+                goOn(status, () => {
+                    sessionStorage.setItem(leftKey, String(Date.now()));
+                    window.location.replace(there.href);
+                });
+                return;
+            }
+        } catch (_) {
+            // Nothing the browser accepts answers, or it keeps no note of the trip.
+        }
+    }
+    goOn(status, () => {
+        status.textContent =
+            'This site only runs over https or on localhost: browsers start its ' +
+            'service worker only on a secure page, and ' + window.location.origin + ' is not one.';
+        if (!onTop) return;
+        const link = document.createElement('a');
+        link.href = there.href;
+        link.textContent = 'Open this page over https';
+        status.append(document.createElement('br'), link);
+    });
+}
+
 async function boot() {
     const status = document.getElementById('status');
     try {
+        if (!window.isSecureContext) {
+            await leaveInsecurePage(status);
+            return;
+        }
         const missing = await whatIsMissing();
         if (missing !== null) {
             status.textContent = missing;

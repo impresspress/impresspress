@@ -97,7 +97,8 @@ gone, whatever its value.
 
 **What changes.** An app that runs in the browser needs https, or localhost. When
 its page is opened over `http://`, it now goes to the same address over https by
-itself, where https answers. Elsewhere it stays, and says what it needs.
+itself, where https answers. Elsewhere it stays, says what it needs, and offers a link to
+the https address. If another program answers there, the visitor lands on that.
 
 **Who has to act.** Nobody. A host that redirects http to https itself does so
 before the page is asked.
