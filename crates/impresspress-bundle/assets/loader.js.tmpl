@@ -1436,6 +1436,30 @@ async function runsModuleWorkers() {
     return read && (await answerTo(refusal)) !== 'NotSupportedError';
 }
 
+// On plain http: go to the same address over https, if something answers there.
+// `false` if the page stays. It asks first, so that a connection or certificate
+// the browser does not accept ends on this page's sentence, and not on the
+// browser's error page. The question holds neither the path nor the query.
+//
+// An https that leads back here answers as well, so a page that left a moment ago
+// stays. In a frame https alone does not make a page secure.
+async function goToHttps() {
+    const there = new URL(window.location.href);
+    if (there.protocol !== 'http:' || window.top !== window) return false;
+    there.protocol = 'https:';
+    const LEFT_KEY = 'impresspress-left-for-https';
+    try {
+        if (Date.now() - Number(sessionStorage.getItem(LEFT_KEY)) < 10_000) return false;
+        const question = { mode: 'no-cors', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' };
+        if (!(await answerTo(fetch(there.origin, question)))) return false;
+        sessionStorage.setItem(LEFT_KEY, String(Date.now()));
+    } catch (_) {
+        return false;
+    }
+    window.location.replace(there.href);
+    return true;
+}
+
 // What this browser lacks, or this window refuses, that the app needs: the
 // sentence `#status` shows, or `null`. `boot` asks before it registers,
 // recovers or erases anything, so somebody who comes back in a window that
@@ -1454,6 +1478,7 @@ async function whatIsMissing() {
     // `navigator.serviceWorker` at all, and the next sentence would blame the
     // wrong thing.
     if (!window.isSecureContext) {
+        if (await goToHttps()) return 'Going to the https address of this page…';
         return (
             'This site only runs over https or on localhost: browsers start its ' +
             'service worker only on a secure page, and ' + window.location.origin + ' is not one.'

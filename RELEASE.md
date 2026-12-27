@@ -93,6 +93,15 @@ gone, whatever its value.
 `impresspress.toml`: take the line out. `impresspress build` and
 `impresspress serve` stop at it and say so. Visitors of an app: nobody.
 
+### Browser: a page opened over http goes to https
+
+**What changes.** An app that runs in the browser needs https, or localhost. When
+its page is opened over `http://`, it now goes to the same address over https by
+itself, where https answers. Elsewhere it stays, and says what it needs.
+
+**Who has to act.** Nobody. A host that redirects http to https itself does so
+before the page is asked.
+
 ### Your own pages: a native server serves them from their folder
 
 **What changes.** A native server reads the project's pages in
