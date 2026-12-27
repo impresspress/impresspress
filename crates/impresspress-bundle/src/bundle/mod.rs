@@ -8,9 +8,10 @@ pub mod sandbox_mode;
 pub mod shell_path;
 pub mod template;
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, io::Write, path::Path};
 
 use anyhow::{Context, Result};
+use flate2::{write::GzEncoder, Compression};
 use serde::{Deserialize, Serialize};
 
 pub use self::{
@@ -488,10 +489,11 @@ pub fn run(pkg_dir: &Path, repo_dir: &Path, app: AppConfig) -> Result<()> {
     let vars = build_template_vars(
         build_id.clone(),
         wasm_js_val,
-        wasm_bin_val,
+        wasm_bin_val.clone(),
         &bypass,
         base_name,
         &app,
+        download_mb(pkg_dir, &wasm_bin_val)?,
     );
     render_if_exists(pkg_dir, "sw.js.tmpl", "sw.js", &vars)?;
     render_if_exists(pkg_dir, "loader.js.tmpl", "loader.js", &vars)?;
@@ -585,6 +587,18 @@ fn ends_with_short_hash(stem: &str, sep: &str) -> bool {
     suffix.len() == 8 && suffix.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// What a first visit downloads for the runtime `wasm_bin`, in megabytes as the
+/// boot page says it: compressed, as static hosts send it, rounded up.
+fn download_mb(pkg_dir: &Path, wasm_bin: &str) -> Result<u64> {
+    let path = pkg_dir.join(wasm_bin.trim_start_matches('/'));
+    if !path.is_file() {
+        return Ok(1);
+    }
+    let mut packed = GzEncoder::new(Vec::new(), Compression::default());
+    packed.write_all(&std::fs::read(&path).with_context(|| format!("read {}", path.display()))?)?;
+    Ok((packed.finish()?.len() as u64).div_ceil(1_000_000))
+}
+
 /// Build the complete template variable map from the resolved values and
 /// consumer-supplied `AppConfig` overrides.
 fn build_template_vars(
@@ -594,6 +608,7 @@ fn build_template_vars(
     bypass: &BypassRules,
     base_name: &str,
     app: &AppConfig,
+    download_mb: u64,
 ) -> BTreeMap<String, String> {
     let app_name = app
         .app_name
@@ -608,6 +623,7 @@ fn build_template_vars(
 
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
     vars.insert("BUILD_ID".to_string(), build_id);
+    vars.insert("DOWNLOAD_MB".to_string(), download_mb.to_string());
     vars.insert("WASM_JS".to_string(), wasm_js);
     vars.insert("WASM_BIN".to_string(), wasm_bin);
     // The fetch handler's whole bypass condition, and the same rules as the

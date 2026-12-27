@@ -154,9 +154,16 @@ async function everything(page: Page) {
 
 /** "Reset", from the stopped screen: the app starts as on a first visit. */
 async function resetStartsClean(page: Page) {
-  await page.getByRole('button', { name: 'Reset local data and reload' }).click();
+  const reset = page.getByRole('button', { name: 'Reset local data and reload' });
+  await reset.click();
   // Not by the address: the stopped screen can be at that of the sign-in.
-  await expect(page.locator('input#email')).toBeVisible({ timeout: 60_000 });
+  const form = page.locator('input#email');
+  // Chromium can lose the activation of the new version. The page then offers
+  // the reset again.
+  const notStarted = page.getByText(/^The new version has not started yet/);
+  await expect(form.or(notStarted)).toBeVisible({ timeout: 60_000 });
+  if (await notStarted.isVisible()) await reset.click();
+  await expect(form).toBeVisible({ timeout: 60_000 });
   expect(new URL(page.url()).pathname).toBe(LOGIN);
   const after = await stored(page);
   expect(after).toContain(DATABASE);
@@ -930,7 +937,7 @@ test('a reset whose replacement may not activate always leaves a way into the ap
 
 // The way out, taken deterministically: the old worker is kept in the
 // middle of an event (its start, held at the host), so the reset's
-// replacement cannot activate. After the control wait the person is told
+// replacement cannot activate. After INSTALL_WAIT_MS the person is told
 // the new version has not started; "Restart it" gives up the reset — and
 // its erase — and once the old worker's event ends, the app is reached with
 // the data as it was.
@@ -941,9 +948,10 @@ test('"Restart it" on a reset that cannot activate yet reaches the app, erasing 
     // Held: the old worker's start, and the replacement's install.
     await expect.poll(() => server.held(), { timeout: 30_000 }).toBe(2);
 
-    await page.clock.fastForward(10_000);
+    // As long as a slow download may take.
+    await page.clock.runFor(90_000);
     await expect(page.locator('#impresspress-stopped-cause')).toHaveText(
-      'The new version has not started yet, after 10 seconds.',
+      'The new version has not started yet, after 90 seconds.',
     );
     await page.getByRole('button', { name: 'Restart it' }).click();
     server.release();

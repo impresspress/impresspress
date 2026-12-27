@@ -73,7 +73,8 @@ function timerDelays(rendered) {
     deadline: value('BOOT_PROBE_TIMEOUT_MS'),
     retry: value('PROBE_RETRY_MS'),
     browserAnswer: value('BROWSER_ANSWER_MS'),
-    httpsAnswer: value('HTTPS_ANSWER_MS')
+    httpsAnswer: value('HTTPS_ANSWER_MS'),
+    slowDownload: value('SLOW_DOWNLOAD_MS')
   };
   if (new Set(Object.values(delays)).size !== Object.keys(delays).length) {
     throw new Error(`two of the loader's timer constants share a value: ${JSON.stringify(delays)}`);
@@ -329,6 +330,7 @@ export function loadShell({
   const ui = new Map();
   let markup = '';
   const card = {
+    classList: { add: () => {} },
     get innerHTML() {
       return markup;
     },
@@ -736,6 +738,8 @@ export function loadShell({
   const deadlines = [];
   // The same for the wait for the erase lock (`eraseWait`).
   const eraseWaits = [];
+  // The sentence about a slow download, until it is called off.
+  const slowDownloads = [];
   const keep = (fn, ms, kept) => {
     const handle = setTimeout(fn, ms).unref();
     kept.push({ handle, fn });
@@ -752,13 +756,14 @@ export function loadShell({
     else if (ms === DELAYS.eraseLock) return keep(fn, ms, eraseWaits);
     else if (ms === DELAYS.runtimeAnswer) now = !answersRuntime;
     else if (ms === DELAYS.browserAnswer) now = false;
+    else if (ms === DELAYS.slowDownload) return keep(fn, ms, slowDownloads);
     else if (ms === DELAYS.deadline) now = probeTimesOut(probes.length);
     else throw new Error(`loader.js set a timer this harness does not know: ${ms} ms`);
     if (now) return (fn(), 0);
     return ms === DELAYS.deadline ? keep(fn, ms, deadlines) : setTimeout(fn, ms).unref();
   };
   const clearTimeoutStub = (handle) => {
-    for (const waits of [deadlines, eraseWaits]) {
+    for (const waits of [deadlines, eraseWaits, slowDownloads]) {
       const kept = waits.findIndex((d) => d.handle === handle);
       if (kept !== -1) waits.splice(kept, 1);
     }
@@ -849,6 +854,8 @@ export function loadShell({
       takenElsewhere = false;
       giveEraseLock();
     },
+    /// How many times the page would still say that the download is slow.
+    slowDownloads: () => slowDownloads.length,
     /// The wait for the erase lock running out; `false` when there is none.
     eraseWaitOver: () => {
       const wait = eraseWaits.pop();

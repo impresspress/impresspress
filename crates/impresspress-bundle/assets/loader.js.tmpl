@@ -64,6 +64,11 @@ const RECOVERED_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 // How long the shell waits to be controlled by the registered worker after
 // asking it to (`takeControl`).
 const CONTROL_WAIT_MS = 10_000;
+// How long a version may install, which is mostly its download, before the
+// person is asked: a few megabytes on a slow line.
+const INSTALL_WAIT_MS = 90_000;
+// How long a first download may take before the page says how much it is.
+const SLOW_DOWNLOAD_MS = 5_000;
 // How long it waits for an erase that another tab has begun (`withEraseLock`).
 const ERASE_WAIT_MS = 15_000;
 // The worker's script, and how a recovery replaces a dead worker.
@@ -609,6 +614,11 @@ async function whenActivated(registration, status, go, fail, leave = () => {}) {
     const ask = (waitedMs) => {
         timer = setTimeout(() => {
             const waited = waitedMs + CONTROL_WAIT_MS;
+            // Still downloading, most likely: nothing to choose about yet.
+            if (waited < INSTALL_WAIT_MS && newest(registration).state === 'installing') {
+                ask(waited);
+                return;
+            }
             renderNotStartedUI(
                 status,
                 waited,
@@ -1495,6 +1505,29 @@ async function whatIsMissing() {
     return null;
 }
 
+// The app cannot start here: the reason becomes what the page says.
+function cannotStart(status, reason) {
+    document.querySelector('.loader')?.classList.add('cannot-start');
+    status.textContent = reason;
+}
+
+// A button that copies this address, for the browser the reason names. Without a
+// clipboard there is none.
+function offerAddress() {
+    if (!navigator.clipboard) return;
+    const copy = document.createElement('button');
+    copy.textContent = 'Copy the address';
+    copy.addEventListener('click', async () => {
+        try {
+            await navigator.clipboard.writeText(window.location.href);
+            copy.textContent = 'Copied. Paste it into the other browser.';
+        } catch (_) {
+            copy.replaceWith(`This browser does not let the page copy. The address is ${window.location.href}`);
+        }
+    });
+    document.querySelector('.loader')?.append(copy);
+}
+
 // An insecure page. A service worker (and WebMCP) needs https, localhost or
 // 127.0.0.1; on plain http anywhere else the browser has no
 // `navigator.serviceWorker` at all. So the page goes to the same address over
@@ -1529,9 +1562,11 @@ async function leaveInsecurePage(status) {
         }
     }
     goOn(status, () => {
-        status.textContent =
+        cannotStart(
+            status,
             'This site only runs over https or on localhost: browsers start its ' +
-            'service worker only on a secure page, and ' + window.location.origin + ' is not one.';
+                'service worker only on a secure page, and ' + window.location.origin + ' is not one.',
+        );
         if (!onTop) return;
         const link = document.createElement('a');
         link.href = there.href;
@@ -1549,7 +1584,8 @@ async function boot() {
         }
         const missing = await whatIsMissing();
         if (missing !== null) {
-            status.textContent = missing;
+            cannotStart(status, missing);
+            offerAddress();
             return;
         }
 
@@ -1582,10 +1618,14 @@ async function boot() {
         if (recovery.kind === 'recovered' || recovery.kind === 'updating') {
             registration = recovery.registration;
         } else {
-            status.textContent = 'Registering Service Worker...';
+            const known = await registeredWorkerUrl();
+            status.textContent = known === null ? 'Downloading the app…' : 'Starting the app…';
+            const slow = known === null && setTimeout(() => {
+                status.textContent = 'Still downloading: about __DOWNLOAD_MB__ MB the first time.';
+            }, SLOW_DOWNLOAD_MS);
             // WORKER_URL says which script URL, and why it is not always the
             // same.
-            registration = await registerWorker((await registeredWorkerUrl()) ?? WORKER_URL);
+            registration = await registerWorker(known ?? WORKER_URL);
             // Force an update check on every page load. `register()` only
             // checks when the script bytes differ from the cached copy, and
             // even then browsers may delay the check up to 24h. Calling
@@ -1595,6 +1635,7 @@ async function boot() {
             try { await registration.update(); } catch (e) {
                 console.warn('[__APP_NAME__] SW update check failed:', e);
             }
+            clearTimeout(slow);
         }
         await whenActivated(
             registration,

@@ -67,7 +67,7 @@ export default defineConfig({
       ? [
           {
             name: 'webkit',
-            testMatch: /(boot-navigation|draft-bar|http-to-https)\.spec\.ts$/,
+            testMatch: /(boot-navigation|draft-bar|http-to-https|first-visit)\.spec\.ts$/,
             use: { ...devices['Desktop Safari'], launchOptions: {} },
           },
         ]

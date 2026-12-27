@@ -21,14 +21,23 @@
         .loader h1 { font-size: 1.5rem; margin-bottom: 1rem; }
         .loader a { color: inherit; }
         #status { color: #666; font-size: 0.9rem; }
+        /* It moves, and says nothing about how much is done. */
+        .wait { width: 1.5rem; height: 1.5rem; margin: 1.5rem auto; border: 3px solid #ddd; border-top-color: #666; border-radius: 50%; animation: wait 1s linear infinite; }
+        @keyframes wait { to { transform: rotate(1turn); } }
+        @media (prefers-reduced-motion: reduce), (scripting: none) { .wait { display: none; } }
+        /* The app cannot start here (`cannotStart` in loader.js): the reason is the page. */
+        .cannot-start > :not(h1, #status, button) { display: none; }
+        .cannot-start #status { color: #1a1a1a; font-size: 1.25rem; line-height: 1.5; overflow-wrap: anywhere; }
+        .loader button { min-height: 44px; padding: 0.6rem 1rem; font: inherit; }
         #status a { display: inline-block; padding: 1rem; font-size: 1.1rem; color: #333; }
     </style>
 </head>
 <body>
-    <div class="loader">
+    <div class="loader" aria-live="polite">
         <h1><span data-app-title>__APP_TITLE__</span></h1>
         __BOOT_NOTICE__
         <p id="status">Loading...</p>
+        <div class="wait"></div>
         <noscript><p><span data-app-title>__APP_TITLE__</span> runs in your browser and needs JavaScript to start.</p></noscript>
     </div>
     <script src="/loader.js"></script>
