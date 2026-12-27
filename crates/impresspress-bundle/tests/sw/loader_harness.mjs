@@ -72,7 +72,8 @@ function timerDelays(rendered) {
     runtimeAnswer: value('RUNTIME_ANSWER_MS'),
     deadline: value('BOOT_PROBE_TIMEOUT_MS'),
     retry: value('PROBE_RETRY_MS'),
-    browserAnswer: value('BROWSER_ANSWER_MS')
+    browserAnswer: value('BROWSER_ANSWER_MS'),
+    httpsAnswer: value('HTTPS_ANSWER_MS')
   };
   if (new Set(Object.values(delays)).size !== Object.keys(delays).length) {
     throw new Error(`two of the loader's timer constants share a value: ${JSON.stringify(delays)}`);
