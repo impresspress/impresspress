@@ -251,7 +251,7 @@ test('the binaries are fetched past the HTTP cache, at install and when the kept
 // binary it no longer has with a 200 and an HTML page. Kept, it would be a
 // version that can never load — and its `activate` would drop the binary of
 // the version that worked.
-test('a 200 that is not a WebAssembly module is not kept, and the version does not install', async (t) => {
+test('a 200 that is another file is not kept, and the version does not install', async (t) => {
   captureConsole(t);
   const worker = await loadWorker({
     kept: false,
@@ -262,15 +262,35 @@ test('a 200 that is not a WebAssembly module is not kept, and the version does n
       })
   });
 
-  await assert.rejects(worker.lifecycle('install'), /is not a WebAssembly module \(the host answered text\/html\)/);
+  await assert.rejects(worker.lifecycle('install'), /is not what the host answered \(\d+ bytes, text\/html\)/);
   assert.deepEqual(worker.runtimesKept(), []);
+});
+
+// An answer without a length that breaks off looks complete.
+test('a binary that was cut short is not kept, and the version does not install', async (t) => {
+  captureConsole(t);
+  for (const cut of BINARIES) {
+    const whole = (url) => (url === RUNTIME_URL ? RUNTIME_BYTES : ENGINE_BYTES);
+    const worker = await loadWorker({
+      kept: false,
+      host: async (url) => new Response(url === cut ? whole(url).slice(0, -1) : whole(url))
+    });
+
+    await assert.rejects(worker.lifecycle('install'), new RegExp(`${cut} is not what the host answered`));
+    while (worker.runtimesKept().length === 0) await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(worker.runtimesKept(), BINARIES.filter((url) => url !== cut));
+  }
 });
 
 test('the binary is kept as WebAssembly, whatever the host labelled it', async (t) => {
   captureConsole(t);
   const worker = await loadWorker({
     kept: false,
-    host: async () => new Response(RUNTIME_BYTES, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } })
+    host: async (url) =>
+      new Response(url === RUNTIME_URL ? RUNTIME_BYTES : ENGINE_BYTES, {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream' }
+      })
   });
 
   await worker.lifecycle('install');
@@ -295,6 +315,17 @@ test('a full quota does not fail the install: the runtime is loaded from the hos
   assert.equal(await response.text(), 'from the runtime');
   assert.deepEqual(await handed(worker), RUNTIME_BYTES);
   assert.deepEqual(worker.network, BINARIES);
+});
+
+test('a start whose kept binaries have gone and cannot be kept again goes on with the host’s', async (t) => {
+  captureConsole(t);
+  const worker = await loadWorker({ kept: false, putFails: true, init: compiles });
+
+  const { response } = await worker.request(LOGIN, { method: 'POST' });
+
+  assert.equal(await response.text(), 'from the runtime');
+  assert.deepEqual(engineHandedOver(), ENGINE_BYTES);
+  assert.equal(worker.leftForBootShell(), undefined);
 });
 
 // Once a version is active, a death an earlier version left for the boot
@@ -393,6 +424,31 @@ for (const superseded of [false, true]) {
     assert.ok(!worker.timeline.some((step) => step.startsWith('lock ')), 'it never waited for the lock');
   });
 }
+
+// A reset drops the kept binaries while it is in progress. A worker that asked
+// the host for them again, and got none, would take the page of the reset away.
+test('a start repeated after an erase loads neither binary again', async (t) => {
+  captureConsole(t);
+  let finishErase;
+  const erasePending = new Promise((resolve) => {
+    finishErase = resolve;
+  });
+  const worker = await loadWorker({ erasePending, init: compiles, host: offline });
+  await worker.request(LOGIN, { method: 'POST' });
+  await caches.delete(RUNTIME_CACHE);
+
+  for (const during of [true, false]) {
+    const { response } = await worker.request(LOGIN, { method: 'POST' });
+    assert.equal(response.status, during ? 503 : 200);
+    finishErase();
+    await erasePending;
+  }
+
+  assert.equal(worker.inits.length, 1);
+  assert.deepEqual(engineHandedOver(), ENGINE_BYTES);
+  assert.deepEqual(worker.network, []);
+  assert.deepEqual(worker.navigated, []);
+});
 
 test('with no erase pending a worker starts as usual, having only looked', async (t) => {
   captureConsole(t);

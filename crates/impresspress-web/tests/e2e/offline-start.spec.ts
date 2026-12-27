@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { cpSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -23,19 +24,19 @@ const assetsOf = (dir: string): Record<string, string> =>
 const binariesOf = (dir: string) =>
   ['impresspress_web_bg.wasm', 'vendor/sql-wasm.wasm'].map((name) => assetsOf(dir)[name]).sort();
 
-/** `pkg/` as a later build: both binaries with other bytes, all three hashed files under other names. */
+/** `pkg/` as a later build: both binaries with other bytes, and all three hashed files under names of their own. */
 function laterBuild(dir: string) {
   cpSync(PKG, dir, { recursive: true });
   const { 'impresspress_web.js': glue, ...binaries } = assetsOf(dir);
-  const renamed = [glue, ...Object.values(binaries)].map((url) => [url, url.replace(/[0-9a-f]{8}(?=\.\w+$)/, '0123abcd')]);
-  for (const [from, to] of renamed) {
+  const renamed = [glue, ...Object.values(binaries)].map((from) => {
+    const file = path.join(dir, from);
     // An empty custom section, which the engine skips.
-    if (from !== glue) {
-      const file = path.join(dir, from);
-      writeFileSync(file, Buffer.concat([readFileSync(file), Buffer.from([0, 1, 0])]));
-    }
-    renameSync(path.join(dir, from), path.join(dir, to));
-  }
+    if (from !== glue) writeFileSync(file, Buffer.concat([readFileSync(file), Buffer.from([0, 1, 0])]));
+    const hash = from === glue ? '0123abcd' : createHash('sha256').update(readFileSync(file)).digest('hex').slice(0, 8);
+    const to = from.replace(/[0-9a-f]{8}(?=\.\w+$)/, hash);
+    renameSync(file, path.join(dir, to));
+    return [from, to];
+  });
   for (const file of [renamed[0][1], 'sw.js', 'asset-manifest.json']) {
     let text = readFileSync(path.join(dir, file), 'utf8');
     for (const [from, to] of renamed) text = text.replaceAll(path.basename(from), path.basename(to));
@@ -109,6 +110,15 @@ test('the app starts without a network, and a newer version still replaces it', 
     await test.step('offline', () => visit(expectTheStoredSite));
 
     await test.step('a newer version arrives', () =>
+      online(later, async (page) => {
+        await expectTheStoredSite(page);
+        await expect.poll(() => kept(page), { timeout: 60_000 }).toEqual(expect.arrayContaining(binariesOf(later)));
+        const installing = () => navigator.serviceWorker.getRegistration().then((found) => found?.installing ?? null);
+        await expect.poll(() => page.evaluate(installing)).toBeNull();
+      }));
+    // On a visit of its own: under Playwright, Chromium can leave a version that
+    // has installed waiting (`nextDeploymentTakesOver` in `sw-update.spec.ts`).
+    await test.step('and has replaced the other by the next visit', () =>
       online(later, async (page) => {
         await expectTheStoredSite(page);
         await expect.poll(() => kept(page), { timeout: 60_000 }).toEqual(binariesOf(later));

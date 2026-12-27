@@ -15,6 +15,7 @@
 // it would have produced, taken from the stubs a test passes in. Everything
 // below it runs as shipped, against a stub `self` and a stub `fetch`.
 import fs from 'node:fs';
+import path from 'node:path';
 
 // The stubs stand in for the runtime's glue, so nothing here can see a glue
 // that lacks one of these exports — the failure a browser reports at module
@@ -68,11 +69,11 @@ export const RUNTIME_URL = binaryUrl(rendering('SW_JS'), 'RUNTIME_URL');
 export const ENGINE_URL = binaryUrl(rendering('SW_JS'), 'ENGINE_URL');
 /// The Cache Storage cache the worker keeps them in.
 export const RUNTIME_CACHE = '__impresspress_runtime';
-/// The bytes the harness's host serves at RUNTIME_URL: the smallest
-/// WebAssembly module there is (the magic number and version 1).
-export const RUNTIME_BYTES = Uint8Array.of(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00);
-/// The bytes it serves at ENGINE_URL: a module too, with an empty custom section.
-export const ENGINE_BYTES = Uint8Array.of(...RUNTIME_BYTES, 0x00, 0x01, 0x00);
+/// The bytes of a binary, as the bundler left it beside the rendered `sw.js`.
+const bytesOf = (variable, url) => new Uint8Array(fs.readFileSync(path.join(path.dirname(process.env[variable]), url)));
+/// What the harness's host serves at the two URLs.
+export const RUNTIME_BYTES = bytesOf('SW_JS', RUNTIME_URL);
+export const ENGINE_BYTES = bytesOf('SW_JS', ENGINE_URL);
 
 export const ORIGIN = 'https://app.example';
 /// The address of the page the harness's one client is on: a path only the
@@ -120,14 +121,17 @@ function sandboxOf(rendered) {
 /// `false`, a worker whose kept binaries have gone. `runtime.erasePending` is a
 /// promise: an erase another tab holds ERASE_LOCK for until it settles.
 /// `runtime.superseded` gives the registration a newer version waiting. `runtime.quotaFull` makes
-/// every put into the runtime cache fail as a full quota does.
+/// every put into the runtime cache fail as a full quota does,
+/// `runtime.putFails` as a broken cache.
 export async function loadWorker(runtime = {}, { variable } = {}) {
   const source = rendering(variable ?? 'SW_JS');
   const shellUrl = shellUrlOf(source);
-  const binaries = new Map([
-    [binaryUrl(source, 'RUNTIME_URL'), RUNTIME_BYTES],
-    [binaryUrl(source, 'ENGINE_URL'), ENGINE_BYTES]
-  ]);
+  const binaries = new Map(
+    ['RUNTIME_URL', 'ENGINE_URL'].map((name) => {
+      const url = binaryUrl(source, name);
+      return [url, bytesOf(variable ?? 'SW_JS', url)];
+    })
+  );
   const listeners = {};
   const network = [];
   // The options each of those requests was made with, in the same order.
@@ -176,6 +180,7 @@ export async function loadWorker(runtime = {}, { variable } = {}) {
       const entries = store(name);
       return {
         put: async (key, response) => {
+          if (runtime.putFails && name === RUNTIME_CACHE) throw new DOMException('No.', 'UnknownError');
           if (runtime.quotaFull && name === RUNTIME_CACHE) {
             throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
           }
