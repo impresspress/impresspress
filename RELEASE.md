@@ -19,6 +19,17 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### An app in the browser starts without a network
+
+**What changes.** After one visit the app opens offline, and a slow connection
+no longer delays its start. The browser keeps the database engine with the app,
+as it already keeps the app's program, and a new version replaces both together.
+
+**Who has to act.** Whoever uploads a chosen list of files instead of the whole
+build: `vendor/sql-wasm-<hash>.wasm` is new, and without it the new version does
+not install. `vendor/sql-wasm.wasm` must stay too, for browsers that still have
+an earlier version.
+
 ### Plain logs outside a terminal, and a shorter menu
 
 **What changes.** The server's log has colours only on a terminal. In a file,

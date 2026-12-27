@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -615,9 +615,14 @@ test('a reset erases under an app that another tab has brought back, and nothing
   }
 });
 
-// Its own host again, because the job's cannot be made slow: the worker's
-// first act is to fetch the wasm module, and holding that answer is a start
-// that has not finished — with the worker untouched.
+// Its own host again, because the job's cannot be made slow: a worker that finds
+// nothing it kept fetches its wasm module first, and holding that answer is a
+// start that has not finished. Once a version is active, none here finds
+// anything (`NOTHING_KEPT`, put before `sw.js`).
+const NOTHING_KEPT = `const match = Cache.prototype.match;
+Cache.prototype.match = function (key) {
+  return registration.active && String(key).endsWith('.wasm') ? Promise.resolve() : match.call(this, key);
+};`;
 const OWN_PORT = 8094;
 const PKG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../pkg');
 
@@ -658,7 +663,9 @@ async function withSlowStart(
     // and the host are real, and the start really is unfinished.
     await page.clock.install();
     const statusLines = await recordShellStatus(page);
-    server.hold('.wasm');
+    server.before('sw.js', NOTHING_KEPT);
+    const manifest = JSON.parse(await readFile(path.join(PKG, 'asset-manifest.json'), 'utf8'));
+    server.hold(manifest.assets['impresspress_web_bg.wasm']);
     if (secondTab) await context.newPage();
     // Every tab has the shell of the host before one registers a worker.
     const releases = await Promise.all(context.pages().map(holdLoader));
@@ -815,8 +822,8 @@ test('a reset completes when the browser restarts the old worker for another tab
         };
       });
     await page.getByRole('button', { name: 'Reset local data and reload' }).click();
-    // The replacement is coming in, its runtime binary held by the host
-    // like everything else that ends in `.wasm`; the reset holds the lock.
+    // The replacement is coming in, its runtime binary held by the host;
+    // the reset holds the lock.
     await expect.poll(async () => (await versions()).coming).toMatch(/\/sw\.js\?recovery=\d+$/);
     // Held: the old worker's start, and the replacement's install.
     await expect.poll(() => server.held(), { timeout: 30_000 }).toBe(2);
@@ -831,7 +838,7 @@ test('a reset completes when the browser restarts the old worker for another tab
     // Its request reaches the host at once, not queued behind the install's
     // request for the same binary: Chromium's HTTP cache holds a second
     // request for a URL until the first has its headers, for up to 20 s,
-    // and the worker fetches its runtime past that cache (`fetchRuntime` in
+    // and the worker fetches its runtime past that cache (`fetchBinary` in
     // `sw.js.tmpl`).
     await expect.poll(() => server.held(), { timeout: 10_000 }).toBe(3);
     // The old worker gets its runtime first, and the replacement is still

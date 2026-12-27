@@ -138,6 +138,8 @@ const answering = (page: Page) =>
     if (await caches.has('__impresspress_runtime')) {
       const cache = await caches.open('__impresspress_runtime');
       kept = (await cache.keys()).map((request) => new URL(request.url).pathname);
+      // Beside it is the database engine, the same one in all three bundles.
+      kept = kept.filter((url) => !url.startsWith('/vendor/sql-wasm-'));
     }
     return {
       script: script ? script.pathname + script.search : null,

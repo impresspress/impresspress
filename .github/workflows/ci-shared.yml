@@ -1277,10 +1277,12 @@ jobs:
       # (or being refused by) the page-side engine scripts, which every browser
       # bundle ships, so it runs against the ordinary one. `draft-bar.spec.ts`
       # answers its own pages and needs no server; its WebKit and Firefox halves
-      # are local-only too (`E2E_WEBKIT`, `E2E_FIREFOX`).
+      # are local-only too (`E2E_WEBKIT`, `E2E_FIREFOX`). `offline-start.spec.ts`
+      # visits, stores something, and opens the app again without a host, on
+      # 8100; its Firefox half is local-only.
       - name: Run smoke tests (browser WASM, port 8080)
         working-directory: crates/impresspress-web
-        run: npx playwright test --config=tests/playwright.config.ts tests/e2e/smoke.spec.ts tests/e2e/insecure-origin.spec.ts tests/e2e/boot-preflight.spec.ts tests/e2e/recovery.spec.ts tests/e2e/stored-data-stays.spec.ts tests/e2e/boot-navigation.spec.ts tests/e2e/page-engines.spec.ts tests/e2e/draft-bar.spec.ts
+        run: npx playwright test --config=tests/playwright.config.ts tests/e2e/smoke.spec.ts tests/e2e/insecure-origin.spec.ts tests/e2e/boot-preflight.spec.ts tests/e2e/recovery.spec.ts tests/e2e/stored-data-stays.spec.ts tests/e2e/boot-navigation.spec.ts tests/e2e/page-engines.spec.ts tests/e2e/draft-bar.spec.ts tests/e2e/offline-start.spec.ts
 
       - name: Stop server
         if: always()

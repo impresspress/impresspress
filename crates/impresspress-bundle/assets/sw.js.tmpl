@@ -74,15 +74,19 @@ const PAGE_ENGINES = __PAGE_ENGINES__;
 // built for, rendered from the same name the bundler wrote into the glue.
 // Content-addressed, so this URL is this version's runtime and no other's.
 const RUNTIME_URL = '__WASM_BIN__';
-// Where every version of this worker keeps its own runtime binary, keyed by
-// RUNTIME_URL: put there at `install`, read from there by `init()`, and the
-// other versions' entries dropped at `activate`.
+// The database engine that runtime opens the app's data with (sql.js, handed
+// to `bridge.js`), named by its content in the same way.
+const ENGINE_URL = '__ENGINE_BIN__';
+// Where every version of this worker keeps its own two binaries, keyed by
+// RUNTIME_URL and ENGINE_URL: put there at `install`, read from there at every
+// start, which so needs no network, and the other versions' entries dropped at
+// `activate`.
 //
 // Why it is kept and not fetched when needed: the browser keeps a worker's
 // SCRIPTS (this file and the glue it imports) with the installed version,
-// but not what the worker fetches at runtime — and `init()` fetches the
-// binary. A deployment deletes the previous binary from the host, and a
-// returning visitor's worker is usually one the browser stopped while idle.
+// but not what the worker fetches at runtime. A deployment deletes the
+// previous binary from the host, and a returning visitor's worker is usually
+// one the browser stopped while idle.
 // The visit after a deploy starts that OLD worker again to answer it, before
 // the browser's update check has installed the new one; fetching its runtime
 // from the host then gets a 404, the worker dies at stage `load`, and the
@@ -91,22 +95,21 @@ const RUNTIME_URL = '__WASM_BIN__';
 // with, answers the visit, and is replaced by the update like any live
 // worker (`sw-update.spec.ts` stops the worker before the deploy visit).
 //
-// One binary per version, and one version kept once a new one activates —
-// a few megabytes of the origin's quota, which it shares with the app's
-// local data. A version whose binary the host does not have fails to install,
+// One version is kept once a new one activates — a few megabytes of the
+// origin's quota, which it shares with the app's local data. A version of
+// which the host does not have both binaries fails to install,
 // and a browser keeps the worker it has rather than switch to one that
 // cannot start: the host no longer has the binary, or what it answered is
 // not a WebAssembly module at all — a host that falls
 // back to its app shell for unknown paths (the dev sandbox's
 // `not_found_handling = "single-page-application"`) answers a deleted binary
-// with a 200 and an HTML page (`keepRuntime`). A full quota does NOT fail
-// the install: the version keeps nothing and loads its runtime from the
-// host, as every version did before this cache.
+// with a 200 and an HTML page (`fetchBinary`). A full quota does NOT fail
+// the install: what does not fit is loaded from the host at every start.
 //
 // `loader.js`'s recovery drops this cache by name (the same name is declared
-// there; `dropCaches`), so the replacement it registers fetches its runtime
-// afresh; `runtimeBinary` falls back to the host for a worker whose entry
-// has gone.
+// there; `dropCaches`), so the replacement it registers fetches its binaries
+// afresh; a worker whose entry has gone fetches it at its next start, and
+// keeps it again (`binary`).
 const RUNTIME_CACHE = '__impresspress_runtime';
 
 // The Web Lock `loader.js` holds from before it registers a replacement
@@ -189,8 +192,8 @@ let poisonStage = '';
 // and none of them recovers a second time.
 let poisonId = '';
 
-// The wasm module could not be fetched or instantiated (`init()`): a kept
-// binary that is gone and a host that no longer has it either, a network
+// A binary could not be fetched, or the runtime not instantiated (`init()`): a
+// kept one that is gone and a host that no longer has it either, a network
 // failure, a module the browser cannot compile. Says nothing about the data
 // this browser stores for the app.
 const STAGE_LOAD = 'load';
@@ -394,7 +397,12 @@ async function ensureInitialized() {
     initPromise = (async () => {
         console.log('[__APP_NAME__] Loading WASM module...');
         try {
-            await init({ module_or_path: runtimeBinary() });
+            const [, engine] = await Promise.all([
+                init({ module_or_path: binary(RUNTIME_URL) }),
+                binary(ENGINE_URL).then((response) => response.arrayBuffer())
+            ]);
+            // For `dbInit` in bridge.js, which `initialize()` below runs.
+            globalThis.__impresspressDatabaseEngine = engine;
         } catch (e) {
             await selfDestruct(`wasm module load failed: ${e}`, STAGE_LOAD, true);
             throw e;
@@ -434,112 +442,110 @@ async function ensureInitialized() {
     }
 }
 
-/**
- * Ask the host for this version's runtime binary, past the browser's HTTP
- * cache (`no-store`). Two versions can ask for the same binary at once — a
- * recovery's replacement installing (`keepRuntime`) while the browser starts
- * the old worker again for another tab, its kept copy dropped by that
- * recovery (`runtimeBinary`) — and Chromium's HTTP cache holds a second
- * request for a URL until the first has its response headers, for up to 20
- * seconds: the old worker's start waited that long behind the install. The
- * worker keeps the binary itself, in RUNTIME_CACHE, so the HTTP cache is
- * needed only where that copy has gone.
- *
- * What this gives up is exactly that case, offline: a version installing, or
- * a worker whose kept copy was dropped (a recovery) or evicted, cannot get
- * its runtime without the host — the install fails, the start dies at stage
- * `load` — where an HTTP cache entry might have answered before. That is the
- * contract `dropCaches` in `loader.js` already states: a recovery's
- * replacement fetches its own binary afresh, not a copy from before.
- */
-function fetchRuntime() {
-    return fetch(RUNTIME_URL, { cache: 'no-store' });
-}
-
-/**
- * This version's runtime binary, as a `Response` for `init()`: the one kept
- * in RUNTIME_CACHE, or — where that entry has gone (a recovery dropped the
- * caches, the browser evicted them) — the host's answer.
- */
-async function runtimeBinary() {
-    try {
-        const cache = await caches.open(RUNTIME_CACHE);
-        const kept = await cache.match(RUNTIME_URL);
-        if (kept) return kept;
-    } catch (e) {
-        console.warn('[__APP_NAME__] could not read the kept runtime:', e);
-    }
-    return fetchRuntime();
-}
-
 // The first four bytes of every WebAssembly binary: `\0asm`.
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d];
 
 /**
- * Keep this version's runtime binary (RUNTIME_CACHE says why). Throws when
- * the host has no valid binary for it, which fails the install; a binary
- * there is no room to keep is left on the host.
+ * One of this version's binaries from the host. Throws when the host has no
+ * valid one.
  *
- * What is kept must be a WebAssembly module, not merely a 200: a host that
+ * Past the browser's HTTP cache (`no-store`). Two versions can ask for the same
+ * binary at once — a recovery's replacement installing while the browser starts
+ * the old worker again for another tab, its kept copy dropped by that recovery
+ * — and Chromium's HTTP cache holds a second request for a URL until the first
+ * has its response headers, for up to 20 seconds: the old worker's start waited
+ * that long behind the install. The worker keeps its binaries itself, in
+ * RUNTIME_CACHE.
+ *
+ * What it answers must be a WebAssembly module, not merely a 200: a host that
  * answers unknown paths with its app shell answers a binary it no longer
- * has with an HTML page, and keeping that would install a version whose
- * runtime can never load — and, at its `activate`, drop the binary of the
+ * has with an HTML page, and keeping that would install a version that can
+ * never start — and, at its `activate`, drop the binaries of the
  * version that worked. So the bytes are read and must begin with the wasm
- * magic number; they are kept with the wasm media type whatever the host
+ * magic number; they are handed on with the wasm media type whatever the host
  * labelled them, which is what lets `init()` compile them as they stream.
- * (A module that starts right and is still broken is not caught here; it
- * fails `init()` at stage `load`, like any other.)
+ * (A module that starts right and is still broken is not caught here.)
  */
-async function keepRuntime() {
-    const cache = await caches.open(RUNTIME_CACHE);
-    if (await cache.match(RUNTIME_URL)) return;
-    const response = await fetchRuntime();
+async function fetchBinary(url) {
+    const response = await fetch(url, { cache: 'no-store' });
     if (!response.ok) {
-        throw new Error(`the runtime ${RUNTIME_URL} could not be fetched: HTTP ${response.status}`);
+        throw new Error(`${url} could not be fetched: HTTP ${response.status}`);
     }
     const bytes = new Uint8Array(await response.arrayBuffer());
     if (!WASM_MAGIC.every((byte, i) => bytes[i] === byte)) {
         throw new Error(
-            `the runtime ${RUNTIME_URL} is not a WebAssembly module ` +
+            `${url} is not a WebAssembly module ` +
                 `(the host answered ${response.headers.get('Content-Type') || 'no content type'})`
         );
     }
+    return new Response(bytes, { headers: { 'Content-Type': 'application/wasm' } });
+}
+
+/** Keep a binary (RUNTIME_CACHE says why), where there is room. */
+async function keepBinary(url, response) {
+    const cache = await caches.open(RUNTIME_CACHE);
     try {
-        await cache.put(
-            RUNTIME_URL,
-            new Response(bytes, { headers: { 'Content-Type': 'application/wasm' } })
-        );
+        await cache.put(url, response);
     } catch (e) {
         // A full quota is not a reason to refuse the version: the binary is
-        // on the host, and `runtimeBinary` loads it from there. Refusing would
+        // on the host, and `binary` loads it from there. Refusing would
         // also leave no way to free the space — "Reset" erases only once its
         // replacement worker is in.
         if (e && e.name === 'QuotaExceededError') {
-            console.warn('[__APP_NAME__] no room to keep the runtime; it will be loaded from the host:', e);
+            console.warn(`[__APP_NAME__] no room to keep ${url}; it will be loaded from the host:`, e);
             return;
         }
         throw e;
     }
 }
 
+/** At `install`: have this binary kept. Throws, which fails the install, when the host has no valid one. */
+async function installBinary(url) {
+    const cache = await caches.open(RUNTIME_CACHE);
+    if (await cache.match(url)) return;
+    await keepBinary(url, await fetchBinary(url));
+}
+
 /**
- * Drop the runtime binaries kept by every other version: once this one is
+ * At a start: this binary as it was kept, or — where that entry has gone (a
+ * recovery dropped the caches, the browser evicted them) — the host's, which is
+ * kept again.
+ */
+async function binary(url) {
+    try {
+        const cache = await caches.open(RUNTIME_CACHE);
+        const kept = await cache.match(url);
+        if (kept) return kept;
+    } catch (e) {
+        console.warn(`[__APP_NAME__] could not read the kept ${url}:`, e);
+    }
+    const fetched = await fetchBinary(url);
+    try {
+        await keepBinary(url, fetched.clone());
+    } catch (e) {
+        console.warn(`[__APP_NAME__] could not keep ${url}:`, e);
+    }
+    return fetched;
+}
+
+/**
+ * Drop the binaries kept by every other version: once this one is
  * active, no other version of this worker runs again.
  */
-async function dropOtherRuntimes() {
+async function dropOtherBinaries() {
     try {
         const cache = await caches.open(RUNTIME_CACHE);
         for (const request of await cache.keys()) {
-            if (new URL(request.url).pathname !== RUNTIME_URL) await cache.delete(request);
+            if (![RUNTIME_URL, ENGINE_URL].includes(new URL(request.url).pathname)) await cache.delete(request);
         }
     } catch (e) {
-        console.warn('[__APP_NAME__] could not drop the other runtimes:', e);
+        console.warn('[__APP_NAME__] could not drop the other versions’ binaries:', e);
     }
 }
 
 self.addEventListener('install', (event) => {
     console.log('[__APP_NAME__] Service Worker installing...');
-    event.waitUntil(Promise.all([keepRuntime(), self.skipWaiting()]));
+    event.waitUntil(Promise.all([installBinary(RUNTIME_URL), installBinary(ENGINE_URL), self.skipWaiting()]));
 });
 
 // Once this version is active, a death some earlier version left for the
@@ -556,7 +562,7 @@ async function dropStaleCause() {
 
 self.addEventListener('activate', (event) => {
     console.log('[__APP_NAME__] Service Worker activating...');
-    event.waitUntil(Promise.all([dropOtherRuntimes(), dropStaleCause(), self.clients.claim()]));
+    event.waitUntil(Promise.all([dropOtherBinaries(), dropStaleCause(), self.clients.claim()]));
 });
 
 // ---------------------------------------------------------------------------
@@ -932,10 +938,31 @@ async function runtimeStopped(request) {
  * (`dev-stopped-navigation.spec.ts` checks both halves in a browser).
  */
 async function bootShell() {
-    const shell = await fetch(SHELL_URL, { cache: 'no-store' });
+    let shell;
+    try {
+        shell = await fetch(SHELL_URL, { cache: 'no-store' });
+    } catch {
+        return hostUnreachable();
+    }
     return new Response(shell.body, {
         status: shell.status,
         statusText: shell.statusText,
         headers: shell.headers
     });
+}
+
+/** The answer to a navigation that needs the boot shell when the host cannot be reached. */
+function hostUnreachable() {
+    const said =
+        poisonStage === STAGE_LOAD
+            ? "This app can't start: a part of it could not be loaded in this browser, and fetching it " +
+              'again needs an internet connection. Nothing you saved here was erased.'
+            : "This app can't open right now without an internet connection.";
+    return new Response(
+        `<!DOCTYPE html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>No connection</title>
+<style>body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 30vh auto; padding: 0 1.5rem }</style>
+<p>${said} Connect to the internet, then reload this page.</p></html>`,
+        { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } }
+    );
 }

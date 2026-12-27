@@ -11,9 +11,9 @@ import path from 'node:path';
  * request a test wants to hold is not answered from the browser's cache
  * instead.
  *
- * The hold is how a spec gets a runtime that is SLOW to start without
- * touching the worker: the worker's first act is to fetch the wasm module,
- * and while that answer is held the boot probe behind it stays unanswered.
+ * The hold is how a spec gets a runtime that is SLOW to start: a worker that
+ * has not kept its wasm module fetches it first, and while that answer is held
+ * the boot probe behind it stays unanswered.
  *
  * It can also REFUSE some requests for a while: a host that has a bad moment.
  *
