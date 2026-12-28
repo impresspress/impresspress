@@ -331,6 +331,11 @@ export function loadShell({
   let markup = '';
   const card = {
     classList: { add: () => {} },
+    // What it held as the page was loaded is no markup here.
+    childNodes: [],
+    replaceChildren() {
+      this.innerHTML = '';
+    },
     get innerHTML() {
       return markup;
     },

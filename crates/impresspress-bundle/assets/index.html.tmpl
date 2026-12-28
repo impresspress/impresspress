@@ -26,8 +26,9 @@
         @keyframes wait { to { transform: rotate(1turn); } }
         @media (prefers-reduced-motion: reduce), (scripting: none) { .wait { display: none; } }
         /* The app cannot start here (`cannotStart` in loader.js): the reason is the page. */
-        .cannot-start > :not(h1, #status, button) { display: none; }
-        .cannot-start #status { color: #1a1a1a; font-size: 1.25rem; line-height: 1.5; overflow-wrap: anywhere; }
+        .cannot-start { overflow-wrap: anywhere; }
+        .cannot-start > :not(h1):not(#status):not(button) { display: none; }
+        .cannot-start #status { color: #1a1a1a; font-size: 1.25rem; line-height: 1.5; }
         .loader button { min-height: 44px; padding: 0.6rem 1rem; font: inherit; }
         #status a { display: inline-block; padding: 1rem; font-size: 1.1rem; color: #333; }
     </style>

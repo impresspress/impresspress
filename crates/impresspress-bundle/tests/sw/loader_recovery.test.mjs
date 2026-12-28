@@ -838,12 +838,9 @@ for (const [branch, search, destination] of [
     const restarting = waiting(2);
     await restarting.booted;
     await restarting.stuck('impresspress-restart').click();
-    // What the button says meanwhile is what is happening: the replacement
+    // What the page says meanwhile is what is happening: the replacement
     // waits for the worker it replaces to stop.
-    assert.equal(
-      restarting.stuck('impresspress-restart').textContent,
-      'Waiting for the app to stop…'
-    );
+    assert.ok(restarting.statusLines.includes('Waiting for the app to stop…'));
     assert.deepEqual(restarting.registeredUrls, ['/sw.js', REPLACEMENT]);
     assert.deepEqual(restarting.written(RECOVERY_DONE), ['restarted']);
     assert.deepEqual(restarting.opfs(), ['app.sqlite']);
@@ -858,10 +855,7 @@ for (const [branch, search, destination] of [
     const resetting = waiting(2);
     await resetting.booted;
     await resetting.stuck('impresspress-reset').click();
-    assert.equal(
-      resetting.stuck('impresspress-reset').textContent,
-      'Waiting for the app to stop…'
-    );
+    assert.ok(resetting.statusLines.includes('Waiting for the app to stop…'));
     assert.deepEqual(resetting.opfs(), []);
     assert.deepEqual(resetting.events, [
       'register /sw.js',
@@ -1301,7 +1295,10 @@ test('a recovery registers its replacement under a new script URL, over the live
 // registration's active worker is still the dead one, under the old URL —
 // and registering that URL would be a registration over the replacement,
 // which discards it and leaves the tab that made it with nothing.
-test('a boot that meets a replacement still installing registers that replacement, not the dead worker under it', async () => {
+test('a boot that meets a replacement still installing waits for that replacement, and registers nothing over it', async () => {
+  const turns = async () => {
+    for (let turn = 0; turn < 100; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
   const replacing = { active: `${ORIGIN}/sw.js`, installing: `${ORIGIN}${REPLACEMENT}` };
 
   // A tab that was told of the death and finds it recorded…
@@ -1311,13 +1308,14 @@ test('a boot that meets a replacement still installing registers that replacemen
     registeredUrl: replacing,
     now: NOW
   });
-  await joining.booted;
-  assert.deepEqual(joining.registeredUrls, [`${ORIGIN}${REPLACEMENT}`]);
+  await turns();
+  assert.deepEqual(joining.registeredUrls, []);
 
   // …a tab that was told nothing…
   const ordinary = loadShell({ registeredUrl: replacing, now: NOW });
-  await ordinary.booted;
-  assert.deepEqual(ordinary.registeredUrls, [`${ORIGIN}${REPLACEMENT}`]);
+  await turns();
+  assert.deepEqual(ordinary.registeredUrls, []);
+  assert.deepEqual(ordinary.statusLines, ['Starting the app…']);
 
   // …and a button pressed on a death that has since been recovered from.
   const stuck = loadShell({
@@ -1328,8 +1326,9 @@ test('a boot that meets a replacement still installing registers that replacemen
   });
   await stuck.booted;
   await stuck.recordElsewhere(DEATH.id);
-  await stuck.stuck('impresspress-retry').click();
-  assert.deepEqual(stuck.registeredUrls, [`${ORIGIN}${REPLACEMENT}`]);
+  stuck.stuck('impresspress-retry').click();
+  await turns();
+  assert.deepEqual(stuck.registeredUrls, []);
 
   // A waiting version counts the same way.
   const waiting = loadShell({
