@@ -500,7 +500,7 @@ pub fn run(pkg_dir: &Path, repo_dir: &Path, app: AppConfig) -> Result<()> {
     //    `initialize()` are both rendered from the one `bypass` value above.
     let base_name = pair.as_ref().map(|(b, _, _)| b.as_str()).unwrap_or("app");
     let download_mb = download_mb(pkg_dir, &[&wasm_bin_val, &engine_url])?;
-    let vars = build_template_vars(
+    let mut vars = build_template_vars(
         build_id.clone(),
         wasm_js_val,
         wasm_bin_val,
@@ -508,8 +508,8 @@ pub fn run(pkg_dir: &Path, repo_dir: &Path, app: AppConfig) -> Result<()> {
         &bypass,
         base_name,
         &app,
-        download_mb,
     );
+    vars.insert("DOWNLOAD_MB".to_string(), download_mb.to_string());
     render_if_exists(pkg_dir, "sw.js.tmpl", "sw.js", &vars)?;
     render_if_exists(pkg_dir, "loader.js.tmpl", "loader.js", &vars)?;
     render_if_exists(pkg_dir, "index.html.tmpl", "index.html", &vars)?;
@@ -637,7 +637,6 @@ fn build_template_vars(
     bypass: &BypassRules,
     base_name: &str,
     app: &AppConfig,
-    download_mb: u64,
 ) -> BTreeMap<String, String> {
     let app_name = app
         .app_name
@@ -652,7 +651,6 @@ fn build_template_vars(
 
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
     vars.insert("BUILD_ID".to_string(), build_id);
-    vars.insert("DOWNLOAD_MB".to_string(), download_mb.to_string());
     vars.insert("WASM_JS".to_string(), wasm_js);
     vars.insert("WASM_BIN".to_string(), wasm_bin);
     vars.insert("ENGINE_BIN".to_string(), engine_bin);
