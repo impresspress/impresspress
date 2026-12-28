@@ -224,15 +224,16 @@ pub async fn run_with_overlays(
         pages,
     )
     .await?;
-    // For port 0 the listener's own line names the port it got.
-    if let Some(address) = infra.address_to_open() {
-        tracing::info!("open {address}");
-    }
 
     // 13. Wait for shutdown signal, then graceful shutdown
-    serve_until_shutdown(&wafer)
-        .await
-        .context("await shutdown signal")?;
+    serve_until_shutdown(&wafer, || {
+        // For port 0 the listener's own line names the port it got.
+        if let Some(address) = infra.address_to_open() {
+            tracing::info!("open {address}");
+        }
+    })
+    .await
+    .context("await shutdown signal")?;
     tracing::info!("impresspress shutdown complete");
 
     Ok(())

@@ -122,25 +122,29 @@ fn listener_config(listen_addr: &str, flow_id: &str, listener: &ListenerEnv) -> 
 /// Await a graceful-shutdown signal (ctrl-c or SIGTERM on Unix), then call
 /// `wafer.shutdown().await`. Returns after the shutdown completes.
 ///
+/// `ready` runs once the signals are caught: a server that says there that it
+/// is open is not cut off by a signal sent on reading it.
+///
 /// # Errors
 ///
 /// Returns an error if a signal handler fails to install — that surfaces
 /// as a recoverable boot failure rather than a panic, so the caller can
 /// shut down cleanly instead of leaving an unkillable process behind.
-pub async fn serve_until_shutdown(wafer: &Arc<Wafer>) -> Result<()> {
-    shutdown_signal().await?;
+pub async fn serve_until_shutdown(wafer: &Arc<Wafer>, ready: impl FnOnce()) -> Result<()> {
+    shutdown_signal(ready).await?;
     wafer.shutdown().await;
     Ok(())
 }
 
-async fn shutdown_signal() -> Result<()> {
+async fn shutdown_signal(ready: impl FnOnce()) -> Result<()> {
     #[cfg(unix)]
     {
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .context("install SIGTERM handler")?;
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
+        let mut sigint = signal(SignalKind::interrupt()).context("install Ctrl+C handler")?;
+        ready();
         tokio::select! {
-            res = tokio::signal::ctrl_c() => {
-                res.context("install Ctrl+C handler")?;
+            _ = sigint.recv() => {
                 tracing::info!("received Ctrl+C — shutting down");
             }
             _ = sigterm.recv() => {
@@ -151,6 +155,7 @@ async fn shutdown_signal() -> Result<()> {
 
     #[cfg(not(unix))]
     {
+        ready();
         tokio::signal::ctrl_c()
             .await
             .context("install Ctrl+C handler")?;
