@@ -629,8 +629,8 @@ mod tests {
             .expect("query body closes");
         assert_eq!(
             normalise(&bundle[open + 1..close]),
-            ":root { --target-min: 44px; }",
-            "the coarse-pointer query sets the token and nothing else"
+            ":root { --target-min: 44px; --field-text-min: 16px; }",
+            "the coarse-pointer query sets the two tokens and nothing else"
         );
 
         let mut uses = 0;

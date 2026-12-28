@@ -1184,6 +1184,17 @@ var list = document.getElementById('dev-file-list');
 var text = document.getElementById('dev-editor-text');
 var title = document.getElementById('dev-editor-title');
 var saveButton = document.getElementById('dev-save');
+var saveStatus = document.getElementById('dev-save-status');
+
+// Say beside Save what came of it. The next change to the text takes it back.
+function showSaved(words, isError) {
+  saveStatus.textContent = words;
+  saveStatus.setAttribute('data-is-error', String(Boolean(isError)));
+}
+
+text.addEventListener('input', function () {
+  showSaved('');
+});
 
 // The textarea and Save move together, and that pairing is load-bearing. A
 // binary file leaves the box holding a PLACEHOLDER, not the file; saving it
@@ -1239,6 +1250,7 @@ async function openFile(entry) {
   text.value =
     file.encoding === 'utf8' ? file.content : '(binary file, ' + file.size + ' bytes)';
   setEditorEnabled(file.encoding === 'utf8');
+  showSaved('');
   await loadFiles();
 }
 
@@ -1328,16 +1340,36 @@ function save() {
   // `setEditorEnabled`), and the button being disabled too is not something
   // this function may assume — a caller could reach it another way.
   if (!current || text.disabled) {
+    if (!current) {
+      showSaved('Nothing was saved: no file is open. Choose one from the list.', true);
+    }
     return Promise.resolve();
   }
-  return writeOpenFile();
+  // A second click would send the hash the first is about to replace.
+  return saving ? Promise.resolve() : writeOpenFile();
 }
 
-var writeOpenFile = withProgress(async function () {
+var saving = false;
+
+var writeOpenFile = withProgress(function () {
+  var file = current;
+  saving = true;
+  showSaved('Saving…');
+  return sendFile(file, text.value)
+    .catch(function (error) {
+      showSaved(file.path + ' was not saved: ' + error.message, true);
+      throw error;
+    })
+    .finally(function () {
+      saving = false;
+    });
+});
+
+async function sendFile(file, content) {
   var response = await api.post('/b/dev/api/files/write', {
-    path: current.path,
-    content: text.value,
-    expected_sha256: current.sha256
+    path: file.path,
+    content: content,
+    expected_sha256: file.sha256
   });
   // A refusal is not a failure of the request — it is the answer to it.
   // Read before `json()`, which would turn it into a thrown error and lose
@@ -1349,17 +1381,23 @@ var writeOpenFile = withProgress(async function () {
   // in the log they have to go looking for reads as "nothing happened".
   if (!response.ok) {
     var body = await refusalBody(response);
-    if (isFileConflict(body)) {
-      tell('Changed elsewhere (now ' + body.current_sha256 + '). Reopen the file.');
+    var why;
+    if (signedOut && !signedOut.hidden) {
+      why = 'you are signed out.';
+    } else if (isFileConflict(body)) {
+      why = 'it was changed elsewhere. Copy your text and open the file again.';
     } else {
-      // Not a hash conflict — show the server's own explanation rather
-      // than a `current_sha256` this body never carries.
-      tell(refusalMessage(body, 'Save refused (' + response.status + ').'));
+      // Not a hash conflict — show the server's own explanation.
+      why = refusalMessage(body, 'the answer was ' + response.status + '.');
     }
+    showSaved(file.path + ' was not saved: ' + why, true);
     return;
   }
   var written = await json(response);
-  current.sha256 = written.sha256;
+  file.sha256 = written.sha256;
+  if (current === file) {
+    showSaved(text.value === content ? 'Saved.' : 'Saved, without what you typed since.');
+  }
   log(
     'saved ' +
       written.path +
@@ -1371,7 +1409,7 @@ var writeOpenFile = withProgress(async function () {
   }
   // `withProgress` reads the generation off it (`publishedGeneration`).
   return written;
-});
+}
 
 // Asked in the page's shared confirm dialog (`window.impresspressConfirm`,
 // `ui/assets/chrome.js`): "Delete file", in danger red, Cancel focused.
@@ -1414,6 +1452,7 @@ var deleteOpenFile = withProgress(async function () {
   title.textContent = 'No file open';
   text.value = '';
   setEditorEnabled(true);
+  showSaved('');
   log('deleted ' + path);
   if (deleted.generation) {
     renderProgress(deleted.generation.id, deleted.progress);

@@ -154,7 +154,11 @@ test('a save after the session has ended says how to go on, and loses nothing', 
   answer(401);
   await handle.save();
   assert.equal(notice.hidden, false);
-  assert.deepEqual(alerts, ['You were signed out.']);
+  assert.equal(
+    elements.get('dev-save-status').textContent,
+    'site/index.html was not saved: you are signed out.'
+  );
+  assert.deepEqual(alerts, []);
   assert.equal(elements.get('dev-editor-text').value, 'what was typed');
   assert.match(elements.get('dev-webmcp-status').textContent, /Open \/b\/dev\/enter/);
 
@@ -162,7 +166,7 @@ test('a save after the session has ended says how to go on, and loses nothing', 
   answer(200);
   await handle.save();
   assert.equal(notice.hidden, true);
-  assert.equal(alerts.length, 1);
+  assert.equal(elements.get('dev-save-status').textContent, 'Saved.');
   assert.equal(elements.get('dev-editor-text').value, 'what was typed');
   assert.match(elements.get('dev-log').textContent, /saved site\/index\.html/);
 });

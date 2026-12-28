@@ -277,7 +277,10 @@ export function instantiate({
         ownText = String(value);
         this.children.length = 0;
       },
-      addEventListener() {},
+      listeners: {},
+      addEventListener(type, listener) {
+        this.listeners[type] = listener;
+      },
       // How far the page above it was when the page was scrolled to it.
       scrolledTo: [],
       scrollIntoView() {

@@ -260,6 +260,38 @@ test("the pages and the bar fit a phone's width", async ({ page }) => {
   }
 });
 
+test('Save says beside the button that it saved', async ({ page }) => {
+  test.setTimeout(180_000);
+  await bootServiceWorker(page);
+  await enter(page);
+  await page.locator('button[data-path="site/index.html"]').click();
+  await expect(page.locator('#dev-editor-title')).toHaveText('site/index.html');
+  const text = page.locator('#dev-editor-text');
+  await text.fill('<!DOCTYPE html><title>Mine</title>');
+  await page.getByRole('button', { name: 'Save' }).click();
+  const status = page.locator('#dev-editor').getByRole('status');
+  await expect(status).toHaveText('Saved.');
+  await expect(status).toBeInViewport();
+  await text.pressSequentially('!');
+  await expect(status).toHaveText('');
+});
+
+test('a phone does not zoom into a field', async ({ page, hasTouch }) => {
+  test.skip(!hasTouch, 'a finger is what the size is for');
+  test.setTimeout(180_000);
+  await bootServiceWorker(page);
+  await enter(page);
+  for (const path of ['/b/dev', '/b/contact/form', '/contact.html']) {
+    await page.goto(path);
+    const fields = page.locator(':is(input, select, textarea):visible:not([tabindex="-1"])');
+    await expect(fields.first()).toBeVisible();
+    for (const field of await fields.all()) {
+      const size = await field.evaluate((element) => parseFloat(getComputedStyle(element).fontSize));
+      expect(size, `${path}: ${await field.getAttribute('id')}`).toBeGreaterThanOrEqual(16);
+    }
+  }
+});
+
 /** Prints what a first visit takes. No limit: the number is there to be compared. */
 test('the first visit ends on the example', async ({ browser, baseURL }) => {
   test.setTimeout(180_000);

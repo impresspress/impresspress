@@ -337,6 +337,8 @@ fn editor_pane() -> Markup {
         textarea #dev-editor-text spellcheck="false" {}
         div .dev-editor-actions {
             (Action::primary("Save", ActionTarget::Delegated("dev-save")).id("dev-save").render())
+            // What came of it, written by `dev.js`.
+            div #dev-save-status .dev-save-status role="status" {}
             (Action::quiet_danger("Delete", ActionTarget::Delegated("dev-delete")).render())
         }
     }).id("dev-editor").render()
@@ -653,7 +655,12 @@ mod tests {
             ("dev-files", vec!["dev-file-list"]),
             (
                 "dev-editor",
-                vec!["dev-editor-text", "dev-editor-title", "dev-save"],
+                vec![
+                    "dev-editor-text",
+                    "dev-editor-title",
+                    "dev-save",
+                    "dev-save-status",
+                ],
             ),
             ("dev-preview", vec!["dev-preview-frame"]),
         ];
