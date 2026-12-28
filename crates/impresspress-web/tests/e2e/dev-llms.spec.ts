@@ -125,8 +125,7 @@ async function readableBootPage(request: APIRequestContext, origin: string, seed
   expect(boot.text).toContain(`<title>${title}</title>`);
   expect(boot.text).toContain(`<h1><span data-app-title>${title}</span></h1>`);
   expect(boot.text).toMatch(/<title>[^<]*sandbox[^<]*<\/title>/i);
-  expect(boot.text).toContain('This is an ImpressPress build sandbox');
-  expect(boot.text).toContain('you are expected');
+  expect(boot.text).toContain('This is a website builder.');
   expect(boot.text).toContain('<a href="/llms.txt">');
   expect(boot.text).toContain('<a href="/b/dev/enter">');
   expect(boot.text).toMatch(/<noscript>[\s\S]*JavaScript[\s\S]*<\/noscript>/);

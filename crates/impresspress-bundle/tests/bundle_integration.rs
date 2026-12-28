@@ -1822,6 +1822,23 @@ fn the_boot_shell_carries_an_apps_boot_notice() {
     assert!(index.contains(r#"<script src="/loader.js"></script>"#));
 }
 
+/// What an app says about itself comes after everything a waiting visitor
+/// reads, in the same card, so a page that says why the app cannot start
+/// replaces it as well. It is in the HTML and needs no script.
+#[test]
+fn the_boot_shell_ends_with_what_an_app_says_about_itself() {
+    let tmp = production_pkg_copy_with_index();
+    let app = AppConfig {
+        boot_about_html: Some(NOTICE.to_string()),
+        ..AppConfig::default()
+    };
+    run(tmp.path(), tmp.path(), app).expect("bundler ok");
+    let index = fs::read_to_string(tmp.path().join("index.html")).unwrap();
+    let end = format!("</noscript>{NOTICE}\n    </div>\n    <script");
+    assert_eq!(index.matches(&end).count(), 1, "{index}");
+    assert_eq!(index.matches(NOTICE).count(), 1, "{index}");
+}
+
 /// The template is generic: an app with no notice gets nothing between its
 /// heading and its status line, and a `<noscript>` line built from its own
 /// title — and not a word about a sandbox, an `llms.txt` or `/b/dev`.
@@ -1845,6 +1862,7 @@ fn a_plain_boot_shell_has_no_notice_and_no_sandbox_wording() {
         ),
         "{index}"
     );
+    assert!(index.contains("</noscript>\n    </div>"), "{index}");
     let lower = index.to_lowercase();
     for word in ["sandbox", "llms.txt", "/b/dev", "impresspress.org"] {
         assert!(

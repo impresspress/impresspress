@@ -51,9 +51,11 @@ A seed is what a fresh origin boots with (generation 0). Each lives under
   while the site has no `site/llms.txt`, and with the site's own once it
   does. It is never a service-worker bypass and never part of an export.
   After editing `llms-preamble.md`, regenerate **every** seed's manifest.
-- `../boot-notice.html` (shared) — the two sentences the boot page shows
-  under its title (`[app] boot_notice` in `impresspress.toml`): the only
-  text a reader gets before the service worker exists.
+- `../boot-notice.html` and `../boot-about.html` (shared) — what the boot
+  page says under its title, for whoever waits, and at its end: what this
+  address is and where the instructions are (`[app] boot_notice` and
+  `boot_about` in `impresspress.toml`). It is the only text a reader gets
+  before the service worker exists.
 - The boot page's title is the seed's: `sandbox.json`'s `title`, which
   `build.sh` stages into `boot-title.txt` for `[app] title_file`. Each seed
   names itself — `check-seeds.py` refuses a seed without a title and two

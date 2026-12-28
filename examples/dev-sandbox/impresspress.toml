@@ -24,11 +24,12 @@ name = "dev-sandbox"
 # before either had loaded.
 title_file = "boot-title.txt"
 boot_redirect = "/"
-# What the boot page says under its title. The static host serves that page
-# for every path until the service worker is installed, and a reader that
-# runs no JavaScript never gets past it — so it has to say what this is and
-# where the instructions are, in the HTML itself.
+# What the boot page says under its title, and at its end. The static host
+# serves that page for every path until the service worker is installed, and a
+# reader that runs no JavaScript never gets past it — so it has to say what
+# this is and where the instructions are, in the HTML itself.
 boot_notice = "boot-notice.html"
+boot_about = "boot-about.html"
 
 [assets]
 # `/seed/` is already bypassed in a `site` or `workspace` bundle

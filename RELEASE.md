@@ -19,6 +19,16 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Browser: the start page can say what an app is
+
+**What changes.** `[app] boot_about` in `impresspress.toml` names a file with a
+piece of HTML, like `boot_notice`. The start page shows it below everything else.
+It can be read without JavaScript and does not stand in the way of a visitor who
+waits. The two sandboxes in `examples/` use it to say what they are.
+
+**Who has to act.** Nobody. The start page of an app without it is the same as
+before.
+
 ### Native: a server that says it is open can be stopped cleanly
 
 **What changes.** A native server that is stopped right after it logs

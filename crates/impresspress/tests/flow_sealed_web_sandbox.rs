@@ -154,7 +154,7 @@ fn site_app() -> tempfile::TempDir {
 /// What a reader with no service worker gets from that deployment is two
 /// static files, and both are this configuration's doing rather than the
 /// bundler's: `/llms.txt` (an overlay of the staged seed's) and a boot page
-/// that says what the sandbox is (`[app] boot_notice`) under the seed's own
+/// that says what the sandbox is (`[app] boot_about`) under the seed's own
 /// title (`[app] title_file`). A plain build has neither
 /// (`flow_sealed_web.rs`, `a_plain_build_has_no_llms_txt_and_no_boot_notice`).
 ///
@@ -204,7 +204,7 @@ async fn the_dev_sandbox_configuration_emits_a_static_llms_txt_and_a_readable_bo
         );
 
         let tmp = tempdir().unwrap();
-        for file in ["impresspress.toml", "boot-notice.html"] {
+        for file in ["impresspress.toml", "boot-notice.html", "boot-about.html"] {
             fs::copy(sandbox.join(file), tmp.path().join(file)).unwrap();
         }
         // What build.sh stages and builds before the CLI runs.
@@ -243,10 +243,12 @@ async fn the_dev_sandbox_configuration_emits_a_static_llms_txt_and_a_readable_bo
             llms
         );
 
-        // The boot page carries the sandbox's notice, verbatim, in its HTML.
+        // The boot page carries the sandbox's two texts, verbatim, in its HTML.
         let index = fs::read_to_string(dist.join("index.html")).unwrap();
-        let notice = fs::read_to_string(sandbox.join("boot-notice.html")).unwrap();
-        assert!(index.contains(&notice), "{index}");
+        for file in ["boot-notice.html", "boot-about.html"] {
+            let text = fs::read_to_string(sandbox.join(file)).unwrap();
+            assert!(index.contains(&text), "{file}: {index}");
+        }
         for needle in [
             r#"href="/llms.txt""#,
             r#"href="/b/dev/enter""#,

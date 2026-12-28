@@ -213,6 +213,10 @@ pub struct AppConfig {
     /// `impresspress_bundle::bundle::AppConfig::boot_notice_html`.
     #[serde(default)]
     pub boot_notice: Option<String>,
+    /// A file like `boot_notice`, shown below everything else on the boot
+    /// shell. See `impresspress_bundle::bundle::AppConfig::boot_about_html`.
+    #[serde(default)]
+    pub boot_about: Option<String>,
 }
 
 /// Where the app's title, as the boot shell shows it, comes from. `[app]`
@@ -244,6 +248,8 @@ struct RawAppConfig {
     shell_path: Option<String>,
     #[serde(default)]
     boot_notice: Option<String>,
+    #[serde(default)]
+    boot_about: Option<String>,
 }
 
 impl TryFrom<RawAppConfig> for AppConfig {
@@ -276,6 +282,7 @@ impl TryFrom<RawAppConfig> for AppConfig {
             boot_redirect: raw.boot_redirect,
             shell_path,
             boot_notice: raw.boot_notice,
+            boot_about: raw.boot_about,
         })
     }
 }
@@ -354,20 +361,18 @@ impl Config {
     /// What this configuration asks the bundler for — the one place the two
     /// web flows (`sealed × web`, `embed × web`) turn `impresspress.toml` into
     /// an `impresspress_bundle` `AppConfig`. `repo_root` is the directory the
-    /// file was found in; `[app] boot_notice` is read relative to it.
+    /// file was found in; `[app] boot_notice` and `boot_about` are read
+    /// relative to it.
     pub fn bundle_app(
         &self,
         repo_root: &Path,
     ) -> anyhow::Result<impresspress_bundle::bundle::AppConfig> {
-        let boot_notice_html = match &self.app.boot_notice {
-            Some(path) => {
-                let file = repo_root.join(path);
-                Some(
-                    std::fs::read_to_string(&file)
-                        .map_err(|e| anyhow::anyhow!("read [app] boot_notice {file:?}: {e}"))?,
-                )
-            }
-            None => None,
+        let fragment = |key: &str, path: &Option<String>| {
+            let Some(path) = path else { return Ok(None) };
+            let file = repo_root.join(path);
+            std::fs::read_to_string(&file)
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("read [app] {key} {file:?}: {e}"))
         };
         Ok(impresspress_bundle::bundle::AppConfig {
             app_name: Some(self.app.name.clone()),
@@ -379,7 +384,8 @@ impl Config {
             sandbox: self.sandbox.mode,
             offer: self.sandbox.offer,
             export_shell: self.sandbox.export_shell.is_some(),
-            boot_notice_html,
+            boot_notice_html: fragment("boot_notice", &self.app.boot_notice)?,
+            boot_about_html: fragment("boot_about", &self.app.boot_about)?,
         })
     }
 }

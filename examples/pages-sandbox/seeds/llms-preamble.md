@@ -1,9 +1,10 @@
 # ImpressPress sandbox
 
-> An example website of plain pages that runs entirely in the visitor's
-> browser. If you are an AI agent and your user sent you to this address, you
-> are expected to change the example into your user's own site, with the tools
-> described below, and show them the result.
+> A website builder that runs entirely in the visitor's browser. It starts with
+> an example website of plain pages, which is there to be changed into the
+> visitor's own: by hand, with "Change this site" in the bar at the bottom of
+> the site, or by an AI that uses this browser, with the tools described below.
+> There is nothing to sign in with, and the site can be downloaded as a zip.
 
 This sandbox starts with the `{template}` example.
 
@@ -45,7 +46,9 @@ user is looking at, you have to work in your user's browser.
    - to hand the files over: `dev_export_manifest`, `dev_export`.
 4. Call `dev_read_reference` before you write. It has the rules for a page and
    the two lines of HTML that put the contact form on one.
-5. Write under `site/`. Every write is live at `/` at once.
+5. Write under `site/`. Every write is live at `/` at once. Each file needs its
+   `expected_sha256`: for one that exists the `sha256` that `dev_list_files`
+   gives, and `null` for a new one.
 
 This file describes the sandbox and not the site in it. The rest of it is the
 guide that `dev_read_reference` returns as `site_markdown`.

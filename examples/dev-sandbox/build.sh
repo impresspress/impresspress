@@ -451,7 +451,7 @@ cmp -s "$DIST/llms.txt" "$DIST/seed/llms.txt" || {
   exit 1
 }
 grep -q 'href="/llms.txt"' "$DIST/index.html" || {
-  echo "build.sh: $DIST/index.html does not carry the boot notice — check [app] boot_notice in impresspress.toml," >&2
+  echo "build.sh: $DIST/index.html does not say where the instructions are — check [app] boot_about in impresspress.toml," >&2
   echo "  or an impresspress CLI older than it: $IMPRESSPRESS_BIN" >&2
   exit 1
 }
