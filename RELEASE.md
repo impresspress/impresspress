@@ -125,6 +125,14 @@ reason is the page's main message, with a button that copies the address.
 **Who has to act.** Nobody. A notice of your own (`[app] boot_notice`) is not
 shown where the app cannot start.
 
+### Browser: a new version takes over while another tab is busy
+
+**What changes.** A reset, a restart or an update of an app that runs in the
+browser takes over within moments when another tab of the app keeps sending
+requests. Before, it could take half a minute or longer in Chromium.
+
+**Who has to act.** Nobody.
+
 ### Your own pages: a native server serves them from their folder
 
 **What changes.** A native server reads the project's pages in

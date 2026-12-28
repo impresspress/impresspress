@@ -1914,6 +1914,37 @@ test('a reset whose replacement activates after the choice is shown carries on b
   assert.deepEqual(shell.heldNow(), []);
 });
 
+// A browser can leave an installed version waiting although it asked to skip that
+// (`whenActivated` in loader.js), so the page asks it again until it is in place.
+test('an installed version is asked again to take over, until it has', async () => {
+  const shell = loadShell({ installs: 'late', now: NOW });
+  const asks = () => shell.asked.filter(({ type }) => type === 'impresspress-activate').length;
+  await shown(shell, 'impresspress-wait');
+  shell.everySoOften();
+  shell.everySoOften();
+  assert.equal(asks(), 2);
+  await shell.booted;
+  assert.equal(shell.everySoOften(), 0);
+  assert.equal(asks(), 2);
+});
+
+test('a version that is still installing, and one the person has given up on, is not asked to take over', async () => {
+  for (const [installs, slot, expected] of [
+    ['stalls-installing', 'installing', 0],
+    ['stalls', 'waiting', 1]
+  ]) {
+    const shell = loadShell({ installs, registeredUrl: `${ORIGIN}/sw.js`, now: NOW });
+    await shown(shell, 'impresspress-reset');
+    const asked = [];
+    shell.registration()[slot].postMessage = ({ type }) => asked.push(type);
+    shell.everySoOften();
+    assert.equal(asked.length, expected);
+    shell.stuck('impresspress-reset').click();
+    shell.everySoOften();
+    assert.equal(asked.length, expected);
+  }
+});
+
 // A probe answered "the app is being reset" (sw.js's `beingReset`: an erase
 // is under way, so the worker loaded nothing) is not the app answering: the
 // recovery flag stays, nothing navigates, and the shell waits for the
