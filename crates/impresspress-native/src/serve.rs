@@ -155,10 +155,9 @@ async fn shutdown_signal(ready: impl FnOnce()) -> Result<()> {
 
     #[cfg(not(unix))]
     {
+        let mut ctrl_c = tokio::signal::windows::ctrl_c().context("install Ctrl+C handler")?;
         ready();
-        tokio::signal::ctrl_c()
-            .await
-            .context("install Ctrl+C handler")?;
+        ctrl_c.recv().await;
         tracing::info!("received Ctrl+C — shutting down");
     }
 
