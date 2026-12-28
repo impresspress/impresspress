@@ -72,6 +72,9 @@ const SLOW_DOWNLOAD_MS = 5_000;
 // How often the page asks a version that is installing how far its download is:
 // a question and an answer, so four messages a second.
 const DOWNLOAD_ASK_MS = 500;
+// How often the page looks for an installed version to ask to take over
+// (`whenActivated`).
+const ACTIVATE_ASK_MS = 500;
 // How long it waits for an erase that another tab has begun (`withEraseLock`).
 const ERASE_WAIT_MS = 15_000;
 // The worker's script, and how a recovery replaces a dead worker.
@@ -611,9 +614,17 @@ function registerWorker(url) {
 // Once `registration`'s newest version has activated, `go(worker)`;
 // `fail(error)` if it cannot be installed, or `go` throws.
 //
-// A version can install and then not activate for a long time — Chromium
-// has been seen to leave one `installed` with nothing in its way — and a
-// page waiting on it without a word says "Loading…" for ever. So if it has
+// A version can install and then not activate for a long time. Chromium asks the
+// old worker to stop as soon as it is idle, once, and a request that starts that
+// worker again just then takes the ask back: it stays while requests keep coming,
+// and 30 seconds after the last one (longer under DevTools). A page of the app in
+// another tab is enough. A `skipWaiting()` of the installed version makes Chromium
+// ask again — its first one: the one of `install` came too early to count, and
+// later ones do nothing (`ServiceWorkerVersion::SkipWaiting` in Chromium's source).
+// So each installed version is asked for it once, up to ACTIVATE_ASK_MS after it
+// installed. Measured, that put it in place in nearly every case.
+//
+// A page waiting on it without a word would say "Loading…" for ever. So if it has
 // not activated within CONTROL_WAIT_MS — or INSTALL_WAIT_MS while it installs —
 // the person is told and offered the choice (`renderNotStartedUI`), again every
 // CONTROL_WAIT_MS they keep waiting. The wait itself goes on underneath: the
@@ -649,12 +660,21 @@ async function whenActivated(registration, status, go, fail, leave = () => {}) {
                 },
                 () => {
                     abandoned = true;
+                    clearInterval(asking);
                     leave();
                 },
             );
         }, CONTROL_WAIT_MS);
     };
     if (newest(registration)?.state !== 'activated') ask(0);
+    // A worker from before it could be asked ignores this.
+    let asked = null;
+    const asking = setInterval(() => {
+        const next = newest(registration);
+        if (next?.state !== 'installed' || next === asked) return;
+        asked = next;
+        next.postMessage({ type: 'impresspress-activate' });
+    }, ACTIVATE_ASK_MS);
     const slow = setTimeout(sayDownload, SLOW_DOWNLOAD_MS);
     showDownload(registration);
     let worker;
@@ -663,11 +683,13 @@ async function whenActivated(registration, status, go, fail, leave = () => {}) {
     } catch (error) {
         clearTimeout(timer);
         clearTimeout(slow);
+        clearInterval(asking);
         if (!abandoned) fail(error);
         return;
     }
     clearTimeout(timer);
     clearTimeout(slow);
+    clearInterval(asking);
     if (abandoned) return;
     try {
         await go(worker);

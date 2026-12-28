@@ -330,16 +330,27 @@ fn files_pane() -> Markup {
 
 /// The file that is open.
 fn editor_pane() -> Markup {
-    Card::titled("Editor", html! {
-        // The open file's path, which `dev.js` writes here, is the
-        // textarea's label: "site/index.html" is what the box holds.
-        label #dev-editor-title .dev-editor__path for="dev-editor-text" { "No file open" }
-        textarea #dev-editor-text spellcheck="false" {}
-        div .dev-editor-actions {
-            (Action::primary("Save", ActionTarget::Delegated("dev-save")).id("dev-save").render())
-            (Action::quiet_danger("Delete", ActionTarget::Delegated("dev-delete")).render())
-        }
-    }).id("dev-editor").render()
+    Card::titled(
+        "Editor",
+        html! {
+            // The open file's path, which `dev.js` writes here, is the
+            // textarea's label: "site/index.html" is what the box holds. The box
+            // and Save are disabled until there is one.
+            label #dev-editor-title .dev-editor__path for="dev-editor-text" { "No file open" }
+            textarea #dev-editor-text spellcheck="false" disabled {}
+            div .dev-editor-actions {
+                (Action::primary("Save", ActionTarget::Delegated("dev-save"))
+                    .id("dev-save")
+                    .disabled(true)
+                    .render())
+                // What came of it, written by `dev.js`.
+                div #dev-save-status .dev-save-status role="status" {}
+                (Action::quiet_danger("Delete", ActionTarget::Delegated("dev-delete")).render())
+            }
+        },
+    )
+    .id("dev-editor")
+    .render()
 }
 
 /// The site as it is now, in a frame, under `title`.
@@ -653,7 +664,12 @@ mod tests {
             ("dev-files", vec!["dev-file-list"]),
             (
                 "dev-editor",
-                vec!["dev-editor-text", "dev-editor-title", "dev-save"],
+                vec![
+                    "dev-editor-text",
+                    "dev-editor-title",
+                    "dev-save",
+                    "dev-save-status",
+                ],
             ),
             ("dev-preview", vec!["dev-preview-frame"]),
         ];
@@ -968,7 +984,7 @@ mod tests {
             "the Save button must be disabled with the editor"
         );
         assert!(
-            js.contains("setEditorEnabled(file.encoding === 'utf8');"),
+            js.contains("setEditorEnabled(current !== null && current.editable);"),
             "opening a file is what decides whether the editor is usable"
         );
     }

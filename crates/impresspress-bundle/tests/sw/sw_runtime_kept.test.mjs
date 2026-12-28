@@ -221,6 +221,18 @@ test('a version that installs says how much of what it fetches is here', async (
   assert.deepEqual(await far(again), { done: 0, total: 0 });
 });
 
+test('a version asked to take over skips waiting once more', async (t) => {
+  captureConsole(t);
+  const worker = await loadWorker();
+  let skipped = 0;
+  self.skipWaiting = async () => {
+    skipped += 1;
+  };
+  await worker.lifecycle('install');
+  await worker.message({ type: 'impresspress-activate' });
+  assert.equal(skipped, 2);
+});
+
 test('activating drops the binaries other versions kept, and claims the pages', async (t) => {
   captureConsole(t);
   const worker = await loadWorker();

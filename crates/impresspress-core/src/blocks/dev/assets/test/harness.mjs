@@ -277,7 +277,10 @@ export function instantiate({
         ownText = String(value);
         this.children.length = 0;
       },
-      addEventListener() {},
+      listeners: {},
+      addEventListener(type, listener) {
+        this.listeners[type] = listener;
+      },
       // How far the page above it was when the page was scrolled to it.
       scrolledTo: [],
       scrollIntoView() {
@@ -304,6 +307,8 @@ export function instantiate({
   // `discoverCompiler` that did nothing at all pass.
   const MARKUP = {
     'dev-console-run': { disabled: true },
+    'dev-editor-text': { disabled: true },
+    'dev-save': { disabled: true },
     'dev-compile': { disabled: true },
     'dev-export': { disabled: true }
   };
