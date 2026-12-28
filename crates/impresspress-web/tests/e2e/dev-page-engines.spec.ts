@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test, expect } from '@playwright/test';
 import { bootServiceWorker, loginAdmin } from './fixtures/dev-sandbox';
 import { DIMS, expectedVector, modelFiles } from './fixtures/tiny-embedding-model';
@@ -19,20 +22,41 @@ import { DIMS, expectedVector, modelFiles } from './fixtures/tiny-embedding-mode
  * So here only the model's FILES are stand-ins (`fixtures/tiny-embedding-model.ts`,
  * a real ONNX graph a few kilobytes long, instead of a 100 MB download from
  * the hub). The library is the one the engine imports from cdn.jsdelivr.net,
- * and it loads ONNX Runtime's glue module and wasm from there as it does in
- * production; the request goes through the worker, the wasm runtime, the
- * vector block, `bridge.js` and the page's `embed-engine.js`; and the answer
- * is checked against what only running the graph produces.
+ * and it loads ONNX Runtime's glue module and wasm from that address as it does
+ * in production. The test answers for the CDN with the files of the npm package,
+ * which are the ones the CDN has, held to their hash by `package-lock.json`.
+ * (`overrides` in `package.json` put a small package in the place of what the
+ * library needs outside a browser only, some 300 MB.) The request goes through
+ * the worker, the wasm runtime, the vector block, `bridge.js` and the page's
+ * `embed-engine.js`; and the answer is checked against what only running the
+ * graph produces.
  */
 
-/** A cold load of the library and its wasm runtime from the CDN; far short of the incident's 37 s hang. */
+/** A cold load of the library and its wasm runtime; far short of the incident's 37 s hang. */
 const BOUND_MS = 30_000;
+
+/** The library's npm package: the version the engine has to ask the CDN for. */
+const LIBRARY = fileURLToPath(new URL('../../node_modules/@huggingface/transformers', import.meta.url));
+const { version, jsdelivr } = JSON.parse(readFileSync(path.join(LIBRARY, 'package.json'), 'utf8'));
+const LIBRARY_URL = `https://cdn.jsdelivr.net/npm/@huggingface/transformers@${version}`;
 
 /** Where Transformers.js fetches the default embedding model's files. */
 const MODEL_FILES = /^https:\/\/huggingface\.co\/Xenova\/multilingual-e5-small\/resolve\/main\/(.+)$/;
 
 test('the real embedding engine loads on a cross-origin-isolated page under the runtime CSP', async ({ page }) => {
   const files = modelFiles();
+  // Nothing else is fetched from outside.
+  const outside: string[] = [];
+  await page.route(({ hostname }) => hostname !== '127.0.0.1', (route) => {
+    outside.push(route.request().url());
+    return route.abort();
+  });
+  await page.route(({ href }) => href.startsWith(LIBRARY_URL), (route) =>
+    route.fulfill({
+      path: path.join(LIBRARY, route.request().url().slice(LIBRARY_URL.length) || jsdelivr),
+      headers: { 'access-control-allow-origin': '*' },
+    }),
+  );
   await page.route(MODEL_FILES, (route) => {
     const file = files[MODEL_FILES.exec(route.request().url())![1]];
     return route.fulfill(
@@ -95,6 +119,7 @@ test('the real embedding engine loads on a cross-origin-isolated page under the 
     },
     { bound: BOUND_MS },
   );
+  expect(outside).toEqual([]);
   expect(answer, `no answer within ${BOUND_MS} ms`).not.toBeNull();
   expect(answer!.status, `${answer!.body}\nCSP refusals: ${refusedScripts.join('\n')}`).toBe(200);
   const body = JSON.parse(answer!.body) as { dimensions: number; vectors: number[][] };
