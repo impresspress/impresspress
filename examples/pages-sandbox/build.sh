@@ -94,6 +94,7 @@ declares() { grep -qF "$1" "$DIST/sw.js" || die "$DIST/sw.js does not declare \"
 declares "const SANDBOX = 'workspace';"
 declares "const SANDBOX_OFFER = 'pages';"
 cmp "$HERE/seed/manifest.json" "$DIST/seed/manifest.json" || die "$DIST does not carry the seed"
+grep -qF 'href="/llms.txt"' "$DIST/index.html" || die "$DIST/index.html does not say where the instructions are; check [app] boot_about, and is $IMPRESSPRESS_BIN current?"
 cmp "$HERE/seed/llms.txt" "$DIST/llms.txt" || die "$DIST/llms.txt is not the seed's"
 [ ! -e "$DIST/__impresspress_dev" ] || die "$DIST carries __impresspress_dev/, which is for a sandbox that compiles"
 

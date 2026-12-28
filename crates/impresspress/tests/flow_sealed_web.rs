@@ -52,7 +52,7 @@ async fn the_dev_sandbox_configuration_does_not_build_without_its_seeds_title() 
     let sandbox =
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/dev-sandbox");
     let tmp = tempdir().unwrap();
-    for file in ["impresspress.toml", "boot-notice.html"] {
+    for file in ["impresspress.toml", "boot-notice.html", "boot-about.html"] {
         fs::copy(sandbox.join(file), tmp.path().join(file)).unwrap();
     }
     let err = sealed_web::build(tmp.path(), false)

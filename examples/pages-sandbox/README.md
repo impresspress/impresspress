@@ -36,9 +36,10 @@ the script prints is where the bundle is.
 | `seeds/bakery/sandbox.json` | The title of the boot page, and the words the workspace suggests for an agent |
 | `seeds/llms-preamble.md` | What `/llms.txt` opens with; the guide follows it |
 | `boot-notice.html` | What the boot page says while the program loads |
+| `boot-about.html` | What the boot page says at its end: what this address is |
 
 `seeds/bakery/manifest.json` is generated. Write it again after every change to
-the files above, `boot-notice.html` aside, and commit it with them:
+the files above, the two of the boot page aside, and commit it with them:
 
 ```sh
 examples/dev-sandbox/seeds/write-manifest.py --seeds-dir examples/pages-sandbox/seeds bakery

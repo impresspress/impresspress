@@ -89,9 +89,10 @@ async function sandboxLlms(request: APIRequestContext, origin: string, template:
   expect(manifest.sandbox.llms.path).toBe('llms.txt');
   expect(sha256(llms.text)).toBe(manifest.sandbox.llms.sha256);
 
-  // What this is, and what the reader is expected to do here.
+  // What this is, and what one can do here.
   expect(llms.text).toMatch(/^# ImpressPress build sandbox\n/);
-  expect(llms.text).toContain('you are expected to');
+  expect(llms.text).toContain('> A website builder that runs entirely');
+  expect(llms.text).toContain('by an AI that uses this browser');
   expect(llms.text).toContain(`seeded from the \`${template}\` template`);
   // How to get in: the entry page, and nothing to type.
   expect(llms.text).toContain('`/b/dev/enter`');
@@ -125,8 +126,7 @@ async function readableBootPage(request: APIRequestContext, origin: string, seed
   expect(boot.text).toContain(`<title>${title}</title>`);
   expect(boot.text).toContain(`<h1><span data-app-title>${title}</span></h1>`);
   expect(boot.text).toMatch(/<title>[^<]*sandbox[^<]*<\/title>/i);
-  expect(boot.text).toContain('This is an ImpressPress build sandbox');
-  expect(boot.text).toContain('you are expected');
+  expect(boot.text).toContain('This is a website builder.');
   expect(boot.text).toContain('<a href="/llms.txt">');
   expect(boot.text).toContain('<a href="/b/dev/enter">');
   expect(boot.text).toMatch(/<noscript>[\s\S]*JavaScript[\s\S]*<\/noscript>/);

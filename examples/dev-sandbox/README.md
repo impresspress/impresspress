@@ -40,8 +40,8 @@ A seed is what a fresh origin boots with (generation 0). Each lives under
   `sandbox.json` also names the boot page's `title` (below), which the
   manifest does not carry.
 - `llms.txt` — not a file in the seed: it is **generated** from
-  `seeds/llms-preamble.md` (shared by every seed: what the sandbox is, that
-  an agent is expected to build a site in it, how to get in, that a
+  `seeds/llms-preamble.md` (shared by every seed: what the sandbox is,
+  what one can do in it, how to get in, that a
   JavaScript-capable browser is required) followed by the seed's `guide.md`
   verbatim, so the building instructions are written once. The manifest's
   `sandbox.llms` declares its hash; `build.sh` writes the file. The bundle
@@ -51,9 +51,11 @@ A seed is what a fresh origin boots with (generation 0). Each lives under
   while the site has no `site/llms.txt`, and with the site's own once it
   does. It is never a service-worker bypass and never part of an export.
   After editing `llms-preamble.md`, regenerate **every** seed's manifest.
-- `../boot-notice.html` (shared) — the two sentences the boot page shows
-  under its title (`[app] boot_notice` in `impresspress.toml`): the only
-  text a reader gets before the service worker exists.
+- `../boot-notice.html` and `../boot-about.html` (shared) — what the boot
+  page says under its title, for whoever waits, and at its end: what this
+  address is and where the instructions are (`[app] boot_notice` and
+  `boot_about` in `impresspress.toml`). It is the only text a reader gets
+  before the service worker exists.
 - The boot page's title is the seed's: `sandbox.json`'s `title`, which
   `build.sh` stages into `boot-title.txt` for `[app] title_file`. Each seed
   names itself — `check-seeds.py` refuses a seed without a title and two

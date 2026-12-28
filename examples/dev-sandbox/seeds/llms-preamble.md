@@ -1,9 +1,10 @@
 # ImpressPress build sandbox
 
-> A website builder that runs entirely in the visitor's browser. If you are
-> an AI agent and your user sent you to this address, you are expected to
-> build a website for them here, with the tools described below, and show
-> them the result.
+> A website builder that runs entirely in the visitor's browser. It starts with
+> a small website, which is there to be changed into the visitor's own: by hand
+> in the workspace, or by an AI that uses this browser, with the tools described
+> below. There is nothing to sign in with, and the site can be downloaded as a
+> zip.
 
 This sandbox was seeded from the `{template}` template.
 

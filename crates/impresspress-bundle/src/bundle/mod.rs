@@ -241,6 +241,10 @@ pub struct AppConfig {
     /// before the runtime exists says it here. The fragment is the app's own
     /// markup, rendered verbatim.
     pub boot_notice_html: Option<String>,
+    /// An HTML fragment the boot shell shows below everything else, rendered
+    /// like `boot_notice_html`. **Default: none.** For what is longer than a
+    /// visitor who waits has to read: what this address is, for one.
+    pub boot_about_html: Option<String>,
 }
 
 /// Discover the wasm-pack output pair (`{base}.js` + `{base}_bg.wasm`) in
@@ -705,6 +709,10 @@ fn build_template_vars(
     vars.insert(
         "BOOT_NOTICE".to_string(),
         app.boot_notice_html.clone().unwrap_or_default(),
+    );
+    vars.insert(
+        "BOOT_ABOUT".to_string(),
+        app.boot_about_html.clone().unwrap_or_default(),
     );
     // Rendered between the quotes of `const SANDBOX = '__SANDBOX__';` — one
     // of three fixed words, none of which needs escaping.

@@ -8,9 +8,9 @@ import baseConfig from './playwright.config.ts';
  *
  * Playwright's WebKit has no `navigator.storage` in a context of a test, so the
  * app cannot start there. Its two projects run what needs no running app: what
- * the boot page says in a browser that lacks something, and the contact form.
+ * the boot page says before the app is there, and the contact form.
  */
-const WITHOUT_THE_APP = [/boot-preflight\.spec\.ts$/, /pages-form\.spec\.ts$/];
+const WITHOUT_THE_APP = [/boot-preflight\.spec\.ts$/, /pages-form\.spec\.ts$/, /pages-start\.spec\.ts$/];
 const ALL = [...WITHOUT_THE_APP, /pages-sandbox\.spec\.ts$/];
 
 export default {

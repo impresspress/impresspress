@@ -11,9 +11,10 @@ name = "pages-sandbox"
 # stages both from `seeds/bakery/`.
 title_file = "boot-title.txt"
 boot_redirect = "/"
-# What the boot page says under its title, for a person who waits and for an
-# agent that cannot run JavaScript.
+# What the boot page says under its title, for whoever waits, and at its end:
+# what this address is. Both can be read without JavaScript.
 boot_notice = "boot-notice.html"
+boot_about = "boot-about.html"
 
 # The site a new visitor starts with. The service worker fetches it on the
 # first visit.
