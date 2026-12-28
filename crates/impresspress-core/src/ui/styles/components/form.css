@@ -80,6 +80,8 @@
 	font-size: 0.9rem; transition: all 0.2s ease;
 }
 
+.public-page :is(.form-input, .form-select, .form-textarea) { font-size: max(0.9rem, var(--field-text-min)); }
+
 .form-input::placeholder,
 /* #a0aec0 was 2.26:1 on the input's white background. Placeholder text is
    text and needs 4.5:1; #6b7280 is 4.83:1 (computed) and still reads

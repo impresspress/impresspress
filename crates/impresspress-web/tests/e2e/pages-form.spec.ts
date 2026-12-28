@@ -26,8 +26,8 @@ const OURS: Record<string, string> = {
 };
 const ADDRESS = 'http://bakery.test';
 
-/** Opens the contact page and returns the messages that arrive. */
-async function openContact(page: Page): Promise<string[]> {
+/** Opens a page, the one with the form if none is named, and returns the messages that arrive. */
+async function open(page: Page, name = 'contact.html'): Promise<string[]> {
   const received: string[] = [];
   await page.route(`${ADDRESS}/**`, (route) => {
     const { pathname } = new URL(route.request().url());
@@ -42,12 +42,12 @@ async function openContact(page: Page): Promise<string[]> {
     const tag = type === 'text/html' ? '\n<script src="/b/dev/static/bar.js" defer></script>\n' : '';
     return route.fulfill({ contentType: type, body: readFileSync(file, 'utf8') + tag });
   });
-  await page.goto(`${ADDRESS}/contact.html`);
+  await page.goto(`${ADDRESS}/${name}`);
   return received;
 }
 
 test('the contact form is filled in and sent, and nothing lies over it', async ({ page }) => {
-  const received = await openContact(page);
+  const received = await open(page);
   await page.getByLabel('Your name').fill('Ada');
   await page.getByLabel('Your e-mail address').fill('ada@example.com');
   await page.getByLabel('Your message').fill('A cake for twelve, please.');
@@ -63,6 +63,22 @@ test('the contact form is filled in and sent, and nothing lies over it', async (
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
   expect(sideways).toBe(0);
+});
+
+test('no page scrolls sideways, also with text twice as large', async ({ page }) => {
+  for (const name of ['index.html', 'about.html', 'contact.html']) {
+    await open(page, name);
+    for (const size of ['100%', '200%']) {
+      await page.evaluate((value) => (document.documentElement.style.fontSize = value), size);
+      for (const width of [320, 390, 1280]) {
+        await page.setViewportSize({ width, height: 700 });
+        const sideways = await page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+        expect(sideways, `${name}, ${width}px, text ${size}`).toBe(0);
+      }
+    }
+  }
 });
 
 /**
@@ -128,7 +144,7 @@ for (const [ground, css, more = ''] of [
   ],
 ]) {
   test(`what has the focus shows on a ${ground} page${more}`, async ({ page }) => {
-    await openContact(page);
+    await open(page);
     if (css) await page.addStyleTag({ content: css });
     const form = page.locator('impresspress-contact-form');
     // The mark of a field the server refused is a shadow too, like half of the ring.

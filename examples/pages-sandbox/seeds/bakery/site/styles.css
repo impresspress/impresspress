@@ -20,6 +20,7 @@ body {
   background: var(--background);
   color: var(--text);
   font: 1.125rem/1.6 system-ui, sans-serif;
+  overflow-wrap: anywhere; /* a word wider than the page goes on in the next line */
 }
 
 h1,
@@ -29,12 +30,13 @@ h2 {
   line-height: 1.15;
 }
 
+/* `min`: with large text on a phone, a word of a heading still fits its line. */
 h1 {
-  font-size: clamp(2.25rem, 7vw, 3.5rem);
+  font-size: min(15vw, clamp(2.25rem, 7vw, 3.5rem));
 }
 
 h2 {
-  font-size: 1.625rem;
+  font-size: min(10vw, 1.625rem);
 }
 
 p {
@@ -73,7 +75,8 @@ main,
 
 .site-header nav {
   display: flex;
-  gap: 1.5rem;
+  flex-wrap: wrap;
+  gap: 0 1.5rem;
 }
 
 .site-header a {
@@ -107,7 +110,7 @@ main {
 }
 
 .opening-hours {
-  padding: 1.5rem;
+  padding: min(7.5vw, 1.5rem);
   border-radius: 12px;
   background: var(--panel);
 }
@@ -165,7 +168,7 @@ impresspress-contact-form::part(button) {
 }
 
 .site-footer a {
-  white-space: nowrap;
+  display: inline-block;
 }
 
 /* A wide window: text and picture side by side. */
