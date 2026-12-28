@@ -111,9 +111,17 @@ test('a browser that has everything registers the worker', async () => {
   await shell.booted;
 
   assert.deepEqual(shell.registerCalls, ['/sw.js']);
-  assert.deepEqual(shell.statusLines, ['Registering Service Worker...', 'Loading Kiln & Co...']);
+  assert.deepEqual(shell.statusLines, ['Downloading the app…', 'Loading Kiln & Co...']);
+  assert.equal(shell.slowDownloads(), 0, 'nothing downloads any more');
   // Asked once, while nothing was registered yet.
   assert.deepEqual(shell.storageAsked, [0]);
+});
+
+test('a browser that has the app says nothing of a download', async () => {
+  const shell = loadShell({ registeredUrl: '/sw.js' });
+  await shell.booted;
+
+  assert.deepEqual(shell.statusLines, ['Starting the app…', 'Loading Kiln & Co...']);
 });
 
 // A disk can fail under any window, and a private window of Safari gives the
@@ -126,7 +134,7 @@ for (const [what, directory] of [['fails', 'fails'], ['never answers', 'hangs']]
     await shell.booted;
 
     assert.deepEqual(shell.registerCalls, ['/sw.js']);
-    assert.deepEqual(shell.statusLines, ['Registering Service Worker...', 'Loading Kiln & Co...']);
+    assert.deepEqual(shell.statusLines, ['Downloading the app…', 'Loading Kiln & Co...']);
     assert.deepEqual(shell.warnings, [], 'the worker says what failed');
   });
 }
@@ -165,7 +173,7 @@ for (const [what, noAddress] of [['forbidden', 'forbids'], ['never answered', 'h
     await shell.booted;
 
     assert.deepEqual(shell.registerCalls, ['/sw.js']);
-    assert.deepEqual(shell.statusLines, ['Registering Service Worker...', 'Loading Kiln & Co...']);
+    assert.deepEqual(shell.statusLines, ['Downloading the app…', 'Loading Kiln & Co...']);
   });
 }
 

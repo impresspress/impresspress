@@ -8,9 +8,10 @@ pub mod sandbox_mode;
 pub mod shell_path;
 pub mod template;
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, io::Write, path::Path};
 
 use anyhow::{Context, Result};
+use flate2::{write::GzEncoder, Compression};
 use serde::{Deserialize, Serialize};
 
 pub use self::{
@@ -498,7 +499,8 @@ pub fn run(pkg_dir: &Path, repo_dir: &Path, app: AppConfig) -> Result<()> {
     //    `sw.js`'s fetch condition and the rules it hands the runtime in
     //    `initialize()` are both rendered from the one `bypass` value above.
     let base_name = pair.as_ref().map(|(b, _, _)| b.as_str()).unwrap_or("app");
-    let vars = build_template_vars(
+    let download_mb = download_mb(pkg_dir, &[&wasm_bin_val, &engine_url])?;
+    let mut vars = build_template_vars(
         build_id.clone(),
         wasm_js_val,
         wasm_bin_val,
@@ -507,6 +509,7 @@ pub fn run(pkg_dir: &Path, repo_dir: &Path, app: AppConfig) -> Result<()> {
         base_name,
         &app,
     );
+    vars.insert("DOWNLOAD_MB".to_string(), download_mb.to_string());
     render_if_exists(pkg_dir, "sw.js.tmpl", "sw.js", &vars)?;
     render_if_exists(pkg_dir, "loader.js.tmpl", "loader.js", &vars)?;
     render_if_exists(pkg_dir, "index.html.tmpl", "index.html", &vars)?;
@@ -607,6 +610,21 @@ fn ends_with_short_hash(stem: &str, sep: &str) -> bool {
     };
     let suffix = &stem[idx + sep.len()..];
     suffix.len() == 8 && suffix.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// What a first visit downloads of `binaries`, in megabytes as the boot page
+/// says it: compressed, as static hosts send them, rounded up.
+fn download_mb(pkg_dir: &Path, binaries: &[&str]) -> Result<u64> {
+    let mut packed = GzEncoder::new(Vec::new(), Compression::default());
+    for binary in binaries {
+        let path = pkg_dir.join(binary.trim_start_matches('/'));
+        // A package without a runtime of its own names one it does not have.
+        if path.is_file() {
+            let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+            packed.write_all(&bytes)?;
+        }
+    }
+    Ok((packed.finish()?.len() as u64).div_ceil(1_000_000))
 }
 
 /// Build the complete template variable map from the resolved values and

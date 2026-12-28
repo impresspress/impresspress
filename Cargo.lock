@@ -2554,6 +2554,7 @@ name = "impresspress-bundle"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "hex",
  "impresspress-bundle",
  "serde",

@@ -114,6 +114,17 @@ the https address. If another program answers there, the visitor lands on that.
 **Who has to act.** Nobody. A host that redirects http to https itself does so
 before the page is asked.
 
+### Browser: the first visit says what it does
+
+**What changes.** While an app that runs in the browser downloads for the first
+time, its page shows a moving sign and, after some seconds, how much there is to
+download. A slow download no longer brings up the choice to restart or reset
+before 90 seconds have passed. Where the app cannot start in a browser, the
+reason is the page's main message, with a button that copies the address.
+
+**Who has to act.** Nobody. A notice of your own (`[app] boot_notice`) is not
+shown where the app cannot start.
+
 ### Your own pages: a native server serves them from their folder
 
 **What changes.** A native server reads the project's pages in

@@ -1282,7 +1282,7 @@ jobs:
       # 8100; its Firefox half is local-only.
       - name: Run smoke tests (browser WASM, port 8080)
         working-directory: crates/impresspress-web
-        run: npx playwright test --config=tests/playwright.config.ts tests/e2e/smoke.spec.ts tests/e2e/insecure-origin.spec.ts tests/e2e/boot-preflight.spec.ts tests/e2e/recovery.spec.ts tests/e2e/stored-data-stays.spec.ts tests/e2e/boot-navigation.spec.ts tests/e2e/page-engines.spec.ts tests/e2e/draft-bar.spec.ts tests/e2e/offline-start.spec.ts tests/e2e/http-to-https.spec.ts
+        run: npx playwright test --config=tests/playwright.config.ts tests/e2e/smoke.spec.ts tests/e2e/insecure-origin.spec.ts tests/e2e/boot-preflight.spec.ts tests/e2e/recovery.spec.ts tests/e2e/stored-data-stays.spec.ts tests/e2e/boot-navigation.spec.ts tests/e2e/page-engines.spec.ts tests/e2e/draft-bar.spec.ts tests/e2e/offline-start.spec.ts tests/e2e/http-to-https.spec.ts tests/e2e/first-visit.spec.ts
 
       - name: Stop server
         if: always()

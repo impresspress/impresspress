@@ -1960,3 +1960,34 @@ fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
         }
     }
 }
+
+/// The boot page says how much a first visit downloads: the runtime of this
+/// build and the database engine as a host sends them, compressed.
+#[test]
+fn the_boot_shell_says_how_much_a_first_visit_downloads() {
+    let tmp = production_pkg_copy_with_index();
+    let wasm = fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with("_bg.wasm"))
+        .expect("the runtime");
+    // One more custom section, `x`, of 9 MB: 2.9 MB of it noise, the rest zeros,
+    // which compress to nearly nothing. The engine is 0.3 MB more.
+    let mut section = vec![0; 9_000_000];
+    section[..2].copy_from_slice(&[1, b'x']);
+    let mut noise = 1_u64;
+    for byte in &mut section[2..2_900_000] {
+        noise = noise
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        *byte = (noise >> 56) as u8;
+    }
+    let mut bytes = fs::read(&wasm).unwrap();
+    // Section 0, and 9,000,000 in LEB128.
+    bytes.extend([0, 0xc0, 0xa8, 0xa5, 0x04]);
+    bytes.extend(section);
+    fs::write(&wasm, bytes).unwrap();
+    run(tmp.path(), tmp.path(), AppConfig::default()).expect("bundler ok");
+    let loader = fs::read_to_string(tmp.path().join("loader.js")).unwrap();
+    assert!(loader.contains("about 4 MB the first time"));
+}

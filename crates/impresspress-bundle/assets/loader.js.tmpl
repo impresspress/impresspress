@@ -64,6 +64,11 @@ const RECOVERED_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 // How long the shell waits to be controlled by the registered worker after
 // asking it to (`takeControl`).
 const CONTROL_WAIT_MS = 10_000;
+// How long a version may install, which is mostly its download, before the
+// person is asked: a few megabytes on a slow line.
+const INSTALL_WAIT_MS = 90_000;
+// How long a first download may take before the page says how much it is.
+const SLOW_DOWNLOAD_MS = 5_000;
 // How long it waits for an erase that another tab has begun (`withEraseLock`).
 const ERASE_WAIT_MS = 15_000;
 // The worker's script, and how a recovery replaces a dead worker.
@@ -557,6 +562,16 @@ async function registeredWorkerUrl() {
     return worker && isWorkerUrl(worker.scriptURL) ? worker.scriptURL : null;
 }
 
+// The registration this origin has, or else a new one. A version that is still
+// installing — another tab's, or this one's before a reload — is waited for as it
+// is: `register()` would answer only after its install.
+async function joinWorker() {
+    const current = await navigator.serviceWorker.getRegistration();
+    if (current?.installing && isWorkerUrl(current.installing.scriptURL)) return current;
+    // WORKER_URL says which script URL, and why it is not always the same.
+    return registerWorker((await registeredWorkerUrl()) ?? WORKER_URL);
+}
+
 // Whether `url` is the worker's script on this origin, with any query.
 function isWorkerUrl(url) {
     if (typeof url !== 'string') return false;
@@ -596,24 +611,39 @@ function registerWorker(url) {
 // A version can install and then not activate for a long time — Chromium
 // has been seen to leave one `installed` with nothing in its way — and a
 // page waiting on it without a word says "Loading…" for ever. So if it has
-// not activated within CONTROL_WAIT_MS the person is told and offered the
-// choice (`renderNotStartedUI`), again every CONTROL_WAIT_MS they keep
-// waiting. The wait itself goes on underneath: the moment the version
-// activates, `go` runs, whatever is on screen — a reset waiting here holds
-// the erase lock its replacement is waiting for, so nothing may depend on a
-// click to carry on. Only "Restart it" or the reset end it: `leave` lets go
-// of what the wait holds, and `go` and `fail` are not called.
+// not activated within CONTROL_WAIT_MS — or INSTALL_WAIT_MS while it installs —
+// the person is told and offered the choice (`renderNotStartedUI`), again every
+// CONTROL_WAIT_MS they keep waiting. The wait itself goes on underneath: the
+// moment the version activates, `go` runs, whatever is on screen — a reset
+// waiting here holds the erase lock its replacement is waiting for, so nothing
+// may depend on a click to carry on. Only "Restart it" or the reset end it:
+// `leave` lets go of what the wait holds, and `go` and `fail` are not called.
 async function whenActivated(registration, status, go, fail, leave = () => {}) {
     let abandoned = false;
     let timer = null;
+    const first = !registration.active;
+    const sayDownload = () => {
+        if (newest(registration)?.state !== 'installing') return;
+        status.textContent = first
+            ? 'Still downloading: about __DOWNLOAD_MB__ MB the first time.'
+            : 'Downloading the new version: about __DOWNLOAD_MB__ MB.';
+    };
     const ask = (waitedMs) => {
         timer = setTimeout(() => {
             const waited = waitedMs + CONTROL_WAIT_MS;
+            // Still downloading, most likely: nothing to choose about yet.
+            if (waited < INSTALL_WAIT_MS && newest(registration)?.state === 'installing') {
+                ask(waited);
+                return;
+            }
             renderNotStartedUI(
                 status,
                 waited,
                 newest(registration),
-                () => ask(waited),
+                () => {
+                    sayDownload();
+                    ask(waited);
+                },
                 () => {
                     abandoned = true;
                     leave();
@@ -621,16 +651,19 @@ async function whenActivated(registration, status, go, fail, leave = () => {}) {
             );
         }, CONTROL_WAIT_MS);
     };
-    if (newest(registration).state !== 'activated') ask(0);
+    if (newest(registration)?.state !== 'activated') ask(0);
+    const slow = setTimeout(sayDownload, SLOW_DOWNLOAD_MS);
     let worker;
     try {
         worker = await activated(registration);
     } catch (error) {
         clearTimeout(timer);
+        clearTimeout(slow);
         if (!abandoned) fail(error);
         return;
     }
     clearTimeout(timer);
+    clearTimeout(slow);
     if (abandoned) return;
     try {
         await go(worker);
@@ -641,6 +674,7 @@ async function whenActivated(registration, status, go, fail, leave = () => {}) {
 
 async function activated(registration) {
     const sw = newest(registration);
+    if (!sw) throw new Error('the service worker could not be installed');
     if (sw.state !== 'activated') {
         await new Promise((resolve, reject) => {
             const settle = () => {
@@ -708,9 +742,9 @@ function runtimeOf(worker) {
 // already taken its place. `failure` is the death, or `null` (a button with
 // no failure behind it).
 //
-// Asked of the host first (`registration.update()`, which joins a check the
-// browser already has in flight rather than starting a second), so a
-// deployment the dead worker never heard of counts. A version still
+// Asked of the host first (`registration.update()`), so a deployment the dead
+// worker never heard of counts — unless a version is installing already: the
+// check would answer only after its install. A version still
 // INSTALLING is waited for: if its install fails, nothing is replacing the
 // dead worker after all, and the recovery must — a dead worker left to an
 // update that never lands would leave this page with no way out. A check
@@ -744,11 +778,13 @@ function runtimeOf(worker) {
 // registering a replacement over it is what gives the browser a new install
 // to activate.
 async function updateUnderway(registration, failure, status, { alreadyIn = true, notStarting = null } = {}) {
-    status.textContent = 'Checking for a new version…';
-    try {
-        await registration.update();
-    } catch (e) {
-        console.warn('[__APP_NAME__] SW update check failed:', e);
+    if (!registration.installing) {
+        status.textContent = 'Checking for a new version…';
+        try {
+            await registration.update();
+        } catch (e) {
+            console.warn('[__APP_NAME__] SW update check failed:', e);
+        }
     }
     for (;;) {
         const incoming = registration.installing || registration.waiting;
@@ -812,7 +848,7 @@ async function replaceWorker() {
 // "Activated" can take a while under a worker that is alive: a browser does
 // not activate a new version while the old one is in the middle of an event
 // (measured in Chromium — `skipWaiting()` notwithstanding). Until then
-// nothing has been erased; after CONTROL_WAIT_MS the person is asked
+// nothing has been erased; after a while the person is asked
 // (`renderNotStartedUI`), and the lock is let go only if they start over.
 //
 // A step that fails lets the lock go and ends on the stopped screen
@@ -831,7 +867,7 @@ async function recoverFromButton({ erase, failure, notStarting = null }, status)
         if (erase) release = await holdEraseLock();
         const registration = await underRecoveryLock(async () => {
             if (!erase && failure !== null && (await recoveryOf(failure)) !== null) {
-                return registerWorker((await registeredWorkerUrl()) ?? WORKER_URL);
+                return joinWorker();
             }
             // An update already bringing a new worker in is that
             // replacement: registering another over it would discard it.
@@ -844,6 +880,7 @@ async function recoverFromButton({ erase, failure, notStarting = null }, status)
             }
             return replaceWorker();
         });
+        status.textContent = 'Waiting for the new version to start…';
         await whenActivated(
             registration,
             status,
@@ -927,15 +964,20 @@ function appTitle() {
     return (shown && shown.textContent) || document.title || 'The app';
 }
 
+// What the card held before `renderChoices` first replaced it: `#status`, which
+// says what is going on, the sign that moves, and the app's name.
+let loader = null;
+
 // Replace the loader card with a title, what happened, what the buttons do,
 // and the buttons. It stays until one of them is clicked — nothing here
-// navigates on its own. A click disables every button, relabels the one
-// clicked with its `busy` text and runs its `act`.
+// navigates on its own. A click brings the loader back with that button's `busy`
+// text and runs its `act`.
 //
 // Everything is set with `textContent`: a cause is an error string from
 // wherever the runtime failed, not markup.
 function renderChoices({ title, said, next, buttons }) {
     const card = document.querySelector('.loader') || document.body;
+    loader ??= [...card.childNodes];
     const styles = {
         primary: 'background:#1f6feb;color:#fff;border:0;',
         plain: 'background:#fff;color:#1f2328;border:1px solid #8c959f;',
@@ -960,8 +1002,8 @@ function renderChoices({ title, said, next, buttons }) {
     buttons.forEach((b, i) => {
         elements[i].textContent = b.label;
         elements[i].addEventListener('click', async () => {
-            for (const element of elements) element.disabled = true;
-            elements[i].textContent = b.busy;
+            card.replaceChildren(...loader);
+            document.getElementById('status').textContent = b.busy;
             await b.act();
         });
     });
@@ -1086,7 +1128,7 @@ function renderEraseFailedUI(status) {
 // "Restart it" and the reset replace a worker that may be ALIVE, and a
 // browser lets the replacement take over only once the old worker has
 // finished the event it is in (`recoverFromButton`). The text says so, and
-// their busy label is what is actually happening meanwhile.
+// their busy text is what is actually happening meanwhile.
 function renderWaitingUI(target, status, waitedMs, resetting = null) {
     const name = appTitle();
     const SLOW =
@@ -1117,7 +1159,7 @@ function renderWaitingUI(target, status, waitedMs, resetting = null) {
 }
 
 // Shown when the version the browser is bringing in has not activated
-// within CONTROL_WAIT_MS (`whenActivated`). Nothing has failed: the browser
+// in time (`whenActivated`). Nothing has failed: the browser
 // has installed it, or is installing it, and has not yet put it in place —
 // usually a moment, sometimes, in Chromium, much longer. The wait goes on
 // underneath whatever is chosen here; "Keep waiting" only asks to be told
@@ -1132,11 +1174,18 @@ function renderWaitingUI(target, status, waitedMs, resetting = null) {
 // keeps it.
 function renderNotStartedUI(status, waitedMs, notStarting, resume, leave) {
     const name = appTitle();
-    const STOPPING = 'Waiting for the app to stop…';
+    // The browser does one thing after the other: a replacement waits as well.
+    const downloading = notStarting?.state === 'installing';
+    const STOPPING = downloading
+        ? 'Waiting for the browser to finish this download…'
+        : 'Waiting for the app to stop…';
+    const held = downloading
+        ? 'A restart or reset takes effect only once the browser has finished this download, or given up on it. '
+        : '';
     renderChoices({
         title: `${name} is taking a long time to start`,
         said: `The new version has not started yet, after ${waitedMs / 1000} seconds.`,
-        next: `The browser is still putting it in place. You can keep waiting. Or restart it, which keeps the data stored locally in this browser, or reset, which erases it; both start the app from its first page. ${MODELS_KEPT}`,
+        next: `The browser is still putting it in place. You can keep waiting. Or restart it, which keeps the data stored locally in this browser, or reset, which erases it; both start the app from its first page. ${held}${MODELS_KEPT}`,
         buttons: [
             {
                 id: 'impresspress-wait',
@@ -1495,6 +1544,29 @@ async function whatIsMissing() {
     return null;
 }
 
+// The app cannot start here: the reason becomes what the page says.
+function cannotStart(status, reason) {
+    document.querySelector('.loader')?.classList.add('cannot-start');
+    status.textContent = reason;
+}
+
+// A button that copies this address, for the browser the reason names. Without a
+// clipboard there is none.
+function offerAddress() {
+    if (!navigator.clipboard) return;
+    const copy = document.createElement('button');
+    copy.textContent = 'Copy the address';
+    copy.addEventListener('click', async () => {
+        try {
+            await navigator.clipboard.writeText(window.location.href);
+            copy.textContent = 'Copied.';
+        } catch (_) {
+            copy.replaceWith(`This browser does not let the page copy. The address is ${window.location.href}`);
+        }
+    });
+    document.querySelector('.loader')?.append(copy);
+}
+
 // An insecure page. A service worker (and WebMCP) needs https, localhost or
 // 127.0.0.1; on plain http anywhere else the browser has no
 // `navigator.serviceWorker` at all. So the page goes to the same address over
@@ -1529,9 +1601,11 @@ async function leaveInsecurePage(status) {
         }
     }
     goOn(status, () => {
-        status.textContent =
+        cannotStart(
+            status,
             'This site only runs over https or on localhost: browsers start its ' +
-            'service worker only on a secure page, and ' + window.location.origin + ' is not one.';
+                'service worker only on a secure page, and ' + window.location.origin + ' is not one.',
+        );
         if (!onTop) return;
         const link = document.createElement('a');
         link.href = there.href;
@@ -1549,7 +1623,8 @@ async function boot() {
         }
         const missing = await whatIsMissing();
         if (missing !== null) {
-            status.textContent = missing;
+            cannotStart(status, missing);
+            offerAddress();
             return;
         }
 
@@ -1582,18 +1657,21 @@ async function boot() {
         if (recovery.kind === 'recovered' || recovery.kind === 'updating') {
             registration = recovery.registration;
         } else {
-            status.textContent = 'Registering Service Worker...';
-            // WORKER_URL says which script URL, and why it is not always the
-            // same.
-            registration = await registerWorker((await registeredWorkerUrl()) ?? WORKER_URL);
-            // Force an update check on every page load. `register()` only
-            // checks when the script bytes differ from the cached copy, and
+            const current = await navigator.serviceWorker.getRegistration();
+            status.textContent = current?.active ? 'Starting the app…' : 'Downloading the app…';
+            const comesIn = !current || current.installing;
+            registration = await joinWorker();
+            // Force an update check on every page load, unless a version is coming
+            // in already: the check would answer only after its install. `register()`
+            // only checks when the script bytes differ from the cached copy, and
             // even then browsers may delay the check up to 24h. Calling
             // update() explicitly means a deploy is picked up the next time
             // the user visits the page, not the next time the browser feels
             // like polling.
-            try { await registration.update(); } catch (e) {
-                console.warn('[__APP_NAME__] SW update check failed:', e);
+            if (!comesIn) {
+                try { await registration.update(); } catch (e) {
+                    console.warn('[__APP_NAME__] SW update check failed:', e);
+                }
             }
         }
         await whenActivated(
