@@ -77,6 +77,16 @@ const RUNTIME_URL = '__WASM_BIN__';
 // The database engine that runtime opens the app's data with (sql.js, handed
 // to `bridge.js`), named by its content in the same way.
 const ENGINE_URL = '__ENGINE_BIN__';
+// Their sizes in bytes as they are here, not as a host may compress them; 0 is
+// a file the bundler did not have.
+const BINARY_BYTES = { [RUNTIME_URL]: __WASM_BYTES__, [ENGINE_URL]: __ENGINE_BYTES__ };
+// How far this version's install is with what it fetches of them, for the boot
+// page (`impresspress-download`): bytes as they are once unpacked, of the sizes
+// above, so nothing depends on what the host says of a length. A `total` of 0 is
+// not known.
+const download = { done: 0, total: 0 };
+// The pages that have asked and know all of it: answered when more is here.
+const askedFar = [];
 // Where every version of this worker keeps its own two binaries, keyed by
 // RUNTIME_URL and ENGINE_URL: put there at `install`, read from there at every
 // start, which so needs no network, and the other versions' entries dropped at
@@ -469,14 +479,23 @@ async function ensureInitialized() {
  * unnoticed. Keeping either would install a version that can never start — and,
  * at its `activate`, drop the binaries of the version that worked. The bytes
  * are handed on with the wasm media type whatever the host labelled them, which
- * is what lets `init()` compile them as they stream.
+ * is what lets `init()` compile them as they stream. `arrived` is told the size
+ * of each piece as it comes.
  */
-async function fetchBinary(url) {
+async function fetchBinary(url, arrived = () => {}) {
     const response = await fetch(url, { cache: 'no-store' });
     if (!response.ok) {
         throw new Error(`${url} could not be fetched: HTTP ${response.status}`);
     }
-    const bytes = await response.arrayBuffer();
+    const counted = response.body?.pipeThrough(
+        new TransformStream({
+            transform(piece, out) {
+                arrived(piece.byteLength);
+                out.enqueue(piece);
+            }
+        })
+    );
+    const bytes = await new Response(counted).arrayBuffer();
     // As the bundler names files (`short_hash`): the first four bytes of the SHA-256.
     const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes), 0, 4);
     const hash = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -505,11 +524,21 @@ async function keepBinary(url, response) {
     }
 }
 
-/** At `install`: have this binary kept. Throws, which fails the install, when the host has no valid one. */
-async function installBinary(url) {
+/** At `install`: have both binaries kept. Throws, which fails the install, when the host has no valid one. */
+async function installBinaries() {
     const cache = await caches.open(RUNTIME_CACHE);
-    if (await cache.match(url)) return;
-    await keepBinary(url, await fetchBinary(url));
+    const missing = [];
+    for (const url of [RUNTIME_URL, ENGINE_URL]) {
+        if (!(await cache.match(url))) missing.push(url);
+    }
+    if (missing.every((url) => BINARY_BYTES[url] > 0)) {
+        download.total = missing.reduce((sum, url) => sum + BINARY_BYTES[url], 0);
+    }
+    const arrived = (bytes) => {
+        download.done += bytes;
+        for (const page of askedFar.splice(0)) page.postMessage(download);
+    };
+    await Promise.all(missing.map(async (url) => keepBinary(url, await fetchBinary(url, arrived))));
 }
 
 /**
@@ -551,7 +580,7 @@ async function dropOtherBinaries() {
 
 self.addEventListener('install', (event) => {
     console.log('[__APP_NAME__] Service Worker installing...');
-    event.waitUntil(Promise.all([installBinary(RUNTIME_URL), installBinary(ENGINE_URL), self.skipWaiting()]));
+    event.waitUntil(Promise.all([installBinaries(), self.skipWaiting()]));
 });
 
 // Once this version is active, a death some earlier version left for the
@@ -605,6 +634,14 @@ self.addEventListener('message', (event) => {
     // (`updateUnderway` in `loader.js`).
     if (msg.type === 'impresspress-runtime') {
         if (event.ports && event.ports[0]) event.ports[0].postMessage({ runtime: RUNTIME_URL });
+        return;
+    }
+
+    // The boot shell asking how far the download is, of which it has seen `done`
+    // (`showDownload` in `loader.js` says why it waits for more than that).
+    if (msg.type === 'impresspress-download') {
+        if (msg.done !== download.done) event.ports[0].postMessage(download);
+        else askedFar.push(event.ports[0]);
         return;
     }
 

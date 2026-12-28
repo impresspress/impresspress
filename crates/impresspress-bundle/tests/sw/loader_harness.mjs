@@ -868,6 +868,10 @@ export function loadShell({
       controller = version('activated');
       (await serviceWorker.getRegistration()).active = controller;
     },
+    /// Another tab's update coming in that the browser discards.
+    failElsewhere: async () => {
+      (await serviceWorker.getRegistration()).installing = incoming();
+    },
     /// The other tab letting go of the erase lock (`eraseLockTaken`).
     giveEraseLock: () => {
       takenElsewhere = false;

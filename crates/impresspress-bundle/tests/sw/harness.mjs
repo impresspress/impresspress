@@ -122,9 +122,11 @@ function sandboxOf(rendered) {
 /// promise: an erase another tab holds ERASE_LOCK for until it settles.
 /// `runtime.superseded` gives the registration a newer version waiting. `runtime.quotaFull` makes
 /// every put into the runtime cache fail as a full quota does,
-/// `runtime.putFails` as a broken cache.
+/// `runtime.putFails` as a broken cache. `runtime.engineSizeUnknown` is a worker
+/// whose bundler did not have the engine's file.
 export async function loadWorker(runtime = {}, { variable } = {}) {
-  const source = rendering(variable ?? 'SW_JS');
+  let source = rendering(variable ?? 'SW_JS');
+  if (runtime.engineSizeUnknown) source = source.replace(/^(const BINARY_BYTES = .*: )\d+ };$/m, '$10 };');
   const shellUrl = shellUrlOf(source);
   const binaries = new Map(
     ['RUNTIME_URL', 'ENGINE_URL'].map((name) => {

@@ -500,6 +500,8 @@ pub fn run(pkg_dir: &Path, repo_dir: &Path, app: AppConfig) -> Result<()> {
     //    `initialize()` are both rendered from the one `bypass` value above.
     let base_name = pair.as_ref().map(|(b, _, _)| b.as_str()).unwrap_or("app");
     let download_mb = download_mb(pkg_dir, &[&wasm_bin_val, &engine_url])?;
+    let wasm_bytes = binary_bytes(pkg_dir, &wasm_bin_val);
+    let engine_bytes = binary_bytes(pkg_dir, &engine_url);
     let mut vars = build_template_vars(
         build_id.clone(),
         wasm_js_val,
@@ -510,6 +512,8 @@ pub fn run(pkg_dir: &Path, repo_dir: &Path, app: AppConfig) -> Result<()> {
         &app,
     );
     vars.insert("DOWNLOAD_MB".to_string(), download_mb.to_string());
+    vars.insert("WASM_BYTES".to_string(), wasm_bytes.to_string());
+    vars.insert("ENGINE_BYTES".to_string(), engine_bytes.to_string());
     render_if_exists(pkg_dir, "sw.js.tmpl", "sw.js", &vars)?;
     render_if_exists(pkg_dir, "loader.js.tmpl", "loader.js", &vars)?;
     render_if_exists(pkg_dir, "index.html.tmpl", "index.html", &vars)?;
@@ -610,6 +614,11 @@ fn ends_with_short_hash(stem: &str, sep: &str) -> bool {
     };
     let suffix = &stem[idx + sep.len()..];
     suffix.len() == 8 && suffix.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The size of a binary the worker fetches, 0 for one the package does not have.
+fn binary_bytes(pkg_dir: &Path, url: &str) -> u64 {
+    std::fs::metadata(pkg_dir.join(url.trim_start_matches('/'))).map_or(0, |file| file.len())
 }
 
 /// What a first visit downloads of `binaries`, in megabytes as the boot page

@@ -233,6 +233,8 @@ mod tests {
         vars.insert("BOOT_REDIRECT".into(), "\"/\"".into());
         vars.insert("SHELL_URL".into(), "\"/\"".into());
         vars.insert("DOWNLOAD_MB".into(), "4".into());
+        vars.insert("WASM_BYTES".into(), "4".into());
+        vars.insert("ENGINE_BYTES".into(), "4".into());
 
         template::render_to_file(&src, &out, &vars).unwrap();
         let body = std::fs::read_to_string(&out).unwrap();

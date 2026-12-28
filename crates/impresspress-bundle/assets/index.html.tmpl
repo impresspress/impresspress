@@ -17,10 +17,13 @@
             background: #f5f5f5;
             color: #333;
         }
-        .loader { text-align: center; max-width: 40rem; padding: 1.5rem; }
+        .loader { text-align: center; min-width: 0; max-width: 40rem; padding: 1.5rem; }
         .loader h1 { font-size: 1.5rem; margin-bottom: 1rem; }
         .loader a { color: inherit; }
         #status { color: #666; font-size: 0.9rem; }
+        /* How much of the download is done, where the worker says so (`showDownload` in loader.js). */
+        #download { width: 12rem; max-width: 100%; height: 0.75rem; margin: 1.5rem 0; accent-color: #1f6feb; }
+        #download:not([hidden]) + .wait { display: none; }
         /* It moves, and says nothing about how much is done. */
         .wait { width: 1.5rem; height: 1.5rem; margin: 1.5rem auto; border: 3px solid #ddd; border-top-color: #666; border-radius: 50%; animation: wait 1s linear infinite; }
         @keyframes wait { to { transform: rotate(1turn); } }
@@ -38,6 +41,7 @@
         <h1><span data-app-title>__APP_TITLE__</span></h1>
         __BOOT_NOTICE__
         <p id="status">Loading...</p>
+        <progress id="download" max="100" aria-label="Download" aria-live="off" hidden></progress>
         <div class="wait"></div>
         <noscript><p><span data-app-title>__APP_TITLE__</span> runs in your browser and needs JavaScript to start.</p></noscript>
     </div>
