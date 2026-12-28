@@ -52,8 +52,10 @@ const handed = async (worker, n = 0) => {
   return new Uint8Array(await (await options.module_or_path).arrayBuffer());
 };
 
-/// Both binaries, in the order the worker asks for them.
-const BINARIES = [RUNTIME_URL, ENGINE_URL];
+/// Both binaries. The worker handles them side by side, so what it asked for and
+/// what it kept is compared `sorted`.
+const sorted = (urls) => [...urls].sort();
+const BINARIES = sorted([RUNTIME_URL, ENGINE_URL]);
 
 /// The engine `bridge.js` finds when `initialize()` opens the database.
 const engineHandedOver = () => new Uint8Array(globalThis.__impresspressDatabaseEngine);
@@ -73,8 +75,8 @@ test('installing keeps both binaries, and the app is loaded from what was kept',
   const worker = await loadWorker({ kept: false, init: compiles });
 
   await worker.lifecycle('install');
-  assert.deepEqual(worker.runtimesKept(), BINARIES);
-  assert.deepEqual(worker.network, BINARIES);
+  assert.deepEqual(sorted(worker.runtimesKept()), BINARIES);
+  assert.deepEqual(sorted(worker.network), BINARIES);
 
   worker.network.length = 0;
   const { response } = await worker.request(LOGIN, { method: 'POST' });
@@ -176,7 +178,7 @@ test('a version installed again — a recovery’s replacement — keeps the bin
   await worker.lifecycle('install');
 
   assert.deepEqual(worker.network, []);
-  assert.deepEqual(worker.runtimesKept(), BINARIES);
+  assert.deepEqual(sorted(worker.runtimesKept()), BINARIES);
 });
 
 test('activating drops the binaries other versions kept, and claims the pages', async (t) => {
@@ -189,7 +191,7 @@ test('activating drops the binaries other versions kept, and claims the pages', 
 
   await worker.lifecycle('activate');
 
-  assert.deepEqual(worker.runtimesKept(), BINARIES);
+  assert.deepEqual(sorted(worker.runtimesKept()), BINARIES);
   assert.equal(worker.claimed(), 1);
 });
 
@@ -202,8 +204,8 @@ test('a worker whose kept binaries have gone loads them from the host, and keeps
   assert.equal(await response.text(), 'from the runtime');
   assert.deepEqual(await handed(worker), RUNTIME_BYTES);
   assert.deepEqual(engineHandedOver(), ENGINE_BYTES);
-  assert.deepEqual(worker.network, BINARIES);
-  assert.deepEqual(worker.runtimesKept(), BINARIES);
+  assert.deepEqual(sorted(worker.network), BINARIES);
+  assert.deepEqual(sorted(worker.runtimesKept()), BINARIES);
 });
 
 test('…and where neither has it, the worker dies at stage load and sends the pages to the boot shell', async (t) => {
@@ -238,7 +240,7 @@ test('the binaries are fetched past the HTTP cache, at install and when the kept
   await restarted.request(LOGIN, { method: 'POST' });
 
   for (const worker of [installing, restarted]) {
-    assert.deepEqual(worker.network, BINARIES);
+    assert.deepEqual(sorted(worker.network), BINARIES);
     assert.deepEqual(
       worker.networkInits.map((init) => init?.cache),
       ['no-store', 'no-store']
@@ -278,7 +280,7 @@ test('a binary that was cut short is not kept, and the version does not install'
 
     await assert.rejects(worker.lifecycle('install'), new RegExp(`${cut} is not what the host answered`));
     while (worker.runtimesKept().length === 0) await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(worker.runtimesKept(), BINARIES.filter((url) => url !== cut));
+    assert.deepEqual(sorted(worker.runtimesKept()), BINARIES.filter((url) => url !== cut));
   }
 });
 
@@ -314,7 +316,7 @@ test('a full quota does not fail the install: the runtime is loaded from the hos
   const { response } = await worker.request(LOGIN, { method: 'POST' });
   assert.equal(await response.text(), 'from the runtime');
   assert.deepEqual(await handed(worker), RUNTIME_BYTES);
-  assert.deepEqual(worker.network, BINARIES);
+  assert.deepEqual(sorted(worker.network), BINARIES);
 });
 
 test('a start whose kept binaries have gone and cannot be kept again goes on with the host’s', async (t) => {
