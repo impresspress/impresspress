@@ -183,11 +183,11 @@ test('a version installed again — a recovery’s replacement — keeps the bin
 
 test('a version that installs says how much of what it fetches is here', async (t) => {
   captureConsole(t);
-  const far = async (worker) => {
+  /// What the worker says to a page that has seen `done`.
+  const far = async (worker, done = 0) => {
     const answers = [];
-    await worker.message({ type: 'impresspress-download' }, [{ postMessage: (said) => answers.push({ ...said }) }]);
-    assert.equal(answers.length, 1);
-    return answers[0];
+    await worker.message({ type: 'impresspress-download', done }, [{ postMessage: (said) => answers.push({ ...said }) }]);
+    return answers;
   };
   // The runtime's host stops after three bytes until it is let go.
   let goOn;
@@ -210,15 +210,29 @@ test('a version that installs says how much of what it fetches is here', async (
   const total = RUNTIME_BYTES.length + ENGINE_BYTES.length;
   const installed = worker.lifecycle('install');
   for (let turn = 0; turn < 100; turn += 1) await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(await far(worker), { done: 3 + ENGINE_BYTES.length, total });
+  const sofar = 3 + ENGINE_BYTES.length;
+  assert.deepEqual(await far(worker), [{ done: sofar, total }]);
+  // Two pages know that much already: each is answered once, when more is here.
+  const waiting = [await far(worker, sofar), await far(worker, sofar)];
+  assert.deepEqual(waiting, [[], []]);
   goOn();
   await installed;
-  assert.deepEqual(await far(worker), { done: total, total });
+  assert.deepEqual(waiting, [[{ done: total, total }], [{ done: total, total }]]);
 
   // What is kept already is not part of the download.
   const again = await loadWorker({});
   await again.lifecycle('install');
-  assert.deepEqual(await far(again), { done: 0, total: 0 });
+  assert.deepEqual(await far(again, 1), [{ done: 0, total: 0 }]);
+  for (const [gone, bytes] of [[RUNTIME_URL, RUNTIME_BYTES], [ENGINE_URL, ENGINE_BYTES]]) {
+    const partly = await loadWorker({});
+    await (await caches.open(RUNTIME_CACHE)).delete(gone);
+    await partly.lifecycle('install');
+    assert.deepEqual(await far(partly), [{ done: bytes.length, total: bytes.length }]);
+  }
+  // With one size unknown nothing is said to be the whole.
+  const unsure = await loadWorker({ kept: false, engineSizeUnknown: true });
+  await unsure.lifecycle('install');
+  assert.deepEqual(await far(unsure), [{ done: total, total: 0 }]);
 });
 
 test('a version asked to take over skips waiting once more', async (t) => {

@@ -178,14 +178,26 @@ test('the bar says how much of the download is here, stands still with it, and i
     const bar = (tab: Page) => tab.getByRole('progressbar', { name: 'Download' });
     const value = (tab: Page) => bar(tab).evaluate((element: HTMLProgressElement) => element.value);
     await hasWhatTheAppNeeds(page);
+    // How often this page asks.
+    await page.addInitScript(() => {
+      const { postMessage } = ServiceWorker.prototype;
+      ServiceWorker.prototype.postMessage = function (message: any, ...rest: any[]) {
+        if (message.type === 'impresspress-download') (window as any).__asked = ((window as any).__asked ?? 0) + 1;
+        return (postMessage as any).call(this, message, ...rest);
+      };
+    });
     await page.goto(url);
     await expect(bar(page)).toBeVisible();
     await expect.poll(() => value(page)).toBeGreaterThan(10);
     await page.waitForTimeout(1_500);
     const stopped = await value(page);
     expect(stopped).toBeLessThan(90);
+    // While nothing comes, one question stays open and no other is asked.
+    const asked = () => page.evaluate(() => (window as any).__asked as number);
+    const before = await asked();
     await page.waitForTimeout(1_500);
     expect(await value(page)).toBe(stopped);
+    expect(await asked()).toBe(before);
     expect(await animations(page)).toBe(0);
     await page.reload();
     await expect.poll(() => value(page)).toBe(stopped);

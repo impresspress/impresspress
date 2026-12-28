@@ -1161,6 +1161,19 @@ for (const [road, source] of [
   });
 }
 
+test('after a recovery in another tab, a version that cannot be installed leaves the one in place to start', async () => {
+  const shell = loadShell({
+    stop: left('start', NOW, DEATH),
+    registeredUrl: `${ORIGIN}/sw.js?recovery=1`,
+    recovered: [{ id: DEATH.id, at: NOW - 1_000 }],
+    now: NOW
+  });
+  await shell.failElsewhere();
+  await shell.booted;
+  assert.deepEqual(shell.events, ['update discarded']);
+  assertEntered(shell);
+});
+
 test('a different death is recovered from, and both are on record', async () => {
   const shell = loadShell({
     stop: left('start', NOW, DEATH),
@@ -2157,6 +2170,14 @@ test('"Keep waiting" goes on with the worker another tab has brought in meanwhil
   assert.equal(shell.controller(), brought);
   assertEntered(shell);
   assert.equal(shell.registeredUrls.length, 1, 'nothing is replaced');
+});
+
+test('"Keep waiting" goes on with the version in place when one that comes in cannot be installed', async () => {
+  const shell = loadShell({ registeredUrl: `${ORIGIN}/sw.js`, timesOut: 2, now: NOW });
+  await shell.booted;
+  await shell.failElsewhere();
+  await shell.stuck('impresspress-wait').click();
+  assertEntered(shell);
 });
 
 test('"Continue without erasing" does so too', async () => {

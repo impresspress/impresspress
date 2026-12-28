@@ -69,8 +69,8 @@ const CONTROL_WAIT_MS = 10_000;
 const INSTALL_WAIT_MS = 90_000;
 // How long a first download may take before the page says how much it is.
 const SLOW_DOWNLOAD_MS = 5_000;
-// How often the page asks a version that is installing how far its download is:
-// a question and an answer, so four messages a second.
+// How often the page asks a version that is installing how far its download is, at
+// most: a question and an answer, so four messages a second.
 const DOWNLOAD_ASK_MS = 500;
 // How often the page looks for an installed version to ask to take over
 // (`whenActivated`).
@@ -684,7 +684,7 @@ async function whenActivated(registration, status, go, fail, leave = () => {}) {
         clearTimeout(timer);
         clearTimeout(slow);
         clearInterval(asking);
-        if (!abandoned) fail(error);
+        if (!abandoned) await fail(error);
         return;
     }
     clearTimeout(timer);
@@ -705,19 +705,29 @@ function showDownload(registration) {
     const worker = registration.installing;
     if (!worker || !downloadBar) return;
     downloadBar.value = 0;
+    let seen = 0;
+    // The question that is open. The worker answers once it has more than `seen`,
+    // so a download that stands still gets no messages: each one would keep the
+    // worker alive in Firefox, which ends such an install by itself.
+    let open = null;
     const timer = setInterval(() => {
+        if (open) return;
         const channel = new MessageChannel();
-        channel.port1.onmessage = ({ data: { done, total } }) => {
-            channel.port1.close();
+        open = channel.port1;
+        open.onmessage = ({ data: { done, total } }) => {
+            open.close();
+            open = null;
+            seen = done;
             if (!(total > 0) || worker.state !== 'installing') return;
             downloadBar.hidden = false;
             // The element itself goes no further than its `max`.
             downloadBar.value = Math.max(downloadBar.value, Math.floor((100 * done) / total));
         };
-        worker.postMessage({ type: 'impresspress-download' }, [channel.port2]);
+        worker.postMessage({ type: 'impresspress-download', done: seen }, [channel.port2]);
     }, DOWNLOAD_ASK_MS);
     const done = () => {
         clearInterval(timer);
+        open?.close();
         downloadBar.hidden = true;
     };
     worker.addEventListener('statechange', done, { once: true });
@@ -727,6 +737,17 @@ class NotInstalled extends Error {
     constructor() {
         super('the service worker could not be installed');
     }
+}
+
+// `fail` for a wait where the version in place may still be the app, as nothing
+// says it is dead: when the one coming in could not be installed, `go` with that
+// one. The next visit asks for the new one again.
+function orWithTheOneInPlace(registration, go, fail) {
+    return (error) => {
+        if (!(error instanceof NotInstalled) || !registration.active) return fail(error);
+        console.warn('[__APP_NAME__] the new version was not installed; starting the one in place');
+        return go(registration.active).catch(fail);
+    };
 }
 
 async function activated(registration) {
@@ -998,12 +1019,9 @@ async function enterWithNewest(target, status, waitedMs) {
     try {
         const registration = await navigator.serviceWorker.getRegistration();
         if (!registration) throw new Error('its service worker is no longer registered');
-        await whenActivated(
-            registration,
-            status,
-            (worker) => enterApp(target, worker, status, waitedMs),
-            (error) => startFailed(null, error, status),
-        );
+        const enter = (worker) => enterApp(target, worker, status, waitedMs);
+        const fail = (error) => startFailed(null, error, status);
+        await whenActivated(registration, status, enter, orWithTheOneInPlace(registration, enter, fail));
     } catch (error) {
         startFailed(null, error, status);
     }
@@ -1737,16 +1755,9 @@ async function boot() {
             await enterApp(destination(), worker, status, 0);
         };
         const fail = (error) => startFailed(recovery.failure ?? null, error, status);
-        await whenActivated(registration, status, enter, (error) => {
-            // A new version that could not be installed, over one that nothing
-            // says is dead: that one is still the app. The next visit asks for
-            // the new one again.
-            if (error instanceof NotInstalled && recovery.kind === 'none' && registration.active) {
-                console.warn('[__APP_NAME__] the new version was not installed; starting the one in place');
-                return enter(registration.active).catch(fail);
-            }
-            return fail(error);
-        });
+        // With a `registration` of its own the recovery replaces a dead version.
+        const failed = recovery.registration ? fail : orWithTheOneInPlace(registration, enter, fail);
+        await whenActivated(registration, status, enter, failed);
     } catch (error) {
         startFailed(null, error, status);
     }

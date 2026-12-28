@@ -85,6 +85,8 @@ const BINARY_BYTES = { [RUNTIME_URL]: __WASM_BYTES__, [ENGINE_URL]: __ENGINE_BYT
 // above, so nothing depends on what the host says of a length. A `total` of 0 is
 // not known.
 const download = { done: 0, total: 0 };
+// The pages that have asked and know all of it: answered when more is here.
+const askedFar = [];
 // Where every version of this worker keeps its own two binaries, keyed by
 // RUNTIME_URL and ENGINE_URL: put there at `install`, read from there at every
 // start, which so needs no network, and the other versions' entries dropped at
@@ -534,6 +536,7 @@ async function installBinaries() {
     }
     const arrived = (bytes) => {
         download.done += bytes;
+        for (const page of askedFar.splice(0)) page.postMessage(download);
     };
     await Promise.all(missing.map(async (url) => keepBinary(url, await fetchBinary(url, arrived))));
 }
@@ -634,10 +637,11 @@ self.addEventListener('message', (event) => {
         return;
     }
 
-    // The boot shell asking how far the download is (`showDownload` in
-    // `loader.js`).
+    // The boot shell asking how far the download is, of which it has seen `done`
+    // (`showDownload` in `loader.js` says why it waits for more than that).
     if (msg.type === 'impresspress-download') {
-        if (event.ports && event.ports[0]) event.ports[0].postMessage(download);
+        if (msg.done !== download.done) event.ports[0].postMessage(download);
+        else askedFar.push(event.ports[0]);
         return;
     }
 
