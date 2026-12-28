@@ -1649,10 +1649,10 @@ jobs:
         # belongs with the other fake-worker specs.
         #
         # `dev-page-engines.spec.ts` loads the REAL Transformers.js and ONNX
-        # Runtime (about 22 MB, mostly ONNX Runtime's wasm) from
-        # cdn.jsdelivr.net, as the deployed pages do: what it checks is that
-        # they load under the pages' CSP on a cross-origin-isolated page, which
-        # no stand-in can say. Only the model's files are local.
+        # Runtime at their address on cdn.jsdelivr.net, as the deployed pages
+        # do, and answers for that server with the files of the npm package:
+        # what it checks is that they load under the pages' CSP on a
+        # cross-origin-isolated page, which no stand-in can say.
         #
         # `sw-update.spec.ts` is last and serves its own port: it deploys
         # `UPDATE_DIST` over `DEV_DIST` for a browser that already has the
