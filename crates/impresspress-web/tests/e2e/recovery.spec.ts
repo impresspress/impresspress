@@ -158,11 +158,15 @@ async function resetStartsClean(page: Page) {
   await reset.click();
   // Not by the address: the stopped screen can be at that of the sign-in.
   const form = page.locator('input#email');
-  // Chromium can lose the activation of the new version. The page then offers
-  // the reset again.
+  // Chromium now and then leaves the new version installed and never activates
+  // it. The page then asks, and a person presses again.
   const notStarted = page.getByText(/^The new version has not started yet/);
   await expect(form.or(notStarted)).toBeVisible({ timeout: 60_000 });
-  if (await notStarted.isVisible()) await reset.click();
+  if (await notStarted.isVisible()) {
+    const waiting = () => navigator.serviceWorker.getRegistration().then((r) => r?.waiting?.state);
+    expect(await page.evaluate(waiting)).toBe('installed');
+    await reset.click();
+  }
   await expect(form).toBeVisible({ timeout: 60_000 });
   expect(new URL(page.url()).pathname).toBe(LOGIN);
   const after = await stored(page);
