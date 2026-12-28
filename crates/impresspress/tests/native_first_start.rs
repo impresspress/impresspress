@@ -717,6 +717,18 @@ async fn the_port_flag_replaces_the_port_in_the_env_file() {
     assert_eq!(health.expect("the answer").status(), 200);
 }
 
+/// `--port` is the port that is open.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_port_flag_names_the_port_that_is_open() {
+    let (_own, port) = own_port();
+    let project = Project::new();
+    let mut program = project.serve(&[("IMPRESSPRESS_LISTEN", OsStr::new("127.0.0.1:0"))]);
+    program.args(["--port", &port.to_string()]);
+    let server = Server::start(program, "open http").await;
+    assert_eq!(server.address(), format!("127.0.0.1:{port}"));
+}
+
 /// The paths a server uses are text. In a project folder whose name is not, it
 /// says once which settings it needs as absolute paths, and with them it
 /// starts.

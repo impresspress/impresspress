@@ -6,10 +6,11 @@
 //! server ([`serve_the_project`], which does nothing unless the parent names a
 //! project for it).
 
-use std::{net::TcpListener, path::PathBuf, time::Duration};
+use std::{path::PathBuf, process::Stdio};
 
 use impresspress_core::test_support::SERVER_PATIENCE;
 use impresspress_server::{run, AppHooks, IMPRESSPRESS_LISTENER_FLOW};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 /// The env var naming the project the child process serves.
 const PROJECT_VAR: &str = "IMPRESSPRESS_TEST_SERVE_PROJECT";
@@ -24,10 +25,6 @@ async fn relative_paths_start_at_the_folder_run_is_given() {
     }
     std::fs::create_dir(project.join("public")).expect("create public");
     std::fs::write(project.join("public/about.html"), "about these pages").expect("a page");
-    // A port nothing listens on right now.
-    let address = TcpListener::bind("127.0.0.1:0")
-        .and_then(|port| port.local_addr())
-        .expect("a free port");
 
     let mut server =
         tokio::process::Command::new(std::env::current_exe().expect("this test binary"))
@@ -35,27 +32,30 @@ async fn relative_paths_start_at_the_folder_run_is_given() {
             .current_dir(&elsewhere)
             .env_clear()
             .env(PROJECT_VAR, &project)
-            .env("IMPRESSPRESS_LISTEN", address.to_string())
+            .env("IMPRESSPRESS_LISTEN", "127.0.0.1:0")
+            .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .expect("start the server");
 
-    let client = reqwest::Client::new();
-    let url = format!("http://{address}/health");
-    let status = tokio::time::timeout(SERVER_PATIENCE, async {
+    let log = server.stdout.take().expect("the server's log");
+    let mut log = BufReader::new(log).lines();
+    let address = tokio::time::timeout(SERVER_PATIENCE, async {
         loop {
-            if let Some(status) = server.try_wait().expect("ask for the server's status") {
-                panic!("the server stopped before answering: {status}");
+            let line = log.next_line().await.expect("read the log");
+            let line = line.expect("the server stopped before it listened");
+            if let Some((_, address)) = line.split_once("event=\"listening\" addr=") {
+                return address.to_string();
             }
-            if let Ok(response) = client.get(&url).send().await {
-                return response.status();
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     })
     .await
-    .expect("the server did not answer");
-    assert_eq!(status, 200);
+    .expect("the server did not listen");
+
+    let client = reqwest::Client::new();
+    let health = client.get(format!("http://{address}/health"));
+    let health = health.send().await.expect("the answer");
+    assert_eq!(health.status(), 200);
 
     let page = client.get(format!("http://{address}/about.html"));
     let page = page.send().await.expect("ask for the page");
