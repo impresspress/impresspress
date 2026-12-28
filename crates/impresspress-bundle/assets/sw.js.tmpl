@@ -590,6 +590,14 @@ self.addEventListener('message', (event) => {
         return;
     }
 
+    // The boot shell asking this version, installed and not yet active, to skip
+    // waiting once more (`whenActivated` in `loader.js` says why). It asked for
+    // that itself at `install`, so this allows nothing new.
+    if (msg.type === 'impresspress-activate') {
+        event.waitUntil(self.skipWaiting());
+        return;
+    }
+
     // The boot shell asking which version this is — the runtime binary it
     // was built for, the same `runtime` every report of a death carries.
     // Answered whether or not the runtime is alive: it is how the shell
