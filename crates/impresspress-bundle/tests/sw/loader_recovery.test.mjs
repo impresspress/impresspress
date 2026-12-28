@@ -1915,17 +1915,36 @@ test('a reset whose replacement activates after the choice is shown carries on b
 });
 
 // A browser can leave an installed version waiting although it asked to skip that
-// (`whenActivated` in loader.js), so the page asks it again until it is in place.
-test('an installed version is asked again to take over, until it has', async () => {
+// (`whenActivated` in loader.js), so the page asks it once more. Only the first ask
+// counts, so there is no second.
+test('each installed version is asked once to take over', async () => {
+  const shell = loadShell({ installs: 'stalls', registeredUrl: `${ORIGIN}/sw.js`, now: NOW });
+  await shown(shell, 'impresspress-wait');
+  const asked = [];
+  const version = (name) => ({ state: 'installed', postMessage: ({ type }) => asked.push([name, type]) });
+  for (const next of [version('second'), version('third')]) {
+    shell.registration().waiting = next;
+    shell.everySoOften();
+    shell.everySoOften();
+  }
+  assert.deepEqual(asked, [
+    ['second', 'impresspress-activate'],
+    ['third', 'impresspress-activate']
+  ]);
+});
+
+test('the page stops looking for a version to ask once it has activated, or could not be installed', async () => {
   const shell = loadShell({ installs: 'late', now: NOW });
   const asks = () => shell.asked.filter(({ type }) => type === 'impresspress-activate').length;
   await shown(shell, 'impresspress-wait');
-  shell.everySoOften();
-  shell.everySoOften();
-  assert.equal(asks(), 2);
+  assert.equal(shell.everySoOften(), 1);
+  assert.equal(asks(), 1);
   await shell.booted;
   assert.equal(shell.everySoOften(), 0);
-  assert.equal(asks(), 2);
+
+  const failed = loadShell({ installs: false, now: NOW });
+  await failed.booted;
+  assert.equal(failed.everySoOften(), 0);
 });
 
 test('a version that is still installing, and one the person has given up on, is not asked to take over', async () => {
@@ -1940,8 +1959,7 @@ test('a version that is still installing, and one the person has given up on, is
     shell.everySoOften();
     assert.equal(asked.length, expected);
     shell.stuck('impresspress-reset').click();
-    shell.everySoOften();
-    assert.equal(asked.length, expected);
+    assert.equal(shell.everySoOften(), 0);
   }
 });
 

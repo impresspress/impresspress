@@ -125,11 +125,13 @@ reason is the page's main message, with a button that copies the address.
 **Who has to act.** Nobody. A notice of your own (`[app] boot_notice`) is not
 shown where the app cannot start.
 
-### Browser: a new version takes over while another tab is busy
+### Browser: the start page waits less for a new version while another tab is busy
 
-**What changes.** A reset, a restart or an update of an app that runs in the
-browser takes over within moments when another tab of the app keeps sending
-requests. Before, it could take half a minute or longer in Chromium.
+**What changes.** While the start page of an app that runs in the browser waits
+for a new version (after a reset or a restart, say), that version usually takes
+over within moments, also when another tab of the app sends requests. Before, it
+could take half a minute or longer in Chromium. Requests without a break can
+still hold it up; the page then asks what to do, as before.
 
 **Who has to act.** Nobody.
 

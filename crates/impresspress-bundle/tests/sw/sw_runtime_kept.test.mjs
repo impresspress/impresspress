@@ -181,7 +181,7 @@ test('a version installed again — a recovery’s replacement — keeps the bin
   assert.deepEqual(sorted(worker.runtimesKept()), BINARIES);
 });
 
-test('a version asked to take over skips waiting again', async (t) => {
+test('a version asked to take over skips waiting once more', async (t) => {
   captureConsole(t);
   const worker = await loadWorker();
   let skipped = 0;

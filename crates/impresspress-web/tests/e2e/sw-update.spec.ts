@@ -259,8 +259,10 @@ const updatedTo = async (page: Page, runtime: string) =>
  * worker stops only by its ordinary idle timeout. Under DevTools, which
  * Playwright attaches to every worker, an idle worker is never stopped unless
  * asked, so the new version waits for Chromium's five-minute limit on a
- * waiting `skipWaiting()` version. Nothing in `sw.js` can end that sooner: a
- * worker cannot stop itself, and a waiting version cannot activate itself.
+ * waiting `skipWaiting()` version. What ends that sooner is one more
+ * `skipWaiting()` of the waiting version, which makes Chromium ask the old worker
+ * again. The boot shell sends for it while it waits (`whenActivated` in
+ * `loader.js`); the pages of the app, which this visit is on, do not.
  *
  * (b) is accepted only with that mechanism's signature in DevTools' history
  * (`stoppedIdleThenRestarted`): after the new version installed, the old
