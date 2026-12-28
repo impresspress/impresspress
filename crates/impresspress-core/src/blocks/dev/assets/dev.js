@@ -1186,27 +1186,25 @@ var title = document.getElementById('dev-editor-title');
 var saveButton = document.getElementById('dev-save');
 var saveStatus = document.getElementById('dev-save-status');
 
-// The file whose failed save is on show beside Save, or `null`. That stays
-// until the file is saved again or opened anew; anything else goes with the
-// next change to the text.
-var failedPath = null;
+// What stands beside Save. "Saved" goes with the next change to the text; that
+// a save is under way or has failed stays until the next save or another file.
+var saysSaved = false;
 
-function showSaved(words, path) {
-  if (failedPath !== null && failedPath !== path) return;
-  failedPath = null;
+function showStatus(words, isError) {
+  saysSaved = false;
   saveStatus.textContent = words;
-  saveStatus.setAttribute('data-is-error', 'false');
+  saveStatus.setAttribute('data-is-error', String(Boolean(isError)));
 }
 
-function showFailed(words, path) {
-  failedPath = path;
-  saveStatus.textContent = words;
-  saveStatus.setAttribute('data-is-error', 'true');
+function showFailed(words) {
+  showStatus(words, true);
   log(words);
 }
 
 text.addEventListener('input', function () {
-  showSaved('');
+  if (saysSaved) {
+    showStatus('');
+  }
 });
 
 // Whether the box holds something the workspace was not given.
@@ -1311,7 +1309,7 @@ async function replaceOpenFile(entry) {
       // What was sent since the last save that was answered.
       sent: []
     };
-    showSaved('', file.path);
+    showStatus('');
   } finally {
     setEditorEnabled(current !== null && current.editable);
   }
@@ -1413,13 +1411,12 @@ function save() {
 }
 
 var writeOpenFile = withProgress(async function (file) {
-  showSaved('Saving…', file.path);
+  showStatus('Saving…');
   try {
     return await sendFile(file, text.value);
   } catch (error) {
     showFailed(
-      'It is not known whether ' + file.path + ' was saved (' + error.message + '). Press Save again.',
-      file.path
+      'It is not known whether ' + file.path + ' was saved (' + error.message + '). Press Save again.'
     );
   }
 });
@@ -1467,15 +1464,15 @@ async function sendFile(file, content) {
       // Not a hash conflict — show the server's own explanation.
       why = refusalMessage(body, 'the answer was ' + response.status + '.');
     }
-    showFailed('Saving ' + file.path + ' failed: ' + why, file.path);
+    showFailed('Saving ' + file.path + ' failed: ' + why);
     return;
   }
   var written = await json(response);
   file.sha256 = written.sha256;
   file.text = content;
   file.sent = [];
-  failedPath = null;
-  showSaved(hasUnsavedText() ? 'Saved, without what you typed since.' : 'Saved.');
+  showStatus(hasUnsavedText() ? 'Saved, without what you typed since.' : 'Saved.');
+  saysSaved = true;
   log(
     'saved ' +
       written.path +
@@ -1527,7 +1524,6 @@ var deleteFile = withProgress(async function (file) {
     return;
   }
   var deleted = await json(response);
-  showSaved('', path);
   // Another file can have been opened since the click.
   if (current === file) {
     current = null;
@@ -1536,6 +1532,7 @@ var deleteFile = withProgress(async function (file) {
     title.textContent = 'No file open';
     text.value = '';
     setEditorEnabled(false);
+    showStatus('');
   }
   log('deleted ' + path);
   if (deleted.generation) {

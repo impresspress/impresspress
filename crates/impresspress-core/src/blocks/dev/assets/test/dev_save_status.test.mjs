@@ -8,6 +8,7 @@ import { instantiate } from './harness.mjs';
 
 const A = { path: 'site/a.html', sha256: 'aa', content: 'old a' };
 const B = { path: 'site/b.html', sha256: 'bb', content: 'old b' };
+const PICTURE = { path: 'site/p.png', sha256: 'pp', content: 'AAAA', size: 4, encoding: 'base64' };
 const hashOf = (content) => createHash('sha256').update(content).digest('hex');
 const saved = ({ path, content = '' }) => ({
   body: { path, sha256: hashOf(content), size: 3, generation: null, progress: [] }
@@ -28,7 +29,7 @@ const tick = async () => {
 /** The page with A open and typed in; `answer` is what a write or a delete gets. */
 const typed = async (answer = saved, confirm) => {
   const page = instantiate({
-    workspace: [A, B],
+    workspace: [A, B, PICTURE],
     confirm,
     endpoint: (url, init) =>
       /files\/(write|delete)$/.test(url) ? page.answer(JSON.parse(init.body)) : undefined
@@ -82,6 +83,7 @@ test('what was typed during a save is not called saved', async () => {
   const done = handle.save();
   await tick();
   type('newer');
+  assert.deepEqual(said(), ['Saving…', 'false']);
   await done;
   assert.deepEqual(said(), ['Saved, without what you typed since.', 'false']);
 });
@@ -159,10 +161,8 @@ test('another file waits for the save, and asks when that failed', async () => {
   answer = true;
   await handle.openFile(B);
   assert.deepEqual([title.textContent, box.value], [B.path, B.content]);
-  // Still there: it is about the other file, and says so.
-  assert.match(said()[0], /^Saving site\/a\.html failed/);
-  await handle.openFile(A);
   assert.deepEqual(said(), ['', 'false']);
+  await handle.openFile(A);
 
   // A save clicked while another file is on its way is not a save of that one.
   page.answer = saved;
@@ -173,14 +173,48 @@ test('another file waits for the save, and asks when that failed', async () => {
 });
 
 test('nothing is typed without a file: the box and Save wait for one', async () => {
-  const { handle, elements, box, said } = await typed(saved, () => true);
+  const page = await typed(() => conflict('cc'), () => true);
+  const { handle, elements, box, said } = page;
   const save = elements.get('dev-save');
   await handle.save();
+  assert.equal(said()[1], 'true');
+  page.answer = saved;
   await handle.remove();
   assert.deepEqual([box.value, box.disabled, save.disabled], ['', true, true]);
   assert.deepEqual(said(), ['', 'false']);
   await handle.openFile(B);
   assert.deepEqual([box.disabled, save.disabled], [false, false]);
+});
+
+test('nothing is typed into a box that is about to be filled', async () => {
+  const { handle, box, elements } = await typed();
+  await handle.save();
+  const opened = handle.openFile(B);
+  await tick();
+  assert.deepEqual([box.disabled, elements.get('dev-save').disabled], [true, true]);
+  await opened;
+  assert.equal(box.disabled, false);
+});
+
+test('a file that cannot be read holds nothing up', async () => {
+  const { handle, box, said } = await typed();
+  await handle.save();
+  await assert.rejects(handle.openFile({ path: 'site/gone.html', sha256: 'dd' }));
+  assert.equal(box.disabled, false);
+  await handle.save();
+  assert.equal(said()[0], 'Saved.');
+  await handle.openFile(B);
+  assert.equal(box.value, B.content);
+});
+
+test('a file that is no text stays locked', async () => {
+  const { handle, box, elements, sent } = await typed();
+  await handle.save();
+  await handle.openFile(PICTURE);
+  assert.equal(box.value, '(binary file, 4 bytes)');
+  assert.deepEqual([box.disabled, elements.get('dev-save').disabled], [true, true]);
+  await handle.save();
+  assert.equal(sent().length, 1);
 });
 
 test('a file opened after Delete was clicked stays open', async () => {
