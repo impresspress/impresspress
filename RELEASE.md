@@ -19,6 +19,19 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Native: a server that says it is open can be stopped cleanly
+
+**What changes.** A native server that is stopped right after it logs
+"open http…" now closes its database. Until now SIGTERM or Ctrl+C at that moment
+could end it at once.
+
+`impresspress_native::serve_until_shutdown` takes a second argument: what to do
+once the server can be stopped, for example log that it is open.
+
+**Who has to act.** Whoever starts a native server of their own in Rust with
+`serve_until_shutdown`: pass that as a closure, or `|| {}` for nothing. Whoever
+uses `impresspress serve` or `impresspress_server::run` has nothing to do.
+
 ### An app in the browser starts without a network
 
 **What changes.** After one visit the app opens offline, and a slow connection
