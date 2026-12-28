@@ -1,4 +1,5 @@
-// How the rendered service worker gets its runtime binary.
+// How the rendered service worker gets its two binaries: the runtime, and the
+// database engine (`ENGINE_URL`).
 //
 // The incident: a returning visitor's worker had been stopped by the browser
 // while idle. The visit after a deploy started that OLD worker again, which
@@ -7,7 +8,7 @@
 // recovery while the browser was installing the new deployment's worker.
 // `sw-update.spec.ts` timed out on it.
 //
-// So a worker keeps its own runtime in Cache Storage at `install` and boots
+// So a worker keeps its own binaries in Cache Storage at `install` and boots
 // from there (`RUNTIME_CACHE` in `sw.js.tmpl`). Who replaces a worker that
 // dies anyway — the recovery or an update — is the loader's to decide
 // (`updateUnderway`, `loader_recovery.test.mjs`).
@@ -16,6 +17,8 @@ import assert from 'node:assert/strict';
 import {
   captureConsole,
   CLIENT_URL,
+  ENGINE_BYTES,
+  ENGINE_URL,
   loadWorker,
   RUNTIME_BYTES,
   RUNTIME_CACHE,
@@ -49,23 +52,88 @@ const handed = async (worker, n = 0) => {
   return new Uint8Array(await (await options.module_or_path).arrayBuffer());
 };
 
-test('the runtime binary is keyed by the hashed name the bundler gave it', () => {
+/// Both binaries. The worker handles them side by side, so what it asked for and
+/// what it kept is compared `sorted`.
+const sorted = (urls) => [...urls].sort();
+const BINARIES = sorted([RUNTIME_URL, ENGINE_URL]);
+
+/// The engine `bridge.js` finds when `initialize()` opens the database.
+const engineHandedOver = () => new Uint8Array(globalThis.__impresspressDatabaseEngine);
+
+/// No network at all.
+const offline = async () => {
+  throw new TypeError('Failed to fetch');
+};
+
+test('both binaries are keyed by the hashed name the bundler gave them', () => {
+  assert.match(ENGINE_URL, /^\/vendor\/sql-wasm-[0-9a-f]{8}\.wasm$/);
   assert.match(RUNTIME_URL, /^\/app_bg-[0-9a-f]{8}\.wasm$/);
 });
 
-test('installing keeps the runtime binary, and the runtime is loaded from what was kept', async (t) => {
+test('installing keeps both binaries, and the app is loaded from what was kept', async (t) => {
   captureConsole(t);
   const worker = await loadWorker({ kept: false, init: compiles });
 
   await worker.lifecycle('install');
-  assert.deepEqual(worker.runtimesKept(), [RUNTIME_URL]);
-  assert.deepEqual(worker.network, [RUNTIME_URL]);
+  assert.deepEqual(sorted(worker.runtimesKept()), BINARIES);
+  assert.deepEqual(sorted(worker.network), BINARIES);
 
   worker.network.length = 0;
   const { response } = await worker.request(LOGIN, { method: 'POST' });
   assert.equal(await response.text(), 'from the runtime');
   assert.deepEqual(await handed(worker), RUNTIME_BYTES);
-  assert.deepEqual(worker.network, [], 'the host is not asked for the binary again');
+  assert.deepEqual(engineHandedOver(), ENGINE_BYTES);
+  assert.deepEqual(worker.network, [], 'the host is not asked for either again');
+});
+
+test('an installed worker starts without a network', async (t) => {
+  const errors = captureConsole(t);
+  let engine;
+  const worker = await loadWorker({
+    init: compiles,
+    host: offline,
+    initialize: async () => {
+      engine = engineHandedOver();
+    }
+  });
+
+  const { response } = await worker.request('/', { mode: 'navigate' });
+
+  assert.equal(await response.text(), 'from the runtime');
+  assert.deepEqual(engine, ENGINE_BYTES, 'the engine is there when the database is opened');
+  assert.deepEqual(worker.network, []);
+  assert.deepEqual(errors, []);
+});
+
+test('…and one whose kept binaries have gone says so, and that nothing was erased', async (t) => {
+  captureConsole(t);
+  const worker = await loadWorker({ kept: false, init: compiles, host: offline });
+
+  const { response } = await worker.request('/', { mode: 'navigate' });
+
+  assert.equal(response.status, 503);
+  assert.match(response.headers.get('Content-Type'), /^text\/html/);
+  const said = await response.text();
+  assert.match(said, /can't start: a part of it .*internet connection/);
+  assert.match(said, /Nothing you saved here was erased/);
+  assert.equal(worker.leftForBootShell().stage, 'load');
+});
+
+test('without a network, a worker that failed for another reason does not blame a missing part', async (t) => {
+  captureConsole(t);
+  const worker = await loadWorker({
+    host: offline,
+    initialize: async () => {
+      throw Object.assign(new Error('gone'), { name: 'DatabaseMissing' });
+    }
+  });
+
+  const { response } = await worker.request('/', { mode: 'navigate' });
+
+  assert.equal(response.status, 503);
+  const said = await response.text();
+  assert.match(said, /internet connection/);
+  assert.doesNotMatch(said, /a part of it|erased/);
 });
 
 test('a restarted worker boots the runtime it kept, after a deploy deleted it from the host', async (t) => {
@@ -91,30 +159,43 @@ test('a version whose runtime binary cannot be fetched does not install', async 
   assert.deepEqual(worker.runtimesKept(), []);
 });
 
-test('a version installed again — a recovery’s replacement — keeps the binary it already has', async (t) => {
+// Both or neither: a version that took over with one of them could not start,
+// and the version it replaced would be gone.
+test('a version whose database engine cannot be fetched does not install', async (t) => {
+  captureConsole(t);
+  const worker = await loadWorker({
+    kept: false,
+    host: async (url) => (url === RUNTIME_URL ? new Response(RUNTIME_BYTES) : new Response('gone', { status: 404 }))
+  });
+
+  await assert.rejects(worker.lifecycle('install'), /sql-wasm-[0-9a-f]{8}\.wasm could not be fetched: HTTP 404/);
+});
+
+test('a version installed again — a recovery’s replacement — keeps the binaries it already has', async (t) => {
   captureConsole(t);
   const worker = await loadWorker();
 
   await worker.lifecycle('install');
 
   assert.deepEqual(worker.network, []);
-  assert.deepEqual(worker.runtimesKept(), [RUNTIME_URL]);
+  assert.deepEqual(sorted(worker.runtimesKept()), BINARIES);
 });
 
-test('activating drops the runtime binaries other versions kept, and claims the pages', async (t) => {
+test('activating drops the binaries other versions kept, and claims the pages', async (t) => {
   captureConsole(t);
   const worker = await loadWorker();
   const cache = await caches.open(RUNTIME_CACHE);
   await cache.put('/app_bg-00000000.wasm', new Response('the previous version’s runtime'));
-  assert.equal(worker.runtimesKept().length, 2);
+  await cache.put('/vendor/sql-wasm-00000000.wasm', new Response('the previous version’s engine'));
+  assert.equal(worker.runtimesKept().length, 4);
 
   await worker.lifecycle('activate');
 
-  assert.deepEqual(worker.runtimesKept(), [RUNTIME_URL]);
+  assert.deepEqual(sorted(worker.runtimesKept()), BINARIES);
   assert.equal(worker.claimed(), 1);
 });
 
-test('a worker whose kept binary has gone loads it from the host', async (t) => {
+test('a worker whose kept binaries have gone loads them from the host, and keeps them', async (t) => {
   captureConsole(t);
   const worker = await loadWorker({ kept: false, init: compiles });
 
@@ -122,7 +203,9 @@ test('a worker whose kept binary has gone loads it from the host', async (t) => 
 
   assert.equal(await response.text(), 'from the runtime');
   assert.deepEqual(await handed(worker), RUNTIME_BYTES);
-  assert.deepEqual(worker.network, [RUNTIME_URL]);
+  assert.deepEqual(engineHandedOver(), ENGINE_BYTES);
+  assert.deepEqual(sorted(worker.network), BINARIES);
+  assert.deepEqual(sorted(worker.runtimesKept()), BINARIES);
 });
 
 test('…and where neither has it, the worker dies at stage load and sends the pages to the boot shell', async (t) => {
@@ -134,7 +217,7 @@ test('…and where neither has it, the worker dies at stage load and sends the p
   const body = await response.json();
   assert.equal(response.status, 503);
   assert.equal(body.stage, 'load');
-  assert.match(body.cause, /HTTP status code is not ok/);
+  assert.match(body.cause, /could not be fetched: HTTP 404/);
   assert.equal(worker.leftForBootShell().stage, 'load');
   assert.deepEqual(worker.navigated, [CLIENT_URL]);
 });
@@ -149,7 +232,7 @@ test('…and where neither has it, the worker dies at stage load and sends the p
 // give these requests: the worker keeps the binary itself, in RUNTIME_CACHE,
 // and a recovery's replacement is to fetch its own afresh. So neither goes
 // through it.
-test('the runtime binary is fetched past the HTTP cache, at install and when the kept copy has gone', async (t) => {
+test('the binaries are fetched past the HTTP cache, at install and when the kept copy has gone', async (t) => {
   captureConsole(t);
   const installing = await loadWorker({ kept: false });
   await installing.lifecycle('install');
@@ -157,10 +240,10 @@ test('the runtime binary is fetched past the HTTP cache, at install and when the
   await restarted.request(LOGIN, { method: 'POST' });
 
   for (const worker of [installing, restarted]) {
-    assert.deepEqual(worker.network, [RUNTIME_URL]);
+    assert.deepEqual(sorted(worker.network), BINARIES);
     assert.deepEqual(
       worker.networkInits.map((init) => init?.cache),
-      ['no-store']
+      ['no-store', 'no-store']
     );
   }
 });
@@ -170,7 +253,7 @@ test('the runtime binary is fetched past the HTTP cache, at install and when the
 // binary it no longer has with a 200 and an HTML page. Kept, it would be a
 // version that can never load — and its `activate` would drop the binary of
 // the version that worked.
-test('a 200 that is not a WebAssembly module is not kept, and the version does not install', async (t) => {
+test('a 200 that is another file is not kept, and the version does not install', async (t) => {
   captureConsole(t);
   const worker = await loadWorker({
     kept: false,
@@ -181,15 +264,35 @@ test('a 200 that is not a WebAssembly module is not kept, and the version does n
       })
   });
 
-  await assert.rejects(worker.lifecycle('install'), /is not a WebAssembly module \(the host answered text\/html\)/);
+  await assert.rejects(worker.lifecycle('install'), /is not what the host answered \(\d+ bytes, text\/html\)/);
   assert.deepEqual(worker.runtimesKept(), []);
+});
+
+// An answer without a length that breaks off looks complete.
+test('a binary that was cut short is not kept, and the version does not install', async (t) => {
+  captureConsole(t);
+  for (const cut of BINARIES) {
+    const whole = (url) => (url === RUNTIME_URL ? RUNTIME_BYTES : ENGINE_BYTES);
+    const worker = await loadWorker({
+      kept: false,
+      host: async (url) => new Response(url === cut ? whole(url).slice(0, -1) : whole(url))
+    });
+
+    await assert.rejects(worker.lifecycle('install'), new RegExp(`${cut} is not what the host answered`));
+    while (worker.runtimesKept().length === 0) await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(sorted(worker.runtimesKept()), BINARIES.filter((url) => url !== cut));
+  }
 });
 
 test('the binary is kept as WebAssembly, whatever the host labelled it', async (t) => {
   captureConsole(t);
   const worker = await loadWorker({
     kept: false,
-    host: async () => new Response(RUNTIME_BYTES, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } })
+    host: async (url) =>
+      new Response(url === RUNTIME_URL ? RUNTIME_BYTES : ENGINE_BYTES, {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream' }
+      })
   });
 
   await worker.lifecycle('install');
@@ -213,7 +316,18 @@ test('a full quota does not fail the install: the runtime is loaded from the hos
   const { response } = await worker.request(LOGIN, { method: 'POST' });
   assert.equal(await response.text(), 'from the runtime');
   assert.deepEqual(await handed(worker), RUNTIME_BYTES);
-  assert.deepEqual(worker.network, [RUNTIME_URL]);
+  assert.deepEqual(sorted(worker.network), BINARIES);
+});
+
+test('a start whose kept binaries have gone and cannot be kept again goes on with the host’s', async (t) => {
+  captureConsole(t);
+  const worker = await loadWorker({ kept: false, putFails: true, init: compiles });
+
+  const { response } = await worker.request(LOGIN, { method: 'POST' });
+
+  assert.equal(await response.text(), 'from the runtime');
+  assert.deepEqual(engineHandedOver(), ENGINE_BYTES);
+  assert.equal(worker.leftForBootShell(), undefined);
 });
 
 // Once a version is active, a death an earlier version left for the boot
@@ -312,6 +426,31 @@ for (const superseded of [false, true]) {
     assert.ok(!worker.timeline.some((step) => step.startsWith('lock ')), 'it never waited for the lock');
   });
 }
+
+// A reset drops the kept binaries while it is in progress. A worker that asked
+// the host for them again, and got none, would take the page of the reset away.
+test('a start repeated after an erase loads neither binary again', async (t) => {
+  captureConsole(t);
+  let finishErase;
+  const erasePending = new Promise((resolve) => {
+    finishErase = resolve;
+  });
+  const worker = await loadWorker({ erasePending, init: compiles, host: offline });
+  await worker.request(LOGIN, { method: 'POST' });
+  await caches.delete(RUNTIME_CACHE);
+
+  for (const during of [true, false]) {
+    const { response } = await worker.request(LOGIN, { method: 'POST' });
+    assert.equal(response.status, during ? 503 : 200);
+    finishErase();
+    await erasePending;
+  }
+
+  assert.equal(worker.inits.length, 1);
+  assert.deepEqual(engineHandedOver(), ENGINE_BYTES);
+  assert.deepEqual(worker.network, []);
+  assert.deepEqual(worker.navigated, []);
+});
 
 test('with no erase pending a worker starts as usual, having only looked', async (t) => {
   captureConsole(t);

@@ -1680,7 +1680,7 @@ test('visible text names the app the page shows, not the build', async () => {
 });
 
 // With a full quota a version still installs — it keeps no runtime and loads
-// it from the host (`keepRuntime` in sw.js; `sw_runtime_kept.test.mjs`) —
+// it from the host (`installBinary` in sw.js; `sw_runtime_kept.test.mjs`) —
 // so "Reset" keeps its order: the replacement is brought in and activated,
 // then the data is erased, which is what frees the space, then the app is
 // entered.
