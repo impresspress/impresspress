@@ -74,7 +74,8 @@ function timerDelays(rendered) {
     retry: value('PROBE_RETRY_MS'),
     browserAnswer: value('BROWSER_ANSWER_MS'),
     httpsAnswer: value('HTTPS_ANSWER_MS'),
-    slowDownload: value('SLOW_DOWNLOAD_MS')
+    slowDownload: value('SLOW_DOWNLOAD_MS'),
+    activateAsk: value('ACTIVATE_ASK_MS')
   };
   if (new Set(Object.values(delays)).size !== Object.keys(delays).length) {
     throw new Error(`two of the loader's timer constants share a value: ${JSON.stringify(delays)}`);
@@ -774,6 +775,15 @@ export function loadShell({
     }
     clearTimeout(handle);
   };
+  // What the page does every so often, until it is called off: a test says when
+  // (`everySoOften`).
+  const intervals = new Map();
+  const setIntervalStub = (fn, ms) => {
+    if (ms !== DELAYS.activateAsk) throw new Error(`loader.js set an interval this harness does not know: ${ms} ms`);
+    intervals.set(intervals.size + 1, fn);
+    return intervals.size;
+  };
+  const clearIntervalStub = (handle) => void intervals.set(handle, null);
   const DateStub = { now: () => now };
   // Every warning the loader logs, as the text of its arguments.
   const warnings = [];
@@ -793,6 +803,8 @@ export function loadShell({
     'fetch',
     'setTimeout',
     'clearTimeout',
+    'setInterval',
+    'clearInterval',
     'Date',
     'console',
     'FileSystemFileHandle',
@@ -812,6 +824,8 @@ export function loadShell({
     fetch,
     setTimeoutStub,
     clearTimeoutStub,
+    setIntervalStub,
+    clearIntervalStub,
     DateStub,
     consoleStub,
     writable === 'no handle' ? undefined : FileHandle
@@ -861,6 +875,12 @@ export function loadShell({
     },
     /// How many times the page would still say that the download is slow.
     slowDownloads: () => slowDownloads.length,
+    /// The page's intervals coming round once; answers how many there were.
+    everySoOften: () => {
+      const running = [...intervals.values()].filter(Boolean);
+      running.forEach((fn) => fn());
+      return running.length;
+    },
     /// The wait for the erase lock running out; `false` when there is none.
     eraseWaitOver: () => {
       const wait = eraseWaits.pop();

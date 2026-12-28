@@ -154,20 +154,9 @@ async function everything(page: Page) {
 
 /** "Reset", from the stopped screen: the app starts as on a first visit. */
 async function resetStartsClean(page: Page) {
-  const reset = page.getByRole('button', { name: 'Reset local data and reload' });
-  await reset.click();
+  await page.getByRole('button', { name: 'Reset local data and reload' }).click();
   // Not by the address: the stopped screen can be at that of the sign-in.
-  const form = page.locator('input#email');
-  // Chromium now and then leaves the new version installed and never activates
-  // it. The page then asks, and a person presses again.
-  const notStarted = page.getByText(/^The new version has not started yet/);
-  await expect(form.or(notStarted)).toBeVisible({ timeout: 60_000 });
-  if (await notStarted.isVisible()) {
-    const waiting = () => navigator.serviceWorker.getRegistration().then((r) => r?.waiting?.state);
-    expect(await page.evaluate(waiting)).toBe('installed');
-    await reset.click();
-  }
-  await expect(form).toBeVisible({ timeout: 60_000 });
+  await expect(page.locator('input#email')).toBeVisible({ timeout: 60_000 });
   expect(new URL(page.url()).pathname).toBe(LOGIN);
   const after = await stored(page);
   expect(after).toContain(DATABASE);
@@ -586,25 +575,44 @@ test('a reset erases under an app that another tab has brought back, and nothing
     await second.locator('input#password').fill('admin123');
     await second.getByRole('button', { name: /sign in/i }).click();
     await second.waitForURL(/\/b\/admin\//, { timeout: 30_000 });
-    // It writes, all the time, and notes every answer.
-    await second.evaluate(() => {
+    // It writes several times a second, as a busy page does, and notes every
+    // answer. And from the moment the reset has removed the database it writes
+    // without a pause: a worker that still held the old one would put it back.
+    await second.evaluate(async (database) => {
       const answers: number[] = ((window as any).__answers = []);
+      const afterErase: number[] = ((window as any).__afterErase = []);
+      const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+      let sent = 0;
       const write = async () => {
         const answer = await fetch('/b/storage/api/buckets', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: `e2e-${answers.length}` }),
+          body: JSON.stringify({ name: `e2e-${(sent += 1)}` }),
         }).catch(() => ({ status: 0 }));
         answers.push(answer.status);
-        setTimeout(write, 20);
+        return answer.status;
       };
-      void write();
-    });
+      const root = await navigator.storage.getDirectory();
+      const gone = () => root.getFileHandle(database).then(() => false, () => true);
+      void (async () => {
+        for (;;) {
+          await write();
+          await pause(200);
+        }
+      })();
+      void (async () => {
+        while (!(await gone())) await pause(0);
+        for (let i = 0; i < 20; i += 1) afterErase.push(await write());
+      })();
+    }, DATABASE);
     const answers = () => second.evaluate(() => (window as any).__answers as number[]);
     await expect.poll(async () => (await answers()).filter((s) => s === 200).length).toBeGreaterThan(3);
     expect(await stored(first), 'the other tab runs on the data there was').toContain(WITNESS);
 
     await resetStartsClean(first);
+    const afterErase = () => second.evaluate(() => (window as any).__afterErase as number[]);
+    await expect.poll(async () => (await afterErase()).length).toBe(20);
+    expect(await afterErase(), 'no write is taken once the database is gone').not.toContain(200);
     // The other tab still shows its page. The app that answers it now knows
     // nobody, so it writes nothing more, and leads to the sign-in.
     await expect.poll(async () => (await answers()).at(-1)).toBe(401);

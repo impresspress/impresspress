@@ -181,6 +181,18 @@ test('a version installed again — a recovery’s replacement — keeps the bin
   assert.deepEqual(sorted(worker.runtimesKept()), BINARIES);
 });
 
+test('a version asked to take over skips waiting once more', async (t) => {
+  captureConsole(t);
+  const worker = await loadWorker();
+  let skipped = 0;
+  self.skipWaiting = async () => {
+    skipped += 1;
+  };
+  await worker.lifecycle('install');
+  await worker.message({ type: 'impresspress-activate' });
+  assert.equal(skipped, 2);
+});
+
 test('activating drops the binaries other versions kept, and claims the pages', async (t) => {
   captureConsole(t);
   const worker = await loadWorker();
