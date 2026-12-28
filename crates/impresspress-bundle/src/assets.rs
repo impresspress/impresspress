@@ -56,6 +56,16 @@ pub fn page_engine_scripts() -> impl Iterator<Item = String> {
 /// The directory the shell's own third-party files ship under.
 pub const VENDOR_DIR: &str = "vendor/";
 
+/// The database engine (sql.js), which the runtime's `bridge.js` opens the app's
+/// data with. `bundle::run` ships it a second time under a name with its hash,
+/// the one the service worker asks for and keeps. This name stays: a worker
+/// installed by an earlier version fetches it at every start, also at the visit
+/// that brings the new version, and so does a worker that is not `sw.js`.
+pub const DATABASE_ENGINE: Asset = Asset {
+    path: "vendor/sql-wasm.wasm",
+    bytes: include_bytes!("../assets/vendor/sql-wasm.wasm"),
+};
+
 /// The shell's own files under [`VENDOR_DIR`] (`vendor/sql-wasm-esm.js`,
 /// `vendor/sql-wasm.wasm`), as asset paths.
 ///
@@ -103,10 +113,7 @@ const ASSETS: &[Asset] = &[
         path: "vendor/sql-wasm-esm.js",
         bytes: include_bytes!("../assets/vendor/sql-wasm-esm.js"),
     },
-    Asset {
-        path: "vendor/sql-wasm.wasm",
-        bytes: include_bytes!("../assets/vendor/sql-wasm.wasm"),
-    },
+    DATABASE_ENGINE,
 ];
 
 #[cfg(test)]

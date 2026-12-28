@@ -907,6 +907,37 @@ fn sw_bypasses_exactly_the_shells_vendor_files() {
     }
 }
 
+/// The worker asks for its database engine by a name with its hash, which the
+/// manifest lists; the plain name stays for the workers earlier versions
+/// installed. A rebuild leaves one hashed copy.
+#[test]
+fn the_database_engine_ships_under_a_hashed_name_too() {
+    let tmp = production_pkg_copy();
+    impresspress_bundle::assets::write_to(tmp.path()).unwrap();
+    let stale = tmp.path().join("vendor/sql-wasm-00000000.wasm");
+    fs::write(&stale, "an earlier build's").unwrap();
+    run(tmp.path(), tmp.path(), AppConfig::default()).expect("bundler ok");
+
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tmp.path().join("asset-manifest.json")).unwrap())
+            .unwrap();
+    let url = manifest["assets"]["vendor/sql-wasm.wasm"].as_str().unwrap();
+    let sw = fs::read_to_string(tmp.path().join("sw.js")).unwrap();
+    assert!(
+        sw.contains(&format!("const ENGINE_URL = '{url}';")),
+        "{url}"
+    );
+    let files = manifest["files"].as_array().unwrap();
+    for file in [&url[1..], "vendor/sql-wasm.wasm"] {
+        assert!(files.iter().any(|listed| listed == file), "{file}");
+        assert_eq!(
+            fs::read(tmp.path().join(file)).unwrap(),
+            impresspress_bundle::assets::DATABASE_ENGINE.bytes
+        );
+    }
+    assert!(!stale.exists());
+}
+
 /// A site file under `/vendor/` reaches the runtime — in a workspace too,
 /// whose bypass list is the longest.
 #[test]
@@ -1931,7 +1962,7 @@ fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
 }
 
 /// The boot page says how much a first visit downloads: the runtime of this
-/// build as a host sends it, compressed.
+/// build and the database engine as a host sends them, compressed.
 #[test]
 fn the_boot_shell_says_how_much_a_first_visit_downloads() {
     let tmp = production_pkg_copy_with_index();
@@ -1940,12 +1971,12 @@ fn the_boot_shell_says_how_much_a_first_visit_downloads() {
         .map(|entry| entry.unwrap().path())
         .find(|path| path.to_string_lossy().ends_with("_bg.wasm"))
         .expect("the runtime");
-    // One more custom section, `x`, of 9 MB: 2.5 MB of it noise, the rest zeros,
-    // which compress to nearly nothing.
+    // One more custom section, `x`, of 9 MB: 2.9 MB of it noise, the rest zeros,
+    // which compress to nearly nothing. The engine is 0.3 MB more.
     let mut section = vec![0; 9_000_000];
     section[..2].copy_from_slice(&[1, b'x']);
     let mut noise = 1_u64;
-    for byte in &mut section[2..2_500_000] {
+    for byte in &mut section[2..2_900_000] {
         noise = noise
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1);
@@ -1958,5 +1989,5 @@ fn the_boot_shell_says_how_much_a_first_visit_downloads() {
     fs::write(&wasm, bytes).unwrap();
     run(tmp.path(), tmp.path(), AppConfig::default()).expect("bundler ok");
     let loader = fs::read_to_string(tmp.path().join("loader.js")).unwrap();
-    assert!(loader.contains("about 3 MB the first time"));
+    assert!(loader.contains("about 4 MB the first time"));
 }

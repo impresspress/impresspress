@@ -15,6 +15,7 @@
 // it would have produced, taken from the stubs a test passes in. Everything
 // below it runs as shipped, against a stub `self` and a stub `fetch`.
 import fs from 'node:fs';
+import path from 'node:path';
 
 // The stubs stand in for the runtime's glue, so nothing here can see a glue
 // that lacks one of these exports — the failure a browser reports at module
@@ -55,20 +56,24 @@ function rendering(variable) {
   return SOURCES.get(variable);
 }
 
-/// The runtime binary the rendered worker keeps (`RUNTIME_URL` there): the
-/// bundler's hashed `.wasm` name, read out of what was rendered. Every
-/// rendering a test passes in is of the same fixture binary, so this is
-/// every rendering's.
-export const RUNTIME_URL = (() => {
-  const declared = rendering('SW_JS').match(/^const RUNTIME_URL = '([^']+)';$/m);
-  if (!declared) throw new Error('the rendered sw.js no longer declares RUNTIME_URL');
+/// The URL a rendered worker has for one of the binaries it keeps
+/// (`RUNTIME_URL`, `ENGINE_URL`): the bundler's hashed `.wasm` name.
+function binaryUrl(rendered, name) {
+  const declared = rendered.match(new RegExp(`^const ${name} = '([^']+)';$`, 'm'));
+  if (!declared) throw new Error(`the rendered sw.js no longer declares ${name}`);
   return declared[1];
-})();
-/// The Cache Storage cache the worker keeps it in.
+}
+/// Those of the default rendering: the runtime binary, and the database engine
+/// kept beside it.
+export const RUNTIME_URL = binaryUrl(rendering('SW_JS'), 'RUNTIME_URL');
+export const ENGINE_URL = binaryUrl(rendering('SW_JS'), 'ENGINE_URL');
+/// The Cache Storage cache the worker keeps them in.
 export const RUNTIME_CACHE = '__impresspress_runtime';
-/// The bytes the harness's host serves at RUNTIME_URL: the smallest
-/// WebAssembly module there is (the magic number and version 1).
-export const RUNTIME_BYTES = Uint8Array.of(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00);
+/// The bytes of a binary, as the bundler left it beside the rendered `sw.js`.
+const bytesOf = (variable, url) => new Uint8Array(fs.readFileSync(path.join(path.dirname(process.env[variable]), url)));
+/// What the harness's host serves at the two URLs.
+export const RUNTIME_BYTES = bytesOf('SW_JS', RUNTIME_URL);
+export const ENGINE_BYTES = bytesOf('SW_JS', ENGINE_URL);
 
 export const ORIGIN = 'https://app.example';
 /// The address of the page the harness's one client is on: a path only the
@@ -106,20 +111,27 @@ function sandboxOf(rendered) {
 /// is another answer, a runtime from another build. `runtime.host(url)` is the static host's
 /// answer to a request the worker makes; by default it has the boot shell at
 /// the rendering's shell path (`/` but where `shell_path` says otherwise,
-/// and then LANDING_HTML at `/`) and nothing else — a plain file server,
-/// with no fallback for the paths only the runtime serves, and the runtime
-/// binary at RUNTIME_URL. `variable` names another
+/// and then LANDING_HTML at `/`), the binaries at RUNTIME_URL and ENGINE_URL,
+/// and nothing else — a plain file server, with no fallback for the paths only
+/// the runtime serves. `variable` names another
 /// rendering by the environment variable it was passed in.
 ///
-/// The worker starts as an INSTALLED one: its runtime binary is already kept
-/// in Cache Storage, as `install` left it — unless `runtime.kept` is
-/// `false`, a worker whose kept binary has gone. `runtime.erasePending` is a
+/// The worker starts as an INSTALLED one: its two binaries are already
+/// kept in Cache Storage, as `install` left them — unless `runtime.kept` is
+/// `false`, a worker whose kept binaries have gone. `runtime.erasePending` is a
 /// promise: an erase another tab holds ERASE_LOCK for until it settles.
 /// `runtime.superseded` gives the registration a newer version waiting. `runtime.quotaFull` makes
-/// every put into the runtime cache fail as a full quota does.
+/// every put into the runtime cache fail as a full quota does,
+/// `runtime.putFails` as a broken cache.
 export async function loadWorker(runtime = {}, { variable } = {}) {
   const source = rendering(variable ?? 'SW_JS');
   const shellUrl = shellUrlOf(source);
+  const binaries = new Map(
+    ['RUNTIME_URL', 'ENGINE_URL'].map((name) => {
+      const url = binaryUrl(source, name);
+      return [url, bytesOf(variable ?? 'SW_JS', url)];
+    })
+  );
   const listeners = {};
   const network = [];
   // The options each of those requests was made with, in the same order.
@@ -168,6 +180,7 @@ export async function loadWorker(runtime = {}, { variable } = {}) {
       const entries = store(name);
       return {
         put: async (key, response) => {
+          if (runtime.putFails && name === RUNTIME_CACHE) throw new DOMException('No.', 'UnknownError');
           if (runtime.quotaFull && name === RUNTIME_CACHE) {
             throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
           }
@@ -187,13 +200,16 @@ export async function loadWorker(runtime = {}, { variable } = {}) {
     }
   };
   if (runtime.kept !== false) {
-    store(RUNTIME_CACHE).set(keyOf(RUNTIME_URL), {
-      body: RUNTIME_BYTES,
-      status: 200,
-      headers: [['content-type', 'application/wasm']]
-    });
+    for (const [url, body] of binaries) {
+      store(RUNTIME_CACHE).set(keyOf(url), {
+        body,
+        status: 200,
+        headers: [['content-type', 'application/wasm']]
+      });
+    }
   }
 
+  delete globalThis.__impresspressDatabaseEngine;
   globalThis.__swRuntimeStubs = {
     init: async (options) => {
       inits.push(options);
@@ -283,8 +299,8 @@ export async function loadWorker(runtime = {}, { variable } = {}) {
     if (request === '/') {
       return new Response(LANDING_HTML, { status: 200, headers: { 'Content-Type': 'text/html' } });
     }
-    if (request === RUNTIME_URL) {
-      return new Response(RUNTIME_BYTES, { status: 200, headers: { 'Content-Type': 'application/wasm' } });
+    if (binaries.has(request)) {
+      return new Response(binaries.get(request), { status: 200, headers: { 'Content-Type': 'application/wasm' } });
     }
     return new Response('no such file', { status: 404 });
   };

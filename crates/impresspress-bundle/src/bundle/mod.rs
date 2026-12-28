@@ -384,7 +384,9 @@ pub fn run(pkg_dir: &Path, repo_dir: &Path, app: AppConfig) -> Result<()> {
     // can keep finding the file via the SW bypass list and serve outdated
     // bytes long after the user thought it was gone. Sweep them up so each
     // build leaves a clean directory.
-    remove_previously_hashed(pkg_dir)?;
+    let vendor_dir = pkg_dir.join(crate::assets::VENDOR_DIR);
+    remove_previously_hashed(pkg_dir, is_hashed_artifact)?;
+    remove_previously_hashed(&vendor_dir, is_hashed_engine)?;
 
     let mut hashes: BTreeMap<String, String> = BTreeMap::new();
     let mut renamed: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
@@ -445,12 +447,23 @@ pub fn run(pkg_dir: &Path, repo_dir: &Path, app: AppConfig) -> Result<()> {
         ("/app.js".to_string(), "/app_bg.wasm".to_string())
     };
 
+    // 2. The database engine, under a name with its hash, beside the plain one
+    //    (`assets::DATABASE_ENGINE` says who asks for which).
+    let engine = &crate::assets::DATABASE_ENGINE;
+    let engine_hash = hash::short_hash(engine.bytes);
+    let engine_name = format!("{ENGINE_PREFIX}{engine_hash}.wasm");
+    std::fs::create_dir_all(&vendor_dir)
+        .and_then(|()| std::fs::write(vendor_dir.join(&engine_name), engine.bytes))
+        .with_context(|| format!("writing {}", vendor_dir.join(&engine_name).display()))?;
+    let engine_url = format!("/{}{engine_name}", crate::assets::VENDOR_DIR);
+    hashes.insert(engine.path.to_string(), engine_hash);
+
     // 3. Build ID.
     let asset_hashes_ordered: Vec<&str> = hashes.values().map(|h| h.as_str()).collect();
     let build_id = build_id::build_id(repo_dir, &asset_hashes_ordered);
 
-    // 4. Manifest (only the discovered pair goes in).
-    let mut manifest_assets = BTreeMap::new();
+    // 4. Manifest (the discovered pair and the database engine go in).
+    let mut manifest_assets = BTreeMap::from([(engine.path.to_string(), engine_url.clone())]);
     if let Some((_, js, wasm)) = &pair {
         manifest_assets.insert(
             js.clone(),
@@ -486,20 +499,22 @@ pub fn run(pkg_dir: &Path, repo_dir: &Path, app: AppConfig) -> Result<()> {
     //    `sw.js`'s fetch condition and the rules it hands the runtime in
     //    `initialize()` are both rendered from the one `bypass` value above.
     let base_name = pair.as_ref().map(|(b, _, _)| b.as_str()).unwrap_or("app");
+    let download_mb = download_mb(pkg_dir, &[&wasm_bin_val, &engine_url])?;
     let vars = build_template_vars(
         build_id.clone(),
         wasm_js_val,
-        wasm_bin_val.clone(),
+        wasm_bin_val,
+        engine_url,
         &bypass,
         base_name,
         &app,
-        download_mb(pkg_dir, &wasm_bin_val)?,
+        download_mb,
     );
     render_if_exists(pkg_dir, "sw.js.tmpl", "sw.js", &vars)?;
     render_if_exists(pkg_dir, "loader.js.tmpl", "loader.js", &vars)?;
     render_if_exists(pkg_dir, "index.html.tmpl", "index.html", &vars)?;
 
-    // 6. The manifest, last: `assets` (the two logical names templates
+    // 6. The manifest, last: `assets` (the three logical names templates
     //    reference), `files` (the whole shell, for a runtime that needs
     //    to enumerate the static files of a bundle — see
     //    `AssetManifest::files`), `bypass` (the same rules value `sw.js`
@@ -541,18 +556,17 @@ pub fn run(pkg_dir: &Path, repo_dir: &Path, app: AppConfig) -> Result<()> {
     Ok(())
 }
 
-/// Sweep up `{base}-{8-hex}.js` and `{base}_bg-{8-hex}.wasm` files in
-/// `pkg_dir` left behind by previous bundle runs. Cheap (a single `read_dir`
-/// scan) and safe — the regex matches only the exact short-hash format we
-/// emit, so user files like `app-1.js` or `app_bg-final.wasm` are untouched.
-fn remove_previously_hashed(pkg_dir: &Path) -> Result<()> {
-    let Ok(entries) = std::fs::read_dir(pkg_dir) else {
+/// Sweep up the files in `dir` that previous bundle runs left behind under
+/// hashed names, `is_ours`. Cheap (a single `read_dir` scan) and safe — it
+/// matches only the exact short-hash format we emit, so user files like `app-1.js` or `app_bg-final.wasm` are untouched.
+fn remove_previously_hashed(dir: &Path, is_ours: fn(&str) -> bool) -> Result<()> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Ok(());
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if is_hashed_artifact(&name) {
+        if is_ours(&name) {
             // Best-effort, but not silent. A stale hashed artifact that
             // survives is served alongside the new one and never expires
             // (these filenames are immutable-cached), so an operator wants to
@@ -579,6 +593,17 @@ fn is_hashed_artifact(name: &str) -> bool {
     false
 }
 
+/// What the database engine's hashed name begins with.
+const ENGINE_PREFIX: &str = "sql-wasm-";
+
+/// Match `sql-wasm-XXXXXXXX.wasm` where X is hex.
+fn is_hashed_engine(name: &str) -> bool {
+    name.starts_with(ENGINE_PREFIX)
+        && name
+            .strip_suffix(".wasm")
+            .is_some_and(|stem| ends_with_short_hash(stem, "-"))
+}
+
 fn ends_with_short_hash(stem: &str, sep: &str) -> bool {
     let Some(idx) = stem.rfind(sep) else {
         return false;
@@ -587,15 +612,18 @@ fn ends_with_short_hash(stem: &str, sep: &str) -> bool {
     suffix.len() == 8 && suffix.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// What a first visit downloads for the runtime `wasm_bin`, in megabytes as the
-/// boot page says it: compressed, as static hosts send it, rounded up.
-fn download_mb(pkg_dir: &Path, wasm_bin: &str) -> Result<u64> {
-    let path = pkg_dir.join(wasm_bin.trim_start_matches('/'));
-    if !path.is_file() {
-        return Ok(1);
-    }
+/// What a first visit downloads of `binaries`, in megabytes as the boot page
+/// says it: compressed, as static hosts send them, rounded up.
+fn download_mb(pkg_dir: &Path, binaries: &[&str]) -> Result<u64> {
     let mut packed = GzEncoder::new(Vec::new(), Compression::default());
-    packed.write_all(&std::fs::read(&path).with_context(|| format!("read {}", path.display()))?)?;
+    for binary in binaries {
+        let path = pkg_dir.join(binary.trim_start_matches('/'));
+        // A package without a runtime of its own names one it does not have.
+        if path.is_file() {
+            let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+            packed.write_all(&bytes)?;
+        }
+    }
     Ok((packed.finish()?.len() as u64).div_ceil(1_000_000))
 }
 
@@ -605,6 +633,7 @@ fn build_template_vars(
     build_id: String,
     wasm_js: String,
     wasm_bin: String,
+    engine_bin: String,
     bypass: &BypassRules,
     base_name: &str,
     app: &AppConfig,
@@ -626,6 +655,7 @@ fn build_template_vars(
     vars.insert("DOWNLOAD_MB".to_string(), download_mb.to_string());
     vars.insert("WASM_JS".to_string(), wasm_js);
     vars.insert("WASM_BIN".to_string(), wasm_bin);
+    vars.insert("ENGINE_BIN".to_string(), engine_bin);
     // The fetch handler's whole bypass condition, and the same rules as the
     // data `initialize()` hands the runtime — both from the one value.
     vars.insert("BYPASS_CONDITION".to_string(), bypass.render_condition());

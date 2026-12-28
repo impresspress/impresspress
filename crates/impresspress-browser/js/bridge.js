@@ -1,8 +1,10 @@
 // sql.js ESM wrapper is statically imported. Dynamic import() is forbidden in
 // Service Workers, so this must be a static import. The wrapper is vendored
 // inside impresspress-browser and written to `/vendor/sql-wasm-esm.js` by the
-// framework's `export-assets` bin; `/vendor/sql-wasm.wasm` is the matching
-// binary loaded by sql.js at runtime via its `locateFile` callback.
+// framework's `export-assets` bin. The matching binary is the one sw.js hands
+// over (`__impresspressDatabaseEngine`: its bytes, which that worker keeps with
+// its own version); under a worker that hands over none, sql.js fetches
+// `/vendor/sql-wasm.wasm`.
 import initSqlJs from '/vendor/sql-wasm-esm.js';
 
 // Module-level state
@@ -85,6 +87,7 @@ export async function dbInit() {
     let SQL;
     try {
         SQL = await initSqlJs({
+            wasmBinary: globalThis.__impresspressDatabaseEngine,
             locateFile: () => SQL_WASM_PATH,
         });
     } catch (cause) {

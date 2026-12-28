@@ -14,9 +14,9 @@ pub struct AssetManifest {
     /// Every file the bundler left in the dist directory, relative to it,
     /// forward-slash-separated and sorted.
     ///
-    /// `assets` names only the two files a template has to *reference* by a
-    /// logical name (the wasm-pack pair). This is the whole shell — the
-    /// rendered `index.html`/`loader.js`/`sw.js`, the wasm-bindgen
+    /// `assets` names only the three files a template has to *reference* by a
+    /// logical name (the wasm-pack pair and the database engine). This is the
+    /// whole shell — the rendered `index.html`/`loader.js`/`sw.js`, the wasm-bindgen
     /// `snippets/` tree, `vendor/`, everything — and it exists because a
     /// running runtime has no other way to enumerate the static files of a
     /// bundle. The development sandbox's export (`impresspress-core`'s
