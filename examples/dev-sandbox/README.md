@@ -41,7 +41,7 @@ A seed is what a fresh origin boots with (generation 0). Each lives under
   manifest does not carry.
 - `llms.txt` — not a file in the seed: it is **generated** from
   `seeds/llms-preamble.md` (shared by every seed: what the sandbox is, that
-  an agent is expected to build a site in it, how to get in, that a
+  what one can do in it, how to get in, that a
   JavaScript-capable browser is required) followed by the seed's `guide.md`
   verbatim, so the building instructions are written once. The manifest's
   `sandbox.llms` declares its hash; `build.sh` writes the file. The bundle

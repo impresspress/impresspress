@@ -38,8 +38,10 @@ sandbox is, how to get in, the two ways to call the tools, and the site
 guide. The static host serves it, so it is there for a client with no service
 worker and for one that runs no JavaScript — which is told there that it
 cannot build anything and must say so. The boot page (what every path
-answers with until the service worker is installed) says the same in two
-sentences and links both `/llms.txt` and `/b/dev/enter`. Once the sandbox is
+answers with until the service worker is installed) says at its end what the
+sandbox is and what one can do in it, in the same words for everybody, that
+this needs a browser with JavaScript, and links both `/llms.txt` and
+`/b/dev/enter`. Once the sandbox is
 running, `/llms.txt` is answered by the runtime: the same text until the site
 has an `llms.txt` of its own (`site/llms.txt`), and that file from then on.
 Opening `/llms.txt` in a tab shows the text in every state: before the
