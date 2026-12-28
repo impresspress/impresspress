@@ -264,6 +264,7 @@ test('Save says beside the button that it saved', async ({ page }) => {
   test.setTimeout(180_000);
   await bootServiceWorker(page);
   await enter(page);
+  await expect(page.locator('#dev-editor-text')).toBeDisabled();
   await page.locator('button[data-path="site/index.html"]').click();
   await expect(page.locator('#dev-editor-title')).toHaveText('site/index.html');
   const text = page.locator('#dev-editor-text');
@@ -274,6 +275,15 @@ test('Save says beside the button that it saved', async ({ page }) => {
   await expect(status).toBeInViewport();
   await text.pressSequentially('!');
   await expect(status).toHaveText('');
+
+  // What was typed since is not given up without a question.
+  await page.locator('button[data-path="site/about.html"]').click();
+  const question = page.getByText('What you typed in site/index.html is not saved.');
+  await expect(question).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(question).toBeHidden();
+  await expect(text).toHaveValue('<!DOCTYPE html><title>Mine</title>!');
+  await expect(page.locator('#dev-editor-title')).toHaveText('site/index.html');
 });
 
 test('a phone does not zoom into a field', async ({ page, hasTouch }) => {

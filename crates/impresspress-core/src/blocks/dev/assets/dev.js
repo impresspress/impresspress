@@ -1186,15 +1186,50 @@ var title = document.getElementById('dev-editor-title');
 var saveButton = document.getElementById('dev-save');
 var saveStatus = document.getElementById('dev-save-status');
 
-// Say beside Save what came of it. The next change to the text takes it back.
-function showSaved(words, isError) {
+// The file whose failed save is on show beside Save, or `null`. That stays
+// until the file is saved again or opened anew; anything else goes with the
+// next change to the text.
+var failedPath = null;
+
+function showSaved(words, path) {
+  if (failedPath !== null && failedPath !== path) return;
+  failedPath = null;
   saveStatus.textContent = words;
-  saveStatus.setAttribute('data-is-error', String(Boolean(isError)));
+  saveStatus.setAttribute('data-is-error', 'false');
+}
+
+function showFailed(words, path) {
+  failedPath = path;
+  saveStatus.textContent = words;
+  saveStatus.setAttribute('data-is-error', 'true');
+  log(words);
 }
 
 text.addEventListener('input', function () {
   showSaved('');
 });
+
+// Whether the box holds something the workspace was not given.
+function hasUnsavedText() {
+  return current !== null && text.value !== current.text;
+}
+
+window.addEventListener('beforeunload', function (event) {
+  if (hasUnsavedText()) {
+    event.preventDefault();
+  }
+});
+
+// Opening, saving and deleting go one after another, in the order they were
+// clicked: a file is not taken out of the box while its save is under way, and
+// a second save has the hash the first one brought.
+var lastTurn = Promise.resolve();
+
+function inTurn(work) {
+  var done = lastTurn.then(work);
+  lastTurn = done.catch(function () {});
+  return done;
+}
 
 // The textarea and Save move together, and that pairing is load-bearing. A
 // binary file leaves the box holding a PLACEHOLDER, not the file; saving it
@@ -1239,18 +1274,47 @@ async function loadFiles() {
 
 // `entry` is a file of the list, or the one that was just created: its path
 // and its hash.
-async function openFile(entry) {
-  var response = await api.post('/b/dev/api/files/read', { path: entry.path });
-  var file = response.ok ? await json(response) : await damagedFile(entry, response);
-  current = { path: file.path, sha256: file.sha256 };
-  title.textContent = file.path;
-  // A binary file has no text to edit. Say what it is and lock the box,
-  // rather than dropping base64 into an editor that would write it back as
-  // literal text on the next save.
-  text.value =
-    file.encoding === 'utf8' ? file.content : '(binary file, ' + file.size + ' bytes)';
-  setEditorEnabled(file.encoding === 'utf8');
-  showSaved('');
+function openFile(entry) {
+  return inTurn(function () {
+    return replaceOpenFile(entry);
+  });
+}
+
+async function replaceOpenFile(entry) {
+  if (
+    hasUnsavedText() &&
+    !(await window.impresspressConfirm({
+      question: 'What you typed in ' + current.path + ' is not saved. Open ' + entry.path + ' without it?',
+      label: 'Open without saving',
+      tone: 'danger'
+    }))
+  ) {
+    return;
+  }
+  // Nothing is typed into a box that is about to be filled.
+  setEditorEnabled(false);
+  try {
+    var response = await api.post('/b/dev/api/files/read', { path: entry.path });
+    var file = response.ok ? await json(response) : await damagedFile(entry, response);
+    title.textContent = file.path;
+    // A binary file has no text to edit. Say what it is and lock the box,
+    // rather than dropping base64 into an editor that would write it back as
+    // literal text on the next save.
+    text.value =
+      file.encoding === 'utf8' ? file.content : '(binary file, ' + file.size + ' bytes)';
+    current = {
+      path: file.path,
+      sha256: file.sha256,
+      editable: file.encoding === 'utf8',
+      // As the box has it, with its own line ends.
+      text: text.value,
+      // What was sent since the last save that was answered.
+      sent: []
+    };
+    showSaved('', file.path);
+  } finally {
+    setEditorEnabled(current !== null && current.editable);
+  }
   await loadFiles();
 }
 
@@ -1340,64 +1404,78 @@ function save() {
   // `setEditorEnabled`), and the button being disabled too is not something
   // this function may assume — a caller could reach it another way.
   if (!current || text.disabled) {
-    if (!current) {
-      showSaved('Nothing was saved: no file is open. Choose one from the list.', true);
-    }
     return Promise.resolve();
   }
-  // A second click would send the hash the first is about to replace.
-  return saving ? Promise.resolve() : writeOpenFile();
+  var file = current;
+  return inTurn(function () {
+    return current === file ? writeOpenFile(file) : undefined;
+  });
 }
 
-var saving = false;
-
-var writeOpenFile = withProgress(function () {
-  var file = current;
-  saving = true;
-  showSaved('Saving…');
-  return sendFile(file, text.value)
-    .catch(function (error) {
-      showSaved(file.path + ' was not saved: ' + error.message, true);
-      throw error;
-    })
-    .finally(function () {
-      saving = false;
-    });
+var writeOpenFile = withProgress(async function (file) {
+  showSaved('Saving…', file.path);
+  try {
+    return await sendFile(file, text.value);
+  } catch (error) {
+    showFailed(
+      'It is not known whether ' + file.path + ' was saved (' + error.message + '). Press Save again.',
+      file.path
+    );
+  }
 });
 
+async function sha256(content) {
+  var hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content));
+  return Array.from(new Uint8Array(hash), function (byte) {
+    return byte.toString(16).padStart(2, '0');
+  }).join('');
+}
+
 async function sendFile(file, content) {
-  var response = await api.post('/b/dev/api/files/write', {
-    path: file.path,
-    content: content,
-    expected_sha256: file.sha256
-  });
-  // A refusal is not a failure of the request — it is the answer to it.
-  // Read before `json()`, which would turn it into a thrown error and lose
-  // the body.
-  //
-  // EVERY refusal, not just the 409. The human clicked Save; whether the
-  // answer is a hash conflict (409), a path the workspace will not take
-  // (400) or a quota (413), it is a reply to what they just did, and a line
-  // in the log they have to go looking for reads as "nothing happened".
+  var send = function () {
+    return api.post('/b/dev/api/files/write', {
+      path: file.path,
+      content: content,
+      expected_sha256: file.sha256
+    });
+  };
+  file.sent.push(content);
+  var response = await send();
+  var body = response.ok ? null : await refusalBody(response);
+  // The other change can be our own: a save that was stored and not answered.
+  // It is sent again from there, because it may not have reached the site.
+  if (
+    isFileConflict(body) &&
+    (await Promise.all(file.sent.map(sha256))).includes(body.current_sha256)
+  ) {
+    file.sha256 = body.current_sha256;
+    response = await send();
+    body = response.ok ? null : await refusalBody(response);
+  }
+  // EVERY refusal is an answer to the click and is said beside the button.
+  // "Failed" and not "was not saved": the file can be stored and the site not
+  // have it, when what was stored could not go live.
   if (!response.ok) {
-    var body = await refusalBody(response);
     var why;
     if (signedOut && !signedOut.hidden) {
       why = 'you are signed out.';
     } else if (isFileConflict(body)) {
-      why = 'it was changed elsewhere. Copy your text and open the file again.';
+      why = body.current_sha256
+        ? 'it was changed elsewhere. Copy your text and open the file again.'
+        : 'it was deleted elsewhere. Copy your text and make the file again with New file.';
     } else {
       // Not a hash conflict — show the server's own explanation.
       why = refusalMessage(body, 'the answer was ' + response.status + '.');
     }
-    showSaved(file.path + ' was not saved: ' + why, true);
+    showFailed('Saving ' + file.path + ' failed: ' + why, file.path);
     return;
   }
   var written = await json(response);
   file.sha256 = written.sha256;
-  if (current === file) {
-    showSaved(text.value === content ? 'Saved.' : 'Saved, without what you typed since.');
-  }
+  file.text = content;
+  file.sent = [];
+  failedPath = null;
+  showSaved(hasUnsavedText() ? 'Saved, without what you typed since.' : 'Saved.');
   log(
     'saved ' +
       written.path +
@@ -1415,20 +1493,23 @@ async function sendFile(file, content) {
 // `ui/assets/chrome.js`): "Delete file", in danger red, Cancel focused.
 async function remove() {
   if (!current) return;
+  var file = current;
   var confirmed = await window.impresspressConfirm({
-    question: 'Delete ' + current.path + '?',
+    question: 'Delete ' + file.path + '?',
     label: 'Delete file',
     tone: 'danger'
   });
   if (!confirmed) return;
-  return deleteOpenFile();
+  return inTurn(function () {
+    return deleteFile(file);
+  });
 }
 
-var deleteOpenFile = withProgress(async function () {
-  var path = current.path;
+var deleteFile = withProgress(async function (file) {
+  var path = file.path;
   var response = await api.post('/b/dev/api/files/delete', {
     path: path,
-    expected_sha256: current.sha256
+    expected_sha256: file.sha256
   });
   // Same rule as `save` and `create`: the human clicked Delete and confirmed
   // it. A stale hash (409 — someone else changed the file since it was
@@ -1446,13 +1527,16 @@ var deleteOpenFile = withProgress(async function () {
     return;
   }
   var deleted = await json(response);
-  current = null;
-  // The markup's own words for an editor with nothing in it (`page.rs`):
-  // this element labels the textarea, so it says what the box holds.
-  title.textContent = 'No file open';
-  text.value = '';
-  setEditorEnabled(true);
-  showSaved('');
+  showSaved('', path);
+  // Another file can have been opened since the click.
+  if (current === file) {
+    current = null;
+    // The markup's own words for an editor with nothing in it (`page.rs`):
+    // this element labels the textarea, so it says what the box holds.
+    title.textContent = 'No file open';
+    text.value = '';
+    setEditorEnabled(false);
+  }
   log('deleted ' + path);
   if (deleted.generation) {
     renderProgress(deleted.generation.id, deleted.progress);

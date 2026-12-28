@@ -59,6 +59,11 @@
 	overflow-wrap: anywhere;
 }
 
+/* With large text on a phone a button's words need a second line. */
+.dev-workspace .btn {
+	white-space: normal;
+}
+
 /* Text the page writes later (`dev.js`) ships empty; an empty paragraph
    would still hold its margin open. */
 .dev-workspace p:empty {
@@ -374,7 +379,7 @@
 
 /* Beside Save in a word. What went wrong takes a line of its own. */
 .dev-save-status {
-	flex: 1;
+	flex: auto;
 	align-self: center;
 	font-size: var(--text-sm);
 	color: var(--accent-success-text);

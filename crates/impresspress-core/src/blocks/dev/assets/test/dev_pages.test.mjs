@@ -156,7 +156,7 @@ test('a save after the session has ended says how to go on, and loses nothing', 
   assert.equal(notice.hidden, false);
   assert.equal(
     elements.get('dev-save-status').textContent,
-    'site/index.html was not saved: you are signed out.'
+    'Saving site/index.html failed: you are signed out.'
   );
   assert.deepEqual(alerts, []);
   assert.equal(elements.get('dev-editor-text').value, 'what was typed');
