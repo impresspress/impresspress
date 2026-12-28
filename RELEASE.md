@@ -117,8 +117,9 @@ before the page is asked.
 ### Browser: the first visit says what it does
 
 **What changes.** While an app that runs in the browser downloads for the first
-time, its page shows a moving sign and, after some seconds, how much there is to
-download. A slow download no longer brings up the choice to restart or reset
+time, its page shows how far the download is and, after some seconds, how much
+there is to download. A new version that cannot be downloaded leaves the one in
+place to start. A slow download no longer brings up the choice to restart or reset
 before 90 seconds have passed. Where the app cannot start in a browser, the
 reason is the page's main message, with a button that copies the address.
 

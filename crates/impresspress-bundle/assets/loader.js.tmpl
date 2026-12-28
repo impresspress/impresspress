@@ -69,6 +69,9 @@ const CONTROL_WAIT_MS = 10_000;
 const INSTALL_WAIT_MS = 90_000;
 // How long a first download may take before the page says how much it is.
 const SLOW_DOWNLOAD_MS = 5_000;
+// How often the page asks a version that is installing how far its download is:
+// a question and an answer, so four messages a second.
+const DOWNLOAD_ASK_MS = 500;
 // How long it waits for an erase that another tab has begun (`withEraseLock`).
 const ERASE_WAIT_MS = 15_000;
 // The worker's script, and how a recovery replaces a dead worker.
@@ -653,6 +656,7 @@ async function whenActivated(registration, status, go, fail, leave = () => {}) {
     };
     if (newest(registration)?.state !== 'activated') ask(0);
     const slow = setTimeout(sayDownload, SLOW_DOWNLOAD_MS);
+    showDownload(registration);
     let worker;
     try {
         worker = await activated(registration);
@@ -672,15 +676,46 @@ async function whenActivated(registration, status, go, fail, leave = () => {}) {
     }
 }
 
+// The bar, for as long as a version is installing that says how far it is. One
+// from before it could be asked never answers, and the moving sign stays.
+const downloadBar = document.getElementById('download');
+function showDownload(registration) {
+    const worker = registration.installing;
+    if (!worker || !downloadBar) return;
+    downloadBar.value = 0;
+    const timer = setInterval(() => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = ({ data: { done, total } }) => {
+            channel.port1.close();
+            if (!(total > 0) || worker.state !== 'installing') return;
+            downloadBar.hidden = false;
+            // The element itself goes no further than its `max`.
+            downloadBar.value = Math.max(downloadBar.value, Math.floor((100 * done) / total));
+        };
+        worker.postMessage({ type: 'impresspress-download' }, [channel.port2]);
+    }, DOWNLOAD_ASK_MS);
+    const done = () => {
+        clearInterval(timer);
+        downloadBar.hidden = true;
+    };
+    worker.addEventListener('statechange', done, { once: true });
+}
+
+class NotInstalled extends Error {
+    constructor() {
+        super('the service worker could not be installed');
+    }
+}
+
 async function activated(registration) {
     const sw = newest(registration);
-    if (!sw) throw new Error('the service worker could not be installed');
+    if (!sw) throw new NotInstalled();
     if (sw.state !== 'activated') {
         await new Promise((resolve, reject) => {
             const settle = () => {
                 if (sw.state === 'activated') resolve();
                 if (sw.state === 'redundant') {
-                    reject(new Error('the service worker could not be installed'));
+                    reject(new NotInstalled());
                 }
             };
             sw.addEventListener('statechange', settle);
@@ -1674,16 +1709,22 @@ async function boot() {
                 }
             }
         }
-        await whenActivated(
-            registration,
-            status,
-            async (worker) => {
-                if (recovery.registration) await recordRecovered(recovery.failure);
-                status.textContent = `Loading ${appTitle()}...`;
-                await enterApp(destination(), worker, status, 0);
-            },
-            (error) => startFailed(recovery.failure ?? null, error, status),
-        );
+        const enter = async (worker) => {
+            if (recovery.registration) await recordRecovered(recovery.failure);
+            status.textContent = `Loading ${appTitle()}...`;
+            await enterApp(destination(), worker, status, 0);
+        };
+        const fail = (error) => startFailed(recovery.failure ?? null, error, status);
+        await whenActivated(registration, status, enter, (error) => {
+            // A new version that could not be installed, over one that nothing
+            // says is dead: that one is still the app. The next visit asks for
+            // the new one again.
+            if (error instanceof NotInstalled && recovery.kind === 'none' && registration.active) {
+                console.warn('[__APP_NAME__] the new version was not installed; starting the one in place');
+                return enter(registration.active).catch(fail);
+            }
+            return fail(error);
+        });
     } catch (error) {
         startFailed(null, error, status);
     }

@@ -181,6 +181,46 @@ test('a version installed again — a recovery’s replacement — keeps the bin
   assert.deepEqual(sorted(worker.runtimesKept()), BINARIES);
 });
 
+test('a version that installs says how much of what it fetches is here', async (t) => {
+  captureConsole(t);
+  const far = async (worker) => {
+    const answers = [];
+    await worker.message({ type: 'impresspress-download' }, [{ postMessage: (said) => answers.push({ ...said }) }]);
+    assert.equal(answers.length, 1);
+    return answers[0];
+  };
+  // The runtime's host stops after three bytes until it is let go.
+  let goOn;
+  const held = new Promise((resolve) => (goOn = resolve));
+  const inPieces = async (url) => {
+    const bytes = url === RUNTIME_URL ? RUNTIME_BYTES : ENGINE_BYTES;
+    if (url !== RUNTIME_URL) return new Response(bytes);
+    return new Response(
+      new ReadableStream({
+        async start(out) {
+          out.enqueue(bytes.slice(0, 3));
+          await held;
+          out.enqueue(bytes.slice(3));
+          out.close();
+        }
+      })
+    );
+  };
+  const worker = await loadWorker({ kept: false, host: inPieces });
+  const total = RUNTIME_BYTES.length + ENGINE_BYTES.length;
+  const installed = worker.lifecycle('install');
+  for (let turn = 0; turn < 100; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(await far(worker), { done: 3 + ENGINE_BYTES.length, total });
+  goOn();
+  await installed;
+  assert.deepEqual(await far(worker), { done: total, total });
+
+  // What is kept already is not part of the download.
+  const again = await loadWorker({});
+  await again.lifecycle('install');
+  assert.deepEqual(await far(again), { done: 0, total: 0 });
+});
+
 test('activating drops the binaries other versions kept, and claims the pages', async (t) => {
   captureConsole(t);
   const worker = await loadWorker();

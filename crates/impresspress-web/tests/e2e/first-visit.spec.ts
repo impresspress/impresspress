@@ -1,8 +1,9 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { test, expect, type Page } from '@playwright/test';
 
 /**
@@ -14,18 +15,46 @@ const PKG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../pk
 const NOTICE = 'Getting an example website ready.';
 
 /** What the worker's install does: ends after `ms`, or fails. A test may change it. */
-type Install = { ms?: number; fails?: boolean; version?: number };
+type Install = {
+  ms?: number;
+  fails?: boolean;
+  version?: number;
+  /** The worker of `pkg/` itself, its files compressed; the runtime stops half-way until this resolves. */
+  rest?: Promise<void>;
+};
 const STALLS: Install = { ms: 600_000 };
 
 async function visit(install: Install, body: (origin: string) => Promise<void>) {
-  const server = createServer((request, response) => {
+  const server = createServer(async (request, response) => {
     const { pathname } = new URL(request.url!, 'http://x');
-    if (pathname === '/sw.js') {
+    const file = path.join(PKG, pathname);
+    if (install.rest && /\.(js|wasm)$/.test(pathname) && existsSync(file)) {
+      const packed = gzipSync(readFileSync(file));
+      const half = /_bg-\w+\.wasm$/.test(pathname) ? packed.length / 2 : 0;
+      response.setHeader('content-type', pathname.endsWith('.js') ? 'text/javascript' : 'application/wasm');
+      response.setHeader('content-encoding', 'gzip');
+      if (half) {
+        response.write(packed.subarray(0, half));
+        await install.rest;
+      }
+      response.end(packed.subarray(half));
+    } else if (pathname === '/sw.js') {
       response.setHeader('content-type', 'text/javascript');
       response.end(`// ${install.version ?? 1}
         addEventListener('install', (event) => {
           skipWaiting();
           event.waitUntil(new Promise((done, fail) => setTimeout(${install.fails ? 'fail' : 'done'}, ${install.ms ?? 0})));
+        });
+        addEventListener('activate', (event) => event.waitUntil(clients.claim()));
+        addEventListener('message', (event) => {
+          if (event.data.type === 'impresspress-claim') event.waitUntil(clients.claim());
+        });
+        // The host's page, until that page has asked for the app.
+        let asked = false;
+        addEventListener('fetch', (event) => {
+          if (event.request.destination === '' && event.request.mode !== 'navigate') asked = true;
+          else if (event.request.mode !== 'navigate') return;
+          if (asked) event.respondWith(new Response('The app.', { headers: { 'content-type': 'text/html' } }));
         });`);
     } else if (pathname === '/plain') {
       response.setHeader('content-type', 'text/html');
@@ -138,6 +167,65 @@ test('a new version that downloads is not called the first time', async ({ page 
     await page.goto(url);
     await expect(page.locator('#status')).toHaveText('Starting the app…');
     await expect(page.locator('#status')).toHaveText(/^Downloading the new version: about \d+ MB\.$/, { timeout: 8_000 });
+  });
+});
+
+test('the bar says how much of the download is here, stands still with it, and is there after a reload', async ({ page, context }) => {
+  let goOn = () => {};
+  const rest = new Promise<void>((resolve) => (goOn = resolve));
+  await visit({ rest }, async (url) => {
+    const second = await context.newPage();
+    const bar = (tab: Page) => tab.getByRole('progressbar', { name: 'Download' });
+    const value = (tab: Page) => bar(tab).evaluate((element: HTMLProgressElement) => element.value);
+    await hasWhatTheAppNeeds(page);
+    await page.goto(url);
+    await expect(bar(page)).toBeVisible();
+    await expect.poll(() => value(page)).toBeGreaterThan(10);
+    await page.waitForTimeout(1_500);
+    const stopped = await value(page);
+    expect(stopped).toBeLessThan(90);
+    await page.waitForTimeout(1_500);
+    expect(await value(page)).toBe(stopped);
+    expect(await animations(page)).toBe(0);
+    await page.reload();
+    await expect.poll(() => value(page)).toBe(stopped);
+    await hasWhatTheAppNeeds(second);
+    await second.goto(url);
+    await expect.poll(() => value(second)).toBe(stopped);
+    // The bar is no news for a screen reader each time; the sentence is.
+    await expect(bar(page)).toHaveAttribute('aria-live', 'off');
+    await expect(page.locator('#status')).toHaveText(/^Still downloading: about/, { timeout: 8_000 });
+    // With the download over the bar goes, on the page that waits for the app.
+    await page.evaluate(() => {
+      const element = document.getElementById('download')!;
+      new MutationObserver(() => sessionStorage.setItem('bar', String(element.hidden))).observe(element, {
+        attributeFilter: ['hidden'],
+      });
+    });
+    goOn();
+    await expect.poll(() => page.evaluate(() => sessionStorage.getItem('bar')).catch(() => null)).toBe('true');
+  });
+});
+
+test('a new version that another tab cannot install leaves the one in place to start', async ({ page, context }) => {
+  await hasWhatTheAppNeeds(page);
+  const install: Install = {};
+  await visit(install, async (url) => {
+    const other = await context.newPage();
+    await other.goto(`${url}plain`);
+    await other.evaluate(async () => {
+      await navigator.serviceWorker.register('/sw.js', { type: 'module', updateViaCache: 'none' });
+      await navigator.serviceWorker.ready;
+    });
+    Object.assign(install, { version: 2, ms: 3_000, fails: true });
+    await other.evaluate(async () => {
+      const registration = await navigator.serviceWorker.getRegistration();
+      void registration!.update().catch(() => {});
+      while (!registration!.installing) await new Promise((next) => setTimeout(next, 20));
+    });
+    await page.goto(url);
+    await expect(page.locator('#status')).toHaveText('Starting the app…');
+    await expect(page.getByText('The app.')).toBeVisible({ timeout: 10_000 });
   });
 });
 
