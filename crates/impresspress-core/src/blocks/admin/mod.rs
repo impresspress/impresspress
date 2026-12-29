@@ -1621,6 +1621,83 @@ mod grant_tests {
 
     use super::AdminBlock;
 
+    /// What the block declares about the platform's tables, written out: the
+    /// tables, the blocks it calls, and every grant with its access and type,
+    /// in the order the permissions pages list them. Table names stand
+    /// without their `impresspress__admin__` prefix.
+    #[test]
+    fn the_admin_block_declares_what_it_declared() {
+        use wafer_block::GrantWrite::{self, Append, Full, None as Read};
+
+        const PREFIX: &str = "impresspress__admin__";
+        let info = AdminBlock::new().info();
+
+        assert_eq!(info.name, "impresspress/admin");
+        assert_eq!(
+            info.requires,
+            ["wafer-run/database", "wafer-run/config", "wafer-run/crypto"]
+        );
+
+        let collections: Vec<&str> = info
+            .collections
+            .iter()
+            .map(|c| c.name.strip_prefix(PREFIX).expect("a table of the block"))
+            .collect();
+        assert_eq!(
+            collections,
+            [
+                "roles",
+                "permissions",
+                "user_roles",
+                "variables",
+                "audit_logs",
+                "request_logs",
+                "storage_access_logs",
+                "block_settings",
+                "applied_migrations",
+                "wrap_grants",
+            ]
+        );
+        assert!(info
+            .collections
+            .iter()
+            .all(|c| c.fields.is_empty() && c.indexes.is_empty()));
+
+        let grants: Vec<(&str, &str, GrantWrite, Option<ResourceType>)> = info
+            .grants
+            .iter()
+            .map(|g| {
+                (
+                    g.grantee.as_str(),
+                    g.resource.strip_prefix(PREFIX).unwrap_or(&g.resource),
+                    g.write,
+                    g.resource_type.clone(),
+                )
+            })
+            .collect();
+        let db = Some(ResourceType::Db);
+        assert_eq!(
+            grants,
+            [
+                ("wafer-run/auth", "user_roles", Read, None),
+                ("wafer-run/auth", "user_roles", Append, db.clone()),
+                ("impresspress/auth-ui", "user_roles", Read, None),
+                ("impresspress/auth-ui", "user_roles", Append, db.clone()),
+                ("impresspress/router", "user_roles", Read, None),
+                ("*", "block_settings", Full, None),
+                ("*", "applied_migrations", Read, None),
+                ("*", "storage_access_logs", Full, None),
+                ("*", "request_logs", Full, None),
+                ("impresspress/userportal", "audit_logs", Append, db.clone()),
+                ("impresspress/products", "audit_logs", Append, db.clone()),
+                ("impresspress/legalpages", "audit_logs", Append, db.clone()),
+                ("impresspress/auth-ui", "audit_logs", Append, db),
+                ("*", "*", Read, Some(ResourceType::Network)),
+                ("*", "*", Full, Some(ResourceType::Crypto)),
+            ]
+        );
+    }
+
     #[test]
     fn admin_block_no_longer_declares_storage_grant_for_files() {
         // Wave 26 (c18): Storage WRAP became namespace-aware. The files
