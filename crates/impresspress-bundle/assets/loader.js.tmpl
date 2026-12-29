@@ -62,7 +62,8 @@ const RECOVERED_CACHE = '__impresspress_recovered';
 const RECOVERED_KEY = '/__impresspress_recovered';
 const RECOVERED_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 // How long the shell waits to be controlled by the registered worker after
-// asking it to (`takeControl`).
+// asking it to (`takeControl`), and for the host to answer for the worker's
+// script (`fromHost`).
 const CONTROL_WAIT_MS = 10_000;
 // How long a version may install, which is mostly its download, before the
 // person is asked: a few megabytes on a slow line.
@@ -601,11 +602,52 @@ function replacementWorkerUrl() {
 // Register the worker's script under `url`. The options are the same for
 // every registration this script makes.
 function registerWorker(url) {
-    return navigator.serviceWorker.register(url, {
-        type: 'module',
-        scope: '/',
-        updateViaCache: 'none',
-    });
+    return fromHost(
+        navigator.serviceWorker.register(url, {
+            type: 'module',
+            scope: '/',
+            updateViaCache: 'none',
+        }),
+    );
+}
+
+// The host has not answered for the worker's script. The words are for the
+// console; the page's are in `renderNotArrivingUI`.
+class HostSilent extends Error {
+    constructor() {
+        super(`the host has not answered for ${WORKER_URL} within ${CONTROL_WAIT_MS / 1000} seconds`);
+    }
+}
+
+// What `asked` answers: a `register()` or an `update()`, for which a browser
+// fetches the worker's script and the modules it imports. A browser sets no
+// limit to that, so this fails with `HostSilent` after CONTROL_WAIT_MS. The
+// call itself cannot be taken back: it goes on in the browser, and its answer
+// is dropped here.
+//
+// The app's binaries, which are most of a download, are not in this wait. They
+// come during the install, which begins as the call answers (`whenActivated`).
+// A browser does one thing after the other for a registration, though, so a
+// call made while another version installs answers only after that install:
+// while there is one, the limit begins anew.
+async function fromHost(asked) {
+    const answer = asked.then((value) => ({ value }));
+    for (;;) {
+        const answered = await answerTo(answer, CONTROL_WAIT_MS);
+        if (answered) return answered.value;
+        const registration = await navigator.serviceWorker.getRegistration();
+        if (!registration?.installing) throw new HostSilent();
+    }
+}
+
+// For a call that failed with `error` where nothing says that the active
+// version is dead: the registration, to start that version, if the host was
+// silent and there is one. Any other failure stays one.
+async function inPlace(error) {
+    const registration = error instanceof HostSilent ? await navigator.serviceWorker.getRegistration() : null;
+    if (!registration?.active) throw error;
+    console.warn('[__APP_NAME__] starting the version in place:', error);
+    return registration;
 }
 
 // The worker `registration` is bringing in — its newest version — once it
@@ -826,8 +868,10 @@ function runtimeOf(worker) {
 // INSTALLING is waited for: if its install fails, nothing is replacing the
 // dead worker after all, and the recovery must — a dead worker left to an
 // update that never lands would leave this page with no way out. A check
-// that cannot reach the host finds nothing. `status` says which of the two
-// waits this is; there is no timer here — a browser settles an install.
+// that cannot reach the host finds nothing. One that the host does not answer
+// (`fromHost`) fails this with `HostSilent`, unless the answer is `true` without
+// it: a replacement would wait for the same host. `status` says which of the two
+// waits this is; the second has no timer — a browser settles an install.
 //
 // "Already taken its place" is a question about VERSIONS, not about which
 // worker controls this page: a shell opened fresh, or one an update's
@@ -856,12 +900,14 @@ function runtimeOf(worker) {
 // registering a replacement over it is what gives the browser a new install
 // to activate.
 async function updateUnderway(registration, failure, status, { alreadyIn = true, notStarting = null } = {}) {
+    let silent = null;
     if (!registration.installing) {
         status.textContent = 'Checking for a new version…';
         try {
-            await registration.update();
+            await fromHost(registration.update());
         } catch (e) {
             console.warn('[__APP_NAME__] SW update check failed:', e);
+            if (e instanceof HostSilent) silent = e;
         }
     }
     for (;;) {
@@ -871,9 +917,11 @@ async function updateUnderway(registration, failure, status, { alreadyIn = true,
         if (await hasInstalled(incoming)) return true;
         if ((registration.installing || registration.waiting) === incoming) break;
     }
-    if (!alreadyIn) return false;
-    if (failure === null || failure.runtime === '' || !registration.active) return false;
-    return (await runtimeOf(registration.active)) !== failure.runtime;
+    if (alreadyIn && failure !== null && failure.runtime !== '' && registration.active) {
+        if ((await runtimeOf(registration.active)) !== failure.runtime) return true;
+    }
+    if (silent !== null) throw silent;
+    return false;
 }
 
 // Replace the worker in place (WORKER_URL says how and why): drop the
@@ -889,10 +937,21 @@ async function updateUnderway(registration, failure, status, { alreadyIn = true,
 // flush, and activation is when the old version is done with events for
 // good. A replacement that cannot be registered (WORKER_URL's CDN case)
 // replaces nothing, and its caller lets the lock go having erased nothing.
+// Where the host does not answer (`HostSilent`), no recovery ran, so the note
+// says again what it said before.
 async function replaceWorker() {
+    const noted = sessionStorage.getItem(RECOVERY_DONE_KEY);
     sessionStorage.setItem(RECOVERY_DONE_KEY, RECOVERY_RESTARTED);
     await dropCaches();
-    return registerWorker(replacementWorkerUrl());
+    try {
+        return await registerWorker(replacementWorkerUrl());
+    } catch (error) {
+        if (error instanceof HostSilent) {
+            if (noted === null) sessionStorage.removeItem(RECOVERY_DONE_KEY);
+            else sessionStorage.setItem(RECOVERY_DONE_KEY, noted);
+        }
+        throw error;
+    }
 }
 
 // A recovery started from a button, then the app from its boot URL — on this
@@ -930,7 +989,10 @@ async function replaceWorker() {
 // (`renderNotStartedUI`), and the lock is let go only if they start over.
 //
 // A step that fails lets the lock go and ends on the stopped screen
-// (`startFailed`), where the person can try again.
+// (`startFailed`), where the person can try again. Where the host does not
+// answer for the replacement, nothing is replaced: a restart goes on with the
+// version in place if nothing says that one is dead (`goOnWithoutRestart`), and
+// a reset, which has erased nothing, says so.
 async function recoverFromButton({ erase, failure, notStarting = null }, status) {
     // The erase's lock, while this button holds it (see below).
     let release = () => {};
@@ -945,7 +1007,7 @@ async function recoverFromButton({ erase, failure, notStarting = null }, status)
         if (erase) release = await holdEraseLock();
         const registration = await underRecoveryLock(async () => {
             if (!erase && failure !== null && (await recoveryOf(failure)) !== null) {
-                return joinWorker();
+                return joinWorker().catch(inPlace);
             }
             // An update already bringing a new worker in is that
             // replacement: registering another over it would discard it.
@@ -985,7 +1047,27 @@ async function recoverFromButton({ erase, failure, notStarting = null }, status)
         );
     } catch (error) {
         letGo();
+        if (error instanceof HostSilent && !erase && failure === null) {
+            await goOnWithoutRestart(error, status);
+            return;
+        }
         startFailed(failure, error, status);
+    }
+}
+
+// "Restart it", where the host has not answered for the replacement (`error`):
+// the app from its boot URL on the version in place, or the screen that says so
+// where there is none. That version is entered itself, not the registration's
+// newest: a version that has not started is what the button may have been
+// pressed about.
+async function goOnWithoutRestart(error, status) {
+    try {
+        const { active } = await inPlace(error);
+        status.textContent =
+            "The app's files are not arriving, so it was not restarted. Starting the version that is here…";
+        await enterApp(bootUrl(), active, status, 0);
+    } catch (e) {
+        startFailed(null, e, status);
     }
 }
 
@@ -1002,8 +1084,15 @@ async function recoverFromButton({ erase, failure, notStarting = null }, status)
 //
 // Or it is a reset that waited for the one in another tab: nothing was tried
 // then, so the page says only that.
+//
+// Or the host did not answer for the worker's script. Both buttons would ask it
+// again, so that has a screen of its own (`renderNotArrivingUI`).
 function startFailed(failure, error, status) {
     console.error('[__APP_NAME__] the app could not be started:', error);
+    if (error instanceof HostSilent) {
+        renderNotArrivingUI();
+        return;
+    }
     if (error instanceof ResetElsewhere) {
         renderStoppedUI(failure, null, status, error.message);
         return;
@@ -1152,6 +1241,27 @@ function renderStoppedUI(failure, spent, status, said) {
                 act: () => recoverFromButton({ erase: false, failure }, status),
             },
             resetButton(failure, status),
+        ],
+    });
+}
+
+// Shown when the host does not answer for the worker's script and there is no
+// version to start instead (`HostSilent`). Nothing was replaced or erased. The
+// button loads this page anew, which asks the host again.
+function renderNotArrivingUI() {
+    const name = appTitle();
+    renderChoices({
+        title: `${name}'s files are not arriving`,
+        said: `The server of this site has not sent them for ${CONTROL_WAIT_MS / 1000} seconds.`,
+        next: 'Check your internet connection, or wait a little, and try again. The data stored locally in this browser is kept.',
+        buttons: [
+            {
+                id: 'impresspress-reload',
+                label: 'Try again',
+                busy: 'Trying again…',
+                style: 'primary',
+                act: () => window.location.reload(),
+            },
         ],
     });
 }
@@ -1316,7 +1426,8 @@ function renderNotStartedUI(status, waitedMs, notStarting, resume, leave) {
 // - `recovered` the worker was replaced; the data stored here is kept.
 //               `registration` is bringing the replacement in.
 // - `unreplaced` the replacement could not be registered (`error`): the
-//               stopped screen is shown (`startFailed`).
+//               stopped screen is shown, or the one that says the host does
+//               not answer (`startFailed`).
 //
 // `joined` and `updating` go on because the worker that died is gone, or on its
 // way out. `wentOnFrom` keeps which death that was: if the same one answers all
@@ -1735,7 +1846,6 @@ async function boot() {
             const current = await navigator.serviceWorker.getRegistration();
             status.textContent = current?.active ? 'Starting the app…' : 'Downloading the app…';
             const comesIn = !current || current.installing;
-            registration = await joinWorker();
             // Force an update check on every page load, unless a version is coming
             // in already: the check would answer only after its install. `register()`
             // only checks when the script bytes differ from the cached copy, and
@@ -1743,11 +1853,21 @@ async function boot() {
             // update() explicitly means a deploy is picked up the next time
             // the user visits the page, not the next time the browser feels
             // like polling.
-            if (!comesIn) {
-                try { await registration.update(); } catch (e) {
+            //
+            // A host that does not answer keeps nobody from the version in
+            // place: the check goes on by itself in the browser.
+            const join = async () => {
+                const joined = await joinWorker();
+                if (comesIn) return joined;
+                try {
+                    await fromHost(joined.update());
+                } catch (e) {
+                    if (e instanceof HostSilent) throw e;
                     console.warn('[__APP_NAME__] SW update check failed:', e);
                 }
-            }
+                return joined;
+            };
+            registration = await join().catch(inPlace);
         }
         const enter = async (worker) => {
             if (recovery.registration) await recordRecovered(recovery.failure);

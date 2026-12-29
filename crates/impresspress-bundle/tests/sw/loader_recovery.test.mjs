@@ -35,6 +35,9 @@
 //   the worker does not take the page                    asks; keeps data
 //   the boot probe could not be made (it threw)          no recovery; asks again
 //   the worker could not be registered                   the stopped screen
+//   the host does not answer for the worker              the app on the version
+//                                               in place, unless that one is
+//                                               dead; else says so; keeps data
 //   a step fails after a button                          the stopped screen
 //   "Try again" on the stopped screen                    keeps data
 //   "Keep waiting" / "Restart it" on the waiting screen  keep data
@@ -1773,9 +1776,7 @@ test('a new version that does not activate is waited for, then asked about', asy
   assert.equal(shell.probes.length, 0, 'nothing was asked of a version that is not in place');
 
   shell.stuck('impresspress-wait').click();
-  while (shell.stuck('impresspress-stopped-cause').textContent.includes('after 10 seconds')) {
-    await new Promise((resolve) => setImmediate(resolve));
-  }
+  await shown(shell, 'impresspress-wait');
   assert.equal(
     shell.stuck('impresspress-stopped-cause').textContent,
     'The new version has not started yet, after 20 seconds.'
@@ -2325,3 +2326,179 @@ for (const button of ['restart', 'reset']) {
     );
   });
 }
+
+// ---------------------------------------------------------------------------
+// A host that does not answer for the worker's script
+// ---------------------------------------------------------------------------
+
+const SW = `${ORIGIN}/sw.js`;
+const DEAD = { ...DEATH, runtime: OLD_RUNTIME };
+
+/// Enough turns for everything that is not waiting for the host to have run.
+async function settle() {
+  for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+}
+
+/// The page says that the files do not arrive, offers one button, holds no
+/// lock and has changed nothing.
+function assertNotArriving(shell, { spent = null } = {}) {
+  assert.ok(shell.stuck('impresspress-stopped-title'), 'the page says something');
+  assert.equal(
+    shell.stuck('impresspress-stopped-title').textContent,
+    "Kiln & Co's files are not arriving"
+  );
+  assert.equal(shell.stuck('impresspress-reload').textContent, 'Try again');
+  for (const id of ['retry', 'reset', 'restart', 'wait', 'continue']) {
+    assert.equal(shell.stuck(`impresspress-${id}`), null, id);
+  }
+  assert.deepEqual(shell.heldNow(), [], 'every lock is let go');
+  assert.equal(shell.registered(), 0);
+  assert.deepEqual(shell.opfs(), ['app.sqlite']);
+  assert.equal(shell.local.getItem('theme'), 'dark');
+  assert.deepEqual(shell.recovered(), []);
+  assert.equal(shell.session.getItem(RECOVERY_DONE), spent, 'no recovery is noted that was not made');
+  assert.equal(shell.probes.length, 0);
+  assert.equal(shell.location.reloads, 0);
+}
+
+test('a first visit whose worker does not arrive says so, and "Try again" reloads', async () => {
+  for (const [how, value] of [
+    ['resolve', { active: null, installing: null, waiting: null }],
+    ['reject', new TypeError('Failed to fetch the script')]
+  ]) {
+    const shell = loadShell({ hostSilent: ['register'] });
+    await settle();
+    assertNotArriving(shell);
+
+    // The answer that comes after all starts nothing.
+    assert.equal(shell.answerLate(how, value), 1);
+    await settle();
+    assertNotArriving(shell);
+
+    await shell.stuck('impresspress-reload').click();
+    assert.equal(shell.location.reloads, 1);
+    assert.equal(shell.registerCalls.length, 1);
+  }
+});
+
+for (const call of ['update', 'register']) {
+  test(`a returning visit starts the version in place when the host does not answer (${call})`, async () => {
+    for (const how of ['resolve', 'reject']) {
+      const shell = loadShell({ registeredUrl: SW, hostSilent: [call] });
+      await settle();
+      assert.equal(shell.stuck('impresspress-stopped-title'), null);
+      assertEntered(shell);
+      assert.equal(shell.probes.length, 1);
+
+      assert.equal(shell.answerLate(how, how === 'resolve' ? shell.registration() : new Error('late')), 1);
+      await settle();
+      assert.equal(shell.probes.length, 1, 'a late answer starts nothing');
+      assert.equal(shell.location.reloads, 1);
+      assert.deepEqual(shell.heldNow(), []);
+    }
+  });
+}
+
+for (const call of ['update', 'replace']) {
+  test(`a dead worker is not replaced while the host does not answer, and the lock is let go (${call})`, async () => {
+    for (const how of ['resolve', 'reject']) {
+      const shell = loadShell({
+        registeredUrl: SW,
+        stop: left('request', NOW, DEAD),
+        now: NOW,
+        hostSilent: [call]
+      });
+      await settle();
+      assertNotArriving(shell);
+
+      assert.equal(shell.answerLate(how, how === 'resolve' ? shell.registration() : new Error('late')), 1);
+      await settle();
+      assertNotArriving(shell);
+      await shell.stuck('impresspress-reload').click();
+      assert.equal(shell.location.reloads, 1);
+    }
+  });
+
+  test(`"Try again" for a dead worker says that its files do not arrive (${call})`, async () => {
+    const shell = loadShell({
+      registeredUrl: SW,
+      stop: left('request', NOW, DEAD),
+      session: { [RECOVERY_DONE]: 'erase-failed' },
+      now: NOW,
+      hostSilent: [call]
+    });
+    await shell.booted;
+    shell.stuck('impresspress-retry').click();
+    await settle();
+    assertNotArriving(shell, { spent: 'erase-failed' });
+  });
+
+  test(`"Restart it" goes on with the version in place while the host does not answer (${call})`, async () => {
+    const shell = loadShell({ path: '/b/admin', registeredUrl: SW, now: NOW, timesOut: 2, hostSilent: [call] });
+    await settle();
+    assert.ok(shell.stuck('impresspress-restart'), 'the page asks');
+    shell.stuck('impresspress-restart').click();
+    await settle();
+    assert.ok(
+      shell.statusLines.includes(
+        "The app's files are not arriving, so it was not restarted. Starting the version that is here…"
+      ),
+      shell.statusLines
+    );
+    assertEntered(shell, `${ORIGIN}/`);
+    assert.deepEqual(shell.heldNow(), []);
+    shell.answerLate('reject', new Error('late'));
+    await settle();
+    assert.deepEqual(shell.location.replaced, [`${ORIGIN}/`]);
+  });
+
+  test(`a reset erases nothing and says why while the host does not answer (${call})`, async () => {
+    const shell = loadShell({ path: '/b/admin', registeredUrl: SW, now: NOW, timesOut: 2, hostSilent: [call] });
+    await settle();
+    assert.ok(shell.stuck('impresspress-reset'), 'the page asks');
+    shell.stuck('impresspress-reset').click();
+    await settle();
+    assert.equal(shell.stuck('impresspress-reload')?.textContent, 'Try again');
+    shell.answerLate('resolve', shell.registration());
+    await settle();
+    assert.deepEqual(shell.heldNow(), [], 'the erase lock is let go');
+    assert.deepEqual(shell.opfs(), ['app.sqlite']);
+    assert.equal(shell.local.getItem('theme'), 'dark');
+    assert.deepEqual(shell.location.replaced, []);
+  });
+}
+
+test('a newer version already in place is started when the host does not answer', async () => {
+  const shell = loadShell({
+    registeredUrl: SW,
+    stop: left('request', NOW, { ...DEATH, runtime: '/app_bg-cccccccc.wasm' }),
+    now: NOW,
+    hostSilent: ['update']
+  });
+  await settle();
+  assertEntered(shell);
+  assert.deepEqual(shell.registeredUrls, []);
+});
+
+// The browser does one thing after the other for a registration: while a version
+// installs, `register()` answers only after it.
+test('a restart waits for as long as another version is still being downloaded', async () => {
+  const shell = loadShell({
+    path: '/b/admin',
+    registeredUrl: SW,
+    installs: 'stalls-installing',
+    now: NOW,
+    hostSilent: ['replace']
+  });
+  await shown(shell, 'impresspress-restart');
+  shell.stuck('impresspress-restart').click();
+  await settle();
+  assert.equal(shell.registerCalls.length, 2);
+  assert.equal(shell.status.textContent, 'Waiting for the browser to finish this download…');
+  assert.equal(shell.probes.length, 0);
+
+  // That download is over, and nothing answers for the replacement.
+  shell.registration().installing = null;
+  await settle();
+  assertEntered(shell, `${ORIGIN}/`);
+});

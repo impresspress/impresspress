@@ -231,6 +231,10 @@ function element() {
 ///                 this page beginning — a link, the address bar, an agent's
 ///                 `goto`), before the probe is answered
 /// - `registerFails` — `navigator.serviceWorker.register` rejects with this
+/// - `hostSilent` — the calls the host never answers: `'register'`, `'replace'`
+///                 (a `register()` of a replacement only) and `'update'`. The
+///                 page's wait for each runs out in the next turn;
+///                 `answerLate` settles them afterwards
 /// - `update`    — what the registration's update check finds: `'installs'`,
 ///                 a newer version that installs and then activates (taking
 ///                 the page); `'fails'`, one the browser discards while
@@ -296,6 +300,7 @@ export function loadShell({
   locks = true,
   eraseFails = [],
   registeredUrl,
+  hostSilent = [],
   installs = true,
   eraseLockTaken = false,
   update,
@@ -310,6 +315,10 @@ export function loadShell({
   directory = 'resolves',
   writable = true
 } = {}) {
+  // The calls the host has not answered (`hostSilent`).
+  const unanswered = [];
+  const noAnswer = () =>
+    new Promise((resolve, reject) => unanswered.push({ resolve, reject }));
   // A newly registered version that never activates, either way.
   const stalls = installs === 'stalls' || installs === 'stalls-installing';
   // Registrations, erasures and clearings, in the order they happened.
@@ -549,6 +558,10 @@ export function loadShell({
         );
       }
       registeredHolding.push([...held]);
+      const replaces = url.includes('?recovery=');
+      if (hostSilent.includes('register') || (replaces && hostSilent.includes('replace'))) {
+        return noAnswer();
+      }
       if (registerFails) throw registerFails;
       registered += 1;
       registeredUrls.push(url);
@@ -571,7 +584,12 @@ export function loadShell({
           [...workerListeners].forEach((l) => l({}));
         }, 20);
       }
-      made = { active: worker, update: async () => {} };
+      made = {
+        active: worker,
+        update: async () => {
+          if (hostSilent.includes('update')) return noAnswer();
+        }
+      };
       return made;
     },
     // The registration the origin already has, if any: `registeredUrl` is
@@ -602,6 +620,7 @@ export function loadShell({
       registration.waiting ??= null;
       registration.update = async () => {
         updates += 1;
+        if (hostSilent.includes('update')) return noAnswer();
         if (update === 'installs' || update === 'fails') registration.installing = incoming();
       };
       return registration;
@@ -728,8 +747,9 @@ export function loadShell({
   // ask it belongs to is the one that makes the next probe: fired at once
   // for an ask that is to run out of time (`timesOut`), real otherwise — but
   // never holding the process open.
-  // The 10 s wait for control runs out at once for a worker that never
-  // claims.
+  // The 10 s waits run out in the next turn, after every answer the browser
+  // does give: for a worker that never claims or never activates, and for a
+  // host that does not answer (`hostSilent`).
   //
   // In a browser that hangs, the 3 s it has for an answer run out in the next
   // turn: after every answer it does give.
@@ -756,9 +776,12 @@ export function loadShell({
     if (ms === DELAYS.browserAnswer && [directory, noAddress].includes('hangs')) {
       return setTimeout(fn, 0);
     }
+    if (ms === DELAYS.control && (!claims || stalls || installs === 'late' || hostSilent.length > 0)) {
+      return setTimeout(fn, 0);
+    }
     let now;
     if (ms === 0) now = true;
-    else if (ms === DELAYS.control) now = !claims || stalls || installs === 'late';
+    else if (ms === DELAYS.control) now = false;
     else if (ms === DELAYS.eraseLock) return keep(fn, ms, eraseWaits);
     else if (ms === DELAYS.runtimeAnswer) now = !answersRuntime;
     else if (ms === DELAYS.browserAnswer) now = false;
@@ -908,6 +931,14 @@ export function loadShell({
     /// and what it was called with that is no address.
     registerCalls,
     notAddresses,
+    /// The host answering, after all, what it had left unanswered
+    /// (`hostSilent`): `settle` is `'resolve'` or `'reject'`. Answers how many
+    /// calls there were.
+    answerLate: (settle, value) => {
+      const calls = unanswered.splice(0);
+      calls.forEach((call) => call[settle](value));
+      return calls.length;
+    },
     /// How many update checks were asked of the existing registration.
     updates: () => updates,
     /// How many registrations this load had made each time it asked for the
