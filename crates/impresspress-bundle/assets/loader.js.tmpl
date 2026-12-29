@@ -63,10 +63,12 @@ const RECOVERED_KEY = '/__impresspress_recovered';
 const RECOVERED_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 // How long the shell waits to be controlled by the registered worker after
 // asking it to (`takeControl`), and for the host to answer for the worker's
-// script (`fromHost`).
+// script where there is a version to start meanwhile (`fromHost`).
 const CONTROL_WAIT_MS = 10_000;
 // How long a version may install, which is mostly its download, before the
-// person is asked: a few megabytes on a slow line.
+// person is asked: a few megabytes on a slow line. And how long the host has to
+// answer for the worker's script where there is no version to start meanwhile
+// (`fromHost`).
 const INSTALL_WAIT_MS = 90_000;
 // How long a first download may take before the page says how much it is.
 const SLOW_DOWNLOAD_MS = 5_000;
@@ -317,8 +319,9 @@ const ERASED_NOTHING = 'nothing';
 const ERASED_PARTLY = 'partly';
 
 // Erase the data this browser stores for the app (OPFS). Called holding
-// ERASE_LOCK. Answers what it came to: one of the three above. An entry that could not be removed (a file something
-// still holds open) does not stop the others being tried.
+// ERASE_LOCK. Answers what it came to: one of the three above. An entry that
+// could not be removed (a file something still holds open) does not stop the
+// others being tried.
 //
 // The database goes first, and ERASE_MARK stands from before that until
 // everything is gone. One that cannot be removed ends the erase, with nothing
@@ -582,7 +585,7 @@ async function joinWorker() {
     const current = await navigator.serviceWorker.getRegistration();
     if (current?.installing && isWorkerUrl(current.installing.scriptURL)) return current;
     // WORKER_URL says which script URL, and why it is not always the same.
-    return registerWorker((await registeredWorkerUrl()) ?? WORKER_URL);
+    return registerWorker((await registeredWorkerUrl()) ?? WORKER_URL, hostLimit(current?.active));
 }
 
 // Whether `url` is the worker's script on this origin, with any query.
@@ -606,43 +609,61 @@ function replacementWorkerUrl() {
 }
 
 // Register the worker's script under `url`. The options are the same for
-// every registration this script makes.
-function registerWorker(url) {
+// every registration this script makes. `limit` is `fromHost`'s.
+function registerWorker(url, limit) {
     return fromHost(
-        navigator.serviceWorker.register(url, {
-            type: 'module',
-            scope: '/',
-            updateViaCache: 'none',
-        }),
+        () =>
+            navigator.serviceWorker.register(url, {
+                type: 'module',
+                scope: '/',
+                updateViaCache: 'none',
+            }),
+        limit,
     );
 }
 
-// The host has not answered for the worker's script. The words are for the
-// console; the page's are in `renderNotArrivingUI`.
+// The host has not answered for the worker's script, or not with all of it,
+// within `limit`. The words are for the console; the page's are in
+// `renderNotArrivingUI`.
 class HostSilent extends Error {
-    constructor() {
-        super(`the host has not answered for ${WORKER_URL} within ${CONTROL_WAIT_MS / 1000} seconds`);
+    constructor(limit) {
+        super(`the host has not answered for all of ${WORKER_URL} within ${limit / 1000} seconds`);
+        this.limit = limit;
     }
 }
 
-// What `asked` answers: a `register()` or an `update()`, for which a browser
+// How long the host has: longer where there is no version to start meanwhile,
+// since a slow line then has nothing better to wait for.
+function hostLimit(canStartMeanwhile) {
+    return canStartMeanwhile ? CONTROL_WAIT_MS : INSTALL_WAIT_MS;
+}
+
+// What `ask` answers: a `register()` or an `update()`, for which a browser
 // fetches the worker's script and the modules it imports. A browser sets no
-// limit to that, so this fails with `HostSilent` after CONTROL_WAIT_MS. The
-// call itself cannot be taken back: it goes on in the browser, and its answer
-// is dropped here.
+// limit to that, so this fails with `HostSilent` after `limit`. The call itself
+// cannot be taken back: it goes on in the browser, and what it brings in later
+// still installs. Only its answer is dropped here.
 //
 // The app's binaries, which are most of a download, are not in this wait. They
 // come during the install, which begins as the call answers (`whenActivated`).
 // A browser does one thing after the other for a registration, though, so a
-// call made while another version installs answers only after that install:
-// while there is one, the limit begins anew.
-async function fromHost(asked) {
-    const answer = asked.then((value) => ({ value }));
-    for (;;) {
-        const answered = await answerTo(answer, CONTROL_WAIT_MS);
-        if (answered) return answered.value;
+// call made while another version installs answers only after that install. So
+// the limit begins anew while there is one, and once more where the newest
+// version is another than when the limit began: an install came or went in it,
+// and the host had only a part.
+async function fromHost(ask, limit) {
+    const newestNow = async () => {
         const registration = await navigator.serviceWorker.getRegistration();
-        if (!registration?.installing) throw new HostSilent();
+        return registration ? newest(registration) : null;
+    };
+    let before = await newestNow();
+    const answer = ask().then((value) => ({ value }));
+    for (;;) {
+        const answered = await answerTo(answer, limit);
+        if (answered) return answered.value;
+        const now = await newestNow();
+        if (now === before && now?.state !== 'installing') throw new HostSilent(limit);
+        before = now;
     }
 }
 
@@ -892,6 +913,10 @@ function runtimeOf(worker) {
 // one owner of each transition, whichever road — the worker's message, the
 // cause it left, its 503 to a boot probe, a button — led here.
 //
+// The host has the shorter limit where the version in place could be started
+// meanwhile (`hostLimit`): it is another one than died, or a button that erases
+// nothing was pressed with no death behind it.
+//
 // `alreadyIn: false` counts only a version that is still coming in. A button
 // that ERASES must not leave the transition to a version already in place:
 // that version may have loaded the data already — into memory, written back
@@ -906,11 +931,18 @@ function runtimeOf(worker) {
 // registering a replacement over it is what gives the browser a new install
 // to activate.
 async function updateUnderway(registration, failure, status, { alreadyIn = true, notStarting = null } = {}) {
+    const anotherIsIn = async () =>
+        alreadyIn &&
+        failure !== null &&
+        failure.runtime !== '' &&
+        registration.active &&
+        (await runtimeOf(registration.active)) !== failure.runtime;
     let silent = null;
     if (!registration.installing) {
         status.textContent = 'Checking for a new version…';
         try {
-            await fromHost(registration.update());
+            const canStart = failure === null ? alreadyIn && registration.active : await anotherIsIn();
+            await fromHost(() => registration.update(), hostLimit(canStart));
         } catch (e) {
             console.warn('[__APP_NAME__] SW update check failed:', e);
             if (e instanceof HostSilent) silent = e;
@@ -923,9 +955,7 @@ async function updateUnderway(registration, failure, status, { alreadyIn = true,
         if (await hasInstalled(incoming)) return true;
         if ((registration.installing || registration.waiting) === incoming) break;
     }
-    if (alreadyIn && failure !== null && failure.runtime !== '' && registration.active) {
-        if ((await runtimeOf(registration.active)) !== failure.runtime) return true;
-    }
+    if (await anotherIsIn()) return true;
     if (silent !== null) throw silent;
     return false;
 }
@@ -943,14 +973,22 @@ async function updateUnderway(registration, failure, status, { alreadyIn = true,
 // flush, and activation is when the old version is done with events for
 // good. A replacement that cannot be registered (WORKER_URL's CDN case)
 // replaces nothing, and its caller lets the lock go having erased nothing.
-// Where the host does not answer (`HostSilent`), no recovery ran, so the note
-// says again what it said before.
-async function replaceWorker() {
+// `limit` is how long the host has (`fromHost`). Where it does not answer in
+// that time, the replacement is not in, so the note says again what it said
+// before. The browser still has the call: a replacement that arrives later is
+// installed all the same.
+//
+// The caches go before the call and not after its answer. The answer comes as
+// the install begins, and the install takes a binary that is still kept as it
+// is, or is already keeping new ones: a drop after it would leave the new
+// version without a kept copy. So a call that is not answered leaves the version
+// in place to fetch its binaries again at its next start.
+async function replaceWorker(limit) {
     const noted = sessionStorage.getItem(RECOVERY_DONE_KEY);
     sessionStorage.setItem(RECOVERY_DONE_KEY, RECOVERY_RESTARTED);
     await dropCaches();
     try {
-        return await registerWorker(replacementWorkerUrl());
+        return await registerWorker(replacementWorkerUrl(), limit);
     } catch (error) {
         if (error instanceof HostSilent) {
             if (noted === null) sessionStorage.removeItem(RECOVERY_DONE_KEY);
@@ -996,9 +1034,9 @@ async function replaceWorker() {
 //
 // A step that fails lets the lock go and ends on the stopped screen
 // (`startFailed`), where the person can try again. Where the host does not
-// answer for the replacement, nothing is replaced: a restart goes on with the
-// version in place if nothing says that one is dead (`goOnWithoutRestart`), and
-// a reset, which has erased nothing, says so.
+// answer for the replacement, a restart goes on with the version in place if
+// nothing says that one is dead (`goOnWithoutRestart`), and a reset, which has
+// erased nothing, ends on the screen for that (`renderNotArrivingUI`).
 async function recoverFromButton({ erase, failure, notStarting = null }, status) {
     // The erase's lock, while this button holds it (see below).
     let release = () => {};
@@ -1024,7 +1062,7 @@ async function recoverFromButton({ erase, failure, notStarting = null }, status)
             ) {
                 return current;
             }
-            return replaceWorker();
+            return replaceWorker(hostLimit(!erase && failure === null && current?.active));
         });
         status.textContent = 'Waiting for the new version to start…';
         await whenActivated(
@@ -1070,7 +1108,7 @@ async function goOnWithoutRestart(error, status) {
     try {
         const { active } = await inPlace(error);
         status.textContent =
-            "The app's files are not arriving, so it was not restarted. Starting the version that is here…";
+            'The new files have not all arrived. Going on with the version that is here…';
         await enterApp(bootUrl(), active, status, 0);
     } catch (e) {
         startFailed(null, e, status);
@@ -1091,12 +1129,12 @@ async function goOnWithoutRestart(error, status) {
 // Or it is a reset that waited for the one in another tab: nothing was tried
 // then, so the page says only that.
 //
-// Or the host did not answer for the worker's script. Both buttons would ask it
-// again, so that has a screen of its own (`renderNotArrivingUI`).
+// Or the host did not answer for the worker's script in time. Both buttons would
+// ask it again, so that has a screen of its own (`renderNotArrivingUI`).
 function startFailed(failure, error, status) {
     console.error('[__APP_NAME__] the app could not be started:', error);
     if (error instanceof HostSilent) {
-        renderNotArrivingUI();
+        renderNotArrivingUI(failure, error);
         return;
     }
     if (error instanceof ResetElsewhere) {
@@ -1251,15 +1289,20 @@ function renderStoppedUI(failure, spent, status, said) {
     });
 }
 
-// Shown when the host does not answer for the worker's script and there is no
-// version to start instead (`HostSilent`). Nothing was replaced or erased. The
-// button loads this page anew, which asks the host again.
-function renderNotArrivingUI() {
+// Shown when the host has not answered for all of the worker's script in time
+// (`HostSilent`) and there is no version to start instead: on a line that is
+// too slow as well. `failure` is the death a replacement was for, or `null`.
+//
+// The step that waited erased nothing. The browser may still bring in what it
+// was asked for. The button loads this page anew, which waits again, for that
+// or for a new answer.
+function renderNotArrivingUI(failure, { limit }) {
     const name = appTitle();
+    const late = `have not all arrived after ${limit / 1000} seconds.`;
     renderChoices({
-        title: `${name}'s files are not arriving`,
-        said: `The server of this site has not sent them for ${CONTROL_WAIT_MS / 1000} seconds.`,
-        next: 'Check your internet connection, or wait a little, and try again. The data stored locally in this browser is kept.',
+        title: `${name}'s files have not all arrived`,
+        said: failure === null ? `They ${late}` : `${stoppedText(failure)} — the files to restart it ${late}`,
+        next: 'The connection may be slow, or this site may not be answering. "Try again" loads this page anew, and resets nothing.',
         buttons: [
             {
                 id: 'impresspress-reload',
@@ -1440,9 +1483,9 @@ function renderNotStartedUI(status, waitedMs, notStarting, resume, leave) {
 //               `registration` is bringing that version in.
 // - `recovered` the worker was replaced; the data stored here is kept.
 //               `registration` is bringing the replacement in.
-// - `unreplaced` the replacement could not be registered (`error`): the
-//               stopped screen is shown, or the one that says the host does
-//               not answer (`startFailed`).
+// - `unreplaced` the replacement could not be registered, or the host did not
+//               answer whether there is a new version (`error`): the screen
+//               for that is shown (`startFailed`).
 //
 // `joined` and `updating` go on because the worker that died is gone, or on its
 // way out. `wentOnFrom` keeps which death that was: if the same one answers all
@@ -1459,7 +1502,14 @@ async function recoverIfStopped(status) {
         const spent = sessionStorage.getItem(RECOVERY_DONE_KEY);
         if (spent) return { kind: 'stopped', failure, spent };
         const current = await navigator.serviceWorker.getRegistration();
-        if (current && (await updateUnderway(current, failure, status))) {
+        let underway = false;
+        try {
+            underway = current && (await updateUnderway(current, failure, status));
+        } catch (error) {
+            // A replacement is no help for this one, so it asks no more of the host.
+            if (failure.stage !== STAGE_CONTENT) return { kind: 'unreplaced', failure, error };
+        }
+        if (underway) {
             status.textContent =
                 stoppedText(failure) +
                 ' — a new version of the app is starting; the data stored locally in this browser is kept…';
@@ -1471,7 +1521,7 @@ async function recoverIfStopped(status) {
             stoppedText(failure) +
             ' — restarting it; the data stored locally in this browser is kept…';
         try {
-            const registration = await replaceWorker();
+            const registration = await replaceWorker(hostLimit(false));
             return { kind: 'recovered', registration, failure };
         } catch (error) {
             return { kind: 'unreplaced', failure, error };
@@ -1875,7 +1925,7 @@ async function boot() {
                 const joined = await joinWorker();
                 if (comesIn) return joined;
                 try {
-                    await fromHost(joined.update());
+                    await fromHost(() => joined.update(), hostLimit(joined.active));
                 } catch (e) {
                     if (e instanceof HostSilent) throw e;
                     console.warn('[__APP_NAME__] SW update check failed:', e);

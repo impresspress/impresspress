@@ -2352,13 +2352,20 @@ async function settle() {
   for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setTimeout(resolve, 1));
 }
 
-/// The page says that the files do not arrive, offers one button, holds no
-/// lock and has changed nothing.
-function assertNotArriving(shell, { spent = null } = {}) {
+/// The page says that the files have not all arrived, offers one button, holds
+/// no lock and has erased nothing.
+function assertNotArriving(shell, { spent = null, stopped = false } = {}) {
   assert.ok(shell.stuck('impresspress-stopped-title'), 'the page says something');
   assert.equal(
     shell.stuck('impresspress-stopped-title').textContent,
-    "Kiln & Co's files are not arriving"
+    "Kiln & Co's files have not all arrived"
+  );
+  // As long as a slow line may take: there is nothing to start meanwhile.
+  assert.equal(
+    shell.stuck('impresspress-stopped-cause').textContent,
+    stopped
+      ? `${STOPPED} — the files to restart it have not all arrived after 90 seconds.`
+      : 'They have not all arrived after 90 seconds.'
   );
   assert.equal(shell.stuck('impresspress-reload').textContent, 'Try again');
   for (const id of ['retry', 'reset', 'restart', 'wait', 'continue']) {
@@ -2373,6 +2380,22 @@ function assertNotArriving(shell, { spent = null } = {}) {
   assert.equal(shell.probes.length, 0);
   assert.equal(shell.location.reloads, 0);
 }
+
+const assertNoneSilent = (shell) => assert.doesNotMatch(shell.warnings.join(), /has not answered/);
+
+test('a first visit on a slow line starts by itself once the worker has arrived', async () => {
+  const shell = loadShell({ hostSilent: ['register'] });
+  shell.holdWaits();
+  await settle();
+  assert.equal(shell.stuck('impresspress-reload'), null);
+  shell.answerLate('resolve', { active: shell.controller(), installing: null, waiting: null });
+  await settle();
+  assertEntered(shell);
+  assert.deepEqual(shell.waitsOver(), [90_000]);
+  await settle();
+  assert.equal(shell.probes.length, 1);
+  assert.equal(shell.stuck('impresspress-reload'), null);
+});
 
 test('a first visit whose worker does not arrive says so, and "Try again" reloads', async () => {
   for (const [how, value] of [
@@ -2402,6 +2425,7 @@ for (const call of ['update', 'register']) {
       assert.equal(shell.stuck('impresspress-stopped-title'), null);
       assertEntered(shell);
       assert.equal(shell.probes.length, 1);
+      assert.match(shell.warnings.join(), /within 10 seconds/, 'there is a version to start meanwhile');
 
       assert.equal(shell.answerLate(how, how === 'resolve' ? shell.registration() : new Error('late')), 1);
       await settle();
@@ -2422,11 +2446,11 @@ for (const call of ['update', 'replace']) {
         hostSilent: [call]
       });
       await settle();
-      assertNotArriving(shell);
+      assertNotArriving(shell, { stopped: true });
 
       assert.equal(shell.answerLate(how, how === 'resolve' ? shell.registration() : new Error('late')), 1);
       await settle();
-      assertNotArriving(shell);
+      assertNotArriving(shell, { stopped: true });
       await shell.stuck('impresspress-reload').click();
       assert.equal(shell.location.reloads, 1);
     }
@@ -2443,7 +2467,7 @@ for (const call of ['update', 'replace']) {
     await shell.booted;
     shell.stuck('impresspress-retry').click();
     await settle();
-    assertNotArriving(shell, { spent: 'erase-failed' });
+    assertNotArriving(shell, { spent: 'erase-failed', stopped: true });
   });
 
   test(`"Restart it" goes on with the version in place while the host does not answer (${call})`, async () => {
@@ -2454,10 +2478,11 @@ for (const call of ['update', 'replace']) {
     await settle();
     assert.ok(
       shell.statusLines.includes(
-        "The app's files are not arriving, so it was not restarted. Starting the version that is here…"
+        "The new files have not all arrived. Going on with the version that is here…"
       ),
       shell.statusLines
     );
+    assert.match(shell.warnings.join(), /within 10 seconds/);
     assertEntered(shell, `${ORIGIN}/`);
     assert.deepEqual(shell.heldNow(), []);
     shell.answerLate('reject', new Error('late'));
@@ -2472,6 +2497,10 @@ for (const call of ['update', 'replace']) {
     shell.stuck('impresspress-reset').click();
     await settle();
     assert.equal(shell.stuck('impresspress-reload')?.textContent, 'Try again');
+    assert.equal(
+      shell.stuck('impresspress-stopped-cause').textContent,
+      'They have not all arrived after 90 seconds.'
+    );
     shell.answerLate('resolve', shell.registration());
     await settle();
     assert.deepEqual(shell.heldNow(), [], 'the erase lock is let go');
@@ -2491,6 +2520,50 @@ test('a newer version already in place is started when the host does not answer'
   await settle();
   assertEntered(shell);
   assert.deepEqual(shell.registeredUrls, []);
+  assert.match(shell.warnings.join(), /within 10 seconds/);
+});
+
+test('files that can no longer be read are said, whether or not the host answers', async () => {
+  const shell = loadShell({
+    registeredUrl: SW,
+    stop: left('content', NOW, DEAD),
+    now: NOW,
+    hostSilent: ['update']
+  });
+  await settle();
+  assert.equal(shell.stuck('impresspress-stopped-title')?.textContent, "Kiln & Co couldn't start");
+  assert.equal(shell.stuck('impresspress-stopped-cause').textContent, `${CAUSE}.`);
+  assertChoices(shell);
+  assertUntouched(shell);
+  assert.deepEqual(shell.heldNow(), []);
+});
+
+test('the host has its whole time again once another version’s install is over', async () => {
+  const shell = loadShell({
+    path: '/b/admin',
+    registeredUrl: SW,
+    installs: 'stalls-installing',
+    now: NOW,
+    hostSilent: ['replace']
+  });
+  await shown(shell, 'impresspress-restart');
+  shell.holdWaits();
+  shell.stuck('impresspress-restart').click();
+  await settle();
+
+  // The install ends late in the wait, which then runs out.
+  shell.registration().installing = null;
+  assert.deepEqual(shell.waitsOver(), [10_000]);
+  await settle();
+  assert.equal(shell.probes.length, 0, 'the host is still waited for');
+
+  // Its answer is the replacement, and the app starts on that.
+  shell.registration().active = Object.assign(shell.controller(), { state: 'activated' });
+  shell.answerLate('resolve', shell.registration());
+  await settle();
+  assert.ok(shell.statusLines.includes('Waiting for the new version to start…'), shell.statusLines);
+  assertNoneSilent(shell);
+  assertEntered(shell, `${ORIGIN}/`);
 });
 
 // The browser does one thing after the other for a registration: while a version

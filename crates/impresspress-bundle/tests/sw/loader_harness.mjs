@@ -68,6 +68,7 @@ function timerDelays(rendered) {
   };
   const delays = {
     control: value('CONTROL_WAIT_MS'),
+    install: value('INSTALL_WAIT_MS'),
     eraseLock: value('ERASE_WAIT_MS'),
     runtimeAnswer: value('RUNTIME_ANSWER_MS'),
     deadline: value('BOOT_PROBE_TIMEOUT_MS'),
@@ -233,7 +234,8 @@ function element() {
 /// - `registerFails` — `navigator.serviceWorker.register` rejects with this
 /// - `hostSilent` — the calls the host never answers: `'register'`, `'replace'`
 ///                 (a `register()` of a replacement only) and `'update'`. The
-///                 page's wait for each runs out in the next turn;
+///                 page's wait for each runs out in the next turn, or, after
+///                 `holdWaits`, when the test says so (`waitsOver`);
 ///                 `answerLate` settles them afterwards
 /// - `update`    — what the registration's update check finds: `'installs'`,
 ///                 a newer version that installs and then activates (taking
@@ -766,9 +768,11 @@ export function loadShell({
   const eraseWaits = [];
   // The sentence about a slow download, until it is called off.
   const slowDownloads = [];
+  // The waits for the host, once a test holds them (`holdWaits`).
+  let heldWaits = null;
   const keep = (fn, ms, kept) => {
     const handle = setTimeout(fn, ms).unref();
-    kept.push({ handle, fn });
+    kept.push({ handle, fn, ms });
     return handle;
   };
   const setTimeoutStub = (fn, ms) => {
@@ -776,12 +780,14 @@ export function loadShell({
     if (ms === DELAYS.browserAnswer && [directory, noAddress].includes('hangs')) {
       return setTimeout(fn, 0);
     }
+    if ((ms === DELAYS.control || ms === DELAYS.install) && heldWaits) return keep(fn, ms, heldWaits);
+    if (ms === DELAYS.install && hostSilent.length > 0) return setTimeout(fn, 0);
     if (ms === DELAYS.control && (!claims || stalls || installs === 'late' || hostSilent.length > 0)) {
       return setTimeout(fn, 0);
     }
     let now;
     if (ms === 0) now = true;
-    else if (ms === DELAYS.control) now = false;
+    else if (ms === DELAYS.control || ms === DELAYS.install) now = false;
     else if (ms === DELAYS.eraseLock) return keep(fn, ms, eraseWaits);
     else if (ms === DELAYS.runtimeAnswer) now = !answersRuntime;
     else if (ms === DELAYS.browserAnswer) now = false;
@@ -938,6 +944,16 @@ export function loadShell({
       const calls = unanswered.splice(0);
       calls.forEach((call) => call[settle](value));
       return calls.length;
+    },
+    /// From now on the 10 s and 90 s waits run out only with `waitsOver`, which
+    /// answers how long each was to be.
+    holdWaits: () => {
+      heldWaits = [];
+    },
+    waitsOver: () => {
+      const over = heldWaits.splice(0);
+      over.forEach(({ handle, fn }) => (clearTimeout(handle), fn()));
+      return over.map(({ ms }) => ms);
     },
     /// How many update checks were asked of the existing registration.
     updates: () => updates,
