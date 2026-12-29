@@ -1865,9 +1865,11 @@ const COMPILED_FEATURES: &[(&str, bool)] = &[
     ("sqlite", cfg!(feature = "sqlite")),
     ("storage-local", cfg!(feature = "storage-local")),
     ("storage-s3", cfg!(feature = "storage-s3")),
+    ("stored-content", cfg!(feature = "stored-content")),
     ("test-hooks", cfg!(feature = "test-hooks")),
     ("test-support", cfg!(feature = "test-support")),
     ("wasm", cfg!(feature = "wasm")),
+    ("zip-writer", cfg!(feature = "zip-writer")),
 ];
 
 // ---------------------------------------------------------------------------
@@ -2920,8 +2922,8 @@ fn manifest_features(crate_dir: &str) -> toml::Table {
 ///   harness's own fixtures, no block and no boot step;
 /// - everything else — off. That includes `embed-assets`, which a Worker can
 ///   pass through but serves from its assets binding instead, and `llm`,
-///   `block-dev`, `site-runtime` and the native embedding features, which no
-///   Worker has.
+///   `block-dev`, `site-runtime` (with the `stored-content` and `zip-writer`
+///   they imply) and the native embedding features, which no Worker has.
 ///
 /// A feature added to either manifest fails here until it is classified, and
 /// `just d1-cost` and the CI step name the result.

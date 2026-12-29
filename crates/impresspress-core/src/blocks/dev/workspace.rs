@@ -231,7 +231,7 @@ impl Workspace {
     /// Charge the workspace for one blob of `bytes`.
     ///
     /// Once per content, however many paths hold it. A write that found its
-    /// blob stored already ([`super::blobs::Stored::Deduplicated`]) is not
+    /// blob stored already ([`crate::stored_content::Stored::Deduplicated`]) is not
     /// charged for it. A seed import is, for every content its bundle
     /// declares: the workspace it saves replaces the one before, counters
     /// included.
@@ -281,7 +281,7 @@ impl Workspace {
     /// that names a storage type mismatch rather than the two files that
     /// caused it.
     ///
-    /// This is the same reasoning that puts the [`super::paths::META_SUFFIX`]
+    /// This is the same reasoning that puts the [`crate::pages_site::META_SUFFIX`]
     /// rule in `validate_path` rather than in the backend, applied to the one
     /// shape a single path cannot reveal. Refusing it on the way in is what
     /// makes it a 400 naming both paths instead.

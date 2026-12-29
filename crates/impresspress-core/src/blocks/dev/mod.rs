@@ -18,8 +18,8 @@
 //! * The **workspace half** (`block-dev`, which implies `site-runtime`): the
 //!   block's whole HTTP surface — `ROUTES`, `Route`, `WORKSPACE_ROUTES`,
 //!   `ENTER_PATH`, the `/b/dev` page and its assets, the JSON API handlers
-//!   and their contracts, the page-scoped tool manifest, and the export with
-//!   its zip writer. A build without `block-dev` compiles none of it: its
+//!   and their contracts, the page-scoped tool manifest, and the export. A
+//!   build without `block-dev` compiles none of it: its
 //!   [`DevBlock`] declares no endpoint and answers every request it is handed
 //!   with a 404, because it has no dispatch table to look one up in.
 //!
@@ -52,7 +52,6 @@ pub mod activation;
 pub mod artifacts;
 pub mod blobs;
 pub mod bypass;
-pub mod content;
 pub mod control;
 pub mod data_snapshot;
 pub mod gc;
@@ -98,8 +97,6 @@ pub mod site_frame;
 pub mod status;
 #[cfg(feature = "block-dev")]
 pub mod tools;
-#[cfg(feature = "block-dev")]
-pub mod zip;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

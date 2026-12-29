@@ -24,6 +24,7 @@ use impresspress_core::{
         dev::{
             activation, assets, blobs,
             control::{DynamicBlockSpec, DynamicRoute, RouteAccessKind},
+            offer::SITE,
             repo, scaffold, seed,
             test_support::{
                 dev_get, dev_post, dev_status, hello_info, seed_file, FakeControl, MapFetch,
@@ -47,8 +48,8 @@ use wafer_run::{context::Context as _, AuthLevel, HttpMethod};
 /// What refuses a file that cannot be part of a site of pages.
 fn not_kept(path: &str) -> String {
     format!(
-        "This sandbox keeps what can go online as a site of pages: pages, styles, pictures, \
-         fonts and PDF files. `{path}` is not one of those."
+        "A site of pages is made of pages, styles, pictures, fonts and PDF files. {path} is not \
+         one of those."
     )
 }
 
@@ -57,15 +58,12 @@ const OUTSIDE_THE_SITE: &str = "This sandbox keeps a site's own files, under `si
                                 blocks are not offered here.";
 
 /// What refuses the 101st file, however many are there and come at once.
-const AT_MOST_100_FILES: &str = "A site holds at most 100 files here.";
+const AT_MOST_100_FILES: &str = "A site holds at most 100 files.";
 
 /// What refuses a change, of one file or of several, after which the site
 /// would hold `bytes`.
 fn site_too_large(bytes: u64) -> String {
-    format!(
-        "With this change the site would hold {bytes} bytes. The limit here is 10 MB, which is \
-         what can go online."
-    )
+    format!("With this change the site would hold {bytes} bytes. The limit is 10 MB.")
 }
 
 // ---------------------------------------------------------------------------
@@ -1032,9 +1030,9 @@ async fn the_reference_of_a_pages_sandbox_is_about_pages() {
         assert!(guide.contains(&format!("`.{extension}`")), ".{extension}");
     }
     for limit in [
-        format!("{} files", pages_site::MAX_FILES),
-        format!("{} MB", pages_site::MAX_SITE_BYTES / (1024 * 1024)),
-        format!("{} KB", pages_site::MAX_FILE_BYTES / 1024),
+        format!("{} files", SITE.max_files),
+        format!("{} MB", SITE.max_site_bytes / (1024 * 1024)),
+        format!("{} KB", SITE.max_file_bytes / 1024),
     ] {
         assert!(guide.contains(&limit), "{limit}");
     }

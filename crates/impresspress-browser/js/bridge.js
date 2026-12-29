@@ -511,8 +511,8 @@ async function exportToOpfs() {
 // runtime: wasm-bindgen only ever needs to find `bridge.js` itself
 // (`#[wasm_bindgen(module = "/js/bridge.js")]` in `bridge.rs`), and these
 // functions live inside it.
-// Mirrored on the Rust side as `impresspress_core::blocks::dev::paths::
-// META_SUFFIX`, which refuses it in a dev-sandbox workspace path so a file
+// Mirrored on the Rust side as `impresspress_core::pages_site::META_SUFFIX`,
+// which refuses it in the path of a site's or a workspace's file so a file
 // named after a sidecar can never reach `splitKey` below. Both sides carry
 // the other's name: change one and change the other.
 const META_SUFFIX = '.__meta__';

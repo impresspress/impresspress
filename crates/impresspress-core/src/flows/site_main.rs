@@ -50,3 +50,15 @@ pub fn default_routes() -> serde_json::Value {
         { "path": "/**",            "block": "wafer-run/web", "config": { "web_root": super::SITE_WEB_ROOT, "web_spa": "true", "web_index": "index.html" } }
     ])
 }
+
+/// [`default_routes`] with `block` wherever the site answers: at `/`, which is
+/// then the site's own start page, and in the place of `wafer-run/web`.
+pub fn routes_with_site_at(block: &str) -> serde_json::Value {
+    let mut routes = default_routes();
+    for row in routes.as_array_mut().into_iter().flatten() {
+        if row["path"] == "/" || row["block"] == "wafer-run/web" {
+            row["block"] = block.into();
+        }
+    }
+    routes
+}

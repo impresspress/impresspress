@@ -8,17 +8,38 @@
 //! are stated once here, and every target compiles this module. A sandbox
 //! that offers pages only (`blocks::dev::Offer`) holds what is written into
 //! it to them, and the sentences here are the ones it refuses with.
+//!
+//! [`refusals`] holds a whole site to all of them. What a part of a path may
+//! be ([`check_segment`]) is the same for every file a sandbox keeps.
 
-use std::path::Path;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
-/// Most files a site of pages holds.
-pub const MAX_FILES: usize = 100;
+use wafer_block::http_codec::canonical_path;
 
-/// Most bytes the files of a site of pages hold together.
-pub const MAX_SITE_BYTES: u64 = 10 * 1024 * 1024;
+use crate::util::url_path_encode;
 
-/// Most bytes one file of a site of pages holds.
-pub const MAX_FILE_BYTES: usize = 512 * 1024;
+/// How much a site of pages holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Most files.
+    pub max_files: usize,
+    /// Most bytes the files hold together.
+    pub max_site_bytes: u64,
+    /// Most bytes one file holds.
+    pub max_file_bytes: usize,
+}
+
+impl Limits {
+    /// What holds where nothing else is said.
+    pub const STANDARD: Self = Self {
+        max_files: 100,
+        max_site_bytes: 10 * 1024 * 1024,
+        max_file_bytes: 512 * 1024,
+    };
+}
 
 /// What a site of pages is made of, by file extension, in lower case.
 ///
@@ -101,26 +122,196 @@ pub fn admits(site_path: &str) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "This sandbox keeps what can go online as a site of pages: pages, styles, pictures, \
-         fonts and PDF files. `{site_path}` is not one of those."
+        "A site of pages is made of pages, styles, pictures, fonts and PDF files. {site_path} is \
+         not one of those."
     ))
 }
 
 /// What refuses a change after which the site would have more files than
-/// [`MAX_FILES`]. It says the rule and no number of the site's: several files
-/// can come at once, and a site can have come with more.
-pub fn too_many_files() -> String {
-    format!("A site holds at most {MAX_FILES} files here.")
+/// [`Limits::max_files`]. It says the rule and no number of the site's:
+/// several files can come at once, and a site can have come with more.
+pub fn too_many_files(limits: &Limits) -> String {
+    format!("A site holds at most {} files.", limits.max_files)
 }
 
 /// What refuses a change, of one file or of several, after which the site
-/// would hold `would_be` bytes, more than [`MAX_SITE_BYTES`].
-pub fn too_large(would_be: u64) -> String {
+/// would hold `would_be` bytes, more than [`Limits::max_site_bytes`].
+pub fn too_large(limits: &Limits, would_be: u64) -> String {
     format!(
-        "With this change the site would hold {would_be} bytes. The limit here is {} MB, which is \
-         what can go online.",
-        MAX_SITE_BYTES / (1024 * 1024)
+        "With this change the site would hold {would_be} bytes. The limit is {} MB.",
+        limits.max_site_bytes / (1024 * 1024)
     )
+}
+
+/// What refuses the file at `path`, which has `size` bytes, more than
+/// [`Limits::max_file_bytes`].
+pub fn file_too_large(limits: &Limits, path: &str, size: u64) -> String {
+    format!(
+        "{path} has {size} bytes. A file can have at most {} KB.",
+        limits.max_file_bytes / 1024
+    )
+}
+
+/// Longest a single `/`-separated path segment may be, in bytes.
+pub const MAX_SEGMENT_BYTES: usize = 255;
+
+/// Longest a whole path may be, in bytes.
+pub const MAX_PATH_BYTES: usize = 1024;
+
+/// Suffix the browser storage backend reserves for a file's metadata sidecar.
+///
+/// **Mirrored in `crates/impresspress-browser/js/bridge.js` as `META_SUFFIX`**
+/// (used by `metaName` / `isMetaName`, and refused by `splitKey`). OPFS stores
+/// no content type of its own, so the browser backend writes one beside every
+/// blob under `<leaf>.__meta__` and hides those names from `list`. A storage
+/// key that ends in it would name somebody's sidecar, so `splitKey` throws —
+/// and that throw arrives *after* `workspace.json` has been saved, which is
+/// why the suffix is refused here instead (see [`check_segment`]).
+pub const META_SUFFIX: &str = ".__meta__";
+
+/// Why a path is no path of a file in a site. The `Display` text is what the
+/// refusal carries, so it has to name the offending part rather than merely
+/// restate the rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathError {
+    /// The path exceeded [`MAX_PATH_BYTES`].
+    TooLong,
+    /// A `/`-separated segment was empty, relative (`.` / `..`), too long, or
+    /// carried a backslash or a control character.
+    BadSegment(String),
+    /// A `/`-separated segment ended in [`META_SUFFIX`], which the browser
+    /// storage backend reserves for its own metadata sidecars.
+    MetadataSidecar(String),
+}
+
+impl std::fmt::Display for PathError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLong => write!(f, "path must be at most {MAX_PATH_BYTES} bytes"),
+            Self::BadSegment(segment) => write!(
+                f,
+                "path segment {segment:?} is not allowed: every segment must be non-empty, \
+                 at most {MAX_SEGMENT_BYTES} bytes, and free of `.`, `..`, `\\` and control \
+                 characters"
+            ),
+            Self::MetadataSidecar(segment) => write!(
+                f,
+                "path segment {segment:?} is not allowed: {META_SUFFIX:?} is reserved for the \
+                 storage backend's own metadata sidecars; rename the file"
+            ),
+        }
+    }
+}
+
+/// Whether `path` can name a file: its length, and [`check_segment`] for each
+/// of its parts. A path that starts or ends with a `/` has an empty part.
+pub fn check_path(path: &str) -> Result<(), PathError> {
+    if path.len() > MAX_PATH_BYTES {
+        return Err(PathError::TooLong);
+    }
+    path.split('/').try_for_each(check_segment)
+}
+
+/// Whether `segment` can be a part of a path, between two `/`.
+///
+/// The rules are deliberately narrow *and* deliberately not narrower: a space
+/// is a legitimate character inside a segment (`site/my page.html` is a real
+/// page a user may create), so only the shapes that break `/`-splitting or
+/// escape the site are refused — an empty, `.` or `..` segment, a
+/// backslash (which some filesystems and every Windows client treat as a
+/// separator), and control characters.
+///
+/// # The metadata sidecar
+///
+/// [`META_SUFFIX`] is refused on **every** segment, not merely the last one
+/// `bridge.js::splitKey` checks: a *directory* named `page.html.__meta__`
+/// lands in the same OPFS directory as the sidecar of a sibling file named
+/// `page.html`, so the two would fight over one name.
+pub fn check_segment(segment: &str) -> Result<(), PathError> {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.len() > MAX_SEGMENT_BYTES
+        || segment.contains('\\')
+        || segment.chars().any(char::is_control)
+    {
+        return Err(PathError::BadSegment(segment.to_string()));
+    }
+    if segment.ends_with(META_SUFFIX) {
+        return Err(PathError::MetadataSidecar(segment.to_string()));
+    }
+    Ok(())
+}
+
+/// Whether the file at `path`, which [`check_path`] takes, is served at an
+/// address. What serves the site says so itself. Of the paths that can name a
+/// file it leaves out those with a dotfile's name in them, `.well-known`
+/// excepted.
+fn has_an_address(path: &str) -> bool {
+    let segments: Vec<String> = path.split('/').map(url_path_encode).collect();
+    let address = canonical_path(&format!("/{}", segments.join("/")));
+    wafer_block_web::file_names(&address, "index.html").is_some()
+}
+
+/// Every rule for a whole site: a sentence for each reason why `files`, each a
+/// path without a leading `/` and a size in bytes, cannot go online as one.
+/// Empty when they can.
+///
+/// A path that is no path in a site gets that one sentence and is not looked
+/// at any further.
+pub fn refusals<'a>(
+    limits: &Limits,
+    files: impl IntoIterator<Item = (&'a str, u64)>,
+) -> Vec<String> {
+    let mut refused = Vec::new();
+    let mut count = 0;
+    let mut bytes = 0_u64;
+    let mut times: BTreeMap<&str, usize> = BTreeMap::new();
+    for (path, size) in files {
+        count += 1;
+        bytes = bytes.saturating_add(size);
+        if let Err(error) = check_path(path) {
+            refused.push(format!("{path:?}: {error}"));
+            continue;
+        }
+        *times.entry(path).or_default() += 1;
+        refused.extend(admits(path).err());
+        if path.starts_with("b/") {
+            refused.push(format!(
+                "{path} cannot be opened on a site: addresses that begin with /b/ belong to \
+                 ImpressPress."
+            ));
+        }
+        if !has_an_address(path) {
+            refused.push(format!(
+                "{path} cannot be opened on a site: a name in it begins with a dot."
+            ));
+        }
+        if usize::try_from(size).map_or(true, |size| size > limits.max_file_bytes) {
+            refused.push(file_too_large(limits, path, size));
+        }
+    }
+
+    for (path, times) in &times {
+        if *times > 1 {
+            refused.push(format!("{path} is there more than once."));
+        }
+    }
+    let folders: BTreeSet<&str> = times
+        .keys()
+        .flat_map(|path| path.match_indices('/').map(|(end, _)| &path[..end]))
+        .collect();
+    for path in folders.iter().filter(|path| times.contains_key(**path)) {
+        refused.push(format!("{path} is a file and a folder at once."));
+    }
+
+    if count > limits.max_files {
+        refused.push(too_many_files(limits));
+    }
+    if bytes > limits.max_site_bytes {
+        refused.push(too_large(limits, bytes));
+    }
+    refused
 }
 
 #[cfg(test)]
@@ -216,5 +407,147 @@ mod tests {
         ] {
             assert_eq!(policy(host), policy(""), "{host:?}");
         }
+    }
+
+    /// A site of `count` empty pages.
+    fn pages(count: usize) -> Vec<(String, u64)> {
+        (0..count).map(|n| (format!("{n}.html"), 0)).collect()
+    }
+
+    fn refused(limits: &Limits, files: &[(String, u64)]) -> Vec<String> {
+        refusals(limits, files.iter().map(|(path, size)| (&**path, *size)))
+    }
+
+    #[test]
+    fn the_limits_are_the_ones_passed_in() {
+        const MIB: u64 = 1024 * 1024;
+        let larger = Limits {
+            max_files: 101,
+            max_site_bytes: 20 * MIB,
+            max_file_bytes: 1024 * 1024,
+        };
+        // Twenty files of 512 KiB are 10 MiB.
+        let full: Vec<(String, u64)> = (0..20).map(|n| (format!("{n}.png"), MIB / 2)).collect();
+        let one_byte_more = [full.clone(), vec![("a.txt".to_string(), 1)]].concat();
+        let large = |size| vec![("a.pdf".to_string(), size)];
+
+        for at_the_limit in [pages(100), full, large(MIB / 2)] {
+            assert_eq!(
+                refused(&Limits::STANDARD, &at_the_limit),
+                Vec::<String>::new()
+            );
+        }
+        for (files, sentence) in [
+            (pages(101), "A site holds at most 100 files."),
+            (
+                one_byte_more,
+                "With this change the site would hold 10485761 bytes. The limit is 10 MB.",
+            ),
+            (
+                large(MIB / 2 + 1),
+                "a.pdf has 524289 bytes. A file can have at most 512 KB.",
+            ),
+        ] {
+            assert_eq!(refused(&Limits::STANDARD, &files), [sentence]);
+            assert_eq!(refused(&larger, &files), Vec::<String>::new());
+        }
+        assert_eq!(
+            refused(&larger, &pages(102)),
+            ["A site holds at most 101 files."]
+        );
+        assert_eq!(
+            refused(&larger, &large(MIB + 1)),
+            ["a.pdf has 1048577 bytes. A file can have at most 1024 KB."]
+        );
+    }
+
+    #[test]
+    fn every_reason_is_named_not_the_first_alone() {
+        let files = [("app.js", 1), ("large.png", 600_000), ("b/x.html", 1)];
+        assert_eq!(
+            refusals(&Limits::STANDARD, files),
+            [
+                "A site of pages is made of pages, styles, pictures, fonts and PDF files. app.js \
+                 is not one of those.",
+                "large.png has 600000 bytes. A file can have at most 512 KB.",
+                "b/x.html cannot be opened on a site: addresses that begin with /b/ belong to \
+                 ImpressPress.",
+            ]
+        );
+        // Only the first folder of a path is where ours are.
+        let others = [("b.html", 1), ("a/b/x.html", 1), ("bb/x.html", 1)];
+        assert_eq!(refusals(&Limits::STANDARD, others), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_file_with_a_name_that_begins_with_a_dot_is_refused() {
+        for path in [".hidden.html", ".git/x.txt", "a/.b/c.css"] {
+            assert_eq!(
+                refusals(&Limits::STANDARD, [(path, 1)]),
+                [format!(
+                    "{path} cannot be opened on a site: a name in it begins with a dot."
+                )]
+            );
+        }
+        // One folder has such a name and is served, and a dot elsewhere in a
+        // name, or an escape for one, is a character like any other.
+        for path in [
+            ".well-known/security.txt",
+            "a.b/c.d.css",
+            "%2Ehidden.html",
+            "100%.html",
+            "caf\u{e9} #1?.html",
+        ] {
+            assert_eq!(
+                refusals(&Limits::STANDARD, [(path, 1)]),
+                Vec::<String>::new(),
+                "{path}"
+            );
+        }
+        // The kinds of files there are hold for that folder too.
+        let kind = refusals(&Limits::STANDARD, [(".well-known/agent.json", 1)]);
+        assert_eq!(kind, [admits(".well-known/agent.json").unwrap_err()]);
+    }
+
+    #[test]
+    fn the_same_path_twice_and_a_file_that_is_also_a_folder_are_refused() {
+        let refused = |paths: &[&'static str]| {
+            refusals(&Limits::STANDARD, paths.iter().map(|path| (*path, 1)))
+        };
+        assert_eq!(
+            refused(&["a.html", "a.html", "a.html"]),
+            ["a.html is there more than once."]
+        );
+        for files in [
+            &["a.html", "a.html/b.css"][..],
+            &["a.html/b.css", "a.html/c/d.css", "a.html"],
+        ] {
+            assert_eq!(refused(files), ["a.html is a file and a folder at once."]);
+        }
+        assert_eq!(refused(&["a.html", "a.html.css"]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_path_out_of_the_site_is_refused() {
+        for path in [
+            "",
+            "../x.html",
+            "a/../x.html",
+            "/x.html",
+            "a//b.html",
+            "a\\b.html",
+            "a\u{0}.html",
+            "a\n.html",
+            "a.html.__meta__/b.html",
+            &format!("{}.html", "a".repeat(MAX_SEGMENT_BYTES)),
+            &format!("{}.html", "a/".repeat(MAX_PATH_BYTES / 2)),
+        ] {
+            let refused = refusals(&Limits::STANDARD, [(path, 1)]);
+            assert!(!refused.is_empty(), "{path:?}");
+            // What it says is one line, whatever is in the path.
+            assert!(!refused.concat().contains(char::is_control), "{path:?}");
+        }
+        let fine = [("a b/\u{e9}.html", 1), ("a..b.html", 1)];
+        assert_eq!(refusals(&Limits::STANDARD, fine), Vec::<String>::new());
     }
 }

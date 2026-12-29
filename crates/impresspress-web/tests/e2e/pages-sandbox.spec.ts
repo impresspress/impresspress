@@ -182,8 +182,8 @@ test('a page runs no script of its own, loads no picture from elsewhere and send
   });
   expect(script.isError).toBe(true);
   expect(String(script.result)).toContain(
-    'This sandbox keeps what can go online as a site of pages: pages, styles, pictures, fonts ' +
-      'and PDF files. `site/app.js` is not one of those.',
+    'A site of pages is made of pages, styles, pictures, fonts and PDF files. site/app.js is ' +
+      'not one of those.',
   );
 
   await page.goto('/test.html');

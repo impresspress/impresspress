@@ -21,7 +21,7 @@
 //!     one instance boots as generation 0 in another, shop and all.
 //!
 //! The archive is read back with the real `zip` crate (a dev-dependency),
-//! never with the writer's own parser: `blocks::dev::zip` writing something
+//! never with the writer's own parser: `impresspress_core::zip` writing something
 //! only it can read would satisfy a round trip through itself and nothing
 //! else.
 

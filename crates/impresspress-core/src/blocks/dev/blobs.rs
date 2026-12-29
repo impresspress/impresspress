@@ -7,29 +7,26 @@
 //! rollback needs no copy.
 //!
 //! The name is also how content is checked: [`get`] answers what the name
-//! says or an error ([`super::content`]), and [`put_hashed`] counts content as
-//! stored only when it reads back.
+//! says or an error ([`crate::stored_content`]), and [`put_hashed`] counts
+//! content as stored only when it reads back.
 //!
 //! Blobs are never deleted by a file delete — an older generation may still
 //! reference them (design §7.2). Reclaiming unreachable blobs is Plan 4's
 //! garbage collector, which is why [`delete`] exists but no handler calls it.
 
+#[cfg(any(test, feature = "test-support"))]
 use wafer_core::clients::storage;
-use wafer_run::{context::Context, ErrorCode, WaferError};
+#[cfg(any(test, feature = "test-support"))]
+use wafer_run::ErrorCode;
+use wafer_run::{context::Context, WaferError};
 
-use super::{content, paths::MAX_FILE_BYTES};
+use super::paths::MAX_FILE_BYTES;
+use crate::stored_content;
 
 /// Storage folder the blobs live in, relative to the block's own namespace —
 /// `wafer-run/storage` resolves it to `impresspress/dev/blobs` (see
 /// [`crate::blocks::storage`]).
 pub const FOLDER: &str = "blobs";
-
-/// Content type blobs are stored under. The *file's* content type is a
-/// property of the path that names the blob, not of the blob: the same bytes
-/// can be reachable as `site/a.txt` and `blocks/x/README`, so it is derived
-/// from the path ([`super::workspace::FileEntry::content_type`]) and never
-/// recorded here.
-const BLOB_CONTENT_TYPE: &str = "application/octet-stream";
 
 /// SHA-256 of `bytes`, lowercase hex — the key a blob is stored under.
 ///
@@ -38,23 +35,6 @@ const BLOB_CONTENT_TYPE: &str = "application/octet-stream";
 /// implementation is a second thing that can disagree with a stored key.
 pub use wafer_block::hash::sha256_hex;
 
-/// What a [`put_hashed`] did with the bytes it was given.
-///
-/// The caller needs to know: the workspace's blob-byte accounting
-/// ([`super::workspace::Workspace::blob_bytes`]) may only grow when the store
-/// actually grew, and a `Deduplicated` write costs the store nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stored {
-    /// The bytes were not in the store and were written.
-    New,
-    /// The bytes were already stored under this hash; nothing was written.
-    Deduplicated,
-    /// Something else was stored under this hash, and the bytes were written
-    /// over it. Not charged either: there was a blob of that name and there is
-    /// one now, and the next collection counts how long it is.
-    Repaired,
-}
-
 /// Store `bytes` and return their sha256 plus what storing them did:
 /// [`put_hashed`] for a caller that has not hashed them.
 ///
@@ -62,13 +42,17 @@ pub enum Stored {
 /// crate's unit tests and for the `test-support` integration tests, which
 /// look at what the runtime half stored through it.
 #[cfg(any(test, feature = "test-support"))]
-pub async fn put(ctx: &dyn Context, bytes: &[u8]) -> Result<(String, Stored), WaferError> {
+pub async fn put(
+    ctx: &dyn Context,
+    bytes: &[u8],
+) -> Result<(String, stored_content::Stored), WaferError> {
     let sha = sha256_hex(bytes);
     let stored = put_hashed(ctx, &sha, bytes).await?;
     Ok((sha, stored))
 }
 
-/// Store `bytes`, which hash to `sha`, unless they are stored already.
+/// Store `bytes`, which hash to `sha`, unless they are stored already
+/// ([`stored_content::put`]).
 ///
 /// The caller passes the hash because it needed it *before* this, to decide
 /// how much quota headroom the write needs; hashing half a megabyte twice to
@@ -76,31 +60,25 @@ pub async fn put(ctx: &dyn Context, bytes: &[u8]) -> Result<(String, Stored), Wa
 /// [`sha256_hex`] of `bytes`: anything else would file the content under a
 /// name that is not its own, and no read would ever answer it.
 ///
-/// Stored already means that these bytes read back ([`get`]), which is the
-/// common case: a page saved twice, or two paths holding the same asset. So
-/// saving a file again puts content right that no longer is what it should
-/// be. The blob is read for that and not only measured, because a size says
-/// nothing about other bytes of the same number, and the read is one of a
-/// single file, made only when there is a blob of that name.
-pub async fn put_hashed(ctx: &dyn Context, sha: &str, bytes: &[u8]) -> Result<Stored, WaferError> {
-    debug_assert_eq!(sha, sha256_hex(bytes), "blob key must be the content hash");
-    let stored = match get(ctx, sha).await {
-        Ok(_) => return Ok(Stored::Deduplicated),
-        Err(e) if e.code == ErrorCode::NotFound => Stored::New,
-        Err(e) if e.code == ErrorCode::DataLoss => Stored::Repaired,
-        Err(e) => return Err(e),
-    };
-    storage::put(ctx, FOLDER, sha, bytes, BLOB_CONTENT_TYPE).await?;
-    Ok(stored)
+/// What that did is what [`super::workspace::Workspace::blob_bytes`] goes by:
+/// it grows with a new blob alone. One that was repaired is not charged
+/// either: there was a blob of that name and there is one now, and the next
+/// collection counts how long it is.
+pub async fn put_hashed(
+    ctx: &dyn Context,
+    sha: &str,
+    bytes: &[u8],
+) -> Result<stored_content::Stored, WaferError> {
+    stored_content::put(ctx, FOLDER, sha, bytes, MAX_FILE_BYTES).await
 }
 
-/// The content named `sha`, checked against that name ([`content::read`]).
+/// The content named `sha`, checked against that name ([`stored_content::get`]).
 ///
 /// An `Err` that is about the content, and not about the read, is one
-/// [`content::lost`] has a sentence for: whoever knows the file's path names
+/// [`stored_content::lost`] has a sentence for: whoever knows the file's path names
 /// it with that.
 pub async fn get(ctx: &dyn Context, sha: &str) -> Result<Vec<u8>, WaferError> {
-    content::read(ctx, FOLDER, sha, sha, MAX_FILE_BYTES).await
+    stored_content::get(ctx, FOLDER, sha, MAX_FILE_BYTES).await
 }
 
 /// Whether a blob is stored under `sha`.
@@ -139,17 +117,15 @@ pub async fn exists(ctx: &dyn Context, sha: &str) -> Result<bool, WaferError> {
 /// For the garbage collector only. A file delete leaves the blob alone: it may
 /// still be named by a generation that can be rolled back to.
 pub async fn delete(ctx: &dyn Context, sha: &str) -> Result<(), WaferError> {
-    match storage::delete(ctx, FOLDER, sha).await {
-        // Already gone is the outcome the caller asked for.
-        Err(e) if e.code == ErrorCode::NotFound => Ok(()),
-        other => other,
-    }
+    stored_content::delete(ctx, FOLDER, sha).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{blocks::dev::test_support::FakeControl, test_support::TestContext};
+    use crate::{
+        blocks::dev::test_support::FakeControl, stored_content::Stored, test_support::TestContext,
+    };
 
     #[tokio::test]
     async fn a_blob_round_trips_under_the_hash_of_its_content() {
@@ -206,7 +182,7 @@ mod tests {
         for damaged in [&b""[..], b"help!", b"hello, world"] {
             let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
             let (sha, _) = put(&ctx, b"hello").await.expect("put");
-            storage::put(&ctx, FOLDER, &sha, damaged, BLOB_CONTENT_TYPE)
+            storage::put(&ctx, FOLDER, &sha, damaged, "application/octet-stream")
                 .await
                 .expect("replace what is stored");
             assert_eq!(
