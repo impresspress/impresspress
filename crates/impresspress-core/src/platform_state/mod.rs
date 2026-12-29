@@ -28,11 +28,15 @@
 //! keeps living there (spec decision 5.4). The sixth, the migration ledger
 //! ([`applied_migrations`]), is created by the migration runner itself,
 //! because it has to exist before admin's first file can be recorded in it.
-//! `blocks/admin` also keeps `ADMIN_BLOCK_ID` and the
-//! `collections(..)`/`grants(..)` declarations, because the
-//! `impresspress__admin__` prefix makes it the WRAP schema owner.
+//!
+//! [`block`] holds what the tables' owner declares and does at its start. The
+//! `impresspress__admin__` prefix makes `impresspress/admin` the WRAP schema
+//! owner, so the block that is built from it registers under that name
+//! (`ADMIN_BLOCK_ID`, which `blocks/admin` keeps): `AdminBlock`, or
+//! [`block::PlatformTables`] where there are no admin pages.
 
 pub mod applied_migrations;
+pub mod block;
 pub mod block_settings;
 pub mod request_logs;
 pub mod user_roles;

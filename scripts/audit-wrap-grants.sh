@@ -3,8 +3,9 @@
 # audit-wrap-grants.sh — static-analysis WRAP-grant coverage for impresspress-core
 #
 # Walks every `db::{list,create,update,delete,count,get,find_one}` callsite
-# in `crates/impresspress-core/src/blocks/`, derives the calling block from the
-# file path and the table-owning block from the table's `{org}__{block}__`
+# in `crates/impresspress-core/src/blocks/` (and in `platform_state/block.rs`,
+# read as part of the admin block), derives the calling block from the file
+# path and the table-owning block from the table's `{org}__{block}__`
 # prefix, and verifies the owning block declares a `ResourceGrant` covering
 # the call. A reference to `crate::platform_state::<module>` from a block is
 # walked the same way: that module's functions run under the calling block's
@@ -33,7 +34,7 @@
 #     don't set `wrap.resource` meta, so WRAP doesn't gate them today.
 #     That's a separate design question; see PR #81 description.
 #   - Storage grants are audited in Phase 3.5 (added 2026-05-29).
-#   - Network grants are NOT audited. impresspress/blocks/admin/mod.rs declares a
+#   - Network grants are NOT audited. platform_state/block.rs declares a
 #     default-allow `ResourceGrant::read("*", "*").typed(Network)`, which makes
 #     a meaningful "missing grant" finding impossible until the policy is
 #     locked down. Auditing Network only becomes useful once that
@@ -69,6 +70,18 @@ GUEST_TEMPLATES_DIR="$BLOCKS_DIR/dev/templates"
 # `grep -r` and `find` spell the exclusion differently; both forms below
 # name the same directory.
 GREP_EXCLUDE=(--exclude-dir=templates)
+# What the owner of the platform's tables declares, outside `blocks/`. The
+# grants in it are declared under the name `impresspress/admin`, so every walk
+# below reads the file as one of the admin block's.
+PLATFORM_BLOCK_FILE="crates/impresspress-core/src/platform_state/block.rs"
+AUDITED=("$BLOCKS_DIR")
+if [ -z "${AUDIT_WRAP_GRANTS_FIXTURE_DIR:-}" ]; then
+  if [ ! -f "$PLATFORM_BLOCK_FILE" ]; then
+    echo "::error::$PLATFORM_BLOCK_FILE not found — the grants every block has cannot be read."
+    exit 2
+  fi
+  AUDITED+=("$PLATFORM_BLOCK_FILE")
+fi
 
 if [ ! -d "$BLOCKS_DIR" ]; then
   echo "::error::$BLOCKS_DIR not found — run from a impresspress repo root."
@@ -105,6 +118,10 @@ declare -A FILE_USE_VALUE       # "${file}::${alias}" -> directly-resolved value
 #      crates/impresspress-core/src/blocks/network.rs    -> network
 file_to_block_name() {
   local path="$1"
+  if [ "$path" = "$PLATFORM_BLOCK_FILE" ]; then
+    echo "admin"
+    return
+  fi
   local rel="${path#$BLOCKS_DIR/}"
   local first="${rel%%/*}"
   echo "${first%.rs}"
@@ -139,7 +156,7 @@ while IFS= read -r line; do
 # inside a fn body (typically migration helpers). Module-level consts always
 # start at column 0 in this codebase. Visibility modifier may be `pub`,
 # `pub(crate)`, `pub(super)`, etc.
-done < <(grep -rEn "${GREP_EXCLUDE[@]}" "^(pub(\([^)]+\))?[[:space:]]+)?const [A-Z_]+: &str = \"[^\"]+\"" "$BLOCKS_DIR" 2>/dev/null || true)
+done < <(grep -rEn "${GREP_EXCLUDE[@]}" "^(pub(\([^)]+\))?[[:space:]]+)?const [A-Z_]+: &str = \"[^\"]+\"" "${AUDITED[@]}" 2>/dev/null || true)
 
 # ---------- Phase 1.7: platform_state tables ----------
 # `crates/impresspress-core/src/platform_state/<module>.rs` owns one platform
@@ -208,7 +225,7 @@ while IFS= read -r line; do
       fi
     done
   fi
-done < <(grep -rEn "${GREP_EXCLUDE[@]}" "^use[[:space:]]" "$BLOCKS_DIR" 2>/dev/null || true)
+done < <(grep -rEn "${GREP_EXCLUDE[@]}" "^use[[:space:]]" "${AUDITED[@]}" 2>/dev/null || true)
 
 # Catch nested-brace `use crate::{ blocks::{ auth::{ FOO_COLLECTION as FOO } } };`
 # patterns that span multiple lines. The grep above matches only the `use ` line
@@ -251,7 +268,7 @@ while IFS= read -r file; do
       fi
     fi
   done < <(grep -oE "[A-Z_]{4,}[[:space:]]+as[[:space:]]+[A-Z_]{2,}" "$file" 2>/dev/null || true)
-done < <(find "$BLOCKS_DIR" -path "$GUEST_TEMPLATES_DIR" -prune -o -name '*.rs' -print 2>/dev/null)
+done < <(find "${AUDITED[@]}" -path "$GUEST_TEMPLATES_DIR" -prune -o -name '*.rs' -print 2>/dev/null)
 
 # ---------- Phase 1.6: re-exports + multi-line brace imports ----------
 # After Cleanup A (May 2026) every `auth/repo/*.rs` declares `pub const TABLE`.
@@ -506,7 +523,7 @@ while IFS= read -r file; do
       fi
     done < <(explode_use_body "$body")
   done < <(read_use_statements "$file")
-done < <(find "$BLOCKS_DIR" -path "$GUEST_TEMPLATES_DIR" -prune -o -name '*.rs' -print 2>/dev/null)
+done < <(find "${AUDITED[@]}" -path "$GUEST_TEMPLATES_DIR" -prune -o -name '*.rs' -print 2>/dev/null)
 
 # Second pass through `pub use` statements: chain re-exports. If A's mod.rs
 # re-exports a name from B's mod.rs (which is itself a re-export from B's
@@ -541,7 +558,7 @@ for _ in 1 2 3; do
         fi
       done < <(explode_use_body "$body")
     done < <(read_use_statements "$file")
-  done < <(find "$BLOCKS_DIR" -path "$GUEST_TEMPLATES_DIR" -prune -o -name '*.rs' -print 2>/dev/null)
+  done < <(find "${AUDITED[@]}" -path "$GUEST_TEMPLATES_DIR" -prune -o -name '*.rs' -print 2>/dev/null)
   [ "$changed" -eq 0 ] && break
 done
 
@@ -562,6 +579,8 @@ while IFS= read -r file; do
       [ -z "$entry" ] && continue
       src_path="${entry%%|*}"
       if [[ "$src_path" =~ ^crate::platform_state::([a-z_]+)(::|$) ]]; then
+        # `platform_state::block` declares; it owns no table.
+        [ "${BASH_REMATCH[1]}" = "block" ] && continue
         modules="$modules ${BASH_REMATCH[1]}"
       fi
     done < <(explode_use_body "$body")
@@ -573,13 +592,13 @@ while IFS= read -r file; do
   done < <(grep -oE "platform_state::[a-z_]+::" "$file" 2>/dev/null || true)
   [ -z "${modules// /}" ] && continue
   FILE_PLATFORM_MODULES["$file"]="$(echo "$modules" | tr ' ' '\n' | sort -u | tr '\n' ' ')"
-done < <(find "$BLOCKS_DIR" -path "$GUEST_TEMPLATES_DIR" -prune -o -name '*.rs' -print 2>/dev/null)
+done < <(find "${AUDITED[@]}" -path "$GUEST_TEMPLATES_DIR" -prune -o -name '*.rs' -print 2>/dev/null)
 
 # ---------- Phase 2: collect grants per-owning-block ----------
 # Pattern:  ResourceGrant::{read,read_write,append}(GRANTEE, RESOURCE)[.typed(TYPE)]
 # Grants live in a block's `BlockInfo::grants(vec![...])` — we attribute the
 # grant to the file's owning block (the directory or .rs filename under
-# blocks/).
+# blocks/, and `impresspress/admin` for $PLATFORM_BLOCK_FILE).
 #
 # Each grant entry is encoded as:
 #   "${owner_block_id}|${grantee}|${resource}|${type}|${kind}"
@@ -786,6 +805,10 @@ declare -A BLOCK_ID_OVERRIDE=(
 # `impresspress/{name}` (or a `BLOCK_ID_OVERRIDE` entry).
 file_to_block_id() {
   local path="$1"
+  if [ "$path" = "$PLATFORM_BLOCK_FILE" ]; then
+    echo "impresspress/admin"
+    return
+  fi
   # Strip the prefix to get blocks/<rest>
   local rel="${path#$BLOCKS_DIR/}"
   # Take the first path segment, stripping trailing .rs
@@ -945,7 +968,7 @@ while IFS= read -r line; do
     UNPARSED_GRANT_LINES+=("${file}:${lineno}")
     echo "::warning file=${file},line=${lineno}::WRAP grant audit could not parse this ResourceGrant declaration; it is absent from the grant index"
   fi
-done < <(grep -rEn "${GREP_EXCLUDE[@]}" "ResourceGrant::(read|read_write|append)\(" "$BLOCKS_DIR" 2>/dev/null || true)
+done < <(grep -rEn "${GREP_EXCLUDE[@]}" "ResourceGrant::(read|read_write|append)\(" "${AUDITED[@]}" 2>/dev/null || true)
 
 # ---------- Phase 3: walk db::* callsites and check coverage ----------
 
@@ -1119,7 +1142,7 @@ while IFS= read -r line; do
         ;;
     esac
   fi
-done < <(grep -rEn "${GREP_EXCLUDE[@]}" "db::(list|create|update|delete|count|get|find_one)\(" "$BLOCKS_DIR" 2>/dev/null || true)
+done < <(grep -rEn "${GREP_EXCLUDE[@]}" "db::(list|create|update|delete|count|get|find_one)\(" "${AUDITED[@]}" 2>/dev/null || true)
 
 # ---------- Phase 3.7: walk platform_state references ----------
 # A block reaches a platform table through
@@ -1174,7 +1197,7 @@ while IFS= read -r file; do
         ;;
     esac
   done
-done < <(find "$BLOCKS_DIR" -path "$GUEST_TEMPLATES_DIR" -prune -o -name '*.rs' -print 2>/dev/null)
+done < <(find "${AUDITED[@]}" -path "$GUEST_TEMPLATES_DIR" -prune -o -name '*.rs' -print 2>/dev/null)
 
 # ---------- Phase 3.8: walk admin-audit writer references ----------
 # The admin audit trail is one table with one writer,
@@ -1233,7 +1256,7 @@ while IFS= read -r line; do
       NONCONV_LINES+=("${file}:${lineno}: ${caller} → ${AUDIT_WRITER_TABLE} (via the audit writer)")
       ;;
   esac
-done < <(grep -rEn "${GREP_EXCLUDE[@]}" "(audit_log|settings_form::save_settings)\(" "$BLOCKS_DIR" 2>/dev/null || true)
+done < <(grep -rEn "${GREP_EXCLUDE[@]}" "(audit_log|settings_form::save_settings)\(" "${AUDITED[@]}" 2>/dev/null || true)
 
 # ---------- Phase 3.5: walk storage callsites and check coverage ----------
 # Mirrors Phase 3 but for typed Storage grants.
@@ -1285,7 +1308,7 @@ while IFS= read -r line; do
         ;;
     esac
   fi
-done < <(grep -rEn "${GREP_EXCLUDE[@]}" "clients::storage::(get|put|delete|list|create_folder|delete_folder|list_folders|get_stream)\(" "$BLOCKS_DIR" 2>/dev/null || true)
+done < <(grep -rEn "${GREP_EXCLUDE[@]}" "clients::storage::(get|put|delete|list|create_folder|delete_folder|list_folders|get_stream)\(" "${AUDITED[@]}" 2>/dev/null || true)
 
 # ---------- Phase 3.9: self-check ----------
 # Both ways this parser can fail are silent by construction: a declaration it
