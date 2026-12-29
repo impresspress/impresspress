@@ -2613,6 +2613,26 @@ for (const call of ['update', 'register']) {
   });
 }
 
+// The registration is there from the visit before, and the version it brings in
+// shows only once `register()` has answered.
+test('a first visit reloaded during the download asks for no update, and the app starts', async () => {
+  const shell = loadShell({ registeredUrl: {}, installs: 'stalls-installing', hostSilent: ['update'] });
+  shell.holdWaits();
+  await settle();
+  const registration = shell.registration();
+  const coming = registration.installing;
+  assert.equal(coming.state, 'installing');
+  assert.equal(shell.updates(), 0, 'the version coming in is the newest there is');
+
+  registration.installing = null;
+  registration.active = Object.assign(coming, { state: 'activated' });
+  coming.fire();
+  await settle();
+  assertEntered(shell);
+  assert.equal(shell.updates(), 0);
+  assertNoneSilent(shell);
+});
+
 // The browser does one thing after the other for a registration: while a version
 // installs, `register()` answers only after it.
 test('a restart waits for as long as another version is still being downloaded', async () => {
