@@ -1004,18 +1004,18 @@ test('a reset whose erase cannot complete says so instead of starting the app', 
     // (The replacement activates once the old worker's start has finished.)
     server.release();
     await expect(page.locator('#impresspress-stopped-title')).toHaveText(
-      /local data could not be erased$/,
+      /local data was only partly erased$/,
       { timeout: 60_000 },
     );
     await expect(page.locator('#impresspress-stopped-cause')).toHaveText(
-      'The data stored locally in this browser could not be erased.',
+      'The app’s database is gone, but some of its files in this browser could not be erased.',
     );
     expect(await stored(other)).toContain(WITNESS);
     expect(new URL(page.url()).pathname, 'the app was not entered').toBe('/');
 
     // The other tab lets go; trying again erases, and the app starts clean.
     await other.evaluate(() => (window as any).__held.abort());
-    await page.getByRole('button', { name: 'Erase local data and try again' }).click();
+    await page.getByRole('button', { name: 'Erase the rest and try again' }).click();
     await page.waitForURL(/\/b\/auth\/login/, { timeout: 60_000 });
     await expect(page.locator('input#email')).toBeVisible();
     expect(await stored(page)).not.toContain(WITNESS);
