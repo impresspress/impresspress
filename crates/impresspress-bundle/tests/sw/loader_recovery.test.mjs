@@ -2530,6 +2530,9 @@ test('files that can no longer be read are said, whether or not the host answers
     now: NOW,
     hostSilent: ['update']
   });
+  shell.holdWaits();
+  await settle();
+  assert.deepEqual(shell.waitsOver(), [10_000], 'there is a screen to show meanwhile');
   await settle();
   assert.equal(shell.stuck('impresspress-stopped-title')?.textContent, "Kiln & Co couldn't start");
   assert.equal(shell.stuck('impresspress-stopped-cause').textContent, `${CAUSE}.`);
@@ -2538,33 +2541,77 @@ test('files that can no longer be read are said, whether or not the host answers
   assert.deepEqual(shell.heldNow(), []);
 });
 
-test('the host has its whole time again once another version’s install is over', async () => {
-  const shell = loadShell({
-    path: '/b/admin',
-    registeredUrl: SW,
-    installs: 'stalls-installing',
-    now: NOW,
-    hostSilent: ['replace']
+// An install ends in one of three ways, and in two of them the version stays.
+for (const [end, slot, state] of [
+  ['completed', 'waiting', 'installed'],
+  ['completed and activated', 'active', 'activated'],
+  ['discarded', null, 'redundant']
+]) {
+  for (const answers of [true, false]) {
+    test(`the host has its whole time again once another version’s install is ${end} (it ${answers ? 'answers' : 'stays silent'})`, async () => {
+      const shell = loadShell({
+        path: '/b/admin',
+        registeredUrl: SW,
+        installs: 'stalls-installing',
+        now: NOW,
+        hostSilent: ['replace']
+      });
+      await shown(shell, 'impresspress-restart');
+      shell.holdWaits();
+      shell.stuck('impresspress-restart').click();
+      await settle();
+
+      // The install ends late in the wait, which then runs out.
+      const registration = shell.registration();
+      const other = registration.installing;
+      registration.installing = null;
+      other.state = state;
+      if (slot) registration[slot] = other;
+      other.fire();
+      assert.deepEqual(shell.waitsOver(), [10_000]);
+      await settle();
+      assertNoneSilent(shell);
+      assert.equal(shell.probes.length, 0, 'the host is still waited for');
+
+      if (!answers) {
+        assert.deepEqual(shell.waitsOver(), [10_000]);
+        await settle();
+        assert.match(shell.warnings.join(), /has not answered/);
+        assert.equal(shell.probes.length, 1);
+        return;
+      }
+      // Its answer is the replacement, and the app starts on that.
+      registration.waiting = null;
+      registration.active = Object.assign(shell.controller(), { state: 'activated' });
+      shell.answerLate('resolve', registration);
+      await settle();
+      assert.ok(shell.statusLines.includes('Waiting for the new version to start…'), shell.statusLines);
+      assertNoneSilent(shell);
+      assertEntered(shell, `${ORIGIN}/`);
+    });
+  }
+}
+
+// A first visit reloaded between the install and the activation.
+for (const call of ['update', 'register']) {
+  test(`a version that is installed and not yet active is one to go on with (${call})`, async () => {
+    const shell = loadShell({ registeredUrl: { waiting: SW }, installs: 'stalls', hostSilent: [call] });
+    shell.holdWaits();
+    await settle();
+    assert.deepEqual([...new Set(shell.waitsOver())], [10_000]);
+    await settle();
+    assert.equal(shell.stuck('impresspress-reload'), null, 'its files are here');
+    if (call === 'register') return;
+
+    const registration = shell.registration();
+    const installed = registration.waiting;
+    registration.waiting = null;
+    registration.active = Object.assign(installed, { state: 'activated' });
+    installed.fire();
+    await settle();
+    assertEntered(shell);
   });
-  await shown(shell, 'impresspress-restart');
-  shell.holdWaits();
-  shell.stuck('impresspress-restart').click();
-  await settle();
-
-  // The install ends late in the wait, which then runs out.
-  shell.registration().installing = null;
-  assert.deepEqual(shell.waitsOver(), [10_000]);
-  await settle();
-  assert.equal(shell.probes.length, 0, 'the host is still waited for');
-
-  // Its answer is the replacement, and the app starts on that.
-  shell.registration().active = Object.assign(shell.controller(), { state: 'activated' });
-  shell.answerLate('resolve', shell.registration());
-  await settle();
-  assert.ok(shell.statusLines.includes('Waiting for the new version to start…'), shell.statusLines);
-  assertNoneSilent(shell);
-  assertEntered(shell, `${ORIGIN}/`);
-});
+}
 
 // The browser does one thing after the other for a registration: while a version
 // installs, `register()` answers only after it.

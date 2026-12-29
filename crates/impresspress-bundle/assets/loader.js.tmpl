@@ -63,12 +63,12 @@ const RECOVERED_KEY = '/__impresspress_recovered';
 const RECOVERED_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 // How long the shell waits to be controlled by the registered worker after
 // asking it to (`takeControl`), and for the host to answer for the worker's
-// script where there is a version to start meanwhile (`fromHost`).
+// script where the page can go on without it (`hostLimit`).
 const CONTROL_WAIT_MS = 10_000;
 // How long a version may install, which is mostly its download, before the
 // person is asked: a few megabytes on a slow line. And how long the host has to
-// answer for the worker's script where there is no version to start meanwhile
-// (`fromHost`).
+// answer for the worker's script where the page cannot go on without it
+// (`hostLimit`).
 const INSTALL_WAIT_MS = 90_000;
 // How long a first download may take before the page says how much it is.
 const SLOW_DOWNLOAD_MS = 5_000;
@@ -585,7 +585,7 @@ async function joinWorker() {
     const current = await navigator.serviceWorker.getRegistration();
     if (current?.installing && isWorkerUrl(current.installing.scriptURL)) return current;
     // WORKER_URL says which script URL, and why it is not always the same.
-    return registerWorker((await registeredWorkerUrl()) ?? WORKER_URL, hostLimit(current?.active));
+    return registerWorker((await registeredWorkerUrl()) ?? WORKER_URL, hostLimit(current?.waiting || current?.active));
 }
 
 // Whether `url` is the worker's script on this origin, with any query.
@@ -632,10 +632,11 @@ class HostSilent extends Error {
     }
 }
 
-// How long the host has: longer where there is no version to start meanwhile,
-// since a slow line then has nothing better to wait for.
-function hostLimit(canStartMeanwhile) {
-    return canStartMeanwhile ? CONTROL_WAIT_MS : INSTALL_WAIT_MS;
+// How long the host has: longer where the page has nothing to go on with, which
+// is a version to start or a screen that says more, since a slow line then has
+// nothing better to wait for.
+function hostLimit(canGoOn) {
+    return canGoOn ? CONTROL_WAIT_MS : INSTALL_WAIT_MS;
 }
 
 // What `ask` answers: a `register()` or an `update()`, for which a browser
@@ -648,13 +649,16 @@ function hostLimit(canStartMeanwhile) {
 // come during the install, which begins as the call answers (`whenActivated`).
 // A browser does one thing after the other for a registration, though, so a
 // call made while another version installs answers only after that install. So
-// the limit begins anew while there is one, and once more where the newest
-// version is another than when the limit began: an install came or went in it,
-// and the host had only a part.
+// the limit begins anew while there is one, and once more where there was one
+// when it began or the newest version is another than then: an install ended in
+// it, and the host had only a part.
 async function fromHost(ask, limit) {
+    // The state is read here: a version that completes its install is the same
+    // object after it.
     const newestNow = async () => {
         const registration = await navigator.serviceWorker.getRegistration();
-        return registration ? newest(registration) : null;
+        const worker = registration ? newest(registration) : null;
+        return { worker, installing: worker?.state === 'installing' };
     };
     let before = await newestNow();
     const answer = ask().then((value) => ({ value }));
@@ -662,17 +666,18 @@ async function fromHost(ask, limit) {
         const answered = await answerTo(answer, limit);
         if (answered) return answered.value;
         const now = await newestNow();
-        if (now === before && now?.state !== 'installing') throw new HostSilent(limit);
+        if (now.worker === before.worker && !now.installing && !before.installing) throw new HostSilent(limit);
         before = now;
     }
 }
 
-// For a call that failed with `error` where nothing says that the active
-// version is dead: the registration, to start that version, if the host was
-// silent and there is one. Any other failure stays one.
+// For a call that failed with `error` where nothing says that the version here
+// is dead: the registration, to start that version, if the host was silent and
+// there is one, active or installed and about to be (`whenActivated` waits for
+// that). Any other failure stays one.
 async function inPlace(error) {
     const registration = error instanceof HostSilent ? await navigator.serviceWorker.getRegistration() : null;
-    if (!registration?.active) throw error;
+    if (!registration?.waiting && !registration?.active) throw error;
     console.warn('[__APP_NAME__] starting the version in place:', error);
     return registration;
 }
@@ -915,7 +920,8 @@ function runtimeOf(worker) {
 //
 // The host has the shorter limit where the version in place could be started
 // meanwhile (`hostLimit`): it is another one than died, or a button that erases
-// nothing was pressed with no death behind it.
+// nothing was pressed with no death behind it. And where the caller has a screen
+// to show for this death without the host (`canGoOn`).
 //
 // `alreadyIn: false` counts only a version that is still coming in. A button
 // that ERASES must not leave the transition to a version already in place:
@@ -930,7 +936,7 @@ function runtimeOf(worker) {
 // more wait for that same activation, which Chromium can lose for good;
 // registering a replacement over it is what gives the browser a new install
 // to activate.
-async function updateUnderway(registration, failure, status, { alreadyIn = true, notStarting = null } = {}) {
+async function updateUnderway(registration, failure, status, { alreadyIn = true, notStarting = null, canGoOn = false } = {}) {
     const anotherIsIn = async () =>
         alreadyIn &&
         failure !== null &&
@@ -942,7 +948,7 @@ async function updateUnderway(registration, failure, status, { alreadyIn = true,
         status.textContent = 'Checking for a new version…';
         try {
             const canStart = failure === null ? alreadyIn && registration.active : await anotherIsIn();
-            await fromHost(() => registration.update(), hostLimit(canStart));
+            await fromHost(() => registration.update(), hostLimit(canGoOn || canStart));
         } catch (e) {
             console.warn('[__APP_NAME__] SW update check failed:', e);
             if (e instanceof HostSilent) silent = e;
@@ -1107,6 +1113,7 @@ async function recoverFromButton({ erase, failure, notStarting = null }, status)
 async function goOnWithoutRestart(error, status) {
     try {
         const { active } = await inPlace(error);
+        if (!active) throw error;
         status.textContent =
             'The new files have not all arrived. Going on with the version that is here…';
         await enterApp(bootUrl(), active, status, 0);
@@ -1502,12 +1509,13 @@ async function recoverIfStopped(status) {
         const spent = sessionStorage.getItem(RECOVERY_DONE_KEY);
         if (spent) return { kind: 'stopped', failure, spent };
         const current = await navigator.serviceWorker.getRegistration();
+        // A replacement is no help for this one, so its screen comes without the host.
+        const canGoOn = failure.stage === STAGE_CONTENT;
         let underway = false;
         try {
-            underway = current && (await updateUnderway(current, failure, status));
+            underway = current && (await updateUnderway(current, failure, status, { canGoOn }));
         } catch (error) {
-            // A replacement is no help for this one, so it asks no more of the host.
-            if (failure.stage !== STAGE_CONTENT) return { kind: 'unreplaced', failure, error };
+            if (!canGoOn) return { kind: 'unreplaced', failure, error };
         }
         if (underway) {
             status.textContent =
@@ -1516,7 +1524,7 @@ async function recoverIfStopped(status) {
             wentOnFrom = failure.id;
             return { kind: 'updating', registration: current, failure };
         }
-        if (failure.stage === STAGE_CONTENT) return { kind: 'stopped', failure, spent };
+        if (canGoOn) return { kind: 'stopped', failure, spent };
         status.textContent =
             stoppedText(failure) +
             ' — restarting it; the data stored locally in this browser is kept…';
@@ -1923,9 +1931,10 @@ async function boot() {
             // place: the check goes on by itself in the browser.
             const join = async () => {
                 const joined = await joinWorker();
-                if (comesIn) return joined;
+                if (comesIn || joined.installing) return joined;
                 try {
-                    await fromHost(() => joined.update(), hostLimit(joined.active));
+                    // One is installed, active or about to be: none was coming in.
+                    await fromHost(() => joined.update(), hostLimit(true));
                 } catch (e) {
                     if (e instanceof HostSilent) throw e;
                     console.warn('[__APP_NAME__] SW update check failed:', e);
