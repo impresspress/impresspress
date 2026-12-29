@@ -310,9 +310,14 @@ async function withEraseLock(act) {
 const ERASE_MARK = 'impresspress.erasing';
 const DATABASE = 'impresspress.db';
 
+// What an erase came to (`eraseData`): every entry was removed; none was; or the
+// database is gone and an entry that could not be removed is left.
+const ERASED_ALL = 'all';
+const ERASED_NOTHING = 'nothing';
+const ERASED_PARTLY = 'partly';
+
 // Erase the data this browser stores for the app (OPFS). Called holding
-// ERASE_LOCK. Answers whether the erase COMPLETED: `true` only if every
-// entry was removed. An entry that could not be removed (a file something
+// ERASE_LOCK. Answers what it came to: one of the three above. An entry that could not be removed (a file something
 // still holds open) does not stop the others being tried.
 //
 // The database goes first, and ERASE_MARK stands from before that until
@@ -353,16 +358,17 @@ async function eraseData() {
                 console.error('[__APP_NAME__] OPFS wipe failed:', e);
                 if (name === DATABASE) {
                     await removeMark();
-                    return false;
+                    return ERASED_NOTHING;
                 }
             }
         }
-        if (left > 0) return false;
+        if (left > 0) return ERASED_PARTLY;
         await removeMark();
-        return true;
+        return ERASED_ALL;
     } catch (e) {
+        // The storage could not be opened or listed: no removal was begun.
         console.error('[__APP_NAME__] OPFS wipe failed:', e);
-        return false;
+        return ERASED_NOTHING;
     }
 }
 
@@ -1029,9 +1035,9 @@ async function recoverFromButton({ erase, failure, notStarting = null }, status)
                 if (erase) {
                     const erased = await eraseData();
                     letGo();
-                    if (!erased) {
+                    if (erased !== ERASED_ALL) {
                         sessionStorage.setItem(RECOVERY_DONE_KEY, RECOVERY_ERASE_FAILED);
-                        renderEraseFailedUI(status);
+                        renderEraseFailedUI(erased, status);
                         return;
                     }
                     try { localStorage.clear(); } catch (_) {}
@@ -1270,16 +1276,25 @@ function renderNotArrivingUI() {
 // complete. The app is not entered as though it had: the person is told, and
 // chooses between trying the erase again and going on with the data as it
 // is. The replacement is already in place.
-function renderEraseFailedUI(status) {
+//
+// Where the database is gone and only other files are left (`erased` is
+// ERASED_PARTLY), there is no data to go on with: the app starts empty, and its
+// start removes what it can of those files (`dbInit` in bridge.js).
+function renderEraseFailedUI(erased, status) {
     const name = appTitle();
+    const partly = erased === ERASED_PARTLY;
     renderChoices({
-        title: `${name}'s local data could not be erased`,
-        said: 'The data stored locally in this browser could not be erased.',
-        next: `Something still has it open — most likely another tab of this app. You can close the other tabs and try again, or continue with the data as it is. ${MODELS_KEPT}`,
+        title: partly ? `${name}'s local data was only partly erased` : `${name}'s local data could not be erased`,
+        said: partly
+            ? 'The app’s database is gone, but some of its files in this browser could not be erased.'
+            : 'The data stored locally in this browser could not be erased.',
+        next: partly
+            ? `Something still has them open — most likely another tab of this app. You can close the other tabs and try again, or continue: the app then starts empty and tries to remove those files. ${MODELS_KEPT}`
+            : `Something still has it open — most likely another tab of this app. You can close the other tabs and try again, or continue with the data as it is. ${MODELS_KEPT}`,
         buttons: [
             {
                 id: 'impresspress-retry',
-                label: 'Erase local data and try again',
+                label: partly ? 'Erase the rest and try again' : 'Erase local data and try again',
                 busy: 'Trying again…',
                 style: 'primary',
                 // The death, if there was one, is on record by now: what is
@@ -1288,7 +1303,7 @@ function renderEraseFailedUI(status) {
             },
             {
                 id: 'impresspress-continue',
-                label: 'Continue without erasing',
+                label: partly ? 'Continue with an empty app' : 'Continue without erasing',
                 busy: 'Loading…',
                 style: 'plain',
                 act: () => enterWithNewest(bootUrl(), status, 0),

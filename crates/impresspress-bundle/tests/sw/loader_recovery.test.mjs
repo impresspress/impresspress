@@ -1383,8 +1383,8 @@ test('a button’s erase that does not complete is shown, and the app is not ent
       stop: left('start', NOW, DEATH),
       now: NOW,
       session: { [RECOVERY_DONE]: 'restarted' },
-      opfsFiles: ['app.sqlite', 'uploads'],
-      eraseFails: ['app.sqlite']
+      opfsFiles: ['impresspress.db', 'uploads'],
+      eraseFails: ['impresspress.db']
     });
 
   const shell = failing();
@@ -1406,16 +1406,16 @@ test('a button’s erase that does not complete is shown, and the app is not ent
   assert.equal(shell.probes.length, 0);
   assert.deepEqual(shell.location.replaced, []);
   assert.equal(shell.session.getItem(RECOVERY_DONE), 'erase-failed');
-  assert.deepEqual(shell.opfs(), ['app.sqlite', 'impresspress.erasing']);
+  assert.deepEqual(shell.opfs(), ['impresspress.db', 'uploads']);
 
   // Trying again tries the erase again, on another replacement…
   await shell.stuck('impresspress-retry').click();
-  assert.equal(shell.events.filter((event) => event === 'erase app.sqlite').length, 2);
+  assert.equal(shell.events.filter((event) => event === 'erase impresspress.db').length, 2);
   assert.equal(shell.probes.length, 0);
   // …and going on without it is the person's to choose.
   await shell.stuck('impresspress-continue').click();
   assert.deepEqual(shell.location.replaced, [`${ORIGIN}/`]);
-  assert.deepEqual(shell.opfs(), ['app.sqlite', 'impresspress.erasing']);
+  assert.deepEqual(shell.opfs(), ['impresspress.db', 'uploads']);
 });
 
 // The page can be closed after any step. bridge.js's `dbInit` starts anew where
@@ -1442,12 +1442,25 @@ test('an erase says that it has begun, removes the database first, and last what
   const part = await erase({ eraseFails: ['storage'] });
   assert.deepEqual(part.events.slice(1), ['create impresspress.erasing', ...steps]);
   assert.deepEqual(part.opfs(), ['storage', 'impresspress.erasing']);
+  // The database is gone, so the page offers no data to go on with.
+  const said = (id) => part.stuck(`impresspress-${id}`).textContent;
+  assert.equal(said('stopped-title'), "Kiln & Co's local data was only partly erased");
+  assert.equal(
+    said('stopped-cause'),
+    'The app’s database is gone, but some of its files in this browser could not be erased.'
+  );
+  assert.match(said('stopped-next'), /or continue: the app then starts empty and tries to remove those files/);
+  assert.doesNotMatch(said('stopped-next'), /data as it is/);
+  assert.equal(said('retry'), 'Erase the rest and try again');
+  assert.equal(said('continue'), 'Continue with an empty app');
 
   // A database that something holds open stays with all that belongs to it.
   const held = await erase({ eraseFails: ['impresspress.db'] });
   assert.deepEqual(held.events.slice(1), ['create impresspress.erasing', steps[0], 'erase impresspress.erasing']);
   assert.deepEqual(held.opfs(), ['a', 'impresspress.saved', 'impresspress.db', 'storage']);
   assert.deepEqual(held.written(RECOVERY_DONE), ['restarted', 'erase-failed']);
+  assert.match(held.stuck('impresspress-stopped-next').textContent, /or continue with the data as it is\./);
+  assert.equal(held.stuck('impresspress-continue').textContent, 'Continue without erasing');
 
   // One that was begun before is not listed twice, and a full disk stops none.
   const again = await erase({ opfsFiles: ['impresspress.erasing', 'storage'] });
