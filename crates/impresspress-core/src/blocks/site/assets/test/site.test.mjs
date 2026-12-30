@@ -440,6 +440,56 @@ test('what became of the key is kept until the site answers', async () => {
   }
 });
 
+const MAY_BE_REPLACED = 'The site did not answer, so the key may already be replaced. Keep both keys.';
+
+test('without an answer the owner hears that the key may be replaced', async () => {
+  for (const nothing of [undefined, [500, {}]]) {
+    const tab = await replacing({ 'POST key': nothing });
+    const good = tab.answers['GET state'];
+    await sendNewKey(tab);
+    assert.equal(
+      says(tab),
+      'The site did not answer, so the key may already be replaced. ' +
+        'Keep both keys, and press "Replace the key" again.',
+    );
+    tab.answers['GET state'] = undefined;
+    await tab.press('open');
+    assert.equal(tab.state(), 'failed');
+    assert.equal(says(tab), MAY_BE_REPLACED);
+    tab.answers['GET state'] = good;
+    await tab.press('open');
+    assert.equal(tab.state(), 'open');
+    assert.equal(says(tab), MAY_BE_REPLACED);
+  }
+});
+
+test('an answer that settles it takes the warning back', async () => {
+  for (const [answer, outcome] of [
+    [[401, { error: 'wrong' }], ''],
+    [[400, { error: 'not_understood' }], ''],
+    [[204], 'The key was replaced. You can delete the old one now.'],
+  ]) {
+    const tab = await replacing({ 'POST key': undefined });
+    await sendNewKey(tab);
+    tab.answers['POST key'] = answer;
+    await tab.find('form').fire('submit');
+    if (tab.state() === 'replace') await tab.press('open');
+    assert.equal(tab.state(), 'open');
+    assert.equal(says(tab), outcome);
+  }
+});
+
+test('while a change is on its way the page says so', async () => {
+  const key = later();
+  const tab = await replacing({ 'POST key': key.answer });
+  const sending = sendNewKey(tab);
+  await settle();
+  assert.equal(says(tab), 'One moment…');
+  key.come([401, { error: 'wrong' }]);
+  await sending;
+  assert.equal(says(tab), 'That is not the key of this site.');
+});
+
 test('somebody without the first link gets a fresh one', async () => {
   const tab = open({ answers: { 'GET state': NO_KEY } });
   await start(tab.window);

@@ -13,6 +13,7 @@ const NOT_THIS_KEY = 'That is not the key of this site.';
 const KEY_SET = 'The key you saved is set. It opens your site.';
 const KEY_NOT_SET = 'The key you just saw was not set. If you saved it, delete it.';
 const KEY_REPLACED = 'The key was replaced. You can delete the old one now.';
+const MAY_BE_REPLACED = 'The site did not answer, so the key may already be replaced. Keep both keys';
 const KEY_NOT_REPLACED =
   'The key was not replaced. Keep the old one. If you saved the new one, delete it.';
 
@@ -165,6 +166,7 @@ export async function start(window) {
     isSending = true;
     turn += 1;
     enableButtons(false);
+    say('One moment…');
     const isKnown = (await send()) !== false;
     enableButtons(true);
     isSending = false;
@@ -183,7 +185,6 @@ export async function start(window) {
       if (button.disabled) return;
       await change(async () => {
         button.setAttribute('aria-disabled', 'true');
-        say('');
         const isKnown = await send();
         button.removeAttribute('aria-disabled');
         return isKnown;
@@ -315,10 +316,14 @@ export async function start(window) {
         news = KEY_REPLACED;
         return open();
       }
-      if (linkWaits && isAnswer(status)) news = KEY_NOT_REPLACED;
+      if (!isAnswer(status)) {
+        news = `${MAY_BE_REPLACED}.`;
+        say(`${MAY_BE_REPLACED}, and press "Replace the key" again.`);
+        return false;
+      }
+      news = linkWaits ? KEY_NOT_REPLACED : '';
       if (status === 401) return keyIsWrong();
       say(problem(status));
-      return isAnswer(status);
     });
   }
 
