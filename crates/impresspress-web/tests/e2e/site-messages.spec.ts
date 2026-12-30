@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Page, TestInfo } from '@playwright/test';
+import type { Locator, Page, TestInfo } from '@playwright/test';
 import { button, expect, heading, isFitForAPhone, makeKey, test } from './fixtures/owner-page';
 
 /**
@@ -134,6 +134,20 @@ test('a message from the contact page is read with the key', async ({
   await expect(heading(page)).toHaveText('Your site');
 });
 
+/** Whether the text of `item` leaves what is above it as it is. */
+async function isDrawnInItsBox(page: Page, item: Locator) {
+  const text = item.locator('.wrote');
+  await text.scrollIntoViewIfNeeded();
+  const above = (await item.boundingBox())!;
+  const height = (await text.boundingBox())!.y - above.y;
+  const draw = () => page.screenshot({ clip: { ...above, height } });
+  const withText = await draw();
+  await text.evaluate((it) => (it.style.visibility = 'hidden'));
+  const without = await draw();
+  await text.evaluate((it) => it.style.removeProperty('visibility'));
+  return withText.equals(without);
+}
+
 test('what a visitor wrote is text, and stays in its box', async ({ page, site }, testInfo) => {
   await makeKey(page, site);
   const markup = '<img src=x onerror="document.title=\'taken\'"><h1>Your key</h1>';
@@ -175,6 +189,8 @@ test('what a visitor wrote is text, and stays in its box', async ({ page, site }
 
   // However long a message is, the next one is not far away.
   await expect(page.getByText(LONG).filter({ visible: true })).toHaveCount(2);
+  const stacked = items(page).filter({ hasText: 'ann,eve@example.test' });
+  expect(await isDrawnInItsBox(page, stacked)).toBe(true);
   const tall = items(page).filter({ hasText: 'Tall' });
   await expect(tall.getByText(LONG)).toBeVisible();
   const screen = page.viewportSize()!.height;
@@ -208,7 +224,13 @@ const heights = (page: Page) =>
 test('letters that reach out of their line do not make a message long', async ({ page, site }) => {
   await makeKey(page, site);
   await page.setViewportSize({ width: 375, height: 640 });
-  const lines = ['السلام علیکم ٹھیک', 'བཀྲ་ཤིས་བདེ་ལེགས།', 'ที่นี่ปิ้งขนมปัง', 'မင်္ဂလာပါ', '\ufdfd'];
+  const lines = [
+    'السلام علیکم ٹھیک',
+    'བཀྲ་ཤིས་བདེ་ལེགས།',
+    'ที่นี่ปิ้งขนมปัง',
+    'မင်္ဂလာပါ',
+    '\ufdfd',
+  ];
   await takeIn(
     page,
     messages(lines.length).map((it, n) => ({ ...it, message: lines[n] })),
@@ -225,7 +247,11 @@ test('a message about as high as its box comes to rest, also when a phone is tur
 }) => {
   await makeKey(page, site);
   // Some are too high for the box only with its padding, some without it too.
-  const high = Array.from({ length: 8 }, (_, n) => Array(n + 11).fill('ٹھیک').join('\n'));
+  const high = Array.from({ length: 8 }, (_, n) =>
+    Array(n + 11)
+      .fill('ٹھیک')
+      .join('\n'),
+  );
   const wide = Array.from({ length: 8 }, (_, n) => 'wide words '.repeat(35 + 5 * n));
   const texts = [...high, ...wide];
   await takeIn(

@@ -89,8 +89,8 @@ pub(super) const ROUTES: &[Row] = &[
         .summary("Put the version before the live one back")
         .description(
             "Again, it goes back one more step, up to 20 versions in all. A version with a \
-             damaged file is stepped over. An undo cannot be undone: the version it takes away \
-             is not kept.",
+             damaged file cannot come back, and the answer then names the one before it. An \
+             undo cannot be undone: the version it takes away is not kept.",
         ),
     session(HttpMethod::Get, "/b/site/api/messages", Route::Messages)
         .summary("The messages sent with the contact form, newest first"),
@@ -134,7 +134,7 @@ async fn handle(
     input: InputStream,
 ) -> OutputStream {
     let answer = match route {
-        Route::Page => Ok(page::page()),
+        Route::Page => page::page(ctx).await,
         Route::Asset => Ok(page::asset(ctx, msg).await),
         Route::State => state(ctx, msg).await.map(|state| ok_json(&state)),
         Route::CheckCode => Ok(check_code(ctx, msg, input).await),

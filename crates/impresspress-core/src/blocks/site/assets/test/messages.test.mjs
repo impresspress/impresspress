@@ -3,7 +3,7 @@
 // left out or shown twice.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { letterTo, messagesFrom, resized, showMessages, whenSent } from './load.mjs';
+import { dateOf, letterTo, messagesFrom, resized, showMessages } from './load.mjs';
 
 const HOST = 'bakery.example';
 const HOSTILE = '<img src=x onerror=alert(1)>';
@@ -247,9 +247,9 @@ test('the time is the readers own, with the year', () => {
   const zone = process.env.TZ;
   try {
     process.env.TZ = 'Pacific/Auckland';
-    assert.match(whenSent(time), /2027/);
+    assert.match(dateOf(time), /2027/);
     process.env.TZ = 'America/New_York';
-    assert.match(whenSent(time), /2026/);
+    assert.match(dateOf(time), /2026/);
   } finally {
     if (zone === undefined) delete process.env.TZ;
     else process.env.TZ = zone;

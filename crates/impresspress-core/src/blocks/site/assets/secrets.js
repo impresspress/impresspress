@@ -12,7 +12,12 @@ export function make(prefix) {
 }
 
 /** The SHA-256 of `text`, as 64 hex digits. */
-export async function fingerprint(text) {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+export function fingerprint(text) {
+  return sha256(new TextEncoder().encode(text));
+}
+
+/** The SHA-256 of `bytes`, as 64 hex digits. */
+export async function sha256(bytes) {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }

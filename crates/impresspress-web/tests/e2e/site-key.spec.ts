@@ -186,7 +186,9 @@ test('a new key ends the sign-in of every other window', async ({ page, site, br
   await expect(heading(page)).toHaveText('Replace the key');
   await isFitForAPhone(page);
   const newKey = await saveKey(page, 'The new key');
-  await page.getByLabel('The key you have now').fill(newKey.replace('site_', 'site_0').slice(0, 37));
+  await page
+    .getByLabel('The key you have now')
+    .fill(newKey.replace('site_', 'site_0').slice(0, 37));
   await button(page, 'Replace the key').click();
   await expect(page.getByRole('status')).toHaveText('That is not the key of this site.');
   await expect(page.getByLabel('The new key')).toHaveValue(newKey);

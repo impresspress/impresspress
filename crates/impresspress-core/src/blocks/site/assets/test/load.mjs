@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 
 const assets = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (name) => fs.readFileSync(path.join(assets, name), 'utf8');
-const asModule = (source) => `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
+const asModule = (source) =>
+  `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
 
 // Node has none. A test that looks at heights calls what is kept here.
 export const resized = new Map();
@@ -22,14 +23,24 @@ globalThis.ResizeObserver = class {
 // The largest height that the page's style gives to a message.
 globalThis.getComputedStyle = () => ({ maxHeight: '300.5px' });
 
-const secrets = asModule(read('secrets.js'));
-const messages = asModule(read('messages.js'));
-export const { fingerprint, make } = await import(secrets);
-export const { letterTo, messagesFrom, showMessages, whenSent } = await import(messages);
-export const { describe, start, takeCode } = await import(
-  asModule(
-    read('site.js')
-      .replace("'./secrets.js'", JSON.stringify(secrets))
-      .replace("'./messages.js'", JSON.stringify(messages)),
-  )
-);
+/** What each script is, by its name. */
+export const scripts = {};
+const urls = new Map();
+/** The script `name`, and before it those that it imports. */
+function load(name) {
+  if (!urls.has(name)) {
+    scripts[name] = read(name);
+    const linked = scripts[name].replace(/from '\.\/([a-z]+\.js)'/g, (_, other) => {
+      return `from ${JSON.stringify(load(other))}`;
+    });
+    urls.set(name, asModule(linked));
+  }
+  return urls.get(name);
+}
+
+export const { describe, start, takeCode } = await import(load('site.js'));
+export const { fingerprint, make } = await import(load('secrets.js'));
+export const { takeFiles } = await import(load('incoming.js'));
+export const { letterTo, messagesFrom, showMessages } = await import(load('messages.js'));
+export const { dateOf } = await import(load('words.js'));
+export const { listOf, sendMissing } = await import(load('changes.js'));

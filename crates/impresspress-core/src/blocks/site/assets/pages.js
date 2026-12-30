@@ -1,0 +1,411 @@
+// New pages on the page of the site's owner: they come from the tab of the
+// sandbox they were made in, the owner sees what they change, and they go
+// online.
+//
+// The files are in this script only, until the owner publishes them. When the
+// page is loaded again, it asks the sandbox for them again.
+
+import { listOf, sendMissing } from './changes.js';
+import { takeFiles, tell } from './incoming.js';
+import { CHANGED_MEANWHILE, DID_NOT_ANSWER, dateOf, isAnswer, problem } from './words.js';
+
+const WAITING = 'Waiting for the pages from the tab where you built your site.';
+const SILENCE =
+  'The tab where you built your site did not answer. Go back to it once, then return here. If ' +
+  'that does not help, or that tab is closed, open it again and start from there.';
+const NEWER =
+  'Newer pages came from the tab where you built your site. Look at them before you publish.';
+const ALREADY_ONLINE = 'Nothing changed: these pages are already online.';
+const TAKES_LONG =
+  'This takes unusually long. You can go on waiting, or load this page again. That is safe: ' +
+  'nothing is published twice, and the pages come again from the tab where you built your site ' +
+  'if it is still open.';
+
+/** What to say when pages did not go online: what happened, and what to do. */
+const MAY_BE_ONLINE = [
+  'The site did not answer, so the new pages may already be online.',
+  'Press "Publish" again: nothing is published twice.',
+];
+const GO_ON = [
+  'The site did not answer. The new pages are still here.',
+  'Check your connection and press "Publish" again: it goes on with the files that are missing.',
+];
+const NOT_KEPT = [
+  'The site did not keep all of the files.',
+  'Please wait a minute and press "Publish" again.',
+];
+const NO_ROOM = [
+  'There is no room for these pages where your site runs. Your site stays as it is.',
+  'Make some room there, and then press "Publish" again.',
+];
+
+/** How often files are sent that the site says are still missing. */
+const ROUNDS = 3;
+
+/** How often it is said how far the files are. A bar shows each of them. */
+const MS_BETWEEN = 5000;
+
+/** In the tab's own storage while there are pages that are not online yet. */
+const HAS_PAGES = 'impresspress-site:has-pages';
+
+/** `files` as the site is told of them, without their content. */
+function entries(files) {
+  return files.map(({ path, sha256, size }) => ({ path, sha256, size }));
+}
+
+/** Whether these are the same files, in whatever order. */
+function areSame(some, others) {
+  const inOrder = (files) =>
+    JSON.stringify(entries(files).sort((a, b) => (a.path < b.path ? -1 : 1)));
+  return inOrder(some) === inOrder(others);
+}
+
+function published(number) {
+  return `Published. This is version ${number}.`;
+}
+
+/**
+ * The part of the page that new pages are for. `page` is what it needs of the
+ * rest: `site.js` has each of these functions.
+ */
+export function newPages(page) {
+  const { window, find } = page;
+  const { document } = window;
+  const addresses = document
+    .getElementById('sandboxes')
+    .dataset.addresses.split(/\s+/)
+    .filter(Boolean);
+
+  // How many sets of pages came.
+  let arrivals = 0;
+  // The newest set, until it is online or dropped: where it is from, the
+  // version it was made from, its files, and the how manieth it is.
+  let held = null;
+  // The set that the state on the page is about, `mine`, which another may have
+  // followed since. `update` makes the buttons fit that.
+  let shown = null;
+  // What became of the set that is shown, in the two parts of `MAY_BE_ONLINE`.
+  let outcome = ['', ''];
+  // Sets that this tab published, or may have: `number` is their version when
+  // that is known. The sandbox cannot know of a version at once, so the pages
+  // it hands over next can still start from one of `bases`, which this version
+  // replaced. `arrivals` is how many had come when the sandbox was told.
+  let sent = [];
+  // What is said about pages while there are none.
+  let expected = '';
+
+  /** Ask the sandbox for its pages, if this tab has or had to do with one. */
+  function expect() {
+    const ask = takeFiles({
+      window,
+      addresses,
+      onFiles: receive,
+      onSilence: () => sayExpected(SILENCE),
+    });
+    const askAgain = () => {
+      if (expected !== SILENCE || !window.opener) return;
+      if (document.visibilityState !== 'visible') return;
+      sayExpected(WAITING);
+      ask();
+    };
+    // A phone may have stopped the sandbox's tab until somebody goes there.
+    document.addEventListener('visibilitychange', askAgain);
+    window.addEventListener('focus', askAgain);
+    if (!window.opener && !window.sessionStorage.getItem(HAS_PAGES)) return;
+    expected = WAITING;
+    ask();
+  }
+
+  function sayExpected(text) {
+    expected = text;
+    showNote();
+  }
+
+  /** Another state is on the page. */
+  function isDrawn() {
+    shown = null;
+    showNote();
+  }
+
+  /** Say that pages are here or waited for, where the state has a place for it. */
+  function showNote() {
+    const note = find('[data-pages]');
+    if (!note) return;
+    note.textContent = held
+      ? `New pages from ${held.from} are here. Open your site to see what changes.`
+      : expected;
+    note.hidden = !note.textContent;
+  }
+
+  /** Keep the pages that came, and show them unless the owner is busy. */
+  async function receive({ from, base, files }) {
+    const arrival = (arrivals += 1);
+    expected = '';
+    const came = { from, base, arrival, files: await listOf(files) };
+    if (arrival !== arrivals) return;
+    const isLikeThese = (other) =>
+      other && from === other.from && base === other.base && areSame(came.files, other.files);
+    if (isLikeThese(held)) return;
+    held = isLikeThese(shown?.mine) ? shown.mine : came;
+    window.sessionStorage.setItem(HAS_PAGES, 'yes');
+    // These have a place for the note, and the owner goes on from there.
+    if (['enter', 'messages'].includes(page.state())) return showNote();
+    if (page.isSending()) return;
+    if (page.state() === 'changes') return offerNewer();
+    // Anywhere else the owner is busy, and sees them afterwards.
+    if (['', 'open', 'cannot'].includes(page.state())) return page.open();
+  }
+
+  /**
+   * What the page shows is what goes online. So newer pages do not take its
+   * place by themselves: a button does that, and until then nothing is
+   * published.
+   */
+  function offerNewer() {
+    shown.update();
+    const [what, next] = outcome;
+    page.say([what, held === shown.mine ? next : NEWER].join(' ').trim());
+  }
+
+  /** A change is done, during which nothing was moved. */
+  function settle() {
+    if (page.state() === 'open' && held) return page.open();
+    if (page.state() === 'changes' && held !== shown.mine) offerNewer();
+  }
+
+  /** The pages `mine` are done with. Others that came meanwhile are not. */
+  function letGo(mine) {
+    if (held !== mine) return;
+    held = null;
+    window.sessionStorage.removeItem(HAS_PAGES);
+  }
+
+  /** `mine` as a set that takes the place of `live`. */
+  function toSend(mine, live) {
+    const bases = new Set([mine.base]);
+    // Pages of another start replace what is online, and do not follow it.
+    if (live && startOf(mine, live) !== 'other') {
+      bases.add(live.number);
+      for (const it of sent.filter(({ number }) => number === live.number)) {
+        for (const base of it.bases) bases.add(base);
+      }
+    }
+    return { from: mine.from, bases, files: entries(mine.files), number: null, arrivals: 0 };
+  }
+
+  /** The set `it` is online, as the version `number`. */
+  function isOnline(it, number, text) {
+    sent = [{ ...it, number, arrivals }];
+    tell(window, it.from, 'published', { version: number });
+    page.keepNews(text);
+    if (held?.from === it.from && areSame(held.files, it.files)) letGo(held);
+  }
+
+  /**
+   * Look whether `live` is a set that this tab sent without hearing what
+   * became of it.
+   */
+  function recognise(live) {
+    const it = sent.find(({ number, files }) => !number && live && areSame(files, live.files));
+    if (it) isOnline(it, live.number, published(live.number));
+  }
+
+  /**
+   * What the start of the pages `mine` is to `live`: `live` itself, which they
+   * change; one after which something was `undone`; an `older` one; or none,
+   * and so they are of an `other` site.
+   */
+  function startOf({ from, base, arrival }, live) {
+    if (!live || base === live.number) return 'live';
+    const starts = [base];
+    for (const it of sent) {
+      if (it.from !== from || !it.number || !it.bases.has(base)) continue;
+      // Once the sandbox knows of a version, no start means another site.
+      if (base !== null || arrival <= it.arrivals) starts.push(it.number);
+    }
+    if (starts.includes(live.number)) return 'live';
+    // A publication goes back to the version just before it. An undo keeps the
+    // `back_to` of the version whose content it brings back, so what lies
+    // between is that content or was built on it: nothing there is unseen.
+    if (starts.some((it) => it > live.back_to && it < live.number)) return 'undone';
+    return base === null ? 'other' : 'older';
+  }
+
+  /** What the pages that are here would change, or why they cannot go online. */
+  async function show(live) {
+    const mine = held;
+    const asked = { files: entries(mine.files) };
+    const { status, says: check } = await page.ask('POST', 'check', asked);
+    if (status === null) return;
+    if (status === 401) return page.enter();
+    if (status !== 200) return page.show('failed');
+    if (held !== mine || check.live !== (live?.number ?? 0)) return page.showSite();
+
+    if (check.refused.length > 0) {
+      return showWhyNot(mine, {
+        why: 'They break rules of your site.',
+        refused: check.refused,
+        next:
+          'Put this right in the tab where you built your site, and send the pages from there ' +
+          'again.',
+      });
+    }
+    const isSame = [check.added, check.changed, check.removed].every((it) => it.length === 0);
+    if (isSame && check.missing.length === 0) {
+      isOnline(toSend(mine, live), live.number, ALREADY_ONLINE);
+      return page.showSite();
+    }
+    const start = isSame ? 'live' : startOf(mine, live);
+    if (start === 'older') {
+      return showWhyNot(mine, {
+        why:
+          `Version ${live.number} has been online since ${dateOf(live.published_at)}, after these pages ` +
+          'were started. Publishing them now would undo it.',
+        refused: [],
+        next:
+          'To publish your change too, make it again in pages that start from what is online ' +
+          'now.',
+      });
+    }
+    showChanges(mine, live, check, start);
+  }
+
+  function showWhyNot(mine, { why, refused, next }) {
+    page.show('cannot');
+    shown = { mine };
+    find('[data-from]').textContent = `New pages from ${mine.from}`;
+    find('[data-why]').textContent = why;
+    fill('refused', refused);
+    find('[data-next]').textContent = next;
+  }
+
+  function showChanges(mine, live, check, start) {
+    page.show('changes');
+    find('[data-from]').textContent = `New pages from ${mine.from}`;
+    for (const kind of ['changed', 'added', 'removed']) fill(kind, check[kind]);
+    if (check.added.length + check.changed.length + check.removed.length > 0) {
+      find('[data-lost]').remove();
+    }
+    const button = find('form button[type=submit]');
+    const newer = find('[data-newer]');
+    const tick = find('#replaces');
+    const isReplacing = start !== 'live';
+    if (start === 'undone') {
+      find('[data-start]').textContent =
+        `Something was undone on ${dateOf(live.published_at)}, after these pages were started. ` +
+        'Publishing them replaces the whole site.';
+    }
+    if (!isReplacing) find('[data-replaces]').remove();
+    const update = () => {
+      newer.hidden = held === mine;
+      button.disabled = held !== mine || (isReplacing && !tick.checked);
+    };
+    tick.addEventListener('change', update);
+    shown = { mine, update };
+    outcome = ['', ''];
+    update();
+    const missing = new Set(check.missing);
+    page.whenSent(() => publish(mine, live, missing), TAKES_LONG);
+  }
+
+  /** Show `texts` in the list `kind`, closed when there are many. */
+  function fill(kind, texts) {
+    const list = find(`[data-list=${kind}]`);
+    if (texts.length === 0) return list.remove();
+    list.open = texts.length <= 10;
+    list.querySelector('[data-count]').textContent = texts.length;
+    list.querySelector('ul').replaceChildren(
+      ...texts.map((text) => {
+        const item = document.createElement('li');
+        item.textContent = text;
+        return item;
+      }),
+    );
+  }
+
+  /**
+   * Send the files that are `missing`, and publish in the place of `live`.
+   * Pressed again, it goes on where it stopped.
+   */
+  async function publish(mine, live, missing) {
+    const set = toSend(mine, live);
+    for (let round = 0; round < ROUNDS; round += 1) {
+      const stopped = await sendFiles(mine.files, missing);
+      if (stopped) return notSent(stopped);
+      page.say('Publishing…');
+      const asked = { base: live?.number ?? 0, files: set.files };
+      const { status, says } = await page.ask('POST', 'versions', asked);
+      if (status === 200 || status === 201) {
+        isOnline(set, says.number, published(says.number));
+        return page.showSite();
+      }
+      if (status === 401) return page.signedOut();
+      if (!isAnswer(status)) {
+        sent.push(set);
+        failed(MAY_BE_ONLINE);
+        return false;
+      }
+      if (says.error === 'outdated' || says.error === 'refused') {
+        // The page says why, or shows anew what would change.
+        if (says.error === 'outdated' && mine.base === null) page.keepNews(CHANGED_MEANWHILE);
+        return page.showSite();
+      }
+      if (says.error !== 'missing') return failed([problem(status), '']);
+      for (const sha256 of says.files) missing.add(sha256);
+    }
+    failed(NOT_KEPT);
+  }
+
+  async function sendFiles(files, missing) {
+    if (missing.size === 0) return null;
+    const bar = find('[data-progress]');
+    const all = missing.size;
+    let saidAt = -Infinity;
+    const showHowFar = () => {
+      bar.value = all - missing.size;
+      // A screen reader reads each of them out.
+      if (Date.now() - saidAt < MS_BETWEEN) return;
+      saidAt = Date.now();
+      page.say(`Sending the new pages: ${bar.value} of ${all} files.`);
+    };
+    bar.max = all;
+    bar.hidden = false;
+    showHowFar();
+    const put = async (file) => (await page.ask('PUT', `files/${file.sha256}`, file.bytes)).status;
+    const stopped = await sendMissing(files, missing, put, showHowFar);
+    bar.hidden = true;
+    return stopped;
+  }
+
+  function notSent({ status, file }) {
+    if (status === 401) return page.signedOut();
+    if (status === 413) return failed([`${file.path} is larger than your site takes.`, '']);
+    if (status === 507) return failed(NO_ROOM);
+    failed(isAnswer(status) ? [problem(status), ''] : GO_ON);
+  }
+
+  function failed(why) {
+    outcome = why;
+    page.explain(why.join(' ').trim());
+  }
+
+  /** Do not publish the pages that are shown. */
+  function drop() {
+    const { mine } = shown;
+    if (sent.some((it) => !it.number && areSame(it.files, mine.files))) {
+      page.keepNews(DID_NOT_ANSWER);
+    }
+    letGo(mine);
+    return page.open();
+  }
+
+  return {
+    expect,
+    isDrawn,
+    settle,
+    recognise,
+    areHere: () => held !== null,
+    show,
+    drop,
+  };
+}

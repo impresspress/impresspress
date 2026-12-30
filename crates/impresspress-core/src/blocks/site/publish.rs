@@ -37,6 +37,19 @@ struct Online {
 struct Earlier {
     number: i64,
     published_at: String,
+    /// The new version that *Undo* makes has this `back_to` too, and no other
+    /// version after the live one has it.
+    back_to: i64,
+}
+
+impl From<Version> for Earlier {
+    fn from(version: Version) -> Self {
+        Self {
+            number: version.number,
+            published_at: version.published_at,
+            back_to: version.back_to,
+        }
+    }
 }
 
 /// `GET /b/site/api/versions`.
@@ -46,10 +59,7 @@ pub(super) async fn online(ctx: &dyn Context) -> Result<OutputStream, WaferError
         Some(live) => versions::earlier(ctx, live).await?,
         None => Vec::new(),
     };
-    let undo_to = earlier.into_iter().flatten().next().map(|earlier| Earlier {
-        number: earlier.number,
-        published_at: earlier.published_at,
-    });
+    let undo_to = earlier.into_iter().flatten().next().map(Earlier::from);
     Ok(ok_json(&Online {
         live,
         undo_to,
@@ -200,6 +210,8 @@ pub(super) async fn publish(
 struct Undo {
     /// The version that is undone: the live one, as the page shows it.
     base: i64,
+    /// The version that comes back, as the page shows it.
+    to: i64,
 }
 
 /// `POST /b/site/api/undo`.
@@ -213,7 +225,7 @@ pub(super) async fn undo(
         Ok(sent) => sent,
         Err(refused) => return Ok(refused),
     };
-    let undone = versions::undo(ctx, shared, sent.base).await?;
+    let undone = versions::undo(ctx, shared, sent.base, sent.to).await?;
     Ok(undone.map_or_else(not_published, created))
 }
 
@@ -228,6 +240,13 @@ fn not_published(why: NotPublished) -> OutputStream {
         NotPublished::Missing(files) => (409, json!({ "error": "missing", "files": files })),
         NotPublished::Refused(why) => (400, json!({ "error": "refused", "refused": why })),
         NotPublished::NothingToUndo => return refused(409, "nothing_to_undo"),
+        NotPublished::AnotherVersion(found) => {
+            let undo_to = Earlier::from(found);
+            (
+                409,
+                json!({ "error": "another_version", "undo_to": undo_to }),
+            )
+        }
         // The page has none of their files to send. The site stays as it is.
         NotPublished::Damaged => return refused(409, "damaged"),
     };
@@ -284,8 +303,8 @@ mod tests {
         ("POST", "versions".into(), body.to_string().into())
     }
 
-    fn undo(base: i64) -> Request {
-        let body = json!({ "base": base }).to_string();
+    fn undo(base: i64, to: i64) -> Request {
+        let body = json!({ "base": base, "to": to }).to_string();
         ("POST", "undo".into(), body.into())
     }
 
@@ -415,7 +434,7 @@ mod tests {
     async fn undo_pressed_twice_at_once_undoes_once() {
         let site = Site::new().await;
         site.publish_three().await;
-        let answers = site.at_once(undo(3), undo(3), 3).await;
+        let answers = site.at_once(undo(3, 2), undo(3, 2), 3).await;
         let live = json!(site.live().await);
         assert_eq!(live["files"], list(&page("two")));
         let outdated = json!({ "error": "outdated", "live": live });
@@ -498,7 +517,7 @@ mod tests {
             site.send_all(&page("two")).await;
             assert_eq!(queries(publication(1, &page("two")), 201).await, publish);
             let online = queries(("GET", "versions".into(), vec![]), 200).await;
-            let undo = queries(undo(2), 201).await;
+            let undo = queries(undo(2, 1), 201).await;
             assert_eq!([online, undo], [5, 13], "{count} files");
         }
     }

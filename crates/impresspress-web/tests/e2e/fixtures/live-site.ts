@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomInt } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -38,12 +38,16 @@ export class LiveSite {
 
   /**
    * Start the site, which takes the one-time code with this fingerprint. The
-   * second time it is at the address it had.
+   * second time it is at the address it had. `settings` are for this start.
    */
-  async start(fingerprint: string) {
+  async start(fingerprint: string, settings: Record<string, string> = {}) {
     const server = spawn(SERVER, [`0.0.0.0:${this.port}`], {
       cwd: this.folder,
-      env: { PATH: process.env.PATH, IMPRESSPRESS__SITE__CODE_FINGERPRINT: fingerprint },
+      env: {
+        PATH: process.env.PATH,
+        IMPRESSPRESS__SITE__CODE_FINGERPRINT: fingerprint,
+        ...settings,
+      },
       stdio: ['ignore', 'pipe', 'inherit'],
     });
     this.server = server;
@@ -57,6 +61,15 @@ export class LiveSite {
         if (listens) resolve(Number(listens[1]));
       });
     });
+  }
+
+  /** Put something else in the place of the stored file with `content`. */
+  damage(content: string) {
+    const name = createHash('sha256').update(content).digest('hex');
+    const files = readdirSync(this.folder, { recursive: true, encoding: 'utf8' });
+    const stored = files.filter((file) => file.endsWith(name));
+    if (stored.length !== 1) throw new Error(`${stored.length} files hold this`);
+    writeFileSync(join(this.folder, stored[0]), 'garbage');
   }
 
   async stop() {

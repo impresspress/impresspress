@@ -21,6 +21,9 @@ const MOST_FILE_KB: u32 = 8_192;
 /// lowered.
 pub const MOST_FILE_BYTES: usize = MOST_FILE_KB as usize * 1024;
 
+/// Where a site takes pages from when [`SANDBOX_ADDRESSES_KEY`] is empty.
+const SANDBOX: &str = "https://sandbox.impresspress.org";
+
 /// The settings the block declares.
 pub fn config_vars() -> Vec<ConfigVar> {
     let standard = Limits::STANDARD;
@@ -60,7 +63,7 @@ pub fn config_vars() -> Vec<ConfigVar> {
             SANDBOX_ADDRESSES_KEY,
             "The addresses of the sandboxes this site takes pages from, separated by spaces. \
              Each starts with https://, or with http:// on this computer, and has no path.",
-            "https://sandbox.impresspress.org",
+            SANDBOX,
         )
         .name("Sandbox addresses")
         .optional(),
@@ -133,6 +136,17 @@ pub async fn limits(ctx: &dyn Context) -> Result<Limits, WaferError> {
         max_files: files.map_or(standard.max_files, |n| n as usize),
         max_site_bytes: site_mb.map_or(standard.max_site_bytes, |n| u64::from(n) * 1024 * 1024),
         max_file_bytes: file_kb.map_or(standard.max_file_bytes, |n| n as usize * 1024),
+    })
+}
+
+/// The addresses of the sandboxes whose pages the site takes, separated by
+/// spaces.
+pub(super) async fn sandbox_addresses(ctx: &dyn Context) -> Result<String, WaferError> {
+    let addresses = config::get_default(ctx, SANDBOX_ADDRESSES_KEY, "").await?;
+    Ok(if addresses.trim().is_empty() {
+        SANDBOX.to_string()
+    } else {
+        addresses
     })
 }
 

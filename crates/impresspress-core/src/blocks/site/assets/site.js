@@ -5,19 +5,37 @@
 // request that needs it. It is never in an address that is sent, nor stored.
 
 import { messagesFrom, showMessages } from './messages.js';
+import { newPages } from './pages.js';
 import { fingerprint, make } from './secrets.js';
+import { CHANGED_MEANWHILE, DID_NOT_ANSWER, dateOf, isAnswer, problem } from './words.js';
 
 const HERE = '/b/site';
-const NO_ANSWER = 'The site did not answer. Please check your connection and try again.';
-const NOT_TAKEN = 'The site did not take this. Please close this page and open it again.';
 const NOT_THIS_KEY = 'That is not the key of this site.';
 const SIGNED_OUT = 'You were signed out. Open your site again with your key.';
 const KEY_SET = 'The key you saved is set. It opens your site.';
 const KEY_NOT_SET = 'The key you just saw was not set. If you saved it, delete it.';
 const KEY_REPLACED = 'The key was replaced. You can delete the old one now.';
-const MAY_BE_REPLACED = 'The site did not answer, so the key may already be replaced. Keep both keys';
+const MAY_BE_REPLACED =
+  'The site did not answer, so the key may already be replaced. Keep both keys';
 const KEY_NOT_REPLACED =
   'The key was not replaced. Keep the old one. If you saved the new one, delete it.';
+const MAY_BE_BACK =
+  'The site did not answer, so the version may already be back online. Press "Put it back ' +
+  'online" again: it goes back only once.';
+const UNDO_TAKES_LONG =
+  'This takes unusually long. You can go on waiting, or load this page again. That is safe: it ' +
+  'shows which version is online then.';
+
+/** What to say when nothing can be undone. */
+const NOT_UNDONE = {
+  damaged:
+    'The versions before this one are damaged and cannot come back. Your site stays as it is.',
+  nothing_to_undo: 'There is no earlier version to go back to. Your site stays as it is.',
+  outdated: CHANGED_MEANWHILE,
+};
+
+/** After this long without an answer the page says that it takes long. */
+const MS_OF_PATIENCE = 30_000;
 
 const REFUSED_LINK = {
   code_used:
@@ -38,16 +56,6 @@ export function takeCode({ location, history }) {
   return code;
 }
 
-/** Whether the site answered, so that it is known what became of a request. */
-function isAnswer(status) {
-  return status > 0 && status < 500;
-}
-
-/** What to say when a request came to nothing for no reason of the person's. */
-function problem(status) {
-  return isAnswer(status) ? NOT_TAKEN : NO_ANSWER;
-}
-
 /** What one version of a site is, in a sentence. */
 export function describe(live) {
   if (!live) return 'Nothing is online yet.';
@@ -57,11 +65,7 @@ export function describe(live) {
       ? `${Math.max(1, Math.round(bytes / 1024))} KB`
       : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
   const files = live.files.length === 1 ? '1 file' : `${live.files.length} files`;
-  const when = new Date(live.published_at).toLocaleString('en-GB', {
-    dateStyle: 'long',
-    timeStyle: 'short',
-  });
-  return `Online since ${when}: ${files}, ${size}.`;
+  return `Online since ${dateOf(live.published_at)}: ${files}, ${size}.`;
 }
 
 export async function start(window) {
@@ -79,6 +83,8 @@ export async function start(window) {
     lostLink: () => lost('lostLink'),
     replace,
     leave,
+    undo: () => undo(online),
+    drop: () => pages.drop(),
     messages,
   };
   // Counts what moves the page on: an answer to something asked before that
@@ -91,6 +97,30 @@ export async function start(window) {
   // While a change is on its way, a link that is opened waits for its outcome.
   let isSending = false;
   let linkWaits = false;
+  // The state that is shown.
+  let state = '';
+  // What the site said about what is online, in the state `open`.
+  let online = null;
+  // What to say when a change waits long for an answer, and the timer for it.
+  let takesLong = '';
+  let patience;
+
+  const pages = newPages({
+    window,
+    find,
+    ask,
+    whenSent,
+    say,
+    explain,
+    keepNews: (text) => (news = text),
+    show,
+    showSite,
+    open,
+    enter,
+    signedOut,
+    state: () => state,
+    isSending: () => isSending,
+  });
 
   // The link can be opened in a tab that shows this page. That loads nothing.
   window.addEventListener('hashchange', () => {
@@ -100,11 +130,13 @@ export async function start(window) {
     linkWaits = isSending;
     if (!isSending) return open();
   });
+  if (window.isSecureContext) pages.expect();
   await open();
 
   /** Show the state `name`. */
   function show(name) {
     turn += 1;
+    state = name;
     page.replaceChildren(document.getElementById(`state-${name}`).content.cloneNode(true));
     const heading = find('h1');
     document.title = heading.textContent;
@@ -119,12 +151,19 @@ export async function start(window) {
     for (const button of all('[data-copies]')) {
       button.addEventListener('click', () => copy(find(`#${button.dataset.copies}`)));
     }
+    pages.isDrawn();
     if (news) say(news);
     if (name !== 'failed' && !linkWaits) news = '';
   }
 
   function say(text) {
     find('#says').textContent = text;
+  }
+
+  /** Say why a change came to nothing, also when a link moves the page on now. */
+  function explain(text) {
+    say(text);
+    if (linkWaits) news = text;
   }
 
   async function copy(field) {
@@ -141,47 +180,64 @@ export async function start(window) {
   /**
    * Send a request to the site: its status, and what it says. The status is 0
    * without an answer, and `null` when the page went on in the meantime.
+   * `body` is the content of a file, or it is sent as JSON.
    */
   async function ask(method, name, body) {
     const mine = turn;
+    const isFile = body instanceof ArrayBuffer;
     let answer;
     try {
       const sent = await window.fetch(`${HERE}/api/${name}`, {
         method,
-        headers: body && { 'Content-Type': 'application/json' },
-        body: body && JSON.stringify(body),
+        headers: body && {
+          'Content-Type': isFile ? 'application/octet-stream' : 'application/json',
+        },
+        body: isFile ? body : body && JSON.stringify(body),
       });
       const isJson = (sent.headers.get('Content-Type') ?? '').startsWith('application/json');
       answer = { status: sent.status, says: isJson ? await sent.json() : {} };
     } catch {
       answer = { status: 0, says: {} };
     }
+    if (takesLong) waitFor(takesLong);
     return mine === turn ? answer : { status: null, says: {} };
+  }
+
+  /** Say `text` when the site does not answer for long. Nothing is given up. */
+  function waitFor(text) {
+    window.clearTimeout(patience);
+    takesLong = text;
+    if (text) patience = window.setTimeout(() => say(text), MS_OF_PATIENCE);
   }
 
   /**
    * Do `send`, which asks the site for a change, one at a time. Until its
    * outcome is shown nothing else moves the page on. `send` gives `false` when
-   * the outcome is not known; then a link that waits goes on waiting.
+   * the outcome is not known; then a link that waits goes on waiting. `slow` is
+   * what to say when the site takes long.
    */
-  async function change(send) {
+  async function change(send, slow = '') {
     if (isSending) return;
     isSending = true;
     turn += 1;
     enableButtons(false);
     say('One moment…');
+    waitFor(slow);
     const isKnown = (await send()) !== false;
+    waitFor('');
     enableButtons(true);
     isSending = false;
     if (linkWaits && isKnown) await open();
+    // Pages can have come meanwhile.
+    else await pages.settle();
   }
 
   function enableButtons(isEnabled) {
     for (const button of all('[data-do], [data-copies]')) button.disabled = !isEnabled;
   }
 
-  /** Do `send` when the form is sent. */
-  function whenSent(send) {
+  /** Do `send` when the form is sent, as [`change`] does it. */
+  function whenSent(send, slow) {
     const button = find('form button[type=submit]');
     find('form').addEventListener('submit', async (event) => {
       event.preventDefault();
@@ -191,7 +247,7 @@ export async function start(window) {
         const isKnown = await send();
         button.removeAttribute('aria-disabled');
         return isKnown;
-      });
+      }, slow);
     });
   }
 
@@ -303,18 +359,62 @@ export async function start(window) {
     if (status === null) return;
     if (status === 401) return enter();
     if (status !== 200) return show('failed');
+    pages.recognise(says.live);
+    if (pages.areHere()) return pages.show(says.live);
     show('open');
+    online = says;
     find('[data-live]').textContent = describe(says.live);
     if (!says.live) find('[data-look]').remove();
+    if (!says.undo_to) find('[data-do=undo]').remove();
+  }
+
+  function signedOut() {
+    news = SIGNED_OUT;
+    enter();
+  }
+
+  /** Ask whether the version `undo_to` shall come back, and bring it back. */
+  function undo({ live, undo_to: to }) {
+    show('undo');
+    const version = `version ${to.number} of ${dateOf(to.published_at)}`;
+    find('[data-question]').textContent = `Put ${version} back online?`;
+    whenSent(async () => {
+      news = '';
+      const { status, says } = await ask('POST', 'undo', { base: live.number, to: to.number });
+      // After an answer that got lost, what is online now is this very undo.
+      const isDone =
+        says.error === 'outdated' &&
+        says.live?.number === live.number + 1 &&
+        says.live.back_to === to.back_to;
+      if (status === 201 || isDone) {
+        news = `V${version.slice(1)} is back online.`;
+        return showSite();
+      }
+      if (status === 401) return signedOut();
+      if (says.error === 'another_version') {
+        const other = says.undo_to;
+        news =
+          other.number < to.number
+            ? `V${version.slice(1)} is damaged and cannot come back. An older one can.`
+            : `Version ${other.number} of ${dateOf(other.published_at)} can come back again.`;
+        return undo({ live, undo_to: other });
+      }
+      if (says.error in NOT_UNDONE) {
+        news = NOT_UNDONE[says.error];
+        return showSite();
+      }
+      if (!isAnswer(status)) {
+        news = DID_NOT_ANSWER;
+        say(MAY_BE_BACK);
+        return false;
+      }
+      explain(problem(status));
+    }, UNDO_TAKES_LONG);
   }
 
   /** What visitors wrote. Until it is there the page stays as it is. */
   async function messages() {
-    const refused = (status) => {
-      if (status !== 401) return say(problem(status));
-      news = SIGNED_OUT;
-      enter();
-    };
+    const refused = (status) => (status === 401 ? signedOut() : say(problem(status)));
     say('One moment…');
     const { status, says } = await ask('GET', messagesFrom(0));
     if (status === null) return;

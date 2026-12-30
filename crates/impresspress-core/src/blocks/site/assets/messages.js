@@ -4,6 +4,8 @@
 // never as markup, and stands in a <bdi>, so that one written from right to
 // left does not turn what is around it.
 
+import { dateOf } from './words.js';
+
 /** How many are shown at a time. */
 const PAGE = 50;
 
@@ -26,14 +28,6 @@ export function letterTo(address, host) {
   if (!new RegExp(`^${part}@${part}$`, 'u').test(address)) return null;
   const to = address.split('@').map(encodeURIComponent).join('@');
   return `mailto:${to}?subject=${encodeURIComponent(`Your message to ${host}`)}`;
-}
-
-/** When a message was sent, where and how the reader tells the time. */
-export function whenSent(time) {
-  return new Date(time).toLocaleString(undefined, {
-    dateStyle: 'long',
-    timeStyle: 'short',
-  });
 }
 
 /** How many messages there are, in a sentence. */
@@ -78,7 +72,7 @@ export function shown(document, host, { name, email, message, created_at: sent }
   const address = letterTo(email, host);
   const from = element(document, address ? 'a' : 'span', element(document, 'bdi', email));
   if (address) from.href = address;
-  const time = element(document, 'time', whenSent(sent));
+  const time = element(document, 'time', dateOf(sent));
   time.dateTime = sent;
   const text = element(document, 'p', element(document, 'bdi', message));
   text.className = 'wrote';

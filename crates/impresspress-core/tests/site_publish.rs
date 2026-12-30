@@ -93,8 +93,9 @@ impl Browser {
         json(&published)
     }
 
-    async fn undo(&mut self, site: &Site, base: i64) -> HttpResponseParts {
-        let body = json!({ "base": base });
+    /// Undo the live version `base`, to bring back the version `to`.
+    async fn undo(&mut self, site: &Site, base: i64, to: i64) -> HttpResponseParts {
+        let body = json!({ "base": base, "to": to });
         self.ask(site, "POST", "/b/site/api/undo", &body).await
     }
 
@@ -181,13 +182,13 @@ async fn a_site_is_published_changed_and_undone_over_http() {
     );
     let second = owner.publish(&site, 1, changed).await;
     assert_eq!(page(&site, "/").await, (200, "second page".into()));
-    let undo_to = json!({ "number": 1, "published_at": first["published_at"] });
+    let undo_to = json!({ "number": 1, "published_at": first["published_at"], "back_to": 0 });
     assert_eq!(
         owner.online(&site).await,
         json!({ "live": second, "undo_to": undo_to, "limits": limits })
     );
 
-    let undone = owner.undo(&site, 2).await;
+    let undone = owner.undo(&site, 2, 1).await;
     assert_eq!(undone.status, 201, "{}", text(&undone));
     assert_eq!(json(&undone)["files"], list(FIRST));
     assert_eq!(page(&site, "/").await, (200, "first page".into()));
@@ -195,7 +196,7 @@ async fn a_site_is_published_changed_and_undone_over_http() {
         owner.online(&site).await,
         json!({ "live": json(&undone), "undo_to": null, "limits": limits })
     );
-    refuses(&owner.undo(&site, 3).await, 409, "nothing_to_undo");
+    refuses(&owner.undo(&site, 3, 1).await, 409, "nothing_to_undo");
 }
 
 #[tokio::test]
@@ -216,11 +217,16 @@ async fn pressing_undo_twice_on_one_page_undoes_once() {
     for (base, page) in [(0, "one"), (1, "two"), (2, "three")] {
         owner.publish(&site, base, &[("index.html", page)]).await;
     }
-    let undone = owner.undo(&site, 3).await;
+    let undo_to = owner.online(&site).await["undo_to"].clone();
+    assert_eq!(undo_to["back_to"], 1);
+    let undone = owner.undo(&site, 3, 2).await;
     assert_eq!(undone.status, 201);
+    // By this whoever did not get the answer knows that it was this undo.
+    assert_eq!(json(&undone)["number"], 4);
+    assert_eq!(json(&undone)["back_to"], undo_to["back_to"]);
     // Version 3 is not kept any more, so its number is free, as 10 is.
     for base in [3, 2, 9] {
-        is_outdated(&owner.undo(&site, base).await, &json(&undone));
+        is_outdated(&owner.undo(&site, base, 2).await, &json(&undone));
     }
     assert_eq!(page(&site, "/").await, (200, "two".into()));
 }
@@ -261,24 +267,36 @@ async fn undo_steps_over_a_version_with_a_damaged_file() {
     assert_eq!(owner.online(&site).await["undo_to"]["number"], 1);
     assert_eq!(files().await, before);
 
-    let undone = owner.undo(&site, 3).await;
+    let undone = owner.undo(&site, 3, 1).await;
     assert_eq!(undone.status, 201, "{}", text(&undone));
     assert_eq!(json(&undone)["back_to"], 0);
     assert_eq!(page(&site, "/").await, (200, "one".into()));
 }
 
 /// Nobody has read the damaged file yet. Undo does, before anything goes
-/// online, and what is online already it does not read.
+/// online, and what is online already it does not read. Then it asks for the
+/// owner's yes to the version before.
 #[tokio::test]
 async fn undo_reads_what_it_brings_back() {
     let (site, mut owner) = with_three_versions().await;
     site.damage("two").await;
     let read_before = site.ctx.storage_reads().len();
-    let undone = owner.undo(&site, 3).await;
-    assert_eq!(undone.status, 201, "{}", text(&undone));
+    let live = owner.online(&site).await["live"].clone();
+    let no_version = json!({ "base": 3 });
+    let answer = owner.ask(&site, "POST", "/b/site/api/undo", &no_version);
+    refuses(&answer.await, 400, "not_understood");
+    let other = owner.undo(&site, 3, 2).await;
+    assert_eq!(other.status, 409, "{}", text(&other));
     let reads = site.ctx.storage_reads().split_off(read_before);
     let read: Vec<_> = reads.iter().filter_map(|r| r.rsplit('/').next()).collect();
     assert_eq!(read, [sha256_hex(b"two"), sha256_hex(b"one")]);
+    let online = owner.online(&site).await;
+    assert_eq!(online["live"], live);
+    assert_eq!(online["undo_to"]["number"], 1);
+    let undo_to = json!({ "error": "another_version", "undo_to": online["undo_to"] });
+    assert_eq!(json(&other), undo_to);
+    assert_eq!(page(&site, "/").await, (200, "three".into()));
+    assert_eq!(owner.undo(&site, 3, 1).await.status, 201);
     assert_eq!(page(&site, "/").await, (200, "one".into()));
 
     // And with no whole version left, the site stays.
@@ -287,7 +305,7 @@ async fn undo_reads_what_it_brings_back() {
         site.damage(content).await;
     }
     let live = owner.online(&site).await["live"].clone();
-    refuses(&owner.undo(&site, 3).await, 409, "damaged");
+    refuses(&owner.undo(&site, 3, 2).await, 409, "damaged");
     let online = owner.online(&site).await;
     assert_eq!((&online["live"], &online["undo_to"]), (&live, &Value::Null));
     assert_eq!(page(&site, "/").await, (200, "three".into()));
@@ -306,13 +324,13 @@ async fn undo_to_a_damaged_version_says_so_and_leaves_the_site() {
     let read = owner.ask(&site, "GET", &address, &Value::Null).await;
     refuses(&read, 503, "unreadable");
 
-    refuses(&owner.undo(&site, 2).await, 409, "damaged");
+    refuses(&owner.undo(&site, 2, 1).await, 409, "damaged");
     assert_eq!(owner.online(&site).await["live"], second);
     assert_eq!(page(&site, "/").await, (200, "second page".into()));
 
     // The same file sent again puts it right.
     assert_eq!(owner.put(&site, "first page").await.status, 204);
-    assert_eq!(owner.undo(&site, 2).await.status, 201);
+    assert_eq!(owner.undo(&site, 2, 1).await.status, 201);
     assert_eq!(page(&site, "/").await, (200, "first page".into()));
 }
 
@@ -570,7 +588,7 @@ async fn unfinished_uploads_do_not_pile_up_and_block_nobody() {
     let new = contents('d');
     owner.publish(&site, 1, &files(&paths, &new)).await;
     assert_eq!(page(&site, "/17.html").await, (200, new[17].clone()));
-    assert_eq!(owner.undo(&site, 2).await.status, 201);
+    assert_eq!(owner.undo(&site, 2, 1).await.status, 201);
     for (path, content) in paths.iter().zip(&online) {
         let (status, shown) = page(&site, &format!("/{path}")).await;
         assert!(status == 200 && shown == *content, "{path}");
@@ -600,7 +618,7 @@ async fn a_file_of_no_kept_version_is_not_handed_out() {
     }
 
     // Undone, the second version is not kept.
-    assert_eq!(owner.undo(&site, 2).await.status, 201);
+    assert_eq!(owner.undo(&site, 2, 1).await.status, 201);
     let address = file_address("second page");
     let file = owner.ask(&site, "GET", &address, &Value::Null).await;
     refuses(&file, 404, "no_file");

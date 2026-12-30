@@ -8,6 +8,7 @@ export { expect };
 
 const KEY = /^site_[0-9a-hjkmnp-tv-z]{32}$/;
 
+/** A test of a site that is not started yet, and gone after it. */
 export const test = base.extend<{ site: LiveSite }>({
   site: async ({}, use) => {
     const site = new LiveSite();
@@ -29,9 +30,9 @@ export async function saveKey(page: Page, label = 'The key') {
 }
 
 /** Start the site and make its key, by the link with the code. */
-export async function makeKey(page: Page, site: LiveSite) {
+export async function makeKey(page: Page, site: LiveSite, settings?: Record<string, string>) {
   const { code, fingerprint } = oneTimeCode();
-  await site.start(fingerprint);
+  await site.start(fingerprint, settings);
   await page.goto(`${site.address}/b/site#${code}`);
   await expect(heading(page)).toHaveText('Save the key to your site');
   const key = await saveKey(page);
@@ -58,12 +59,18 @@ export async function isFitForAPhone(page: Page) {
   const small = await page.evaluate(() => {
     const has = (it: Element) => it.textContent?.trim() || it.id;
     const low = [
-      ...document.querySelectorAll('main button, main a, main input:not([type=checkbox])'),
+      ...document.querySelectorAll(
+        'main button, main a, main summary, main input:not([type=checkbox])',
+      ),
     ]
-      .filter((it) => it.getBoundingClientRect().height < 44)
+      .filter((it) => it.checkVisibility() && it.getBoundingClientRect().height < 44)
       .map(has);
     const zoomed = [...document.querySelectorAll('main input')]
-      .filter((it) => parseFloat(getComputedStyle(it).fontSize) < 16 && it.id !== 'saved')
+      .filter(
+        (it) =>
+          parseFloat(getComputedStyle(it).fontSize) < 16 &&
+          (it as HTMLInputElement).type !== 'checkbox',
+      )
       .map(has);
     return { low, zoomed };
   });

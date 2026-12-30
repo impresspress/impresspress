@@ -3,9 +3,9 @@
 //! for the key is on the page only where the key can be typed.
 
 use maud::{html, Markup};
-use wafer_run::{context::Context, Message, OutputStream};
+use wafer_run::{context::Context, Message, OutputStream, WaferError};
 
-use super::config::CODE_FINGERPRINT_KEY;
+use super::config::{self, CODE_FINGERPRINT_KEY};
 use crate::{
     http::{conditional, ResponseBuilder},
     ui::templates,
@@ -36,6 +36,10 @@ const ASSETS: &[(&str, &str, &str)] = &[
     ("site.js", JS, include_str!("assets/site.js")),
     ("messages.js", JS, include_str!("assets/messages.js")),
     ("secrets.js", JS, include_str!("assets/secrets.js")),
+    ("pages.js", JS, include_str!("assets/pages.js")),
+    ("words.js", JS, include_str!("assets/words.js")),
+    ("incoming.js", JS, include_str!("assets/incoming.js")),
+    ("changes.js", JS, include_str!("assets/changes.js")),
     ("site.css", CSS, STYLES),
 ];
 
@@ -61,20 +65,23 @@ pub(super) async fn asset(ctx: &dyn Context, msg: &Message) -> OutputStream {
 /// `GET /b/site`.
 ///
 /// It sends no `Cross-Origin-Opener-Policy`: the tab stays connected to the
-/// one that opened it.
-pub(super) fn page() -> OutputStream {
-    ResponseBuilder::new()
+/// one that opened it, which can be a sandbox that hands its pages over.
+pub(super) async fn page(ctx: &dyn Context) -> Result<OutputStream, WaferError> {
+    let sandboxes = config::sandbox_addresses(ctx).await?;
+    Ok(ResponseBuilder::new()
         .set_header("Content-Security-Policy", POLICY)
         .set_header("X-Content-Type-Options", "nosniff")
         .set_header("X-Robots-Tag", "noindex")
         .body(
-            document().into_string().into_bytes(),
+            document(&sandboxes).into_string().into_bytes(),
             "text/html; charset=utf-8",
-        )
+        ))
 }
 
-fn document() -> Markup {
+/// `sandboxes` are the addresses that the script takes pages from.
+fn document(sandboxes: &str) -> Markup {
     let states = html! {
+        template #sandboxes data-addresses=(sandboxes) {}
         (state("insecure", "This page needs a protected connection", html! {
             p {
                 "The key must not travel over an unprotected connection. Open this page \
@@ -120,6 +127,7 @@ fn document() -> Markup {
         }))
         (state("enter", "Open your site", html! {
             (says())
+            (new_pages())
             form novalidate {
                 (address())
                 (current_key("Your key"))
@@ -153,13 +161,62 @@ fn document() -> Markup {
         }))
         (state("open", "Your site", html! {
             (says())
+            (new_pages())
             p data-live {}
             p data-look { a href="/" { "Look at your site" } }
+            button .quiet type="button" data-do="undo" { "Undo" }
             button .quiet type="button" data-do="messages" { "Read your messages" }
             button .quiet type="button" data-do="replace" { "Replace the key" }
             button .quiet type="button" data-do="leave" { "Sign out" }
         }))
+        (state("changes", "New pages for your site", html! {
+            (says_all_along())
+            p data-from {}
+            p data-lost {
+                "These pages are already online, but the site has lost a part of them. \
+                 Publish them again to put that right."
+            }
+            (list_of_files("changed", "Changed"))
+            (list_of_files("added", "New"))
+            (list_of_files("removed", "Removed"))
+            form novalidate {
+                div data-replaces {
+                    p data-start {
+                        "These pages did not start from what is online now. Publishing \
+                         replaces the whole site."
+                    }
+                    label .tick {
+                        input #replaces type="checkbox";
+                        span { "Replace the whole site" }
+                    }
+                }
+                button type="submit" { "Publish" }
+                progress data-progress hidden aria-label="Files that were sent" {}
+            }
+            button type="button" data-do="open" data-newer hidden { "Show the newer pages" }
+            button .quiet type="button" data-do="drop" { "Do not publish them" }
+        }))
+        (state("cannot", "These pages cannot go online", html! {
+            (says())
+            p data-from {}
+            p data-why {}
+            (list_of_files("refused", "What to put right"))
+            p data-next {}
+            button type="button" data-do="drop" { "Go to my site" }
+        }))
+        (state("undo", "Undo", html! {
+            p data-question {}
+            p {
+                "What is online now is then gone: an undo cannot be undone."
+            }
+            form novalidate {
+                button type="submit" { "Put it back online" }
+                (says())
+            }
+            button .quiet type="button" data-do="open" { "Keep what is online" }
+        }))
         (state("messages", "Your messages", html! {
+            (new_pages())
             p data-count {}
             button .quiet type="button" data-do="open" { "Back to your site" }
             ul .messages data-messages {}
@@ -218,6 +275,27 @@ fn state(name: &str, heading: &str, content: Markup) -> Markup {
 /// Where the script says what came of it. It is read out when it changes.
 fn says() -> Markup {
     html! { p #says .says role="status" {} }
+}
+
+/// [`says`] at the top of a long state. It stays in sight when one scrolls.
+fn says_all_along() -> Markup {
+    html! { p #says .says .stays role="status" {} }
+}
+
+/// Where the script says that new pages are here, or are waited for.
+fn new_pages() -> Markup {
+    html! { p .says role="status" data-pages hidden {} }
+}
+
+/// What the site says about new pages, with how many it is. `kind` is the name
+/// of these in the answer of `POST /b/site/api/check`.
+fn list_of_files(kind: &str, label: &str) -> Markup {
+    html! {
+        details data-list=(kind) {
+            summary { (label) " (" span data-count {} ")" }
+            ul {}
+        }
+    }
 }
 
 /// The address of the site, as the name that a password manager files the key
