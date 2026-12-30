@@ -124,13 +124,14 @@ use wafer_core::clients::storage;
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
 use super::{
-    blobs, content,
+    blobs,
     generation::SiteManifest,
     paths::MAX_FILE_BYTES,
     repo::seed_info,
     seed,
     workspace::{FileEntry, SITE_PREFIX},
 };
+use crate::stored_content;
 
 /// The cross-block folder the published site lives in, as this block names
 /// it: [`crate::flows::SITE_STORAGE_FOLDER`] made absolute with `@`, since a
@@ -217,9 +218,9 @@ pub async fn as_published(
 }
 
 /// What the published folder has at `file`'s path, checked like a blob
-/// ([`content::read`]).
+/// ([`stored_content::read`]).
 pub async fn published_copy(ctx: &dyn Context, file: &FileEntry) -> Result<Vec<u8>, WaferError> {
-    content::read(
+    stored_content::read(
         ctx,
         &site_folder(),
         &file.path,
@@ -483,7 +484,7 @@ impl Done {
         let entry = file.entry();
         let bytes = match file.content(ctx).await {
             Ok(bytes) => bytes,
-            Err(e) => match content::lost(&format!("{SITE_PREFIX}{}", entry.path), &e) {
+            Err(e) => match stored_content::lost(&format!("{SITE_PREFIX}{}", entry.path), &e) {
                 Some(lost) if way == Way::Back => {
                     tracing::error!(
                         path = %entry.path,

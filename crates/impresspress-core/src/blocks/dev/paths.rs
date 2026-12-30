@@ -6,6 +6,8 @@
 //! caller-supplied path is validated here before anything else looks at it, so
 //! there is one definition of "a workspace path" rather than one per handler.
 
+use crate::pages_site;
+
 /// Largest single file the sandbox stores, in bytes.
 ///
 /// The whole body is held in memory twice on the way in (the JSON envelope and
@@ -39,23 +41,6 @@ pub const MAX_WORKSPACE_BYTES: u64 = 64 * 1024 * 1024;
 /// validate and keep resident, so this bounds activation cost, not disk.
 pub const MAX_BLOCKS: usize = 16;
 
-/// Longest a single `/`-separated path segment may be, in bytes.
-pub const MAX_SEGMENT_BYTES: usize = 255;
-
-/// Longest a whole workspace path may be, in bytes.
-pub const MAX_PATH_BYTES: usize = 1024;
-
-/// Suffix the browser storage backend reserves for a file's metadata sidecar.
-///
-/// **Mirrored in `crates/impresspress-browser/js/bridge.js` as `META_SUFFIX`**
-/// (used by `metaName` / `isMetaName`, and refused by `splitKey`). OPFS stores
-/// no content type of its own, so the browser backend writes one beside every
-/// blob under `<leaf>.__meta__` and hides those names from `list`. A storage
-/// key that ends in it would name somebody's sidecar, so `splitKey` throws —
-/// and that throw arrives *after* `workspace.json` has been saved, which is
-/// why the suffix is refused here instead (see [`validate_path`]).
-pub const META_SUFFIX: &str = ".__meta__";
-
 /// The two halves of the workspace a valid path can land in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceArea {
@@ -71,55 +56,40 @@ pub enum WorkspaceArea {
 pub enum PathError {
     /// The path was the empty string.
     Empty,
-    /// The path exceeded [`MAX_PATH_BYTES`].
-    TooLong,
-    /// A `/`-separated segment was empty, relative (`.` / `..`), too long, or
-    /// carried a backslash or a control character.
-    BadSegment(String),
+    /// The path breaks a rule that holds for every file of a site too.
+    Unusable(pages_site::PathError),
     /// The path did not start with `site/` or `blocks/<name>/`, or named an
     /// area root with no file under it.
     OutsideWorkspace,
     /// The path was `blocks/<name>/…` but `<name>` is not a legal block name.
     BadBlockName(String),
-    /// A `/`-separated segment ended in [`META_SUFFIX`], which the browser
-    /// storage backend reserves for its own metadata sidecars.
-    MetadataSidecar(String),
+}
+
+impl From<pages_site::PathError> for PathError {
+    fn from(error: pages_site::PathError) -> Self {
+        Self::Unusable(error)
+    }
 }
 
 impl std::fmt::Display for PathError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Empty => write!(f, "path must not be empty"),
-            Self::TooLong => write!(f, "path must be at most {MAX_PATH_BYTES} bytes"),
-            Self::BadSegment(segment) => write!(
-                f,
-                "path segment {segment:?} is not allowed: every segment must be non-empty, \
-                 at most {MAX_SEGMENT_BYTES} bytes, and free of `.`, `..`, `\\` and control \
-                 characters"
-            ),
+            Self::Unusable(error) => error.fmt(f),
             Self::OutsideWorkspace => {
                 write!(f, "path must name a file under `site/` or `blocks/<name>/`")
             }
             Self::BadBlockName(name) => {
                 write!(f, "block name {name:?} is not allowed: {BLOCK_NAME_RULE}")
             }
-            Self::MetadataSidecar(segment) => write!(
-                f,
-                "path segment {segment:?} is not allowed: {META_SUFFIX:?} is reserved for the \
-                 storage backend's own metadata sidecars; rename the file"
-            ),
         }
     }
 }
 
 /// Validate a workspace-relative path and report which area it lands in.
 ///
-/// The rules are deliberately narrow *and* deliberately not narrower: a space
-/// is a legitimate character inside a segment (`site/my page.html` is a real
-/// page a user may create), so only the shapes that break `/`-splitting or
-/// escape the workspace are refused — an empty, `.` or `..` segment, a
-/// backslash (which some filesystems and every Windows client treat as a
-/// separator), and control characters.
+/// What a path and each part of it may be is the same for every file of a site
+/// ([`pages_site::check_path`]); which area it is in is the workspace's own.
 ///
 /// Nothing here normalizes: a path that says `..` is rejected, never rewritten,
 /// because rewriting would store the file somewhere other than the caller
@@ -128,39 +98,18 @@ impl std::fmt::Display for PathError {
 ///
 /// # The metadata sidecar
 ///
-/// [`META_SUFFIX`] is refused on **every** segment, not merely the last one
-/// `bridge.js::splitKey` checks: a *directory* named `page.html.__meta__`
-/// lands in the same OPFS directory as the sidecar of a sibling file named
-/// `page.html`, so the two would fight over one name.
-///
-/// Refusing it here rather than leaving it to the storage backend is what
-/// makes the failure recoverable. A site path is only handed to `put` at
-/// publish time, by which point `workspace.json` has already been saved — so
-/// the `TypeError` `splitKey` throws would recur on *every* later site write,
-/// with nothing in the message to say that the fix is to delete a file
-/// written some time ago.
+/// Refusing [`pages_site::META_SUFFIX`] here rather than leaving it to the
+/// storage backend is what makes the failure recoverable. A site path is only
+/// handed to `put` at publish time, by which point `workspace.json` has
+/// already been saved — so the `TypeError` `splitKey` throws would recur on
+/// *every* later site write, with nothing in the message to say that the fix
+/// is to delete a file written some time ago.
 pub fn validate_path(path: &str) -> Result<WorkspaceArea, PathError> {
     if path.is_empty() {
         return Err(PathError::Empty);
     }
-    if path.len() > MAX_PATH_BYTES {
-        return Err(PathError::TooLong);
-    }
+    pages_site::check_path(path)?;
     let segments: Vec<&str> = path.split('/').collect();
-    for segment in &segments {
-        if segment.is_empty()
-            || *segment == "."
-            || *segment == ".."
-            || segment.len() > MAX_SEGMENT_BYTES
-            || segment.contains('\\')
-            || segment.chars().any(char::is_control)
-        {
-            return Err(PathError::BadSegment((*segment).to_string()));
-        }
-        if segment.ends_with(META_SUFFIX) {
-            return Err(PathError::MetadataSidecar((*segment).to_string()));
-        }
-    }
     match segments.as_slice() {
         ["site", rest @ ..] if !rest.is_empty() => Ok(WorkspaceArea::Site),
         ["blocks", name, rest @ ..] if !rest.is_empty() => {
@@ -307,6 +256,7 @@ pub fn may_be_text(content_type: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pages_site::{PathError as Rule, MAX_PATH_BYTES, MAX_SEGMENT_BYTES, META_SUFFIX};
 
     #[test]
     fn site_and_block_files_are_accepted() {
@@ -339,7 +289,8 @@ mod tests {
             assert!(
                 matches!(
                     validate_path(path),
-                    Err(PathError::OutsideWorkspace) | Err(PathError::BadSegment(_))
+                    Err(PathError::OutsideWorkspace)
+                        | Err(PathError::Unusable(Rule::BadSegment(_)))
                 ),
                 "{path} must not name a file"
             );
@@ -360,7 +311,10 @@ mod tests {
             "site/a\nb",
         ] {
             assert!(
-                matches!(validate_path(path), Err(PathError::BadSegment(_))),
+                matches!(
+                    validate_path(path),
+                    Err(PathError::Unusable(Rule::BadSegment(_)))
+                ),
                 "{path} must be a bad segment"
             );
         }
@@ -389,7 +343,9 @@ mod tests {
         ] {
             assert_eq!(
                 validate_path(path),
-                Err(PathError::MetadataSidecar(segment.to_string())),
+                Err(PathError::Unusable(Rule::MetadataSidecar(
+                    segment.to_string()
+                ))),
                 "{path} names a metadata sidecar"
             );
         }
@@ -412,7 +368,7 @@ mod tests {
         let long_segment = "a".repeat(MAX_SEGMENT_BYTES + 1);
         assert_eq!(
             validate_path(&format!("site/{long_segment}")),
-            Err(PathError::BadSegment(long_segment))
+            Err(PathError::Unusable(Rule::BadSegment(long_segment)))
         );
         // At the limit is fine.
         assert_eq!(
@@ -423,7 +379,10 @@ mod tests {
         // segments still trips it.
         let deep = format!("site/{}", vec!["ab"; 400].join("/"));
         assert!(deep.len() > MAX_PATH_BYTES);
-        assert_eq!(validate_path(&deep), Err(PathError::TooLong));
+        assert_eq!(
+            validate_path(&deep),
+            Err(PathError::Unusable(Rule::TooLong))
+        );
     }
 
     #[test]

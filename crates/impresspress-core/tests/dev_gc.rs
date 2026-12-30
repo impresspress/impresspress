@@ -304,7 +304,7 @@ async fn a_collection_during_an_activation_keeps_the_blob_its_manifest_names() {
             let z = b"<h1>Z</h1>";
             let (z_sha, stored) = blobs::put(&ctx, z).await.expect("store Z");
             let mut ws = workspace::load(&ctx).await.expect("load workspace");
-            if stored == blobs::Stored::New {
+            if stored == impresspress_core::stored_content::Stored::New {
                 ws.record_blob_stored(z.len() as u64);
             }
             ws.insert("site/index.html", z_sha, z.len() as u64);

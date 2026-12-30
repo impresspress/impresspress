@@ -1,10 +1,13 @@
-//! Reading back what was stored under the hash of its content.
+//! Content that is stored under its own hash, and reading it back.
 //!
-//! [`super::blobs`] and [`super::artifacts`] file everything under its
-//! SHA-256, and a generation's manifest has the hash of every file it
-//! publishes. So what a store answers can always be compared with what was
-//! asked for, and a read here always does: it answers that content or an
-//! error, never something else.
+//! Whoever keeps files under their SHA-256, or a list with the hash of every
+//! file, can always compare what a store answers with what was asked for, and
+//! a read here always does: it answers that content or an error, never
+//! something else.
+//!
+//! [`put`], [`get`] and [`delete`] are for a folder in which the hash is the
+//! name. The folder is relative to the namespace of the calling block.
+//! [`read`] and [`read_direct`] are for content that has another name.
 //!
 //! The error's code says which of three things is true:
 //!
@@ -20,13 +23,93 @@
 use std::sync::Arc;
 
 use futures::{Stream, StreamExt};
+use wafer_block::hash::sha256_hex;
 use wafer_core::{
     clients::storage,
     interfaces::storage::{handler::storage_error_to_wafer, service::StorageService},
 };
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
-use super::blobs::sha256_hex;
+/// Content type content is stored under. The *file's* content type is a
+/// property of the path that names the content, not of the content: the same
+/// bytes can be reachable as `site/a.txt` and `blocks/x/README`, so it is
+/// derived from the path and never recorded here.
+const CONTENT_TYPE: &str = "application/octet-stream";
+
+/// What a [`put`] did with the bytes it was given.
+///
+/// The caller needs to know: an account of how many bytes are stored may only
+/// grow when the store actually grew, and a `Deduplicated` write costs the
+/// store nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stored {
+    /// The bytes were not in the store and were written.
+    New,
+    /// The bytes were already stored under this hash; nothing was written.
+    Deduplicated,
+    /// Something else was stored under this hash, and the bytes were written
+    /// over it. The store holds as many objects as before; how many bytes
+    /// more or less is not said.
+    Repaired,
+}
+
+/// Store `bytes`, which hash to `sha256`, in `folder`, unless they are stored
+/// there already.
+///
+/// `sha256` must be the hash of `bytes`: anything else would file the content
+/// under a name that is not its own, and no read would ever answer it.
+/// `max_bytes` is what [`get`] is given for this folder, and `bytes` are no
+/// more than that.
+///
+/// Stored already means that these bytes read back ([`get`]), which is the
+/// common case: a page saved twice, or two paths holding the same asset. So
+/// saving a file again puts content right that no longer is what it should
+/// be. The content is read for that and not only measured, because a size says
+/// nothing about other bytes of the same number, and the read is one of a
+/// single file, made only when there is an object of that name.
+pub async fn put(
+    ctx: &dyn Context,
+    folder: &str,
+    sha256: &str,
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<Stored, WaferError> {
+    debug_assert_eq!(
+        sha256,
+        sha256_hex(bytes),
+        "the name must be the content's hash"
+    );
+    debug_assert!(bytes.len() <= max_bytes, "more than is ever read back");
+    let stored = match get(ctx, folder, sha256, max_bytes).await {
+        Ok(_) => return Ok(Stored::Deduplicated),
+        Err(e) if e.code == ErrorCode::NotFound => Stored::New,
+        Err(e) if e.code == ErrorCode::DataLoss => Stored::Repaired,
+        Err(e) => return Err(e),
+    };
+    storage::put(ctx, folder, sha256, bytes, CONTENT_TYPE).await?;
+    Ok(stored)
+}
+
+/// The content named `sha256` in `folder`, checked against that name
+/// ([`read`]).
+pub async fn get(
+    ctx: &dyn Context,
+    folder: &str,
+    sha256: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, WaferError> {
+    read(ctx, folder, sha256, sha256, max_bytes).await
+}
+
+/// Remove the content named `sha256` from `folder`. That there is none is no
+/// error.
+pub async fn delete(ctx: &dyn Context, folder: &str, sha256: &str) -> Result<(), WaferError> {
+    match storage::delete(ctx, folder, sha256).await {
+        // Already gone is the outcome the caller asked for.
+        Err(e) if e.code == ErrorCode::NotFound => Ok(()),
+        other => other,
+    }
+}
 
 /// The object at `folder`/`key`, if it is the content `sha256` names.
 ///
@@ -45,7 +128,7 @@ pub async fn read(
 
 /// [`read`] for a caller that holds the platform's `StorageService` rather
 /// than a request [`Context`]; `folder` is spelled as the store itself knows
-/// it. [`super::artifacts::get_direct`] says who that is.
+/// it.
 pub async fn read_direct(
     storage: &Arc<dyn StorageService>,
     folder: &str,
@@ -83,7 +166,7 @@ async fn check(
 /// large as the memory of the program that stored it, and a start that looks
 /// at a hundred of those must not read them all. A store that sends more than
 /// it said is stopped there.
-pub(super) async fn at_most(
+pub async fn at_most(
     max_bytes: usize,
     size: i64,
     body: impl Stream<Item = Result<Vec<u8>, WaferError>>,
@@ -111,7 +194,7 @@ pub fn is_lost(error: &WaferError) -> bool {
 
 /// What `read` found, or `None` when what is stored there is lost. A read that
 /// failed is still an error.
-pub(super) fn unless_lost<T>(read: Result<T, WaferError>) -> Result<Option<T>, WaferError> {
+pub fn unless_lost<T>(read: Result<T, WaferError>) -> Result<Option<T>, WaferError> {
     match read {
         Err(e) if is_lost(&e) => Ok(None),
         read => read.map(Some),
@@ -133,16 +216,46 @@ pub fn lost(what: &str, error: &WaferError) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        blocks::dev::test_support::FakeControl,
-        test_support::{InMemoryStorageService, TestContext},
-    };
+    use crate::test_support::{InMemoryStorageService, TestContext};
 
     const CONTENT: &[u8] = b"hello";
 
+    /// A block that keeps files, and an empty store. The block is none of the
+    /// built-in ones, so a build without any of them has this fixture too.
+    async fn keeping_files() -> TestContext {
+        TestContext::new()
+            .await
+            .with_storage_added()
+            .running_as("test/files")
+    }
+
+    /// Each folder is a store of its own, and what is damaged in it is put
+    /// right by storing the content again.
+    #[tokio::test]
+    async fn content_is_kept_under_its_hash_in_the_folder_it_is_given() {
+        let ctx = keeping_files().await;
+        let sha = sha256_hex(CONTENT);
+        let store = || put(&ctx, "one", &sha, CONTENT, CONTENT.len());
+        assert_eq!(store().await.expect("store"), Stored::New);
+        assert_eq!(store().await.expect("again"), Stored::Deduplicated);
+        let elsewhere = get(&ctx, "two", &sha, CONTENT.len()).await;
+        assert_eq!(elsewhere.expect_err("not there").code, ErrorCode::NotFound);
+
+        storage::put(&ctx, "one", &sha, b"help!", CONTENT_TYPE)
+            .await
+            .expect("damage it");
+        assert_eq!(store().await.expect("repair"), Stored::Repaired);
+        let read = get(&ctx, "one", &sha, CONTENT.len()).await;
+        assert_eq!(read.expect("read"), CONTENT);
+
+        delete(&ctx, "one", &sha).await.expect("delete");
+        delete(&ctx, "one", &sha).await.expect("nothing to delete");
+        assert_eq!(store().await.expect("anew"), Stored::New);
+    }
+
     /// A store with `stored` where [`CONTENT`] should be.
     async fn holding(stored: &[u8]) -> TestContext {
-        let ctx = TestContext::with_site_runtime(FakeControl::new()).await;
+        let ctx = keeping_files().await;
         storage::put(&ctx, "files", "k", stored, "text/plain")
             .await
             .expect("store");
@@ -180,7 +293,7 @@ mod tests {
             );
         }
 
-        let nothing = TestContext::with_site_runtime(FakeControl::new()).await;
+        let nothing = keeping_files().await;
         let error = read_content(&nothing).await.expect_err("nothing there");
         assert_eq!(error.code, ErrorCode::NotFound);
         assert!(is_lost(&error));

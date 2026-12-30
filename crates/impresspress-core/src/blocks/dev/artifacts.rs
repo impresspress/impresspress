@@ -11,7 +11,7 @@
 //! had to know about block manifests to avoid deleting a live guest.
 //!
 //! What both do alike is read: an artifact is checked against its name too
-//! ([`super::content`]).
+//! ([`crate::stored_content`]).
 
 use std::sync::Arc;
 
@@ -19,7 +19,8 @@ use wafer_block::hash::sha256_hex;
 use wafer_core::{clients::storage, interfaces::storage::service::StorageService};
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
-use super::{content, validation::MAX_ARTIFACT_BYTES};
+use super::validation::MAX_ARTIFACT_BYTES;
+use crate::stored_content;
 
 /// Storage folder the artifacts live in, relative to the block's own
 /// namespace — `wafer-run/storage` resolves it to
@@ -71,9 +72,9 @@ pub async fn put(ctx: &dyn Context, bytes: &[u8]) -> Result<String, WaferError> 
     Ok(sha)
 }
 
-/// The artifact named `sha`, checked against that name ([`content::read`]).
+/// The artifact named `sha`, checked against that name ([`stored_content::read`]).
 pub async fn get(ctx: &dyn Context, sha: &str) -> Result<Vec<u8>, WaferError> {
-    content::read(ctx, FOLDER, &key_for(sha), sha, MAX_ARTIFACT_BYTES).await
+    stored_content::read(ctx, FOLDER, &key_for(sha), sha, MAX_ARTIFACT_BYTES).await
 }
 
 /// [`get`] for a caller that holds the platform `StorageService` rather than a
@@ -90,7 +91,7 @@ pub async fn get_direct(
     storage: &Arc<dyn StorageService>,
     sha: &str,
 ) -> Result<Vec<u8>, WaferError> {
-    content::read_direct(
+    stored_content::read_direct(
         storage,
         &namespaced_folder(),
         &key_for(sha),

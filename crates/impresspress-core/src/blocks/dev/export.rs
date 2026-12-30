@@ -118,7 +118,7 @@ use std::collections::BTreeMap;
 use wafer_run::{context::Context, ErrorCode, OutputStream, WaferError};
 
 use super::{
-    artifacts, blobs, content,
+    artifacts, blobs,
     contracts::{ExportFile, ExportManifest},
     control::{ShellListing, SHELL_MANIFEST},
     data_snapshot,
@@ -127,10 +127,9 @@ use super::{
     no_store, no_store_db_error_internal, no_store_error, no_store_error_status, repo, scaffold,
     seed::{self, SeedBlock, SeedManifest},
     workspace::{self, FileEntry},
-    zip::ZipWriter,
     DevShared,
 };
-use crate::{config_vars::APP_NAME_KEY, http::err_internal};
+use crate::{config_vars::APP_NAME_KEY, http::err_internal, stored_content, zip::ZipWriter};
 
 /// The shell's boot page, the one shell file this export edits: its title
 /// becomes the exported site's ([`index_with_title`]).
@@ -1004,7 +1003,7 @@ fn cannot_export(lost: &str) -> String {
 /// whose content it is and `remedy` what its author can do. The archive holds
 /// what was written or it is not made.
 fn content_lost(what: &str, remedy: &str, error: WaferError) -> Refusal {
-    match content::lost(what, &error) {
+    match stored_content::lost(what, &error) {
         Some(lost) => Refusal::ContentLost(format!("{lost}. {remedy}")),
         None => Refusal::Internal(error),
     }

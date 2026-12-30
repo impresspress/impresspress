@@ -100,7 +100,7 @@ use wafer_run::{ErrorCode, OutputStream};
 #[cfg(feature = "block-dev")]
 use super::control::GenerationAnnouncement;
 use super::{
-    blobs, content,
+    blobs,
     control::DynamicBlockSpec,
     gc,
     generation::{self, GenerationManifest, GenerationSummary, SiteManifest},
@@ -112,7 +112,7 @@ use super::{
     },
     retention, seed, workspace,
 };
-use crate::util::now_millis;
+use crate::{stored_content, util::now_millis};
 
 // ---------------------------------------------------------------------------
 // Outcomes
@@ -1570,7 +1570,7 @@ async fn lost_content(
         };
         for entry in manifest.site.files.iter().filter(|f| f.sha256 == sha) {
             let path = format!("{}{}", workspace::SITE_PREFIX, entry.path);
-            match content::lost(&path, &e) {
+            match stored_content::lost(&path, &e) {
                 Some(reason) => lost.push(reason),
                 None => return Err(storage_error(e)),
             }

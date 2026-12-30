@@ -1323,7 +1323,7 @@ jobs:
       # `arc_with_non_send_sync` on `Arc`s wafer-run's own API dictates, now
       # stated once as a `cfg_attr(target_arch = "wasm32", ...)` allow in each
       # affected crate's `lib.rs`; the sixth was a real wasm32-only defect in
-      # `blocks/dev/zip.rs` (a `usize` archive-size ceiling that equals
+      # `zip.rs` (a `usize` archive-size ceiling that equals
       # `usize::MAX` on a 32-bit target, so it never refused anything there).
       # With both addressed there is nothing left to scope out, and dropping
       # the flag is what makes this the gate on impresspress-core's

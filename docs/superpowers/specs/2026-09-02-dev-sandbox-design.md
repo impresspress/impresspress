@@ -1453,7 +1453,7 @@ and read together with this list.
 
 30. **§7.3 / §10.2 / §11.2 / amendment 28 — stored content is checked when it
     is read (2026-12-24).** A blob and an artifact are compared with the hash
-    they are stored under by every read (`blocks::dev::content`). It answers
+    they are stored under by every read (`stored_content`). It answers
     that content, `DataLoss` when something else is there, or `NotFound` when
     nothing is. An object that is longer than such content can be is refused
     by its size, before its body is read. Whoever needed the content names the

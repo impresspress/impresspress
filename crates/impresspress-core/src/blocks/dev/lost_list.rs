@@ -17,7 +17,7 @@
 //!
 //! * The list names every file of the site. One whose content is nowhere
 //!   stays in it, and whoever needs it is told so by its name
-//!   ([`super::content`]).
+//!   ([`crate::stored_content`]).
 //! * The published folder has the files that have their content, each checked,
 //!   and none of the others: what was there under their names is not theirs.
 //! * The blocks run on, where their artifact is in the store or in the seed.
@@ -47,7 +47,7 @@
 //!
 //! # A read that fails is not this case
 //!
-//! It says nothing about what is stored ([`super::content`]), and an origin
+//! It says nothing about what is stored ([`crate::stored_content`]), and an origin
 //! that does not answer says nothing about its seed. [`on_boot`] returns
 //! either as an error. The start goes on, and the next one looks again.
 
@@ -59,7 +59,7 @@ use wafer_run::{context::Context, ErrorCode, WaferError};
 #[cfg(feature = "block-dev")]
 use super::gc;
 use super::{
-    activation, artifacts, blobs, content,
+    activation, artifacts, blobs,
     generation::{GenerationManifest, SiteManifest},
     paths, publisher,
     repo::{
@@ -70,11 +70,12 @@ use super::{
     workspace::{self, FileEntry, Workspace},
     DevShared,
 };
+use crate::{pages_site, stored_content};
 
 /// The most bytes a list can have: [`paths::MAX_FILES`] entries, each with its
 /// path twice, a hash and a size. What is longer is no list, and is not read
 /// to find that out.
-const MAX_LIST_BYTES: usize = paths::MAX_FILES * (2 * paths::MAX_PATH_BYTES + 256);
+const MAX_LIST_BYTES: usize = paths::MAX_FILES * (2 * pages_site::MAX_PATH_BYTES + 256);
 
 /// Where a list that was written again has the content that no generation
 /// names. Which block it was for, and where, nobody knows any more.
@@ -202,7 +203,7 @@ async fn is_list(ctx: &dyn Context) -> Result<bool, WaferError> {
         Err(e) if e.code == ErrorCode::NotFound => return Ok(true),
         Err(e) => return Err(e),
     };
-    let bytes = content::at_most(MAX_LIST_BYTES, body.info().size, body).await?;
+    let bytes = stored_content::at_most(MAX_LIST_BYTES, body.info().size, body).await?;
     let list = bytes.and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
     Ok(list.is_some_and(|list| list["files"].is_object()))
 }
@@ -254,10 +255,11 @@ async fn find_content<'a>(
         lost_blocks: Vec::new(),
     };
     for file in &manifest.site.files {
-        if content::unless_lost(blobs::get(ctx, &file.sha256).await)?.is_some() {
+        if stored_content::unless_lost(blobs::get(ctx, &file.sha256).await)?.is_some() {
             site.kept = true;
         } else {
-            let published = content::unless_lost(publisher::published_copy(ctx, file).await)?;
+            let published =
+                stored_content::unless_lost(publisher::published_copy(ctx, file).await)?;
             site.kept |= published.is_some();
             let found = match published {
                 Some(bytes) => Some(bytes),
@@ -274,7 +276,7 @@ async fn find_content<'a>(
     }
     for block in &manifest.blocks {
         let sha = &block.artifact_sha256;
-        if content::unless_lost(artifacts::get(ctx, sha).await)?.is_none() {
+        if stored_content::unless_lost(artifacts::get(ctx, sha).await)?.is_none() {
             match served.artifact(sha).await? {
                 Some(bytes) => {
                     artifacts::put(ctx, &bytes).await?;
@@ -353,7 +355,7 @@ async fn list_unnamed(
         if named.contains(&sha) {
             continue;
         }
-        match content::unless_lost(blobs::get(ctx, &sha).await)? {
+        match stored_content::unless_lost(blobs::get(ctx, &sha).await)? {
             Some(bytes) => {
                 let path = format!("{RECOVERED}{}.txt", &sha[..12]);
                 ws.insert(&path, sha, bytes.len() as u64);
