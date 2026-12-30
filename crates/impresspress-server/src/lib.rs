@@ -80,6 +80,8 @@ pub use declared_keys::filter_to_declared_keys;
 mod pages;
 use pages::Pages;
 pub use pages::{page_folder, PAGE_FOLDERS};
+#[cfg(feature = "site")]
+pub mod site;
 
 /// Boot the native server end-to-end and serve until shutdown.
 ///

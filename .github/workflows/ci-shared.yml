@@ -313,6 +313,12 @@ jobs:
       - name: Clippy (block-site)
         run: |
           cargo clippy --locked -p impresspress-core --features block-site,test-support --all-targets -- -D warnings
+          cargo clippy --locked -p impresspress-server --features site --all-targets -- -D warnings
+
+      # And it stays that way: the sandbox's editing is not in a live site,
+      # and the site block is not in the other programs.
+      - name: Check which builds have the site block
+        run: scripts/check-live-site-features.sh
 
   test:
     name: Tests
@@ -372,15 +378,18 @@ jobs:
           cargo test --locked -p impresspress-core --features site-runtime,test-support --test site_runtime 2>&1 | tee "$RUNNER_TEMP/site-runtime.log"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/site-runtime.log"
 
-      # The site block, its tables and settings. `site_block.rs` is compiled
-      # out without the feature, which no other step turns on, so it runs by
-      # its name and has to pass at least one test.
+      # The site block, its tables and settings, and a server that is such a
+      # site. `site_block.rs` and `site_boot.rs` are compiled out without the
+      # feature, which no other step turns on, so each runs by its name and
+      # has to pass at least one test.
       - name: Run the site block's tests
         run: |
           set -o pipefail
           cargo test --locked -p impresspress-core --features block-site,test-support --lib --test admin --test migration_history
           cargo test --locked -p impresspress-core --features block-site,test-support --test site_block 2>&1 | tee "$RUNNER_TEMP/site-block.log"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/site-block.log"
+          cargo test --locked -p impresspress-server --features site --test site_boot 2>&1 | tee "$RUNNER_TEMP/site-boot.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/site-boot.log"
 
       # `tests/d1_read_cost.rs` pins what a cold Cloudflare isolate sends D1
       # (`tests/d1_read_cost.golden`), so it boots exactly the blocks a Worker
