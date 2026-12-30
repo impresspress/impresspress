@@ -86,6 +86,7 @@ fn document() -> Markup {
                 "This site is waiting for its owner. Open the link that was shown when it \
                  was set up."
             }
+            (says())
             button .quiet type="button" data-do="lostLink" { "I lost the link" }
         }))
         (state("make", "Save the key to your site", html! {

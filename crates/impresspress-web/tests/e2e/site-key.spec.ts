@@ -187,6 +187,51 @@ test('nothing moves the page on while the key is being replaced', async ({ page,
   await expect(page.getByRole('status')).toContainText('The key was replaced.');
 });
 
+test('a replacement whose answer is lost does not cost the new key', async ({ page, site }) => {
+  const { key } = await makeKey(page, site);
+  await button(page, 'Replace the key').click();
+  const newKey = await saveKey(page, 'The new key');
+  await page.getByLabel('The key you have now').fill(key);
+  // The site replaces the key, and its answer does not arrive.
+  await page.route('**/b/site/api/key', async (route) => {
+    await route.fetch();
+    await route.abort();
+  });
+  await button(page, 'Replace the key').click();
+  await expect(page.getByRole('status')).toContainText('press "Replace the key" again');
+  await isFitForAPhone(page);
+
+  const warning = 'the key may already be replaced. Keep both keys.';
+  const state = '**/b/site/api/state';
+  await page.route(state, (route) => route.fulfill({ json: { key_set: false, signed_in: false } }));
+  await button(page, 'Keep the key I have').click();
+  await expect(heading(page)).toHaveText('Your site is not set up yet');
+  await expect(page.getByRole('status')).toContainText(warning);
+  await page.unroute(state);
+
+  await page.reload();
+  await button(page, 'Sign out').click();
+  await signIn(page, newKey);
+  await expect(heading(page)).toHaveText('Your site');
+});
+
+test('a replacement whose answer is lost can be sent again', async ({ page, site }) => {
+  const { key } = await makeKey(page, site);
+  await button(page, 'Replace the key').click();
+  await saveKey(page, 'The new key');
+  await page.getByLabel('The key you have now').fill(key);
+  await page.route('**/b/site/api/key', async (route) => {
+    await route.fetch();
+    await route.abort();
+  });
+  await button(page, 'Replace the key').click();
+  await expect(page.getByRole('status')).toContainText('Keep both keys');
+  await page.unroute('**/b/site/api/key');
+  await button(page, 'Replace the key').click();
+  await expect(heading(page)).toHaveText('Your site');
+  await expect(page.getByRole('status')).toContainText('The key was replaced.');
+});
+
 test('a new key ends the sign-in of every other window', async ({ page, site, browser }) => {
   const { key } = await makeKey(page, site);
   const second = await (await browser.newContext()).newPage();
