@@ -148,6 +148,7 @@ async fn refused_start(listen: &str, start: Result<(), WaferError>) -> String {
     let hooks = AppHooks {
         register_blocks: Box::new(move |builder| Ok(builder.extra_block(RECORDER, recorder))),
         register_post_build: Box::new(|_, _| Ok(())),
+        only_blocks: None,
     };
     let started = start_native(
         &infra,

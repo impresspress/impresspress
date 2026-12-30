@@ -318,7 +318,11 @@ impl DeployBootHooks {
     /// `&mut Wafer` that a target's wrapper tests cannot produce, and what
     /// those tests are about is the writes.
     pub async fn seed_and_load(&self) -> Result<BlockSettings, DatabaseError> {
-        crate::platform_state::variables::seed_auto_generated(&self.db).await;
+        crate::platform_state::variables::seed_auto_generated(
+            &self.db,
+            &crate::config_vars::StartSettings::of_every_block(),
+        )
+        .await;
 
         // The hosted target's only call site for the sensitive-flag repair.
         // Cloudflare never runs `variables::seed_and_load` — it has no process

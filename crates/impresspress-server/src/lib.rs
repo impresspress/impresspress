@@ -25,6 +25,7 @@ use std::{
 use anyhow::{anyhow, Context};
 use impresspress_core::{
     builder::{self, ImpresspressBuilder},
+    config_vars::StartSettings,
     crypto::JwtSecret,
 };
 use impresspress_native::{
@@ -59,6 +60,15 @@ pub struct AppHooks {
     /// Runs on the built runtime, before the listener is registered and the
     /// runtime boots.
     pub register_post_build: RegisterPostBuild,
+    /// Run only these blocks, and no accounts
+    /// ([`ImpresspressBuilder::only_blocks`]). `None` runs every block of the
+    /// build. A block that `register_blocks` adds is named here too.
+    ///
+    /// Such a start makes no token secret, reads no password pepper and
+    /// nothing for a first administrator, and takes from the environment only
+    /// the settings of these blocks and the shared ones. What an earlier start
+    /// with every block stored for the others stays as it is.
+    pub only_blocks: Option<&'static [&'static str]>,
 }
 
 impl AppHooks {
@@ -67,6 +77,7 @@ impl AppHooks {
         Self {
             register_blocks: Box::new(Ok),
             register_post_build: Box::new(|_, _| Ok(())),
+            only_blocks: None,
         }
     }
 }
@@ -195,7 +206,11 @@ pub async fn run_with_overlays(
 
     // 4b. The password pepper, straight from the process environment into the
     // crypto service and nowhere else — see `password_peppers_from_env`.
-    let password_peppers = password_peppers_from_env(env_text)?;
+    // Without accounts there is no password, and it is not read.
+    let password_peppers = match hooks.only_blocks {
+        None => password_peppers_from_env(env_text)?,
+        Some(_) => PasswordPeppers::default(),
+    };
 
     // 5. Construct the platform database service up front. Native seeds the
     //    variables / block_settings tables BEFORE the wafer exists because its
@@ -386,7 +401,8 @@ async fn build_and_boot(
 ///
 /// `password_peppers` go to the crypto service and nowhere else: neither
 /// config surface carries them, so no block can read them
-/// ([`password_peppers_from_env`] says why).
+/// ([`password_peppers_from_env`] says why). With
+/// [`AppHooks::only_blocks`] there is no crypto service, and they are unused.
 ///
 /// `hooks.register_blocks` runs on the builder once the platform services,
 /// config and block settings are installed, and `hooks.register_post_build`
@@ -436,28 +452,46 @@ async fn build_with_pages(
 
     // Seed env/auto-gen/JWT variables + run the #222 block-settings hash-gate,
     // all through the shared `impresspress_core` seeders over the service.
-    let env_vars = filter_to_declared_keys(app_env.clone());
-    let vars = impresspress_core::platform_state::variables::seed_and_load(&database, &env_vars)
-        .await
-        .map_err(|e| anyhow!("seed and load variables: {e}"))?;
+    let settings = match hooks.only_blocks {
+        None => StartSettings::of_every_block(),
+        Some(names) => StartSettings::of_named_blocks(names),
+    };
+    let env_vars = filter_to_declared_keys(app_env.clone(), &settings);
+    let vars = impresspress_core::platform_state::variables::seed_and_load(
+        &database, &env_vars, &settings,
+    )
+    .await
+    .map_err(|e| anyhow!("seed and load variables: {e}"))?;
     tracing::info!(vars = vars.len(), "variables loaded from database");
 
     // 6. The token secret and the feature config, from the variables. The
     // seeding above generates a secret when the table has none; a server that
-    // still has no usable one stops here, and its error names the key.
-    let jwt_secret = JwtSecret::from_config_value(
-        vars.get(impresspress_core::blocks::auth::JWT_SECRET_KEY)
-            .map(String::as_str),
-    )?;
+    // still has no usable one stops here, and its error names the key. A
+    // server without accounts has none, whatever an earlier start stored.
+    let jwt_secret = match hooks.only_blocks {
+        None => Some(JwtSecret::from_config_value(
+            vars.get(impresspress_core::blocks::auth::JWT_SECRET_KEY)
+                .map(String::as_str),
+        )?),
+        Some(_) => None,
+    };
     // A read error here is always a genuine operational failure (backend
     // outage/corruption) — `block_settings::load_and_seed` never fabricates
     // "every block enabled" out of one. Bail rather than boot with a
     // security-relevant setting silently defaulted open.
-    let features = impresspress_core::platform_state::block_settings::load_and_seed(
-        &database,
-        &impresspress_core::blocks::block_enabled_defaults(),
-    )
-    .await
+    //
+    // Without accounts nobody can switch a block, so no switch is stored for
+    // one. The rows are read for the migration state they hold.
+    let features = match hooks.only_blocks {
+        None => {
+            impresspress_core::platform_state::block_settings::load_and_seed(
+                &database,
+                &impresspress_core::blocks::block_enabled_defaults(),
+            )
+            .await
+        }
+        Some(_) => impresspress_core::platform_state::block_settings::load(&database).await,
+    }
     .map_err(|e| anyhow!("load block settings: {e}"))?;
 
     // `IMPRESSPRESS_REQUEST_LOG`: an operational flag read straight from the
@@ -495,10 +529,6 @@ async fn build_with_pages(
         // nothing rather than something out of date. `blocks::config` serves
         // the rest from the table.
         .both(
-            impresspress_core::blocks::auth::JWT_SECRET_KEY,
-            jwt_secret.expose(),
-        )
-        .both(
             impresspress_core::config_vars::CORS_ALLOWED_ORIGINS_KEY,
             vars.get(impresspress_core::config_vars::CORS_ALLOWED_ORIGINS_KEY)
                 .cloned()
@@ -535,11 +565,17 @@ async fn build_with_pages(
         // Cloudflare deploy and a browser boot are: every block's `Init`
         // applies its own pending list (`migration_helper`).
         .both(impresspress_core::migration_helper::RUN_MIGRATIONS_KEY, "1");
+    if let Some(jwt_secret) = &jwt_secret {
+        runtime_config.both(
+            impresspress_core::blocks::auth::JWT_SECRET_KEY,
+            jwt_secret.expose(),
+        );
+    }
     // The secrets for the first administrator, which the seeding above does not
     // store: auth's `Init` reads them from here.
     let usable_env = impresspress_core::platform_state::variables::usable_env_exports(app_env);
     for (key, value) in &usable_env {
-        if impresspress_core::config_vars::is_first_admin_secret(key) {
+        if jwt_secret.is_some() && impresspress_core::config_vars::is_first_admin_secret(key) {
             runtime_config.service_only(
                 key.as_str(),
                 value.as_str(),
@@ -570,24 +606,21 @@ async fn build_with_pages(
     //     default.) The builder installs them before the runtime is sealed.
     //     A read that failed refuses the boot: a server without its
     //     admin-created grants would deny every access they allow.
-    let db_grants = impresspress_core::platform_state::wrap_grants::load(&database)
-        .await
-        .context("load the admin-created WRAP grants")?;
+    //
+    //     Without accounts nobody could take one back, so the blocks have only
+    //     the grants they declare.
+    let db_grants = match hooks.only_blocks {
+        None => impresspress_core::platform_state::wrap_grants::load(&database)
+            .await
+            .context("load the admin-created WRAP grants")?,
+        Some(_) => Vec::new(),
+    };
     if !db_grants.is_empty() {
         tracing::info!(
             count = db_grants.len(),
             "loaded custom WRAP grants from database"
         );
     }
-
-    // The crypto service, with the password pepper `run()` read from the
-    // process environment: the one place the pepper goes.
-    tracing::info!("{}", password_pepper::describe(&password_peppers));
-    let crypto = impresspress_native::make_jwt_crypto_service(
-        jwt_secret.expose().to_string(),
-        password_peppers,
-    )
-    .context("construct crypto service")?;
 
     let (with_config, ()) = runtime_config.install(
         ImpresspressBuilder::new()
@@ -615,8 +648,6 @@ async fn build_with_pages(
     block_config.extend(vars.iter().map(|(k, v)| (k.clone(), v.clone())));
     let builder = with_config
         .config_source(Arc::new(wafer_run::StaticConfigSource::new(block_config)))
-        .crypto(crypto)
-        .jwt_secret(jwt_secret)
         .network(impresspress_native::make_fetch_network_service())
         .logger(impresspress_native::make_tracing_logger())
         .block_settings(features)
@@ -629,6 +660,24 @@ async fn build_with_pages(
         // `block-fastembed` feature, which `native-embedding` implies).
         // Ignored when the feature is off.
         .model_cache_dir(&infra.model_cache_dir);
+    let builder = match jwt_secret {
+        // The crypto service, with the password pepper `run()` read from the
+        // process environment: the one place the pepper goes.
+        Some(jwt_secret) => {
+            tracing::info!("{}", password_pepper::describe(&password_peppers));
+            let crypto = impresspress_native::make_jwt_crypto_service(
+                jwt_secret.expose().to_string(),
+                password_peppers,
+            )
+            .context("construct crypto service")?;
+            builder.crypto(crypto).jwt_secret(jwt_secret)
+        }
+        None => builder,
+    };
+    let builder = match hooks.only_blocks {
+        Some(names) => builder.only_blocks(names),
+        None => builder,
+    };
     let builder = (hooks.register_blocks)(builder)
         .map_err(|e| anyhow!("register the application's blocks: {e}"))?;
     let mut wafer = builder.build().context("build impresspress runtime")?;

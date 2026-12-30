@@ -9,6 +9,7 @@ use std::{
 
 use impresspress_core::{
     builder::{self, BootHooks},
+    config_vars::StartSettings,
     crypto::JwtSecret,
     platform_state::variables,
 };
@@ -91,7 +92,7 @@ impl BrowserBootHooks<'_> {
             seed.seed(&self.db).await?;
         }
         variables::replace_unusable_jwt_secret(&self.db).await?;
-        variables::seed_and_load(&self.db, &[]).await
+        variables::seed_and_load(&self.db, &[], &StartSettings::of_every_block()).await
     }
 
     /// Load + hash-gate-seed block settings, the exact #222 gate Cloudflare
