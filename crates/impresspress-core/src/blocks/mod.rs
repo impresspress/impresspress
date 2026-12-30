@@ -55,6 +55,11 @@ pub mod rate_limit;
 pub mod router;
 #[cfg(feature = "block-signal")]
 pub mod signal;
+// A site of pages, served from the versions its owner published. Absent from
+// `default` features and from `feature_block_manifest!` below: a program that
+// is such a site asks for the block (`site::install`), and no other has it.
+#[cfg(feature = "block-site")]
+pub mod site;
 pub mod storage;
 pub mod system;
 // Not gated on a target. The block is a thin wrapper over an injected
@@ -433,6 +438,8 @@ pub fn all_block_migrations() -> Vec<&'static crate::migration_helper::BlockMigr
         &products::migrations::MIGRATIONS,
         #[cfg(feature = "block-signal")]
         &signal::migrations::MIGRATIONS,
+        #[cfg(feature = "block-site")]
+        &site::migrations::MIGRATIONS,
         #[cfg(feature = "block-tickets")]
         &tickets::migrations::MIGRATIONS,
         #[cfg(feature = "block-userportal")]

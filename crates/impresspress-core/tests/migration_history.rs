@@ -110,6 +110,7 @@ const BLOCK_FEATURES: &[(&str, Option<&str>)] = &[
     ("impresspress/messages", Some("block-messages")),
     ("impresspress/products", Some("block-products")),
     ("impresspress/signal", Some("block-signal")),
+    ("impresspress/site", Some("block-site")),
     ("impresspress/tickets", Some("block-tickets")),
     ("impresspress/userportal", Some("block-userportal")),
     ("impresspress/vector", Some("block-vector")),

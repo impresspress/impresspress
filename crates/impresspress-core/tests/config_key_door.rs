@@ -137,6 +137,7 @@ const DECLARES_A_CONFIG_KEY: &[&str] = &[
     "blocks/llm/mod.rs",
     "blocks/products/config.rs",
     "blocks/signal/service.rs",
+    "blocks/site/config.rs",
     "blocks/tickets/config.rs",
     "builder/boot.rs",
     "config_vars.rs",

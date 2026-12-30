@@ -78,6 +78,14 @@ const DIVERGENT: &[(&str, &[&str], &str)] = &[
          build), which its `browser-devtools` feature implies.",
     ),
     (
+        "block-site",
+        &["impresspress-core"],
+        "A site of pages that its owner publishes. A program that is such a \
+         site registers the block itself, in the place of `wafer-run/web`; \
+         `impresspress-server` turns the feature on with its own `site`. The \
+         other programs have no use for it, so none of them can turn it on.",
+    ),
+    (
         "block-fastembed",
         &["impresspress-core", "impresspress"],
         "The native ONNX-backed embedding block. It pulls \

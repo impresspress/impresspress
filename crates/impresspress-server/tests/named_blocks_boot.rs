@@ -16,7 +16,7 @@ use impresspress_core::{
         },
         contact::service as contact,
     },
-    config_vars::APP_NAME_KEY,
+    config_vars::{APP_NAME_KEY, FAVICON_URL_KEY, FRONTEND_URL_KEY},
     platform_state::{
         block_settings::{self, BlockSettingsPatch},
         user_roles, variables, wrap_grants,
@@ -474,7 +474,47 @@ async fn an_unmarked_edit_waits_for_a_start_with_every_block() {
     an_unmarked_edit_waits_for_every_block(&site).await;
 }
 
-/// The same two against PostgreSQL, each on databases of its own.
+/// On such a database, what a start of named blocks takes from the environment
+/// is the environment's: each later start changes it, the first one with every
+/// block as well. That is so for a setting that had no value, and for an
+/// address that gave way because nobody could be served there.
+async fn a_value_from_the_environment_stays_the_environments(site: &InfraConfig) {
+    let db = database(site).await;
+    build_admin_before_edit_tracking(&db, site.db_type)
+        .await
+        .expect("build the older database");
+    let unusable = "http://bakery.example/app";
+    variables::set(&db, FRONTEND_URL_KEY, unusable, "", "", None)
+        .await
+        .expect("store the address");
+    assert_eq!(stored(site, FAVICON_URL_KEY).await, None);
+    drop(db);
+
+    for (value, only_blocks) in [
+        ("https://a.example", Some(NAMED)),
+        ("https://b.example", Some(NAMED)),
+        ("https://b.example", None),
+        ("https://c.example", None),
+    ] {
+        let env = [(FAVICON_URL_KEY, value), (FRONTEND_URL_KEY, value)];
+        Server::start(site, &env, only_blocks).await.stop().await;
+        for (key, _) in env {
+            let row = variables::find_by_key(&database(site).await, key).await;
+            let row = row.expect("read the variables").expect("a row");
+            let case = format!("{key} with every block: {}", only_blocks.is_none());
+            assert_eq!(row.value, value, "{case}");
+            assert_eq!(variables::pin_of(&row), None, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_value_a_start_of_named_blocks_took_stays_the_environments() {
+    let (_folder, site) = empty_site();
+    a_value_from_the_environment_stays_the_environments(&site).await;
+}
+
+/// The same three against PostgreSQL, each on databases of its own.
 #[tokio::test]
 #[ignore = "needs a PostgreSQL server named by IMPRESSPRESS_TEST_POSTGRES_URL"]
 async fn on_postgres_a_block_run_by_name_is_not_switched_on_for_later() {
@@ -493,4 +533,12 @@ async fn on_postgres_an_unmarked_edit_waits_for_a_start_with_every_block() {
     let folder = tempfile::tempdir().expect("a folder");
     let site = on_postgres(folder.path(), "impresspress_named_blocks_edited").await;
     an_unmarked_edit_waits_for_every_block(&site).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server named by IMPRESSPRESS_TEST_POSTGRES_URL"]
+async fn on_postgres_a_value_a_start_of_named_blocks_took_stays_the_environments() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let site = on_postgres(folder.path(), "impresspress_named_blocks_taken").await;
+    a_value_from_the_environment_stays_the_environments(&site).await;
 }

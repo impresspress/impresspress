@@ -60,10 +60,10 @@
 //! `block-*` feature `impresspress-cloudflare` passes through, as
 //! `migration_history.rs`'s budget counts them — and without what a Worker
 //! never has: the native `llm` provider backend (whose `Init` reloads the
-//! providers table), the dev sandbox and the native embedding blocks. The
-//! golden names the block set it was blessed with. Any other feature set
-//! boots a different runtime, so this file is compiled out there, and CI runs
-//! it on its own:
+//! providers table), the dev sandbox, the site block and the native embedding
+//! blocks. The golden names the block set it was blessed with. Any other
+//! feature set boots a different runtime, so this file is compiled out there,
+//! and CI runs it on its own:
 //!
 //! ```text
 //! cargo test -p impresspress-core --no-default-features --features \
@@ -81,6 +81,7 @@
         feature = "site-runtime",
         feature = "native-embedding",
         feature = "block-fastembed",
+        feature = "block-site",
     ))
 ))]
 
@@ -1853,6 +1854,7 @@ const COMPILED_FEATURES: &[(&str, bool)] = &[
     ("block-messages", cfg!(feature = "block-messages")),
     ("block-products", cfg!(feature = "block-products")),
     ("block-signal", cfg!(feature = "block-signal")),
+    ("block-site", cfg!(feature = "block-site")),
     ("block-tickets", cfg!(feature = "block-tickets")),
     ("block-userportal", cfg!(feature = "block-userportal")),
     ("block-vector", cfg!(feature = "block-vector")),
@@ -2922,8 +2924,9 @@ fn manifest_features(crate_dir: &str) -> toml::Table {
 ///   harness's own fixtures, no block and no boot step;
 /// - everything else — off. That includes `embed-assets`, which a Worker can
 ///   pass through but serves from its assets binding instead, and `llm`,
-///   `block-dev`, `site-runtime` (with the `stored-content` and `zip-writer`
-///   they imply) and the native embedding features, which no Worker has.
+///   `block-dev`, `site-runtime`, `block-site` (with the `stored-content` and
+///   `zip-writer` they imply) and the native embedding features, which no
+///   Worker has.
 ///
 /// A feature added to either manifest fails here until it is classified, and
 /// `just d1-cost` and the CI step name the result.

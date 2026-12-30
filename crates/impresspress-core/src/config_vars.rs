@@ -434,6 +434,8 @@ pub fn config_value_rules() -> Vec<ConfigValueRule> {
             .in_place_of_the_url_check(),
     ];
     rules.extend(crate::blocks::auth::config::config_value_rules());
+    #[cfg(feature = "block-site")]
+    rules.extend(crate::blocks::site::config::config_value_rules());
     rules
 }
 
@@ -704,9 +706,15 @@ struct DeclaredKeys {
     sensitive: std::collections::HashSet<String>,
 }
 
-/// The blocks of this build that can declare settings.
+/// The blocks of this build that can declare settings: those the builder
+/// registers, and `impresspress/site`, which a program registers itself.
 fn blocks_with_settings() -> Vec<wafer_run::BlockInfo> {
-    crate::blocks::all_block_infos()
+    let infos = crate::blocks::all_block_infos().into_iter();
+    #[cfg(feature = "block-site")]
+    let infos = infos.chain([wafer_run::Block::info(
+        &crate::blocks::site::SiteBlock::new(),
+    )]);
+    infos.collect()
 }
 
 fn declared_key_sets() -> &'static DeclaredKeys {

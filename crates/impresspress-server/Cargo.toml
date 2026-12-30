@@ -9,6 +9,14 @@ description = "The native impresspress server runtime: seeds platform state, bui
 # block-* set) are the consumer's choice: it enables them on
 # `impresspress-core` and `impresspress-native`, and they unify here.
 
+[features]
+# A server that is a site of pages its owner publishes: `site::hooks()`.
+site = ["impresspress-core/block-site"]
+
+[[example]]
+name = "live-site"
+required-features = ["site"]
+
 [dependencies]
 anyhow = "1"
 impresspress-core = { path = "../impresspress-core", default-features = false }

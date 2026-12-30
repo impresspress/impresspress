@@ -143,6 +143,13 @@ block-signal = []
 # A ready-made contact form for any page, and its messages
 # (`impresspress/contact`). No sub-dependencies of its own.
 block-contact = []
+# A site of pages that its owner publishes, version by version
+# (`impresspress/site`). It answers in the place of `wafer-run/web`.
+#
+# Deliberately OFF in `default`: a program that is such a site turns it on and
+# registers the block itself (`blocks::site::install`). `block-contact`,
+# because the pages of a site hold the contact form.
+block-site = ["block-contact", "stored-content", "zip-writer"]
 # The runtime half of `impresspress/dev`: what a site exported from the
 # browser development sandbox needs to boot and keep running — the
 # generation ledger and its migrations, seed import (`seed/data.json`

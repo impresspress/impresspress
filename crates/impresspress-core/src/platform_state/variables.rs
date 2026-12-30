@@ -464,7 +464,9 @@ pub async fn set_by_admin(
 /// ("pinned at upgrade") instead of a plausible-sounding false one.
 pub const PRE_UPGRADE_SENTINEL: &str = "pre-upgrade";
 
-/// The `updated_by` marker [`reset_to_environment`] writes.
+/// The `updated_by` marker [`reset_to_environment`] writes, and a start of
+/// named blocks on a value it stores from the environment while the upgrade
+/// transition still waits ([`seed_and_load`]).
 ///
 /// NOT an empty string, which is what it used to write, and the difference is
 /// load-bearing. Empty means "no surface has ever spoken for this row", which is
@@ -570,7 +572,8 @@ pub fn pin_of(row: &VariableRow) -> Option<Pin> {
 }
 
 /// Whether NOTHING has ever spoken for this row — no admin surface, no upgrade
-/// transition, no operator reset.
+/// transition, no operator reset, no start that knew its value came from the
+/// environment.
 ///
 /// The condition the one-time upgrade transition acts on, and deliberately
 /// narrower than `pin_of(row).is_none()`: a row an operator RELEASED reads as
@@ -1085,7 +1088,9 @@ async fn seed_one_secret(
 /// A start of named blocks takes only their exports and the shared ones. It
 /// could not judge the others, and a gate recorded by it would leave them
 /// unclaimed, so it neither pins nor records: a row the transition would keep
-/// stays as it is, counts, and is named in the log.
+/// stays as it is, counts, and is named in the log. A row whose value it takes
+/// from the environment itself gets [`RELEASED_TO_ENV_SENTINEL`], so that no
+/// later start mistakes it for such a row.
 ///
 /// None of this is closed by stamping the rows the transition passes over. A row
 /// that AGREES with its export is most rows on most deployments, and pinning
@@ -1356,8 +1361,15 @@ pub async fn seed_and_load(
         // this path.
         //
         // A mark goes with the address it was put on: what the row holds from
-        // now on came from the environment.
-        let updated_by = gives_way.is_some().then_some("");
+        // now on came from the environment. While the transition still waits,
+        // the row has to say so, or a later start would take the value for an
+        // edit from before edit tracking.
+        let from_environment = if undecided && !transition {
+            RELEASED_TO_ENV_SENTINEL
+        } else {
+            ""
+        };
+        let updated_by = (existing.is_none() || gives_way.is_some()).then_some(from_environment);
         let replaces_the_default = existing.as_ref().is_some_and(holds_the_declared_default);
         match set_with_row(db, key, value, "", "", None, updated_by, existing).await {
             Ok(Wrote::Replaced) => match gives_way {

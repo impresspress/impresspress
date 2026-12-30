@@ -458,6 +458,32 @@ pub fn public_page(opts: PublicPage<'_>, body: Markup) -> Markup {
     }
 }
 
+/// A whole page that says one sentence, `more` under it, and nothing of
+/// impresspress: no name, no stylesheet, no script. For an address of somebody
+/// else's site where there is nothing to show.
+#[cfg(feature = "block-site")]
+pub fn plain_page(sentence: &str, more: Markup) -> Markup {
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width,initial-scale=1";
+                title { (sentence) }
+                style {
+                    "body { max-width: 34em; margin: 15vh auto; padding: 0 1.25em; \
+                     font: 1.0625em/1.6 system-ui, sans-serif } \
+                     h1 { font-size: 1.5em; line-height: 1.3 }"
+                }
+            }
+            body {
+                h1 { (sentence) }
+                (more)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

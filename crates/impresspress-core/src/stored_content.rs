@@ -86,8 +86,22 @@ pub async fn put(
         Err(e) if e.code == ErrorCode::DataLoss => Stored::Repaired,
         Err(e) => return Err(e),
     };
-    storage::put(ctx, folder, sha256, bytes, CONTENT_TYPE).await?;
+    overwrite(ctx, folder, sha256, bytes).await?;
     Ok(stored)
+}
+
+/// [`put`] that does not ask what is there and always writes.
+///
+/// A store can go on showing for a while what was deleted. [`put`] takes that
+/// for stored and writes nothing. Whoever deletes content and may be given it
+/// again soon writes it with this.
+pub async fn overwrite(
+    ctx: &dyn Context,
+    folder: &str,
+    sha256: &str,
+    bytes: &[u8],
+) -> Result<(), WaferError> {
+    storage::put(ctx, folder, sha256, bytes, CONTENT_TYPE).await
 }
 
 /// The content named `sha256` in `folder`, checked against that name

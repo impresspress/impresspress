@@ -959,6 +959,22 @@ impl TestContext {
         self
     }
 
+    /// A fixture that runs as the site block, over its tables and an object
+    /// store, with the contact block its pages use.
+    #[cfg(feature = "block-site")]
+    pub async fn with_site() -> Self {
+        use crate::blocks::site::{migrations, SiteBlock};
+
+        let mut ctx = Self::with_auth()
+            .await
+            .with_contact_added()
+            .await
+            .with_storage_added();
+        ctx.apply_block_migrations(&migrations::MIGRATIONS).await;
+        ctx.register_block(SiteBlock::BLOCK_NAME, Arc::new(SiteBlock::new()));
+        ctx.running_as(SiteBlock::BLOCK_NAME)
+    }
+
     /// Build a `TestContext` with admin + dev-sandbox migrations applied, the
     /// `impresspress/dev` block registered over `control`, and the `/b/dev`
     /// `Admin` extra route added the way `ImpresspressBuilder::add_route`
