@@ -10,7 +10,6 @@ GET /b/site/api/messages
 GET /b/site/api/state
 GET /b/site/api/versions
 GET /b/site/assets/{name}
-GET /b/site/download
 GET /b/static/{filename}
 GET /health
 GET /openapi.json
@@ -23,4 +22,5 @@ POST /b/site/api/messages
 POST /b/site/api/session
 POST /b/site/api/undo
 POST /b/site/api/versions
+POST /b/site/download
 PUT /b/site/api/files/{sha256}

@@ -169,7 +169,14 @@ export async function start(window) {
   }
 
   function say(text) {
-    find('#says').textContent = text;
+    const place = find('#says');
+    place.textContent = text;
+    // One that stays in sight can be longer than its box, which then scrolls,
+    // with the keyboard too.
+    if (!place.dataset.stays) return;
+    place.scrollTop = 0;
+    if (text) place.tabIndex = 0;
+    else place.removeAttribute('tabindex');
   }
 
   /** Say why a change came to nothing, also when a link moves the page on now. */
@@ -395,8 +402,9 @@ export async function start(window) {
     if (status === 401) return enter();
     if (status !== 200) return show('failed');
     pages.recognise(says.live);
+    // The messages of a zip come right after its pages.
+    if (zip.hasMessages() && !pages.hasZip()) return zip.showMessages();
     if (pages.areHere()) return pages.show(says.live);
-    if (zip.hasMessages()) return zip.showMessages();
     show('open');
     online = says;
     find('[data-live]').textContent = describe(says.live);

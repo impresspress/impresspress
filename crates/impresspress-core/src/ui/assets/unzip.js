@@ -18,6 +18,8 @@ export class ZipRefused extends Error {
 }
 
 const NO_ZIP = 'This is not a zip file that can be opened here.';
+const FOR_LARGE_FILES =
+  'This zip is of a kind for very large files. Pack the files again as an ordinary zip.';
 const LOCKED = 'This zip is packed with a password. Pack it again without one.';
 const DAMAGED = 'This zip is damaged. Make or download it once more, and open that one.';
 const NOT_READ = 'This file could not be read. Choose it once more.';
@@ -38,7 +40,8 @@ const MOST_ABOUT_BYTES = 10_000;
 const MOST_MESSAGE_BYTES = 50 * MB;
 /** What a zip can have besides, such as files that computers add to a folder. */
 const MOST_OTHER_BYTES = 10 * MB;
-const MOST_NAME_BYTES = 1024;
+/** A path that a site takes, with `site/` and one folder around it. */
+const MOST_NAME_BYTES = 1024 + 5 + 256;
 
 /** How much is unpacked at once: it can become a thousand times as much. */
 const PIECE = 4096;
@@ -65,7 +68,8 @@ export function canReadZips() {
  * What is in the zip `file`, when it fits a site with these `limits`:
  *
  * - `files`, those of the site, each `{path, bytes}`,
- * - `from`, the `{address, version}` of the site that made it, or `null`,
+ * - `from`, the `{address, version, published_at}` of the site that made it, or
+ *   `null`,
  * - `messages`, those that the site took, or `null`.
  *
  * Throws [`ZipRefused`] for a zip that cannot be opened.
@@ -80,7 +84,11 @@ export async function readZip(file, limits) {
   } catch {
     throw new ZipRefused(NOT_READ);
   }
-  const all = contentsOf(entriesOf(buffer));
+  const listed = entriesOf(buffer);
+  // Two that share a part of the zip would be unpacked from it twice.
+  const packed = listed.reduce((sum, entry) => sum + entry.packed, 0);
+  if (packed > buffer.byteLength) throw new ZipRefused(DAMAGED);
+  const all = contentsOf(listed);
   if (all.some((entry) => entry.flags & IS_LOCKED)) throw new ZipRefused(LOCKED);
 
   const about = await aboutOf(all, buffer);
@@ -144,6 +152,8 @@ function entriesOf(buffer) {
 
   const count = view.getUint16(end + 10, true);
   let at = view.getUint32(end + 16, true);
+  // These numbers are somewhere else, in a form of zip (ZIP64) for larger ones.
+  if (count === 0xffff || at === 0xffffffff) throw new ZipRefused(FOR_LARGE_FILES);
   const entries = [];
   for (let n = 0; n < count; n += 1) {
     if (at + LISTED_BYTES > end || view.getUint32(at, true) !== LISTED) {
@@ -155,8 +165,7 @@ function entriesOf(buffer) {
     if (at + LISTED_BYTES + nameBytes > end) throw new ZipRefused(NO_ZIP);
     const flags = view.getUint16(at + 8, true);
     const sizes = [20, 24, 42].map((it) => view.getUint32(at + it, true));
-    // They are somewhere else, in a form of zip for more than 4 GB.
-    if (sizes.includes(0xffffffff)) throw new ZipRefused(NO_ZIP);
+    if (sizes.includes(0xffffffff)) throw new ZipRefused(FOR_LARGE_FILES);
     const [packed, size, offset] = sizes;
     entries.push({
       flags,
@@ -206,26 +215,23 @@ function nameOf(bytes, flags) {
     .normalize('NFC');
 }
 
+/** What a Mac or Windows adds to a folder. */
+const ADDED = /^__MACOSX\/|(^|\/)(\.DS_Store|\._[^/]*|Thumbs\.db|desktop\.ini)$/;
+
 /**
- * The files among `entries`, without what computers add to a folder. When all
- * of a site is in one folder, their names are those in there: so it is packed
+ * The files among `entries`, without what computers add. When all of them are
+ * in one folder that is a site, their names are those in there: so it is packed
  * by whoever presses on the folder.
  */
 function contentsOf(entries) {
-  const files = entries.filter(
-    ({ name }) =>
-      !/(^|\/)$/.test(name) &&
-      !name.startsWith('__MACOSX/') &&
-      !/(^|\/)(\.DS_Store|Thumbs\.db)$/.test(name),
-  );
-  const isSite = (folder) =>
+  const files = entries.filter(({ name }) => !/(^|\/)$/.test(name) && !ADDED.test(name));
+  const [folder] = /^[^/]*\//.exec(files[0]?.name) ?? [];
+  const isSite =
+    folder &&
+    files.every(({ name }) => name.startsWith(folder)) &&
     files.some(({ name }) => name === `${folder}index.html` || name === folder + ABOUT);
-  const folders = new Set(files.flatMap(({ name }) => /^[^/]*\//.exec(name) ?? []));
-  const [folder] = folders;
-  if (isSite('') || folders.size !== 1 || !isSite(folder)) return files;
-  return files
-    .filter(({ name }) => name.startsWith(folder))
-    .map((entry) => ({ ...entry, name: entry.name.slice(folder.length) }));
+  if (!isSite) return files;
+  return files.map((entry) => ({ ...entry, name: entry.name.slice(folder.length) }));
 }
 
 /** The JSON in the file `name`, or `undefined` without one. */
@@ -247,12 +253,17 @@ async function aboutOf(entries, buffer) {
   if (entry.size > MOST_ABOUT_BYTES) throw new ZipRefused(NO_ZIP);
   const says = await jsonOf(entries, buffer, ABOUT);
   if (says?.format !== 1 || !['', 'site/'].includes(says.pages)) throw new ZipRefused(NO_ZIP);
-  const { address, version } = says;
-  const isKnown = typeof address === 'string' && Number.isSafeInteger(version) && version > 0;
+  const { address, version, published_at } = says;
+  const isKnown =
+    typeof address === 'string' &&
+    Number.isSafeInteger(version) &&
+    version > 0 &&
+    typeof published_at === 'string' &&
+    !Number.isNaN(Date.parse(published_at));
   return {
     pages: says.pages,
     readme: says.readme === true,
-    from: isKnown ? { address, version } : null,
+    from: isKnown ? { address, version, published_at } : null,
   };
 }
 

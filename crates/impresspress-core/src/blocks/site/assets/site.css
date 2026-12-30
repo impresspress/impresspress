@@ -117,6 +117,16 @@ button[aria-disabled='true'] {
   position: sticky;
   z-index: 1;
   top: 0;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+.says.stays:focus-visible {
+  outline-offset: -3px;
+}
+/* What is gone to with the keyboard is not below that. */
+.says.stays:not(:empty) ~ button,
+.says.stays:not(:empty) ~ * :is(button, input, select, summary, a, h2) {
+  scroll-margin-top: 42vh;
 }
 .says:empty {
   margin: 0;

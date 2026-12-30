@@ -19,6 +19,7 @@ import {
   isolated,
   many,
   problem,
+  visible,
 } from './words.js';
 
 const WAITING = 'Waiting for the pages from the tab where you built your site.';
@@ -27,6 +28,8 @@ const SILENCE =
   'that does not help, or that tab is closed, open it again and start from there.';
 const NEWER =
   'Newer pages came from the tab where you built your site. Look at them before you publish.';
+const AFTER_THE_ZIP =
+  'New pages came from the tab where you built your site. You see them after these.';
 const ALREADY_ONLINE = 'Nothing changed: these pages are already online.';
 const TAKES_LONG =
   'This takes unusually long. You can go on waiting, or load this page again. That is safe: ' +
@@ -99,6 +102,8 @@ export function newPages(page) {
   // is `from`, or `null` and the name of its `zip`, the version it was made from,
   // its files, and the how manieth it is.
   let held = null;
+  // While a zip is `held`: the newest set of the sandbox, which is shown after it.
+  let waiting = null;
   // The set that the state on the page is about, `mine`, which another may have
   // followed since. `update` makes the buttons fit that.
   let shown = null;
@@ -163,9 +168,14 @@ export function newPages(page) {
     if (arrival !== arrivals) return;
     const isLikeThese = (other) =>
       other && from === other.from && base === other.base && areSame(came.files, other.files);
-    if (isLikeThese(held)) return;
-    held = isLikeThese(shown?.mine) ? shown.mine : came;
+    if (isLikeThese(held) || isLikeThese(waiting)) return;
     window.sessionStorage.setItem(HAS_PAGES, 'yes');
+    if (hasZip()) {
+      waiting = came;
+      if (page.state() === 'changes' && !page.isSending()) page.say(AFTER_THE_ZIP);
+      return showNote();
+    }
+    held = isLikeThese(shown?.mine) ? shown.mine : came;
     // These have a place for the note, and the owner goes on from there.
     if (['enter', 'messages', 'zip'].includes(page.state())) return showNote();
     if (page.isSending()) return;
@@ -174,19 +184,23 @@ export function newPages(page) {
     if (['', 'open', 'cannot'].includes(page.state())) return page.open();
   }
 
+  /** Whether the pages that are here are those of a zip. */
+  const hasZip = () => held !== null && !held.from;
+
   /**
    * Take the pages of a zip, and show them. The version they are of says
-   * something only when it is one of this site.
+   * something only when it is one of this site. Pages of the sandbox that were
+   * here are shown after them.
    */
   async function take({ name, files, from, messages }) {
     const isOwn = from?.address === window.location.origin;
     const list = await listOf(files);
-    arrivals += 1;
+    waiting = held;
     held = {
       from: null,
       zip: name,
       base: isOwn ? from.version : null,
-      arrival: arrivals,
+      published_at: isOwn ? from.published_at : null,
       files: list,
       messages: messages?.length ?? 0,
     };
@@ -213,15 +227,16 @@ export function newPages(page) {
   /** The pages `mine` are done with. Others that came meanwhile are not. */
   function letGo(mine) {
     if (held !== mine) return;
-    held = null;
-    window.sessionStorage.removeItem(HAS_PAGES);
+    held = waiting;
+    waiting = null;
+    if (!held) window.sessionStorage.removeItem(HAS_PAGES);
   }
 
   /** `mine` as a set that takes the place of `live`. */
   function toSend(mine, live) {
     const bases = new Set([mine.base]);
     // Pages of another start replace what is online, and do not follow it.
-    if (live && startOf(mine, live) !== 'other') {
+    if (live && !['older', 'other'].includes(startOf(mine, live))) {
       bases.add(live.number);
       for (const it of sent.filter(({ number }) => number === live.number)) {
         for (const base of it.bases) bases.add(base);
@@ -252,10 +267,13 @@ export function newPages(page) {
    * change; one after which something was `undone`; an `older` one; or none,
    * and so they are of an `other` site.
    */
-  function startOf({ from, base, arrival }, live) {
-    if (!live || base === live.number) return 'live';
-    // The site was put back from a copy that is older than these pages.
-    if (base > live.number) return 'other';
+  function startOf({ from, base, arrival, published_at }, live) {
+    if (!live) return 'live';
+    // The site was put back from a copy that is older than these pages. It can
+    // have gone on since, and then its versions have the same numbers.
+    const isOther = !from && base === live.number && published_at !== live.published_at;
+    if (base > live.number || isOther) return 'other';
+    if (base === live.number) return 'live';
     const starts = [base];
     for (const it of sent) {
       // A zip does not go on from what this tab published.
@@ -297,16 +315,14 @@ export function newPages(page) {
       return page.showSite();
     }
     const start = isSame ? 'live' : startOf(mine, live);
-    if (start === 'older') {
+    // Whoever opens an old zip can mean to go back to it.
+    if (start === 'older' && mine.from) {
       return showWhyNot(mine, {
         why:
           `Version ${live.number} has been online since ${dateOf(live.published_at)}, after these pages ` +
           'were started. Publishing them now would undo it.',
         refused: [],
-        next: mine.from
-          ? 'To publish your change too, make it again in pages that start from what is online now.'
-          : 'To go back to what was online before, use "Undo". To make a change, download your ' +
-            'site as it is now, and make the change in that zip.',
+        next: 'To publish your change too, make it again in pages that start from what is online now.',
       });
     }
     showChanges(mine, live, check, start);
@@ -343,6 +359,12 @@ export function newPages(page) {
       find('[data-start]').textContent =
         `Something was undone on ${dateOf(live.published_at)}, after these pages were started. ` +
         'Publishing them replaces the whole site.';
+    }
+    if (start === 'older') {
+      find('[data-start]').textContent =
+        `This zip holds version ${mine.base} of ${dateOf(mine.published_at)}. Version ` +
+        `${live.number} of ${dateOf(live.published_at)} is online. Publishing the zip replaces ` +
+        `everything that was published since version ${mine.base}. "Undo" brings it back.`;
     }
     if (!isReplacing) find('[data-replaces]').remove();
     const update = () => {
@@ -390,7 +412,7 @@ export function newPages(page) {
     list.querySelector('ul').replaceChildren(
       ...texts.map((text) => {
         const item = document.createElement('li');
-        item.textContent = text;
+        item.textContent = kind === 'refused' ? visible(text) : isolated(text);
         return item;
       }),
     );
@@ -420,7 +442,8 @@ export function newPages(page) {
       }
       if (says.error === 'outdated' || says.error === 'refused') {
         // The page says why, or shows anew what would change.
-        if (says.error === 'outdated' && mine.base === null) page.keepNews(CHANGED_MEANWHILE);
+        const isShownAnew = !mine.from || mine.base === null;
+        if (says.error === 'outdated' && isShownAnew) page.keepNews(CHANGED_MEANWHILE);
         return page.showSite();
       }
       if (says.error !== 'missing') return failed([problem(status), '']);
@@ -479,6 +502,7 @@ export function newPages(page) {
     settle,
     recognise,
     areHere: () => held !== null,
+    hasZip,
     take,
     show,
     drop,

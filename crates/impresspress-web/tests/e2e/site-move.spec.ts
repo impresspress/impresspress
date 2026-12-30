@@ -220,6 +220,9 @@ test('a zip of this site starts from its version', async ({ page, site, folder }
   await back(page);
 
   // It is the start of a change, which replaces nothing unseen.
+  const { published_at } = await page.evaluate(
+    async () => (await (await fetch('/b/site/api/versions')).json()).live,
+  );
   const about = {
     name: 'impresspress-site.json',
     content: JSON.stringify({
@@ -228,6 +231,7 @@ test('a zip of this site starts from its version', async ({ page, site, folder }
       readme: true,
       address: site.address,
       version: 1,
+      published_at,
     }),
   };
   const change = [{ name: 'index.html', content: 'two' }, about];
@@ -236,12 +240,132 @@ test('a zip of this site starts from its version', async ({ page, site, folder }
   await expect(page.getByRole('checkbox')).toHaveCount(0);
   await publish(page, 2);
 
+  // An older one says what it replaces, and "Undo" brings that back.
   await openZip(page, first);
-  await expect(heading(page)).toHaveText('These pages cannot go online');
-  await expect(page.getByText('To go back to what was online before, use "Undo".')).toBeVisible();
+  await expect(
+    page.getByText(/^This zip holds version 1 of .* Version 2 of .* is online\./),
+  ).toBeVisible();
   await isFitForAPhone(page);
-  await shoot(page, testInfo, 'zip-outdated');
-  await button(page, 'Go to my site').click();
+  await shoot(page, testInfo, 'zip-older');
+  await replaceWholeSite(page);
+  await publish(page, 3);
+  const text = () => page.evaluate(async () => (await fetch('/')).text());
+  expect(await text()).toBe('one');
+  await button(page, 'Undo').click();
+  await button(page, 'Put it back online').click();
+  await expect(heading(page)).toHaveText('Your site');
+  expect(await text()).toBe('two');
+});
+
+/** Make the text of the page twice as large, on the smallest screen. */
+async function withLargeText(page: Page) {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.addStyleTag({ content: 'html { font-size: 200%; }' });
+}
+
+/** Each button and field of the state can be pressed, by hand and with the keyboard. */
+async function canAllBePressed(page: Page) {
+  const all = page.locator('main :is(button, input, select, summary)').filter({ visible: true });
+  const count = await all.count();
+  expect(count).toBeGreaterThan(0);
+  for (let n = 0; n < count; n += 1) {
+    const one = all.nth(n);
+    if (await one.isEnabled()) await one.click({ trial: true });
+  }
+  // Back from the end of the page, where each comes from below the sentence.
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  for (let n = count - 1; n >= 0; n -= 1) {
+    // Nothing, or what it is that lies over it.
+    const over = await all.nth(n).evaluate((it) => {
+      // As a browser does it for what the keyboard goes to.
+      it.scrollIntoView({ block: 'nearest' });
+      const { left, right, top, bottom } = it.getBoundingClientRect();
+      const seen = Math.min(bottom, window.innerHeight);
+      const there = document.elementFromPoint((left + right) / 2, Math.max(seen - 4, top + 4));
+      const isIt = it.contains(there) || there?.contains(it);
+      return isIt ? null : `${it.outerHTML} at ${top} to ${bottom}: ${there?.outerHTML}`;
+    });
+    expect(over).toBeNull();
+  }
+}
+
+test('a long sentence covers no button, also with large text', async ({
+  page,
+  site,
+  folder,
+}, testInfo) => {
+  await makeKey(page, site);
+  await withLargeText(page);
+  // Letters of these reach out of their line.
+  const name =
+    '\u0646\u0633\u062a\u0639\u0644\u06cc\u0642 \u0e17\u0e35\u0e48\u0e19\u0e35\u0e48 \u0939\u093f\u0928\u094d\u0926\u0940.html';
+  const written = [1, 0, 0].map((isAhead, n) => ({
+    name: 'Ann',
+    email: 'ann@example.test',
+    message: `Text ${n}`,
+    created_at: new Date(Date.now() + (isAhead ? 1 : -1) * 48 * 60 * 60 * 1000).toISOString(),
+  }));
+  await openZip(
+    page,
+    zipIn(folder, 'a.zip', [
+      { name: 'site/index.html', content: 'one' },
+      { name: `site/${name}`, content: 'two' },
+      { name: 'messages.json', content: JSON.stringify({ messages: written }) },
+      {
+        name: 'impresspress-site.json',
+        content: JSON.stringify({ format: 1, pages: 'site/', readme: true }),
+      },
+    ]),
+  );
+
+  const files = '**/b/site/api/files/*';
+  // The site takes the first file, and not the one with these letters.
+  let sent = 0;
+  await page.route(files, (route) => {
+    sent += 1;
+    if (sent === 1) return route.continue();
+    return route.fulfill({ status: 413, json: { error: 'too_large' } });
+  });
+  await button(page, 'Publish').click();
+  await expect(status(page)).toContainText(name);
+  await expect(status(page)).toContainText('is larger than your site takes.');
+  // It comes to rest: nothing moves in half a second.
+  const moves = await status(page).evaluate(async (it) => {
+    const place = () => {
+      const { top, height, width } = it.getBoundingClientRect();
+      return [top, height, width, it.clientWidth, it.scrollTop].join();
+    };
+    const seen = new Set();
+    const end = performance.now() + 500;
+    while (performance.now() < end) {
+      await new Promise(requestAnimationFrame);
+      seen.add(place());
+    }
+    return seen.size;
+  });
+  expect(moves).toBe(1);
+  await canAllBePressed(page);
+  await shoot(page, testInfo, 'large-text-changes');
+  await page.unroute(files);
+  await button(page, 'Publish').click();
+
+  await expect(heading(page)).toHaveText('Messages from the zip');
+  await button(page, "Add them to this site's messages").click();
+  await expect(status(page)).toContainText('dated later than now');
+  await canAllBePressed(page);
+  // All of the sentence can be read, with the keyboard too.
+  await status(page).focus();
+  await page.keyboard.press('End');
+  await expect
+    .poll(() => status(page).evaluate((it) => it.scrollTop + it.clientHeight + 2 > it.scrollHeight))
+    .toBe(true);
+  await shoot(page, testInfo, 'large-text-bring');
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  if (process.env.SITE_SHOTS) {
+    const path = join(process.env.SITE_SHOTS, `large-text-end-${testInfo.project.name}.png`);
+    await page.screenshot({ path });
+  }
+  await button(page, 'Leave them out').click();
   await expect(heading(page)).toHaveText('Your site');
 });
 

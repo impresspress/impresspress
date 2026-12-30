@@ -11,6 +11,9 @@ const TOO_OLD =
 const NOT_OPENED = 'This zip could not be opened in this browser.';
 const MAKING_TAKES_LONG =
   'This takes unusually long. You can go on waiting, or load this page again and start over.';
+const OPENING_TAKES_LONG =
+  'This takes unusually long. You can go on waiting, or load this page again and choose the zip ' +
+  'once more. That is safe: nothing is published yet.';
 const ADDING_TAKES_LONG =
   'This takes unusually long. You can go on waiting, or load this page again and open the zip ' +
   'once more. That is safe: no message comes in twice.';
@@ -93,8 +96,10 @@ export function zips(page) {
 
   async function ask(withMessages) {
     try {
-      const sent = await window.fetch(`/b/site/download${withMessages ? '?messages=1' : ''}`, {
-        method: 'GET',
+      const sent = await window.fetch('/b/site/download', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: withMessages }),
       });
       if (sent.status === 200) return { status: 200, says: {}, zip: await sent.blob() };
       return { status: sent.status, says: await sent.json() };
@@ -120,10 +125,10 @@ export function zips(page) {
         // So that the same file can be chosen again.
         field.value = '';
         field.disabled = false;
-        if (!zip) return;
+        if (!zip) return field.focus();
         bring(zip.messages ?? []);
         await page.take({ name: file.name, ...zip });
-      });
+      }, OPENING_TAKES_LONG);
     });
   }
 
@@ -214,8 +219,9 @@ export function zips(page) {
     const [part] = brought.parts;
     const fields = new Map(wrong.map((it) => [it.index, it.fields]));
     for (const [index, names] of fields) {
-      // Only its time is wrong, and it is one: it is still to come.
-      const isAhead = names.join() === 'created_at' && Date.parse(part[index].created_at) > 0;
+      // Only its time is wrong, because it is still to come.
+      const isAhead =
+        names.join() === 'created_at' && Date.parse(part[index].created_at) > Date.now();
       if (isAhead) brought.ahead.push(part[index]);
       else brought.wrong += 1;
     }
@@ -227,7 +233,7 @@ export function zips(page) {
   /** Say that the messages with a time to come are left, and keep them for another try. */
   function sayAhead() {
     const { ahead } = brought;
-    const last = Math.max(...ahead.map((it) => Date.parse(it.created_at)));
+    const last = ahead.reduce((most, it) => Math.max(most, Date.parse(it.created_at)), 0);
     brought.parts = inParts(ahead);
     brought.ahead = [];
     page.explain(

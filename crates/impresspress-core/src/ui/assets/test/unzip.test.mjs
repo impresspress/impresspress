@@ -2,8 +2,9 @@
 // `node --test crates/impresspress-core/src/ui/assets/test/*.test.mjs`.
 //
 // `fixtures/ours*.zip` are what a site makes: `tests/site_download.rs` compares
-// them. `command-line.zip` was made by `zip -r` on Linux. What a Mac and
-// Windows write is put together here from what is known of their zips.
+// them. `command-line.zip` was made by `zip -r` on Linux, and
+// `command-line-large.zip` by `zip -fz`. What a Mac and Windows write is put
+// together here from what is known of their zips.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -49,7 +50,11 @@ test('our own zip comes back as it was', async () => {
     'images/dot.png': text(new Uint8Array([0, 159, 146, 150, 13, 10])),
     'index.html': '<h1>Bakery</h1>\r\n'.repeat(3),
   };
-  const from = { address: 'https://bakery.example', version: 1 };
+  const from = {
+    address: 'https://bakery.example',
+    version: 1,
+    published_at: '2026-05-02T09:30:00+00:00',
+  };
   const without = await read(fixture('ours.zip'));
   assert.deepEqual(filesOf(without), pages);
   assert.deepEqual([without.from, without.messages], [from, null]);
@@ -134,10 +139,19 @@ test('a zip that was unpacked and packed again opens too', async () => {
   assert.deepEqual(zip.messages, []);
 
   for (const [entries, paths] of [
-    // The pages alone, from a folder.
+    // The pages alone, from a folder, with what computers add.
     [
-      ['site/index.html', 'site/a/b.html', 'notes.txt'],
+      ['site/index.html', 'site/a/b.html', '.DS_Store', 'desktop.ini', '._site'],
       ['index.html', 'a/b.html'],
+    ],
+    // One folder is not the site when there is something beside it.
+    [
+      ['home.html', 'style.css', 'en/index.html', 'en/logo.png'],
+      ['home.html', 'style.css', 'en/index.html', 'en/logo.png'],
+    ],
+    [
+      ['my/index.html', 'photo.png'],
+      ['my/index.html', 'photo.png'],
     ],
     // This is no folder of a site: everything is as it is.
     [
@@ -234,6 +248,56 @@ test('a zip that grows past the limits is stopped', async () => {
   await refused(pack([first, ...others]), /too large together/);
 });
 
+/** `count` files that all are the same `bytes` of the zip, which unpack to nothing. */
+function sameBlock(count, bytes) {
+  const empty = Buffer.from([0, 0, 0, 255, 255]);
+  const content = Buffer.concat([Buffer.alloc(bytes, empty), Buffer.from([3, 0])]);
+  const says = { method: 8, crc: 0, size: 0, packed: content.length, offset: 0 };
+  return pack(
+    Array.from({ length: count }, (_, n) => ({
+      name: `${n}.html`,
+      content: n === 0 ? content : '',
+      says,
+    })),
+  );
+}
+
+test('files that share a part of the zip are not unpacked', async () => {
+  const { DecompressionStream } = globalThis;
+  let unpacked = 0;
+  globalThis.DecompressionStream = class extends DecompressionStream {
+    constructor(format) {
+      super(format);
+      unpacked += 1;
+    }
+  };
+  try {
+    await refused(sameBlock(2, 1000), /damaged/);
+    assert.equal(unpacked, 0);
+    assert.equal((await read(sameBlock(1, 1000))).files.length, 1);
+    assert.equal(unpacked, 1);
+  } finally {
+    globalThis.DecompressionStream = DecompressionStream;
+  }
+});
+
+test('the longest path that a site takes comes back in its own zip', async () => {
+  const path = `${'d'.repeat(250)}/`.repeat(4) + 'p'.repeat(1024 - 4 * 251);
+  assert.equal(path.length, 1024);
+  for (const folder of ['', `${'my site '.repeat(31)}/`]) {
+    const { files } = await read(
+      pack([
+        { name: `${folder}site/${path}` },
+        { ...about({ pages: 'site/' }), name: `${folder}impresspress-site.json` },
+      ]),
+    );
+    assert.deepEqual(
+      files.map((it) => it.path),
+      [path],
+    );
+  }
+});
+
 test('what is no file of a site does not count', async () => {
   const more = Array.from({ length: 300 }, (_, n) => ({
     name: `__MACOSX/${n}`,
@@ -255,8 +319,11 @@ test('a path out of the zip is refused', async () => {
   ]) {
     await refused(pack([page, { name }]), /name that cannot be used/, path ?? name);
   }
-  const long = 'a'.repeat(1100);
+  const long = 'a'.repeat(1300);
   await refused(pack([{ name: long }]), /name that cannot be used/, long.slice(0, 100));
+  // One that says it is UTF-8 is not read as anything else.
+  const other = { name: Buffer.from('caf\x82.html', 'latin1'), says: { flags: 0x800 } };
+  await refused(pack([page, other]), /name that cannot be used/, 'café.html');
   const unknown = Buffer.from('\x8f\xe0.html', 'latin1');
   await refused(pack([{ name: unknown }]), /name that cannot be used/, 'Å\ufffd.html');
   // One like those of every object is a name like any other.
@@ -279,8 +346,21 @@ test('a cut or locked zip says so', async () => {
   await refused(Buffer.from('<h1>A page</h1>'.repeat(100)), NO_ZIP);
   await refused(good.subarray(3), NO_ZIP);
   await refused(pack([page], { count: 2 }), NO_ZIP);
-  await refused(pack([page], { count: 0xffff }), NO_ZIP);
-  await refused(pack([{ ...page, says: { size: 0xffffffff } }]), NO_ZIP);
+  // A list that is said to be behind the end, and a name that is.
+  const elsewhere = Buffer.from(pack([page]));
+  elsewhere.writeUInt32LE(0xf0000000, elsewhere.length - 6);
+  await refused(elsewhere, NO_ZIP);
+  const longer = Buffer.from(pack([page]));
+  longer.writeUInt16LE(60_000, longer.indexOf('PK\x01\x02') + 28);
+  await refused(longer, NO_ZIP);
+  // As some programs write it, and one with more files than there is a number for.
+  const LARGE =
+    /^This zip is of a kind for very large files\. Pack the files again as an ordinary zip\.$/;
+  for (const says of [{ size: 0xffffffff }, { packed: 0xffffffff }, { offset: 0xffffffff }]) {
+    await refused(pack([{ ...page, says }]), LARGE);
+  }
+  await refused(pack([page], { count: 0xffff }), LARGE);
+  await refused(fixture('command-line-large.zip'), LARGE);
   await refused(pack([{ ...page, says: { method: 14 } }]), NO_ZIP);
   await refused(pack([]), /There are no files of a site/);
   await refused(pack([{ ...page, says: { flags: 1 } }]), /^This zip is packed with a password/);
@@ -297,11 +377,16 @@ test('a cut or locked zip says so', async () => {
 
 test('what the zip says about itself is not believed', async () => {
   const from = async (more) => (await read(pack([page, about(more)]))).from;
-  const good = { address: 'https://a.example', version: 3 };
+  const good = {
+    address: 'https://a.example',
+    version: 3,
+    published_at: '2026-05-02T09:30:00+00:00',
+  };
   assert.deepEqual(await from({ ...good, more: 1 }), good);
   for (const wrong of [
     ...[{ address: null }, { address: ['https://a.example'] }, { version: '3' }],
     ...[{ version: 0 }, { version: 1.5 }, { version: 1e300 }, { version: undefined }],
+    ...[{ published_at: undefined }, { published_at: 'yesterday' }, { published_at: 5 }],
   ]) {
     assert.equal(await from({ ...good, ...wrong }), null, JSON.stringify(wrong));
   }
@@ -368,8 +453,9 @@ test('the time that a zip takes grows only with its length', async () => {
   }));
   const files = Array.from({ length: 60_000 }, (_, n) => ({ name: `${n}/a` }));
   const ends = Buffer.alloc(8 * 1024 * 1024, 'PK\x05\x06');
-  for (const bytes of [pack(folders), pack(files), pack([{ name: 'a' }]), ends]) {
-    assert.ok((await time(bytes)) < 5000);
+  const same = sameBlock(100, 9_000_000);
+  for (const bytes of [pack(folders), pack(files), pack([{ name: 'a' }]), ends, same]) {
+    assert.ok((await time(bytes)) < 2000);
   }
 });
 

@@ -16,12 +16,12 @@ use impresspress_core::{
 };
 use serde_json::{json, Value};
 use wafer_block::http_codec::HttpResponseParts;
+use wafer_core::clients::database as db;
 
 mod site_over_http;
 use site_over_http::*;
 
 const DOWNLOAD: &str = "/b/site/download";
-const WITH_MESSAGES: &str = "/b/site/download?messages=1";
 const MESSAGES: &str = "/b/site/api/messages";
 
 /// The files of a site, as path and content.
@@ -75,9 +75,14 @@ async fn take_in(owner: &mut Browser, site: &Site, count: usize) -> Vec<Value> {
     messages
 }
 
-/// The entries of the zip at `address`, by name.
-async fn unzipped(owner: &mut Browser, site: &Site, address: &str) -> Vec<(String, Vec<u8>)> {
-    let answer = owner.ask(site, "GET", address, &Value::Null).await;
+async fn ask(browser: &mut Browser, site: &Site, with_messages: bool) -> HttpResponseParts {
+    let body = json!({ "messages": with_messages });
+    browser.ask(site, "POST", DOWNLOAD, &body).await
+}
+
+/// The entries of the zip, by name.
+async fn unzipped(owner: &mut Browser, site: &Site, with_messages: bool) -> Vec<(String, Vec<u8>)> {
+    let answer = ask(owner, site, with_messages).await;
     assert_eq!(answer.status, 200, "{}", text(&answer));
     assert_eq!(headers(&answer, "Cache-Control"), ["no-store"]);
     assert_eq!(headers(&answer, "Content-Type"), ["application/zip"]);
@@ -131,7 +136,7 @@ async fn the_zip_holds_the_live_pages_byte_for_byte() {
     let (site, mut owner) = bakery().await;
     publish(&site, &[("old.html", b"gone by then")]).await;
     publish(&site, PAGES).await;
-    let zip = unzipped(&mut owner, &site, DOWNLOAD).await;
+    let zip = unzipped(&mut owner, &site, false).await;
     assert_eq!(
         names(&zip),
         [
@@ -144,8 +149,10 @@ async fn the_zip_holds_the_live_pages_byte_for_byte() {
     );
     has_the_pages(&zip, "");
     let about = as_json(&zip, "impresspress-site.json");
+    let live = versions::live(&site.ctx).await.expect("read it");
     let expected = json!({
-        "format": 1, "pages": "", "readme": true, "address": BAKERY, "version": 2
+        "format": 1, "pages": "", "readme": true, "address": BAKERY, "version": 2,
+        "published_at": live.expect("a version").published_at,
     });
     assert_eq!(about, expected);
 }
@@ -155,23 +162,25 @@ async fn without_the_tick_no_message_is_in_it() {
     let (site, mut owner) = Site::with_key_1().await;
     publish(&site, PAGES).await;
     take_in(&mut owner, &site, 1).await;
-    for address in [
-        DOWNLOAD,
-        "/b/site/download?messages=0",
-        "/b/site/download?messages=",
-        "/b/site/download?message=1",
+    let zip = unzipped(&mut owner, &site, false).await;
+    assert_eq!(names(&zip).len(), 2 + PAGES.len());
+    for (name, bytes) in &zip {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(
+            !text.contains("Visitor") && !text.contains("ann@"),
+            "{name}"
+        );
+    }
+    let read_me = String::from_utf8_lossy(entry(&zip, "README.txt"));
+    assert!(!read_me.contains("messages.json"), "{read_me}");
+    // Whoever does not say it is not taken to mean it.
+    for wrong in [
+        json!({}),
+        json!({ "messages": 1 }),
+        json!({ "messages": "true" }),
     ] {
-        let zip = unzipped(&mut owner, &site, address).await;
-        assert_eq!(names(&zip).len(), 2 + PAGES.len(), "{address}");
-        for (name, bytes) in &zip {
-            let text = String::from_utf8_lossy(bytes);
-            assert!(
-                !text.contains("Visitor") && !text.contains("ann@"),
-                "{name}"
-            );
-        }
-        let read_me = String::from_utf8_lossy(entry(&zip, "README.txt"));
-        assert!(!read_me.contains("messages.json"), "{read_me}");
+        let answer = owner.ask(&site, "POST", DOWNLOAD, &wrong).await;
+        refuses(&answer, 400, "not_understood");
     }
 }
 
@@ -180,7 +189,7 @@ async fn with_messages_the_pages_are_in_a_folder_of_their_own() {
     let (site, mut owner) = Site::with_key_1().await;
     publish(&site, PAGES).await;
     let messages = take_in(&mut owner, &site, 2).await;
-    let zip = unzipped(&mut owner, &site, WITH_MESSAGES).await;
+    let zip = unzipped(&mut owner, &site, true).await;
     assert_eq!(
         names(&zip),
         [
@@ -218,7 +227,7 @@ async fn all_messages_are_in_it_not_a_page_of_them() {
     for (count, expected) in [(100, 100), (201, 201)] {
         let messages = take_in(&mut owner, &site, count).await;
         assert_eq!(messages.len(), expected);
-        let zip = unzipped(&mut owner, &site, WITH_MESSAGES).await;
+        let zip = unzipped(&mut owner, &site, true).await;
         assert_eq!(
             as_json(&zip, "messages.json"),
             json!({ "messages": messages })
@@ -231,12 +240,12 @@ async fn a_sites_own_readme_stays() {
     for own in ["README.txt", "readme.TXT", "Readme.txt/a.html"] {
         let (site, mut owner) = Site::with_key_1().await;
         publish(&site, &[(own, b"mine")]).await;
-        let zip = unzipped(&mut owner, &site, DOWNLOAD).await;
+        let zip = unzipped(&mut owner, &site, false).await;
         assert_eq!(names(&zip), ["impresspress-site.json", own]);
         assert_eq!(entry(&zip, own), b"mine");
         assert_eq!(as_json(&zip, "impresspress-site.json")["readme"], false);
 
-        let zip = unzipped(&mut owner, &site, WITH_MESSAGES).await;
+        let zip = unzipped(&mut owner, &site, true).await;
         assert_eq!(entry(&zip, &format!("site/{own}")), b"mine");
         assert!(entry(&zip, "README.txt").starts_with(b"Your site"));
         assert_eq!(as_json(&zip, "impresspress-site.json")["readme"], true);
@@ -246,19 +255,43 @@ async fn a_sites_own_readme_stays() {
 #[tokio::test]
 async fn a_download_needs_the_session() {
     let (site, mut owner) = Site::with_key_1().await;
-    let nothing = owner.ask(&site, "GET", DOWNLOAD, &Value::Null).await;
+    let nothing = ask(&mut owner, &site, false).await;
     refuses(&nothing, 404, "nothing_online");
     publish(&site, PAGES).await;
-    for address in [DOWNLOAD, WITH_MESSAGES] {
+    for with_messages in [false, true] {
         let mut stranger = Browser::at(BAKERY);
-        let answer = stranger.ask(&site, "GET", address, &Value::Null).await;
+        let answer = ask(&mut stranger, &site, with_messages).await;
         refuses(&answer, 401, "signed_out");
     }
     owner
         .ask(&site, "DELETE", "/b/site/api/session", &Value::Null)
         .await;
-    let answer = owner.ask(&site, "GET", DOWNLOAD, &Value::Null).await;
+    let answer = ask(&mut owner, &site, false).await;
     refuses(&answer, 401, "signed_out");
+}
+
+/// Every page of the site can lead a browser to an address with a `GET`, and so
+/// can any other site. Safari 15.4 does not say which.
+#[tokio::test]
+async fn only_the_owners_page_gets_the_download() {
+    let (site, mut owner) = Site::with_key_1().await;
+    publish(&site, PAGES).await;
+    for address in [DOWNLOAD, "/b/site/download?messages=1"] {
+        let answer = owner.ask(&site, "GET", address, &Value::Null).await;
+        assert_eq!(answer.status, 404);
+    }
+    let cookie = owner.cookie.clone().expect("a cookie");
+    let elsewhere = [
+        ("Host", "bakery.example"),
+        ("Origin", "https://elsewhere.example"),
+        ("Content-Type", "application/json"),
+        ("Cookie", cookie.as_str()),
+    ];
+    let body = json!({ "messages": true });
+    for headers in [&elsewhere[..], &[&elsewhere[..1], &elsewhere[2..]].concat()] {
+        let answer = send(&site, "POST", DOWNLOAD, headers, &body).await;
+        refuses(&answer, 403, "from_elsewhere");
+    }
 }
 
 #[tokio::test]
@@ -276,8 +309,8 @@ async fn a_download_changes_nothing() {
         all
     };
     let before = rows().await;
-    for address in [DOWNLOAD, WITH_MESSAGES] {
-        unzipped(&mut owner, &site, address).await;
+    for with_messages in [false, true] {
+        unzipped(&mut owner, &site, with_messages).await;
     }
     assert!(before == rows().await);
 }
@@ -297,8 +330,8 @@ async fn a_damaged_file_stops_the_download_and_is_named() {
         stored.expect("write to the store");
     };
     store(b"garbage").await;
-    for address in [DOWNLOAD, WITH_MESSAGES] {
-        let answer = owner.ask(&site, "GET", address, &Value::Null).await;
+    for with_messages in [false, true] {
+        let answer = ask(&mut owner, &site, with_messages).await;
         assert_eq!(answer.status, 503);
         assert_eq!(
             json(&answer),
@@ -307,7 +340,7 @@ async fn a_damaged_file_stops_the_download_and_is_named() {
         assert_eq!(headers(&answer, "Cache-Control"), ["no-store"]);
     }
     store(bytes).await;
-    has_the_pages(&unzipped(&mut owner, &site, DOWNLOAD).await, "");
+    has_the_pages(&unzipped(&mut owner, &site, false).await, "");
 }
 
 /// The page that opens a zip is tested with these two
@@ -317,12 +350,17 @@ async fn a_damaged_file_stops_the_download_and_is_named() {
 async fn the_zips_that_the_page_is_tested_with_are_ours() {
     let (site, mut owner) = bakery().await;
     publish(&site, PAGES).await;
+    // The fixtures have one time, whenever they are made.
+    let [version] = &site.rows(versions::TABLE).await[..] else {
+        panic!("one version");
+    };
+    let time = [("created_at".to_string(), json!("2026-05-02T09:30:00+00:00"))];
+    db::update(&site.ctx, versions::TABLE, &version.id, time.into())
+        .await
+        .expect("change the time");
     take_in(&mut owner, &site, 2).await;
-    for (address, name) in [
-        (DOWNLOAD, "ours.zip"),
-        (WITH_MESSAGES, "ours-with-messages.zip"),
-    ] {
-        let answer = owner.ask(&site, "GET", address, &Value::Null).await;
+    for (with_messages, name) in [(false, "ours.zip"), (true, "ours-with-messages.zip")] {
+        let answer = ask(&mut owner, &site, with_messages).await;
         let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src/ui/assets/test/fixtures")
             .join(name);

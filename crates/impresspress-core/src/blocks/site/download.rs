@@ -13,13 +13,13 @@
 //!
 //! `ui/assets/unzip.js` reads it.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use wafer_run::{context::Context, ErrorCode, Message, OutputStream, WaferError};
+use wafer_run::{context::Context, ErrorCode, InputStream, Message, OutputStream, WaferError};
 
 use super::{
     messages::{self, Kept},
-    owner::refused,
+    owner::{json_body, refused},
     store, versions,
 };
 use crate::{http::ResponseBuilder, site_address, zip::ZipWriter};
@@ -42,6 +42,7 @@ struct About {
     /// Where the site is, when that is known.
     address: Option<String>,
     version: i64,
+    published_at: String,
 }
 
 #[derive(Serialize)]
@@ -49,14 +50,29 @@ struct Messages {
     messages: Vec<Kept>,
 }
 
-/// `GET /b/site/download`, with `messages=1` for the messages too.
-pub(super) async fn download(ctx: &dyn Context, msg: &Message) -> Result<OutputStream, WaferError> {
+/// What `POST /b/site/download` takes.
+#[derive(Deserialize)]
+struct Wanted {
+    /// Whether the messages shall be in it too.
+    messages: bool,
+}
+
+/// `POST /b/site/download`.
+pub(super) async fn download(
+    ctx: &dyn Context,
+    msg: &Message,
+    input: InputStream,
+) -> Result<OutputStream, WaferError> {
+    let wanted: Wanted = match json_body(msg, input).await {
+        Ok(wanted) => wanted,
+        Err(refused) => return Ok(refused),
+    };
     let Some(live) = versions::live(ctx).await? else {
         return Ok(refused(404, "nothing_online"));
     };
-    let messages = match msg.query("messages") {
-        "1" => Some(messages::all(ctx, msg).await?),
-        _ => None,
+    let messages = match wanted.messages {
+        true => Some(messages::all(ctx, msg).await?),
+        false => None,
     };
     let folder = messages.as_ref().map_or("", |_| PAGES_BESIDE_MESSAGES);
     // As Windows and a Mac tell names apart when the zip is unpacked.
@@ -70,6 +86,7 @@ pub(super) async fn download(ctx: &dyn Context, msg: &Message) -> Result<OutputS
         readme: messages.is_some() || !has_a_read_me,
         address: site_address::described_at(ctx, msg).await?,
         version: live.number,
+        published_at: live.published_at,
     };
 
     let mut zip = ZipWriter::new();

@@ -351,9 +351,10 @@ fn says() -> Markup {
     html! { p #says .says role="status" {} }
 }
 
-/// [`says`] at the top of a long state. It stays in sight when one scrolls.
+/// [`says`] at the top of a long state. It stays in sight when one scrolls, and
+/// leaves the larger part of the screen to what is below it (`site.css`).
 fn says_all_along() -> Markup {
-    html! { p #says .says .stays role="status" {} }
+    html! { p #says .says .stays role="status" data-stays="yes" {} }
 }
 
 /// Where the script says that new pages are here, or are waited for.
