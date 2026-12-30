@@ -1,0 +1,259 @@
+//! The page of the site's owner. Each of its states is a `<template>` here,
+//! which is not part of the page until `assets/site.js` shows it: so a field
+//! for the key is on the page only where the key can be typed.
+
+use maud::{html, Markup};
+use wafer_run::{context::Context, Message, OutputStream};
+
+use super::config::CODE_FINGERPRINT_KEY;
+use crate::{
+    http::{conditional, ResponseBuilder},
+    ui::templates,
+    util::sha256_hex,
+};
+
+pub(super) const NO_STORE: (&str, &str) = ("Cache-Control", "no-store");
+
+/// What the page may load. `'self'` is safe for scripts, because no site can
+/// hold one. Beside it there is the policy that every answer of the program
+/// has, and a browser holds the page to both.
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+                      img-src 'self' data:; font-src 'self'; connect-src 'self'; \
+                      form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+const JS: &str = "application/javascript; charset=utf-8";
+const CSS: &str = "text/css; charset=utf-8";
+
+/// The shared tokens, and the page's own rules, which name them. No rule uses
+/// the fonts that the tokens' sheet declares, so no browser asks for them.
+const STYLES: &str = concat!(
+    include_str!("../../ui/styles/tokens.css"),
+    include_str!("assets/site.css")
+);
+
+/// What is at `/b/site/assets/{name}`.
+const ASSETS: &[(&str, &str, &str)] = &[
+    ("site.js", JS, include_str!("assets/site.js")),
+    ("secrets.js", JS, include_str!("assets/secrets.js")),
+    ("site.css", CSS, STYLES),
+];
+
+/// The address carries no version, so a browser asks each time whether it has
+/// the one that goes with the page.
+pub(super) async fn asset(ctx: &dyn Context, msg: &Message) -> OutputStream {
+    const KEEP_AND_ASK: &str = "no-cache";
+    let name = msg.var("name");
+    let Some((_, content_type, content)) = ASSETS.iter().find(|(asset, ..)| *asset == name) else {
+        return crate::ui::not_found_response(ctx, msg).await;
+    };
+    let etag = format!("\"{}\"", sha256_hex(content.as_bytes()));
+    if let Some(kept) = conditional::not_modified(msg, &etag, KEEP_AND_ASK) {
+        return kept;
+    }
+    ResponseBuilder::new()
+        .set_header("Cache-Control", KEEP_AND_ASK)
+        .set_header("ETag", &etag)
+        .set_header("X-Content-Type-Options", "nosniff")
+        .body(content.as_bytes().to_vec(), content_type)
+}
+
+/// `GET /b/site`.
+///
+/// It sends no `Cross-Origin-Opener-Policy`: the tab stays connected to the
+/// one that opened it.
+pub(super) fn page() -> OutputStream {
+    ResponseBuilder::new()
+        .set_header("Content-Security-Policy", POLICY)
+        .set_header("X-Content-Type-Options", "nosniff")
+        .set_header("X-Robots-Tag", "noindex")
+        .body(
+            document().into_string().into_bytes(),
+            "text/html; charset=utf-8",
+        )
+}
+
+fn document() -> Markup {
+    let states = html! {
+        (state("insecure", "This page needs a protected connection", html! {
+            p {
+                "The key must not travel over an unprotected connection. Open this page \
+                 at an address that begins with https://, or on the computer the site \
+                 runs on."
+            }
+        }))
+        (state("waiting", "Your site is not set up yet", html! {
+            p {
+                "This site is waiting for its owner. Open the link that was shown when it \
+                 was set up."
+            }
+        }))
+        (state("make", "Save the key to your site", html! {
+            p {
+                "This is the key to your site. Save it in your password manager now: it \
+                 is shown only once. Whoever has it can change your site and read its \
+                 messages."
+            }
+            form novalidate {
+                (address())
+                (new_key("The key"))
+                (saved())
+                button type="submit" disabled { "Open my site" }
+                (says())
+                p .small {
+                    "Some browsers offer to save the key only after you press \"Open my \
+                     site\". Copy it to a safe place first, and then say yes."
+                }
+            }
+        }))
+        (state("refused", "This link does not work", html! {
+            p data-why {}
+            p data-not-set { "The key you just saw was not set. If you saved it, delete it." }
+            button type="button" data-do="open" { "Go to my site" }
+            button .quiet type="button" data-do="lost" { "I lost the key" }
+        }))
+        (state("enter", "Open your site", html! {
+            (says())
+            form novalidate {
+                (address())
+                (current_key("Your key"))
+                button type="submit" { "Open my site" }
+            }
+            p .small {
+                "Your password manager fills in the key only at the right address. If it \
+                 offers nothing, look at the address first."
+            }
+            button .quiet type="button" data-do="lost" { "I lost the key" }
+        }))
+        (state("lost", "Get a new key", html! {
+            p {
+                "You can make a new key if you can change the settings of the place where \
+                 your site runs. Until you have done all three steps, nothing changes."
+            }
+            ol {
+                li {
+                    p {
+                        "Save this link. It works once, and whoever opens it first gets \
+                         your site."
+                    }
+                    (to_copy("link", "The link", "Copy the link"))
+                }
+                li {
+                    p {
+                        "Where your site runs, give the setting "
+                        code { (CODE_FINGERPRINT_KEY) }
+                        " this value. Then start the site again."
+                    }
+                    (to_copy("value", "The value", "Copy the value"))
+                }
+                li {
+                    p {
+                        "Open the link you saved. You get a new key, and the old one \
+                         stops working."
+                    }
+                }
+            }
+            p .small {
+                "The link and the value belong together. If you open this page again, it \
+                 shows two new ones."
+            }
+            (says())
+            button .quiet type="button" data-do="enter" { "I found the key" }
+        }))
+        (state("open", "Your site", html! {
+            (says())
+            p data-live {}
+            p data-look { a href="/" { "Look at your site" } }
+            button .quiet type="button" data-do="replace" { "Replace the key" }
+            button .quiet type="button" data-do="leave" { "Sign out" }
+        }))
+        (state("replace", "Replace the key", html! {
+            p {
+                "Do this when somebody else may have seen your key. The old key stops \
+                 working, and every other browser is signed out."
+            }
+            form novalidate {
+                (address())
+                (current_key("The key you have now"))
+                p {
+                    "This is the new key. Save it in your password manager now, in place \
+                     of the old one: it is shown only once."
+                }
+                (new_key("The new key"))
+                (saved())
+                button type="submit" disabled { "Replace the key" }
+                (says())
+            }
+            button .quiet type="button" data-do="open" { "Keep the key I have" }
+        }))
+        (state("failed", "The site did not answer", html! {
+            p { "Please check your connection and try again." }
+            button type="button" data-do="open" { "Try again" }
+        }))
+    };
+    templates::scripted_page(
+        "Your site",
+        "/b/site/assets/site.css",
+        "/b/site/assets/site.js",
+        states,
+    )
+}
+
+/// The state `name`, under a heading that says where one is.
+fn state(name: &str, heading: &str, content: Markup) -> Markup {
+    html! {
+        template id=(format!("state-{name}")) {
+            h1 tabindex="-1" { (heading) }
+            (content)
+        }
+    }
+}
+
+/// Where the script says what came of it. It is read out when it changes.
+fn says() -> Markup {
+    html! { p #says .says role="status" {} }
+}
+
+/// The address of the site, as the name that a password manager files the key
+/// under.
+fn address() -> Markup {
+    html! {
+        label for="address" { "Address of your site" }
+        input #address type="text" name="username" autocomplete="username" readonly;
+    }
+}
+
+fn current_key(label: &str) -> Markup {
+    html! {
+        label for="current" { (label) }
+        input #current type="password" name="current" autocomplete="current-password"
+            autocapitalize="none" spellcheck="false" aria-describedby="says";
+    }
+}
+
+/// A new key, which the script makes. It shows it as text, and as a password
+/// again when the form is sent, which is when a password manager looks.
+fn new_key(label: &str) -> Markup {
+    html! {
+        label for="new" { (label) }
+        input #new type="password" name="new" autocomplete="new-password" readonly
+            spellcheck="false";
+        button .quiet type="button" data-copies="new" { "Copy" }
+    }
+}
+
+fn saved() -> Markup {
+    html! {
+        label .tick {
+            input #saved type="checkbox";
+            span { "I have saved the key" }
+        }
+    }
+}
+
+fn to_copy(id: &str, label: &str, button: &str) -> Markup {
+    html! {
+        label for=(id) { (label) }
+        input id=(id) type="text" readonly autocomplete="off" spellcheck="false";
+        button .quiet type="button" data-copies=(id) { (button) }
+    }
+}

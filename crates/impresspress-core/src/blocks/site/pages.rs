@@ -8,16 +8,12 @@
 use std::path::Path;
 
 use maud::html;
-use wafer_block::meta::META_RESP_HEADER_PREFIX;
-use wafer_run::{
-    context::Context,
-    streams::output::{BufferedResponse, TerminalNotResponse},
-    Message, MetaEntry, OutputStream, WaferError,
-};
+use wafer_run::{context::Context, Message, OutputStream};
 
 use super::{
     store,
     versions::{self, FileEntry, Version},
+    with_headers,
 };
 use crate::{
     http::{conditional, ResponseBuilder},
@@ -33,29 +29,12 @@ const NOT_FOUND_PAGE: &str = "404.html";
 
 /// The answer to `msg`. Every one has the policy of a site of pages.
 pub(super) async fn answer(ctx: &dyn Context, msg: &Message) -> OutputStream {
+    let policy = pages_site::content_security_policy(msg.header("host"), &[], &[]);
     let headers = [
-        (
-            "Content-Security-Policy",
-            pages_site::content_security_policy(msg.header("host"), &[], &[]),
-        ),
-        ("X-Content-Type-Options", "nosniff".to_string()),
-    ]
-    .map(|(name, value)| MetaEntry {
-        key: format!("{META_RESP_HEADER_PREFIX}{name}"),
-        value,
-    });
-    match without_headers(ctx, msg).await.collect_buffered().await {
-        Ok(BufferedResponse { body, mut meta })
-        | Err(TerminalNotResponse::Halt(BufferedResponse { body, mut meta })) => {
-            meta.extend(headers);
-            OutputStream::respond_with_meta(body, meta)
-        }
-        Err(ended) => {
-            let mut error = WaferError::from(ended);
-            error.meta.extend(headers);
-            OutputStream::error(error)
-        }
-    }
+        ("Content-Security-Policy", policy.as_str()),
+        ("X-Content-Type-Options", "nosniff"),
+    ];
+    with_headers(without_headers(ctx, msg).await, &headers).await
 }
 
 async fn without_headers(ctx: &dyn Context, msg: &Message) -> OutputStream {

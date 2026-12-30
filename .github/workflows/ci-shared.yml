@@ -379,7 +379,8 @@ jobs:
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/site-runtime.log"
 
       # The site block, its tables and settings, and a server that is such a
-      # site. `site_block.rs`, `site_boot.rs` and `site_addresses.rs` are compiled
+      # site. `site_block.rs`, `site_key.rs`, `site_boot.rs` and
+      # `site_addresses.rs` are compiled
       # out without the feature, which no other step turns on, so each runs by
       # its name and has to pass at least one test. `site_addresses.rs` holds a
       # server with every block of the released program to the addresses in
@@ -390,6 +391,8 @@ jobs:
           cargo test --locked -p impresspress-core --features block-site,test-support --lib --test admin --test migration_history
           cargo test --locked -p impresspress-core --features block-site,test-support --test site_block 2>&1 | tee "$RUNNER_TEMP/site-block.log"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/site-block.log"
+          cargo test --locked -p impresspress-core --features block-site,test-support --test site_key 2>&1 | tee "$RUNNER_TEMP/site-key.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/site-key.log"
           cargo test --locked -p impresspress-server --features site --test site_boot 2>&1 | tee "$RUNNER_TEMP/site-boot.log"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/site-boot.log"
           cargo test --locked -p impresspress-server --features site --test site_addresses 2>&1 | tee "$RUNNER_TEMP/site-addresses.log"
@@ -471,6 +474,12 @@ jobs:
       # and that the script does no harm to a page it is on twice.
       - name: Run contact form unit tests (node --test)
         run: node --test crates/impresspress-core/src/blocks/contact/assets/test/*.test.mjs
+
+      # The page of a site's owner. What these pin: the one-time code leaves
+      # the address before anything else, there is no field for the key on an
+      # unprotected connection, and the key shown is the key that is set.
+      - name: Run site owner's page unit tests (node --test)
+        run: node --test crates/impresspress-core/src/blocks/site/assets/test/*.test.mjs
 
   # A job of its own because this one command recompiles `impresspress-core`
   # under other features and reruns its whole unit suite, about a quarter of an
@@ -1856,6 +1865,53 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # The page of a site's owner, on servers that the spec starts and stops. It
+  # builds the example itself: no program that is released has the site block.
+  # Without a Rust cache, because one more entry of `main` costs the others
+  # more room than this one build costs time.
+  e2e-site:
+    name: E2E site of an owner (native server)
+    # Pinned for the reason `e2e-smoke` gives.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - name: Build the server
+        run: cargo build --locked -p impresspress-server --features site --example live-site
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # A key of its own: the other jobs' entries hold fewer browsers.
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-all-${{ runner.os }}-${{ hashFiles('crates/impresspress-web/package-lock.json') }}
+
+      - name: Install Playwright
+        working-directory: crates/impresspress-web
+        run: |
+          npm ci
+          npx playwright install chromium firefox webkit --with-deps
+
+      - name: Run the site e2e
+        working-directory: crates/impresspress-web
+        run: npm run e2e:site
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-site
+          path: crates/impresspress-web/playwright-report/
+          retention-days: 7
+
   e2e-dev-compile:
     name: E2E dev sandbox (Rubrc compiles a block in the browser)
     # The same wasm this repo's other browser jobs run against: the sandbox
@@ -2701,6 +2757,7 @@ jobs:
       - e2e-dev-sandbox
       - e2e-dev-compile
       - e2e-pages-sandbox
+      - e2e-site
       - e2e-visual
       - products-browser
       - product-examples

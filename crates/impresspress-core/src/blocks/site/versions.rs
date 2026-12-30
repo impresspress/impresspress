@@ -40,7 +40,7 @@ pub struct FileEntry {
 }
 
 /// One published version of the site.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Version {
     pub number: i64,
     pub published_at: String,

@@ -484,6 +484,34 @@ pub fn plain_page(sentence: &str, more: Markup) -> Markup {
     }
 }
 
+/// A whole page that its `script`, a module, fills from the `<template>`s in
+/// `states`. Its `stylesheet` is its own, not the bundle of the other pages.
+/// Until the script runs, `main` says that the page is opening.
+#[cfg(feature = "block-site")]
+pub fn scripted_page(title: &str, stylesheet: &str, script: &str, states: Markup) -> Markup {
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width,initial-scale=1";
+                title { (title) }
+                link rel="stylesheet" href=(stylesheet);
+                script type="module" src=(script) {}
+            }
+            body {
+                main #page {
+                    p { "Opening…" }
+                    noscript {
+                        p { "This page needs JavaScript. Please turn it on in your browser." }
+                    }
+                }
+                (states)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
