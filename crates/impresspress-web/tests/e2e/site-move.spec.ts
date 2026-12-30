@@ -95,7 +95,11 @@ async function download(page: Page, folder: string, withMessages: boolean) {
   return path;
 }
 
-const back = (page: Page) => button(page, 'Back to your site').click();
+/** Until the page is there: "Your site" has a button "Download the site" too. */
+async function back(page: Page) {
+  await button(page, 'Back to your site').click();
+  await expect(heading(page)).toHaveText('Your site');
+}
 
 async function replaceWholeSite(page: Page) {
   await expect(button(page, 'Publish')).toBeDisabled();
