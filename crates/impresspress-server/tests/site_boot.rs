@@ -2,13 +2,20 @@
 //! A server that is a site of pages: `start_native`, the boot `run` performs
 //! before it serves, with `site::hooks()`, and requests to its open port.
 
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    net::SocketAddr,
+    sync::Arc,
+};
 
 use impresspress_core::{
-    blocks::site::{
-        config, store,
-        versions::{self, FileEntry, NotPublished},
-        SiteBlock, SiteShared,
+    blocks::{
+        all_block_infos,
+        site::{
+            config, store,
+            versions::{self, FileEntry, NotPublished},
+            SiteBlock, SiteShared,
+        },
     },
     flows::site_main,
     test_support::CapturedEvents,
@@ -69,8 +76,15 @@ impl Server {
         }
     }
 
+    /// What a browser gets at `path`, without following it anywhere.
     async fn page(&self, path: &str) -> (u16, String) {
-        let answer = reqwest::get(format!("http://{}{path}", self.address))
+        let answer = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("a client")
+            .get(format!("http://{}{path}", self.address))
+            .header("accept", "text/html,*/*;q=0.8")
+            .send()
             .await
             .expect("the server answers");
         let status = answer.status().as_u16();
@@ -78,8 +92,8 @@ impl Server {
     }
 }
 
-/// The site block, with one address more: it publishes 101 files as the block
-/// does and says what came of it.
+/// The site block, with one address more: it publishes 100 pages and a page for
+/// what is not there, as the block does, and says what came of it.
 struct Publisher {
     site: SiteBlock,
 }
@@ -93,7 +107,10 @@ async fn publish(ctx: &dyn Context) -> Result<Result<i64, NotPublished>, WaferEr
     store::put(ctx, &shared, &sha256, content).await?;
     let files = (0..FILES)
         .map(|n| FileEntry {
-            path: format!("page-{n}.html"),
+            path: match n {
+                0 => "404.html".to_string(),
+                n => format!("page-{n}.html"),
+            },
             sha256: sha256.clone(),
             size: content.len() as u64,
         })
@@ -131,6 +148,7 @@ fn publisher() -> AppHooks {
                 .extra_block(SiteBlock::BLOCK_NAME, Arc::new(block))
                 .final_block_config("wafer-run/router", serde_json::json!({ "routes": routes })))
         }),
+        only_blocks: Some(site::BLOCKS),
         ..AppHooks::none()
     }
 }
@@ -162,6 +180,81 @@ async fn the_sandboxs_editing_is_not_in_a_live_site() {
         .filter(|name| name.starts_with("impresspress/dev"))
         .collect();
     assert_eq!(editing, Vec::<&String>::new());
-    assert_eq!(server.page("/b/dev").await.0, 404);
+    for address in ["/b/dev", "/b/auth/login", "/b/admin"] {
+        let no_page = (404, NO_PAGE.to_string());
+        assert_eq!(server.page(address).await, no_page, "{address}");
+    }
     server.wafer.shutdown().await;
+}
+
+/// The answer below `/b/` where nothing is, whatever the site has.
+const NO_PAGE: &str = "There is no page at this address.";
+
+/// A live site has its pages, the contact form, `/health` and the form's
+/// styles. The addresses of accounts, administration, inspector, shop and
+/// portal are the plain 404 of an address nothing has ever had: everything
+/// below `/b/` is the program's, so the site's own page for what is not there
+/// answers only outside it.
+#[tokio::test]
+async fn a_live_site_answers_for_nothing_else() {
+    let site = Server::start(&[(config::MAX_FILES_KEY, "101")], publisher()).await;
+    assert_eq!(site.page("/publish").await, (200, "Ok(Ok(1))".into()));
+
+    assert_eq!(site.page("/page-1").await, (200, "one page".into()));
+    assert_eq!(site.page("/health").await.0, 200);
+    assert_eq!(site.page("/b/contact/form.js").await.0, 200);
+    let (status, form) = site.page("/b/contact/form").await;
+    assert_eq!(status, 200);
+    let styles: Vec<_> = form
+        .split('"')
+        .filter(|part| part.starts_with("/b/static/"))
+        .collect();
+    assert!(!styles.is_empty(), "{form}");
+    for address in styles {
+        assert_eq!(site.page(address).await.0, 200, "{address}");
+    }
+
+    let no_page = (404, NO_PAGE.to_string());
+    for address in [
+        "/b/auth/login",
+        "/b/auth/signup",
+        "/b/admin",
+        "/b/admin/",
+        "/b/admin/users",
+        "/b/inspector",
+        "/b/inspector/ui",
+        "/b/products",
+        "/b/products/",
+        "/b/userportal",
+        "/b/userportal/",
+        "/b/nothing",
+    ] {
+        assert_eq!(site.page(address).await, no_page, "{address}");
+    }
+    // Every address that another block of this build declares.
+    let others = all_block_infos();
+    let others = others
+        .iter()
+        .filter(|block| !site::BLOCKS.contains(&block.name.as_str()))
+        .flat_map(|block| &block.endpoints);
+    let addresses: BTreeSet<String> = others
+        .map(|endpoint| endpoint.path.replace(['{', '}'], ""))
+        .collect();
+    for shown in ["/b/auth/login", "/b/admin/users", "/b/products"] {
+        let found = addresses.iter().any(|address| address.starts_with(shown));
+        assert!(found, "{shown} is an address of this build");
+    }
+    for address in &addresses {
+        let (status, answer) = site.page(address).await;
+        assert!(
+            status == 404 && answer.contains(NO_PAGE),
+            "{address}: {status} {answer}"
+        );
+    }
+
+    let own = (404, "one page".to_string());
+    for address in ["/nothing", "/login", "/admin"] {
+        assert_eq!(site.page(address).await, own, "{address}");
+    }
+    site.wafer.shutdown().await;
 }

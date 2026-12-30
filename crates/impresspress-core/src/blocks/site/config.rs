@@ -21,8 +21,7 @@ const MOST_FILE_KB: u32 = 8_192;
 /// lowered.
 pub const MOST_FILE_BYTES: usize = MOST_FILE_KB as usize * 1024;
 
-/// The settings, declared by the block and, for a program that has the block,
-/// by [`crate::config_vars::collect_all_config_vars`].
+/// The settings the block declares.
 pub fn config_vars() -> Vec<ConfigVar> {
     let standard = Limits::STANDARD;
     vec![

@@ -590,10 +590,6 @@ pub fn form_bool(form: &std::collections::HashMap<String, String>, key: &str) ->
 /// seed bundle, and never lowered again, since the repair pass only lowers a
 /// DECLARED key. Recovery was delete-and-recreate.
 ///
-/// The settings of `impresspress/site` are in the group as well, in a build that
-/// has the block: a program registers it itself, so it is not among
-/// [`crate::blocks::all_block_infos`].
-///
 /// So "declared" means declared, wherever the declaration lives. A new group
 /// of `ConfigVar`s with no `BlockInfo` belongs in this function.
 pub fn collect_all_config_vars(block_infos: &[wafer_run::BlockInfo]) -> Vec<ConfigVar> {
@@ -602,8 +598,6 @@ pub fn collect_all_config_vars(block_infos: &[wafer_run::BlockInfo]) -> Vec<Conf
         all.extend(info.config_keys.iter().cloned());
     }
     all.extend(crate::blocks::auth::config::auth_identity_config_vars());
-    #[cfg(feature = "block-site")]
-    all.extend(crate::blocks::site::config::config_vars());
     all
 }
 
@@ -712,9 +706,15 @@ struct DeclaredKeys {
     sensitive: std::collections::HashSet<String>,
 }
 
-/// The blocks of this build that can declare settings.
+/// The blocks of this build that can declare settings: those the builder
+/// registers, and `impresspress/site`, which a program registers itself.
 fn blocks_with_settings() -> Vec<wafer_run::BlockInfo> {
-    crate::blocks::all_block_infos()
+    let infos = crate::blocks::all_block_infos().into_iter();
+    #[cfg(feature = "block-site")]
+    let infos = infos.chain([wafer_run::Block::info(
+        &crate::blocks::site::SiteBlock::new(),
+    )]);
+    infos.collect()
 }
 
 fn declared_key_sets() -> &'static DeclaredKeys {
