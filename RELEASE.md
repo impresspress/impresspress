@@ -23,11 +23,14 @@ what it did happens on every native boot.
 
 **What changes.** `/.well-known/agent.json` is a 404. The A2A agent card that was
 there named the address `/a2a`, where nothing answers, and was not valid by the
-present A2A specification. `/openapi.json` and `/b/webmcp/manifest.json` describe
-the same endpoints as before.
+present A2A specification. A file of your own at this address is not served.
+`/openapi.json` and `/b/webmcp/manifest.json` describe the same endpoints as
+before.
 
 Rust: `ui::SiteConfig::load` and `load_for_auth` take the request's message as a
-second argument, and `SiteConfig` has a new field, `has_tools`. wafer-run is at
+second argument, and `SiteConfig` has a new field, `has_tools`.
+`site_address::described_at` returns an `Option<String>`, what was `known` in
+`DescribedAt`, which is gone. wafer-run is at
 `3345a79a`, where `wafer_core::discovery::generate_openapi` takes a `SignIn` and
 `generate_agent_card` is gone.
 
