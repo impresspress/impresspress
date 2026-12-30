@@ -17,7 +17,9 @@
 //! | what nobody needs any more goes ([`store::clean_up`]) | the next one repeats it |
 //!
 //! One process has the database and the store. Within it, one lock
-//! ([`SiteShared`]) keeps an upload, a publication and a clean-up apart.
+//! ([`SiteShared`]) keeps an upload, a publication and a clean-up apart. Where
+//! two overlap, as when a new one starts before the old one has ended, a file
+//! is deleted only if nobody wanted it since it was judged.
 //!
 //! The block is in no build that does not ask for it (feature `block-site`),
 //! and in no runtime that was not built through [`install`].
@@ -39,7 +41,8 @@ use crate::{
     routing::{ExtraRoute, RouteAccess},
 };
 
-/// How many versions stay beside the live one, for *Undo*.
+/// How many versions stay beside the live one: *Undo* works as often as this,
+/// one after another.
 pub const EARLIER_VERSIONS: usize = 20;
 
 /// The keys of the site's owner.

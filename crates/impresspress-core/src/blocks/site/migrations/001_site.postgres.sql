@@ -22,9 +22,9 @@ CREATE TABLE IF NOT EXISTS impresspress__site__files (
     -- The SHA-256 of the content, which is also its name in the store.
     id         TEXT PRIMARY KEY,
     size       BIGINT NOT NULL,
-    -- 1 when the content is in the store, 0 before that and when it is not
-    -- what it should be.
-    stored     INTEGER NOT NULL,
+    -- When the content was last written to the store. Empty before that, and
+    -- once it was found damaged or gone.
+    stored_at  TEXT NOT NULL,
     -- When somebody last asked for it in a site to publish.
     wanted_at  TEXT NOT NULL,
     created_at TEXT NOT NULL,

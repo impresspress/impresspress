@@ -6,9 +6,14 @@
 //! from a runtime that the production builder made with `site::install`, over
 //! the same database and store, through its `site-main` flow.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    sync::{Arc, Mutex},
+};
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use futures::{future::BoxFuture, FutureExt};
 use impresspress_core::{
     blocks::site::{
         self, config,
@@ -36,7 +41,7 @@ use wafer_core::{
         },
     },
 };
-use wafer_run::{Block as _, Context, InputStream, Message, Wafer};
+use wafer_run::{Block as _, Context, InputStream, Message, OutputStream, Wafer};
 
 const HOST: &str = "bakery.example";
 const NO_PAGE: &str = "There is no page at this address.";
@@ -111,6 +116,112 @@ async fn runtime(ctx: &TestContext, storage: Arc<dyn StorageService>) -> Wafer {
     let mut wafer = site::install(builder).build().expect("build the runtime");
     wafer.seal().await.expect("seal the runtime");
     wafer
+}
+
+/// What happens before the first call of this operation.
+type Meanwhile = (&'static str, BoxFuture<'static, ()>);
+
+/// `ctx` with something odd about it: its reads of the store are answered by
+/// `shown`, or `meanwhile` happens just before the first call of an operation,
+/// as if another process did it.
+#[derive(Clone)]
+struct Odd {
+    ctx: TestContext,
+    shown: Option<TestContext>,
+    meanwhile: Arc<Mutex<Option<Meanwhile>>>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl Odd {
+    fn new(ctx: &TestContext) -> Self {
+        Self {
+            ctx: ctx.clone(),
+            shown: None,
+            meanwhile: Arc::default(),
+            calls: Arc::default(),
+        }
+    }
+
+    fn showing(ctx: &TestContext, shown: &TestContext) -> Self {
+        Self {
+            shown: Some(shown.clone()),
+            ..Self::new(ctx)
+        }
+    }
+
+    fn before(
+        ctx: &TestContext,
+        operation: &'static str,
+        meanwhile: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
+        let odd = Self::new(ctx);
+        *odd.meanwhile.lock().unwrap() = Some((operation, meanwhile.boxed()));
+        odd
+    }
+
+    /// How many calls of `operation` were made.
+    fn count(&self, operation: &str) -> usize {
+        let calls = self.calls.lock().unwrap();
+        calls.iter().filter(|call| *call == operation).count()
+    }
+}
+
+#[wafer_block::wafer_async_trait]
+impl Context for Odd {
+    fn check_resource_access(
+        &self,
+        resource: &str,
+        resource_type: wafer_run::ResourceType,
+        access: wafer_block::ResourceAccess,
+    ) -> Result<(), WaferError> {
+        self.ctx
+            .check_resource_access(resource, resource_type, access)
+    }
+
+    fn resource_access_admitted(
+        &self,
+        resource: &str,
+        resource_type: wafer_run::ResourceType,
+        access: wafer_block::ResourceAccess,
+    ) -> bool {
+        self.ctx
+            .resource_access_admitted(resource, resource_type, access)
+    }
+
+    async fn call_block(&self, name: &str, msg: Message, input: InputStream) -> OutputStream {
+        let operation = msg.action().to_string();
+        self.calls.lock().unwrap().push(operation.clone());
+        let now = self
+            .meanwhile
+            .lock()
+            .unwrap()
+            .take_if(|(before, _)| *before == operation);
+        if let Some((_, meanwhile)) = now {
+            meanwhile.await;
+        }
+        match &self.shown {
+            Some(shown) if operation.starts_with("storage.get") => {
+                shown.call_block(name, msg, input).await
+            }
+            _ => self.ctx.call_block(name, msg, input).await,
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.ctx.is_cancelled()
+    }
+
+    fn registered_blocks(&self) -> &[Arc<wafer_run::BlockInfo>] {
+        self.ctx.registered_blocks()
+    }
+
+    fn config_get(&self, key: &str) -> Option<&str> {
+        self.ctx.config_get(key)
+    }
+
+    fn clone_arc(&self) -> Arc<dyn Context> {
+        Arc::new(self.clone())
+    }
 }
 
 struct Site {
@@ -196,8 +307,8 @@ impl Site {
         kept
     }
 
-    /// Whether the file with `content` is in the store, and its mark, `None`
-    /// without a row.
+    /// Whether the file with `content` is in the store, and whether it has its
+    /// mark (1 or 0), `None` without a row.
     async fn stored(&self, content: &str) -> (bool, Option<i64>) {
         let sha256 = sha256_hex(content.as_bytes());
         let in_store = self
@@ -206,7 +317,47 @@ impl Site {
             .await
             .is_ok();
         let row = db::get(&self.ctx, store::TABLE, &sha256).await;
-        (in_store, row.ok().map(|row| row.i64_field("stored")))
+        let marked = |row: db::Record| i64::from(!row.str_field("stored_at").is_empty());
+        (in_store, row.ok().map(marked))
+    }
+
+    /// Send the file with `content`, as `ctx`.
+    async fn put_as(&self, ctx: &dyn Context, content: &str) -> Result<(), WaferError> {
+        let bytes = content.as_bytes();
+        store::put(ctx, &self.shared, &sha256_hex(bytes), bytes).await
+    }
+
+    async fn put(&self, content: &str) {
+        let put = self.put_as(&self.ctx, content).await;
+        put.expect("the database and the store work");
+    }
+
+    /// Delete the file with `content` from the store behind the block's back.
+    async fn lose(&self, content: &str) {
+        let sha256 = sha256_hex(content.as_bytes());
+        self.ctx
+            .storage_delete(SiteBlock::BLOCK_NAME, FOLDER, &sha256)
+            .await
+            .expect("take it away");
+    }
+
+    /// Put `at` in the column of the file with `content`.
+    async fn set_time(&self, content: &str, column: &str, at: DateTime<Utc>) {
+        let at = at.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let sha256 = sha256_hex(content.as_bytes());
+        db::update(
+            &self.ctx,
+            store::TABLE,
+            &sha256,
+            json_map(json!({ column: at })),
+        )
+        .await
+        .expect("set the time");
+    }
+
+    async fn clean_up_after(&self, hours: i64) -> Result<(), WaferError> {
+        let later = Utc::now() + Duration::hours(hours);
+        store::clean_up(&self.ctx, &self.shared, later).await
     }
 
     async fn ask(&self, path: &str) -> HttpResponseParts {
@@ -261,12 +412,18 @@ async fn a_published_site_is_served_and_a_change_replaces_all_of_it_at_once() {
     let site = Site::new().await;
     says(&site.ask("/").await, 404, NO_PAGES);
 
-    let first = site.publish(0, FIRST).await;
+    let first = site.publish(0, &[FIRST[1], FIRST[0]]).await;
     assert_eq!((first.number, first.back_to), (1, 0));
     assert_eq!(site.page("/").await, (200, "first page".into()));
     assert_eq!(site.page("/style.css").await, (200, "first style".into()));
     let page = site.ask("/").await;
     assert_eq!(headers(&page, "Content-Type"), ["text/html; charset=utf-8"]);
+
+    // Its files are in path order, however they came.
+    let paths = |version: &Version| -> Vec<String> {
+        version.files.iter().map(|file| file.path.clone()).collect()
+    };
+    assert_eq!(paths(&first), ["index.html", "style.css"]);
 
     // All of the next one is sent, and the site is still the first.
     for (_, content) in SECOND {
@@ -373,7 +530,7 @@ async fn a_version_with_a_file_that_was_never_stored_is_not_published() {
 
 #[tokio::test]
 async fn a_file_is_stored_under_its_own_fingerprint_only() {
-    let site = Site::new().await;
+    let mut site = Site::new().await;
     let sha256 = sha256_hex(b"one thing");
     let refused = store::put(&site.ctx, &site.shared, &sha256, b"another").await;
     assert_eq!(
@@ -388,6 +545,17 @@ async fn a_file_is_stored_under_its_own_fingerprint_only() {
         refused.expect_err("refused").code,
         ErrorCode::InvalidArgument
     );
+
+    // A file may be larger than the site, by its own setting.
+    site.ctx.set_config(config::MAX_FILE_KB_KEY, "2048");
+    site.ctx.set_config(config::MAX_SITE_MB_KEY, "1");
+    let large = vec![0; 1024 * 1024 + 1];
+    let refused = store::put(&site.ctx, &site.shared, &sha256_hex(&large), &large).await;
+    assert_eq!(
+        refused.expect_err("refused").code,
+        ErrorCode::InvalidArgument
+    );
+    site.put(&"x".repeat(1024 * 1024)).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -439,15 +607,36 @@ async fn undo_to_a_version_with_a_damaged_file_changes_nothing() {
     assert_eq!(site.page("/style.css").await, (200, "second style".into()));
 }
 
+/// As often as versions are kept, although each time makes a new version.
 #[tokio::test]
-async fn ten_changes_can_be_undone_one_after_another() {
+async fn twenty_changes_can_be_undone_one_after_another() {
     let site = Site::new().await;
     site.publish_many(30).await;
-    for step in 1..=10 {
+    for step in 1..=20 {
         site.undo(29 + step).await.expect("there is one to undo");
         let page = format!("page {}", 30 - step);
         assert_eq!(site.page("/").await, (200, page));
+        // The live one and those that can still be brought back.
+        let left: Vec<i64> = (10..30 - step).chain([30 + step]).collect();
+        assert_eq!(site.kept().await, left, "{step}");
     }
+    assert_eq!(site.undo(50).await, Err(NotPublished::NothingToUndo));
+    assert_eq!(site.page("/").await, (200, "page 10".into()));
+}
+
+/// What was undone does not come back, and what is published after it can be
+/// undone to where it started.
+#[tokio::test]
+async fn a_change_after_an_undo_goes_back_to_what_was_online() {
+    let site = Site::new().await;
+    site.publish_many(3).await;
+    site.undo(3).await.expect("back to 2");
+    site.publish(4, FIRST).await;
+    for (base, page) in [(5, "page 2"), (6, "page 1")] {
+        site.undo(base).await.expect("there is one to undo");
+        assert_eq!(site.page("/").await, (200, page.into()));
+    }
+    assert_eq!(site.undo(7).await, Err(NotPublished::NothingToUndo));
 }
 
 // ---------------------------------------------------------------------------
@@ -533,7 +722,11 @@ async fn a_crash_at_any_write_leaves_the_old_site_live() {
 #[tokio::test]
 async fn a_clean_up_that_stops_is_finished_by_the_next() {
     let later = Utc::now() + Duration::hours(25);
-    for stop in ["database.update", "storage.delete", "database.delete"] {
+    for stop in [
+        "database.update_where_count",
+        "storage.delete",
+        "database.delete_where_count",
+    ] {
         let site = Site::new().await;
         site.publish(0, FIRST).await;
         let sha256 = sha256_hex(b"abandoned");
@@ -648,21 +841,26 @@ async fn a_publication_under_way_keeps_the_files_it_found() {
     assert_eq!(site.stored("first page").await, (true, Some(1)));
 }
 
-/// What a version that cannot be read names is not known, so nothing is
-/// deleted.
-#[tokio::test]
-async fn nothing_is_cleaned_up_beside_a_version_that_cannot_be_read() {
-    let site = Site::new().await;
-    site.publish_many(2).await;
+/// Leave half a list of files in a version's row.
+async fn damage_version(site: &Site, number: i64) {
     let rows = db::list_all(&site.ctx, versions::TABLE, vec![]).await;
     for row in rows.expect("read the versions") {
-        if row.i64_field("number") == 1 {
+        if row.i64_field("number") == number {
             let damaged = json_map(json!({ "files": "[{\"path\":" }));
             db::update(&site.ctx, versions::TABLE, &row.id, damaged)
                 .await
                 .expect("damage it");
         }
     }
+}
+
+/// What a version that cannot be read names is not known, so nothing is
+/// deleted.
+#[tokio::test]
+async fn nothing_is_cleaned_up_beside_a_version_that_cannot_be_read() {
+    let site = Site::new().await;
+    site.publish_many(2).await;
+    damage_version(&site, 1).await;
     let later = Utc::now() + Duration::hours(25);
     let stopped = store::clean_up(&site.ctx, &site.shared, later).await;
     assert_eq!(stopped.expect_err("it stops").code, ErrorCode::DataLoss);
@@ -679,16 +877,10 @@ async fn unfinished_uploads_make_way_for_a_new_one() {
     let part = |name: char| name.to_string().repeat(400 * 1024);
     let live = part('a');
     site.publish(0, &[("index.html", &live)]).await;
-    for name in ['b', 'c', 'd'] {
-        let bytes = part(name);
-        store::put(
-            &site.ctx,
-            &site.shared,
-            &sha256_hex(bytes.as_bytes()),
-            bytes.as_bytes(),
-        )
-        .await
-        .expect("there is room");
+    for (name, minutes) in [('b', 5), ('c', 4), ('d', 3)] {
+        site.put(&part(name)).await;
+        let earlier = Utc::now() - Duration::minutes(minutes);
+        site.set_time(&part(name), "wanted_at", earlier).await;
     }
     assert_eq!(site.stored(&live).await, (true, Some(1)));
     assert_eq!(site.stored(&part('b')).await, (false, None));
@@ -753,7 +945,7 @@ async fn a_damaged_file_is_an_error_and_publishing_again_repairs_it() {
 }
 
 #[tokio::test]
-async fn a_file_that_is_not_found_is_an_error_and_stays_marked() {
+async fn a_file_just_written_that_is_not_found_yet_stays_marked() {
     let site = Site::new().await;
     site.publish(0, FIRST).await;
     let sha256 = sha256_hex(b"first page");
@@ -809,7 +1001,9 @@ async fn an_address_that_is_not_there_is_404() {
     // A page that is there cannot be shown then, and that is no 404.
     let page = ask(&without_store, "GET", "/", &[]).await;
     says(&page, 503, "cannot be shown right now");
-    assert_eq!(ask(&site.wafer, "POST", "/", &[]).await.status, 405);
+    let refused = ask(&site.wafer, "POST", "/", &[]).await;
+    assert_eq!(refused.status, 405);
+    assert_eq!(headers(&refused, "Allow"), ["GET, HEAD"]);
     assert_eq!(ask(&site.wafer, "HEAD", "/", &[]).await.status, 200);
 
     let files = &[
@@ -928,4 +1122,250 @@ async fn a_browser_that_has_the_file_gets_304() {
     site.publish(1, SECOND).await;
     let answer = ask(&site.wafer, "GET", "/", &has_it).await;
     assert_eq!((answer.status, text(&answer)), (200, "second page".into()));
+}
+
+// ---------------------------------------------------------------------------
+// The mark of a file
+// ---------------------------------------------------------------------------
+
+/// A deleted file that the store still shows is written when it is sent again.
+#[tokio::test]
+async fn a_file_is_written_although_a_late_store_still_shows_it() {
+    let site = Site::new().await;
+    let before = Site::new().await;
+    before.put("first page").await;
+    let late = Odd::showing(&site.ctx, &before.ctx);
+    site.publish_as(&late, 0, FIRST)
+        .await
+        .expect("the database works")
+        .expect("nothing is in the way");
+    assert_eq!(site.page("/").await, (200, "first page".into()));
+}
+
+/// A store that does not show yet what it was given is no reason to ask for it
+/// again. Once it had its time, the file is gone, and publishing the same
+/// pages brings it back.
+#[tokio::test]
+async fn a_file_that_is_gone_comes_back_by_publishing_again() {
+    let site = Site::new().await;
+    site.publish(0, FIRST).await;
+    site.lose("first page").await;
+    for (minutes, mark) in [(9, 1), (11, 0)] {
+        let written = Utc::now() - Duration::minutes(minutes);
+        site.set_time("first page", "stored_at", written).await;
+        says(&site.ask("/").await, 503, "cannot be shown right now");
+        assert_eq!(site.stored("first page").await, (false, Some(mark)));
+    }
+    let again = versions::publish(&site.ctx, &site.shared, 1, entries(FIRST)).await;
+    let missing = vec![sha256_hex(b"first page")];
+    assert_eq!(again, Ok(Err(NotPublished::Missing(missing))));
+    site.publish(1, FIRST).await;
+    assert_eq!(site.page("/").await, (200, "first page".into()));
+}
+
+/// Wherever sending a stored file again stops, the file is still stored.
+#[tokio::test]
+async fn sending_a_stored_file_again_never_takes_its_mark() {
+    for stop in ["storage.put", "database.update"] {
+        let site = Site::new().await;
+        site.publish(0, FIRST).await;
+        site.publish(1, SECOND).await;
+        let outage = WaferError::new(ErrorCode::Internal, "stopped here");
+        let ctx = site.ctx.clone();
+        let failing: Arc<dyn Context> = if stop == "storage.put" {
+            let block = "wafer-run/storage";
+            Arc::new(FailingServiceOpContext::failing_with(
+                ctx,
+                block,
+                vec![stop],
+                outage,
+            ))
+        } else {
+            let failing = vec![(stop, store::TABLE)];
+            Arc::new(FailingDbOpContext::failing_with(ctx, failing, outage))
+        };
+        let stopped = site.put_as(&*failing, "first page").await;
+        assert!(stopped.is_err(), "{stop}");
+        assert_eq!(site.stored("first page").await, (true, Some(1)), "{stop}");
+        site.undo(2).await.expect("nothing is missing");
+        assert_eq!(site.page("/").await, (200, "first page".into()));
+    }
+}
+
+/// A visitor reads the damaged file while its owner sends it again: what the
+/// visitor found is not true any more.
+#[tokio::test]
+async fn a_read_does_not_take_the_mark_of_a_file_written_since() {
+    let site = Site::new().await;
+    site.publish(0, FIRST).await;
+    let sha256 = sha256_hex(b"first page");
+    let damage = || async {
+        site.ctx
+            .storage_put(SiteBlock::BLOCK_NAME, FOLDER, &sha256, b"garbage", "x/y")
+            .await
+            .expect("damage it");
+    };
+    // Before the row is read, and between that and the write.
+    for operation in ["database.get", "database.update_where_count"] {
+        damage().await;
+        let ctx = site.ctx.clone();
+        let send = async move {
+            let shared = SiteShared::default();
+            store::put(&ctx, &shared, &sha256_hex(b"first page"), b"first page")
+                .await
+                .expect("send it again");
+        };
+        let odd = Odd::before(&site.ctx, operation, send);
+        let read = store::get(&odd, &sha256).await;
+        assert_eq!(read.expect_err("damaged").code, ErrorCode::DataLoss);
+        assert_eq!(
+            site.stored("first page").await,
+            (true, Some(1)),
+            "{operation}"
+        );
+    }
+
+    // The first read takes the mark, and no later one writes.
+    damage().await;
+    let odd = Odd::new(&site.ctx);
+    for _ in 0..3 {
+        store::get(&odd, &sha256).await.expect_err("damaged");
+    }
+    assert_eq!(site.stored("first page").await, (true, Some(0)));
+    assert_eq!(odd.count("database.update_where_count"), 1);
+}
+
+/// Another process publishes a file while this one is about to delete it.
+#[tokio::test]
+async fn a_file_that_somebody_publishes_meanwhile_is_not_deleted() {
+    for uploading in [false, true] {
+        let mut site = Site::new().await;
+        site.ctx.set_config(config::MAX_SITE_MB_KEY, "1");
+        let page = "x".repeat(400 * 1024);
+        site.put(&page).await;
+        let long_ago = Utc::now() - Duration::hours(25);
+        site.set_time(&page, "wanted_at", long_ago).await;
+
+        let (ctx, files) = (site.ctx.clone(), entries(&[("index.html", &page)]));
+        let publish = async move {
+            let published = versions::publish(&ctx, &SiteShared::default(), 0, files).await;
+            published
+                .expect("the database works")
+                .expect("nothing is in the way");
+        };
+        let odd = Odd::before(&site.ctx, "database.update_where_count", publish);
+        if uploading {
+            let (c, d) = ("c".repeat(400 * 1024), "d".repeat(400 * 1024));
+            site.put(&c).await;
+            site.put_as(&odd, &d).await.expect("store a file");
+        } else {
+            store::clean_up(&odd, &site.shared, Utc::now())
+                .await
+                .expect("clean up");
+        }
+        assert_eq!(site.live().await, 1);
+        assert_eq!(site.page("/").await, (200, page), "{uploading}");
+    }
+}
+
+/// Another process sends a file while this one deletes it. The content may be
+/// gone, so it is asked for once more.
+#[tokio::test]
+async fn a_file_that_somebody_sends_while_it_is_deleted_is_asked_for_again() {
+    let site = Site::new().await;
+    site.put("first page").await;
+    let ctx = site.ctx.clone();
+    let send = async move {
+        let shared = SiteShared::default();
+        store::put(&ctx, &shared, &sha256_hex(b"first page"), b"first page")
+            .await
+            .expect("send it");
+    };
+    let odd = Odd::before(&site.ctx, "storage.delete", send);
+    let later = Utc::now() + Duration::hours(25);
+    store::clean_up(&odd, &site.shared, later)
+        .await
+        .expect("clean up");
+    assert_eq!(site.stored("first page").await, (false, Some(0)));
+}
+
+/// What somebody wants to publish this minute can be on its way into a version
+/// that this process does not see yet.
+#[tokio::test]
+async fn room_is_not_made_with_what_is_being_published() {
+    let mut site = Site::new().await;
+    site.ctx.set_config(config::MAX_SITE_MB_KEY, "1");
+    let part = |name: &str| name.repeat(400 * 1024);
+    for name in ["a", "b", "c"] {
+        site.put(&part(name)).await;
+    }
+    for name in ["a", "b", "c"] {
+        assert_eq!(site.stored(&part(name)).await, (true, Some(1)), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_deleted_stops_nobody() {
+    let mut site = Site::new().await;
+    site.ctx.set_config(config::MAX_SITE_MB_KEY, "1");
+    let part = |name: &str| name.repeat(400 * 1024);
+    for (name, hours) in [("a", 27), ("b", 26)] {
+        site.put(&part(name)).await;
+        let earlier = Utc::now() - Duration::hours(hours);
+        site.set_time(&part(name), "wanted_at", earlier).await;
+    }
+    let stuck = sha256_hex(part("a").as_bytes());
+    let refuse = || {
+        let block = SiteBlock::BLOCK_NAME;
+        site.ctx
+            .fail_next_storage_delete_of(block, FOLDER, &stuck, "it stays");
+    };
+    refuse();
+    site.put(&part("c")).await;
+    assert_eq!(site.stored(&part("a")).await, (true, Some(0)));
+    assert_eq!(site.stored(&part("b")).await, (false, None));
+    assert_eq!(site.stored(&part("c")).await, (true, Some(1)));
+
+    site.put("small").await;
+    refuse();
+    let stopped = site.clean_up_after(25).await;
+    assert!(stopped.is_err());
+    assert_eq!(site.stored(&part("a")).await, (true, Some(0)));
+    assert_eq!(site.stored(&part("c")).await, (false, None));
+    assert_eq!(site.stored("small").await, (false, None));
+    site.clean_up_after(25).await.expect("it goes now");
+    assert_eq!(site.stored(&part("a")).await, (false, None));
+}
+
+/// What an earlier version names is not known when it cannot be read. Then
+/// nothing is deleted, and the owner can still publish.
+#[tokio::test]
+async fn an_earlier_version_that_cannot_be_read_stops_no_publication() {
+    let mut site = Site::new().await;
+    site.ctx.set_config(config::MAX_SITE_MB_KEY, "1");
+    let part = |name: &str| name.repeat(400 * 1024);
+    site.publish(0, &[("index.html", &part("a"))]).await;
+    site.publish(1, &[("index.html", &part("b"))]).await;
+    for name in ["a", "b"] {
+        let earlier = Utc::now() - Duration::minutes(5);
+        site.set_time(&part(name), "wanted_at", earlier).await;
+    }
+    damage_version(&site, 1).await;
+    site.publish(2, &[("index.html", &part("c"))]).await;
+    assert_eq!(site.page("/").await, (200, part("c")));
+    for name in ["a", "b", "c"] {
+        assert_eq!(site.stored(&part(name)).await, (true, Some(1)), "{name}");
+    }
+}
+
+/// Sending a file again is wanting it.
+#[tokio::test]
+async fn an_upload_renews_when_a_file_was_wanted() {
+    let site = Site::new().await;
+    site.put("first page").await;
+    let long_ago = Utc::now() - Duration::hours(25);
+    site.set_time("first page", "wanted_at", long_ago).await;
+    site.put("first page").await;
+    site.clean_up_after(0).await.expect("clean up");
+    assert_eq!(site.stored("first page").await, (true, Some(1)));
 }

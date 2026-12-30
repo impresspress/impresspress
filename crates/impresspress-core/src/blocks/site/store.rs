@@ -2,10 +2,11 @@
 //! each under its SHA-256, and `impresspress__site__files` with a row for each.
 //!
 //! The rows say what the store holds, so that nobody lists it or asks it for a
-//! file that may not be there. A row's `stored` is 1 once the content is
-//! written, and 0 again when a read finds something else in its place. That a
-//! read finds nothing does not count: a store can take a while to show what it
-//! was given.
+//! file that may not be there. A row's `stored_at`, the file's mark, says when
+//! the content was last written. It is a promise: a publication takes a file
+//! that has it without asking the store. So it is set after the content is
+//! written, taken before the content is deleted, and taken when a read finds
+//! the content damaged or gone ([`get`]). A file without it is sent again.
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,7 +16,7 @@ use wafer_block::{
     db::{Filter, FilterOp},
     wire::database::OnConflict,
 };
-use wafer_core::clients::database as db;
+use wafer_core::clients::database::{self as db, Record};
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
 use super::{
@@ -37,6 +38,14 @@ pub const FOLDER: &str = "files";
 
 /// How long a file that no version names stays after somebody wanted it last.
 const KEPT_UNNAMED: Duration = Duration::hours(24);
+
+/// How long after it was written a file may not be found yet: a store can take
+/// a while to show what it was given.
+const SHOWS_LATE: Duration = Duration::minutes(10);
+
+/// How long a file is left alone that somebody wants to publish: between that
+/// and the version that names it, only the publication knows of it.
+const BEING_PUBLISHED: Duration = Duration::minutes(1);
 
 /// `at` as the tables hold it: always the same number of digits, so that the
 /// texts sort as the times do.
@@ -62,54 +71,107 @@ pub async fn put(
     }
 
     let writing = shared.writing.lock().await;
-    make_room(ctx, &writing, sha256, size, limits.max_site_bytes).await?;
+    if let Err(e) = make_room(ctx, &writing, sha256, size, limits.max_site_bytes).await {
+        // Unfinished uploads take more room than they should, until the
+        // clean-up a day later. That is no reason to refuse this one.
+        tracing::warn!(error = %e, "site: no room was made for an upload");
+    }
     let now = timestamp(Utc::now());
     let row = [
         ("id", json!(sha256)),
         ("size", json!(size)),
-        ("stored", json!(0)),
+        ("stored_at", json!("")),
         ("wanted_at", json!(now)),
         ("created_at", json!(now)),
         ("updated_at", json!(now)),
     ];
+    // A file that is there already keeps its mark: a version can name it, and
+    // it stays what it is until the new content has taken its place.
     db::upsert(
         ctx,
         TABLE,
         row.map(|(name, value)| (name.to_string(), value)).into(),
         vec!["id".into()],
-        OnConflict::SetColumns(vec![
-            "stored".into(),
-            "wanted_at".into(),
-            "updated_at".into(),
-        ]),
+        OnConflict::SetColumns(vec!["wanted_at".into(), "updated_at".into()]),
     )
     .await
     .map_err(|e| db_failed("site: note a file", e))?;
-    stored_content::put(ctx, FOLDER, sha256, bytes, MOST_FILE_BYTES).await?;
-    mark(ctx, sha256, true).await
+    // Written whatever the store shows, which can be a file that was deleted.
+    stored_content::overwrite(ctx, FOLDER, sha256, bytes).await?;
+    let now = timestamp(Utc::now());
+    let mark = json!({ "stored_at": now, "updated_at": now });
+    db::update(ctx, TABLE, sha256, json_map(mark))
+        .await
+        .map(drop)
+        .map_err(|e| db_failed("site: mark a file", e))
 }
 
-/// The content of the file `sha256`.
+/// The content of the file `sha256`. The error's code is as in
+/// [`stored_content`].
 ///
-/// The error's code is as in [`stored_content`]. When something else is stored
-/// in its place, the file loses its mark, and so the next publication of it
-/// asks for it again.
+/// A file that is damaged or gone loses its mark, so publishing the same pages
+/// again asks for it and puts it right. Not found counts only [`SHOWS_LATE`]
+/// after the file was written: before that it says nothing about the file.
 pub async fn get(ctx: &dyn Context, sha256: &str) -> Result<Vec<u8>, WaferError> {
+    let began = Utc::now();
     let read = stored_content::get(ctx, FOLDER, sha256, MOST_FILE_BYTES).await;
-    if matches!(&read, Err(e) if e.code == ErrorCode::DataLoss) {
-        if let Err(e) = mark(ctx, sha256, false).await {
-            tracing::warn!(sha256, error = %e, "site: a damaged file kept its mark");
-        }
+    let written_before = match &read {
+        Err(e) if e.code == ErrorCode::DataLoss => began,
+        Err(e) if e.code == ErrorCode::NotFound => began - SHOWS_LATE,
+        _ => return read,
+    };
+    if let Err(e) = lose_mark(ctx, sha256, &timestamp(written_before)).await {
+        tracing::warn!(sha256, error = %e, "site: a lost file kept its mark");
     }
     read
 }
 
-async fn mark(ctx: &dyn Context, sha256: &str, stored: bool) -> Result<(), WaferError> {
-    let change = json!({ "stored": i64::from(stored), "updated_at": timestamp(Utc::now()) });
-    db::update(ctx, TABLE, sha256, json_map(change))
+/// Take the mark of a file that was written before `written_before`, unless it
+/// is written again in the meantime. A file that has none costs no write,
+/// however often it is asked for.
+async fn lose_mark(
+    ctx: &dyn Context,
+    sha256: &str,
+    written_before: &str,
+) -> Result<(), WaferError> {
+    let row = match db::get(ctx, TABLE, sha256).await {
+        Ok(row) => row,
+        Err(e) if e.code == ErrorCode::NotFound => return Ok(()),
+        Err(e) => return Err(db_failed("site: read a file's mark", e)),
+    };
+    let stored_at = row.str_field("stored_at");
+    if stored_at.is_empty() || stored_at >= written_before {
+        return Ok(());
+    }
+    take_mark(ctx, sha256, Some(("stored_at", stored_at)))
         .await
         .map(drop)
-        .map_err(|e| db_failed("site: mark a file", e))
+}
+
+/// Take the mark of the file `sha256`, if its row still has the value `seen`
+/// in that column. Whether it had.
+async fn take_mark(
+    ctx: &dyn Context,
+    sha256: &str,
+    seen: Option<(&str, &str)>,
+) -> Result<bool, WaferError> {
+    let change = json!({ "stored_at": "", "updated_at": timestamp(Utc::now()) });
+    db::update_by_filters_count(ctx, TABLE, file_as_seen(sha256, seen), json_map(change))
+        .await
+        .map(|rows| rows > 0)
+        .map_err(|e| db_failed("site: take a file's mark", e))
+}
+
+fn file_as_seen(sha256: &str, seen: Option<(&str, &str)>) -> Vec<Filter> {
+    [("id", sha256)]
+        .into_iter()
+        .chain(seen)
+        .map(|(field, value)| Filter {
+            field: field.into(),
+            operator: FilterOp::Equal,
+            value: json!(value),
+        })
+        .collect()
 }
 
 /// Which of `files` are stored, with their sizes, by SHA-256. Those are wanted
@@ -131,9 +193,9 @@ pub(super) async fn want(
                 value: json!(ids),
             },
             Filter {
-                field: "stored".into(),
-                operator: FilterOp::Equal,
-                value: json!(1),
+                field: "stored_at".into(),
+                operator: FilterOp::NotEqual,
+                value: json!(""),
             },
         ]
     };
@@ -158,7 +220,8 @@ pub(super) async fn want(
 
 /// Make room for the file `sha256` of `size` bytes among those no version
 /// names. Together they have at most `most` bytes, so uploads that nobody
-/// finished do not pile up. The ones wanted longest ago go.
+/// finished do not pile up. The ones wanted longest ago go. Those that may be
+/// on their way into a version stay ([`BEING_PUBLISHED`]).
 async fn make_room(
     ctx: &dyn Context,
     writing: &Writing<'_>,
@@ -172,39 +235,65 @@ async fn make_room(
     if all + size as f64 <= most as f64 {
         return Ok(());
     }
+    // The files before the versions: whatever gets a name in between is
+    // wanted anew, and so not what was read here ([`delete`]).
+    let mut unnamed = db_read::list_every(ctx, TABLE, Vec::new())
+        .await
+        .map_err(|e| db_failed("site: read the files", e))?;
     let named = versions::named_files(ctx).await?;
     if named.contains(sha256) {
         return Ok(());
     }
-    let mut unnamed = db_read::list_every(ctx, TABLE, Vec::new())
-        .await
-        .map_err(|e| db_failed("site: read the files", e))?;
     unnamed.retain(|row| row.id != sha256 && !named.contains(&row.id));
     unnamed.sort_by(|a, b| a.str_field("wanted_at").cmp(b.str_field("wanted_at")));
     let mut taken: u64 = unnamed.iter().map(|row| row.u64_field("size")).sum();
-    for row in &unnamed {
+    let left_alone = timestamp(Utc::now() - BEING_PUBLISHED);
+    let can_go = unnamed
+        .iter()
+        .take_while(|row| row.str_field("wanted_at") < left_alone.as_str());
+    let mut failed = Ok(());
+    for row in can_go {
         if taken + size <= most {
             break;
         }
-        delete(ctx, writing, &row.id).await?;
-        taken -= row.u64_field("size");
+        match delete(ctx, writing, row).await {
+            Ok(true) => taken -= row.u64_field("size"),
+            Ok(false) => {}
+            Err(e) => failed = Err(e),
+        }
     }
-    Ok(())
+    failed
 }
 
-/// Delete a file that no version names. The mark goes first and the row last:
-/// where this stops, the file counts as not stored and its row is still there
-/// for the next clean-up.
-async fn delete(ctx: &dyn Context, _: &Writing<'_>, sha256: &str) -> Result<(), WaferError> {
-    mark(ctx, sha256, false).await?;
+/// Delete the file of `row`, which no version names, unless somebody wants it
+/// since the row was read. Whether it is gone.
+///
+/// The mark goes first and the row last: where this stops, the file counts as
+/// not stored and its row is still there for the next clean-up.
+///
+/// The lock is one process's. Another can send the file while this deletes it,
+/// and then the row stays, without the mark, so that it is sent once more.
+async fn delete(ctx: &dyn Context, _: &Writing<'_>, row: &Record) -> Result<bool, WaferError> {
+    let sha256 = row.id.as_str();
+    let seen = Some(("wanted_at", row.str_field("wanted_at")));
+    if !take_mark(ctx, sha256, seen).await? {
+        return Ok(false);
+    }
     stored_content::delete(ctx, FOLDER, sha256).await?;
-    db::delete(ctx, TABLE, sha256)
+    let rows = db::delete_by_filters_count(ctx, TABLE, file_as_seen(sha256, seen))
         .await
-        .map_err(|e| db_failed("site: forget a file", e))
+        .map_err(|e| db_failed("site: forget a file", e))?;
+    if rows == 0 {
+        take_mark(ctx, sha256, None).await?;
+    }
+    Ok(true)
 }
 
-/// Delete the versions that are too old for *Undo*, and the files that no kept
+/// Delete the versions that *Undo* does not reach, and the files that no kept
 /// version names and nobody wanted in the 24 hours before `now`.
+///
+/// A file that cannot be deleted does not keep the others from going. The
+/// error of the last one is the answer.
 pub async fn clean_up(
     ctx: &dyn Context,
     shared: &SiteShared,
@@ -226,6 +315,7 @@ pub(super) async fn clean_up_held(
         operator: FilterOp::LessThan,
         value: json!(timestamp(now - KEPT_UNNAMED)),
     };
+    // The files before the versions, as in [`make_room`].
     let candidates = db_read::list_every(ctx, TABLE, vec![unwanted])
         .await
         .map_err(|e| db_failed("site: read the files", e))?;
@@ -233,8 +323,11 @@ pub(super) async fn clean_up_held(
         return Ok(());
     }
     let named = versions::named_files(ctx).await?;
+    let mut failed = Ok(());
     for row in candidates.iter().filter(|row| !named.contains(&row.id)) {
-        delete(ctx, writing, &row.id).await?;
+        if let Err(e) = delete(ctx, writing, row).await {
+            failed = Err(e);
+        }
     }
-    Ok(())
+    failed
 }

@@ -1,10 +1,13 @@
 //! The versions of the site, `impresspress__site__versions`.
 //!
-//! The row with the highest number is live. A row never changes, and its
-//! number is one higher than the one before, so the numbers of the rows that
-//! are kept have no gap.
+//! The row with the highest number is live. A row never changes, and a new one
+//! has the number after the live one's. `back_to` says which version undoing
+//! brings back, and which one after that is in that version's row: the live
+//! version and what this chain reaches in [`EARLIER_VERSIONS`] steps are kept
+//! ([`drop_old`]). A version that was undone is on no chain and goes, so the
+//! numbers of the kept rows can have gaps.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -235,14 +238,42 @@ async fn go_live(
     Ok(Ok(version))
 }
 
-/// Delete the versions before the live one and the [`EARLIER_VERSIONS`] that
-/// stay beside it.
+/// Delete the versions that neither are live nor can be reached from the live
+/// one with [`EARLIER_VERSIONS`] times *Undo*.
+///
+/// Reads the numbers of all rows, without the lists of files. They are the
+/// kept ones and the few that came since the last clean-up.
 pub(super) async fn drop_old(ctx: &dyn Context, _: &Writing<'_>) -> Result<(), WaferError> {
-    let oldest_kept = number_of(live(ctx).await?.as_ref()) - EARLIER_VERSIONS as i64;
+    let numbers = ListOptions {
+        columns: Some(vec!["id".into(), "number".into(), "back_to".into()]),
+        skip_count: true,
+        ..Default::default()
+    };
+    let rows = db::list(ctx, TABLE, &numbers)
+        .await
+        .map_err(|e| db_failed("site: read the numbers of the versions", e))?;
+    let back_to: BTreeMap<i64, i64> = rows
+        .records
+        .iter()
+        .map(|row| (row.i64_field("number"), row.i64_field("back_to")))
+        .collect();
+    let live = back_to.last_key_value().map(|(number, _)| *number);
+    let kept: HashSet<i64> = std::iter::successors(live, |number| back_to.get(number).copied())
+        .take_while(|number| back_to.contains_key(number))
+        .take(1 + EARLIER_VERSIONS)
+        .collect();
+    let old: Vec<i64> = back_to
+        .into_keys()
+        .filter(|number| !kept.contains(number))
+        .collect();
+    if old.is_empty() {
+        return Ok(());
+    }
+    // By name: a version that came after the rows were read is none of them.
     let old = Filter {
         field: "number".into(),
-        operator: FilterOp::LessThan,
-        value: json!(oldest_kept),
+        operator: FilterOp::In,
+        value: json!(old),
     };
     db::delete_by_filters(ctx, TABLE, vec![old])
         .await
