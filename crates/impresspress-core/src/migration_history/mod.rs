@@ -33,6 +33,8 @@ pub mod products;
 #[rustfmt::skip]
 pub mod signal;
 #[rustfmt::skip]
+pub mod site;
+#[rustfmt::skip]
 pub mod tickets;
 #[rustfmt::skip]
 pub mod userportal;

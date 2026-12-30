@@ -434,6 +434,8 @@ pub fn config_value_rules() -> Vec<ConfigValueRule> {
             .in_place_of_the_url_check(),
     ];
     rules.extend(crate::blocks::auth::config::config_value_rules());
+    #[cfg(feature = "block-site")]
+    rules.extend(crate::blocks::site::config::config_value_rules());
     rules
 }
 
@@ -588,6 +590,10 @@ pub fn form_bool(form: &std::collections::HashMap<String, String>, key: &str) ->
 /// seed bundle, and never lowered again, since the repair pass only lowers a
 /// DECLARED key. Recovery was delete-and-recreate.
 ///
+/// The settings of `impresspress/site` are in the group as well, in a build that
+/// has the block: a program registers it itself, so it is not among
+/// [`crate::blocks::all_block_infos`].
+///
 /// So "declared" means declared, wherever the declaration lives. A new group
 /// of `ConfigVar`s with no `BlockInfo` belongs in this function.
 pub fn collect_all_config_vars(block_infos: &[wafer_run::BlockInfo]) -> Vec<ConfigVar> {
@@ -596,6 +602,8 @@ pub fn collect_all_config_vars(block_infos: &[wafer_run::BlockInfo]) -> Vec<Conf
         all.extend(info.config_keys.iter().cloned());
     }
     all.extend(crate::blocks::auth::config::auth_identity_config_vars());
+    #[cfg(feature = "block-site")]
+    all.extend(crate::blocks::site::config::config_vars());
     all
 }
 

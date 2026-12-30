@@ -170,9 +170,9 @@
 //!
 //! Each entry names its table through the constant its owning repo module
 //! declares, so a table that is ever renamed cannot drift out of this list
-//! silently. The three whose owning module is behind a block feature
-//! (`cloud_shares`, `purchases`, `stripe_events`) are the exception and are
-//! named as literals —
+//! silently. The five whose owning module is behind a block feature
+//! (`cloud_shares`, `purchases`, `stripe_events`, and the site's `keys` and
+//! `sessions`) are the exception and are named as literals —
 //! see the comment on [`CLOUD_SHARES_TABLE`] for why a `#[cfg]` would have
 //! been the wrong answer, and for the tests that pin the literals to those
 //! constants.
@@ -200,7 +200,7 @@ use crate::{
     platform_state::variables,
 };
 
-// The three tables whose owning module lives behind a block feature, named as
+// The five tables whose owning module lives behind a block feature, named as
 // literals rather than through their constants.
 //
 // A `#[cfg]` on the entries themselves would make the refusal a property of
@@ -213,7 +213,7 @@ use crate::{
 // else's D1.
 //
 // So the literal is the price of naming a table a build may not compile. It
-// is pinned to the door's own constant by the three tests at the bottom of
+// is pinned to the door's own constant by the tests at the bottom of
 // this file, which run in every build that HAS the module — so the anti-drift
 // property the constant gives every other entry is kept, enforced by a test
 // instead of by the type system. `tests/repo_door.rs` carries the matching
@@ -221,6 +221,8 @@ use crate::{
 const CLOUD_SHARES_TABLE: &str = "impresspress__files__cloud_shares";
 const PRODUCTS_PURCHASES_TABLE: &str = "impresspress__products__purchases";
 const PRODUCTS_STRIPE_EVENTS_TABLE: &str = "impresspress__products__stripe_events";
+const SITE_KEYS_TABLE: &str = "impresspress__site__keys";
+const SITE_SESSIONS_TABLE: &str = "impresspress__site__sessions";
 
 /// One table the SQL explorer refuses, with the columns that put it here and
 /// the admin surface that serves the same need safely.
@@ -342,6 +344,19 @@ pub const SECRET_TABLES: &[SecretTable] = &[
         instead: "Use the Stripe setup page (/b/products/admin/stripe), whose webhook panel \
                   lists and replays deliveries without their payloads.",
     },
+    // Whoever has the key of a site of pages publishes it. The table has its
+    // SHA-256 and that of the one-time code that made it, and the other one
+    // the SHA-256 of what a browser that sent the key holds since.
+    SecretTable {
+        table: SITE_KEYS_TABLE,
+        columns: &["key_hash", "code_hash"],
+        instead: "The key of a site is not shown again; a fresh one-time code makes a new one.",
+    },
+    SecretTable {
+        table: SITE_SESSIONS_TABLE,
+        columns: &["token_hash"],
+        instead: "Its rows only say which browsers are signed in to publish the site.",
+    },
 ];
 
 impl SecretTable {
@@ -460,6 +475,13 @@ mod tests {
             PRODUCTS_STRIPE_EVENTS_TABLE,
             crate::blocks::products::STRIPE_EVENTS_TABLE
         );
+    }
+
+    #[cfg(feature = "block-site")]
+    #[test]
+    fn the_site_literals_match_their_door_constants() {
+        assert_eq!(SITE_KEYS_TABLE, crate::blocks::site::KEYS_TABLE);
+        assert_eq!(SITE_SESSIONS_TABLE, crate::blocks::site::SESSIONS_TABLE);
     }
 
     #[test]
