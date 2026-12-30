@@ -480,8 +480,8 @@ mod tests {
     #[cfg(feature = "block-site")]
     #[test]
     fn the_site_literals_match_their_door_constants() {
-        assert_eq!(SITE_KEYS_TABLE, crate::blocks::site::KEYS_TABLE);
-        assert_eq!(SITE_SESSIONS_TABLE, crate::blocks::site::SESSIONS_TABLE);
+        assert_eq!(SITE_KEYS_TABLE, crate::blocks::site::keys::TABLE);
+        assert_eq!(SITE_SESSIONS_TABLE, crate::blocks::site::sessions::TABLE);
     }
 
     #[test]

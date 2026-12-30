@@ -55,9 +55,10 @@ const TRIED: &[&str] = &[
     "/_inspector/ui",
     "/b/userportal",
     "/b/products",
-    "/b/site",
-    "/b/site/",
-    "/b/site/api/versions",
+    "/b/site/nothing",
+    "/b/site/api",
+    "/b/site/assets/",
+    "/b/sites",
     "/b/webmcp/webmcp.js",
     "/b/webmcp/manifest.json",
     "/.well-known/agent.json",
@@ -140,11 +141,13 @@ async fn addresses_of_the_build(server: &Server) -> BTreeSet<String> {
 }
 
 /// `address` with something in the place of each variable: `style` for the
-/// name of a file of ours, and a page that the test's site has for `**`.
+/// name of a file of ours, one of the owner's page for `{name}`, and a page that
+/// the test's site has for `**`.
 fn sample(address: &str, style: &str) -> String {
     let segments = address.split('/').map(|segment| match segment {
         "**" => "a/page.html",
         "{filename}" => style,
+        "{name}" => "site.css",
         variable if variable.starts_with('{') => "x",
         segment => segment,
     });
@@ -270,6 +273,15 @@ async fn every_other_address_of_impresspress_is_404() {
             assert!(sentence, "{what}: {says}");
         }
     }
+
+    // The page of the site's owner knows no administrator either.
+    let versions = "/b/site/api/versions";
+    for headers in [&[][..], &signed_in[..]] {
+        let answer = site.send("GET", versions, headers, "").await;
+        assert_eq!(answer.status(), 401);
+        let says = answer.text().await.expect("the answer");
+        assert_eq!(says, r#"{"error":"signed_out"}"#);
+    }
     site.stop().await;
 }
 
@@ -285,7 +297,7 @@ async fn the_sites_own_404_is_for_its_own_addresses() {
         let own = (404, "not at the bakery".to_string());
         assert_eq!(site.page(address).await, own, "{address}");
     }
-    for address in ["/b/nothing", "/b/auth/login", "/b/admin", "/b/site"] {
+    for address in ["/b/nothing", "/b/auth/login", "/b/admin", "/b/site/nothing"] {
         let no_page = (404, NO_PAGE.to_string());
         assert_eq!(site.page(address).await, no_page, "{address}");
     }

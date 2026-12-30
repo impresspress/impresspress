@@ -1,9 +1,17 @@
+DELETE /b/site/api/session
 GET /
 GET /**
 GET /b/contact/form
 GET /b/contact/form.js
 GET /b/contact/sent
+GET /b/site/
+GET /b/site/api/state
+GET /b/site/api/versions
+GET /b/site/assets/{name}
 GET /b/static/{filename}
 GET /health
 GET /openapi.json
 POST /b/contact/api/messages
+POST /b/site/api/code
+POST /b/site/api/key
+POST /b/site/api/session

@@ -268,7 +268,7 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
     // 1. A body the transport refused to carry never becomes a block call.
     //    The adapter marked the message and handed over an empty body, so
     //    every route below would be answering a request whose body is gone —
-    //    including the four early returns further down, which would otherwise
+    //    including those that answer without a block, which would otherwise
     //    serve a discovery document or the WebMCP asset as if nothing had
     //    happened. First, therefore, and before authentication, which a
     //    request with no body to act on does not need.

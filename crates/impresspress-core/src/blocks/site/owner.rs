@@ -1,0 +1,247 @@
+//! What is at `/b/site`, the page of the site's owner: which addresses, who
+//! may use each, and what they answer.
+//!
+//! No answer here holds a key, a code or a session's token, except the cookie
+//! that is made for the session. That goes for what a request got wrong too: a
+//! body that cannot be read is answered without a word of it.
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::json;
+use wafer_run::{context::Context, HttpMethod, InputStream, Message, OutputStream, WaferError};
+
+use super::{
+    guard::{Guard, Refused},
+    keys::{self, Authority, KeyRefusal},
+    page, sessions,
+    versions::{self, Version},
+    with_headers,
+};
+use crate::{
+    blocks::crud,
+    endpoint_match::{self, EndpointRoute},
+    http::{is_media_type, ok_json, ResponseBuilder},
+    site_address,
+};
+
+#[derive(Clone, Copy)]
+pub(super) enum Route {
+    Page,
+    Asset,
+    State,
+    CheckCode,
+    SetKey,
+    SignIn,
+    SignOut,
+    Versions,
+}
+
+type Row = EndpointRoute<(Guard, Route)>;
+
+const fn open(method: HttpMethod, template: &'static str, route: Route) -> Row {
+    EndpointRoute::public(method, template, (Guard::Open, route))
+}
+
+const fn session(method: HttpMethod, template: &'static str, route: Route) -> Row {
+    EndpointRoute::public(method, template, (Guard::Session, route))
+}
+
+/// The addresses, each with its [`Guard`]. For the router they are all public.
+///
+/// They declare no schema, so `/openapi.json` does not name them, and none is
+/// a tool for an agent.
+pub(super) const ROUTES: &[Row] = &[
+    open(HttpMethod::Get, "/b/site/", Route::Page).summary("The page of the site's owner"),
+    open(HttpMethod::Get, "/b/site/assets/{name}", Route::Asset)
+        .summary("The script and the styles of that page"),
+    open(HttpMethod::Get, "/b/site/api/state", Route::State)
+        .summary("Whether the site has a key, and whether this browser is signed in"),
+    open(HttpMethod::Post, "/b/site/api/code", Route::CheckCode)
+        .summary("Whether a key can be made with a one-time code"),
+    open(HttpMethod::Post, "/b/site/api/key", Route::SetKey)
+        .summary("Set the key, with a one-time code or with the current key"),
+    open(HttpMethod::Post, "/b/site/api/session", Route::SignIn).summary("Sign in with the key"),
+    open(HttpMethod::Delete, "/b/site/api/session", Route::SignOut).summary("Sign out"),
+    session(HttpMethod::Get, "/b/site/api/versions", Route::Versions)
+        .summary("The version that is online"),
+];
+
+/// The answer to `msg`. A browser keeps none of them, except the page's own
+/// script and styles.
+pub(super) async fn answer(
+    ctx: &dyn Context,
+    msg: &mut Message,
+    input: InputStream,
+) -> OutputStream {
+    let (guard, route) = match endpoint_match::resolve(ctx, msg, ROUTES).await {
+        Ok(row) => row,
+        Err(not_found) => return with_headers(not_found, &[page::NO_STORE]).await,
+    };
+    let answer = match guard.admits(ctx, msg).await {
+        Ok(Ok(())) => handle(route, ctx, msg, input).await,
+        Ok(Err(Refused::FromElsewhere)) => refused(403, "from_elsewhere"),
+        Ok(Err(Refused::SignedOut)) => refused(401, "signed_out"),
+        Err(e) => failed(e),
+    };
+    if matches!(route, Route::Asset) {
+        return answer;
+    }
+    with_headers(answer, &[page::NO_STORE]).await
+}
+
+async fn handle(
+    route: Route,
+    ctx: &dyn Context,
+    msg: &Message,
+    input: InputStream,
+) -> OutputStream {
+    match route {
+        Route::Page => page::page(),
+        Route::Asset => page::asset(ctx, msg).await,
+        Route::State => match state(ctx, msg).await {
+            Ok(state) => ok_json(&state),
+            Err(e) => failed(e),
+        },
+        Route::CheckCode => check_code(ctx, msg, input).await,
+        Route::SetKey => set_key(ctx, msg, input).await,
+        Route::SignIn => sign_in(ctx, msg, input).await,
+        Route::SignOut => match sessions::end(ctx, msg).await {
+            Ok(()) => no_content(&sessions::no_cookie(msg)),
+            Err(e) => failed(e),
+        },
+        Route::Versions => match versions::live(ctx).await {
+            Ok(live) => ok_json(&Versions { live }),
+            Err(e) => failed(e),
+        },
+    }
+}
+
+/// `status` and a word that the page's script knows.
+fn refused(status: u16, why: &str) -> OutputStream {
+    ResponseBuilder::new()
+        .status(status)
+        .json(&json!({ "error": why }))
+}
+
+fn failed(e: WaferError) -> OutputStream {
+    crud::db_error_internal(e, "site: the owner's page was not answered")
+}
+
+fn no_content(cookie: &str) -> OutputStream {
+    ResponseBuilder::new()
+        .status(204)
+        .set_cookie(cookie)
+        .empty()
+}
+
+#[derive(Serialize)]
+struct State {
+    /// Whether the site has a key. Until then it waits for its owner.
+    key_set: bool,
+    signed_in: bool,
+}
+
+async fn state(ctx: &dyn Context, msg: &Message) -> Result<State, WaferError> {
+    Ok(State {
+        key_set: keys::current(ctx).await?.is_some(),
+        signed_in: sessions::is_open(ctx, msg).await?,
+    })
+}
+
+#[derive(Serialize)]
+struct Versions {
+    live: Option<Version>,
+}
+
+/// What `POST /b/site/api/key` takes: the new key, and one of the other two.
+#[derive(Deserialize)]
+struct NewKey {
+    key: String,
+    code: Option<String>,
+    current: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Key {
+    key: String,
+}
+
+#[derive(Deserialize)]
+struct Code {
+    code: String,
+}
+
+/// The body of a request that carries a key or a code, or why it is not looked
+/// at.
+async fn with_a_secret<T: DeserializeOwned>(
+    msg: &Message,
+    input: InputStream,
+) -> Result<T, OutputStream> {
+    if !site_address::key_may_travel(msg) {
+        return Err(refused(403, "needs_https"));
+    }
+    if !is_media_type(msg.header("content-type"), "application/json") {
+        return Err(refused(415, "not_json"));
+    }
+    let body = input
+        .collect_to_bytes()
+        .await
+        .map_err(OutputStream::error)?;
+    // The error of the parser can quote the body, so it goes nowhere.
+    serde_json::from_slice(&body).map_err(|_| refused(400, "not_understood"))
+}
+
+fn no_key(why: KeyRefusal) -> OutputStream {
+    match why {
+        KeyRefusal::Wrong => refused(401, "wrong"),
+        KeyRefusal::CodeUsed => refused(409, "code_used"),
+        KeyRefusal::Shape => refused(400, "not_understood"),
+    }
+}
+
+async fn check_code(ctx: &dyn Context, msg: &Message, input: InputStream) -> OutputStream {
+    let sent: Code = match with_a_secret(msg, input).await {
+        Ok(sent) => sent,
+        Err(refused) => return refused,
+    };
+    match keys::check_code(ctx, &sent.code).await {
+        Ok(None) => ResponseBuilder::new().status(204).empty(),
+        Ok(Some(why)) => no_key(why),
+        Err(e) => failed(e),
+    }
+}
+
+async fn set_key(ctx: &dyn Context, msg: &Message, input: InputStream) -> OutputStream {
+    let sent: NewKey = match with_a_secret(msg, input).await {
+        Ok(sent) => sent,
+        Err(refused) => return refused,
+    };
+    let authority = match (sent.code, sent.current) {
+        (Some(code), None) => Authority::Code(code),
+        (None, Some(current)) => Authority::Current(current),
+        _ => return refused(400, "not_understood"),
+    };
+    match keys::set_key(ctx, authority, &sent.key).await {
+        Ok(Ok(number)) => signed_in(ctx, msg, number).await,
+        Ok(Err(why)) => no_key(why),
+        Err(e) => failed(e),
+    }
+}
+
+async fn sign_in(ctx: &dyn Context, msg: &Message, input: InputStream) -> OutputStream {
+    let sent: Key = match with_a_secret(msg, input).await {
+        Ok(sent) => sent,
+        Err(refused) => return refused,
+    };
+    match keys::check_key(ctx, &sent.key).await {
+        Ok(Some(number)) => signed_in(ctx, msg, number).await,
+        Ok(None) => refused(401, "wrong"),
+        Err(e) => failed(e),
+    }
+}
+
+async fn signed_in(ctx: &dyn Context, msg: &Message, key_number: i64) -> OutputStream {
+    match sessions::begin(ctx, key_number).await {
+        Ok(token) => no_content(&sessions::cookie(msg, &token)),
+        Err(e) => failed(e),
+    }
+}

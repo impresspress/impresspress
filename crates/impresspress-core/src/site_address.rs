@@ -414,6 +414,21 @@ pub async fn is_page_of_this_site(ctx: &dyn Context, page: &str) -> Result<bool,
         .is_some_and(|address| address.as_str() == origin_of(&page)))
 }
 
+/// Whether the key of a site may be sent from the page this request comes from:
+/// that page is on https, or on plain http on the browser's own machine.
+///
+/// It goes by `Origin` alone, which the browser writes. A request without one
+/// is refused. A proxy can have changed `Host`, and an address setting with
+/// `http://` counts for signing in to an account, and not here.
+#[cfg(feature = "block-site")]
+pub(crate) fn key_may_travel(msg: &Message) -> bool {
+    url::Url::parse(msg.header("origin")).is_ok_and(|page| match page.scheme() {
+        "https" => true,
+        "http" => page.host().is_some_and(|host| keeps_secure_cookies(&host)),
+        _ => false,
+    })
+}
+
 /// What to tell somebody whose browser would not keep the session it asks for:
 /// the page is on plain http, not on the browser's own machine, and the site's
 /// cookies are `Secure`. `None` when it would keep it, for a request that names
