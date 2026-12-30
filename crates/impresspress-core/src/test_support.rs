@@ -5401,7 +5401,7 @@ pub async fn bearer_for_roles(ctx: &TestContext, roles: &[&str]) -> String {
     format!("Bearer {}", access_token_for(ctx, &user.id, roles).await)
 }
 
-/// Fetch a discovery document (`/openapi.json` or `/.well-known/agent.json`)
+/// Fetch a discovery document (`/openapi.json` or `/b/webmcp/manifest.json`)
 /// generated from [`real_block_infos`], as the caller `roles` describes:
 /// `None` is anonymous, `Some(&["user"])` an authenticated user,
 /// `Some(&["admin"])` an admin. The documents are filtered by the caller's

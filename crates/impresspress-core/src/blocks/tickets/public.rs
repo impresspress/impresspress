@@ -51,9 +51,9 @@ struct PublicChrome {
 }
 
 impl PublicChrome {
-    async fn load(ctx: &dyn Context) -> Result<Self, wafer_run::WaferError> {
+    async fn load(ctx: &dyn Context, msg: &Message) -> Result<Self, wafer_run::WaferError> {
         Ok(Self {
-            site: SiteConfig::load(ctx).await?,
+            site: SiteConfig::load(ctx, msg).await?,
             back_url: safe_back_url(&config_client::get_default(ctx, config::BACK_URL, "/").await?),
             support_email: support_email(ctx).await?,
         })
@@ -84,7 +84,7 @@ pub async fn form(said: &AtomicBool, ctx: &dyn Context, msg: &Message) -> Output
     let (readiness, chrome) = match async {
         Ok::<_, wafer_run::WaferError>((
             SecurityReadiness::load(ctx, msg).await?,
-            PublicChrome::load(ctx).await?,
+            PublicChrome::load(ctx, msg).await?,
         ))
     }
     .await
@@ -170,7 +170,7 @@ pub async fn submitted(ctx: &dyn Context, msg: &Message) -> OutputStream {
         site,
         back_url,
         support_email,
-    } = match PublicChrome::load(ctx).await {
+    } = match PublicChrome::load(ctx, msg).await {
         Ok(chrome) => chrome,
         Err(e) => {
             return crud::db_error_page(msg, e, "public ticket receipt: settings read failed")

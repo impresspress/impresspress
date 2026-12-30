@@ -226,9 +226,8 @@ impl ImpresspressBuilder {
         self
     }
 
-    /// Which answers of its own a runtime of [`Self::only_blocks`] has. All but
-    /// [`OwnAnswer::AgentCard`] without this call, and `build()` refuses that
-    /// one: no agent answers there.
+    /// Which answers of its own a runtime of [`Self::only_blocks`] has. All of
+    /// them without this call.
     pub fn own_answers(mut self, answers: &'static [OwnAnswer]) -> Self {
         self.own_answers = Some(answers);
         self

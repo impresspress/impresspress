@@ -40,6 +40,10 @@ pub const JSON: &str = r#"{
 /// `/` is routed explicitly to `impresspress/router` (not the `/**` fallback)
 /// so the root redirect handler in `routing::route_to_block` fires:
 /// anonymous → `/b/auth/login`, authenticated → `/b/userportal/`.
+///
+/// `/.well-known/agent.json`, where an A2A agent would describe itself, is
+/// routed there to be a 404: `wafer-run/web` answers an address without a file
+/// with the site's start page and a 200.
 pub fn default_routes() -> serde_json::Value {
     serde_json::json!([
         { "path": "/",                        "block": "impresspress/router" },

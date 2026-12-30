@@ -17,8 +17,8 @@ pub const BLOCKS: &[&str] = &[
 ];
 
 /// The answers of the program itself that such a server has. `/openapi.json`
-/// describes the contact form. The pages can run no script, so there is
-/// neither the one that offers tools to a browser nor its list of them.
+/// describes the contact form. Nothing here is a tool for a browser's agent, so
+/// there is neither a list of tools nor the script that offers them.
 pub const OWN_ANSWERS: &[OwnAnswer] = &[OwnAnswer::OpenApi];
 
 /// The hooks that make [`run`](crate::run) serve such a site, with

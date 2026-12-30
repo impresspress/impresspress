@@ -432,13 +432,20 @@ async fn an_undeclared_address_below_a_named_block_is_404() {
     }
 }
 
-/// The three descriptions, as `headers` get them.
-async fn descriptions(site: &Site, headers: &[(&str, &str)]) -> [Answer; 3] {
+/// Both descriptions, as `headers` get them.
+async fn descriptions(site: &Site, headers: &[(&str, &str)]) -> [Answer; 2] {
     [
         site.get("/openapi.json", headers).await,
-        site.get("/.well-known/agent.json", headers).await,
         site.get("/b/webmcp/manifest.json", headers).await,
     ]
+}
+
+/// Whether the page of the contact form loads the script that asks for the
+/// list of tools.
+async fn loads_the_script_for_tools(site: &Site) -> bool {
+    let page = site.get("/b/contact/form", &[("accept", BROWSER)]).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    page.body.contains("/b/static/webmcp-")
 }
 
 /// No description names what the runtime does not answer, whoever asks.
@@ -450,8 +457,7 @@ async fn the_descriptions_name_only_what_answers() {
     let site = Site::boot(platform(&path, Arc::default()).await.only_blocks(NAMED)).await;
 
     for headers in [vec![], vec![(header, token.as_str())]] {
-        let [openapi, card, manifest] = descriptions(&site, &headers).await;
-        assert!(card.is_no_page(), "no agent answers here: {}", card.body);
+        let [openapi, manifest] = descriptions(&site, &headers).await;
         for document in [&openapi, &manifest] {
             assert_eq!(document.status, 200, "{}", document.body);
             for absent in ["/b/auth", "/b/admin", "/b/inspector"] {
@@ -469,6 +475,8 @@ async fn the_descriptions_name_only_what_answers() {
         );
     }
 
+    assert!(loads_the_script_for_tools(&site).await);
+
     // And only those the runtime was told to have: the script is one of them.
     let path = dir.path().join("another.sqlite3");
     let site = platform(&path, Arc::default())
@@ -480,6 +488,7 @@ async fn the_descriptions_name_only_what_answers() {
         let answer = site.get(own.address(), &[]).await;
         assert_eq!(answer.is_no_page(), *own != OwnAnswer::OpenApi, "{own:?}");
     }
+    assert!(!loads_the_script_for_tools(&site).await);
 }
 
 struct Probe;
@@ -578,10 +587,6 @@ async fn an_unknown_name_stops_the_build() {
         let refused = refusal(named(names).await);
         assert!(refused.contains(block), "{refused}");
     }
-
-    // The card is an agent's, and no such runtime has one.
-    let refused = refusal(named(NAMED).await.own_answers(&[OwnAnswer::AgentCard]));
-    assert!(refused.contains("/.well-known/agent.json"), "{refused}");
 
     // A secret says that somebody expects to sign in.
     let secret = JwtSecret::new(SECRET.to_string()).expect("a usable secret");
@@ -792,17 +797,13 @@ async fn without_the_call_nothing_changes() {
     let site = Site::boot(with_accounts(platform(&path, Arc::default()).await)).await;
     let declared = declared_by(&all_block_infos());
 
-    let [openapi, card, manifest] = descriptions(&site, &[(header, &token)]).await;
+    let [openapi, manifest] = descriptions(&site, &[(header, &token)]).await;
     assert_eq!(operations(&openapi.json()), described_in_the_snapshots());
-    // Both say how to sign in, and have the product's name when none is set.
+    // It says how to sign in, and has the product's name when none is set.
     let bearer =
         json!({ "bearerAuth": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT" } });
     assert_eq!(openapi.json()["info"]["title"], "Impresspress");
     assert_eq!(openapi.json()["components"]["securitySchemes"], bearer);
-    assert_eq!(card.json()["name"], "Impresspress");
-    assert_eq!(card.json()["security_schemes"], bearer);
-    let interfaces = card.json()["supported_interfaces"].clone();
-    assert_eq!(interfaces.as_array().map(Vec::len), Some(1));
     let tools: BTreeSet<String> = declared.iter().filter_map(|it| it.tool.clone()).collect();
     let names = |list: &Value, name: &str| -> BTreeSet<String> {
         let list = list.as_array().expect("a list").iter();
@@ -811,23 +812,6 @@ async fn without_the_call_nothing_changes() {
     };
     assert!(!tools.is_empty());
     assert_eq!(names(&manifest.json()["tools"], "name"), tools);
-    // The card names a skill by its block, its method and its path.
-    let slug = |operation: &String| {
-        let (method, path) = operation.split_once(' ').expect("two words");
-        let path = path.trim_start_matches('/').replace('/', "_");
-        format!("{}_{}", method.to_lowercase(), path.replace(['{', '}'], ""))
-    };
-    let skills: BTreeSet<String> = names(&card.json()["skills"], "id")
-        .iter()
-        .map(|id| {
-            id.splitn(3, '/')
-                .nth(2)
-                .expect("org/block/skill")
-                .replace("...", "")
-        })
-        .collect();
-    let described: BTreeSet<String> = described_in_the_snapshots().iter().map(slug).collect();
-    assert_eq!(skills, described);
 
     let mut refused = 0;
     for it in declared.iter().filter(|it| it.level != "public") {
@@ -846,6 +830,13 @@ async fn without_the_call_nothing_changes() {
         refused += 1;
     }
     assert!(refused > 100, "{refused} routes ask who is there");
+
+    // No agent answers here, so none is described: not by the site's start
+    // page either, which stands for every address without a file.
+    for headers in [&[][..], &[(header, token.as_str())]] {
+        let card = site.get("/.well-known/agent.json", headers).await;
+        assert_eq!(card.status, 404, "{}", card.body);
+    }
 
     // `/` still sends a visitor to the sign-in page.
     let root = site.get("/", &[("accept", BROWSER)]).await;

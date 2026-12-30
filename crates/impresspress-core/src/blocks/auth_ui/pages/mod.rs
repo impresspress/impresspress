@@ -11,7 +11,7 @@ pub mod reset_password;
 pub mod signup;
 
 use maud::{html, Markup};
-use wafer_run::context::Context;
+use wafer_run::{context::Context, Message};
 
 use crate::{
     blocks::auth_ui::OAUTH_REDIRECT_URI_KEY,
@@ -28,8 +28,11 @@ use crate::{
 /// branding did not reach the login page until the process restarted, and on
 /// Cloudflare never reached it at all. Delegates to the one async loader now,
 /// so these pages cannot drift from the rest of the site.
-pub(super) async fn site_config(ctx: &dyn Context) -> Result<SiteConfig, wafer_run::WaferError> {
-    SiteConfig::load_for_auth(ctx).await
+pub(super) async fn site_config(
+    ctx: &dyn Context,
+    msg: &Message,
+) -> Result<SiteConfig, wafer_run::WaferError> {
+    SiteConfig::load_for_auth(ctx, msg).await
 }
 
 /// True if the provider has all three credentials needed for the modern
@@ -475,7 +478,9 @@ mod tests {
         let ctx = TestContext::new()
             .await
             .running_as(crate::blocks::auth_ui::AUTH_UI_BLOCK_ID);
-        let cfg = site_config(&ctx).await.expect("site config");
+        let cfg = site_config(&ctx, &Message::new(""))
+            .await
+            .expect("site config");
 
         assert_eq!(cfg.app_name, DEFAULT_APP_NAME);
         assert_eq!(cfg.logo_url, "", "no wordmark image by default");
@@ -492,7 +497,9 @@ mod tests {
         ctx.set_config(AUTH_LOGO_URL_KEY, "https://example.com/auth.png");
         ctx.set_config(LOGO_URL_KEY, "https://example.com/main.png");
 
-        let cfg = site_config(&ctx).await.expect("site config");
+        let cfg = site_config(&ctx, &Message::new(""))
+            .await
+            .expect("site config");
         assert_eq!(cfg.logo_url, "https://example.com/auth.png");
     }
 
@@ -503,7 +510,9 @@ mod tests {
             .running_as(crate::blocks::auth_ui::AUTH_UI_BLOCK_ID);
         ctx.set_config(LOGO_URL_KEY, "https://example.com/main.png");
 
-        let cfg = site_config(&ctx).await.expect("site config");
+        let cfg = site_config(&ctx, &Message::new(""))
+            .await
+            .expect("site config");
         assert_eq!(cfg.logo_url, "https://example.com/main.png");
     }
 
@@ -514,7 +523,9 @@ mod tests {
             .running_as(crate::blocks::auth_ui::AUTH_UI_BLOCK_ID);
         ctx.set_config(APP_NAME_KEY, "MyApp");
 
-        let cfg = site_config(&ctx).await.expect("site config");
+        let cfg = site_config(&ctx, &Message::new(""))
+            .await
+            .expect("site config");
         assert_eq!(cfg.app_name, "MyApp");
     }
 
@@ -528,7 +539,9 @@ mod tests {
             "https://a.example.com/a.js, https://b.example.com/b.js,",
         );
 
-        let cfg = site_config(&ctx).await.expect("site config");
+        let cfg = site_config(&ctx, &Message::new(""))
+            .await
+            .expect("site config");
         assert_eq!(
             cfg.embedded_scripts,
             vec![
@@ -557,7 +570,9 @@ mod tests {
             "/webllm-engine.js, https://a.example.com/a.js",
         );
 
-        let cfg = site_config(&ctx).await.expect("site config");
+        let cfg = site_config(&ctx, &Message::new(""))
+            .await
+            .expect("site config");
         assert_eq!(
             cfg.embedded_scripts,
             [

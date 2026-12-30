@@ -214,7 +214,7 @@ pub(super) async fn working_credentials(
 /// Serve the entry page of a sandbox that offers `offer`.
 pub async fn handle(ctx: &dyn Context, offer: Offer, msg: &Message) -> OutputStream {
     let place = Place::named(msg.query("to"), offer);
-    let site = match ui::SiteConfig::load(ctx).await {
+    let site = match ui::SiteConfig::load(ctx, msg).await {
         Ok(site) => site,
         Err(e) => return no_store_db_error_internal(e, "entry page: site config read failed"),
     };

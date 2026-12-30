@@ -140,6 +140,7 @@ mod tests {
             favicon_url: String::new(),
             primary_color: String::new(),
             embedded_scripts: Vec::new(),
+            has_tools: true,
             auth_headline: auth_headline.to_string(),
             auth_tagline: auth_tagline.to_string(),
         }

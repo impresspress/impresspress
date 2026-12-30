@@ -365,9 +365,6 @@ pub const ROUTES: &[Route] = &[
 pub enum OwnAnswer {
     /// The OpenAPI document.
     OpenApi,
-    /// The A2A agent card, which a runtime of named blocks does not have: no
-    /// agent answers there.
-    AgentCard,
     /// The tools for a page's WebMCP script.
     WebMcpManifest,
     /// That script, at an address that never changes.
@@ -375,21 +372,11 @@ pub enum OwnAnswer {
 }
 
 impl OwnAnswer {
-    pub const ALL: &'static [Self] = &[
-        Self::OpenApi,
-        Self::AgentCard,
-        Self::WebMcpManifest,
-        Self::WebMcpScript,
-    ];
-
-    /// Those that a runtime of named blocks can have.
-    pub(crate) const OF_NAMED_BLOCKS: &'static [Self] =
-        &[Self::OpenApi, Self::WebMcpManifest, Self::WebMcpScript];
+    pub const ALL: &'static [Self] = &[Self::OpenApi, Self::WebMcpManifest, Self::WebMcpScript];
 
     pub const fn address(self) -> &'static str {
         match self {
             Self::OpenApi => "/openapi.json",
-            Self::AgentCard => "/.well-known/agent.json",
             Self::WebMcpManifest => "/b/webmcp/manifest.json",
             Self::WebMcpScript => crate::ui::assets::WEBMCP_JS_STABLE_PATH,
         }
@@ -471,6 +458,14 @@ impl Served<'_> {
             Self::OnlyPublic(named) => named.own_answers,
         };
         has.iter().copied().find(|own| own.address() == msg.path())
+    }
+
+    /// Whether a page's WebMCP script finds its list of tools here.
+    pub(crate) fn has_tools(&self) -> bool {
+        match self {
+            Self::Everything => true,
+            Self::OnlyPublic(named) => named.own_answers.contains(&OwnAnswer::WebMcpManifest),
+        }
     }
 
     /// Whether somebody can sign in here.
@@ -784,6 +779,11 @@ pub fn effective_access(
 /// from "never went through the router" (an absent key), since `get_meta`
 /// answers both with an empty string otherwise.
 pub const META_DISABLED_BLOCKS: &str = "routing.disabled_blocks";
+
+/// Meta key by which the pipeline tells whatever draws a page that this runtime
+/// has no [`OwnAnswer::WebMcpManifest`], so that the page does not load the
+/// script that asks for it. Absent everywhere else.
+pub const META_NO_TOOLS: &str = "routing.no_tools";
 
 /// The blocks `features` reports OFF, as the JSON [`META_DISABLED_BLOCKS`]
 /// carries.
@@ -1492,7 +1492,7 @@ mod tests {
             (&[CONTACT] as &'static [&'static str], 200),
             (&["impresspress/system"], 404),
         ] {
-            let named = NamedBlocks::new(names, OwnAnswer::OF_NAMED_BLOCKS);
+            let named = NamedBlocks::new(names, OwnAnswer::ALL);
             for address in ["/b/contact/form.js", "/write-to-us"] {
                 let answer = route_to(
                     Served::OnlyPublic(&named),

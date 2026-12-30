@@ -99,10 +99,10 @@ async fn the_messages_tool_is_offered_under_both_offers() {
 
 /// No curated tool names a `server_only` endpoint.
 ///
-/// `/b/webmcp/manifest.json`, `/openapi.json` and the agent card drop
-/// `server_only` endpoints in the browser runtime (`pipeline.rs`'s
-/// `published_access`); `tools.json` projects `SELECTIONS` straight from
-/// the registered blocks and applies no such filter. That is right only
+/// `/b/webmcp/manifest.json` and `/openapi.json` drop `server_only` endpoints in
+/// the browser runtime (`pipeline.rs`'s `published_access`); `tools.json` projects
+/// `SELECTIONS` straight from the registered blocks and applies no such
+/// filter. That is right only
 /// while no selection names one: the dev block is registered by the browser
 /// runtime alone (`impresspress-web`), so a `server_only` row would publish a
 /// tool whose every call the sandbox refuses. A row like that is an authoring

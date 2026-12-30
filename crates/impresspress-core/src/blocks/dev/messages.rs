@@ -12,7 +12,7 @@
 //! wrote never passes through markup.
 
 use maud::html;
-use wafer_run::{context::Context, OutputStream};
+use wafer_run::{context::Context, Message, OutputStream};
 
 use super::page;
 
@@ -23,7 +23,7 @@ pub const PATH: &str = "/b/dev/messages";
 pub const SCRIPT_PATH: &str = "/b/dev/static/messages.js";
 
 /// Serve the page.
-pub async fn handle(ctx: &dyn Context) -> OutputStream {
+pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
     let body = html! {
         div .public-page__content .dev-messages {
             p {
@@ -37,5 +37,5 @@ pub async fn handle(ctx: &dyn Context) -> OutputStream {
         }
         script src=(SCRIPT_PATH) defer {}
     };
-    page::plain(ctx, "Messages", body).await
+    page::plain(ctx, msg, "Messages", body).await
 }

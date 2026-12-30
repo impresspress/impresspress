@@ -245,12 +245,17 @@ fn document_id(msg: &Message) -> Result<&str, OutputStream> {
 }
 
 impl LegalPagesBlock {
-    async fn handle_get_public(&self, ctx: &dyn Context, doc_type: DocumentType) -> OutputStream {
+    async fn handle_get_public(
+        &self,
+        ctx: &dyn Context,
+        msg: &Message,
+        doc_type: DocumentType,
+    ) -> OutputStream {
         use wafer_core::clients::config;
 
         let chrome = async {
             Ok::<_, wafer_run::WaferError>((
-                SiteConfig::load(ctx).await?,
+                SiteConfig::load(ctx, msg).await?,
                 config::get_default(ctx, BG_COLOR_KEY, "").await?,
                 config::get_default(ctx, BACK_URL_KEY, "/").await?,
                 config::get_default(ctx, FOOTER_KEY, "").await?,
@@ -778,8 +783,8 @@ crate::impresspress_feature_block! {
             Err(not_found) => return not_found,
         };
         match route {
-            Route::PublicTerms => this.handle_get_public(ctx, DocumentType::Terms).await,
-            Route::PublicPrivacy => this.handle_get_public(ctx, DocumentType::Privacy).await,
+            Route::PublicTerms => this.handle_get_public(ctx, &msg, DocumentType::Terms).await,
+            Route::PublicPrivacy => this.handle_get_public(ctx, &msg, DocumentType::Privacy).await,
             Route::EditorPrivacy => pages::editor_page(ctx, &msg, DocumentType::Privacy).await,
             Route::EditorTerms => pages::editor_page(ctx, &msg, DocumentType::Terms).await,
             Route::SettingsPage => pages::settings_page(ctx, &msg).await,
@@ -2491,6 +2496,7 @@ mod tests {
             favicon_url: "/favicon.ico".to_string(),
             primary_color: String::new(),
             embedded_scripts: Vec::new(),
+            has_tools: true,
             auth_headline: String::new(),
             auth_tagline: String::new(),
         }

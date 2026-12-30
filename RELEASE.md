@@ -19,15 +19,35 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### There is no agent card
+
+**What changes.** `/.well-known/agent.json` is a 404. The A2A agent card that was
+there named the address `/a2a`, where nothing answers, and was not valid by the
+present A2A specification. `/openapi.json` and `/b/webmcp/manifest.json` describe
+the same endpoints as before.
+
+Rust: `ui::SiteConfig::load` and `load_for_auth` take the request's message as a
+second argument, and `SiteConfig` has a new field, `has_tools`. wafer-run is at
+`3345a79a`, where `wafer_core::discovery::generate_openapi` takes a `SignIn` and
+`generate_agent_card` is gone.
+
+**Who has to act.** Whoever reads the card, and whoever calls one of these
+functions.
+
+**What to do.** Read `/openapi.json` instead of the card. Pass the message that
+the page answers. Set `has_tools: true` in a `SiteConfig` of your own.
+
 ### Rust: a program can run a few named blocks, without accounts
 
 **What changes.** `ImpresspressBuilder::only_blocks` and
 `impresspress_server::AppHooks::only_blocks` run only the blocks they name.
 Nobody can sign in to such a program, and it answers nothing but the public
 addresses of those blocks. Its `/openapi.json` offers no sign-in, and its title
-is `WAFER_RUN_SHARED__APP_NAME`, or "Website" when that is not set. It has no
-agent card. A route that such a program adds is an `ExtraRoute::refined` one, and
-its block declares each address. A program that does not use them runs as before.
+is `WAFER_RUN_SHARED__APP_NAME`, or "Website" when that is not set. Its pages
+load the script that offers tools to a browser's agent only when it has the list
+of them, `/b/webmcp/manifest.json`. A route that such a program adds is an
+`ExtraRoute::refined` one, and its block declares each address. A program that
+does not use them runs as before.
 
 Some Rust interfaces changed with it:
 
@@ -552,10 +572,10 @@ that they are elsewhere.
   the port. Anything else is refused when it is saved. A site whose stored or
   exported address is something else goes on as if it had none, and its log says
   so at the start.
-- **`/openapi.json` and `/.well-known/agent.json`** can be read by a page of any
+- **`/openapi.json`** can be read by a page of any
   origin on a site whose address starts with `http://`, and at
   `http://localhost:<port>` while there is none. On an https site, a page of
-  another origin reads them when `WAFER_RUN_SHARED__CORS_ALLOWED_ORIGINS` lists
+  another origin reads it when `WAFER_RUN_SHARED__CORS_ALLOWED_ORIGINS` lists
   it.
 - **Sessions** name the site's address as their issuer, as browsers send it: in
   lower case, without a slash at the end, and `xn--…` for letters such as `ü`.

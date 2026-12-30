@@ -320,36 +320,23 @@ pub async fn is_on_https(ctx: &dyn Context, msg: &Message) -> Result<bool, Wafer
 /// it may speak https. No header becomes this key, so no client can send it.
 pub const META_REQ_SCHEME: &str = "req.scheme";
 
-/// Where a document that describes this site says that the site is.
-pub struct DescribedAt {
-    /// `scheme://host[:port]`, or `None` when nothing says which scheme is in
-    /// use. An address relative to the document's own is right then.
-    pub known: Option<String>,
-    /// The same for an address that may not be relative: where the scheme is
-    /// not known, the one the native listener speaks.
-    pub absolute: String,
-}
-
 /// Where the site is, for a document that `msg` asks for: at its address when
-/// that is one for everybody, and otherwise at the request's `Host`.
+/// that is one for everybody, and otherwise at the request's `Host`. It is
+/// `scheme://host[:port]`, or `None` when nothing says which scheme is in use:
+/// an address relative to the document's own is right then.
 ///
 /// The scheme beside `Host` is the one of the URL that the adapter was called
 /// with, else what a proxy says in `X-Forwarded-Proto`, else http for a
 /// loopback `Host`. Whoever sends that header himself changes only the answer
 /// that he gets, so that answer must not be cached for others.
-pub async fn described_at(ctx: &dyn Context, msg: &Message) -> Result<DescribedAt, WaferError> {
+pub async fn described_at(ctx: &dyn Context, msg: &Message) -> Result<Option<String>, WaferError> {
     let address = configured(ctx).await?;
-    let known = match address.for_everybody() {
+    Ok(match address.for_everybody() {
         Some(origin) => Some(origin.as_str().to_string()),
         None => scheme_in_use(msg)
             .and_then(|scheme| origin_at_host(scheme, msg))
             .or_else(|| loopback_host(msg).map(|origin| origin.text)),
-    };
-    let absolute = known
-        .clone()
-        .or_else(|| origin_at_host("http", msg))
-        .unwrap_or_default();
-    Ok(DescribedAt { known, absolute })
+    })
 }
 
 /// The scheme the request came with, as far as somebody says so.

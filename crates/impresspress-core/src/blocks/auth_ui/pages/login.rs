@@ -21,7 +21,7 @@ use crate::{
 };
 
 pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
-    let config = match site_config(ctx).await {
+    let config = match site_config(ctx, msg).await {
         Ok(site) => site,
         Err(e) => {
             return crate::blocks::crud::db_error_page(msg, e, "page: site config read failed")
