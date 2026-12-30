@@ -153,10 +153,10 @@ a {
 .messages .wrote {
   max-height: 60vh;
   margin-top: 0.75rem;
-  overflow-y: auto;
   white-space: pre-wrap;
 }
 .messages .long {
+  overflow-y: auto;
   padding: 0.75rem;
   border: 1px solid var(--border-control);
   border-radius: 0.5rem;

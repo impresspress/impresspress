@@ -188,15 +188,17 @@ test('pressing twice brings the older messages once', async () => {
 test('a message higher than its box says so, and the keyboard reaches it', () => {
   const [item] = list(down(1, 1)).items();
   const [hint, text] = item.all('p').slice(-2);
-  const measure = (scrollHeight, clientHeight) => {
-    Object.assign(text, { scrollHeight, clientHeight });
+  const measure = (offsetHeight, scrollHeight, clientHeight) => {
+    Object.assign(text, { offsetHeight, scrollHeight, clientHeight });
     resized.get(text)();
     return [hint.hidden, text.long, text.tabIndex, text.attributes.get('aria-label')];
   };
   assert.equal(hint.hidden, true);
-  assert.deepEqual(measure(900, 300), [false, true, 0, 'The whole message']);
+  assert.deepEqual(measure(300, 900, 298), [false, true, 0, 'The whole message']);
   assert.match(hint.text, /Scroll inside its box/);
-  assert.deepEqual(measure(300, 300), [true, false, undefined, undefined]);
+  const short = [true, false, undefined, undefined];
+  assert.deepEqual(measure(300, 300, 300), short);
+  assert.deepEqual(measure(24, 31, 24), short, 'its letters reach out of the line');
 });
 
 test('messages that come in meanwhile hide none and show none twice', async () => {

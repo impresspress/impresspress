@@ -19,6 +19,9 @@ globalThis.ResizeObserver = class {
   }
 };
 
+// The largest height that the page's style gives to a message.
+globalThis.getComputedStyle = () => ({ maxHeight: '300.5px' });
+
 const secrets = asModule(read('secrets.js'));
 const messages = asModule(read('messages.js'));
 export const { fingerprint, make } = await import(secrets);

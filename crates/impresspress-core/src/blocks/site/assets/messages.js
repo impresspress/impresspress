@@ -52,10 +52,15 @@ function element(document, tag, ...children) {
 /**
  * Follow whether `text` is higher than its box, which a turned phone changes
  * too. Only then it says so, and the keyboard reaches it to scroll.
+ *
+ * Letters that reach out of their line make a box of any height overflow. So
+ * the box must also have its largest height, and that it keeps with the padding
+ * of `long`: what is long stays so while the window does, and the page rests.
  */
 function followHeight(text, hint) {
   new ResizeObserver(() => {
-    const isLong = text.scrollHeight > text.clientHeight;
+    const largest = Math.floor(parseFloat(getComputedStyle(text).maxHeight));
+    const isLong = text.offsetHeight >= largest && text.scrollHeight > text.clientHeight;
     hint.hidden = !isLong;
     text.classList.toggle('long', isLong);
     if (isLong) {

@@ -82,6 +82,8 @@ const messages = (count: number, more: Partial<Message> = {}): Message[] =>
     ...more,
   }));
 
+const LONG = /This message is long/;
+
 const items = (page: Page) => page.getByRole('listitem');
 const open = async (page: Page) => {
   await button(page, 'Read your messages').click();
@@ -172,10 +174,9 @@ test('what a visitor wrote is text, and stays in its box', async ({ page, site }
   expect(letter).toMatch(/^mailto:ann%3Fbcc%3Deve@example\.test\?subject=[^?&]*$/);
 
   // However long a message is, the next one is not far away.
-  const isLong = 'This message is long. Scroll inside its box to read all of it.';
-  await expect(page.getByText(isLong).filter({ visible: true })).toHaveCount(2);
+  await expect(page.getByText(LONG).filter({ visible: true })).toHaveCount(2);
   const tall = items(page).filter({ hasText: 'Tall' });
-  await expect(tall.getByText(isLong)).toBeVisible();
+  await expect(tall.getByText(LONG)).toBeVisible();
   const screen = page.viewportSize()!.height;
   for (const text of await items(page).locator('.wrote').all()) {
     expect((await text.boundingBox())!.height).toBeLessThanOrEqual(screen * 0.6 + 1);
@@ -190,6 +191,77 @@ test('what a visitor wrote is text, and stays in its box', async ({ page, site }
   await box.evaluate((it) => (it.scrollTop = 0));
   await isFitForAPhone(page);
   await shoot(page, testInfo, 'hostile');
+});
+
+/** The heights that the page has within a second: one, when it is at rest. */
+const heights = (page: Page) =>
+  page.evaluate(async () => {
+    const seen = new Set<number>();
+    const end = performance.now() + 1000;
+    while (performance.now() < end) {
+      seen.add(document.documentElement.scrollHeight);
+      await new Promise(requestAnimationFrame);
+    }
+    return [...seen];
+  });
+
+test('letters that reach out of their line do not make a message long', async ({ page, site }) => {
+  await makeKey(page, site);
+  await page.setViewportSize({ width: 375, height: 640 });
+  const lines = ['السلام علیکم ٹھیک', 'བཀྲ་ཤིས་བདེ་ལེགས།', 'ที่นี่ปิ้งขนมปัง', 'မင်္ဂလာပါ', '\ufdfd'];
+  await takeIn(
+    page,
+    messages(lines.length).map((it, n) => ({ ...it, message: lines[n] })),
+  );
+  await open(page);
+  await expect(items(page)).toHaveCount(lines.length);
+  expect(await heights(page)).toHaveLength(1);
+  await expect(page.getByText(LONG).filter({ visible: true })).toHaveCount(0);
+});
+
+test('a message about as high as its box comes to rest, also when a phone is turned', async ({
+  page,
+  site,
+}) => {
+  await makeKey(page, site);
+  // Some are too high for the box only with its padding, some without it too.
+  const high = Array.from({ length: 8 }, (_, n) => Array(n + 11).fill('ٹھیک').join('\n'));
+  const wide = Array.from({ length: 8 }, (_, n) => 'wide words '.repeat(35 + 5 * n));
+  const texts = [...high, ...wide];
+  await takeIn(
+    page,
+    messages(texts.length).map((it, n) => ({ ...it, message: texts[n] })),
+  );
+  await page.setViewportSize({ width: 375, height: 640 });
+  await open(page);
+  for (const [width, height] of [
+    [375, 640],
+    [640, 375],
+    [375, 640],
+    [375, 667],
+    [375, 612],
+    [390, 640],
+    [375, 640],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await page.waitForTimeout(100);
+    expect(await heights(page), `${width} x ${height}`).toHaveLength(1);
+    // Whatever does not fit can be scrolled to.
+    const cut = await items(page)
+      .locator('.wrote:not(.long)')
+      .evaluateAll((all) =>
+        all
+          .filter((it) => {
+            const letters = document.createRange();
+            letters.selectNodeContents(it);
+            return letters.getBoundingClientRect().bottom > it.getBoundingClientRect().bottom + 8;
+          })
+          .map((it) => it.textContent),
+      );
+    expect(cut, `${width} x ${height}`).toEqual([]);
+  }
+  await expect(items(page).first().getByText(LONG)).toBeHidden();
+  await expect(items(page).last().getByText(LONG)).toBeVisible();
 });
 
 test('the older messages come 50 at a time, and none is lost or doubled', async ({
