@@ -12,9 +12,7 @@ use wafer_run::{context::Context, HttpMethod, InputStream, Message, OutputStream
 use super::{
     guard::{Guard, Refused},
     keys::{self, Authority, KeyRefusal},
-    page, sessions,
-    versions::{self, Version},
-    with_headers,
+    page, publish, sessions, with_headers, SiteShared,
 };
 use crate::{
     blocks::crud,
@@ -33,6 +31,11 @@ pub(super) enum Route {
     SignIn,
     SignOut,
     Versions,
+    Check,
+    PutFile,
+    GetFile,
+    Publish,
+    Undo,
 }
 
 type Row = EndpointRoute<(Guard, Route)>;
@@ -62,13 +65,38 @@ pub(super) const ROUTES: &[Row] = &[
     open(HttpMethod::Post, "/b/site/api/session", Route::SignIn).summary("Sign in with the key"),
     open(HttpMethod::Delete, "/b/site/api/session", Route::SignOut).summary("Sign out"),
     session(HttpMethod::Get, "/b/site/api/versions", Route::Versions)
-        .summary("The version that is online"),
+        .summary("The version that is online, the one Undo brings back, and the limits"),
+    session(HttpMethod::Post, "/b/site/api/check", Route::Check)
+        .summary("What publishing a list of files would change, and which files to send"),
+    // `PUT`: the router has one word for the two.
+    session(
+        HttpMethod::Patch,
+        "/b/site/api/files/{sha256}",
+        Route::PutFile,
+    )
+    .summary("Send a file for a version to come"),
+    session(
+        HttpMethod::Get,
+        "/b/site/api/files/{sha256}",
+        Route::GetFile,
+    )
+    .summary("A file of a version that is kept"),
+    session(HttpMethod::Post, "/b/site/api/versions", Route::Publish)
+        .summary("Publish a list of files as the site"),
+    session(HttpMethod::Post, "/b/site/api/undo", Route::Undo)
+        .summary("Put the version before the live one back")
+        .description(
+            "Again, it goes back one more step, up to 20 versions in all. A version with a \
+             damaged file is stepped over. An undo cannot be undone: the version it takes away \
+             is not kept.",
+        ),
 ];
 
 /// The answer to `msg`. A browser keeps none of them, except the page's own
 /// script and styles.
 pub(super) async fn answer(
     ctx: &dyn Context,
+    shared: &SiteShared,
     msg: &mut Message,
     input: InputStream,
 ) -> OutputStream {
@@ -77,7 +105,7 @@ pub(super) async fn answer(
         Err(not_found) => return with_headers(not_found, &[page::NO_STORE]).await,
     };
     let answer = match guard.admits(ctx, msg).await {
-        Ok(Ok(())) => handle(route, ctx, msg, input).await,
+        Ok(Ok(())) => handle(route, ctx, shared, msg, input).await,
         Ok(Err(Refused::FromElsewhere)) => refused(403, "from_elsewhere"),
         Ok(Err(Refused::SignedOut)) => refused(401, "signed_out"),
         Err(e) => failed(e),
@@ -91,32 +119,32 @@ pub(super) async fn answer(
 async fn handle(
     route: Route,
     ctx: &dyn Context,
+    shared: &SiteShared,
     msg: &Message,
     input: InputStream,
 ) -> OutputStream {
-    match route {
-        Route::Page => page::page(),
-        Route::Asset => page::asset(ctx, msg).await,
-        Route::State => match state(ctx, msg).await {
-            Ok(state) => ok_json(&state),
-            Err(e) => failed(e),
-        },
-        Route::CheckCode => check_code(ctx, msg, input).await,
-        Route::SetKey => set_key(ctx, msg, input).await,
-        Route::SignIn => sign_in(ctx, msg, input).await,
-        Route::SignOut => match sessions::end(ctx, msg).await {
-            Ok(()) => no_content(&sessions::no_cookie(msg)),
-            Err(e) => failed(e),
-        },
-        Route::Versions => match versions::live(ctx).await {
-            Ok(live) => ok_json(&Versions { live }),
-            Err(e) => failed(e),
-        },
-    }
+    let answer = match route {
+        Route::Page => Ok(page::page()),
+        Route::Asset => Ok(page::asset(ctx, msg).await),
+        Route::State => state(ctx, msg).await.map(|state| ok_json(&state)),
+        Route::CheckCode => Ok(check_code(ctx, msg, input).await),
+        Route::SetKey => Ok(set_key(ctx, msg, input).await),
+        Route::SignIn => Ok(sign_in(ctx, msg, input).await),
+        Route::SignOut => sessions::end(ctx, msg)
+            .await
+            .map(|()| no_content(&sessions::no_cookie(msg))),
+        Route::Versions => publish::online(ctx).await,
+        Route::Check => publish::check(ctx, msg, input).await,
+        Route::PutFile => publish::put_file(ctx, shared, msg, input).await,
+        Route::GetFile => publish::get_file(ctx, msg).await,
+        Route::Publish => publish::publish(ctx, shared, msg, input).await,
+        Route::Undo => publish::undo(ctx, shared, msg, input).await,
+    };
+    answer.unwrap_or_else(failed)
 }
 
 /// `status` and a word that the page's script knows.
-fn refused(status: u16, why: &str) -> OutputStream {
+pub(super) fn refused(status: u16, why: &str) -> OutputStream {
     ResponseBuilder::new()
         .status(status)
         .json(&json!({ "error": why }))
@@ -147,11 +175,6 @@ async fn state(ctx: &dyn Context, msg: &Message) -> Result<State, WaferError> {
     })
 }
 
-#[derive(Serialize)]
-struct Versions {
-    live: Option<Version>,
-}
-
 /// What `POST /b/site/api/key` takes: the new key, and one of the other two.
 #[derive(Deserialize)]
 struct NewKey {
@@ -179,6 +202,14 @@ async fn with_a_secret<T: DeserializeOwned>(
     if !site_address::key_may_travel(msg) {
         return Err(refused(403, "needs_https"));
     }
+    json_body(msg, input).await
+}
+
+/// The body of a request as JSON, or why it is not looked at.
+pub(super) async fn json_body<T: DeserializeOwned>(
+    msg: &Message,
+    input: InputStream,
+) -> Result<T, OutputStream> {
     if !is_media_type(msg.header("content-type"), "application/json") {
         return Err(refused(415, "not_json"));
     }

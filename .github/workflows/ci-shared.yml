@@ -379,12 +379,11 @@ jobs:
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/site-runtime.log"
 
       # The site block, its tables and settings, and a server that is such a
-      # site. `site_block.rs`, `site_key.rs`, `site_boot.rs` and
-      # `site_addresses.rs` are compiled
-      # out without the feature, which no other step turns on, so each runs by
-      # its name and has to pass at least one test. `site_addresses.rs` holds a
-      # server with every block of the released program to the addresses in
-      # `site_addresses.txt`.
+      # site. `site_block.rs`, `site_key.rs`, `site_publish.rs`,
+      # `site_boot.rs` and `site_addresses.rs` are compiled out without the
+      # feature, which no other step turns on, so each runs by its name and has
+      # to pass at least one test. `site_addresses.rs` holds a server with every
+      # block of the released program to the addresses in `site_addresses.txt`.
       - name: Run the site block's tests
         run: |
           set -o pipefail
@@ -393,6 +392,8 @@ jobs:
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/site-block.log"
           cargo test --locked -p impresspress-core --features block-site,test-support --test site_key 2>&1 | tee "$RUNNER_TEMP/site-key.log"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/site-key.log"
+          cargo test --locked -p impresspress-core --features block-site,test-support --test site_publish 2>&1 | tee "$RUNNER_TEMP/site-publish.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/site-publish.log"
           cargo test --locked -p impresspress-server --features site --test site_boot 2>&1 | tee "$RUNNER_TEMP/site-boot.log"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/site-boot.log"
           cargo test --locked -p impresspress-server --features site --test site_addresses 2>&1 | tee "$RUNNER_TEMP/site-addresses.log"

@@ -21,7 +21,8 @@
 //! two overlap, as when a new one starts before the old one has ended, a file
 //! is deleted only if nobody wanted it since it was judged.
 //!
-//! The owner has a page at `/b/site` ([`owner`]), which a key opens ([`keys`]).
+//! The owner has a page at `/b/site` ([`owner`]), which a key opens ([`keys`])
+//! and below it the addresses for publishing ([`publish`]).
 //!
 //! The block is in no build that does not ask for it (feature `block-site`),
 //! and in no runtime that was not built through [`install`].
@@ -33,6 +34,7 @@ pub mod migrations;
 mod owner;
 mod page;
 mod pages;
+mod publish;
 pub mod sessions;
 pub mod store;
 pub mod versions;
@@ -55,7 +57,7 @@ use crate::{
 };
 
 /// How many versions stay beside the live one: *Undo* works as often as this,
-/// one after another.
+/// one after another, and an undo itself cannot be undone.
 pub const EARLIER_VERSIONS: usize = 20;
 
 /// The tables of the block.
@@ -120,11 +122,11 @@ crate::impresspress_feature_block! {
         // Without it there is no site, and nobody to turn it on again.
         .can_disable(false)
     },
-    handle: |_this, ctx, mut msg, input| {
+    handle: |this, ctx, mut msg, input| {
         // The addresses below `/b/` are the program's, and those that lead
         // here are the owner's.
         if msg.path().starts_with("/b/") {
-            owner::answer(ctx, &mut msg, input).await
+            owner::answer(ctx, &this.shared, &mut msg, input).await
         } else {
             pages::answer(ctx, &msg).await
         }

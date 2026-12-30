@@ -176,33 +176,37 @@ pub(super) async fn want(
     files: &[FileEntry],
 ) -> Result<HashMap<String, u64>, WaferError> {
     let ids: HashSet<&str> = files.iter().map(|file| file.sha256.as_str()).collect();
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
     let ids: Vec<&str> = ids.into_iter().collect();
-    let stored = || {
-        vec![
-            Filter {
-                field: "id".into(),
-                operator: FilterOp::In,
-                value: json!(ids),
-            },
-            Filter {
-                field: "stored_at".into(),
-                operator: FilterOp::NotEqual,
-                value: json!(""),
-            },
-        ]
-    };
     let now = timestamp(Utc::now());
     let wanted = json!({ "wanted_at": now, "updated_at": now });
-    db::update_by_filters(ctx, TABLE, stored(), json_map(wanted))
+    db::update_by_filters(ctx, TABLE, are_stored(&ids), json_map(wanted))
         .await
         .map_err(|e| db_failed("site: want files", e))?;
+    stored(ctx, &ids).await
+}
+
+/// The files `ids` that have their mark.
+fn are_stored(ids: &[&str]) -> Vec<Filter> {
+    vec![
+        Filter {
+            field: "id".into(),
+            operator: FilterOp::In,
+            value: json!(ids),
+        },
+        Filter {
+            field: "stored_at".into(),
+            operator: FilterOp::NotEqual,
+            value: json!(""),
+        },
+    ]
+}
+
+/// Which of the files `ids` are stored, with their sizes, by SHA-256.
+async fn stored(ctx: &dyn Context, ids: &[&str]) -> Result<HashMap<String, u64>, WaferError> {
     let rows = db_read::list_bounded(
         ctx,
         TABLE,
-        stored(),
+        are_stored(ids),
         Bound::OnePer("file of one version, of which the settings allow 2,000"),
     )
     .await
@@ -211,6 +215,33 @@ pub(super) async fn want(
         .into_iter()
         .map(|row| (row.id.clone(), row.u64_field("size")))
         .collect())
+}
+
+/// The files without a mark, by SHA-256: damaged or gone, or never sent whole.
+/// They are few, and it is one query for all versions together.
+pub(super) async fn without_mark(ctx: &dyn Context) -> Result<HashSet<String>, WaferError> {
+    let no_mark = Filter {
+        field: "stored_at".into(),
+        operator: FilterOp::Equal,
+        value: json!(""),
+    };
+    let rows = db_read::list_every(ctx, TABLE, vec![no_mark])
+        .await
+        .map_err(|e| db_failed("site: read which files are not stored", e))?;
+    Ok(rows.into_iter().map(|row| row.id).collect())
+}
+
+/// Whether the content of the file `sha256` is there, which is found out by
+/// reading it ([`get`]). One that lost its mark is not. Every other failure is
+/// an error, also that a file is not found so soon after it was written.
+pub(super) async fn is_whole(ctx: &dyn Context, sha256: &str) -> Result<bool, WaferError> {
+    match get(ctx, sha256).await {
+        Ok(_) => Ok(true),
+        Err(e) if stored_content::is_lost(&e) && stored(ctx, &[sha256]).await?.is_empty() => {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Make room for the file `sha256` of `size` bytes among those no version
