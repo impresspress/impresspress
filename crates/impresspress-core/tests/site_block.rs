@@ -296,8 +296,9 @@ impl Site {
         }
     }
 
-    async fn undo(&self, base: i64) -> Result<Version, NotPublished> {
-        versions::undo(&self.ctx, &self.shared, base)
+    /// Undo the live version `base`, to bring back the version `to`.
+    async fn undo(&self, base: i64, to: i64) -> Result<Version, NotPublished> {
+        versions::undo(&self.ctx, &self.shared, base, to)
             .await
             .expect("the database works")
     }
@@ -350,6 +351,15 @@ impl Site {
             .storage_delete(SiteBlock::BLOCK_NAME, FOLDER, &sha256)
             .await
             .expect("take it away");
+    }
+
+    /// Put something else in the place of the file with `content`.
+    async fn damage(&self, content: &str) {
+        let sha256 = sha256_hex(content.as_bytes());
+        self.ctx
+            .storage_put(SiteBlock::BLOCK_NAME, FOLDER, &sha256, b"garbage", "x/y")
+            .await
+            .expect("damage it");
     }
 
     /// Put `at` in the column of the file with `content`.
@@ -576,22 +586,22 @@ async fn a_file_is_stored_under_its_own_fingerprint_only() {
 #[tokio::test]
 async fn undo_goes_back_one_more_step_each_time() {
     let site = Site::new().await;
-    assert_eq!(site.undo(0).await, Err(NotPublished::NothingToUndo));
+    assert_eq!(site.undo(0, 0).await, Err(NotPublished::NothingToUndo));
     site.publish_many(3).await;
 
-    let fourth = site.undo(3).await.expect("back to 2");
+    let fourth = site.undo(3, 2).await.expect("back to 2");
     assert_eq!((fourth.number, fourth.back_to), (4, 1));
     assert_eq!(site.page("/").await, (200, "page 2".into()));
     // The same press again, on a page that does not know of the first.
     assert!(matches!(
-        site.undo(3).await,
+        site.undo(3, 2).await,
         Err(NotPublished::Outdated { .. })
     ));
 
-    let fifth = site.undo(4).await.expect("back to 1");
+    let fifth = site.undo(4, 1).await.expect("back to 1");
     assert_eq!((fifth.number, fifth.back_to), (5, 0));
     assert_eq!(site.page("/").await, (200, "page 1".into()));
-    assert_eq!(site.undo(5).await, Err(NotPublished::NothingToUndo));
+    assert_eq!(site.undo(5, 1).await, Err(NotPublished::NothingToUndo));
     assert_eq!(site.page("/").await, (200, "page 1".into()));
 }
 
@@ -609,7 +619,7 @@ async fn undo_to_a_version_with_a_damaged_file_changes_nothing() {
     let read = store::get(&site.ctx, &sha256).await;
     assert_eq!(read.expect_err("damaged").code, ErrorCode::DataLoss);
 
-    assert_eq!(site.undo(2).await, Err(NotPublished::Damaged));
+    assert_eq!(site.undo(2, 1).await, Err(NotPublished::Damaged));
     let live = versions::live(&site.ctx).await.expect("read it");
     assert_eq!(live, Some(second));
     assert_eq!(site.kept().await, [1, 2]);
@@ -623,14 +633,15 @@ async fn twenty_changes_can_be_undone_one_after_another() {
     let site = Site::new().await;
     site.publish_many(30).await;
     for step in 1..=20 {
-        site.undo(29 + step).await.expect("there is one to undo");
+        let undone = site.undo(29 + step, 30 - step).await;
+        undone.expect("there is one to undo");
         let page = format!("page {}", 30 - step);
         assert_eq!(site.page("/").await, (200, page));
         // The live one and those that can still be brought back.
         let left: Vec<i64> = (10..30 - step).chain([30 + step]).collect();
         assert_eq!(site.kept().await, left, "{step}");
     }
-    assert_eq!(site.undo(50).await, Err(NotPublished::NothingToUndo));
+    assert_eq!(site.undo(50, 9).await, Err(NotPublished::NothingToUndo));
     assert_eq!(site.page("/").await, (200, "page 10".into()));
 }
 
@@ -640,13 +651,13 @@ async fn twenty_changes_can_be_undone_one_after_another() {
 async fn a_change_after_an_undo_goes_back_to_what_was_online() {
     let site = Site::new().await;
     site.publish_many(3).await;
-    site.undo(3).await.expect("back to 2");
+    site.undo(3, 2).await.expect("back to 2");
     site.publish(4, FIRST).await;
-    for (base, page) in [(5, "page 2"), (6, "page 1")] {
-        site.undo(base).await.expect("there is one to undo");
+    for (base, to, page) in [(5, 4, "page 2"), (6, 1, "page 1")] {
+        site.undo(base, to).await.expect("there is one to undo");
         assert_eq!(site.page("/").await, (200, page.into()));
     }
-    assert_eq!(site.undo(7).await, Err(NotPublished::NothingToUndo));
+    assert_eq!(site.undo(7, 1).await, Err(NotPublished::NothingToUndo));
 }
 
 // ---------------------------------------------------------------------------
@@ -1199,7 +1210,7 @@ async fn sending_a_stored_file_again_never_takes_its_mark() {
         let stopped = site.put_as(&*failing, "first page").await;
         assert!(stopped.is_err(), "{stop}");
         assert_eq!(site.stored("first page").await, (true, Some(1)), "{stop}");
-        site.undo(2).await.expect("nothing is missing");
+        site.undo(2, 1).await.expect("nothing is missing");
         assert_eq!(site.page("/").await, (200, "first page".into()));
     }
 }
@@ -1518,11 +1529,11 @@ async fn undo_steps_over_a_version_that_cannot_be_read() {
     site.publish_many(5).await;
     damage_version(&site, 4).await;
     damage_version(&site, 3).await;
-    assert_eq!(site.undo(5).await.expect("version 2").number, 6);
+    assert_eq!(site.undo(5, 2).await.expect("version 2").number, 6);
     assert_eq!(site.page("/").await, (200, "page 2".into()));
-    assert_eq!(site.undo(6).await.expect("version 1").number, 7);
+    assert_eq!(site.undo(6, 1).await.expect("version 1").number, 7);
     assert_eq!(site.page("/").await, (200, "page 1".into()));
-    assert_eq!(site.undo(7).await, Err(NotPublished::NothingToUndo));
+    assert_eq!(site.undo(7, 1).await, Err(NotPublished::NothingToUndo));
 }
 
 /// With nothing else to go back to, the damage is said and not hidden.
@@ -1531,8 +1542,36 @@ async fn undo_to_nothing_but_damage_says_so() {
     let site = Site::new().await;
     site.publish_many(2).await;
     damage_version(&site, 1).await;
-    assert_eq!(site.undo(2).await, Err(NotPublished::Damaged));
+    assert_eq!(site.undo(2, 1).await, Err(NotPublished::Damaged));
     assert_eq!(site.page("/").await, (200, "page 2".into()));
+}
+
+/// The damage shows only when undo reads the files. What was asked for cannot
+/// come back then, and nothing else does without being asked for.
+#[tokio::test]
+async fn undo_brings_back_the_version_that_was_asked_for_or_none() {
+    let site = Site::new().await;
+    site.publish_many(3).await;
+    let live = versions::live(&site.ctx).await.expect("read it");
+    site.damage("page 2").await;
+    let Err(NotPublished::AnotherVersion(found)) = site.undo(3, 2).await else {
+        panic!("version 2 is damaged");
+    };
+    assert_eq!(
+        (found.number, found.files),
+        (1, entries(&[("index.html", "page 1")]))
+    );
+    assert_eq!(versions::live(&site.ctx).await.expect("read it"), live);
+    assert_eq!(site.kept().await, [1, 2, 3]);
+    assert_eq!(site.page("/").await, (200, "page 3".into()));
+
+    // And what is whole is not brought back in the place of another.
+    for to in [0, 3, 9] {
+        let other = site.undo(3, to).await;
+        assert!(matches!(other, Err(NotPublished::AnotherVersion(v)) if v.number == 1));
+    }
+    assert_eq!(site.undo(3, 1).await.expect("version 1").number, 4);
+    assert_eq!(site.page("/").await, (200, "page 1".into()));
 }
 
 /// Undo reads the files without holding anybody up. When the site changed in the
@@ -1543,10 +1582,10 @@ async fn undo_does_not_hold_up_another_one() {
     site.publish_many(3).await;
     let other = site.clone();
     let between = Odd::before(&site.ctx, "storage.get_streaming", async move {
-        assert_eq!(other.undo(3).await.expect("version 2").number, 4);
-        assert_eq!(other.undo(4).await.expect("version 1").number, 5);
+        assert_eq!(other.undo(3, 2).await.expect("version 2").number, 4);
+        assert_eq!(other.undo(4, 1).await.expect("version 1").number, 5);
     });
-    let late = versions::undo(&between, &site.shared, 3);
+    let late = versions::undo(&between, &site.shared, 3, 2);
     let waited = tokio::time::timeout(std::time::Duration::from_secs(20), late).await;
     let late = waited.expect("nobody waits").expect("the database works");
     let live = versions::live(&site.ctx).await.expect("read it");
@@ -1564,7 +1603,7 @@ async fn undo_steps_over_a_version_with_a_file_nobody_knows() {
     db::delete(&site.ctx, store::TABLE, &sha256_hex(b"page 2"))
         .await
         .expect("delete its row");
-    let undo = tokio::time::timeout(std::time::Duration::from_secs(20), site.undo(3));
+    let undo = tokio::time::timeout(std::time::Duration::from_secs(20), site.undo(3, 1));
     let undone = undo.await.expect("it has an end").expect("version 1");
     assert_eq!((undone.number, undone.back_to), (4, 0));
     assert_eq!(site.page("/").await, (200, "page 1".into()));
@@ -1580,11 +1619,11 @@ async fn undo_steps_over_nothing_when_the_store_does_not_answer() {
     let reads = vec!["storage.get_streaming"];
     let ctx = site.ctx.clone();
     let silent = FailingServiceOpContext::failing_with(ctx, "wafer-run/storage", reads, outage);
-    let stopped = versions::undo(&silent, &site.shared, 3).await;
+    let stopped = versions::undo(&silent, &site.shared, 3, 2).await;
     assert_eq!(stopped.expect_err("no answer").code, ErrorCode::Unavailable);
 
     site.lose("page 2").await;
-    let stopped = versions::undo(&site.ctx, &site.shared, 3).await;
+    let stopped = versions::undo(&site.ctx, &site.shared, 3, 2).await;
     assert_eq!(stopped.expect_err("too early").code, ErrorCode::NotFound);
     assert_eq!(site.kept().await, [1, 2, 3]);
     assert_eq!(site.page("/").await, (200, "page 3".into()));
@@ -1592,7 +1631,7 @@ async fn undo_steps_over_nothing_when_the_store_does_not_answer() {
     // Once it had its time, the file is gone.
     let written = Utc::now() - Duration::minutes(11);
     site.set_time("page 2", "stored_at", written).await;
-    assert_eq!(site.undo(3).await.expect("version 1").number, 4);
+    assert_eq!(site.undo(3, 1).await.expect("version 1").number, 4);
     assert_eq!(site.page("/").await, (200, "page 1".into()));
 }
 

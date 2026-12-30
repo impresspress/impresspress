@@ -11,7 +11,9 @@ body {
   padding: 2rem 1.25rem 3rem;
   background: var(--surface-1);
   color: var(--text-primary);
-  font: 1.0625rem/1.55 system-ui, sans-serif;
+  font:
+    1.0625rem/1.55 system-ui,
+    sans-serif;
   overflow-wrap: anywhere;
 }
 h1 {
@@ -90,9 +92,11 @@ button.quiet {
   background: var(--surface-1);
   color: var(--navy-900);
 }
-button:disabled {
+button:disabled,
+button[aria-disabled='true'] {
   border-color: var(--text-secondary);
   background: var(--text-secondary);
+  color: var(--surface-1);
   cursor: not-allowed;
 }
 :focus-visible {
@@ -105,6 +109,11 @@ button:disabled {
   border-left: 4px solid var(--navy-900);
   background: var(--bg-hover);
 }
+.says.stays {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+}
 .says:empty {
   margin: 0;
   padding: 0;
@@ -113,11 +122,29 @@ button:disabled {
 .says:empty + p {
   margin-top: 1.25rem;
 }
+details {
+  margin: 0 0 1rem;
+  border: 1px solid var(--border-control);
+  border-radius: 0.5rem;
+}
+summary {
+  min-height: var(--target-min);
+  padding: 0.625rem 1rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+details ul {
+  margin: 0;
+  padding: 0 1rem 0.5rem 2.25rem;
+}
+ul li {
+  margin-bottom: 0.25rem;
+}
 ol {
   margin: 0 0 1rem;
   padding-left: 1.375rem;
 }
-li {
+ol > li {
   margin-bottom: 1.5rem;
 }
 a {

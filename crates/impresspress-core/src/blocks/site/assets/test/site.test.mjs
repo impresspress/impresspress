@@ -6,8 +6,9 @@
 // asks it for; that they are there is what the browser test shows.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { describe, start } from './load.mjs';
+import { describe, listOf, start } from './load.mjs';
 
+const SANDBOX = 'https://sandbox.impresspress.org';
 const CODE = `code_${'7'.repeat(32)}`;
 
 class StubElement {
@@ -18,9 +19,17 @@ class StubElement {
     this.dataset = {};
     this.value = '';
     this.textContent = '';
-    // As `page.rs` has it.
-    this.disabled = name === 'form button[type=submit]';
+    this.disabled = false;
     this.checked = false;
+    this.elements = new Map();
+  }
+  /** An element in this one, as `page.rs` has it in a list of files. */
+  querySelector(selector) {
+    if (!this.elements.has(selector)) this.elements.set(selector, new StubElement(selector));
+    return this.elements.get(selector);
+  }
+  replaceChildren(...children) {
+    this.children = children;
   }
   setAttribute(name, value) {
     this.attributes.set(name, value);
@@ -49,7 +58,10 @@ const BUTTONS = {
   enter: ['lost'],
   lost: ['enter'],
   lostLink: ['open'],
-  open: ['replace', 'leave'],
+  open: ['undo', 'replace', 'leave'],
+  changes: ['drop'],
+  cannot: ['drop'],
+  undo: ['open'],
   replace: ['open'],
   failed: ['open'],
 };
@@ -70,16 +82,31 @@ class StubState {
   }
   querySelector(selector) {
     if (selector === '#address' && !['make', 'enter', 'replace'].includes(this.name)) return null;
-    if (!this.elements.has(selector)) this.elements.set(selector, new StubElement(selector));
+    if (selector === '[data-pages]' && !['enter', 'open'].includes(this.name)) return null;
+    if (selector === '[data-do=undo]') return this.buttons.find((it) => it.name === 'undo');
+    if (!this.elements.has(selector)) {
+      const element = new StubElement(selector);
+      // As `page.rs` has them.
+      element.disabled =
+        selector === 'form button[type=submit]' && ['make', 'replace'].includes(this.name);
+      this.elements.set(selector, element);
+    }
     return this.elements.get(selector);
   }
 }
 
 /**
  * A window at `/b/site` with `hash`. `answers` are what the site says to
- * `METHOD name`, as `[status, body]`; an error is no answer.
+ * `METHOD name`, as `[status, body]`, or a function gives it; an error is no
+ * answer. `opener` is the tab that opened it, and `kept` what this one keeps.
  */
-function open({ hash = '', isSecureContext = true, answers = {} } = {}) {
+function open({
+  hash = '',
+  isSecureContext = true,
+  answers = {},
+  opener = null,
+  kept = new Map(),
+} = {}) {
   const log = [];
   const shown = [];
   const sent = [];
@@ -89,7 +116,7 @@ function open({ hash = '', isSecureContext = true, answers = {} } = {}) {
       shown.push(state);
       log.push(`show ${state.name}`);
     },
-    querySelector: (selector) => shown.at(-1).querySelector(selector),
+    querySelector: (selector) => shown.at(-1)?.querySelector(selector) ?? null,
     querySelectorAll: (selector) => shown.at(-1).querySelectorAll(selector),
   };
   const location = {
@@ -102,6 +129,19 @@ function open({ hash = '', isSecureContext = true, answers = {} } = {}) {
   const window = {
     isSecureContext,
     location,
+    opener,
+    sessionStorage: {
+      getItem: (name) => kept.get(name) ?? null,
+      setItem: (name, value) => kept.set(name, value),
+      removeItem: (name) => kept.delete(name),
+    },
+    // The tests do not wait for the page to stop asking.
+    setTimeout(...args) {
+      const timer = setTimeout(...args);
+      timer.unref?.();
+      return timer;
+    },
+    clearTimeout: (timer) => clearTimeout(timer),
     navigator: {},
     history: {
       replaceState(_state, _title, address) {
@@ -110,17 +150,22 @@ function open({ hash = '', isSecureContext = true, answers = {} } = {}) {
       },
     },
     document: {
-      getElementById: (id) =>
-        id === 'page'
-          ? page
-          : { content: { cloneNode: () => new StubState(id.replace('state-', '')) } },
+      visibilityState: 'visible',
+      addEventListener: (type, listener) => listeners.set(type, listener),
+      createElement: (name) => new StubElement(name),
+      getElementById: (id) => {
+        if (id === 'page') return page;
+        if (id === 'sandboxes') return { dataset: { addresses: SANDBOX } };
+        return { content: { cloneNode: () => new StubState(id.replace('state-', '')) } };
+      },
     },
     addEventListener: (type, listener) => listeners.set(type, listener),
     async fetch(address, { method, body }) {
       const name = `${method} ${address.replace('/b/site/api/', '')}`;
       log.push(name);
-      sent.push({ name, body: body && JSON.parse(body) });
-      const answer = await answers[name];
+      sent.push({ name, body: body instanceof ArrayBuffer ? body : body && JSON.parse(body) });
+      const given = answers[name] ?? (name.startsWith('PUT') ? answers.PUT : undefined);
+      const answer = await (typeof given === 'function' ? given(sent.at(-1).body, name) : given);
       if (!answer) throw new TypeError('no connection');
       const [status, says] = answer;
       return {
@@ -139,10 +184,14 @@ function open({ hash = '', isSecureContext = true, answers = {} } = {}) {
   /** Press the button that does `what`, as a browser does: not a disabled one. */
   const press = (what) => {
     const button = shown.at(-1).buttons.find((it) => it.dataset.do === what);
-    assert.ok(button, `${state()} has a button for ${what}`);
+    assert.ok(button && !button.isGone, `${state()} has a button for ${what}`);
     return button.disabled ? undefined : button.fire('click');
   };
-  return { window, log, sent, answers, state, find, bring, press };
+  /** What the sandbox hands over, and what the page does with it. */
+  const hand = (data, origin = SANDBOX) =>
+    listeners.get('message')({ source: window.opener, origin, data });
+  const fire = (type) => listeners.get(type)();
+  return { window, log, sent, answers, kept, state, find, bring, press, hand, fire };
 }
 
 /** An answer that comes when the test says so. */
@@ -440,7 +489,8 @@ test('what became of the key is kept until the site answers', async () => {
   }
 });
 
-const MAY_BE_REPLACED = 'The site did not answer, so the key may already be replaced. Keep both keys.';
+const MAY_BE_REPLACED =
+  'The site did not answer, so the key may already be replaced. Keep both keys.';
 
 test('without an answer the owner hears that the key may be replaced', async () => {
   for (const nothing of [undefined, [500, {}]]) {
@@ -521,7 +571,6 @@ test('a wrong key is said at the field, and the right one opens the site', async
   });
   await start(tab.window);
   const field = tab.find('#current');
-  tab.find('form button[type=submit]').disabled = false; // as `page.rs` has it here
   await tab.find('form').fire('submit');
   assert.equal(field.attributes.get('aria-invalid'), 'true');
   assert.equal(tab.find('#says').textContent, 'That is not the key of this site.');
@@ -557,4 +606,568 @@ test('what is online is one sentence', () => {
   assert.match(describe(live), /^Online since 3[01] December 2026.*: 1 file, 1 KB\.$/);
   live.files = [{ size: 3 * 1024 * 1024 }, { size: 512 * 1024 }];
   assert.match(describe(live), /: 2 files, 3\.5 MB\.$/);
+});
+
+// ---------------------------------------------------------------------------
+// New pages, and undo
+// ---------------------------------------------------------------------------
+
+const bytes = (text) => new TextEncoder().encode(text).buffer;
+const handOver = (base, ...contents) => ({
+  type: 'impresspress-site:files',
+  protocol: 1,
+  base,
+  files: contents.map((text, n) => ({ path: `${n}.html`, bytes: bytes(text) })),
+});
+const DATE = '2026-12-30T14:05:00Z';
+
+/** What the site is asked for a set of files, without their content. */
+const named = async (...contents) =>
+  (await listOf(handOver(0, ...contents).files)).map(({ path, sha256, size }) => ({
+    path,
+    sha256,
+    size,
+  }));
+
+/**
+ * A site that works, as `publish.rs` has it, and the sandbox that opened a tab
+ * at it. `live` is the content of the pages that are online.
+ */
+async function site({ live = null, number = 3, signedIn = true, undo_to = null, ...more } = {}) {
+  const stored = new Set();
+  const at = {
+    said: [],
+    signedIn,
+    undo_to,
+    live: live && { number, published_at: DATE, back_to: number - 1, files: await named(...live) },
+  };
+  for (const file of at.live?.files ?? []) stored.add(file.sha256);
+  const missing = (files) => files.map((it) => it.sha256).filter((it) => !stored.has(it));
+  const signedInOnly = (answer) => (body, name) =>
+    at.signedIn ? answer(body, name) : [401, { error: 'signed_out' }];
+  const same = (files) => JSON.stringify(files) === JSON.stringify(at.live?.files);
+  const outdated = () => [409, { error: 'outdated', live: at.live }];
+  const answers = {
+    'GET state': () => [200, { key_set: true, signed_in: at.signedIn }],
+    'POST session': () => {
+      at.signedIn = true;
+      return [204];
+    },
+    'GET versions': signedInOnly(() => [200, { live: at.live, undo_to: at.undo_to }]),
+    'POST check': signedInOnly(({ files }) => {
+      const old = new Map(at.live?.files.map((it) => [it.path, it.sha256]));
+      const paths = files.map((it) => it.path);
+      const isNew = (it) => !old.has(it.path);
+      return [
+        200,
+        {
+          live: at.live?.number ?? 0,
+          added: files.filter(isNew).map((it) => it.path),
+          changed: files
+            .filter((it) => !isNew(it) && old.get(it.path) !== it.sha256)
+            .map((it) => it.path),
+          removed: [...old.keys()].filter((path) => !paths.includes(path)),
+          missing: missing(files),
+          refused: [],
+        },
+      ];
+    }),
+    PUT: signedInOnly((_body, name) => {
+      stored.add(name.replace('PUT files/', ''));
+      return [204];
+    }),
+    'POST versions': signedInOnly(({ base, files }) => {
+      const lacks = missing(files);
+      if (same(files) && lacks.length === 0) return [200, at.live];
+      if (base !== (at.live?.number ?? 0)) return outdated();
+      if (lacks.length > 0) return [409, { error: 'missing', files: lacks }];
+      at.live = { number: base + 1, published_at: DATE, back_to: base, files };
+      return [201, at.live];
+    }),
+  };
+  const opener = { postMessage: (message, address) => at.said.push([address, message]) };
+  const tab = open({ opener, answers, ...more });
+  /** Somebody else publishes. */
+  at.publish = async (...contents) => {
+    const files = await named(...contents);
+    for (const file of files) stored.add(file.sha256);
+    at.live = { number: at.live.number + 1, published_at: DATE, back_to: at.live.number, files };
+  };
+  /** The site does what it is asked, and its answer does not arrive. */
+  at.loseAnswer = (name) => {
+    const does = tab.answers[name];
+    tab.answers[name] = (...asked) => {
+      does(...asked);
+      tab.answers[name] = does;
+      return undefined;
+    };
+  };
+  at.forget = (sha256) => stored.delete(sha256);
+  await start(tab.window);
+  return { tab, at };
+}
+
+const submit = (tab) => tab.find('form').fire('submit');
+const texts = (tab, selector) => tab.find(selector).children.map((it) => it.textContent);
+const published = (at) =>
+  at.said.filter(([, it]) => it.type.endsWith(':published')).map(([, it]) => it.version);
+const isWaiting = (tab) => tab.find('[data-pages]').textContent;
+
+test('nothing is sent before the key', async () => {
+  const { tab, at } = await site({ signedIn: false });
+  assert.equal(tab.state(), 'enter');
+  assert.equal(isWaiting(tab), 'Waiting for the pages from the sandbox.');
+  await tab.hand(handOver(null, 'one'));
+  assert.deepEqual(names(tab), ['GET state']);
+  assert.match(isWaiting(tab), /^New pages from https:\/\/sandbox\.impresspress\.org are here/);
+
+  await submit(tab);
+  assert.equal(tab.state(), 'changes');
+  assert.ok(!names(tab).some((name) => name.startsWith('PUT')), 'nor before Publish');
+  await submit(tab);
+  assert.equal(at.live.number, 1);
+});
+
+test('new pages are shown, published, and gone from the tab', async () => {
+  const { tab, at } = await site({ live: ['one', 'two', 'three'] });
+  assert.equal(tab.state(), 'open');
+  await tab.hand(handOver(3, 'one', 'new'));
+  assert.equal(tab.state(), 'changes');
+  assert.match(tab.find('[data-from]').textContent, /^New pages from https:\/\/sandbox/);
+  assert.deepEqual(
+    tab
+      .find('[data-list=changed]')
+      .querySelector('ul')
+      .children.map((it) => it.textContent),
+    ['1.html'],
+  );
+  assert.equal(tab.find('[data-list=removed]').querySelector('[data-count]').textContent, 1);
+  assert.equal(tab.find('[data-list=added]').isGone, true);
+  assert.equal(tab.find('[data-replaces]').isGone, true);
+  assert.equal(tab.kept.size, 1);
+
+  await submit(tab);
+  assert.equal(tab.state(), 'open');
+  assert.equal(says(tab), 'Published. This is version 4.');
+  assert.deepEqual(at.live.files, await named('one', 'new'));
+  assert.deepEqual(published(at), [4]);
+  assert.equal(tab.kept.size, 0);
+  const puts = tab.sent.filter((it) => it.name.startsWith('PUT'));
+  assert.equal(puts.length, 1, 'the site has the other');
+  assert.equal(new TextDecoder().decode(puts[0].body), 'new');
+});
+
+test('no starting version needs the tick', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  await tab.hand(handOver(null, 'two'));
+  const button = tab.find('form button[type=submit]');
+  assert.equal(button.disabled, true);
+  await submit(tab);
+  assert.equal(at.live.number, 3);
+  const tick = tab.find('#replaces');
+  tick.checked = true;
+  tick.fire('change');
+  await submit(tab);
+  assert.equal(at.live.number, 4);
+});
+
+test('the tick is for what was shown and not for what came after', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  await tab.hand(handOver(null, 'two'));
+  const tick = tab.find('#replaces');
+  tick.checked = true;
+  tick.fire('change');
+  await at.publish('somebody');
+  await submit(tab);
+  assert.equal(at.live.number, 4);
+  assert.equal(tab.state(), 'changes');
+  assert.equal(tab.find('form button[type=submit]').disabled, true);
+  assert.match(says(tab), /was changed in the meantime/);
+});
+
+test('an outdated start offers no way past', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  await tab.hand(handOver(2, 'two'));
+  assert.equal(tab.state(), 'cannot');
+  assert.match(
+    tab.find('[data-why]').textContent,
+    /^Somebody published version 3 on 3[01] December 2026.* They were not published, because that would undo it\.$/,
+  );
+  await tab.press('drop');
+  assert.equal(tab.state(), 'open');
+
+  // The same when it happens while they are shown.
+  await tab.hand(handOver(3, 'two'));
+  assert.equal(tab.state(), 'changes');
+  await at.publish('somebody');
+  await submit(tab);
+  assert.equal(tab.state(), 'cannot');
+  assert.equal(at.live.number, 4);
+});
+
+test('with nothing online any start will do', async () => {
+  const { tab, at } = await site();
+  await tab.hand(handOver(7, 'one'));
+  assert.equal(tab.state(), 'changes');
+  await submit(tab);
+  assert.equal(at.live.number, 1);
+});
+
+test('pages that are online already are not published again', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  await tab.hand(handOver(1, 'one'));
+  assert.equal(tab.state(), 'open');
+  assert.equal(says(tab), 'Nothing changed: these pages are already online.');
+  assert.deepEqual(published(at), [3], 'the sandbox learns where it stands');
+  assert.equal(
+    tab.sent.some((it) => it.name === 'POST versions'),
+    false,
+  );
+});
+
+test('pages that are online and that the site lost can be sent again', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  at.forget(at.live.files[0].sha256);
+  await tab.hand(handOver(1, 'one'));
+  assert.equal(tab.state(), 'changes');
+  assert.notEqual(tab.find('[data-lost]').isGone, true);
+  await submit(tab);
+  assert.equal(says(tab), 'Published. This is version 3.');
+});
+
+test('the rules are said as the site says them', async () => {
+  const { tab } = await site();
+  const refused = ['a.js is a script.', 'b.html is too large.'];
+  tab.answers['POST check'] = [
+    200,
+    { live: 0, added: ['a.js'], changed: [], removed: [], missing: [], refused },
+  ];
+  await tab.hand(handOver(null, 'one'));
+  assert.equal(tab.state(), 'cannot');
+  assert.deepEqual(texts(tab, '[data-refused]'), refused);
+});
+
+test('the same pages sent twice leave the page as it is', async () => {
+  const { tab } = await site({ live: ['one'] });
+  await tab.hand(handOver(null, 'two'));
+  const shown = tab.find('#replaces');
+  await tab.hand(handOver(null, 'two'));
+  assert.equal(tab.find('#replaces'), shown);
+  await tab.hand(handOver(3, 'three'));
+  assert.notEqual(tab.find('#replaces'), shown, 'others take their place');
+});
+
+test('pages that come while others are published are shown afterwards', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  await tab.hand(handOver(3, 'two'));
+  const does = tab.answers['POST versions'];
+  const { answer, come } = later();
+  tab.answers['POST versions'] = async (body) => {
+    await answer;
+    return does(body);
+  };
+  const publishing = submit(tab);
+  await settle();
+  await tab.hand(handOver(4, 'three'));
+  come();
+  await publishing;
+  assert.deepEqual(at.live.files, await named('two'));
+  assert.equal(tab.state(), 'changes');
+  assert.equal(says(tab), 'Published. This is version 4.');
+  await submit(tab);
+  assert.deepEqual(at.live.files, await named('three'));
+});
+
+test('pages do not take the page from somebody who is busy', async () => {
+  const { tab } = await site({ live: ['one'] });
+  await tab.press('replace');
+  await tab.hand(handOver(3, 'two'));
+  assert.equal(tab.state(), 'replace');
+  await tab.press('open');
+  assert.equal(tab.state(), 'changes');
+});
+
+test('of two sets that come at once the later one is shown', async () => {
+  const { tab, at } = await site();
+  await Promise.all([
+    tab.hand(handOver(null, 'x'.repeat(5_000_000))),
+    tab.hand(handOver(null, 'later')),
+  ]);
+  await submit(tab);
+  assert.deepEqual(at.live.files, await named('later'));
+});
+
+test('pages that come during a change that fails are shown after it', async () => {
+  const { tab } = await site({ live: ['one'] });
+  const { answer, come } = later();
+  tab.answers['DELETE session'] = answer;
+  const leaving = tab.press('leave');
+  await tab.hand(handOver(3, 'two'));
+  assert.equal(tab.state(), 'open');
+  come([500, {}]);
+  await leaving;
+  assert.equal(tab.state(), 'changes');
+});
+
+test('a version that comes while the changes are asked for is not published over', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  const does = tab.answers['POST check'];
+  tab.answers['POST check'] = async (...asked) => {
+    tab.answers['POST check'] = does;
+    await at.publish('somebody');
+    return does(...asked);
+  };
+  await tab.hand(handOver(3, 'two'));
+  assert.equal(tab.state(), 'cannot');
+  assert.match(tab.find('[data-why]').textContent, /^Somebody published version 4/);
+});
+
+test('a connection that breaks while sending costs nothing', async () => {
+  const { tab, at } = await site();
+  await tab.hand(handOver(null, 'one', 'two', 'three', 'four', 'five'));
+  const does = tab.answers.PUT;
+  let puts = 0;
+  tab.answers.PUT = (...asked) => ((puts += 1) > 3 ? undefined : does(...asked));
+  await submit(tab);
+  assert.equal(tab.state(), 'changes');
+  assert.match(says(tab), /still here.*goes on with the files that are missing/);
+  assert.equal(at.live, null);
+
+  const { answer, come } = later();
+  tab.answers.PUT = async (...asked) => {
+    await answer;
+    return does(...asked);
+  };
+  const sending = submit(tab);
+  await settle();
+  assert.equal(says(tab), 'Sending the new pages: 0 of 2 files.');
+  await tab.press('drop');
+  assert.equal(tab.state(), 'changes', 'nothing leads away meanwhile');
+  come();
+  await sending;
+  assert.equal(says(tab), 'Published. This is version 1.');
+});
+
+test('files that the site says are missing are sent, but not for ever', async () => {
+  const { tab, at } = await site();
+  await tab.hand(handOver(null, 'one'));
+  // What was there when it was asked is gone.
+  const [file] = await named('one');
+  const does = tab.answers['POST versions'];
+  let forgets = 1;
+  tab.answers['POST versions'] = (body) => {
+    if ((forgets -= 1) >= 0) at.forget(file.sha256);
+    return does(body);
+  };
+  await submit(tab);
+  assert.equal(at.live.number, 1);
+
+  await tab.hand(handOver(1, 'two'));
+  const [other] = await named('two');
+  tab.answers['POST versions'] = (body) => {
+    at.forget(other.sha256);
+    return does(body);
+  };
+  const before = tab.sent.length;
+  await submit(tab);
+  assert.equal(tab.sent.length - before, 6);
+  assert.match(says(tab), /did not keep all of the files/);
+  assert.equal(tab.state(), 'changes');
+});
+
+test('a file that is not taken says why', async () => {
+  for (const [answer, why] of [
+    [[413, { error: 'too_large' }], /^0\.html is larger than your site takes/],
+    [[507, { error: 'no_room' }], /no room/],
+    [[400, { error: 'other_content' }], /did not take this/],
+    [[503, { error: 'unavailable' }], /did not answer/],
+  ]) {
+    const { tab, at } = await site();
+    await tab.hand(handOver(null, 'one'));
+    tab.answers.PUT = answer;
+    await submit(tab);
+    assert.equal(tab.state(), 'changes');
+    assert.match(says(tab), why);
+    assert.equal(at.live, null);
+  }
+});
+
+test('a publication whose answer is lost is said to be open, and then done', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  await tab.hand(handOver(3, 'two'));
+  at.loseAnswer('POST versions');
+  await submit(tab);
+  assert.equal(tab.state(), 'changes');
+  assert.match(says(tab), /may already be online/);
+  await submit(tab);
+  assert.equal(says(tab), 'Published. This is version 4.');
+  assert.deepEqual([at.live.number, published(at)], [4, [4]]);
+});
+
+test('after a lost answer nothing is said to have failed', async () => {
+  // Somebody published after it.
+  const after = await site({ live: ['one'] });
+  await after.tab.hand(handOver(3, 'two'));
+  after.at.loseAnswer('POST versions');
+  await submit(after.tab);
+  await after.at.publish('somebody');
+  await submit(after.tab);
+  assert.equal(after.tab.state(), 'cannot');
+  assert.doesNotMatch(after.tab.find('[data-why]').textContent, /not published/);
+
+  // The owner does not ask again.
+  const left = await site({ live: ['one'] });
+  await left.tab.hand(handOver(3, 'two'));
+  left.at.loseAnswer('POST versions');
+  await submit(left.tab);
+  await left.tab.press('drop');
+  assert.equal(left.tab.state(), 'open');
+  assert.match(says(left.tab), /did not answer before\. This page shows what is online now/);
+
+  // The session ended meanwhile.
+  const out = await site({ live: ['one'] });
+  await out.tab.hand(handOver(3, 'two'));
+  out.at.loseAnswer('POST versions');
+  await submit(out.tab);
+  out.at.signedIn = false;
+  await submit(out.tab);
+  assert.equal(out.tab.state(), 'enter');
+  await submit(out.tab);
+  assert.equal(says(out.tab), 'Published. This is version 4.');
+});
+
+test('signed out in the middle, the pages wait for the key', async () => {
+  for (const when of ['PUT', 'POST versions']) {
+    const { tab, at } = await site();
+    await tab.hand(handOver(null, 'one', 'two'));
+    const does = tab.answers[when];
+    tab.answers[when] = (...asked) => {
+      at.signedIn = false;
+      return does(...asked);
+    };
+    await submit(tab);
+    tab.answers[when] = does;
+    assert.equal(tab.state(), 'enter');
+    assert.equal(says(tab), 'You were signed out in the meantime.');
+    assert.match(isWaiting(tab), /are here/);
+    await submit(tab);
+    assert.equal(tab.state(), 'changes');
+    await submit(tab);
+    assert.equal(at.live.number, 1);
+  }
+});
+
+test('a tab that is loaded again says when nobody hands the pages over', async () => {
+  const { tab } = await site();
+  await tab.hand(handOver(null, 'one'));
+  // The sandbox's tab is closed.
+  const again = await site({ kept: tab.kept, opener: null });
+  assert.equal(again.tab.state(), 'open');
+  assert.match(isWaiting(again.tab), /did not answer.*open the sandbox again/);
+  const plain = await site({ opener: null });
+  assert.equal(plain.tab.find('[data-pages]').hidden, true);
+});
+
+test('coming back from the sandbox asks it again', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { tab, at } = await site();
+  for (let n = 0; n < 60; n += 1) t.mock.timers.tick(1000);
+  assert.match(isWaiting(tab), /did not answer/);
+  const asked = at.said.length;
+  tab.window.document.visibilityState = 'hidden';
+  tab.fire('visibilitychange');
+  assert.equal(at.said.length, asked);
+  tab.window.document.visibilityState = 'visible';
+  tab.fire('visibilitychange');
+  assert.equal(at.said.length, asked + 1);
+  assert.equal(isWaiting(tab), 'Waiting for the pages from the sandbox.');
+  await tab.hand(handOver(null, 'one'));
+  assert.equal(tab.state(), 'changes');
+});
+
+const EARLIER = { number: 2, published_at: DATE, back_to: 1 };
+
+/** The question whether version 2 shall come back in the place of version 3. */
+async function undoing(answer) {
+  const { tab, at } = await site({ live: ['three'], undo_to: EARLIER });
+  tab.answers['POST undo'] = answer;
+  await tab.press('undo');
+  assert.match(tab.find('[data-question]').textContent, /^Put version 2 of 3[01] December 2026/);
+  return { tab, at };
+}
+
+test('undo asks first, and says what is back', async () => {
+  const { tab } = await undoing([201, {}]);
+  assert.ok(!names(tab).includes('POST undo'));
+  await submit(tab);
+  const undo = tab.sent.find((it) => it.name === 'POST undo');
+  assert.deepEqual(undo.body, { base: 3, to: 2 });
+  assert.equal(tab.state(), 'open');
+  assert.match(says(tab), /^Version 2 of .* is back online\.$/);
+});
+
+test('without an earlier version there is nothing to undo', async () => {
+  const { tab } = await site({ live: ['one'] });
+  assert.equal(tab.find('[data-do=undo]').isGone, true);
+});
+
+test('an undo whose answer is lost is said to be open, and then done', async () => {
+  const { tab } = await undoing(undefined);
+  await submit(tab);
+  assert.equal(tab.state(), 'undo');
+  assert.match(says(tab), /may already be back online/);
+  const live = { number: 4, published_at: DATE, back_to: 1, files: [] };
+  tab.answers['POST undo'] = [409, { error: 'outdated', live }];
+  await submit(tab);
+  assert.equal(tab.state(), 'open');
+  assert.match(says(tab), /^Version 2 of .* is back online\.$/);
+
+  const left = await undoing([500, {}]);
+  await submit(left.tab);
+  await left.tab.press('open');
+  assert.match(says(left.tab), /did not answer before/);
+});
+
+test('what somebody else did is not taken for the undo', async () => {
+  for (const live of [
+    { number: 4, back_to: 3 }, // published
+    { number: 4, back_to: 0 }, // undone to an older one
+    { number: 5, back_to: 1 },
+    null,
+  ]) {
+    const { tab } = await undoing([409, { error: 'outdated', live }]);
+    await submit(tab);
+    assert.equal(tab.state(), 'open');
+    assert.match(says(tab), /was changed in the meantime/);
+  }
+});
+
+test('when another version would come back the owner is asked again', async () => {
+  const undo_to = { number: 1, published_at: '2026-11-02T10:00:00Z', back_to: 0 };
+  const { tab } = await undoing([409, { error: 'another_version', undo_to }]);
+  await submit(tab);
+  assert.equal(tab.state(), 'undo');
+  assert.match(tab.find('[data-question]').textContent, /^Put version 1 of 2 November 2026/);
+  assert.match(says(tab), /^Version 2 of .* is damaged/);
+  tab.answers['POST undo'] = [201, {}];
+  await submit(tab);
+  assert.deepEqual(tab.sent.findLast((it) => it.name === 'POST undo').body, { base: 3, to: 1 });
+  assert.match(says(tab), /^Version 1 of 2 November 2026.* is back online/);
+});
+
+test('an undo that is refused says why', async () => {
+  for (const [error, why] of [
+    ['damaged', /are damaged/],
+    ['nothing_to_undo', /no earlier version/],
+  ]) {
+    const { tab } = await undoing([409, { error }]);
+    await submit(tab);
+    assert.equal(tab.state(), 'open');
+    assert.match(says(tab), why);
+  }
+  const { tab, at } = await undoing([401, { error: 'signed_out' }]);
+  at.signedIn = false;
+  await submit(tab);
+  assert.equal(tab.state(), 'enter');
+  assert.equal(says(tab), 'You were signed out in the meantime.');
 });

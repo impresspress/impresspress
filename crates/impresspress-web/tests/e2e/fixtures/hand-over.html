@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>A sandbox</title>
+  </head>
+  <body>
+    <button>Put it online</button>
+    <script type="module">
+      // A sandbox as the page of a site's owner knows one: it opens the site in
+      // a tab of its own, and answers that tab with its pages each time it asks.
+      const site = new URLSearchParams(location.search).get('site');
+      const heard = [];
+      let tab;
+      let pages;
+
+      const bytesOf = ({ text, size }) =>
+        text === undefined ? new Uint8Array(size).fill(120) : new TextEncoder().encode(text);
+
+      // For the test: what is handed over, and what the site said.
+      window.sandbox = {
+        heard,
+        hold(base, files) {
+          pages = {
+            type: 'impresspress-site:files',
+            protocol: 1,
+            base,
+            files: files.map(({ path, ...content }) => ({
+              path,
+              bytes: bytesOf(content).buffer,
+            })),
+          };
+        },
+        send: () => tab.postMessage(pages, new URL(site).origin),
+      };
+
+      document.querySelector('button').addEventListener('click', () => {
+        tab = window.open(site);
+      });
+      window.addEventListener('message', ({ source, origin, data }) => {
+        if (source !== tab || origin !== new URL(site).origin) return;
+        if (data.type === 'impresspress-site:ready') {
+          if (pages) window.sandbox.send();
+        } else {
+          heard.push(data);
+        }
+      });
+    </script>
+  </body>
+</html>

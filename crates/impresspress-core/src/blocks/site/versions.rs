@@ -63,6 +63,9 @@ pub enum NotPublished {
     AlreadyLive(Version),
     /// There is no version before the live one to go back to.
     NothingToUndo,
+    /// The version to bring back is damaged, and the nearest whole one before
+    /// it is this one.
+    AnotherVersion(Version),
     /// There are versions before the live one, and each is damaged.
     Damaged,
 }
@@ -194,6 +197,9 @@ async fn are_stored(
 /// goes one more step back, at most [`EARLIER_VERSIONS`] in all, and nothing
 /// takes an undo back. `base` is as in [`publish`].
 ///
+/// `to` is the version that is expected to come back. When another one would,
+/// nothing happens: the live version would be gone for one nobody asked for.
+///
 /// A damaged version is stepped over. Which ones are known to be, [`earlier`]
 /// says. Of the one to bring back, every file that is not online already is
 /// read before it goes live, one after another. That can take a while, so it
@@ -209,6 +215,7 @@ pub async fn undo(
     ctx: &dyn Context,
     shared: &SiteShared,
     base: i64,
+    to: i64,
 ) -> Result<Result<Version, NotPublished>, WaferError> {
     // Whether the versions looked at so far are whole, by number.
     let mut whole: BTreeMap<i64, bool> = BTreeMap::new();
@@ -228,6 +235,9 @@ pub async fn undo(
             return Ok(Err(NotPublished::Damaged));
         };
         if whole.contains_key(&version.number) {
+            if version.number != to {
+                return Ok(Err(NotPublished::AnotherVersion(version)));
+            }
             return go_live(ctx, &writing, base, version.back_to, version.files).await;
         }
         drop(writing);

@@ -608,7 +608,13 @@ async fn the_page_loads_nothing_from_elsewhere_and_is_not_kept() {
     assert!(!before.contains("<form"), "{before}");
     assert_eq!(page.matches("<script").count(), 1);
 
-    for name in ["site.js", "secrets.js", "site.css"] {
+    for name in [
+        "site.js",
+        "secrets.js",
+        "incoming.js",
+        "changes.js",
+        "site.css",
+    ] {
         let path = format!("/b/site/assets/{name}");
         let asset = browser.ask(&site, "GET", &path, &Value::Null).await;
         assert_eq!(asset.status, 200, "{name}");
@@ -626,6 +632,26 @@ async fn the_page_loads_nothing_from_elsewhere_and_is_not_kept() {
         .ask(&site, "GET", "/b/site/assets/page.rs", &Value::Null)
         .await;
     assert_eq!(nothing.status, 404);
+}
+
+#[tokio::test]
+async fn the_page_says_from_which_sandboxes_it_takes_pages() {
+    const SETTING: &str = "IMPRESSPRESS__SITE__SANDBOX_ADDRESSES";
+    let two = "https://a.example http://localhost:8788";
+    for (settings, addresses) in [
+        (vec![], "https://sandbox.impresspress.org"),
+        (vec![(SETTING, "")], "https://sandbox.impresspress.org"),
+        (vec![(SETTING, two)], two),
+    ] {
+        let site = Site::waiting_with(1, &settings).await;
+        let mut browser = Browser::at(BAKERY);
+        let page = browser.ask(&site, "GET", "/b/site", &Value::Null).await;
+        let says = format!("data-addresses=\"{addresses}\"");
+        assert!(text(&page).contains(&says), "{settings:?}");
+        // It stays connected to the tab that opened it.
+        let isolates = headers(&page, "Cross-Origin-Opener-Policy");
+        assert_eq!(isolates, Vec::<&str>::new());
+    }
 }
 
 #[tokio::test]
