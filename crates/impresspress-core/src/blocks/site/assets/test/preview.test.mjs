@@ -3,7 +3,16 @@
 // and that the frame loads nothing, is in the browser test.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { addressOf, choices, fileNames, pageForFrame, textOf, withPictures } from './load.mjs';
+import {
+  addressOf,
+  choices,
+  closed,
+  fileNames,
+  pageForFrame,
+  scripts,
+  textOf,
+  withPictures,
+} from './load.mjs';
 
 const ORIGIN = 'https://bakery.example';
 const bytes = (text) => new TextEncoder().encode(text).buffer;
@@ -59,7 +68,47 @@ test('a list of pictures keeps its sizes', () => {
   assert.equal(withPictures('a.png, b.png 640w', picture), 'data:a.png,x, data:b.png,x 640w');
   assert.equal(withPictures(' a.png ', picture), 'data:a.png,x ');
   assert.equal(withPictures('gone.png 1x, gone.png', picture), null);
+  assert.equal(withPictures('a.png,, b.png,', picture), 'data:a.png,x, data:b.png,x');
+  assert.equal(withPictures('a,b.png 2x', picture), 'data:a,b.png,x 2x');
   assert.equal(withPictures('data:b,x 1x, a.png 2x', picture), 'data:b,x 1x, data:a.png,x 2x');
+});
+
+test('a stylesheet is closed where it ends', () => {
+  for (const [css, whole] of [
+    ['a { color: red }', 'a { color: red }'],
+    ['a { color: red', 'a { color: red}'],
+    ['@media print { a[b="}"] { c: d(e', '@media print { a[b="}"] { c: d(e)}}'],
+    ['a { b: "c }', 'a { b: "c }"}'],
+    ["a { b: 'c\\", "a { b: 'c\\\n'}"],
+    ['a { b: "c\n} d { e: f', 'a { b: "c\n} d { e: f}'],
+    ['a {} /* b { "', 'a {} /* b { "*/'],
+    ['/*/', '/*/*/'],
+    ['a { b: url(c"d', 'a { b: url(c"d)}'],
+    ['a { b: url( "c', 'a { b: url( "c")}'],
+    ['a { b: ( } ) }', 'a { b: ( } ) }'],
+    // One more end than there are starts is no end of what is around it.
+    ['a {} } b {}', 'a {} ! b {}'],
+  ]) {
+    assert.equal(closed(css), whole, css);
+  }
+});
+
+test('the scripts have nothing that Safari 15.4 does not know', () => {
+  const newer = new RegExp(
+    [
+      String.raw`\(\?<[=!]`,
+      String.raw`\.(toSorted|toReversed|toSpliced|with|isWellFormed|toWellFormed|checkVisibility|setHTML\w*|union|difference|intersection|toBase64|toHex)\(`,
+      String.raw`\b(AbortSignal\.(timeout|any)|URL\.(canParse|parse)|Promise\.(withResolvers|try)|Array\.fromAsync|(Object|Map)\.groupBy|Set(Union)?\.from)\b`,
+      String.raw`\b(requestIdleCallback|scheduler\.|new CSSStyleSheet|showPopover|static \{)`,
+      String.raw`/[dgimsuy]*v[dgimsuy]*[;,)]`,
+    ].join('|'),
+  );
+  for (const known of ['/(?<=a)b/', 'a.toSorted()', 'AbortSignal.timeout(1)', '/a/v;']) {
+    assert.match(known, newer);
+  }
+  for (const [name, source] of Object.entries(scripts)) {
+    assert.equal(newer.exec(source)?.[0], undefined, name);
+  }
 });
 
 test('changed pages come first, and the start page ahead of its like', () => {
@@ -78,4 +127,15 @@ test('the policy is ahead of everything of the page', () => {
     html,
     /^<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">hello$/,
   );
+});
+
+test('a page that the frame would read otherwise is not shown', (t) => {
+  const files = [{ path: 'a.html', bytes: bytes('<a href="https://a.example">a</a>') }];
+  assert.ok(pageForFrame('a.html', files, ORIGIN).html);
+  const read = DOMParser.prototype.parseFromString;
+  t.mock.method(DOMParser.prototype, 'parseFromString', function (text, type) {
+    const more = text.includes('Content-Security-Policy') ? '<a href="https://a.example">' : '';
+    return read.call(this, text + more, type);
+  });
+  assert.equal(pageForFrame('a.html', files, ORIGIN).html, null);
 });

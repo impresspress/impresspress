@@ -209,11 +209,12 @@ export async function start(window) {
    * status as in [`ask`], and the bytes when that is 200.
    */
   async function read(sha256) {
+    const giveUp = new AbortController();
+    const timer = window.setTimeout(() => giveUp.abort(), MS_OF_PATIENCE);
     try {
-      const signal = AbortSignal.timeout(MS_OF_PATIENCE);
       const sent = await window.fetch(`${HERE}/api/files/${sha256}`, {
         method: 'GET',
-        signal,
+        signal: giveUp.signal,
       });
       return {
         status: sent.status,
@@ -221,6 +222,8 @@ export async function start(window) {
       };
     } catch {
       return { status: 0, bytes: null };
+    } finally {
+      window.clearTimeout(timer);
     }
   }
 

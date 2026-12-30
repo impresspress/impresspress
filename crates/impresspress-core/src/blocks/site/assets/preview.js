@@ -8,8 +8,11 @@
 
 import {
   SVG,
+  XLINK,
   addressOf,
+  animatesLink,
   baseOf,
+  decoded,
   elementsOf,
   fileNames,
   isHtml,
@@ -17,6 +20,7 @@ import {
   kindOf,
   linksOf,
   readPage,
+  readXml,
   resolve,
   textOf,
 } from './markup.js';
@@ -41,6 +45,13 @@ const PICTURES = {
 /** A link that looks like one, and does nothing when it is pressed. */
 const NOWHERE = 'javascript:void 0';
 
+const NOT_SHOWN =
+  'This page cannot be shown here. Look at it in the tab where you built your site.';
+const NOT_WHOLE = 'Not all of this page can be shown here: some pictures or styles are missing.';
+const OLD =
+  'This page does not begin with <!doctype html>, so sizes and distances can be a little ' +
+  'different online.';
+
 /**
  * The most characters of files that are written into one page. A page can name
  * a file any number of times, and each time costs its size. A site of 10 MB has
@@ -50,14 +61,64 @@ const MOST = 16 * 1024 * 1024;
 /** What each time costs besides, so that empty files have an end too. */
 const EACH = 1000;
 
+/** How often a page is read until it stays the same. */
+const READINGS = 5;
+
 // Each of these matches to its end or to the end of the text, whatever the
-// text is, so no style can keep the page busy.
-const STRING = String.raw`"(?:[^"\\]+|\\[^]?)*(?:"|$)|'(?:[^'\\]+|\\[^]?)*(?:'|$)`;
+// text is, so no style can keep the page busy. A string ends with its line too.
+const ESCAPE = String.raw`\\(?:\r\n|[^])?`;
+const STRING = ['"', "'"]
+  .map((quote) => String.raw`${quote}(?:[^${quote}\\\n\r\f]+|${ESCAPE})*${quote}?`)
+  .join('|');
 const URL_IN_CSS = String.raw`url\((?:${STRING}|[^)"'\\]+|\\[^]?)*(?:\)|$)`;
-const PARTS_OF_CSS = new RegExp(
-  String.raw`/\*[^]*?(?:\*/|$)|@import\s*(?<sheet>${STRING}|${URL_IN_CSS})(?<how>[^;]*)(?:;|$)|(?<url>${URL_IN_CSS})|${STRING}`,
+// The pictures in it can be named without `url()`.
+const SET_IN_CSS = String.raw`image-set\((?:${URL_IN_CSS}|${STRING}|\((?:${STRING}|[^()"'])*\)?|[^()"'])*\)?`;
+const PARTS_OF_SET = new RegExp(
+  String.raw`(?<url>${URL_IN_CSS})|\((?:${STRING}|[^()"'])*\)?|(?<text>${STRING})`,
   'gi',
 );
+const PARTS_OF_CSS = new RegExp(
+  String.raw`/\*[^]*?(?:\*/|$)|@import\s*(?<sheet>${STRING}|${URL_IN_CSS})(?<how>[^;]*)(?:;|$)|(?<set>${SET_IN_CSS})|(?<url>${URL_IN_CSS})|${STRING}|${ESCAPE}`,
+  'gi',
+);
+
+// What can be open where a stylesheet ends. A group is empty when it is.
+const OPEN_IN_CSS = new RegExp(
+  [
+    String.raw`/\*[^]*?(?<comment>\*/|$)`,
+    String.raw`"(?:[^"\\\n\r\f]+|${ESCAPE})*(?<double>"?)`,
+    String.raw`'(?:[^'\\\n\r\f]+|${ESCAPE})*(?<single>'?)`,
+    String.raw`url\(\s*(?!["'\s])(?:[^)\\]+|${ESCAPE})*(?<url>\)?)`,
+    `${ESCAPE}|[{}()[\\]]`,
+  ].join('|'),
+  'gi',
+);
+const CLOSES = { '{': '}', '(': ')', '[': ']' };
+
+/**
+ * The stylesheet `css` with an end to all that is open where it ends, as a
+ * browser reads a file. Other rules can come after it and around it then.
+ */
+export function closed(css) {
+  const open = [];
+  let end = '';
+  const text = css.replace(OPEN_IN_CSS, (part, ...more) => {
+    const { comment, double, single, url } = more.at(-1);
+    if (CLOSES[part]) open.push(CLOSES[part]);
+    else if (part === open.at(-1)) open.pop();
+    // It would end what is around the stylesheet. This is as wrong, and does not.
+    else if (part === '}' && open.length === 0) return '!';
+    if (more.at(-3) + part.length < css.length) return part;
+    const isEscaping = /\\*$/.exec(part)[0].length % 2 === 1;
+    if (comment === '') end = '*/';
+    else if (double === '') end = isEscaping ? '\n"' : '"';
+    else if (single === '') end = isEscaping ? "\n'" : "'";
+    else if (url === '') end = isEscaping ? '\ufffd)' : ')';
+    else if (isEscaping) end = '\ufffd';
+    return part;
+  });
+  return text + end + open.reverse().join('');
+}
 
 /** The address in a string or a `url(...)` of a stylesheet. */
 function writtenIn(css) {
@@ -72,11 +133,13 @@ function writtenIn(css) {
 
 /** The rules of an imported stylesheet, under the conditions `how` of the import. */
 function underConditions(css, how) {
+  // A block in it ends the import, and no browser takes it.
+  if (/[{}]/.test(how)) return '';
   const [, layer, name, supports, media] =
     /^\s*(layer(?:\(([^)]*)\)|(?![\w-])))?\s*(?:supports\(((?:[^()]|\([^()]*\))*)\))?\s*([^]*)$/i.exec(
       how,
     );
-  if (media.trim()) css = `@media ${media}{${css}\n}`;
+  if (media.trim()) css = `@media ${closed(media)}{${css}\n}`;
   if (supports) css = `@supports (${supports}){${css}\n}`;
   if (layer) css = `@layer ${name ?? ''}{${css}\n}`;
   return css;
@@ -95,18 +158,30 @@ function base64(bytes) {
 function filesOf(files, origin) {
   const byPath = new Map(files.map(({ path, bytes }) => [path, bytes]));
   const encoded = new Map();
+  const drawings = new Map();
   let left = MOST;
   let isWhole = true;
 
-  /** The file that `written` means, when it is one of `kinds` and there is room. */
-  function find(written, base, kinds) {
+  /** Whether there is room for `size` characters more. */
+  function hasRoom(size) {
+    left -= EACH + size;
+    if (left < 0) isWhole = false;
+    return left >= 0;
+  }
+
+  /** The file that `written` means. */
+  function named(written, base) {
     const address = resolve(written, base);
     if (address?.origin !== origin) return null;
-    const path = fileNames(address).find((name) => byPath.has(name));
+    return fileNames(address).find((name) => byPath.has(name)) ?? null;
+  }
+
+  /** The same, when it is one of `kinds` and there is room. */
+  function find(written, base, kinds) {
+    const path = named(written, base);
     if (!path || !kinds.includes(kindOf(path))) return null;
-    left -= EACH + byPath.get(path).byteLength * (kindOf(path) === 'css' ? 1 : 4 / 3);
-    if (left < 0) isWhole = false;
-    return left < 0 ? null : path;
+    const size = byPath.get(path).byteLength * (kindOf(path) === 'css' ? 1 : 4 / 3);
+    return hasRoom(size) ? path : null;
   }
 
   /** The picture that `written` means, as an address that has it in it. */
@@ -124,16 +199,32 @@ function filesOf(files, origin) {
     let end = 0;
     // An import counts only ahead of every rule.
     let isStart = true;
+    const put = (url) => {
+      const written = url && writtenIn(url);
+      // A part of a drawing is no picture: it cuts or colours something.
+      if (written && /\.svg#/i.test(written) && named(written, base)) isWhole = false;
+      const found = written && picture(written, base);
+      return found ? `url("${found}")` : null;
+    };
     return text
       .replace(PARTS_OF_CSS, (all, ...more) => {
-        const { sheet, how, url } = more.at(-1);
+        const { sheet, how, set, url } = more.at(-1);
         const at = more.at(-3);
         const between = text.slice(end, at).replace(/@charset|@layer[^;{}]*|[\s;]/gi, '');
         end = at + all.length;
-        if (between || url) isStart = false;
+        if (between || set || url) isStart = false;
         if (sheet) return isStart ? imported(writtenIn(sheet), how, base, within) : '';
-        const found = url && picture(writtenIn(url), base);
-        return found ? `url("${found}")` : all;
+        if (set) {
+          const name = 'image-set(';
+          return (
+            name +
+            set.slice(name.length).replace(PARTS_OF_SET, (part, ...of) => {
+              const { url, text } = of.at(-1);
+              return put(url ?? text) ?? part;
+            })
+          );
+        }
+        return put(url) ?? all;
       })
       .replace(/<\//g, '<\\/');
   }
@@ -141,11 +232,28 @@ function filesOf(files, origin) {
   function imported(written, how, base, within) {
     const path = find(written, base, ['css']);
     if (!path || within.includes(path)) return '';
-    const text = textOf(byPath.get(path));
+    const text = closed(textOf(byPath.get(path)));
     return underConditions(css(text, addressOf(path, origin), [...within, path]), how);
   }
 
-  return { css, picture, imported, isWhole: () => isWhole };
+  /** The file of a drawing that `written` means a part of: its path, and what is in it. */
+  function drawing(written, base) {
+    const path = named(written, base);
+    if (!path || kindOf(path) !== 'svg') return null;
+    if (!drawings.has(path)) drawings.set(path, readXml(textOf(byPath.get(path))));
+    return { path, read: drawings.get(path) };
+  }
+
+  return {
+    css,
+    picture,
+    imported,
+    drawing,
+    hasRoom,
+    has: (written, base) => named(written, base) !== null,
+    leaveOut: () => (isWhole = false),
+    isWhole: () => isWhole,
+  };
 }
 
 /**
@@ -156,7 +264,8 @@ function filesOf(files, origin) {
 export function withPictures(srcset, picture) {
   const found = [];
   // A comma at the end of an address ends the picture, and no size follows.
-  for (const [, written, size = ''] of srcset.matchAll(/([^\s,]\S*)(?:(?<=,)|((?:\s[^,]*)?))/g)) {
+  const one = /([^\s,]\S*,)(?!\S)|([^\s,]\S*)(\s[^,]*)?/g;
+  for (const [, last, written = last, size = ''] of srcset.matchAll(one)) {
     let end = written.length;
     while (written[end - 1] === ',') end -= 1;
     const address = written.slice(0, end);
@@ -166,9 +275,117 @@ export function withPictures(srcset, picture) {
   return found.length > 0 ? found.join(', ') : null;
 }
 
-/** The page `text`, whose address is `address`, as the frame shows it. */
+const isUse = (element) => element.namespaceURI === SVG && element.localName === 'use';
+const drawnFrom = (element) =>
+  element.getAttribute('href') ?? element.getAttributeNS(XLINK, 'href') ?? '';
+
+/**
+ * Bring into `page` what it uses of drawings in other files, such as the icons
+ * of a site. Each part is there once, under a name that the page does not have,
+ * and with it what it uses itself.
+ */
+function bringDrawings(page, base, site) {
+  const uses = [...elementsOf(page)].filter((it) => isUse(it) && !/^(#|$)/.test(drawnFrom(it)));
+  if (uses.length === 0 || !page.body) return;
+  const text = page.documentElement.outerHTML;
+  let mark = 'drawing';
+  while (text.includes(mark)) mark += '-';
+  const names = new Map();
+  const around = page.createElementNS(SVG, 'svg');
+  around.setAttribute('style', 'position: absolute; width: 0; height: 0');
+  around.setAttribute('aria-hidden', 'true');
+  const parts = page.createElementNS(SVG, 'defs');
+  around.append(parts);
+
+  /** The name in `page` of the part that `written` means, or `null`. */
+  const bring = (written, from) => {
+    const { path, read } = site.drawing(written, from) ?? {};
+    if (!read) return null;
+    const hash = resolve(written, from).hash.slice(1);
+    const id = decoded(hash) ?? hash;
+    if (!id) site.leaveOut();
+    const key = `${path}#${id}`;
+    if (names.has(key)) return names.get(key);
+    const part = id ? read.getElementById(id) : null;
+    // Its styles are for the whole file, and those of `page` are not for it.
+    if (part && read.querySelector('style')) site.leaveOut();
+    if (!part || !site.hasRoom(part.outerHTML.length)) return null;
+    const name = `${mark}${names.size}`;
+    names.set(key, name);
+    const copy = page.importNode(part, true);
+    const address = addressOf(path, base.origin);
+    for (const element of [copy, ...copy.querySelectorAll('*')]) {
+      element.removeAttribute('id');
+      for (const { name: attribute, value } of [...element.attributes]) {
+        const here = value.replace(/url\(\s*["']?(#[^"')]+)["']?\s*\)/gi, (all, hash) => {
+          const other = bring(hash, address);
+          return other ? `url(#${other})` : all;
+        });
+        if (here !== value) element.setAttribute(attribute, here);
+      }
+      const drawn = drawnFrom(element);
+      element.removeAttributeNS(XLINK, 'href');
+      if (!drawn) continue;
+      const isPart = isUse(element) || drawn.startsWith('#');
+      const other = isPart ? bring(drawn, address) : null;
+      element.setAttribute('href', other ? `#${other}` : (resolve(drawn, address)?.href ?? ''));
+    }
+    copy.setAttribute('id', name);
+    parts.append(copy);
+    return name;
+  };
+
+  for (const use of uses) {
+    const name = bring(drawnFrom(use), base);
+    if (!name) continue;
+    use.removeAttribute('xlink:href');
+    use.setAttribute('href', `#${name}`);
+  }
+  page.body.append(around);
+}
+
+/** The page that a browser makes of `html` in the frame, where no script runs. */
+const inFrame = (html) => new DOMParser().parseFromString(html, 'text/html');
+
+/**
+ * `page` as it is read again when it is written, or `null`. Some markup is read
+ * as other elements the second time, and the frame reads what is written here.
+ */
+function steady(page) {
+  let written = page.documentElement.outerHTML;
+  for (let n = 0; n < READINGS; n += 1) {
+    const read = inFrame(`<!doctype html>${written}`);
+    const again = read.documentElement.outerHTML;
+    if (again === written) return read;
+    written = again;
+  }
+  return null;
+}
+
+/**
+ * Whether the frame reads nothing in `html` that connects to somebody or leads
+ * away: no policy forbids a browser to connect ahead.
+ */
+export function isHarmless(html) {
+  let policies = 0;
+  for (const element of elementsOf(inFrame(html))) {
+    if (element.matches('meta[http-equiv]')) policies += 1;
+    if (isHtml(element, 'link', 'base') || animatesLink(element)) return false;
+    if (linksOf(element).some((written) => written !== NOWHERE)) return false;
+    if (isHtml(element, 'iframe', 'frame')) {
+      if (element.hasAttribute('src')) return false;
+      if (!(element.getAttribute('srcdoc') ?? POLICY).startsWith(POLICY)) return false;
+    }
+  }
+  return policies <= 1;
+}
+
+/** The page `text`, whose address is `address`, as the frame shows it, or `null`. */
 function rewritten(text, address, site) {
-  const page = readPage(text);
+  const first = readPage(text);
+  if (!first) return null;
+  bringDrawings(first, baseOf(first, address), site);
+  const page = steady(first);
   if (!page) return null;
   const base = baseOf(page, address);
   const picture = (written) => site.picture(written, base);
@@ -187,7 +404,8 @@ function rewritten(text, address, site) {
       continue;
     }
     // Its own policy, or a way to another page.
-    if (isHtml(element, 'base') || element.matches('meta[http-equiv]')) {
+    const leads = isHtml(element, 'base') || animatesLink(element);
+    if (leads || element.matches('meta[http-equiv]')) {
       element.remove();
       continue;
     }
@@ -196,9 +414,26 @@ function rewritten(text, address, site) {
     for (const name of ['src', 'poster', 'background'])
       if (the(name)) put(name, picture(the(name)));
     if (the('srcset')) put('srcset', withPictures(the('srcset'), picture));
-    if (the('srcdoc') !== null) put('srcdoc', rewritten(the('srcdoc'), base, site));
+    // A page of its own is in no frame of the site's pages (`pages_site.rs`).
+    if (isHtml(element, 'iframe', 'frame')) element.removeAttribute('src');
+    if (the('srcdoc') !== null) {
+      const inner = rewritten(the('srcdoc'), base, site);
+      if (inner === null) {
+        element.removeAttribute('srcdoc');
+        site.leaveOut();
+      }
+      put('srcdoc', inner);
+    }
     if (element.namespaceURI === SVG && ['image', 'feImage'].includes(element.localName)) {
       for (const name of ['href', 'xlink:href']) if (the(name)) put(name, picture(the(name)));
+    } else if (element.namespaceURI === SVG && !['a', 'use'].includes(element.localName)) {
+      // What a drawing takes of another file in any other way is not brought in.
+      const taken = [...element.attributes].map(
+        ({ value }) => /^\s*url\(([^)]*)/i.exec(value)?.[0],
+      );
+      for (const it of [drawnFrom(element), ...taken.filter(Boolean).map(writtenIn)]) {
+        if (it && !it.startsWith('#') && site.has(it, base)) site.leaveOut();
+      }
     }
     if (linksOf(element).length > 0) {
       element.removeAttribute('xlink:href');
@@ -208,19 +443,22 @@ function rewritten(text, address, site) {
   }
   // Nothing of the page is ahead of the policy. A browser gives what is on
   // this second `<html>` to the one it has made by then.
-  return POLICY + page.documentElement.outerHTML;
+  const html = POLICY + page.documentElement.outerHTML;
+  return isHarmless(html) ? html : null;
 }
 
 /**
  * The page at `path` for the `srcdoc` of the frame, with everything of
- * `files` that it takes. `html` is `null` when it cannot be shown, and
- * `isWhole` false when it takes more than is shown.
+ * `files` that it takes. `html` is `null` when it cannot be shown, `isWhole`
+ * false when it takes more than is shown, and `isOld` true when it has no
+ * doctype: browsers draw it by other rules then, and never what is in a `srcdoc`.
  */
 export function pageForFrame(path, files, origin) {
   const site = filesOf(files, origin);
   const { bytes } = files.find((file) => file.path === path);
-  const html = rewritten(textOf(bytes), addressOf(path, origin), site);
-  return { html, isWhole: site.isWhole() };
+  const text = textOf(bytes);
+  const html = rewritten(text, addressOf(path, origin), site);
+  return { html, isWhole: site.isWhole(), isOld: readPage(text)?.compatMode === 'BackCompat' };
 }
 
 /** The pages of `files` by what `check` says of them, the start page first. */
@@ -283,11 +521,12 @@ export function showPages({ document, find, files, check, origin }) {
     next.srcdoc = shown.html ?? '';
     frame.replaceWith(next);
     frame = next;
-    note.hidden = shown.html !== null && shown.isWhole;
-    note.textContent =
-      shown.html === null
-        ? 'This page cannot be shown here. Look at it in the tab where you built your site.'
-        : 'This page has more pictures and styles than can be shown here, so some are missing.';
+    const notes = [];
+    if (shown.html === null) notes.push(NOT_SHOWN);
+    else if (!shown.isWhole) notes.push(NOT_WHOLE);
+    if (shown.html !== null && shown.isOld) notes.push(OLD);
+    note.hidden = notes.length === 0;
+    note.textContent = notes.join(' ');
   };
   choice.value = groups[0].paths[0];
   choice.addEventListener('change', () => show(choice.value));

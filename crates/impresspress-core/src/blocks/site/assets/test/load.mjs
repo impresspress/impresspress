@@ -55,8 +55,18 @@ class Link {
 globalThis.DOMParser = class {
   parseFromString(text) {
     const links = [...text.matchAll(/<a href="([^"]*)">/g)].map(([, href]) => new Link(href));
+    const written = () => {
+      const now = links.map(({ href }) => href);
+      return text
+        .replace(/^<!doctype html>/, '')
+        .replace(/<a href="[^"]*">/g, () => `<a href="${now.shift()}">`);
+    };
     return {
-      documentElement: { outerHTML: text },
+      documentElement: {
+        get outerHTML() {
+          return written();
+        },
+      },
       querySelector: () => null,
       querySelectorAll: () => links,
       getElementsByTagName: () => [],
@@ -86,5 +96,5 @@ export const { letterTo, messagesFrom, showMessages } = await import(load('messa
 export const { dateOf, isolated } = await import(load('words.js'));
 export const { listOf, sendMissing } = await import(load('changes.js'));
 export const { addressOf, fileNames, kindOf, textOf } = await import(load('markup.js'));
-export const { choices, pageForFrame, withPictures } = await import(load('preview.js'));
+export const { choices, closed, pageForFrame, withPictures } = await import(load('preview.js'));
 export const { describeLead, leadsOf, newLeads, refreshesTo } = await import(load('leads.js'));

@@ -230,7 +230,10 @@ test('nothing in the frame loads, runs or leads away', async ({ page, site, sand
 
   // The same page where nothing holds it does all of that, so this can fail. It
   // only stays where it is.
-  const staying = hostile.replaceAll('top.location =', 'void').replaceAll('Refresh', 'x');
+  const staying = hostile
+    .replaceAll('top.location =', 'void')
+    .replaceAll('alert(1)', '')
+    .replaceAll('Refresh', 'x');
   const open = await tab.context().newPage();
   other.has(staying);
   await open.goto(other.address, { waitUntil: 'commit' });
@@ -293,7 +296,11 @@ test('a page brings its styles and pictures with it', async ({ page, site, sandb
          <img id="own" src="${site.address}/a.png" alt=""><i id="imported">i</i><b id="attribute"
          style="background-image: url('../a.png')">b</b><u id="media">u</u><s id="late">s</s>
          <noscript><em>Only without scripts</em></noscript>
-         <iframe srcdoc="<img src='/a.png' alt=''>"></iframe>`,
+         <iframe srcdoc="<img src='/a.png' alt=''>"></iframe>
+         <svg><image id="drawn" href="/a.png"/><image id="drawn-xlink" xlink:href="../a.png"/>
+         <a id="link" xlink:href="https://x.example/">a</a></svg>
+         <video id="film" poster="/a.png"></video>
+         <table id="table" background="/a.png"><tr><td>x</td></tr></table>`,
         `<meta http-equiv="Content-Security-Policy" content="default-src 'none'">
          <link rel="Stylesheet" href="/styles/main.css"><link rel="icon" href="/a.png">
          <link rel="stylesheet" media="print" href="/styles/print.css">`,
@@ -341,10 +348,222 @@ test('a page brings its styles and pictures with it', async ({ page, site, sandb
   await expect(inFrame.locator('#imported')).toHaveCSS('color', 'rgb(1, 2, 3)');
   await expect(inFrame.locator('#attribute')).toHaveCSS('background-image', background);
   await expect(inFrame.locator('#media')).toHaveCSS('color', 'rgb(4, 5, 6)');
+  const data = /^data:image\/png;base64,/;
+  await expect(inFrame.locator('#drawn')).toHaveAttribute('href', data);
+  await expect(inFrame.locator('#drawn-xlink')).toHaveAttribute('xlink:href', data);
+  await expect(inFrame.locator('#film')).toHaveAttribute('poster', data);
+  await expect(inFrame.locator('#table')).toHaveCSS('background-image', background);
+  await expect(inFrame.locator('#link')).toHaveAttribute('href', 'javascript:void 0');
+  expect(await inFrame.locator('#link').getAttribute('xlink:href')).toBeNull();
   await expect(inFrame.locator('h1')).toHaveCount(0);
   await expect(inFrame.locator('link')).toHaveCount(0);
   await expect(inFrame.getByText('Only without scripts')).toBeHidden();
   await expect(inFrame.frameLocator('iframe').locator('img')).toHaveJSProperty('naturalWidth', 1);
+});
+
+test('a page is seen as the site will draw it', async ({ page, site, sandbox }) => {
+  await siteFor(page, site, sandbox);
+  const picture = { base64: PIXEL.toString('base64') };
+  // Each ends in something that is open, which a browser closes there.
+  const ends = ['', ' /* b', ' content: "b', ' background: url(b', ' --b: (', '} b { c: d', '} }'];
+  const styles = ends.map((end, n) => ({
+    path: `${n}.css`,
+    text: `#open${n} { color: rgb(1, 2, ${n});${end}`,
+  }));
+  const drawing = (body: string) =>
+    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:l="http://www.w3.org/1999/xlink">${body}</svg>`;
+  const use = (id: string) => `<svg id="${id}"><use href="/icons.svg#${id}"/></svg>`;
+  await openSandbox(page, site, sandbox, null, [
+    {
+      path: 'index.html',
+      text: html(
+        `${ends.map((_, n) => `<i id="open${n}">i</i>`).join('')}<b id="after">b</b>
+         <u id="set">u</u><s id="webkit-set">s</s><b id="fill">b</b><svg id="twice">
+         <use href="/icons.svg#mail"/><use xlink:href="icons.svg#mail"/></svg>${use('nested')}`,
+        `<link rel="stylesheet" href="main.css">`,
+      ),
+    },
+    {
+      path: 'main.css',
+      text: `${ends.map((_, n) => `@import "${n}.css" screen;`).join('')}
+        #after { color: rgb(7, 8, 9) }
+        .it\\'s { top: 0 } #set { background: image-set("a.png" type("image/png") 1x, url(a.png) 2x) }
+        #webkit-set { background: -webkit-image-set('a.png' 1x) }`,
+    },
+    ...styles,
+    { path: 'a.png', ...picture },
+    {
+      path: 'icons.svg',
+      text: drawing(
+        `<symbol id="mail" viewBox="0 0 9 9"><rect id="fill" width="9" height="9" fill="url(#paint)"/></symbol>
+         <linearGradient id="paint"><stop stop-color="#123456"/></linearGradient>
+         <g id="nested"><use l:href="#mail" width="9" height="9"/><image l:href="a.png" width="9" height="9"/></g>
+         <g id="further"><rect width="9" height="9"/><use href="other.svg#gone"/><use href="styled.svg#x"/></g>`,
+      ),
+    },
+    { path: 'styled.svg', text: drawing('<style>rect { fill: red }</style><rect id="x"/>') },
+    { path: 'further.html', text: html(`<h1>Further</h1>${use('further')}`) },
+    { path: 'gone.html', text: html(`<h1>Gone</h1>${use('not-there')}<img src="gone.png">`) },
+    {
+      path: 'inner.html',
+      text: html(
+        `<h1>Inner</h1><iframe srcdoc="&lt;noscript>&lt;/noscript>&lt;!-- noframes noembed -->"></iframe>`,
+      ),
+    },
+    { path: 'old.html', text: '<h1>Old</h1>' },
+  ]);
+  const tab = await putOnline(page);
+  await isShown(tab);
+  const inFrame = frame(tab);
+  const note = tab.locator('[data-seen-note]');
+  for (const n of ends.keys()) {
+    await expect(inFrame.locator(`#open${n}`)).toHaveCSS('color', `rgb(1, 2, ${n})`);
+  }
+  await expect(inFrame.locator('#after')).toHaveCSS('color', 'rgb(7, 8, 9)');
+  for (const id of ['#set', '#webkit-set']) {
+    const is = await inFrame.locator(id).evaluate((it) => getComputedStyle(it).backgroundImage);
+    expect(is).toMatch(/^(-webkit-)?image-set\(url\("data:image\/png;base64,/);
+    expect(is).not.toContain('a.png');
+  }
+  // The drawing is there, and its names are not those of the page.
+  const drawn = (id: string) =>
+    inFrame.locator(id).evaluate((it) => (it as SVGGraphicsElement).getBoundingClientRect().width);
+  for (const id of ['#twice use >> nth=0', '#twice use >> nth=1', '#nested use']) {
+    expect(await drawn(id), id).toBeGreaterThan(0);
+  }
+  await expect(inFrame.locator('#fill')).toHaveCount(1);
+  const painted = await inFrame.locator('symbol rect').first().getAttribute('fill');
+  const paint = /^url\("?#(.+?)"?\)$/.exec(painted ?? '')?.[1];
+  await expect(inFrame.locator(`[id="${paint}"] stop`)).toHaveCount(1);
+  await expect(note).toBeHidden();
+
+  const choice = tab.getByLabel('Page', { exact: true });
+  const shows = async (path: string, title: string) => {
+    await choice.selectOption(path);
+    await expect(inFrame.getByRole('heading', { level: 1 })).toHaveText(title);
+  };
+  await shows('further.html', 'Further');
+  expect(await drawn('#further use')).toBeGreaterThan(0);
+  await expect(note).toContainText('some pictures or styles are missing');
+  // What is not on the site is not missing here.
+  await shows('gone.html', 'Gone');
+  await expect(note).toBeHidden();
+  await shows('inner.html', 'Inner');
+  expect(await inFrame.locator('iframe').getAttribute('srcdoc')).toBeNull();
+  await expect(note).toContainText('some pictures or styles are missing');
+  await shows('old.html', 'Old');
+  await expect(note).toContainText('does not begin with <!doctype html>');
+  await isFitForAPhone(tab);
+});
+
+test('no page in the frame connects to another site', async ({
+  playwright,
+  browserName,
+  launchOptions,
+  site,
+}) => {
+  test.slow();
+  await site.start('0'.repeat(64));
+  // Playwright starts Chromium with what keeps it from connecting ahead, and by
+  // default without its window, where it does not do that either.
+  const browser = await playwright[browserName].launch({
+    ...launchOptions,
+    ...(browserName === 'chromium' && {
+      channel: 'chromium',
+      ignoreDefaultArgs: ['--disable-background-networking'],
+    }),
+  });
+  const tab = await browser.newPage();
+  /** How many connections there are when the page is in the frame, and pressed. */
+  const connects = async (pageOf: (at: string) => string, isCleaned: boolean) => {
+    // Another one each time: a connection that is open is used again.
+    const other = await elsewhere();
+    const text = pageOf(other.address);
+    const made = await inPage(
+      tab,
+      site.address,
+      'preview.js',
+      { text, isCleaned },
+      ({ pageForFrame }, { text, isCleaned }) => {
+        const bytes = new TextEncoder().encode(text).buffer;
+        const files = [{ path: 'index.html', bytes }];
+        const { html } = pageForFrame('index.html', files, location.origin);
+        const frame = document.createElement('iframe');
+        frame.setAttribute('sandbox', '');
+        frame.style.cssText = 'position: fixed; inset: 0; width: 300px; height: 300px; z-index: 9';
+        frame.srcdoc = isCleaned ? (html ?? '') : text;
+        document.body.append(frame);
+        return html as string | null;
+      },
+    );
+    await tab.waitForTimeout(700);
+    await tab.mouse.move(100, 100);
+    await tab.waitForTimeout(300);
+    await tab.mouse.down();
+    await tab.waitForTimeout(100);
+    await tab.mouse.up();
+    await tab.waitForTimeout(500);
+    const count = other.connections();
+    await other.close();
+    return { count, made };
+  };
+
+  const hint = (at: string) => `<link rel="preconnect" href="${at}">`;
+  const inFrame = (at: string) => `<iframe src="${at}/frame"></iframe>`;
+  const drawn = (inner: string) =>
+    `<svg width="300" height="300"><a href="#">${inner}<rect width="300" height="300"/></a></svg>`;
+  const set = (at: string) => drawn(`<set attributeName="href" to="${at}/set"/>`);
+  // Read once, what is in the `<style>` is text. Read again, it is not.
+  const twice = (inner: string) =>
+    `<form><math><mtext></form><form><mglyph><style><img>${inner}</style></mglyph></form></mtext></math></form>`;
+
+  // As they are, these connect, so the test can see it. Firefox never does.
+  const seen = { chromium: [inFrame, set], webkit: [hint], firefox: [] }[browserName];
+  for (const pageOf of seen) {
+    expect((await connects(pageOf, false)).count, pageOf('')).toBeGreaterThan(0);
+  }
+
+  for (const pageOf of [
+    hint,
+    inFrame,
+    set,
+    (at: string) => `<frameset><frame src="${at}/frame"></frameset>`,
+    (at: string) =>
+      drawn(`<animate attributeName=" xlink:href " values="${at}/a;${at}/b" dur="1s"/>`),
+    (at: string) => twice(hint(at)),
+    (at: string) => twice(`<a href="${at}/a" style="display:block;font-size:90px">PRESS</a>`),
+  ]) {
+    const { count, made } = await connects(pageOf, true);
+    expect(count, pageOf('')).toBe(0);
+    expect(made, pageOf('')).toMatch(/^<!doctype html><meta http-equiv=/);
+    expect(made, pageOf('')).not.toMatch(/<link|<i?frame[^>]* src=|<set|<animate/);
+  }
+  await browser.close();
+});
+
+test('a page that would still connect or lead away is not shown', async ({ page, site }) => {
+  await site.start('0'.repeat(64));
+  const texts = [
+    '<p>Text</p><iframe></iframe><a href="javascript:void 0">a</a>',
+    '<link rel="preconnect" href="https://x.example/">',
+    '<template><link rel="preconnect" href="https://x.example/"></template>',
+    '<base href="https://x.example/">',
+    '<meta http-equiv="refresh" content="0;url=https://x.example/">',
+    '<a href="https://x.example/">a</a>',
+    '<svg><a xlink:href="https://x.example/">a</a></svg>',
+    '<svg><a><set attributeName="href" to="https://x.example/"/></a></svg>',
+    '<iframe src="https://x.example/"></iframe>',
+    '<iframe srcdoc="<p>Text</p>"></iframe>',
+  ];
+  const are = await inPage(page, site.address, 'preview.js', texts, (module, texts) => {
+    const { html } = module.pageForFrame(
+      'a.html',
+      [{ path: 'a.html', bytes: new ArrayBuffer(0) }],
+      location.origin,
+    );
+    return texts.map((text) => module.isHarmless(html + text));
+  });
+  expect(are).toEqual(texts.map((_, n) => n === 0));
 });
 
 test('every way that leads away is found', async ({ page, site }) => {
@@ -400,15 +619,22 @@ test('every way that leads away is found', async ({ page, site }) => {
     const read = (path: string, bytes: Uint8Array) =>
       leadsOf({ path, bytes: bytes.buffer }, location.origin);
     const text = (it: string) => new TextEncoder().encode(it);
-    const wide = (it: string) => Uint8Array.from([...it].flatMap((c) => [c.charCodeAt(0), 0]));
+    const wide = (it: string) =>
+      Uint8Array.from([...it].flatMap((c) => [c.charCodeAt(0) & 255, c.charCodeAt(0) >> 8]));
     return [
       read('a.svg', text('<svg><a href="https://x.example/">')).isWhole,
       read('a.svg', wide('<svg xmlns="http://www.w3.org/2000/svg"/>')).isWhole,
       read('a.html', text('<noscript></noscript><!-- noframes noembed -->')).isWhole,
+      read(
+        'a.xml',
+        text(
+          '<?xml-stylesheet type="text/xsl" href="#s"?><a xmlns="http://www.w3.org/1999/xhtml"/>',
+        ),
+      ).isWhole,
       read('a.html', wide('\ufeff<a href="https://x.example/">a</a>')).found.size,
     ];
   });
-  expect(broken.slice(0, 3)).toEqual([false, false, false]);
+  expect(broken).toEqual([false, false, false, false, 1]);
 });
 
 test('an address that relative links start from cannot be another site', async ({
@@ -428,7 +654,9 @@ test('an address that relative links start from cannot be another site', async (
   const tab = await putOnline(page);
   await isShown(tab);
   await expect(saysOfLeads(tab)).toHaveText(NOTHING_NEW);
+  await expect(tab.getByText(/^Numbers written as text/)).toBeVisible();
   await expect(frame(tab).locator('img')).toHaveJSProperty('naturalWidth', 1);
+  await expect(frame(tab).locator('base')).toHaveCount(0);
   await publish(tab, 1);
   // Which is what a visitor's browser makes of it.
   await tab.goto(site.address);
@@ -455,14 +683,16 @@ test('many and long addresses stay readable on a phone', async ({ page, site, sa
   await isFitForAPhone(tab);
   await tab.getByText('New addresses (123)').click();
   await expect(leads(tab)).toHaveCount(50);
-  await expect(leads(tab).nth(0)).toContainText('A form sends what is written to forms.example');
-  await expect(leads(tab).nth(1)).toContainText('E-mail to a@a.example, b@b.example');
+  await expect(leads(tab).nth(0)).toContainText('E-mail to a@a.example, b@b.example');
   await isFitForAPhone(tab);
   for (const count of [100, 123]) {
     await tab.getByRole('button', { name: /^Show more/ }).click();
     await expect(leads(tab)).toHaveCount(count);
   }
   await expect(tab.getByRole('button', { name: /^Show more/ })).toBeHidden();
+  await expect(leads(tab).last()).toContainText(
+    'Named in a form, which sends nothing on your site: forms.example',
+  );
   const strange = leads(tab).filter({ hasText: 'evil.example' });
   await expect(strange.locator('strong')).toHaveText(`${'long.'.repeat(30)}evil.example`);
   await isFitForAPhone(tab);
@@ -520,7 +750,7 @@ test('a large site stays usable', async ({ page, site, sandbox }) => {
   const began = Date.now();
   await choice.selectOption('often.html');
   await expect(frame(tab).getByRole('heading', { level: 1 })).toHaveText('Often');
-  await expect(tab.locator('[data-seen-note]')).toContainText('some are missing');
+  await expect(tab.locator('[data-seen-note]')).toContainText('styles are missing');
   await choice.selectOption('more/7.html');
   await expect(frame(tab).getByRole('link', { name: '7' })).toBeVisible();
   expect(Date.now() - began).toBeLessThan(15_000);

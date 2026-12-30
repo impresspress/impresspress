@@ -320,7 +320,7 @@ fn new_pages_to_see() -> Markup {
             h2 { "See the pages" }
             p {
                 "This is how a page will look. Links do not work here, the contact form shows \
-                 as a link, and letters may look different."
+                 as a link, and letters and small details such as icons may look different."
             }
             label for="seen" { "Page" }
             select #seen {}
@@ -345,6 +345,10 @@ fn where_they_lead() -> Markup {
                 button .quiet type="button" data-leads-more hidden {}
             }
             p data-leads-closed hidden {}
+            p .small {
+                "Numbers written as text, and addresses that are already on your site, are \
+                 not listed."
+            }
         }
     }
 }

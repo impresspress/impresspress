@@ -90,6 +90,20 @@ test('nobody waits for a look that is not wanted any more', async () => {
   assert.deepEqual([asked, leads], [[], undefined]);
 });
 
+test('the page gets a turn while many files are looked at', async (t) => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => (now += 100));
+  let isWanted = true;
+  setTimeout(() => (isWanted = false));
+  const names = Array.from({ length: 20 }, (_, n) => `${n}.html`);
+  const { leads } = await look({
+    files: names.map((name) => file(name, 'https://a.example')),
+    check: { added: names },
+    isWanted: () => isWanted,
+  });
+  assert.equal(leads, undefined);
+});
+
 test('own addresses and scripts lead to nobody else', () => {
   const own = ['/x', `${ORIGIN}/x`, '#menu', '', 'javascript:void(0)', 'https://[broken'];
   assert.equal(leadsOf(file('a.html', ...own), ORIGIN).found.size, 0);
@@ -128,7 +142,7 @@ test('whose address it is comes first', () => {
   ]);
   assert.deepEqual(
     said('form', 'https://a.example/x')[0],
-    'A form sends what is written to a.example',
+    'Named in a form, which sends nothing on your site: a.example',
   );
   assert.deepEqual(said('phone', 'tel:+4930123'), ['Phone call to +4930123', '']);
   assert.deepEqual(said('other', 'whatsapp://send?x=1')[0], 'Link to whatsapp://send?x=1');
@@ -149,4 +163,19 @@ test('whose address it is comes first', () => {
     on: ['a', 'b', 'c'],
   });
   assert.equal(on, 'On \u2068a\u2069 and 2 more');
+});
+
+test('everybody whom a mail goes to is named, once and whole', () => {
+  const whom = (address) => describeLead({ kind: 'mail', to: new URL(address), on: ['a'] }).whom;
+  const often = Array(15).fill('info@a.example').join(',');
+  assert.equal(whom(`mailto:${often}?bcc=evil@b.example`), 'info@a.example, evil@b.example');
+  assert.equal(
+    whom('mailto:Info@a.example,%69nfo@a.example%2C%20c@c.example;d@d.example?to=info@A.example'),
+    'Info@a.example, c@c.example, d@d.example',
+  );
+  const many = Array.from({ length: 50 }, (_, n) => `somebody-${n}@a.example`);
+  assert.equal(whom(`mailto:${many}?cc=evil@b.example`), [...many, 'evil@b.example'].join(', '));
+  assert.equal(whom('mailto:%FF@a.example'), '%FF@a.example');
+  assert.equal(whom('mailto:b%D0%B0kery@a.example'), 'b%D0%B0kery@a.example');
+  assert.equal(whom('mailto:?subject=Hello'), 'mailto:?subject=Hello');
 });

@@ -168,7 +168,8 @@ section h2:focus {
 select {
   width: 100%;
   min-height: var(--control-height);
-  padding: 0.625rem;
+  /* Its line is as low as the font is, whatever `line-height` says. */
+  padding: 0.75rem 0.625rem;
   border: 1px solid var(--border-control);
   border-radius: 0.5rem;
   background: var(--surface-1);

@@ -6,7 +6,7 @@
 const HTML = 'http://www.w3.org/1999/xhtml';
 export const SVG = 'http://www.w3.org/2000/svg';
 const MATHML = 'http://www.w3.org/1998/Math/MathML';
-const XLINK = 'http://www.w3.org/1999/xlink';
+export const XLINK = 'http://www.w3.org/1999/xlink';
 
 /** The end of the name `path`, in lower case. */
 export function kindOf(path) {
@@ -31,6 +31,15 @@ export function resolve(written, base) {
   }
 }
 
+/** `text` without what stands for other characters in an address, or `null`. */
+export function decoded(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The paths that `address` can mean, in the order the site looks for them. It
  * is the rule of `wafer_block_web::file_names`.
@@ -38,13 +47,8 @@ export function resolve(written, base) {
 export function fileNames(address) {
   const names = [];
   for (const part of address.pathname.split('/').filter(Boolean)) {
-    let name;
-    try {
-      name = decodeURIComponent(part.replace(/%(?![0-9a-f]{2})/gi, '%25'));
-    } catch {
-      return [];
-    }
-    if (/[/\\\p{Cc}]/u.test(name)) return [];
+    const name = decoded(part.replace(/%(?![0-9a-f]{2})/gi, '%25'));
+    if (name === null || /[/\\\p{Cc}]/u.test(name)) return [];
     if (name.startsWith('.') && name !== '.well-known') return [];
     names.push(name);
   }
@@ -106,6 +110,12 @@ export function baseOf(read, address) {
 
 export function isHtml(element, ...names) {
   return element.namespaceURI === HTML && names.includes(element.localName);
+}
+
+/** Whether `element` is an animation that gives a link of a drawing another address. */
+export function animatesLink(element) {
+  const name = element.namespaceURI === SVG && element.getAttribute('attributeName');
+  return Boolean(name) && /^([\w-]+:)?href$/i.test(name.trim());
 }
 
 /** The addresses that a press on `element` leads to, as they are written. */

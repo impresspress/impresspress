@@ -3,9 +3,10 @@
 // unchanged text is in no picture of a page and in no list of files.
 
 import {
-  SVG,
   addressOf,
+  animatesLink,
   baseOf,
+  decoded,
   elementsOf,
   isHtml,
   isPage,
@@ -36,12 +37,13 @@ const MS_AT_A_TIME = 30;
 
 /** How somebody gets to an address, in the order of the list. */
 const KINDS = [
-  ['form', 'A form sends what is written to '],
   ['search', 'Search engines are sent to '],
   ['mail', 'E-mail to '],
   ['phone', 'Phone call to '],
   ['other', 'Link to '],
   ['web', 'Link to '],
+  // The policy of the site's pages has `form-action 'none'`.
+  ['form', 'Named in a form, which sends nothing on your site: '],
 ];
 
 /** The address in the `content` of a refresh, by the rule that browsers have. */
@@ -68,8 +70,7 @@ function* addressesIn(root) {
     if (isHtml(element, 'link') && /(^|\s)canonical(\s|$)/i.test(the('rel'))) {
       if (the('href')) yield ['search', the('href')];
     }
-    // An animation gives a link of a drawing another address.
-    if (element.namespaceURI === SVG && /^([\w-]+:)?href$/.test(the('attributeName')?.trim())) {
+    if (animatesLink(element)) {
       const values = ['from', 'to', 'by'].map(the).concat(the('values')?.split(';'));
       for (const written of values) if (written) yield ['link', written];
     }
@@ -113,7 +114,10 @@ export function leadsOf({ path, bytes }, origin) {
   const kind = kindOf(path);
   if (kind === 'pdf') return { found, isWhole: false };
   if (!isPage(path) && kind !== 'svg' && kind !== 'xml') return { found, isWhole: true };
-  const read = (isPage(path) ? readPage : readXml)(textOf(bytes));
+  const text = textOf(bytes);
+  // A stylesheet of such a file can make any other page of it.
+  if (!isPage(path) && text.includes('<?xml-stylesheet')) return { found, isWhole: false };
+  const read = (isPage(path) ? readPage : readXml)(text);
   return {
     found,
     isWhole: read !== null && collect(read, addressOf(path, origin), found),
@@ -189,20 +193,27 @@ function shortened(text) {
   return `${text.slice(0, MAX_SHOWN)}… (${text.length.toLocaleString()} characters)`;
 }
 
-/** Everybody whom a mail to `to` goes to, also those in its `cc` and `bcc`. */
+/**
+ * Everybody whom a mail to `to` goes to, also those in its `cc` and `bcc`: each
+ * once, and never cut, so that nobody is out of sight behind the others.
+ */
 function recipients({ pathname, search }) {
   const all = [pathname];
   for (const part of search.slice(1).split('&')) {
     const [name, ...value] = part.split('=');
-    let is = name;
-    try {
-      is = decodeURIComponent(name);
-    } catch {
-      // It is no name of a field then.
-    }
-    if (/^(to|cc|bcc)$/i.test(is)) all.push(value.join('='));
+    if (/^(to|cc|bcc)$/i.test(decoded(name))) all.push(value.join('='));
   }
-  return all.filter(Boolean).join(', ');
+  const named = new Map();
+  for (const list of all) {
+    const text = decoded(list);
+    for (const one of (text ?? list).split(/[,;]/)) {
+      const whom = one.trim();
+      const isKnown = !whom || named.has(whom.toLowerCase());
+      // Written as in an address again, where no letter looks like another.
+      if (!isKnown) named.set(whom.toLowerCase(), text === null ? whom : encodeURI(whom));
+    }
+  }
+  return [...named.values()].join(', ');
 }
 
 /**
@@ -214,7 +225,7 @@ export function describeLead({ kind, to, on }) {
   const isWeb = to.protocol === 'https:' || to.protocol === 'http:';
   let whom = shortened(to.href);
   if (isWeb) whom = to.host;
-  if (to.protocol === 'mailto:') whom = shortened(recipients(to)) || whom;
+  if (to.protocol === 'mailto:') whom = recipients(to) || whom;
   if (to.protocol === 'tel:') whom = shortened(to.href.slice('tel:'.length));
   const says = isWeb ? to.href !== `https://${to.host}/` : to.protocol === 'mailto:' && to.search;
   const more = on.length > 1 ? ` and ${on.length - 1} more` : '';
@@ -230,7 +241,7 @@ export function describeLead({ kind, to, on }) {
 function inOrder(leads) {
   const place = (kind) => KINDS.findIndex(([name]) => name === kind);
   const compare = (a, b) => (a < b ? -1 : Number(a > b));
-  return leads.toSorted(
+  return [...leads].sort(
     (a, b) =>
       place(a.kind) - place(b.kind) ||
       compare(a.to.host, b.to.host) ||
