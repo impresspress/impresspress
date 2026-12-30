@@ -1,14 +1,19 @@
 import type { Page } from '@playwright/test';
-import { handOverServer, type HandedOver } from './fixtures/hand-over';
+import type { HandedOver } from './fixtures/hand-over';
 import type { LiveSite } from './fixtures/live-site';
 import {
   button,
   expect,
   heading,
   isFitForAPhone,
-  makeKey,
+  openSandbox,
+  publish,
+  putOnline,
+  send,
   signIn,
-  test as withSite,
+  siteFor,
+  status,
+  testWithSandbox as test,
 } from './fixtures/owner-page';
 
 /**
@@ -16,76 +21,13 @@ import {
  * sees what they change, publishes and undoes (`playwright.site.config.ts`).
  */
 
-const test = withSite.extend<{ sandbox: string }>({
-  sandbox: async ({}, use) => {
-    const server = await handOverServer();
-    await use(server.address);
-    await server.close();
-  },
-});
-
-type Heard = { type: string; protocol: number; version?: number };
-type Sandbox = {
-  heard: Heard[];
-  hold(base: number | null, files: HandedOver[]): void;
-  send(): void;
-};
-declare global {
-  interface Window {
-    sandbox: Sandbox;
-  }
-}
-
 const WAITING = 'Waiting for the pages from the tab where you built your site.';
-const status = (page: Page) => page.getByRole('status');
 const pagesOf = (text: string): HandedOver[] => [
   { path: 'index.html', text: `<!doctype html><title>${text}</title><h1>${text}</h1>` },
   { path: 'style.css', text: 'h1 { color: teal }' },
 ];
 
-/** Start a site that takes pages from `sandbox`, and make its key. */
-function siteFor(page: Page, site: LiveSite, sandbox: string, more: Record<string, string> = {}) {
-  return makeKey(page, site, { IMPRESSPRESS__SITE__SANDBOX_ADDRESSES: sandbox, ...more });
-}
-
-/** Make this tab the sandbox, with `files` made from the version `base`. */
-async function openSandbox(
-  page: Page,
-  site: LiveSite,
-  sandbox: string,
-  base: number | null,
-  files: HandedOver[],
-) {
-  await page.goto(`${sandbox}/?site=${encodeURIComponent(`${site.address}/b/site`)}`);
-  await page.evaluate(([base, files]) => window.sandbox.hold(base, files), [base, files] as const);
-}
-
-/** Press the sandbox's button, which opens the site in a tab. */
-async function putOnline(page: Page) {
-  const tab = page.waitForEvent('popup');
-  await button(page, 'Put it online').click();
-  return tab;
-}
-
-/** Hand over other files to the tab that is open. */
-async function send(sandbox: Page, base: number | null, files: HandedOver[]) {
-  await sandbox.evaluate(
-    ([base, files]) => {
-      window.sandbox.hold(base, files);
-      window.sandbox.send();
-    },
-    [base, files] as const,
-  );
-}
-
 const heard = (page: Page) => page.evaluate(() => window.sandbox.heard);
-
-async function publish(tab: Page, number: number) {
-  await expect(heading(tab)).toHaveText('New pages for your site');
-  await button(tab, 'Publish').click();
-  await expect(status(tab)).toHaveText(`Published. This is version ${number}.`);
-  await expect(heading(tab)).toHaveText('Your site');
-}
 
 /** What a visitor reads on the start page. */
 async function online(tab: Page, site: LiveSite) {

@@ -23,6 +23,47 @@ globalThis.ResizeObserver = class {
 // The largest height that the page's style gives to a message.
 globalThis.getComputedStyle = () => ({ maxHeight: '300.5px' });
 
+const HTML = 'http://www.w3.org/1999/xhtml';
+
+/** A link of a page, as the reader below finds it. */
+class Link {
+  namespaceURI = HTML;
+  localName = 'a';
+  constructor(href) {
+    this.href = href;
+  }
+  getAttribute(name) {
+    return name === 'href' ? this.href : null;
+  }
+  getAttributeNS() {
+    return null;
+  }
+  setAttribute(name, value) {
+    this[name] = value;
+  }
+  removeAttribute() {}
+  hasAttribute() {
+    return false;
+  }
+  matches() {
+    return false;
+  }
+}
+
+// Node has none. This one finds the links of a page, and nothing else in it.
+// What the scripts read of a real one is in the browser test.
+globalThis.DOMParser = class {
+  parseFromString(text) {
+    const links = [...text.matchAll(/<a href="([^"]*)">/g)].map(([, href]) => new Link(href));
+    return {
+      documentElement: { outerHTML: text },
+      querySelector: () => null,
+      querySelectorAll: () => links,
+      getElementsByTagName: () => [],
+    };
+  }
+};
+
 /** What each script is, by its name. */
 export const scripts = {};
 const urls = new Map();
@@ -42,5 +83,8 @@ export const { describe, start, takeCode } = await import(load('site.js'));
 export const { fingerprint, make } = await import(load('secrets.js'));
 export const { takeFiles } = await import(load('incoming.js'));
 export const { letterTo, messagesFrom, showMessages } = await import(load('messages.js'));
-export const { dateOf } = await import(load('words.js'));
+export const { dateOf, isolated } = await import(load('words.js'));
 export const { listOf, sendMissing } = await import(load('changes.js'));
+export const { addressOf, fileNames, kindOf, textOf } = await import(load('markup.js'));
+export const { choices, pageForFrame, withPictures } = await import(load('preview.js'));
+export const { describeLead, leadsOf, newLeads, refreshesTo } = await import(load('leads.js'));

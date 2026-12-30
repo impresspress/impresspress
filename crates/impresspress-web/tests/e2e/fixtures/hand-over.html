@@ -16,8 +16,11 @@
       let tab;
       let pages;
 
-      const bytesOf = ({ text, size }) =>
-        text === undefined ? new Uint8Array(size).fill(120) : new TextEncoder().encode(text);
+      const bytesOf = ({ text, base64, size }) => {
+        if (text !== undefined) return new TextEncoder().encode(text);
+        if (base64) return Uint8Array.from(atob(base64), (it) => it.charCodeAt(0));
+        return new Uint8Array(size).fill(120);
+      };
 
       // For the test: what is handed over, and what the site said.
       window.sandbox = {

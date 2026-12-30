@@ -7,7 +7,9 @@
 
 import { listOf, sendMissing } from './changes.js';
 import { takeFiles, tell } from './incoming.js';
-import { CHANGED_MEANWHILE, DID_NOT_ANSWER, dateOf, isAnswer, problem } from './words.js';
+import { showLeads } from './leads.js';
+import { showPages } from './preview.js';
+import { CHANGED_MEANWHILE, DID_NOT_ANSWER, dateOf, isAnswer, isolated, problem } from './words.js';
 
 const WAITING = 'Waiting for the pages from the tab where you built your site.';
 const SILENCE =
@@ -306,6 +308,30 @@ export function newPages(page) {
     update();
     const missing = new Set(check.missing);
     page.whenSent(() => publish(mine, live, missing), TAKES_LONG);
+    look(mine, live, check);
+  }
+
+  /** Show what the pages `mine`, which are the ones on the page, look like and lead to. */
+  function look(mine, live, check) {
+    const here = shown;
+    const of = { files: mine.files, check, origin: window.location.origin };
+    showPages({ document, find, ...of });
+    showLeads({
+      document,
+      find,
+      sources: {
+        ...of,
+        online: live?.files ?? [],
+        read: page.read,
+        isWanted: () => shown === here,
+      },
+      onSignedOut() {
+        // A publication on its way hears that itself.
+        if (page.isSending()) return false;
+        page.signedOut();
+        return true;
+      },
+    });
   }
 
   /** Show `texts` in the list `kind`, closed when there are many. */
@@ -379,7 +405,8 @@ export function newPages(page) {
 
   function notSent({ status, file }) {
     if (status === 401) return page.signedOut();
-    if (status === 413) return failed([`${file.path} is larger than your site takes.`, '']);
+    if (status === 413)
+      return failed([`${isolated(file.path)} is larger than your site takes.`, '']);
     if (status === 507) return failed(NO_ROOM);
     failed(isAnswer(status) ? [problem(status), ''] : GO_ON);
   }

@@ -573,7 +573,7 @@ async fn no_get_changes_anything() {
 // ---------------------------------------------------------------------------
 
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-                      img-src 'self' data:; font-src 'self'; connect-src 'self'; \
+                      img-src data:; font-src 'self'; connect-src 'self'; \
                       form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 /// The tab that opens the page can hand files to it only while the two stay
@@ -615,6 +615,9 @@ async fn the_page_loads_nothing_from_elsewhere_and_is_not_kept() {
         "pages.js",
         "words.js",
         "changes.js",
+        "markup.js",
+        "preview.js",
+        "leads.js",
         "site.css",
     ] {
         let path = format!("/b/site/assets/{name}");
