@@ -60,7 +60,7 @@ pub async fn handle(ctx: &dyn Context, shared: &DevShared, msg: &Message) -> Out
         }
     };
     if shared.workspace.offer.frames_site() {
-        return plain(ctx, "Change this site", pages_body(seed.as_ref())).await;
+        return plain(ctx, msg, "Change this site", pages_body(seed.as_ref())).await;
     }
     // The guide prints the credentials the entry page signs in with
     // (`enter.rs`), while they still open the account.
@@ -507,8 +507,13 @@ fn log_box() -> Markup {
 /// Serve a page for whoever has the site made, in a sandbox of pages: `title`
 /// over `body`, and the way back to the site. No navigation of the
 /// administration, and nothing that leads there.
-pub(super) async fn plain(ctx: &dyn Context, title: &str, body: Markup) -> OutputStream {
-    let config = match ui::SiteConfig::load(ctx).await {
+pub(super) async fn plain(
+    ctx: &dyn Context,
+    msg: &Message,
+    title: &str,
+    body: Markup,
+) -> OutputStream {
+    let config = match ui::SiteConfig::load(ctx, msg).await {
         Ok(config) => config,
         Err(e) => {
             return super::no_store_db_error_internal(e, "sandbox page: site config read failed")

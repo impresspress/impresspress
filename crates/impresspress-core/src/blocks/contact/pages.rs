@@ -160,7 +160,7 @@ async fn page(
     back_url: Option<&str>,
     body: Markup,
 ) -> OutputStream {
-    let site = match SiteConfig::load(ctx).await {
+    let site = match SiteConfig::load(ctx, msg).await {
         Ok(site) => site,
         Err(e) => return crud::db_error_page(msg, e, "contact page: site settings read failed"),
     };

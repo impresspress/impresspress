@@ -948,7 +948,7 @@ impl Block for DevBlock {
             Route::PageStylesheet => page::handle_stylesheet(&msg),
             Route::PageCompilerAdapter => page::handle_compiler_adapter(&msg),
             Route::BarScript => page::handle_bar_script(&msg),
-            Route::Messages => messages::handle(ctx).await,
+            Route::Messages => messages::handle(ctx, &msg).await,
             Route::MessagesScript => page::handle_messages_script(&msg),
             Route::ApiStatus => status::handle(ctx, shared).await,
             Route::ApiFilesList => files::handle_list(ctx, shared, &msg).await,

@@ -313,7 +313,7 @@ pub(in crate::blocks::files) async fn refuse(
     if !crate::ui::wants_page(msg) {
         return json;
     }
-    let config = match crate::ui::SiteConfig::load(ctx).await {
+    let config = match crate::ui::SiteConfig::load(ctx, msg).await {
         Ok(config) => config,
         Err(e) => {
             return crate::blocks::crud::db_error_page(msg, e, "file status page: site config")

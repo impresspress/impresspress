@@ -60,6 +60,9 @@ pub struct SiteConfig {
     /// browser only), then the operator's
     /// `WAFER_RUN_SHARED__EMBEDDED_SCRIPTS`.
     pub embedded_scripts: Vec<String>,
+    /// Whether the runtime has the list of tools that the WebMCP script of a
+    /// page asks for ([`crate::routing::META_NO_TOOLS`]).
+    pub has_tools: bool,
     /// Headline on the auth-split brand panel (login/signup/reset/etc. left
     /// navy column) — see `ui::components::auth_panel`. Defaults to
     /// marketing copy (`config_vars::DEFAULT_AUTH_HEADLINE`); a white-label
@@ -78,6 +81,7 @@ impl SiteConfig {
     /// the config block refused the read would pass for an unbranded site.
     pub async fn load(
         ctx: &dyn wafer_run::context::Context,
+        msg: &wafer_run::Message,
     ) -> Result<Self, wafer_run::WaferError> {
         use wafer_core::clients::config;
         let operator_scripts = config::get_default(ctx, EMBEDDED_SCRIPTS_KEY, "").await?;
@@ -105,6 +109,7 @@ impl SiteConfig {
             favicon_url: config::get_default(ctx, FAVICON_URL_KEY, &assets::favicon_url()).await?,
             primary_color: config::get_default(ctx, PRIMARY_COLOR_KEY, "").await?,
             embedded_scripts,
+            has_tools: has_tools(msg),
             auth_headline: config::get_default(
                 ctx,
                 AUTH_HEADLINE_KEY,
@@ -134,15 +139,21 @@ impl SiteConfig {
     /// drift from the rest of the site again.
     pub async fn load_for_auth(
         ctx: &dyn wafer_run::context::Context,
+        msg: &wafer_run::Message,
     ) -> Result<Self, wafer_run::WaferError> {
         use wafer_core::clients::config;
-        let mut config = Self::load(ctx).await?;
+        let mut config = Self::load(ctx, msg).await?;
         let auth_logo = config::get_default(ctx, AUTH_LOGO_URL_KEY, "").await?;
         if !auth_logo.is_empty() {
             config.logo_url = auth_logo;
         }
         Ok(config)
     }
+}
+
+/// [`SiteConfig::has_tools`] for the page that `msg` asks for.
+fn has_tools(msg: &wafer_run::Message) -> bool {
+    msg.get_meta(crate::routing::META_NO_TOOLS).is_empty()
 }
 
 /// User info available during rendering (extracted from auth metadata).
@@ -522,7 +533,7 @@ pub async fn shell_document(
     shell: Shell<'_>,
     body: impl Into<PageBody>,
 ) -> Result<maud::Markup, wafer_run::WaferError> {
-    let config = SiteConfig::load(ctx).await?;
+    let config = SiteConfig::load(ctx, msg).await?;
     let user = UserInfo::from_message(msg);
     let mut groups = shell.nav.groups();
     // Hide nav items whose backing block won't serve on this target: either
@@ -585,7 +596,7 @@ pub async fn shell_document(
 /// Minimal `SiteConfig` for the bare status page ([`status_response`]). That
 /// page is also the answer when the site config cannot be read, so it reads
 /// none: fixed branding and no embedded scripts.
-fn minimal_config() -> SiteConfig {
+fn minimal_config(msg: &wafer_run::Message) -> SiteConfig {
     SiteConfig {
         app_name: DEFAULT_APP_NAME.to_string(),
         logo_url: String::new(),
@@ -593,6 +604,7 @@ fn minimal_config() -> SiteConfig {
         favicon_url: assets::favicon_url(),
         primary_color: String::new(),
         embedded_scripts: Vec::new(),
+        has_tools: has_tools(msg),
         auth_headline: crate::config_vars::DEFAULT_AUTH_HEADLINE.to_string(),
         auth_tagline: crate::config_vars::DEFAULT_AUTH_TAGLINE.to_string(),
     }
@@ -610,7 +622,7 @@ fn status_response(
     body_text: &str,
     primary_action: (&str, &str),
 ) -> wafer_run::OutputStream {
-    let config = minimal_config();
+    let config = minimal_config(msg);
     let body = templates::status_page(
         code,
         title,
@@ -1286,6 +1298,7 @@ mod tests {
             favicon_url: String::new(),
             primary_color: String::new(),
             embedded_scripts: Vec::new(),
+            has_tools: true,
             auth_headline: String::new(),
             auth_tagline: String::new(),
         }
@@ -1433,7 +1446,9 @@ mod tests {
         let ctx = crate::test_support::TestContext::new()
             .await
             .running_as(crate::blocks::auth_ui::AUTH_UI_BLOCK_ID);
-        let config = SiteConfig::load(&ctx).await.expect("site config");
+        let config = SiteConfig::load(&ctx, &wafer_run::Message::new(""))
+            .await
+            .expect("site config");
         assert_eq!(
             config.auth_headline,
             crate::config_vars::DEFAULT_AUTH_HEADLINE
@@ -1454,7 +1469,9 @@ mod tests {
         ctx.set_config(AUTH_HEADLINE_KEY, "Acme Cloud");
         ctx.set_config(AUTH_TAGLINE_KEY, "Built for Acme.");
         let ctx = ctx.running_as(crate::blocks::auth_ui::AUTH_UI_BLOCK_ID);
-        let config = SiteConfig::load(&ctx).await.expect("site config");
+        let config = SiteConfig::load(&ctx, &wafer_run::Message::new(""))
+            .await
+            .expect("site config");
         assert_eq!(config.auth_headline, "Acme Cloud");
         assert_eq!(config.auth_tagline, "Built for Acme.");
     }
@@ -1771,7 +1788,7 @@ mod tests {
         let ctx = crate::test_support::TestContext::new().await;
         let msg = browser(crate::test_support::admin_msg("retrieve", "/b/admin/nope"));
         assert!(
-            SiteConfig::load(&ctx).await.is_err(),
+            SiteConfig::load(&ctx, &msg).await.is_err(),
             "the site-config read must fail for this test to mean anything"
         );
         let (status, body) = page_parts(not_found_response(&ctx, &msg).await).await;
@@ -1799,6 +1816,19 @@ mod tests {
                 }
                 _ => panic!("{} must answer the JSON error, not a page", msg.path()),
             }
+        }
+    }
+
+    /// The bare page loads the WebMCP script where there are tools, and only
+    /// there.
+    #[tokio::test]
+    async fn the_bare_page_asks_for_tools_only_where_there_are_some() {
+        for (no_tools, loads) in [("", true), ("1", false)] {
+            let mut msg = browser(crate::test_support::anon_msg("retrieve", "/b/contact/form"));
+            msg.set_meta(crate::routing::META_NO_TOOLS, no_tools);
+            let (status, body) = page_parts(server_error_response(&msg)).await;
+            assert_eq!(status, 500);
+            assert_eq!(body.contains(&assets::webmcp_js_url()), loads, "{body}");
         }
     }
 
