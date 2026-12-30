@@ -211,8 +211,8 @@ export function newPages(page) {
 
   /**
    * What the start of the pages `mine` is to `live`: `live` itself, which they
-   * change; a version that was `undone`; an `older` one; or none, and so they
-   * are of an `other` site.
+   * change; one after which something was `undone`; an `older` one; or none,
+   * and so they are of an `other` site.
    */
   function startOf({ from, base, arrival }, live) {
     if (!live || base === live.number) return 'live';
@@ -223,10 +223,10 @@ export function newPages(page) {
       if (base !== null || arrival <= it.arrivals) starts.push(it.number);
     }
     if (starts.includes(live.number)) return 'live';
-    // A version that is published goes back to the one before it, and only an
-    // undo goes back further.
-    const isUndo = live.back_to !== live.number - 1;
-    if (isUndo && starts.includes(live.number - 1)) return 'undone';
+    // A publication goes back to the version just before it. An undo keeps the
+    // `back_to` of the version whose content it brings back, so what lies
+    // between is that content or was built on it: nothing there is unseen.
+    if (starts.some((it) => it > live.back_to && it < live.number)) return 'undone';
     return base === null ? 'other' : 'older';
   }
 
@@ -291,8 +291,8 @@ export function newPages(page) {
     const isReplacing = start !== 'live';
     if (start === 'undone') {
       find('[data-start]').textContent =
-        `Version ${live.number - 1} was undone on ${dateOf(live)}, after these pages were ` +
-        'started. Publishing them replaces the whole site.';
+        `Something was undone on ${dateOf(live)}, after these pages were started. ` +
+        'Publishing them replaces the whole site.';
     }
     if (!isReplacing) find('[data-replaces]').remove();
     const update = () => {
@@ -398,11 +398,6 @@ export function newPages(page) {
     return page.open();
   }
 
-  /** Tell the sandbox, wherever it is, that its pages may start from this. */
-  function tellLive(number) {
-    for (const address of addresses) tell(window, address, 'published', { version: number });
-  }
-
   return {
     expect,
     isDrawn,
@@ -411,6 +406,5 @@ export function newPages(page) {
     areHere: () => held !== null,
     show,
     drop,
-    tellLive,
   };
 }

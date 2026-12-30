@@ -646,6 +646,12 @@ async function site({ live = null, number = 3, signedIn = true, undo_to = null, 
     live: live && { number, published_at: DATE, back_to: number - 1, files: await named(...live) },
   };
   for (const file of at.live?.files ?? []) stored.add(file.sha256);
+  // What an undo can bring back, by number.
+  at.gone = new Map();
+  const keep = () => {
+    if (at.live) at.gone.set(at.live.number, { back_to: at.live.back_to, files: at.live.files });
+  };
+  keep();
   const missing = (files) => files.map((it) => it.sha256).filter((it) => !stored.has(it));
   const signedInOnly = (answer) => (body, name) =>
     at.signedIn ? answer(body, name) : [401, { error: 'signed_out' }];
@@ -688,6 +694,7 @@ async function site({ live = null, number = 3, signedIn = true, undo_to = null, 
       // The site has them in the order of their paths.
       const inOrder = files.toSorted((a, b) => (a.path < b.path ? -1 : 1));
       at.live = { number: base + 1, published_at: DATE, back_to: base, files: inOrder };
+      keep();
       return [201, at.live];
     }),
   };
@@ -698,12 +705,15 @@ async function site({ live = null, number = 3, signedIn = true, undo_to = null, 
     const files = await named(...contents);
     for (const file of files) stored.add(file.sha256);
     at.live = { number: at.live.number + 1, published_at: DATE, back_to: at.live.number, files };
+    keep();
   };
-  /** Somebody else takes the live version back, to these pages. */
-  at.undo = async (...contents) => {
-    const { number, back_to } = at.live;
-    const files = await named(...contents);
-    at.live = { number: number + 1, published_at: DATE, back_to: back_to - 1, files };
+  /** The last step is undone, by whoever. */
+  at.undo = async () => {
+    const { number, back_to: to } = at.live;
+    // As `versions.rs` has it: what comes back keeps what it goes back to.
+    const before = at.gone.get(to) ?? { back_to: to - 1, files: await named(`version ${to}`) };
+    at.live = { number: number + 1, published_at: DATE, ...before };
+    keep();
   };
   /** The site does what it is asked, and its answer does not arrive. */
   at.loseAnswer = (name) => {
@@ -1237,34 +1247,75 @@ test('pages that a reloaded tab finds online are a start too', async () => {
   assert.equal(tab.find('[data-replaces]').isGone, true);
 });
 
+/** The pages that are shown need the tick, because something was undone. */
+function needsTickAfterUndo(tab) {
+  assert.equal(tab.state(), 'changes');
+  assert.match(
+    tab.find('[data-start]').textContent,
+    /^Something was undone on 3[01] December 2026.*, after these pages were started\. Publishing them replaces the whole site\.$/,
+  );
+  assert.equal(publishButton(tab).disabled, true);
+}
+
 test('the pages that were undone can come back corrected', async () => {
   const { tab, at } = await site({ live: ['one'] });
   await tab.hand(handOver(3, 'mistake'));
   await submit(tab);
-  await at.undo('one');
+  await at.undo();
   await tab.hand(handOver(4, 'corrected'));
-  assert.equal(tab.state(), 'changes');
-  assert.match(
-    tab.find('[data-start]').textContent,
-    /^Version 4 was undone on 3[01] December 2026.*, after these pages were started\. Publishing them replaces the whole site\.$/,
-  );
-  assert.equal(publishButton(tab).disabled, true);
+  needsTickAfterUndo(tab);
   tab.find('#replaces').checked = true;
   tab.find('#replaces').fire('change');
   await submit(tab);
   assert.deepEqual(at.live.files, await named('corrected'));
 
-  // Also those that start from what the undone version replaced.
-  await at.undo('one');
+  // Also those that start from what this tab replaced.
+  await at.undo();
   await tab.hand(handOver(4, 'corrected again'));
-  assert.equal(tab.state(), 'changes');
-  assert.equal(publishButton(tab).disabled, true);
-
-  // An undo of something else leaves nothing to put back.
-  await at.publish('somebody');
-  await at.undo('one');
+  needsTickAfterUndo(tab);
   await tab.press('drop');
+
+  // Somebody publishes after the undo.
+  await at.publish('somebody');
   await tab.hand(handOver(4, 'late'));
+  assert.equal(tab.state(), 'cannot');
+});
+
+test('several undos in a row leave the pages a way back', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  await at.publish('two');
+  await at.publish('three');
+  for (let n = 0; n < 3; n += 1) await at.undo();
+  assert.deepEqual([at.live.number, at.live.back_to], [8, 1]);
+  await tab.hand(handOver(5, 'corrected'));
+  needsTickAfterUndo(tab);
+});
+
+test('pages whose own start is online again need the tick too', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  await at.publish('somebody');
+  await at.undo();
+  assert.deepEqual(at.live.files, await named('one'));
+  await tab.hand(handOver(3, 'two'));
+  needsTickAfterUndo(tab);
+});
+
+test('an undo in this tab makes no way over what somebody else published', async () => {
+  const { tab, at } = await site({ live: ['one'], undo_to: { ...EARLIER, number: 4 } });
+  await at.publish('two of somebody');
+  await at.publish('three of somebody');
+  await tab.hand(handOver(3, 'mine'));
+  assert.equal(tab.state(), 'cannot');
+  await tab.press('drop');
+  await tab.press('undo');
+  tab.answers['POST undo'] = async () => {
+    await at.undo();
+    return [201, at.live];
+  };
+  await submit(tab);
+  assert.deepEqual(at.live.files, await named('two of somebody'));
+  assert.deepEqual(published(at), [], 'the sandbox has nothing online');
+  await tab.hand(handOver(3, 'mine again'));
   assert.equal(tab.state(), 'cannot');
 });
 
@@ -1482,7 +1533,7 @@ test('undo asks first, and says what is back', async () => {
   await submit(tab);
   const undo = tab.sent.find((it) => it.name === 'POST undo');
   assert.deepEqual(undo.body, { base: 3, to: 2 });
-  assert.deepEqual(published(at), [4], 'the sandbox learns what its pages may start from');
+  assert.deepEqual(published(at), [], 'its pages did not go online');
   assert.equal(tab.state(), 'open');
   assert.match(says(tab), /^Version 2 of .* is back online\.$/);
 });
@@ -1493,9 +1544,8 @@ test('without an earlier version there is nothing to undo', async () => {
 });
 
 test('an undo whose answer is lost is said to be open, and then done', async () => {
-  const { tab, at } = await undoing(undefined);
+  const { tab } = await undoing(undefined);
   await submit(tab);
-  assert.deepEqual(published(at), []);
   assert.equal(tab.state(), 'undo');
   assert.match(says(tab), /may already be back online/);
   const live = { number: 4, published_at: DATE, back_to: 1, files: [] };
@@ -1503,7 +1553,6 @@ test('an undo whose answer is lost is said to be open, and then done', async () 
   await submit(tab);
   assert.equal(tab.state(), 'open');
   assert.match(says(tab), /^Version 2 of .* is back online\.$/);
-  assert.deepEqual(published(at), [4]);
 
   const left = await undoing([500, {}]);
   await submit(left.tab);
@@ -1576,7 +1625,7 @@ test('pages that come while the site is looked at again take no harm', async () 
 test('undo asks about what the page showed, whatever came since', async () => {
   const { tab, at } = await site({ live: ['three'], undo_to: EARLIER });
   // Somebody else undoes the last step, and then new pages come.
-  await at.undo('two');
+  await at.undo();
   at.undo_to = undefined;
   const { answer, come } = later();
   tab.answers['POST check'] = answer;

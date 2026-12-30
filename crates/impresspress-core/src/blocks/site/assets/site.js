@@ -386,7 +386,6 @@ export async function start(window) {
         says.live.back_to === to.back_to;
       if (status === 201 || isDone) {
         news = `V${version.slice(1)} is back online.`;
-        pages.tellLive(isDone ? says.live.number : says.number);
         return showSite();
       }
       if (status === 401) return signedOut();

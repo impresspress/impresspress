@@ -9,9 +9,9 @@
 //   sandbox answers a round once, however many of these it finds, because a
 //   tab that slept finds all of them when it wakes.
 // - `received`: a set of pages came.
-// - `published` with `version`: that is the version which is online now, and
-//   which the pages of this sandbox may start from. It is said when they were
-//   published, and also when the owner took a version back.
+// - `published` with `version`: the pages of this sandbox are online as that
+//   version, and its next ones start from it. An undo is not told, because it
+//   can bring back pages that the sandbox never had.
 //
 // The sandbox says:
 //

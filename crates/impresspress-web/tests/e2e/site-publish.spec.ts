@@ -385,31 +385,23 @@ test('pages that were undone come back corrected', async ({ page, site, sandbox 
     await publish(tab, base + 1);
   }
 
-  // Each undo is told to the sandbox, so its next pages can start from there.
+  // Two steps back, which are not told to the sandbox.
   for (const back of [2, 1]) {
     await button(tab, 'Undo').click();
     await button(tab, 'Put it back online').click();
     await expect(status(tab)).toHaveText(new RegExp(`^Version ${back} of .* is back online`));
   }
   const versions = (await heard(page)).flatMap((it) => it.version ?? []);
-  expect(versions).toEqual([1, 2, 3, 4, 5]);
-  await send(page, 5, pagesOf('Corrected'));
-  await expect(tab.getByRole('checkbox')).toHaveCount(0);
-  await publish(tab, 6);
-
-  // Pages that were on their way when it was undone need a word.
-  await button(tab, 'Undo').click();
-  await button(tab, 'Put it back online').click();
-  await expect(status(tab)).toHaveText(/ is back online\.$/);
-  await send(page, 6, pagesOf('Corrected again'));
+  expect(versions).toEqual([1, 2, 3]);
+  await send(page, 3, pagesOf('Corrected'));
   await expect(
-    tab.getByText(/^Version 6 was undone on .*, after these pages were started\./),
+    tab.getByText(/^Something was undone on .*, after these pages were started\./),
   ).toBeVisible();
   await expect(button(tab, 'Publish')).toBeDisabled();
   await isFitForAPhone(tab);
   await tab.getByLabel('Replace the whole site').check();
-  await publish(tab, 8);
-  expect(await online(tab, site)).toBe('Corrected again');
+  await publish(tab, 6);
+  expect(await online(tab, site)).toBe('Corrected');
 });
 
 test('a site that hangs is said to, and the way out is safe', async ({ page, site, sandbox }) => {
