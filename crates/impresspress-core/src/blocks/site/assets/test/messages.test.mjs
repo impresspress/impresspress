@@ -3,7 +3,7 @@
 // left out or shown twice.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { letterTo, messagesFrom, showMessages, whenSent } from './load.mjs';
+import { letterTo, messagesFrom, resized, showMessages, whenSent } from './load.mjs';
 
 const HOST = 'bakery.example';
 const HOSTILE = '<img src=x onerror=alert(1)>';
@@ -11,6 +11,8 @@ const HOSTILE = '<img src=x onerror=alert(1)>';
 /** An element that takes children and properties, and no markup. */
 class Element {
   children = [];
+  attributes = new Map();
+  classList = { toggle: (name, isOn) => (this[name] = isOn) };
   constructor(tag) {
     this.tag = tag;
   }
@@ -25,6 +27,13 @@ class Element {
   }
   focus() {
     this.isFocused = true;
+  }
+  setAttribute(name, value) {
+    this.attributes.set(name, value);
+  }
+  removeAttribute(name) {
+    this.attributes.delete(name);
+    if (name === 'tabindex') delete this.tabIndex;
   }
   remove() {
     this.isGone = true;
@@ -163,6 +172,31 @@ test('the older messages come when they are asked for', async () => {
   assert.equal(site.said, '');
 
   assert.equal(list(down(50, 1)).older.isGone, true, 'there are none');
+});
+
+test('pressing twice brings the older messages once', async () => {
+  const { site, older, texts } = list(down(120, 1));
+  // As a browser does it: a disabled button takes no press.
+  const press = () => (older.disabled ? undefined : older.press());
+  await Promise.all([press(), press()]);
+  assert.equal(site.asked.length, 1);
+  assert.deepEqual(texts(), range(120, 21));
+  await press();
+  assert.deepEqual(texts(), range(120, 1), 'and then the button works');
+});
+
+test('a message higher than its box says so, and the keyboard reaches it', () => {
+  const [item] = list(down(1, 1)).items();
+  const [hint, text] = item.all('p').slice(-2);
+  const measure = (scrollHeight, clientHeight) => {
+    Object.assign(text, { scrollHeight, clientHeight });
+    resized.get(text)();
+    return [hint.hidden, text.long, text.tabIndex, text.attributes.get('aria-label')];
+  };
+  assert.equal(hint.hidden, true);
+  assert.deepEqual(measure(900, 300), [false, true, 0, 'The whole message']);
+  assert.match(hint.text, /Scroll inside its box/);
+  assert.deepEqual(measure(300, 300), [true, false, undefined, undefined]);
 });
 
 test('messages that come in meanwhile hide none and show none twice', async () => {

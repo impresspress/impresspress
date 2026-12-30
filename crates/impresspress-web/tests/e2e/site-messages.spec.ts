@@ -161,14 +161,33 @@ test('what a visitor wrote is text, and stays in its box', async ({ page, site }
       message: `Z${'\u0335\u0352'.repeat(300)}`,
     },
   ]);
+  await takeIn(page, [{ ...one, name: 'Tall', message: `a${'\n'.repeat(3998)}z` }]);
   await open(page);
-  await expect(items(page)).toHaveCount(4);
+  await expect(items(page)).toHaveCount(5);
   await expect(page.getByText(markup)).toHaveCount(2);
   await expect(page.locator('main img, main b, main h1')).toHaveCount(1);
   await expect(page).toHaveTitle('Your messages');
   await expect(page.getByRole('link', { name: 'ann,eve@example.test' })).toHaveCount(0);
   const letter = await page.getByRole('link', { name: 'ann?bcc' }).getAttribute('href');
   expect(letter).toMatch(/^mailto:ann%3Fbcc%3Deve@example\.test\?subject=[^?&]*$/);
+
+  // However long a message is, the next one is not far away.
+  const isLong = 'This message is long. Scroll inside its box to read all of it.';
+  await expect(page.getByText(isLong).filter({ visible: true })).toHaveCount(2);
+  const tall = items(page).filter({ hasText: 'Tall' });
+  await expect(tall.getByText(isLong)).toBeVisible();
+  const screen = page.viewportSize()!.height;
+  for (const text of await items(page).locator('.wrote').all()) {
+    expect((await text.boundingBox())!.height).toBeLessThanOrEqual(screen * 0.6 + 1);
+  }
+  const box = tall.getByRole('group', { name: 'The whole message' });
+  await box.focus();
+  await page.keyboard.press('End');
+  await expect
+    .poll(() => box.evaluate((it) => it.scrollHeight - it.clientHeight - it.scrollTop))
+    .toBeLessThan(2);
+  await tall.scrollIntoViewIfNeeded();
+  await box.evaluate((it) => (it.scrollTop = 0));
   await isFitForAPhone(page);
   await shoot(page, testInfo, 'hostile');
 });

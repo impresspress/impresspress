@@ -10,6 +10,7 @@ const PAGE = 50;
 const NONE = 'No messages yet. When somebody sends one with your contact form, you find it here.';
 
 const CAME_IN = 'New messages came in. Press "Look for new messages" to read them.';
+const LONG = 'This message is long. Scroll inside its box to read all of it.';
 const CHANGED = 'The list has changed. Press "Look for new messages" to read it again.';
 
 /** Where the site has `limit` messages after the first `offset`, newest first. */
@@ -48,6 +49,25 @@ function element(document, tag, ...children) {
   return made;
 }
 
+/**
+ * Follow whether `text` is higher than its box, which a turned phone changes
+ * too. Only then it says so, and the keyboard reaches it to scroll.
+ */
+function followHeight(text, hint) {
+  new ResizeObserver(() => {
+    const isLong = text.scrollHeight > text.clientHeight;
+    hint.hidden = !isLong;
+    text.classList.toggle('long', isLong);
+    if (isLong) {
+      text.tabIndex = 0;
+      text.setAttribute('role', 'group');
+      text.setAttribute('aria-label', 'The whole message');
+    } else {
+      for (const name of ['tabindex', 'role', 'aria-label']) text.removeAttribute(name);
+    }
+  }).observe(text);
+}
+
 /** One message of the list. */
 export function shown(document, host, { name, email, message, created_at: sent }) {
   const address = letterTo(email, host);
@@ -57,12 +77,17 @@ export function shown(document, host, { name, email, message, created_at: sent }
   time.dateTime = sent;
   const text = element(document, 'p', element(document, 'bdi', message));
   text.className = 'wrote';
+  const hint = element(document, 'p', LONG);
+  hint.className = 'small';
+  hint.hidden = true;
+  followHeight(text, hint);
   const item = element(
     document,
     'li',
     element(document, 'h2', element(document, 'bdi', name)),
     element(document, 'p', from),
     element(document, 'p', time),
+    hint,
     text,
   );
   // So that the first of the older ones can be gone to.

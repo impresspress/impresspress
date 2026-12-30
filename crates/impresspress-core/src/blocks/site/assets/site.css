@@ -151,8 +151,18 @@ a {
   color: var(--text-secondary);
 }
 .messages .wrote {
+  max-height: 60vh;
   margin-top: 0.75rem;
+  overflow-y: auto;
   white-space: pre-wrap;
+}
+.messages .long {
+  padding: 0.75rem;
+  border: 1px solid var(--border-control);
+  border-radius: 0.5rem;
+}
+.messages .long:focus-visible {
+  outline-offset: -3px;
 }
 @media (min-width: 40rem) {
   body {
