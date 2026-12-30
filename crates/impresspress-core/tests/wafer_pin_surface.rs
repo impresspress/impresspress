@@ -35,10 +35,10 @@ fn producer_surface_is_pinned() {
 }
 
 /// `live_page_names.json` is what everything that serves the pages of a site
-/// agrees with: which files an address can mean. It is a copy of the web
-/// block's own table, so this holds it to the web block of the pin.
+/// agrees with: which files an address can mean. The web block decides that,
+/// so this holds every row to the web block of the pin.
 #[test]
-fn the_table_of_page_names_is_the_web_blocks() {
+fn the_table_of_page_names_says_what_the_web_block_does() {
     let rows: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("live_page_names.json")).expect("a list of rows");
     assert!(!rows.is_empty());
