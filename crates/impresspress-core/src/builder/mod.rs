@@ -150,6 +150,10 @@ pub struct ImpresspressBuilder {
     variables_snapshot: Arc<crate::config_source::VariablesSnapshot>,
     /// See [`Self::init_wait`].
     init_wait: wafer_run::InitWait,
+    /// See [`Self::only_blocks`].
+    only_blocks: Option<&'static [&'static str]>,
+    /// See [`Self::own_answers`].
+    own_answers: Option<&'static [&'static str]>,
 }
 
 impl Default for ImpresspressBuilder {
@@ -188,7 +192,38 @@ impl ImpresspressBuilder {
             config_source: None,
             variables_snapshot: Arc::default(),
             init_wait: wafer_run::InitWait::Await,
+            only_blocks: None,
+            own_answers: None,
         }
+    }
+
+    /// Run only these blocks, and no accounts. Without this call a runtime has
+    /// every block of its build.
+    ///
+    /// Each name is an application block of this build
+    /// ([`crate::blocks::application_blocks`]) or one given with
+    /// [`Self::extra_block`]; `build()` refuses a name nothing has, and an
+    /// added block that is not named. The platform's tables keep an owner
+    /// ([`PlatformTables`](crate::platform_state::block::PlatformTables)).
+    /// Blocks and flows in the working directory are not looked for. A program
+    /// that wants `/health` names `impresspress/system`, whose route it is.
+    ///
+    /// Nobody can sign in: no token, cookie or API key is read, and the only
+    /// addresses are the public ones of the named blocks and
+    /// [`Self::own_answers`]. So a token secret is refused, as is a route that
+    /// is not public, and no crypto service is asked for: a named block that
+    /// needs one requires it, and `seal` says so. A named block runs even if a
+    /// stored setting switched it off.
+    pub fn only_blocks(mut self, names: &'static [&'static str]) -> Self {
+        self.only_blocks = Some(names);
+        self
+    }
+
+    /// Which of [`OWN_ANSWERS`](crate::routing::OWN_ANSWERS) a runtime of
+    /// [`Self::only_blocks`] has. All of them without this call.
+    pub fn own_answers(mut self, addresses: &'static [&'static str]) -> Self {
+        self.own_answers = Some(addresses);
+        self
     }
 
     /// The runtime's database service and the SQL dialect it speaks, given
@@ -274,7 +309,8 @@ impl ImpresspressBuilder {
 
     /// The deployment's token secret, which the router checks every
     /// request's credential with. Required: `build()` refuses a builder that
-    /// has neither this nor [`Self::jwt_secret_from_seeding`].
+    /// has neither this nor [`Self::jwt_secret_from_seeding`], unless it runs
+    /// without accounts ([`Self::only_blocks`]).
     ///
     /// The crypto service signs with the same secret, and both config
     /// surfaces publish it ([`RuntimeConfig`]) for the code that reads it

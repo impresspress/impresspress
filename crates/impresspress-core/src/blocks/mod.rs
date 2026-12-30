@@ -208,6 +208,29 @@ pub fn register_application_blocks(
     Ok(registered)
 }
 
+/// [`register_application_blocks`] for a runtime without accounts: those of
+/// the application blocks that `names` has, and
+/// [`PlatformTables`](crate::platform_state::block::PlatformTables) in the
+/// place of the admin block.
+pub(crate) fn register_named_blocks(
+    wafer: &mut wafer_run::Wafer,
+    args: &ApplicationBlockArgs,
+    names: &[&str],
+) -> Result<Vec<&'static str>, wafer_run::RuntimeError> {
+    use crate::platform_state::block::PlatformTables;
+
+    let platform: std::sync::Arc<dyn wafer_run::Block> = std::sync::Arc::new(PlatformTables::new());
+    let named = application_blocks(args)
+        .into_iter()
+        .filter(|(name, _)| *name != PlatformTables::BLOCK_NAME && names.contains(name));
+    let mut registered = Vec::new();
+    for (name, block) in std::iter::once((PlatformTables::BLOCK_NAME, platform)).chain(named) {
+        wafer.register_block(name, block)?;
+        registered.push(name);
+    }
+    Ok(registered)
+}
+
 feature_block_manifest! {
     auth_ui::AuthUiBlock,
     email::EmailBlock,

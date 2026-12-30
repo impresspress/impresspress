@@ -35,7 +35,11 @@ wafer_block::use_static_blocks!(
 #[cfg(feature = "native-embedding")]
 use super::boot::register_vector_block;
 use super::ImpresspressBuilder;
-use crate::{blocks::router::ImpresspressRouterBlock, features::FeatureConfig};
+use crate::{
+    blocks::router::{Callers, ImpresspressRouterBlock},
+    features::{AllEnabled, FeatureConfig},
+    routing::{ExtraRoute, NamedBlocks, RouteAccess, OWN_ANSWERS},
+};
 
 /// The six `wafer-run/*` middleware blocks, by the name each crate's
 /// `register_static_block!` gives it.
@@ -119,6 +123,8 @@ impl ImpresspressBuilder {
     ///   build time rather than on the compile, and neither exists on
     ///   Cloudflare, the only target that prepares and hydrates plans.
     pub(super) fn register(self) -> Result<Registered, RuntimeError> {
+        let named = named_blocks(self.only_blocks, self.own_answers)?;
+
         // 1. Validate required services
         let database = self
             .database
@@ -157,9 +163,10 @@ impl ImpresspressBuilder {
         let config = self
             .config
             .ok_or_else(|| RuntimeError::Config("config service required".into()))?;
-        let crypto = self
-            .crypto
-            .ok_or_else(|| RuntimeError::Config("crypto service required".into()))?;
+        let crypto = self.crypto;
+        if crypto.is_none() && named.is_none() {
+            return Err(RuntimeError::Config("crypto service required".into()));
+        }
         let network = self
             .network
             .ok_or_else(|| RuntimeError::Config("network service required".into()))?;
@@ -168,12 +175,25 @@ impl ImpresspressBuilder {
             .ok_or_else(|| RuntimeError::Config("logger service required".into()))?;
         // Sign-in needs the token secret as much as it needs the services:
         // the router (step 10) checks every credential with it.
-        let jwt_secret = self.jwt_secret.ok_or_else(|| {
-            RuntimeError::Config(format!(
-                "{} required: give the token secret to ImpresspressBuilder::jwt_secret",
-                crate::blocks::auth::JWT_SECRET_KEY
-            ))
-        })?;
+        // A runtime of named blocks has no sign-in, and a secret given to it
+        // means that its caller expects one.
+        let callers = match (named, self.jwt_secret) {
+            (None, Some(jwt_secret)) => Callers::Accounts(jwt_secret),
+            (None, None) => {
+                return Err(RuntimeError::Config(format!(
+                    "{} required: give the token secret to ImpresspressBuilder::jwt_secret",
+                    crate::blocks::auth::JWT_SECRET_KEY
+                )))
+            }
+            (Some(named), None) => Callers::Nobody(named),
+            (Some(_), Some(_)) => {
+                return Err(RuntimeError::Config(
+                    "ImpresspressBuilder::only_blocks runs without accounts, so it takes no \
+                     token secret"
+                        .into(),
+                ))
+            }
+        };
 
         // 2. Read the middleware config for the site-main flow now, before
         // `config` is moved into the config service block below. Used at step
@@ -220,7 +240,9 @@ impl ImpresspressBuilder {
             config_db,
             self.variables_snapshot.clone(),
         )?;
-        wafer_core::service_blocks::crypto::register_with(&mut wafer, crypto)?;
+        if let Some(crypto) = crypto {
+            wafer_core::service_blocks::crypto::register_with(&mut wafer, crypto)?;
+        }
 
         wafer_core::service_blocks::network::register_with(&mut wafer, network)?;
 
@@ -296,10 +318,18 @@ impl ImpresspressBuilder {
         if let Some(vec_svc) = self.extra_vector_service {
             wafer_core::service_blocks::vector::register_with(&mut wafer, vec_svc)?;
         }
+        // The blocks the caller adds to the build's own, by name.
+        let mut added: Vec<String> = self
+            .extra_blocks
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
         if let Some(emb_svc) = self.extra_embedding_service {
+            const EMBED: &str = "impresspress/transformers-embed";
             one_embedding_block(cfg!(feature = "block-fastembed"))?;
+            added.push(EMBED.to_string());
             wafer.register_block(
-                "impresspress/transformers-embed".to_string(),
+                EMBED.to_string(),
                 Arc::new(crate::blocks::transformers_embed::TransformersEmbedBlock::new(emb_svc)),
             )?;
         }
@@ -360,11 +390,16 @@ impl ImpresspressBuilder {
             )?
             .to_path_buf(),
         };
-        let mut application: Vec<String> =
-            crate::blocks::register_application_blocks(&mut wafer, &args)?
-                .into_iter()
-                .map(str::to_string)
-                .collect();
+        let registered = match &named {
+            None => crate::blocks::register_application_blocks(&mut wafer, &args)?,
+            Some(named) => {
+                let registered =
+                    crate::blocks::register_named_blocks(&mut wafer, &args, named.blocks())?;
+                check_named_blocks(named, &registered, &added, &self.extra_routes)?;
+                registered
+            }
+        };
+        let mut application: Vec<String> = registered.into_iter().map(str::to_string).collect();
 
         wafer.add_block_config(
             "wafer-run/inspector",
@@ -384,7 +419,9 @@ impl ImpresspressBuilder {
         // 6. Register the framework AuthBlock — not in the feature-block
         //    manifest because its constructor takes `Arc<dyn AuthService>`. The
         //    wrapped AuthServiceImpl holds no Context: each call hands it one.
-        crate::blocks::register_auth(&mut wafer)?;
+        if named.is_none() {
+            crate::blocks::register_auth(&mut wafer)?;
+        }
 
         // 7. Extra platform-specific blocks
         for (name, block) in self.extra_blocks {
@@ -402,7 +439,13 @@ impl ImpresspressBuilder {
         // Pass the shared lock directly — the router's Arc<dyn FeatureConfig>
         // sees post-build mutations via the same RwLock. See the doc comment
         // on `block_settings_handle()` for why this matters.
-        let feature_config: Arc<dyn FeatureConfig> = self.block_settings.clone();
+        //
+        // A runtime of named blocks has nobody who could switch a block on
+        // again, so a stored switch does not count there.
+        let feature_config: Arc<dyn FeatureConfig> = match &named {
+            None => self.block_settings.clone(),
+            Some(_) => Arc::new(AllEnabled),
+        };
         // The registration-time declarations, as the runtime lends them: one
         // list of `Arc`s, shared by the router and the body-limit block below
         // and read by the boot-time passes in between. Every reader takes the
@@ -504,14 +547,18 @@ impl ImpresspressBuilder {
         // offers is known to its block, which logs them when it starts
         // (`blocks::dev::tools::log_selection_refusals`).
 
-        let router = ImpresspressRouterBlock::with_extra_routes_arc(
-            jwt_secret,
+        let router = ImpresspressRouterBlock::for_callers(
+            callers,
             feature_config,
             Arc::clone(&block_infos),
             extra_routes.clone(),
         );
         wafer.register_block(crate::blocks::router::ROUTER_BLOCK_ID, Arc::new(router))?;
-        wafer.add_block_config(crate::blocks::router::ROUTER_BLOCK_ID, routes_cfg);
+        // What the inspector shows, which a runtime of named blocks has no
+        // address for.
+        if named.is_none() {
+            wafer.add_block_config(crate::blocks::router::ROUTER_BLOCK_ID, routes_cfg);
+        }
 
         // The site-main flow names this in a step ahead of the router, so it
         // is registered wherever that flow runs — every target, no feature
@@ -527,8 +574,9 @@ impl ImpresspressBuilder {
 
         // 11. Auto-discover WASM blocks and flow JSON files under cwd.
         //     Only available when compiled with the `wasm` feature (wasmi interpreter).
+        //     None of them is named, so a runtime of named blocks has none.
         #[cfg(feature = "wasm")]
-        {
+        if named.is_none() {
             let cwd = std::env::current_dir().map_err(|e| {
                 RuntimeError::Config(format!("failed to get current directory: {e}"))
             })?;
@@ -574,6 +622,78 @@ impl ImpresspressBuilder {
             declarations: block_infos,
         })
     }
+}
+
+/// The answer of [`ImpresspressBuilder::only_blocks`] and
+/// [`ImpresspressBuilder::own_answers`] together: `None` for a runtime with
+/// every block.
+fn named_blocks(
+    only_blocks: Option<&'static [&'static str]>,
+    own_answers: Option<&'static [&'static str]>,
+) -> Result<Option<NamedBlocks>, RuntimeError> {
+    let Some(blocks) = only_blocks else {
+        if own_answers.is_some() {
+            return Err(RuntimeError::Config(
+                "ImpresspressBuilder::own_answers belongs to ImpresspressBuilder::only_blocks; a \
+                 runtime with every block has all of its own answers"
+                    .into(),
+            ));
+        }
+        return Ok(None);
+    };
+    let own_answers = own_answers.unwrap_or(OWN_ANSWERS);
+    if let Some(unknown) = own_answers.iter().find(|a| !OWN_ANSWERS.contains(a)) {
+        return Err(RuntimeError::Config(format!(
+            "ImpresspressBuilder::own_answers: {unknown} is none of {OWN_ANSWERS:?}"
+        )));
+    }
+    // The blocks that are accounts: the sign-in pages, and the pages for an
+    // administrator, whose name the owner of the platform's tables has here.
+    for block in [
+        crate::blocks::auth_ui::AUTH_UI_BLOCK_ID,
+        crate::blocks::admin::ADMIN_BLOCK_ID,
+    ] {
+        if blocks.contains(&block) {
+            return Err(RuntimeError::Config(format!(
+                "ImpresspressBuilder::only_blocks runs without accounts, and {block} needs them"
+            )));
+        }
+    }
+    Ok(Some(NamedBlocks::new(blocks, own_answers)))
+}
+
+/// Refuse a runtime of `named` blocks that would run anything else, or leave
+/// one of them out: every name is a `registered` block of the build or an
+/// `added` one, every added one is named, and every route is public.
+fn check_named_blocks(
+    named: &NamedBlocks,
+    registered: &[&str],
+    added: &[String],
+    extra_routes: &[ExtraRoute],
+) -> Result<(), RuntimeError> {
+    let refuse = |problem: String| {
+        Err(RuntimeError::Config(format!(
+            "ImpresspressBuilder::only_blocks: {problem}"
+        )))
+    };
+    for name in named.blocks() {
+        if !registered.contains(name) && !added.iter().any(|a| a == name) {
+            return refuse(format!("this build has no block {name}"));
+        }
+    }
+    if let Some(name) = added.iter().find(|name| !named.names(name)) {
+        return refuse(format!("the block {name} was added but is not named"));
+    }
+    if let Some(route) = extra_routes
+        .iter()
+        .find(|route| route.access != RouteAccess::Public)
+    {
+        return refuse(format!(
+            "nobody can sign in, so the route {} to {} cannot ask for more than public",
+            route.prefix, route.block_name
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse an injected embedding service in a build whose

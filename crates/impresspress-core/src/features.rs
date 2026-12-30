@@ -355,7 +355,8 @@ pub fn plan_seed_decisions(
     out
 }
 
-/// All features enabled (for testing).
+/// Every block enabled, whatever a stored row says: a runtime of named blocks,
+/// where nobody could switch one on again, and tests.
 pub struct AllEnabled;
 
 impl FeatureConfig for AllEnabled {
