@@ -111,6 +111,35 @@ fn published_access<'a, B: Borrow<BlockInfo>>(
     }
 }
 
+/// The name in the descriptions of a runtime without accounts, by the stored
+/// `app_name`. Such a runtime is somebody's site and not Impresspress, so the
+/// product's name, which every database starts with, counts as no name.
+fn name_of_a_site(app_name: String) -> String {
+    match app_name.trim() {
+        "" | DEFAULT_APP_NAME => "Website".to_string(),
+        _ => app_name,
+    }
+}
+
+/// Leave out of `document`, an OpenAPI document or an agent card, what the
+/// generators write into every one and a runtime without accounts does not
+/// have: a way to sign in, and the address of an A2A interface. The card's
+/// list of interfaces stays, empty, because the A2A specification requires it.
+fn describe_without_accounts(document: &mut serde_json::Value) {
+    if let Some(components) = document
+        .get_mut("components")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        components.remove("securitySchemes");
+    }
+    if let Some(card) = document.as_object_mut() {
+        card.remove("security_schemes");
+        if let Some(interfaces) = card.get_mut("supported_interfaces") {
+            *interfaces = serde_json::json!([]);
+        }
+    }
+}
+
 /// The 413 a request whose body exceeded
 /// [`crate::streaming::MAX_REQUEST_BODY_BYTES`] is answered with.
 ///
@@ -379,7 +408,7 @@ async fn serve<B: Borrow<BlockInfo>>(
     //
     // An address of [`routing::OWN_ANSWERS`] this runtime does not answer is
     // left to the router, where no route claims it.
-    let has_own_answer = served.has_own_answer(&path);
+    let has_own_answer = served.has_own_answer(&msg, &path);
     if has_own_answer && (path == "/openapi.json" || path == "/.well-known/agent.json") {
         let is_openapi = path == "/openapi.json";
         let described_at = match crate::site_address::described_at(ctx, &msg).await {
@@ -409,6 +438,11 @@ async fn serve<B: Borrow<BlockInfo>>(
                 return crate::blocks::crud::db_error_internal(e, "discovery: app name read failed")
             }
         };
+        let project_name = if served.has_accounts() {
+            project_name
+        } else {
+            name_of_a_site(project_name)
+        };
 
         // Same block set, ceiling and resolver as the manifest below, so the
         // three projections of one declaration agree on who is told about
@@ -419,7 +453,7 @@ async fn serve<B: Borrow<BlockInfo>>(
         let caller = caller_auth_level(&msg);
         let effective_auth = published_access(ctx, block_infos, features, extra_routes, served);
 
-        let body = if is_openapi {
+        let mut body = if is_openapi {
             wafer_core::discovery::generate_openapi(
                 block_infos,
                 caller,
@@ -440,6 +474,9 @@ async fn serve<B: Borrow<BlockInfo>>(
                 &described_at.absolute,
             )
         };
+        if !served.has_accounts() {
+            describe_without_accounts(&mut body);
+        }
 
         // [SEC-073] Only emit `Access-Control-Allow-Origin: *` on plain HTTP:
         // on a developer's own machine, and where a site in a home or office

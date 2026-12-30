@@ -433,12 +433,20 @@ impl Served<'_> {
         }
     }
 
-    /// Whether `path`, one of [`OWN_ANSWERS`], is answered here.
-    pub(crate) fn has_own_answer(&self, path: &str) -> bool {
+    /// Whether the request for `path`, one of [`OWN_ANSWERS`], is answered
+    /// here. A runtime of named blocks answers a `GET` or `HEAD` there.
+    pub(crate) fn has_own_answer(&self, msg: &Message, path: &str) -> bool {
         match self {
             Self::Everything => true,
-            Self::OnlyPublic(named) => named.own_answers.contains(&path),
+            Self::OnlyPublic(named) => {
+                named.own_answers.contains(&path) && msg.action() == "retrieve"
+            }
         }
+    }
+
+    /// Whether somebody can sign in here.
+    pub(crate) fn has_accounts(&self) -> bool {
+        matches!(self, Self::Everything)
     }
 
     /// The answer at an address that does not exist here.
@@ -961,7 +969,7 @@ pub async fn route_to<B: std::borrow::Borrow<BlockInfo>>(
     //
     // Both answers belong to a runtime with accounts. In one of named blocks
     // `/` is an address like any other.
-    if path == "/" && matches!(served, Served::Everything) {
+    if path == "/" && served.has_accounts() {
         // Read through the config client, not the context snapshot. That
         // snapshot is frozen at boot, so an admin who set this key kept
         // getting the old routing until the process restarted — and on

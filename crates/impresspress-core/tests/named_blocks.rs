@@ -763,6 +763,15 @@ async fn without_the_call_nothing_changes() {
 
     let [openapi, card, manifest] = descriptions(&site, &[(header, &token)]).await;
     assert_eq!(operations(&openapi.json()), described_in_the_snapshots());
+    // Both say how to sign in, and have the product's name when none is set.
+    let bearer =
+        json!({ "bearerAuth": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT" } });
+    assert_eq!(openapi.json()["info"]["title"], "Impresspress");
+    assert_eq!(openapi.json()["components"]["securitySchemes"], bearer);
+    assert_eq!(card.json()["name"], "Impresspress");
+    assert_eq!(card.json()["security_schemes"], bearer);
+    let interfaces = card.json()["supported_interfaces"].clone();
+    assert_eq!(interfaces.as_array().map(Vec::len), Some(1));
     let tools: BTreeSet<String> = declared.iter().filter_map(|it| it.tool.clone()).collect();
     let names = |list: &Value, name: &str| -> BTreeSet<String> {
         let list = list.as_array().expect("a list").iter();

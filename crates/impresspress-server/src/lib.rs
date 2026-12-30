@@ -165,9 +165,7 @@ pub async fn run_with_overlays(
         load_dotenv(repo_root).context("refusing to start: the env file cannot be loaded")?;
 
     // 2. Initialize tracing / logging
-    let log_format = env_value("IMPRESSPRESS_LOG_FORMAT")?.unwrap_or_else(|| "text".into());
-    init_tracing(&log_format).context("initialize tracing subscriber")?;
-    tracing::info!("impresspress starting (Rust/WAFER runtime)");
+    start_logging()?;
 
     // 3. Read infrastructure config from IMPRESSPRESS_* env vars
     let mut infra = InfraConfig::from_env(repo_root)
@@ -177,13 +175,7 @@ pub async fn run_with_overlays(
             .override_port(port)
             .context("apply the --port override")?;
     }
-    tracing::info!(
-        listen = %infra.listen,
-        db = impresspress_core::migration_helper::backend_name(infra.db_type),
-        db_path = %infra.db_path,
-        storage = %infra.storage_type,
-        "infrastructure config loaded"
-    );
+    log_infrastructure(&infra);
 
     // 3b. The project's pages. Before anything is opened or made: a setting
     // that puts a file of the server among them has to leave none there.
@@ -202,6 +194,36 @@ pub async fn run_with_overlays(
     }));
     pages.refuse(repo_root, &private).with_context(serves)?;
 
+    serve(infra, listener_flow, hooks, pages).await
+}
+
+/// Set up the process's log, as `IMPRESSPRESS_LOG_FORMAT` says.
+fn start_logging() -> anyhow::Result<()> {
+    let log_format = env_value("IMPRESSPRESS_LOG_FORMAT")?.unwrap_or_else(|| "text".into());
+    init_tracing(&log_format).context("initialize tracing subscriber")?;
+    tracing::info!("impresspress starting (Rust/WAFER runtime)");
+    Ok(())
+}
+
+fn log_infrastructure(infra: &InfraConfig) {
+    tracing::info!(
+        listen = %infra.listen,
+        db = impresspress_core::migration_helper::backend_name(infra.db_type),
+        db_path = %infra.db_path,
+        storage = %infra.storage_type,
+        "infrastructure config loaded"
+    );
+}
+
+/// The part of a start after its `infra` and `pages` are known: take the
+/// blocks' settings from the process environment, open the database, start the
+/// runtime and serve until shutdown.
+async fn serve(
+    infra: InfraConfig,
+    listener_flow: &str,
+    hooks: AppHooks,
+    pages: Pages,
+) -> anyhow::Result<()> {
     // 4. Collect app config vars from env (every key carrying `__`; the
     // declared ones are seeded into the variables table below).
     let app_env = collect_app_env_vars()?;
