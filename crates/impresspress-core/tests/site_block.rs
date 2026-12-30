@@ -609,8 +609,7 @@ async fn undo_to_a_version_with_a_damaged_file_changes_nothing() {
     let read = store::get(&site.ctx, &sha256).await;
     assert_eq!(read.expect_err("damaged").code, ErrorCode::DataLoss);
 
-    let missing = NotPublished::Missing(vec![sha256]);
-    assert_eq!(site.undo(2).await, Err(missing));
+    assert_eq!(site.undo(2).await, Err(NotPublished::Damaged));
     let live = versions::live(&site.ctx).await.expect("read it");
     assert_eq!(live, Some(second));
     assert_eq!(site.kept().await, [1, 2]);
@@ -1528,13 +1527,73 @@ async fn undo_steps_over_a_version_that_cannot_be_read() {
 
 /// With nothing else to go back to, the damage is said and not hidden.
 #[tokio::test]
-async fn undo_to_nothing_but_damage_is_an_error() {
+async fn undo_to_nothing_but_damage_says_so() {
     let site = Site::new().await;
     site.publish_many(2).await;
     damage_version(&site, 1).await;
-    let stopped = versions::undo(&site.ctx, &site.shared, 2).await;
-    assert_eq!(stopped.expect_err("damaged").code, ErrorCode::DataLoss);
+    assert_eq!(site.undo(2).await, Err(NotPublished::Damaged));
     assert_eq!(site.page("/").await, (200, "page 2".into()));
+}
+
+/// Undo reads the files without holding anybody up. When the site changed in the
+/// meantime, it does nothing more.
+#[tokio::test]
+async fn undo_does_not_hold_up_another_one() {
+    let site = Arc::new(Site::new().await);
+    site.publish_many(3).await;
+    let other = site.clone();
+    let between = Odd::before(&site.ctx, "storage.get_streaming", async move {
+        assert_eq!(other.undo(3).await.expect("version 2").number, 4);
+        assert_eq!(other.undo(4).await.expect("version 1").number, 5);
+    });
+    let late = versions::undo(&between, &site.shared, 3);
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(20), late).await;
+    let late = waited.expect("nobody waits").expect("the database works");
+    let live = versions::live(&site.ctx).await.expect("read it");
+    assert_eq!(late, Err(NotPublished::Outdated { live }));
+    assert_eq!((site.live().await, site.kept().await), (5, vec![5]));
+    assert_eq!(site.page("/").await, (200, "page 1".into()));
+}
+
+/// Even the row of the file is gone, so nothing can say that it is damaged.
+#[tokio::test]
+async fn undo_steps_over_a_version_with_a_file_nobody_knows() {
+    let site = Site::new().await;
+    site.publish_many(3).await;
+    site.lose("page 2").await;
+    db::delete(&site.ctx, store::TABLE, &sha256_hex(b"page 2"))
+        .await
+        .expect("delete its row");
+    let undo = tokio::time::timeout(std::time::Duration::from_secs(20), site.undo(3));
+    let undone = undo.await.expect("it has an end").expect("version 1");
+    assert_eq!((undone.number, undone.back_to), (4, 0));
+    assert_eq!(site.page("/").await, (200, "page 1".into()));
+}
+
+/// A store that does not answer, or does not show yet what it was just given,
+/// says nothing about the file. So undo waits for it and steps over nothing.
+#[tokio::test]
+async fn undo_steps_over_nothing_when_the_store_does_not_answer() {
+    let site = Site::new().await;
+    site.publish_many(3).await;
+    let outage = WaferError::new(ErrorCode::Unavailable, "no answer");
+    let reads = vec!["storage.get_streaming"];
+    let ctx = site.ctx.clone();
+    let silent = FailingServiceOpContext::failing_with(ctx, "wafer-run/storage", reads, outage);
+    let stopped = versions::undo(&silent, &site.shared, 3).await;
+    assert_eq!(stopped.expect_err("no answer").code, ErrorCode::Unavailable);
+
+    site.lose("page 2").await;
+    let stopped = versions::undo(&site.ctx, &site.shared, 3).await;
+    assert_eq!(stopped.expect_err("too early").code, ErrorCode::NotFound);
+    assert_eq!(site.kept().await, [1, 2, 3]);
+    assert_eq!(site.page("/").await, (200, "page 3".into()));
+
+    // Once it had its time, the file is gone.
+    let written = Utc::now() - Duration::minutes(11);
+    site.set_time("page 2", "stored_at", written).await;
+    assert_eq!(site.undo(3).await.expect("version 1").number, 4);
+    assert_eq!(site.page("/").await, (200, "page 1".into()));
 }
 
 /// Sending a file again is wanting it.

@@ -5,8 +5,11 @@
 //! that are missing ([`put_file`]), then the list again to [`publish`]. Each
 //! step can be asked again when its answer got lost.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use wafer_block::wire::storage::STORAGE_FULL;
 use wafer_run::{context::Context, ErrorCode, InputStream, Message, OutputStream, WaferError};
 
 use super::{
@@ -26,7 +29,7 @@ use crate::{
 #[derive(Serialize)]
 struct Online {
     live: Option<Version>,
-    /// What *Undo* brings back.
+    /// What *Undo* brings back, as far as damage is known.
     undo_to: Option<Earlier>,
     limits: Limits,
 }
@@ -40,15 +43,14 @@ struct Earlier {
 /// `GET /b/site/api/versions`.
 pub(super) async fn online(ctx: &dyn Context) -> Result<OutputStream, WaferError> {
     let live = versions::live(ctx).await?;
-    let undo_to = match versions::before(ctx, live.as_ref()).await {
-        Ok(earlier) => earlier.map(|earlier| Earlier {
-            number: earlier.number,
-            published_at: earlier.published_at,
-        }),
-        // No earlier version can be read. What is online can be.
-        Err(e) if e.code == ErrorCode::DataLoss => None,
-        Err(e) => return Err(e),
+    let earlier = match &live {
+        Some(live) => versions::earlier(ctx, live).await?,
+        None => Vec::new(),
     };
+    let undo_to = earlier.into_iter().flatten().next().map(|earlier| Earlier {
+        number: earlier.number,
+        published_at: earlier.published_at,
+    });
     Ok(ok_json(&Online {
         live,
         undo_to,
@@ -93,24 +95,28 @@ pub(super) async fn check(
         ..Check::default()
     };
     let online = live.map_or(Vec::new(), |live| live.files);
-    for file in &files {
-        match online.iter().find(|old| old.path == file.path) {
-            None => check.added.push(file.path.clone()),
-            Some(old) if old.sha256 != file.sha256 => check.changed.push(file.path.clone()),
+    let (old, new) = (by_path(&online), by_path(&files));
+    for (path, sha256) in &new {
+        match old.get(path) {
+            None => check.added.push(path.to_string()),
+            Some(old) if old != sha256 => check.changed.push(path.to_string()),
             Some(_) => {}
         }
     }
-    check.removed = online
-        .into_iter()
-        .map(|old| old.path)
-        .filter(|path| files.iter().all(|file| file.path != *path))
-        .collect();
+    let removed = old.keys().filter(|path| !new.contains_key(*path));
+    check.removed = removed.map(ToString::to_string).collect();
     match versions::can_go_live(ctx, &files).await? {
         Err(NotPublished::Refused(why)) => check.refused = why,
         Err(NotPublished::Missing(files)) => check.missing = files,
         _ => {}
     }
     Ok(ok_json(&check))
+}
+
+/// The SHA-256 of each of `files`.
+fn by_path(files: &[FileEntry]) -> BTreeMap<&str, &str> {
+    let files = files.iter();
+    files.map(|file| (&*file.path, &*file.sha256)).collect()
 }
 
 /// Whether each of `files` is named by a SHA-256.
@@ -141,7 +147,10 @@ pub(super) async fn put_file(
     }
     match store::put(ctx, shared, sha256, &bytes).await {
         Ok(()) => Ok(ResponseBuilder::new().status(204).empty()),
-        Err(e) if e.code == ErrorCode::ResourceExhausted => {
+        // The store is full, or the site has kept as much as it may.
+        Err(e)
+            if e.detail_code() == Some(STORAGE_FULL) || e.code == ErrorCode::ResourceExhausted =>
+        {
             tracing::warn!(error = %e, "site: a file was not taken");
             Ok(refused(507, "no_room"))
         }
@@ -205,12 +214,8 @@ pub(super) async fn undo(
         Ok(sent) => sent,
         Err(refused) => return Ok(refused),
     };
-    Ok(match versions::undo(ctx, shared, sent.base).await? {
-        Ok(version) => created(version),
-        // The page has none of its files to send. The site stays as it is.
-        Err(NotPublished::Missing(_)) => refused(409, "damaged"),
-        Err(why) => not_published(why),
-    })
+    let undone = versions::undo(ctx, shared, sent.base).await?;
+    Ok(undone.map_or_else(not_published, created))
 }
 
 fn created(version: Version) -> OutputStream {
@@ -224,6 +229,8 @@ fn not_published(why: NotPublished) -> OutputStream {
         NotPublished::Missing(files) => (409, json!({ "error": "missing", "files": files })),
         NotPublished::Refused(why) => (400, json!({ "error": "refused", "refused": why })),
         NotPublished::NothingToUndo => return refused(409, "nothing_to_undo"),
+        // The page has none of their files to send. The site stays as it is.
+        NotPublished::Damaged => return refused(409, "damaged"),
     };
     ResponseBuilder::new().status(status).json(&answer)
 }
@@ -278,6 +285,11 @@ mod tests {
         ("POST", "versions".into(), body.to_string().into())
     }
 
+    fn undo(base: i64) -> Request {
+        let body = json!({ "base": base }).to_string();
+        ("POST", "undo".into(), body.into())
+    }
+
     impl Site {
         async fn new() -> Self {
             let ctx = TestContext::with_site().await;
@@ -330,8 +342,9 @@ mod tests {
         }
 
         /// The answers to two requests, the second of which comes when the
-        /// first has read which version is live and has done nothing yet.
-        async fn at_once(&self, first: Request, second: Request) -> [Answer; 2] {
+        /// first has the lock: it has read the versions `reads` times, the last
+        /// time to see which one is live, and has done nothing yet.
+        async fn at_once(&self, first: Request, second: Request, reads: usize) -> [Answer; 2] {
             let waiting = Arc::new(Mutex::new(None));
             let (other, is_waiting) = (self.clone(), waiting.clone());
             let table = versions::TABLE;
@@ -346,10 +359,20 @@ mod tests {
                     assert!(on_its_way.fired(), "the second is on its way");
                     assert!(!second.is_finished(), "and waits for the first");
                     *is_waiting.lock().unwrap() = Some(second);
-                });
+                })
+                .skipping(reads - 1);
             let first = self.ask(&meanwhile, first).await;
             let second = waiting.lock().unwrap().take().expect("it was sent");
             [first, second.await.expect("it is answered")]
+        }
+
+        /// Three versions of one page each: one, two and three.
+        async fn publish_three(&self) {
+            for (base, content) in [(0, "one"), (1, "two"), (2, "three")] {
+                self.send_all(&page(content)).await;
+                let published = self.ask(&self.ctx, publication(base, &page(content)));
+                assert_eq!(published.await.0, 201);
+            }
         }
 
         async fn live(&self) -> Version {
@@ -368,7 +391,7 @@ mod tests {
         let (one, other) = (page("one"), page("other"));
         site.send_all(&[&one[..], &other].concat()).await;
         let answers = site
-            .at_once(publication(0, &one), publication(0, &other))
+            .at_once(publication(0, &one), publication(0, &other), 1)
             .await;
         let live = json!(site.live().await);
         assert_eq!(live["files"], list(&one));
@@ -383,7 +406,7 @@ mod tests {
         let site = Site::new().await;
         site.send_all(&page("one")).await;
         let request = publication(0, &page("one"));
-        let answers = site.at_once(request.clone(), request).await;
+        let answers = site.at_once(request.clone(), request, 1).await;
         let live = json!(site.live().await);
         assert_eq!(live["number"], 1);
         assert_eq!(answers, [(201, live.clone()), (200, live)]);
@@ -392,13 +415,8 @@ mod tests {
     #[tokio::test]
     async fn undo_pressed_twice_at_once_undoes_once() {
         let site = Site::new().await;
-        for (base, content) in [(0, "one"), (1, "two"), (2, "three")] {
-            site.send_all(&page(content)).await;
-            let published = site.ask(&site.ctx, publication(base, &page(content)));
-            assert_eq!(published.await.0, 201);
-        }
-        let undo = ("POST", "undo".to_string(), br#"{"base":3}"#.to_vec());
-        let answers = site.at_once(undo.clone(), undo).await;
+        site.publish_three().await;
+        let answers = site.at_once(undo(3), undo(3), 3).await;
         let live = json!(site.live().await);
         assert_eq!(live["files"], list(&page("two")));
         let outdated = json!({ "error": "outdated", "live": live });
@@ -415,7 +433,9 @@ mod tests {
         let published = page(&"a".repeat(600 * 1024));
         let sent = "b".repeat(600 * 1024);
         site.send_all(&published).await;
-        let answers = site.at_once(publication(0, &published), send(&sent)).await;
+        let answers = site
+            .at_once(publication(0, &published), send(&sent), 1)
+            .await;
         assert_eq!(answers.map(|(status, _)| status), [201, 204]);
         for content in [&published[0], &sent] {
             let read = store::get(&site.ctx, &sha256_hex(content.as_bytes())).await;
@@ -474,6 +494,13 @@ mod tests {
             let upload = queries(send(&contents[0]), 204).await;
             let publish = queries(publication(0, &contents), 201).await;
             assert_eq!([check, upload, publish], [5, 5, 9], "{count} files");
+
+            // The undo reads each of them again.
+            site.send_all(&page("two")).await;
+            assert_eq!(queries(publication(1, &page("two")), 201).await, publish);
+            let online = queries(("GET", "versions".into(), vec![]), 200).await;
+            let undo = queries(undo(2), 201).await;
+            assert_eq!([online, undo], [5, 13], "{count} files");
         }
     }
 }

@@ -270,7 +270,8 @@ fn has_an_address(path: &str) -> bool {
 
 /// Every rule for a whole site: a sentence for each reason why `files`, each a
 /// path without a leading `/` and a size in bytes, cannot go online as one.
-/// Empty when they can.
+/// Empty when they can. Too many files is the only sentence then, so that a
+/// list of any length is answered at once.
 ///
 /// A path that is no path in a site gets that one sentence and is not looked
 /// at any further.
@@ -278,12 +279,17 @@ pub fn refusals<'a>(
     limits: &Limits,
     files: impl IntoIterator<Item = (&'a str, u64)>,
 ) -> Vec<String> {
+    let files: Vec<_> = files.into_iter().collect();
+    if files.len() > limits.max_files {
+        return vec![too_many_files(limits)];
+    }
     let mut refused = Vec::new();
-    let mut count = 0;
+    if files.is_empty() {
+        refused.push("A site has at least one file.".to_string());
+    }
     let mut bytes = 0_u64;
     let mut times: BTreeMap<&str, usize> = BTreeMap::new();
     for (path, size) in files {
-        count += 1;
         bytes = bytes.saturating_add(size);
         if let Err(error) = check_path(path) {
             refused.push(format!("{:?}: {error}", shown(path)));
@@ -320,12 +326,6 @@ pub fn refusals<'a>(
         refused.push(format!("{path} is a file and a folder at once."));
     }
 
-    if count == 0 {
-        refused.push("A site has at least one file.".to_string());
-    }
-    if count > limits.max_files {
-        refused.push(too_many_files(limits));
-    }
     if bytes > limits.max_site_bytes {
         refused.push(too_large(limits, bytes));
     }

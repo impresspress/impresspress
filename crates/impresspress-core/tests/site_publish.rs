@@ -225,6 +225,74 @@ async fn pressing_undo_twice_on_one_page_undoes_once() {
     assert_eq!(page(&site, "/").await, (200, "two".into()));
 }
 
+impl Site {
+    /// Put something else in the place of the file with `content`.
+    async fn damage(&self, content: &str) {
+        let sha256 = sha256_hex(content.as_bytes());
+        self.ctx
+            .storage_put(SiteBlock::BLOCK_NAME, FOLDER, &sha256, b"garbage", "x/y")
+            .await
+            .expect("damage it");
+    }
+}
+
+/// A site at version 3. All three have the same style.
+async fn with_three_versions() -> (Site, Browser) {
+    let (site, mut owner) = Site::with_key_1().await;
+    for (base, page) in [(0, "one"), (1, "two"), (2, "three")] {
+        let files = [("index.html", page), ("style.css", "the style")];
+        owner.publish(&site, base, &files).await;
+    }
+    (site, owner)
+}
+
+/// The list says beforehand which version it will be, and changes nothing.
+#[tokio::test]
+async fn undo_steps_over_a_version_with_a_damaged_file() {
+    let (site, mut owner) = with_three_versions().await;
+    assert_eq!(owner.online(&site).await["undo_to"]["number"], 2);
+    site.damage("two").await;
+    let address = file_address("two");
+    let read = owner.ask(&site, "GET", &address, &Value::Null).await;
+    refuses(&read, 503, "unreadable");
+
+    let files = async || format!("{:?}", site.rows(store::TABLE).await);
+    let before = files().await;
+    assert_eq!(owner.online(&site).await["undo_to"]["number"], 1);
+    assert_eq!(files().await, before);
+
+    let undone = owner.undo(&site, 3).await;
+    assert_eq!(undone.status, 201, "{}", text(&undone));
+    assert_eq!(json(&undone)["back_to"], 0);
+    assert_eq!(page(&site, "/").await, (200, "one".into()));
+}
+
+/// Nobody has read the damaged file yet. Undo does, before anything goes
+/// online, and what is online already it does not read.
+#[tokio::test]
+async fn undo_reads_what_it_brings_back() {
+    let (site, mut owner) = with_three_versions().await;
+    site.damage("two").await;
+    let read_before = site.ctx.storage_reads().len();
+    let undone = owner.undo(&site, 3).await;
+    assert_eq!(undone.status, 201, "{}", text(&undone));
+    let reads = site.ctx.storage_reads().split_off(read_before);
+    let read: Vec<_> = reads.iter().filter_map(|r| r.rsplit('/').next()).collect();
+    assert_eq!(read, [sha256_hex(b"two"), sha256_hex(b"one")]);
+    assert_eq!(page(&site, "/").await, (200, "one".into()));
+
+    // And with no whole version left, the site stays.
+    let (site, mut owner) = with_three_versions().await;
+    for content in ["one", "two"] {
+        site.damage(content).await;
+    }
+    let live = owner.online(&site).await["live"].clone();
+    refuses(&owner.undo(&site, 3).await, 409, "damaged");
+    let online = owner.online(&site).await;
+    assert_eq!((&online["live"], &online["undo_to"]), (&live, &Value::Null));
+    assert_eq!(page(&site, "/").await, (200, "three".into()));
+}
+
 /// The page cannot send a file of an earlier version, so it is told something
 /// else than when one of its own is missing.
 #[tokio::test]
@@ -232,11 +300,7 @@ async fn undo_to_a_damaged_version_says_so_and_leaves_the_site() {
     let (site, mut owner) = Site::with_key_1().await;
     owner.publish(&site, 0, FIRST).await;
     let second = owner.publish(&site, 1, SECOND).await;
-    let sha256 = sha256_hex(b"first page");
-    site.ctx
-        .storage_put(SiteBlock::BLOCK_NAME, FOLDER, &sha256, b"garbage", "x/y")
-        .await
-        .expect("damage it");
+    site.damage("first page").await;
     // Whoever reads it finds that out.
     let address = file_address("first page");
     let read = owner.ask(&site, "GET", &address, &Value::Null).await;
@@ -327,6 +391,20 @@ async fn the_rules_hold_at_the_check_and_again_at_publishing() {
     assert_eq!(owner.online(&site).await["live"], first);
 }
 
+/// Nothing else is said about a list that is too long, so nothing else is
+/// looked at.
+#[tokio::test]
+async fn too_many_files_are_refused_for_that_alone() {
+    let (site, mut owner) = Site::with_key_1().await;
+    let paths: Vec<_> = (0..101).map(|n| format!("b/{n}.js")).collect();
+    let contents = vec!["x".to_string(); 101];
+    let files = list(&files(&paths, &contents));
+    let why = ["A site holds at most 100 files."];
+    let check = owner.check(&site, &files).await;
+    assert_eq!(check["refused"], json!(why));
+    assert_eq!(refusal(&owner.post(&site, 0, &files).await), why);
+}
+
 #[tokio::test]
 async fn sizes_are_the_stored_ones() {
     let (site, mut owner) = Site::with_key_1().await;
@@ -407,6 +485,33 @@ async fn a_file_larger_than_a_file_can_be_is_refused() {
     let (site, mut owner) = Site::with_key_1_and(&settings).await;
     let more = "x".repeat(1024 * 1024 + 1);
     refuses(&owner.put(&site, &more).await, 413, "too_large");
+}
+
+/// The disk is full, or the site has kept as much as it may.
+#[tokio::test]
+async fn a_file_without_room_for_it_is_refused() {
+    let (site, mut owner) = Site::with_key_1().await;
+    site.ctx.fill_storage_after(0, "no space left on device");
+    refuses(&owner.put(&site, "a page").await, 507, "no_room");
+    site.ctx.free_storage();
+    assert_eq!(owner.put(&site, "a page").await.status, 204);
+
+    // Beside a version that cannot be read no old file is deleted.
+    let settings = [(MAX_SITE_MB_KEY, "1"), (MAX_FILE_KB_KEY, "1024")];
+    let (site, mut owner) = Site::with_key_1_and(&settings).await;
+    owner.publish(&site, 0, FIRST).await;
+    owner.publish(&site, 1, SECOND).await;
+    let rows = site.rows(versions::TABLE).await;
+    let first = rows.iter().find(|row| row.data["number"] == 1);
+    let damage = json_map(json!({ "files": "no list" }));
+    db::update(&site.ctx, versions::TABLE, &first.expect("it").id, damage)
+        .await
+        .expect("damage it");
+    let megabyte = |n: usize| format!("{n:04}{}", "x".repeat(1024 * 1024 - 4));
+    for n in 0..22 {
+        assert_eq!(owner.put(&site, &megabyte(n)).await.status, 204, "{n}");
+    }
+    refuses(&owner.put(&site, &megabyte(22)).await, 507, "no_room");
 }
 
 /// A page that stays open while a large site is sent keeps its first files.

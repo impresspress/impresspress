@@ -86,8 +86,9 @@ pub(super) const ROUTES: &[Row] = &[
     session(HttpMethod::Post, "/b/site/api/undo", Route::Undo)
         .summary("Put the version before the live one back")
         .description(
-            "Again, it goes back one more step, up to 20 versions in all. An undo cannot be \
-             undone: the version it takes away is not kept.",
+            "Again, it goes back one more step, up to 20 versions in all. A version with a \
+             damaged file is stepped over. An undo cannot be undone: the version it takes away \
+             is not kept.",
         ),
 ];
 
