@@ -588,6 +588,8 @@ while IFS= read -r file; do
   while IFS= read -r match; do
     [ -z "$match" ] && continue
     match="${match#platform_state::}"
+    # As above.
+    [ "$match" = "block::" ] && continue
     modules="$modules ${match%::}"
   done < <(grep -oE "platform_state::[a-z_]+::" "$file" 2>/dev/null || true)
   [ -z "${modules// /}" ] && continue

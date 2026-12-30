@@ -74,19 +74,19 @@ pub(crate) fn table_grants_for_every_block() -> Vec<ResourceGrant> {
     ]
 }
 
-/// The services every block may use: network and crypto.
+/// The services every block may use: network and crypto. These are defaults
+/// declared in code: the permissions pages list them and cannot change them,
+/// and a grant an operator adds there only ever adds access. Restricting one
+/// means changing this function.
 pub(crate) fn service_grants_for_every_block() -> Vec<ResourceGrant> {
     vec![
         // Default: allow all blocks to make outbound network requests.
-        // Remove this grant via the admin UI to restrict network access.
         ResourceGrant::read("*", "*").typed(wafer_run::ResourceType::Network),
         // Default: allow all blocks to perform any crypto operation
         // (hash/compare_hash/sign/verify/random_bytes). The runtime
         // already isolates JWT signing keys per caller via HKDF
         // (SEC-016), so this wildcard does not let a block forge
-        // another block's tokens. Tighten via the admin UI (e.g.
-        // restrict sign/verify to specific blocks) if a deployment
-        // wants per-op control.
+        // another block's tokens.
         ResourceGrant::read_write("*", "*").typed(wafer_run::ResourceType::Crypto),
     ]
 }

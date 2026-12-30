@@ -1567,8 +1567,7 @@ mod grant_tests {
 
     /// What the block declares about the platform's tables, written out: the
     /// tables, the blocks it calls, and every grant with its access and type,
-    /// in the order the permissions pages list them. Table names stand
-    /// without their `impresspress__admin__` prefix.
+    /// in the order the permissions pages list them.
     #[test]
     fn the_admin_block_declares_what_it_declared() {
         use wafer_block::GrantWrite::{self, Append, Full, None as Read};
@@ -1607,37 +1606,58 @@ mod grant_tests {
             .iter()
             .all(|c| c.fields.is_empty() && c.indexes.is_empty()));
 
-        let grants: Vec<(&str, &str, GrantWrite, Option<ResourceType>)> = info
+        let grants: Vec<(&str, String, GrantWrite, Option<ResourceType>)> = info
             .grants
             .iter()
             .map(|g| {
                 (
                     g.grantee.as_str(),
-                    g.resource.strip_prefix(PREFIX).unwrap_or(&g.resource),
+                    g.resource.clone(),
                     g.write,
                     g.resource_type.clone(),
                 )
             })
             .collect();
+        let table = |name: &str| format!("{PREFIX}{name}");
         let db = Some(ResourceType::Db);
         assert_eq!(
             grants,
             [
-                ("wafer-run/auth", "user_roles", Read, None),
-                ("wafer-run/auth", "user_roles", Append, db.clone()),
-                ("impresspress/auth-ui", "user_roles", Read, None),
-                ("impresspress/auth-ui", "user_roles", Append, db.clone()),
-                ("impresspress/router", "user_roles", Read, None),
-                ("*", "block_settings", Full, None),
-                ("*", "applied_migrations", Read, None),
-                ("*", "storage_access_logs", Full, None),
-                ("*", "request_logs", Full, None),
-                ("impresspress/userportal", "audit_logs", Append, db.clone()),
-                ("impresspress/products", "audit_logs", Append, db.clone()),
-                ("impresspress/legalpages", "audit_logs", Append, db.clone()),
-                ("impresspress/auth-ui", "audit_logs", Append, db),
-                ("*", "*", Read, Some(ResourceType::Network)),
-                ("*", "*", Full, Some(ResourceType::Crypto)),
+                ("wafer-run/auth", table("user_roles"), Read, None),
+                ("wafer-run/auth", table("user_roles"), Append, db.clone()),
+                ("impresspress/auth-ui", table("user_roles"), Read, None),
+                (
+                    "impresspress/auth-ui",
+                    table("user_roles"),
+                    Append,
+                    db.clone()
+                ),
+                ("impresspress/router", table("user_roles"), Read, None),
+                ("*", table("block_settings"), Full, None),
+                ("*", table("applied_migrations"), Read, None),
+                ("*", table("storage_access_logs"), Full, None),
+                ("*", table("request_logs"), Full, None),
+                (
+                    "impresspress/userportal",
+                    table("audit_logs"),
+                    Append,
+                    db.clone()
+                ),
+                (
+                    "impresspress/products",
+                    table("audit_logs"),
+                    Append,
+                    db.clone()
+                ),
+                (
+                    "impresspress/legalpages",
+                    table("audit_logs"),
+                    Append,
+                    db.clone()
+                ),
+                ("impresspress/auth-ui", table("audit_logs"), Append, db),
+                ("*", "*".to_string(), Read, Some(ResourceType::Network)),
+                ("*", "*".to_string(), Full, Some(ResourceType::Crypto)),
             ]
         );
     }
