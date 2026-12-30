@@ -12,7 +12,7 @@ use wafer_run::{context::Context, HttpMethod, InputStream, Message, OutputStream
 use super::{
     guard::{Guard, Refused},
     keys::{self, Authority, KeyRefusal},
-    page, publish, sessions, with_headers, SiteShared,
+    messages, page, publish, sessions, with_headers, SiteShared,
 };
 use crate::{
     blocks::crud,
@@ -36,6 +36,8 @@ pub(super) enum Route {
     GetFile,
     Publish,
     Undo,
+    Messages,
+    TakeMessagesIn,
 }
 
 type Row = EndpointRoute<(Guard, Route)>;
@@ -90,6 +92,14 @@ pub(super) const ROUTES: &[Row] = &[
              damaged file is stepped over. An undo cannot be undone: the version it takes away \
              is not kept.",
         ),
+    session(HttpMethod::Get, "/b/site/api/messages", Route::Messages)
+        .summary("The messages sent with the contact form, newest first"),
+    session(
+        HttpMethod::Post,
+        "/b/site/api/messages",
+        Route::TakeMessagesIn,
+    )
+    .summary("Take in messages of another site, 1 to 100 at a time"),
 ];
 
 /// The answer to `msg`. A browser keeps none of them, except the page's own
@@ -139,6 +149,8 @@ async fn handle(
         Route::GetFile => publish::get_file(ctx, msg).await,
         Route::Publish => publish::publish(ctx, shared, msg, input).await,
         Route::Undo => publish::undo(ctx, shared, msg, input).await,
+        Route::Messages => Ok(messages::list(ctx, msg).await),
+        Route::TakeMessagesIn => messages::take_in(ctx, msg, input).await,
     };
     answer.unwrap_or_else(failed)
 }

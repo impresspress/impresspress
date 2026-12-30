@@ -70,7 +70,7 @@ use super::{
     workspace::{self, FileEntry, Workspace},
     DevShared,
 };
-use crate::{pages_site, stored_content};
+use crate::{pages_site, stored_content, util::at_most};
 
 /// The most bytes a list can have: [`paths::MAX_FILES`] entries, each with its
 /// path twice, a hash and a size. What is longer is no list, and is not read
@@ -203,7 +203,7 @@ async fn is_list(ctx: &dyn Context) -> Result<bool, WaferError> {
         Err(e) if e.code == ErrorCode::NotFound => return Ok(true),
         Err(e) => return Err(e),
     };
-    let bytes = stored_content::at_most(MAX_LIST_BYTES, body.info().size, body).await?;
+    let bytes = at_most(MAX_LIST_BYTES, body.info().size, body).await?;
     let list = bytes.and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
     Ok(list.is_some_and(|list| list["files"].is_object()))
 }

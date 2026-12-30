@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 
+use futures::{Stream, StreamExt};
 use wafer_core::clients::database::{Record, RecordData};
+use wafer_run::WaferError;
 /// Hashing/hex helpers re-exported from `wafer_block` (the single canonical
 /// implementation). Re-exported here so the many `util::{hex_encode, sha256,
 /// sha256_hex}` call sites across the blocks keep one import path.
@@ -823,6 +825,33 @@ pub fn parse_body_value(data: &[u8]) -> Result<serde_json::Value, serde_json::Er
         obj.insert(k, serde_json::Value::String(v));
     }
     Ok(serde_json::Value::Object(obj))
+}
+
+/// `body`, whole, or `None` when it has more than `max_bytes`.
+///
+/// `size` is what the sender says it has, a store or a client. When that is too
+/// much already, nothing is read: an object that went wrong while it was stored
+/// can be as large as the memory of the program that stored it, and a start that
+/// looks at a hundred of those must not read them all. A sender of more than it
+/// said is stopped there.
+pub async fn at_most(
+    max_bytes: usize,
+    size: i64,
+    body: impl Stream<Item = Result<Vec<u8>, WaferError>>,
+) -> Result<Option<Vec<u8>>, WaferError> {
+    let size = usize::try_from(size).unwrap_or(0);
+    if size > max_bytes {
+        return Ok(None);
+    }
+    let mut body = std::pin::pin!(body);
+    let mut bytes = Vec::with_capacity(size);
+    while let Some(chunk) = body.next().await {
+        bytes.extend_from_slice(&chunk?);
+        if bytes.len() > max_bytes {
+            return Ok(None);
+        }
+    }
+    Ok(Some(bytes))
 }
 
 /// Whether `value`, trimmed, can be an e-mail address somebody typed: at most

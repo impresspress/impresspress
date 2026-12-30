@@ -14,7 +14,9 @@ pub mod migrations;
 mod pages;
 pub mod service;
 
-use service::{ListQuery, MessageList, MessageRequest, Refusal};
+use service::{
+    ImportRequest, Imported, ListQuery, MessageList, MessageRequest, NotImported, Refusal,
+};
 use wafer_run::{
     context::Context, BlockInfo, CollectionSchema, HttpMethod, InputStream, InstanceMode, Message,
     OutputStream,
@@ -25,7 +27,8 @@ use crate::{
     csrf::ORIGIN_BLOCKED_REASON,
     endpoint_match::{self, request_schema_of, response_schema_of, EndpointRoute},
     http::{
-        err_forbidden, err_payload_too_large, is_media_type, ok_json, redirect, ResponseBuilder,
+        err_bad_request, err_forbidden, err_payload_too_large, err_unsupported_media_type,
+        is_media_type, ok_json, redirect, ResponseBuilder,
     },
     pages_site::{CONTACT_FORM_MESSAGES, CONTACT_FORM_SCRIPT},
 };
@@ -39,6 +42,7 @@ enum Route {
     Sent,
     Post,
     List,
+    Import,
 }
 
 /// The block's HTTP surface: what `handle()` dispatches on and what
@@ -65,6 +69,16 @@ const ROUTES: &[EndpointRoute<Route>] = &[
         .query_params(request_schema_of::<ListQuery>)
         .output(response_schema_of::<MessageList>)
         .tags(&["contact"]),
+    EndpointRoute::admin(HttpMethod::Post, IMPORT, Route::Import)
+        .summary("Take in messages that another site's contact form took")
+        .description(
+            "1 to 100 at a time, each with the time it was sent. One that is here already is \
+             not stored again. 400 names the first message that breaks a rule of the form by \
+             its index, and its fields; then none is stored",
+        )
+        .input(request_schema_of::<ImportRequest>)
+        .output(response_schema_of::<Imported>)
+        .tags(&["contact"]),
 ];
 
 /// The answer to a message that was taken.
@@ -77,8 +91,11 @@ struct Received {
 /// The answer to a message with fields that are wrong.
 #[derive(serde::Serialize)]
 struct WrongFields {
-    fields: Vec<service::Field>,
+    fields: Vec<&'static str>,
 }
+
+/// Where messages of another site are taken in.
+pub const IMPORT: &str = "/b/contact/api/messages/import";
 
 crate::impresspress_feature_block! {
     /// The contact form and its messages (`impresspress/contact`).
@@ -125,6 +142,7 @@ crate::impresspress_feature_block! {
                 Ok(list) => ok_json(&list),
                 Err(e) => crud::db_error_internal(e, "contact: the messages were not read"),
             },
+            Route::Import => import(ctx, &msg, input).await,
         }
     },
     lifecycle: |_this, ctx, event| {
@@ -186,10 +204,26 @@ async fn post(
             .json(&Received { received: true }),
         Err(Refusal::TooLarge) => err_payload_too_large("The message is too large"),
         Err(Refusal::FromElsewhere) => err_forbidden(ORIGIN_BLOCKED_REASON),
-        Err(Refusal::Fields(fields)) => ResponseBuilder::new()
-            .status(400)
-            .json(&WrongFields { fields }),
+        Err(Refusal::Fields(fields)) => ResponseBuilder::new().status(400).json(&WrongFields {
+            fields: fields.into_iter().map(service::Field::name).collect(),
+        }),
         Err(Refusal::Answer(answer)) => answer,
+    }
+}
+
+/// `POST /b/contact/api/messages/import`. No answer quotes a message.
+async fn import(ctx: &dyn Context, msg: &Message, input: InputStream) -> OutputStream {
+    if !is_media_type(msg.header("content-type"), "application/json") {
+        return err_unsupported_media_type("Content-Type must be application/json");
+    }
+    match service::import(ctx, msg, input).await {
+        Ok(Ok(imported)) => ok_json(&imported),
+        Ok(Err(NotImported::TooLarge)) => err_payload_too_large("The messages are too large"),
+        Ok(Err(NotImported::NotUnderstood)) => {
+            err_bad_request("The body must hold a list of 1 to 100 messages")
+        }
+        Ok(Err(NotImported::Wrong(wrong))) => ResponseBuilder::new().status(400).json(&wrong),
+        Err(e) => crud::db_error_internal(e, "contact: the messages were not all stored"),
     }
 }
 

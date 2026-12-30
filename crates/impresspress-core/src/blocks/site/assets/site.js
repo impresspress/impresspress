@@ -4,12 +4,14 @@
 // A key or a code is in this script and on the page, and in the body of the one
 // request that needs it. It is never in an address that is sent, nor stored.
 
+import { messagesFrom, showMessages } from './messages.js';
 import { fingerprint, make } from './secrets.js';
 
 const HERE = '/b/site';
 const NO_ANSWER = 'The site did not answer. Please check your connection and try again.';
 const NOT_TAKEN = 'The site did not take this. Please close this page and open it again.';
 const NOT_THIS_KEY = 'That is not the key of this site.';
+const SIGNED_OUT = 'You were signed out. Open your site again with your key.';
 const KEY_SET = 'The key you saved is set. It opens your site.';
 const KEY_NOT_SET = 'The key you just saw was not set. If you saved it, delete it.';
 const KEY_REPLACED = 'The key was replaced. You can delete the old one now.';
@@ -77,6 +79,7 @@ export async function start(window) {
     lostLink: () => lost('lostLink'),
     replace,
     leave,
+    messages,
   };
   // Counts what moves the page on: an answer to something asked before that
   // has nothing to say any more.
@@ -303,6 +306,21 @@ export async function start(window) {
     show('open');
     find('[data-live]').textContent = describe(says.live);
     if (!says.live) find('[data-look]').remove();
+  }
+
+  /** What visitors wrote. Until it is there the page stays as it is. */
+  async function messages() {
+    const refused = (status) => {
+      if (status !== 401) return say(problem(status));
+      news = SIGNED_OUT;
+      enter();
+    };
+    say('One moment…');
+    const { status, says } = await ask('GET', messagesFrom(0));
+    if (status === null) return;
+    if (status !== 200) return refused(status);
+    show('messages');
+    showMessages({ document, host: location.host, find, ask, say, refused, first: says });
   }
 
   function replace() {
