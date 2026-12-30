@@ -358,14 +358,43 @@ pub const ROUTES: &[Route] = &[
     Route::new("/b/signal/", RouteAccess::Public, "impresspress/signal"),
 ];
 
-/// The addresses the pipeline answers itself, ahead of the routing table: the
-/// two API descriptions, the WebMCP manifest and its script.
-pub const OWN_ANSWERS: &[&str] = &[
-    "/openapi.json",
-    "/.well-known/agent.json",
-    "/b/webmcp/manifest.json",
-    crate::ui::assets::WEBMCP_JS_STABLE_PATH,
-];
+/// What the pipeline answers itself, ahead of the routing table. It answers
+/// nothing there that is not in [`Self::ALL`]: a request gets to such an answer
+/// only through [`Served::own_answer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnAnswer {
+    /// The OpenAPI document.
+    OpenApi,
+    /// The A2A agent card, which a runtime of named blocks does not have: no
+    /// agent answers there.
+    AgentCard,
+    /// The tools for a page's WebMCP script.
+    WebMcpManifest,
+    /// That script, at an address that never changes.
+    WebMcpScript,
+}
+
+impl OwnAnswer {
+    pub const ALL: &'static [Self] = &[
+        Self::OpenApi,
+        Self::AgentCard,
+        Self::WebMcpManifest,
+        Self::WebMcpScript,
+    ];
+
+    /// Those that a runtime of named blocks can have.
+    pub(crate) const OF_NAMED_BLOCKS: &'static [Self] =
+        &[Self::OpenApi, Self::WebMcpManifest, Self::WebMcpScript];
+
+    pub const fn address(self) -> &'static str {
+        match self {
+            Self::OpenApi => "/openapi.json",
+            Self::AgentCard => "/.well-known/agent.json",
+            Self::WebMcpManifest => "/b/webmcp/manifest.json",
+            Self::WebMcpScript => crate::ui::assets::WEBMCP_JS_STABLE_PATH,
+        }
+    }
+}
 
 /// What a runtime of named blocks
 /// ([`ImpresspressBuilder::only_blocks`](crate::builder::ImpresspressBuilder::only_blocks))
@@ -373,14 +402,14 @@ pub const OWN_ANSWERS: &[&str] = &[
 #[derive(Debug, Clone, Copy)]
 pub struct NamedBlocks {
     blocks: &'static [&'static str],
-    own_answers: &'static [&'static str],
+    own_answers: &'static [OwnAnswer],
 }
 
 impl NamedBlocks {
-    /// `blocks` by name, and those of [`OWN_ANSWERS`] that answer.
+    /// `blocks` by name, and those of [`OwnAnswer`] that it has.
     pub(crate) const fn new(
         blocks: &'static [&'static str],
-        own_answers: &'static [&'static str],
+        own_answers: &'static [OwnAnswer],
     ) -> Self {
         Self {
             blocks,
@@ -433,12 +462,20 @@ impl Served<'_> {
         }
     }
 
-    /// Whether `path`, one of [`OWN_ANSWERS`], is answered here.
-    pub(crate) fn has_own_answer(&self, path: &str) -> bool {
-        match self {
-            Self::Everything => true,
-            Self::OnlyPublic(named) => named.own_answers.contains(&path),
-        }
+    /// The pipeline's own answer to `msg`, if it has one here. A runtime of
+    /// named blocks answers a `GET` or `HEAD` that way.
+    pub(crate) fn own_answer(&self, msg: &Message) -> Option<OwnAnswer> {
+        let has = match self {
+            Self::Everything => OwnAnswer::ALL,
+            Self::OnlyPublic(_) if msg.action() != "retrieve" => return None,
+            Self::OnlyPublic(named) => named.own_answers,
+        };
+        has.iter().copied().find(|own| own.address() == msg.path())
+    }
+
+    /// Whether somebody can sign in here.
+    pub(crate) fn has_accounts(&self) -> bool {
+        matches!(self, Self::Everything)
     }
 
     /// The answer at an address that does not exist here.
@@ -961,7 +998,7 @@ pub async fn route_to<B: std::borrow::Borrow<BlockInfo>>(
     //
     // Both answers belong to a runtime with accounts. In one of named blocks
     // `/` is an address like any other.
-    if path == "/" && matches!(served, Served::Everything) {
+    if path == "/" && served.has_accounts() {
         // Read through the config client, not the context snapshot. That
         // snapshot is frozen at boot, so an admin who set this key kept
         // getting the old routing until the process restarted — and on
@@ -1455,7 +1492,7 @@ mod tests {
             (&[CONTACT] as &'static [&'static str], 200),
             (&["impresspress/system"], 404),
         ] {
-            let named = NamedBlocks::new(names, OWN_ANSWERS);
+            let named = NamedBlocks::new(names, OwnAnswer::OF_NAMED_BLOCKS);
             for address in ["/b/contact/form.js", "/write-to-us"] {
                 let answer = route_to(
                     Served::OnlyPublic(&named),

@@ -379,9 +379,11 @@ jobs:
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/site-runtime.log"
 
       # The site block, its tables and settings, and a server that is such a
-      # site. `site_block.rs` and `site_boot.rs` are compiled out without the
-      # feature, which no other step turns on, so each runs by its name and
-      # has to pass at least one test.
+      # site. `site_block.rs`, `site_boot.rs` and `site_addresses.rs` are compiled
+      # out without the feature, which no other step turns on, so each runs by
+      # its name and has to pass at least one test. `site_addresses.rs` holds a
+      # server with every block of the released program to the addresses in
+      # `site_addresses.txt`.
       - name: Run the site block's tests
         run: |
           set -o pipefail
@@ -390,6 +392,8 @@ jobs:
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/site-block.log"
           cargo test --locked -p impresspress-server --features site --test site_boot 2>&1 | tee "$RUNNER_TEMP/site-boot.log"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/site-boot.log"
+          cargo test --locked -p impresspress-server --features site --test site_addresses 2>&1 | tee "$RUNNER_TEMP/site-addresses.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/site-addresses.log"
 
       # `tests/d1_read_cost.rs` pins what a cold Cloudflare isolate sends D1
       # (`tests/d1_read_cost.golden`), so it boots exactly the blocks a Worker

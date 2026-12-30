@@ -28,7 +28,7 @@ use impresspress_core::{
     crypto::JwtSecret,
     flows::SITE_STORAGE_FOLDER,
     migration_helper::RUN_MIGRATIONS_KEY,
-    routing::{RouteAccess, OWN_ANSWERS},
+    routing::{ExtraRoute, OwnAnswer, RouteAccess},
     test_support::{
         d1_shaped::{D1Shaped, Ledger, RoundTrip},
         InMemoryStorageService,
@@ -41,7 +41,8 @@ use wafer_core::interfaces::{
     storage::service::StorageService,
 };
 use wafer_run::{
-    AuthLevel, Block, BlockInfo, Context, InputStream, Message, OutputStream, RuntimeError, Wafer,
+    AuthLevel, Block, BlockEndpoint, BlockInfo, Context, InputStream, Message, OutputStream,
+    RuntimeError, Wafer,
 };
 use wafer_sql_utils::Backend;
 
@@ -450,7 +451,8 @@ async fn the_descriptions_name_only_what_answers() {
 
     for headers in [vec![], vec![(header, token.as_str())]] {
         let [openapi, card, manifest] = descriptions(&site, &headers).await;
-        for document in [&openapi, &card, &manifest] {
+        assert!(card.is_no_page(), "no agent answers here: {}", card.body);
+        for document in [&openapi, &manifest] {
             assert_eq!(document.status, 200, "{}", document.body);
             for absent in ["/b/auth", "/b/admin", "/b/inspector"] {
                 assert!(
@@ -472,11 +474,11 @@ async fn the_descriptions_name_only_what_answers() {
     let site = platform(&path, Arc::default())
         .await
         .only_blocks(NAMED)
-        .own_answers(&["/openapi.json"]);
+        .own_answers(&[OwnAnswer::OpenApi]);
     let site = Site::boot(site).await;
-    for &address in OWN_ANSWERS {
-        let answer = site.get(address, &[]).await;
-        assert_eq!(answer.is_no_page(), address != "/openapi.json", "{address}");
+    for own in OwnAnswer::ALL {
+        let answer = site.get(own.address(), &[]).await;
+        assert_eq!(answer.is_no_page(), *own != OwnAnswer::OpenApi, "{own:?}");
     }
 }
 
@@ -485,7 +487,11 @@ struct Probe;
 #[wafer_block::wafer_async_trait]
 impl Block for Probe {
     fn info(&self) -> BlockInfo {
-        BlockInfo::new("test/probe", "0.0.1", "http-handler@v1", "answers")
+        BlockInfo::new("test/probe", "0.0.1", "http-handler@v1", "answers").endpoints(
+            ["/b/probe", "/"]
+                .map(|address| BlockEndpoint::get(address).auth(AuthLevel::Public))
+                .into(),
+        )
     }
 
     async fn handle(&self, _: &dyn Context, _: Message, _: InputStream) -> OutputStream {
@@ -501,16 +507,30 @@ async fn a_route_that_nobody_can_open_stops_the_build() {
             named(WITH_PROBE)
                 .await
                 .extra_block("test/probe", Arc::new(Probe))
-                .add_route("/b/probe", "test/probe", access),
+                .add_extra_route(ExtraRoute::refined("/b/probe", "test/probe", access)),
         );
         assert!(refused.contains("/b/probe"), "{refused}");
+        assert!(refused.contains("nobody can sign in"), "{refused}");
     }
+
+    // Nor does one that opens addresses its block does not declare.
+    let undeclared = named(WITH_PROBE)
+        .await
+        .extra_block("test/probe", Arc::new(Probe))
+        .add_route("/b/probe", "test/probe", RouteAccess::Public);
+    let refused = refusal(undeclared);
+    assert!(refused.contains("/b/probe"), "{refused}");
+    assert!(refused.contains("ExtraRoute::refined"), "{refused}");
 
     // Nor does one to a block that is not named: it would never answer.
     let to_another = named(WITH_PROBE)
         .await
         .extra_block("test/probe", Arc::new(Probe))
-        .add_route("/b/write-to-us", CONTACT, RouteAccess::Public);
+        .add_extra_route(ExtraRoute::refined(
+            "/b/write-to-us",
+            CONTACT,
+            RouteAccess::Public,
+        ));
     let refused = refusal(to_another);
     assert!(refused.contains("/b/write-to-us"), "{refused}");
     assert!(refused.contains(CONTACT), "{refused}");
@@ -521,12 +541,21 @@ async fn a_route_that_nobody_can_open_stops_the_build() {
         .await
         .only_blocks(WITH_PROBE)
         .extra_block("test/probe", Arc::new(Probe))
-        .add_route("/b/probe", "test/probe", RouteAccess::Public)
-        .add_route("/", "test/probe", RouteAccess::Public);
+        .add_extra_route(ExtraRoute::refined(
+            "/b/probe",
+            "test/probe",
+            RouteAccess::Public,
+        ))
+        .add_extra_route(ExtraRoute::refined("/", "test/probe", RouteAccess::Public));
     let site = Site::boot(public).await;
     for address in ["/b/probe", "/"] {
         assert_eq!(site.get(address, &[]).await.body, "the probe", "{address}");
     }
+    let undeclared = site.get("/b/probe/more", &[]).await;
+    assert!(
+        undeclared.is_no_page(),
+        "the block declares no such address"
+    );
     let unnamed = site.get("/b/contact/form", &[]).await;
     assert!(unnamed.is_no_page(), "the block is not named");
 }
@@ -550,8 +579,9 @@ async fn an_unknown_name_stops_the_build() {
         assert!(refused.contains(block), "{refused}");
     }
 
-    let refused = refusal(named(NAMED).await.own_answers(&["/openapi.yaml"]));
-    assert!(refused.contains("/openapi.yaml"), "{refused}");
+    // The card is an agent's, and no such runtime has one.
+    let refused = refusal(named(NAMED).await.own_answers(&[OwnAnswer::AgentCard]));
+    assert!(refused.contains("/.well-known/agent.json"), "{refused}");
 
     // A secret says that somebody expects to sign in.
     let secret = JwtSecret::new(SECRET.to_string()).expect("a usable secret");
@@ -753,7 +783,8 @@ async fn without_the_call_nothing_changes() {
         )),
     );
     assert!(refused.contains(JWT_SECRET_KEY), "{refused}");
-    let own_answers = with_accounts(platform(&path, Arc::default()).await).own_answers(OWN_ANSWERS);
+    let own_answers =
+        with_accounts(platform(&path, Arc::default()).await).own_answers(OwnAnswer::ALL);
     let refused = refusal(own_answers);
     assert!(refused.contains("only_blocks"), "{refused}");
 
@@ -763,6 +794,15 @@ async fn without_the_call_nothing_changes() {
 
     let [openapi, card, manifest] = descriptions(&site, &[(header, &token)]).await;
     assert_eq!(operations(&openapi.json()), described_in_the_snapshots());
+    // Both say how to sign in, and have the product's name when none is set.
+    let bearer =
+        json!({ "bearerAuth": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT" } });
+    assert_eq!(openapi.json()["info"]["title"], "Impresspress");
+    assert_eq!(openapi.json()["components"]["securitySchemes"], bearer);
+    assert_eq!(card.json()["name"], "Impresspress");
+    assert_eq!(card.json()["security_schemes"], bearer);
+    let interfaces = card.json()["supported_interfaces"].clone();
+    assert_eq!(interfaces.as_array().map(Vec::len), Some(1));
     let tools: BTreeSet<String> = declared.iter().filter_map(|it| it.tool.clone()).collect();
     let names = |list: &Value, name: &str| -> BTreeSet<String> {
         let list = list.as_array().expect("a list").iter();

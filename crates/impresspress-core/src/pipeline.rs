@@ -25,7 +25,7 @@ use crate::{
     features::FeatureConfig,
     http::ResponseBuilder,
     platform_state::request_logs::{self, NewRequestLog},
-    routing::{self, ExtraRoute, NamedBlocks, RouteAccess, Served},
+    routing::{self, ExtraRoute, NamedBlocks, OwnAnswer, RouteAccess, Served},
     ui,
 };
 
@@ -109,6 +109,26 @@ fn published_access<'a, B: Borrow<BlockInfo>>(
             )
             .then_some(level)
     }
+}
+
+/// The name in the descriptions of a runtime without accounts, by the stored
+/// `app_name`. Such a runtime is somebody's site and not Impresspress, so the
+/// product's name, which every database starts with, counts as no name.
+fn name_of_a_site(app_name: String) -> String {
+    match app_name.trim() {
+        "" | DEFAULT_APP_NAME => "Website".to_string(),
+        _ => app_name,
+    }
+}
+
+/// Leave out of `openapi` the way to sign in, which the generator writes into
+/// every document and a runtime without accounts does not have.
+fn without_sign_in(mut openapi: serde_json::Value) -> serde_json::Value {
+    let components = openapi.get_mut("components");
+    if let Some(components) = components.and_then(serde_json::Value::as_object_mut) {
+        components.remove("securitySchemes");
+    }
+    openapi
 }
 
 /// The 413 a request whose body exceeded
@@ -344,6 +364,214 @@ pub(crate) async fn handle_request_from_nobody<B: Borrow<BlockInfo>>(
     .await
 }
 
+/// The two discovery documents: `/openapi.json` or, unless `is_openapi`, the
+/// agent card. Placed after step 2 of [`handle_request`], with the manifest,
+/// because they are filtered by the caller's tier: an endpoint the caller could not invoke is not described to
+/// them. At step 0 `msg.user_id()` is always empty, so a filter there
+/// would hand every caller the anonymous document — silently, since that
+/// is a valid document (`openapi_describes_admin_endpoints_to_an_admin`
+/// pins the placement).
+///
+/// The route itself stays reachable without credentials: an anonymous
+/// caller gets the Public subset, which is exactly what they can use.
+async fn api_description<B: Borrow<BlockInfo>>(
+    is_openapi: bool,
+    served: Served<'_>,
+    ctx: &dyn Context,
+    msg: &Message,
+    features: &dyn FeatureConfig,
+    block_infos: &[B],
+    extra_routes: &[ExtraRoute],
+) -> OutputStream {
+    let described_at = match crate::site_address::described_at(ctx, msg).await {
+        Ok(described_at) => described_at,
+        Err(e) => {
+            return crate::blocks::crud::db_error_internal(e, "discovery: site address read failed")
+        }
+    };
+    // The project/display name for the discovery documents (OpenAPI
+    // `info.title` and the agent-card `name`). Previously this was
+    // derived from the `Host` header (`host.split('.').next()`), which
+    // produced garbage for IP-addressed hosts — e.g. `127.0.0.1:8093`
+    // yielded the literal title `"127"`. `WAFER_RUN_SHARED__APP_NAME` is
+    // the existing single-sourced display-name config var (already used
+    // for emails, the login page, and the browser `<title>` — see
+    // `blocks/email.rs`, `ui/mod.rs`), so discovery documents reuse it
+    // instead of inventing a second name knob; it falls back to
+    // `DEFAULT_APP_NAME`, never to the host.
+    let project_name = match config_client::get_default(ctx, APP_NAME_KEY, DEFAULT_APP_NAME).await {
+        Ok(name) => name,
+        Err(e) => {
+            return crate::blocks::crud::db_error_internal(e, "discovery: app name read failed")
+        }
+    };
+    let project_name = if served.has_accounts() {
+        project_name
+    } else {
+        name_of_a_site(project_name)
+    };
+
+    // Same block set, ceiling and resolver as the manifest below, so the
+    // three projections of one declaration agree on who is told about
+    // it. Two projections with different disclosure rules is the pattern
+    // that produced the `dedupe_hash` leak. The resolver also decides
+    // each operation's OpenAPI `security` requirement, so a Public
+    // endpoint the router gates as Admin is published with `bearerAuth`.
+    let caller = caller_auth_level(msg);
+    let effective_auth = published_access(ctx, block_infos, features, extra_routes, served);
+
+    let body = if is_openapi {
+        let openapi = wafer_core::discovery::generate_openapi(
+            block_infos,
+            caller,
+            effective_auth,
+            &project_name,
+            &crate::blocks::errors::openapi_description(),
+            // Relative to where the document was read.
+            described_at.known.as_deref().unwrap_or("/"),
+        );
+        if served.has_accounts() {
+            openapi
+        } else {
+            without_sign_in(openapi)
+        }
+    } else {
+        wafer_core::discovery::generate_agent_card(
+            block_infos,
+            caller,
+            effective_auth,
+            &project_name,
+            "",
+            // The A2A specification wants an absolute address here.
+            &described_at.absolute,
+        )
+    };
+
+    // [SEC-073] Only emit `Access-Control-Allow-Origin: *` on plain HTTP:
+    // on a developer's own machine, and where a site in a home or office
+    // network says so in its address. Advertising `*` to every
+    // cross-origin caller of a public site lets unauthenticated browser
+    // code at any site map the API surface — now the Public subset, but
+    // still reconnaissance. There we just omit the header; non-browser
+    // clients (curl, the agent runtime, server-side fetchers) don't care
+    // about CORS so they still see the body.
+    let on_https = match crate::site_address::is_on_https(ctx, msg).await {
+        Ok(on_https) => on_https,
+        Err(e) => {
+            return crate::blocks::crud::db_error_internal(e, "discovery: site address read failed")
+        }
+    };
+
+    // Per-caller by construction, like the manifest: a shared cache
+    // serving one visitor's document to another would leak the
+    // privileged surface. Was `public, max-age=3600` while the document
+    // was the same for everyone.
+    let mut resp = ResponseBuilder::new().set_header("Cache-Control", "no-store");
+    if !on_https {
+        resp = resp.set_header("Access-Control-Allow-Origin", "*");
+    }
+    resp.json(&body)
+}
+
+/// WebMCP tool manifest. Placed after step 2 because it needs the resolved
+/// identity, like the discovery documents above.
+fn webmcp_manifest<B: Borrow<BlockInfo>>(
+    served: Served<'_>,
+    ctx: &dyn Context,
+    msg: &Message,
+    features: &dyn FeatureConfig,
+    block_infos: &[B],
+    extra_routes: &[ExtraRoute],
+) -> OutputStream {
+    let caller = caller_auth_level(msg);
+
+    // MUST resolve the auth ceiling with `routing::effective_access`, not
+    // the plain `ep.auth`. This router admits on `max(prefix_tier,
+    // ep.auth)` (routing.rs:440), so a `generate_webmcp_declared_auth`-
+    // style filter on `ep.auth` alone would advertise a Public-declared
+    // endpoint mounted under an Admin prefix to anonymous callers — the
+    // router still 403s, so it is not a data leak, but it publishes a
+    // tool name the caller cannot use (the recon surface this filtering
+    // exists to prevent) and hands the agent a tool that always fails.
+    //
+    // `extra_routes` is threaded in so a downstream `add_route` — which
+    // `route_to_block` enforces just like a built-in — is resolved too.
+    //
+    // MUST be `generate_webmcp_report`, not `generate_webmcp`. This
+    // route is unauthenticated and served with `Cache-Control: no-store`,
+    // so every anonymous GET re-runs generation; `generate_webmcp`'s
+    // wrapper logs one `tracing::warn!` per refused endpoint on every
+    // call, which turns an unauthenticated endpoint into unbounded
+    // warn-level log volume for a caller in a loop. Refusals are mostly
+    // static — a defect in a block's own declarations, identical for
+    // every call and every caller — with one exception:
+    // `DuplicateToolName` is counted per-manifest against the
+    // auth-filtered set this same `caller`/effective-auth pair would
+    // produce (see `generate_webmcp_report`'s doc comment, "Refusals are
+    // the same for every caller — with one exception"), so it is not
+    // static across callers, only across repeated calls by the same
+    // caller. Either way they are computed and logged exactly once, at
+    // runtime construction, in `ImpresspressBuilder::register` (using
+    // an `AuthLevel::Admin` ceiling, which — because the auth filter is
+    // monotone — still sees every collision that exists anywhere,
+    // including ones invisible at this route's actual `caller`). The
+    // manifest content emitted here is unaffected either way: `_report`
+    // runs the identical generation and only changes where the refusal
+    // list goes. Refusals discarded on purpose — see the comment above.
+    let (body, _refused) = wafer_core::discovery::generate_webmcp_report(
+        block_infos,
+        caller,
+        published_access(ctx, block_infos, features, extra_routes, served),
+    );
+
+    // Per-session by construction: a shared cache serving one visitor's
+    // manifest to another would leak the privileged tool surface.
+    ResponseBuilder::new()
+        .set_header("Cache-Control", "no-store")
+        .json(&body)
+}
+
+/// WebMCP registration script at a stable path — beside the manifest
+/// above for the same reason the discovery documents sit here: it needs
+/// no routing through `SystemBlock`/`route_to_block` at all. SSR pages get
+/// `webmcp.js` injected by `ui::layout` at the content-hashed URL
+/// `ui::assets::webmcp_js_url()` embeds (`/b/static/webmcp-{hash}.js`,
+/// served by `SystemBlock`'s `CORE_TABLE`), which changes every deploy. A
+/// page written under `site/` — served by `wafer-run/web`, not this
+/// pipeline — never gets that injection and has no way to discover the
+/// current hash, so it needs one path that never moves. Public like the
+/// manifest: the script bytes don't vary by caller, only the manifest it
+/// fetches does, so there's no identity to resolve here.
+fn webmcp_script(msg: &Message) -> OutputStream {
+    // Served from embedded bytes in every build. `ui::assets::webmcp_js`
+    // is deliberately ungated for this reason — see its doc comment.
+    //
+    // RFC 9110 §8.8.3: an entity-tag is an opaque *quoted-string*, so the
+    // quotes are part of the value, not formatting. A bare hash is not a
+    // well-formed `ETag`, and a client that echoes it back verbatim in
+    // `If-None-Match` — which is the whole point of sending one — offers
+    // something the comparison rules cannot match, so no `304` would ever
+    // fire even with a comparison in place. `webmcp_js_hash()` itself
+    // stays bare: it is the hash, and `webmcp_js_url()` embeds it in a
+    // filename where quotes would be nonsense.
+    let etag = format!("\"{}\"", ui::assets::webmcp_js_hash());
+    // The comparison `http::conditional::not_modified` runs is what makes
+    // the `no-cache` revalidation below actually cheap: a repeat visitor's
+    // `If-None-Match` matching this `ETag` gets a bodyless `304` instead
+    // of the whole script re-downloaded on every navigation.
+    if let Some(not_modified) = crate::http::conditional::not_modified(msg, &etag, "no-cache") {
+        return not_modified;
+    }
+    ResponseBuilder::new()
+        .set_header("Cache-Control", "no-cache")
+        .set_header("ETag", &etag)
+        .set_header("X-Content-Type-Options", "nosniff")
+        .body(
+            ui::assets::webmcp_js().as_bytes().to_vec(),
+            "application/javascript; charset=utf-8",
+        )
+}
+
 /// Steps 3 to 5 of [`handle_request`], once it is settled who asks.
 #[expect(
     clippy::too_many_arguments,
@@ -366,201 +594,29 @@ async fn serve<B: Borrow<BlockInfo>>(
     let user_id = msg.user_id().to_string();
     let start_ms = crate::util::now_millis();
 
-    // Discovery documents: `/openapi.json` and the agent card. Placed after
-    // step 2, with the manifest, because they are filtered by the caller's
-    // tier: an endpoint the caller could not invoke is not described to
-    // them. At step 0 `msg.user_id()` is always empty, so a filter there
-    // would hand every caller the anonymous document — silently, since that
-    // is a valid document (`openapi_describes_admin_endpoints_to_an_admin`
-    // pins the placement).
-    //
-    // The route itself stays reachable without credentials: an anonymous
-    // caller gets the Public subset, which is exactly what they can use.
-    //
-    // An address of [`routing::OWN_ANSWERS`] this runtime does not answer is
-    // left to the router, where no route claims it.
-    let has_own_answer = served.has_own_answer(&path);
-    if has_own_answer && (path == "/openapi.json" || path == "/.well-known/agent.json") {
-        let is_openapi = path == "/openapi.json";
-        let described_at = match crate::site_address::described_at(ctx, &msg).await {
-            Ok(described_at) => described_at,
-            Err(e) => {
-                return crate::blocks::crud::db_error_internal(
-                    e,
-                    "discovery: site address read failed",
+    // The answers of the pipeline itself, once it is known who asks: the
+    // descriptions depend on it. One that this runtime does not have is left to
+    // the router, where no route claims its address.
+    if let Some(own) = served.own_answer(&msg) {
+        return match own {
+            OwnAnswer::OpenApi | OwnAnswer::AgentCard => {
+                let is_openapi = own == OwnAnswer::OpenApi;
+                api_description(
+                    is_openapi,
+                    served,
+                    ctx,
+                    &msg,
+                    features,
+                    block_infos,
+                    extra_routes,
                 )
+                .await
             }
-        };
-        // The project/display name for the discovery documents (OpenAPI
-        // `info.title` and the agent-card `name`). Previously this was
-        // derived from the `Host` header (`host.split('.').next()`), which
-        // produced garbage for IP-addressed hosts — e.g. `127.0.0.1:8093`
-        // yielded the literal title `"127"`. `WAFER_RUN_SHARED__APP_NAME` is
-        // the existing single-sourced display-name config var (already used
-        // for emails, the login page, and the browser `<title>` — see
-        // `blocks/email.rs`, `ui/mod.rs`), so discovery documents reuse it
-        // instead of inventing a second name knob; it falls back to
-        // `DEFAULT_APP_NAME`, never to the host.
-        let project_name = match config_client::get_default(ctx, APP_NAME_KEY, DEFAULT_APP_NAME)
-            .await
-        {
-            Ok(name) => name,
-            Err(e) => {
-                return crate::blocks::crud::db_error_internal(e, "discovery: app name read failed")
+            OwnAnswer::WebMcpManifest => {
+                webmcp_manifest(served, ctx, &msg, features, block_infos, extra_routes)
             }
+            OwnAnswer::WebMcpScript => webmcp_script(&msg),
         };
-
-        // Same block set, ceiling and resolver as the manifest below, so the
-        // three projections of one declaration agree on who is told about
-        // it. Two projections with different disclosure rules is the pattern
-        // that produced the `dedupe_hash` leak. The resolver also decides
-        // each operation's OpenAPI `security` requirement, so a Public
-        // endpoint the router gates as Admin is published with `bearerAuth`.
-        let caller = caller_auth_level(&msg);
-        let effective_auth = published_access(ctx, block_infos, features, extra_routes, served);
-
-        let body = if is_openapi {
-            wafer_core::discovery::generate_openapi(
-                block_infos,
-                caller,
-                effective_auth,
-                &project_name,
-                &crate::blocks::errors::openapi_description(),
-                // Relative to where the document was read.
-                described_at.known.as_deref().unwrap_or("/"),
-            )
-        } else {
-            wafer_core::discovery::generate_agent_card(
-                block_infos,
-                caller,
-                effective_auth,
-                &project_name,
-                "",
-                // The A2A specification wants an absolute address here.
-                &described_at.absolute,
-            )
-        };
-
-        // [SEC-073] Only emit `Access-Control-Allow-Origin: *` on plain HTTP:
-        // on a developer's own machine, and where a site in a home or office
-        // network says so in its address. Advertising `*` to every
-        // cross-origin caller of a public site lets unauthenticated browser
-        // code at any site map the API surface — now the Public subset, but
-        // still reconnaissance. There we just omit the header; non-browser
-        // clients (curl, the agent runtime, server-side fetchers) don't care
-        // about CORS so they still see the body.
-        let on_https = match crate::site_address::is_on_https(ctx, &msg).await {
-            Ok(on_https) => on_https,
-            Err(e) => {
-                return crate::blocks::crud::db_error_internal(
-                    e,
-                    "discovery: site address read failed",
-                )
-            }
-        };
-
-        // Per-caller by construction, like the manifest: a shared cache
-        // serving one visitor's document to another would leak the
-        // privileged surface. Was `public, max-age=3600` while the document
-        // was the same for everyone.
-        let mut resp = ResponseBuilder::new().set_header("Cache-Control", "no-store");
-        if !on_https {
-            resp = resp.set_header("Access-Control-Allow-Origin", "*");
-        }
-        return resp.json(&body);
-    }
-
-    // WebMCP tool manifest. Placed after step 2 because it needs the resolved
-    // identity, like the discovery documents above.
-    if has_own_answer && path == "/b/webmcp/manifest.json" {
-        let caller = caller_auth_level(&msg);
-
-        // MUST resolve the auth ceiling with `routing::effective_access`, not
-        // the plain `ep.auth`. This router admits on `max(prefix_tier,
-        // ep.auth)` (routing.rs:440), so a `generate_webmcp_declared_auth`-
-        // style filter on `ep.auth` alone would advertise a Public-declared
-        // endpoint mounted under an Admin prefix to anonymous callers — the
-        // router still 403s, so it is not a data leak, but it publishes a
-        // tool name the caller cannot use (the recon surface this filtering
-        // exists to prevent) and hands the agent a tool that always fails.
-        //
-        // `extra_routes` is threaded in so a downstream `add_route` — which
-        // `route_to_block` enforces just like a built-in — is resolved too.
-        //
-        // MUST be `generate_webmcp_report`, not `generate_webmcp`. This
-        // route is unauthenticated and served with `Cache-Control: no-store`,
-        // so every anonymous GET re-runs generation; `generate_webmcp`'s
-        // wrapper logs one `tracing::warn!` per refused endpoint on every
-        // call, which turns an unauthenticated endpoint into unbounded
-        // warn-level log volume for a caller in a loop. Refusals are mostly
-        // static — a defect in a block's own declarations, identical for
-        // every call and every caller — with one exception:
-        // `DuplicateToolName` is counted per-manifest against the
-        // auth-filtered set this same `caller`/effective-auth pair would
-        // produce (see `generate_webmcp_report`'s doc comment, "Refusals are
-        // the same for every caller — with one exception"), so it is not
-        // static across callers, only across repeated calls by the same
-        // caller. Either way they are computed and logged exactly once, at
-        // runtime construction, in `ImpresspressBuilder::register` (using
-        // an `AuthLevel::Admin` ceiling, which — because the auth filter is
-        // monotone — still sees every collision that exists anywhere,
-        // including ones invisible at this route's actual `caller`). The
-        // manifest content emitted here is unaffected either way: `_report`
-        // runs the identical generation and only changes where the refusal
-        // list goes. Refusals discarded on purpose — see the comment above.
-        let (body, _refused) = wafer_core::discovery::generate_webmcp_report(
-            block_infos,
-            caller,
-            published_access(ctx, block_infos, features, extra_routes, served),
-        );
-
-        // Per-session by construction: a shared cache serving one visitor's
-        // manifest to another would leak the privileged tool surface.
-        return ResponseBuilder::new()
-            .set_header("Cache-Control", "no-store")
-            .json(&body);
-    }
-
-    // WebMCP registration script at a stable path — beside the manifest
-    // above for the same reason the discovery documents sit here: it needs
-    // no routing through `SystemBlock`/`route_to_block` at all. SSR pages get
-    // `webmcp.js` injected by `ui::layout` at the content-hashed URL
-    // `ui::assets::webmcp_js_url()` embeds (`/b/static/webmcp-{hash}.js`,
-    // served by `SystemBlock`'s `CORE_TABLE`), which changes every deploy. A
-    // page written under `site/` — served by `wafer-run/web`, not this
-    // pipeline — never gets that injection and has no way to discover the
-    // current hash, so it needs one path that never moves. Public like the
-    // manifest: the script bytes don't vary by caller, only the manifest it
-    // fetches does, so there's no identity to resolve here.
-    if has_own_answer && path == ui::assets::WEBMCP_JS_STABLE_PATH {
-        // Served from embedded bytes in every build. `ui::assets::webmcp_js`
-        // is deliberately ungated for this reason — see its doc comment.
-        //
-        // RFC 9110 §8.8.3: an entity-tag is an opaque *quoted-string*, so the
-        // quotes are part of the value, not formatting. A bare hash is not a
-        // well-formed `ETag`, and a client that echoes it back verbatim in
-        // `If-None-Match` — which is the whole point of sending one — offers
-        // something the comparison rules cannot match, so no `304` would ever
-        // fire even with a comparison in place. `webmcp_js_hash()` itself
-        // stays bare: it is the hash, and `webmcp_js_url()` embeds it in a
-        // filename where quotes would be nonsense.
-        let etag = format!("\"{}\"", ui::assets::webmcp_js_hash());
-        // The comparison `http::conditional::not_modified` runs is what makes
-        // the `no-cache` revalidation below actually cheap: a repeat visitor's
-        // `If-None-Match` matching this `ETag` gets a bodyless `304` instead
-        // of the whole script re-downloaded on every navigation.
-        if let Some(not_modified) = crate::http::conditional::not_modified(&msg, &etag, "no-cache")
-        {
-            return not_modified;
-        }
-        return ResponseBuilder::new()
-            .set_header("Cache-Control", "no-cache")
-            .set_header("ETag", &etag)
-            .set_header("X-Content-Type-Options", "nosniff")
-            .body(
-                ui::assets::webmcp_js().as_bytes().to_vec(),
-                "application/javascript; charset=utf-8",
-            );
     }
 
     // 2a. CSRF: cookie-authenticated unsafe-method requests must pass the
@@ -2007,7 +2063,7 @@ mod discovery_tests {
     #[tokio::test]
     async fn a_runtime_of_named_blocks_publishes_their_public_endpoints() {
         const CONTACT: &str = "impresspress/contact";
-        let named = routing::NamedBlocks::new(&[CONTACT], routing::OWN_ANSWERS);
+        let named = routing::NamedBlocks::new(&[CONTACT], routing::OwnAnswer::ALL);
         let ctx = TestContext::new().await;
         let infos = real_block_infos();
         let published = |served| {

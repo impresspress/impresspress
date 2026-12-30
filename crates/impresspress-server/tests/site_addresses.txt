@@ -1,0 +1,9 @@
+GET /
+GET /**
+GET /b/contact/form
+GET /b/contact/form.js
+GET /b/contact/sent
+GET /b/static/{filename}
+GET /health
+GET /openapi.json
+POST /b/contact/api/messages
