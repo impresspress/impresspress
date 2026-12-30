@@ -220,9 +220,13 @@ mod tests {
 
     const CONTENT: &[u8] = b"hello";
 
-    /// A block that keeps files, and an empty store.
+    /// A block that keeps files, and an empty store. The block is none of the
+    /// built-in ones, so a build without any of them has this fixture too.
     async fn keeping_files() -> TestContext {
-        TestContext::with_files().await.with_storage_added()
+        TestContext::new()
+            .await
+            .with_storage_added()
+            .running_as("test/files")
     }
 
     /// Each folder is a store of its own, and what is damaged in it is put

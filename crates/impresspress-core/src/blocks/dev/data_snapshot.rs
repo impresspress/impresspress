@@ -124,7 +124,7 @@ pub struct DataSnapshot {
     /// `BTreeMap`, not `HashMap`: table order is incidental to what an
     /// export means, so sorting it is free reproducibility — two exports of
     /// the same data serialize to the same bytes, the same reason
-    /// `super::zip::ZipWriter`'s (`block-dev`) archives are byte-identical across runs.
+    /// `crate::zip::ZipWriter`'s (`zip-writer`) archives are byte-identical across runs.
     pub tables: BTreeMap<String, Vec<serde_json::Map<String, Value>>>,
 }
 

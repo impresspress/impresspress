@@ -169,6 +169,18 @@ pub const MAX_PATH_BYTES: usize = 1024;
 /// why the suffix is refused here instead (see [`check_segment`]).
 pub const META_SUFFIX: &str = ".__meta__";
 
+/// How many characters a refusal shows of a name it does not take.
+const MAX_SHOWN_CHARS: usize = 100;
+
+/// `name` as a refusal shows it: whole up to [`MAX_SHOWN_CHARS`], and the
+/// beginning of a longer one. A name that is refused can have any length.
+fn shown(name: &str) -> String {
+    match name.char_indices().nth(MAX_SHOWN_CHARS) {
+        Some((end, _)) => format!("{}\u{2026}", &name[..end]),
+        None => name.to_string(),
+    }
+}
+
 /// Why a path is no path of a file in a site. The `Display` text is what the
 /// refusal carries, so it has to name the offending part rather than merely
 /// restate the rule.
@@ -190,14 +202,16 @@ impl std::fmt::Display for PathError {
             Self::TooLong => write!(f, "path must be at most {MAX_PATH_BYTES} bytes"),
             Self::BadSegment(segment) => write!(
                 f,
-                "path segment {segment:?} is not allowed: every segment must be non-empty, \
+                "path segment {:?} is not allowed: every segment must be non-empty, \
                  at most {MAX_SEGMENT_BYTES} bytes, and free of `.`, `..`, `\\` and control \
-                 characters"
+                 characters",
+                shown(segment)
             ),
             Self::MetadataSidecar(segment) => write!(
                 f,
-                "path segment {segment:?} is not allowed: {META_SUFFIX:?} is reserved for the \
-                 storage backend's own metadata sidecars; rename the file"
+                "path segment {:?} is not allowed: {META_SUFFIX:?} is reserved for the \
+                 storage backend's own metadata sidecars; rename the file",
+                shown(segment)
             ),
         }
     }
@@ -271,7 +285,7 @@ pub fn refusals<'a>(
         count += 1;
         bytes = bytes.saturating_add(size);
         if let Err(error) = check_path(path) {
-            refused.push(format!("{path:?}: {error}"));
+            refused.push(format!("{:?}: {error}", shown(path)));
             continue;
         }
         *times.entry(path).or_default() += 1;
@@ -540,7 +554,6 @@ mod tests {
             "a\n.html",
             "a.html.__meta__/b.html",
             &format!("{}.html", "a".repeat(MAX_SEGMENT_BYTES)),
-            &format!("{}.html", "a/".repeat(MAX_PATH_BYTES / 2)),
         ] {
             let refused = refusals(&Limits::STANDARD, [(path, 1)]);
             assert!(!refused.is_empty(), "{path:?}");
@@ -549,5 +562,54 @@ mod tests {
         }
         let fine = [("a b/\u{e9}.html", 1), ("a..b.html", 1)];
         assert_eq!(refusals(&Limits::STANDARD, fine), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_path_that_is_too_long_is_refused_for_its_length() {
+        let path = |bytes: usize| {
+            let name = "b.html";
+            let folders = "a/".repeat((bytes - name.len()) / 2);
+            format!("{folders}{name}")
+        };
+        let longest = path(MAX_PATH_BYTES);
+        assert_eq!(longest.len(), MAX_PATH_BYTES);
+        assert_eq!(
+            refusals(&Limits::STANDARD, [(longest.as_str(), 1)]),
+            Vec::<String>::new()
+        );
+        let longer = path(MAX_PATH_BYTES + 2);
+        assert_eq!(
+            refusals(&Limits::STANDARD, [(longer.as_str(), 1)]),
+            [format!(
+                "\"{}\u{2026}\": path must be at most 1024 bytes",
+                "a/".repeat(MAX_SHOWN_CHARS / 2)
+            )]
+        );
+    }
+
+    #[test]
+    fn a_refusal_shows_the_beginning_of_a_long_name() {
+        // Two bytes a character: the cut is between two of them.
+        let whole = "\u{e9}".repeat(MAX_SHOWN_CHARS);
+        let cut = format!("{whole}\u{2026}");
+        assert_eq!(shown(&whole), whole);
+        assert_eq!(shown(&format!("{whole}\u{e9}")), cut);
+
+        let segment = "\u{e9}".repeat(100_000);
+        let sidecar = format!("{segment}{META_SUFFIX}");
+        for error in [
+            PathError::BadSegment(segment.clone()),
+            PathError::MetadataSidecar(sidecar),
+        ] {
+            let text = error.to_string();
+            assert!(
+                text.starts_with(&format!("path segment {cut:?} is not allowed: ")),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            refusals(&Limits::STANDARD, [(segment.as_str(), 1)]),
+            [format!("{cut:?}: path must be at most 1024 bytes")]
+        );
     }
 }

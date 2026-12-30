@@ -35,9 +35,9 @@
 //!
 //! And one blob goes although it is reachable: one longer than any file can
 //! be ([`paths::MAX_FILE_BYTES`]). It is not the content it is named by, no
-//! read ever answers it ([`super::content`]), and it may be as large as the
-//! memory of the program that stored it. A few of those would take the whole
-//! 64 MiB, and with it the room of the site's own files and versions.
+//! read ever answers it ([`crate::stored_content`]), and it may be as large as
+//! the memory of the program that stored it. A few of those would take the
+//! whole 64 MiB, and with it the room of the site's own files and versions.
 //!
 //! # The ledger is saved before anything goes
 //!
