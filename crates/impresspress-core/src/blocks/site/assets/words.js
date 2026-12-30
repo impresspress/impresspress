@@ -16,10 +16,21 @@ export function problem(status) {
   return isAnswer(status) ? NOT_TAKEN : NO_ANSWER;
 }
 
+/**
+ * `text` for a place in a sentence. Between these marks, letters that run from
+ * right to left do not move the words around them. A mark of this sort in a
+ * file's name is shown as an unknown letter, so that it moves nothing either.
+ */
+export function isolated(text) {
+  return `\u2068${text.replace(/[\u202a-\u202e\u2066-\u2069]/g, '\ufffd')}\u2069`;
+}
+
 /** The day and the time of `time`, where and how the reader tells them. */
 export function dateOf(time) {
-  return new Date(time).toLocaleString(undefined, {
-    dateStyle: 'long',
-    timeStyle: 'short',
-  });
+  return isolated(
+    new Date(time).toLocaleString(undefined, {
+      dateStyle: 'long',
+      timeStyle: 'short',
+    }),
+  );
 }

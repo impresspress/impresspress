@@ -109,6 +109,7 @@ export async function start(window) {
     window,
     find,
     ask,
+    read,
     whenSent,
     say,
     explain,
@@ -201,6 +202,29 @@ export async function start(window) {
     }
     if (takesLong) waitFor(takesLong);
     return mine === turn ? answer : { status: null, says: {} };
+  }
+
+  /**
+   * The content of a file that is online, whatever else the page does: its
+   * status as in [`ask`], and the bytes when that is 200.
+   */
+  async function read(sha256) {
+    const giveUp = new AbortController();
+    const timer = window.setTimeout(() => giveUp.abort(), MS_OF_PATIENCE);
+    try {
+      const sent = await window.fetch(`${HERE}/api/files/${sha256}`, {
+        method: 'GET',
+        signal: giveUp.signal,
+      });
+      return {
+        status: sent.status,
+        bytes: sent.status === 200 ? await sent.arrayBuffer() : null,
+      };
+    } catch {
+      return { status: 0, bytes: null };
+    } finally {
+      window.clearTimeout(timer);
+    }
   }
 
   /** Say `text` when the site does not answer for long. Nothing is given up. */

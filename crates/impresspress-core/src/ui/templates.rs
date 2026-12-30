@@ -488,7 +488,8 @@ pub fn plain_page(sentence: &str, more: Markup) -> Markup {
 
 /// A whole page that its `script`, a module, fills from the `<template>`s in
 /// `states`. Its `stylesheet` is its own, not the bundle of the other pages.
-/// Until the script runs, `main` says that the page is opening.
+/// Until the script runs, `main` says that the page is opening. Its icon is
+/// empty, so that a browser does not ask for one that its policy may not allow.
 #[cfg(feature = "block-site")]
 pub fn scripted_page(title: &str, stylesheet: &str, script: &str, states: Markup) -> Markup {
     html! {
@@ -498,6 +499,7 @@ pub fn scripted_page(title: &str, stylesheet: &str, script: &str, states: Markup
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width,initial-scale=1";
                 title { (title) }
+                link rel="icon" href="data:,";
                 link rel="stylesheet" href=(stylesheet);
                 script type="module" src=(script) {}
             }

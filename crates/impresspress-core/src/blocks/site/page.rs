@@ -17,8 +17,12 @@ pub(super) const NO_STORE: (&str, &str) = ("Cache-Control", "no-store");
 /// What the page may load. `'self'` is safe for scripts, because no site can
 /// hold one. Beside it there is the policy that every answer of the program
 /// has, and a browser holds the page to both.
+///
+/// A new page in the frame of [`new_pages_to_see`] is held to it as well.
+/// Firefox asks for the pictures of a `srcset` before it has read the policy
+/// inside that page, so no address may have pictures here, not even the site.
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-                      img-src 'self' data:; font-src 'self'; connect-src 'self'; \
+                      img-src data:; font-src 'self'; connect-src 'self'; \
                       form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 const JS: &str = "application/javascript; charset=utf-8";
@@ -40,6 +44,9 @@ const ASSETS: &[(&str, &str, &str)] = &[
     ("words.js", JS, include_str!("assets/words.js")),
     ("incoming.js", JS, include_str!("assets/incoming.js")),
     ("changes.js", JS, include_str!("assets/changes.js")),
+    ("markup.js", JS, include_str!("assets/markup.js")),
+    ("preview.js", JS, include_str!("assets/preview.js")),
+    ("leads.js", JS, include_str!("assets/leads.js")),
     ("site.css", CSS, STYLES),
 ];
 
@@ -179,6 +186,8 @@ fn document(sandboxes: &str) -> Markup {
             (list_of_files("changed", "Changed"))
             (list_of_files("added", "New"))
             (list_of_files("removed", "Removed"))
+            (new_pages_to_see())
+            (where_they_lead())
             form novalidate {
                 div data-replaces {
                     p data-start {
@@ -294,6 +303,52 @@ fn list_of_files(kind: &str, label: &str) -> Markup {
         details data-list=(kind) {
             summary { (label) " (" span data-count {} ")" }
             ul {}
+        }
+    }
+}
+
+/// The new pages, one at a time, in a frame that can do nothing.
+///
+/// `sandbox` without a word in it takes scripts, forms, new windows and the
+/// site's own address from what is in the frame. It has to be there before the
+/// content is, and so it is written here and not by the script. Beside it
+/// there is the policy of this page, which a frame with a `srcdoc` has too, and
+/// a stricter one that `assets/preview.js` puts ahead of each page.
+fn new_pages_to_see() -> Markup {
+    html! {
+        section data-seen {
+            h2 { "See the pages" }
+            p {
+                "This is how a page will look. Links do not work here, the contact form shows \
+                 as a link, and letters and small details such as icons may look different."
+            }
+            label for="seen" { "Page" }
+            select #seen {}
+            a href="#leads" { "Go on below the page" }
+            p .small data-seen-note hidden {}
+            iframe sandbox="" title="The page as it will look" data-frame {}
+        }
+    }
+}
+
+/// The addresses of others that the new pages lead to.
+fn where_they_lead() -> Markup {
+    html! {
+        section {
+            h2 #leads tabindex="-1" { "Where these pages lead" }
+            p data-leads-say aria-live="polite" {}
+            p data-leads-doubt hidden {}
+            button .quiet type="button" data-leads-again hidden { "Look again" }
+            details .leads data-list="leads" hidden {
+                summary { "New addresses (" span data-count {} ")" }
+                ul {}
+                button .quiet type="button" data-leads-more hidden {}
+            }
+            p data-leads-closed hidden {}
+            p .small {
+                "Numbers written as text, and addresses that are already on your site, are \
+                 not listed."
+            }
         }
     }
 }

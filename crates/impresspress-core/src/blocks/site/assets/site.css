@@ -156,6 +156,58 @@ ol {
 ol > li {
   margin-bottom: 1.5rem;
 }
+section h2 {
+  margin: 2rem 0 0.75rem;
+  scroll-margin-top: 6rem;
+  font-size: 1.25rem;
+  line-height: 1.3;
+}
+section h2:focus {
+  outline: none;
+}
+select {
+  width: 100%;
+  min-height: var(--control-height);
+  /* Its line is as low as the font is, whatever `line-height` says. */
+  padding: 0.75rem 0.625rem;
+  border: 1px solid var(--border-control);
+  border-radius: 0.5rem;
+  background: var(--surface-1);
+  color: inherit;
+  font: inherit;
+  font-size: max(1rem, 16px);
+}
+/* A new page. The line says where it ends and the owner's page goes on. It
+   leaves a part of the screen free, where a finger scrolls past it. */
+iframe {
+  display: block;
+  width: 100%;
+  height: min(60vh, 40rem);
+  border: 3px dashed var(--navy-900);
+  background: var(--surface-1);
+}
+button + details {
+  margin-top: 1rem;
+}
+.leads ul {
+  padding: 0 1rem;
+  list-style: none;
+}
+.leads li {
+  padding: 0.75rem 0;
+  border-top: 1px solid var(--border-control);
+}
+.leads li p {
+  margin: 0;
+}
+.leads li p + p {
+  color: var(--text-secondary);
+  font-size: 1rem;
+}
+.leads > button {
+  width: calc(100% - 2rem);
+  margin: 0 1rem 1rem;
+}
 a {
   display: inline-block;
   padding: 0.625rem 0;
@@ -207,5 +259,12 @@ a {
   }
   button {
     width: auto;
+  }
+}
+/* On a wide screen a page is seen as wide as it will mostly be there. */
+@media (min-width: 60rem) {
+  iframe {
+    width: min(90vw, 70rem);
+    margin-left: calc(50% - min(45vw, 35rem));
   }
 }

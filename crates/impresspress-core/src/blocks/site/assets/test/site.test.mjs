@@ -49,6 +49,12 @@ class StubElement {
   }
   focus() {}
   select() {}
+  cloneNode() {
+    return new StubElement(this.name);
+  }
+  replaceWith(other) {
+    if (other !== this) this.replacedBy = other;
+  }
   remove() {
     this.isGone = true;
   }
@@ -172,14 +178,17 @@ function open({
       const name = `${method} ${address.replace('/b/site/api/', '')}`;
       log.push(name);
       sent.push({ name, body: body instanceof ArrayBuffer ? body : body && JSON.parse(body) });
-      const given = answers[name] ?? (name.startsWith('PUT') ? answers.PUT : undefined);
+      const given = answers[name] ?? answers[/^(PUT|GET files)/.exec(name)?.[0]];
       const answer = await (typeof given === 'function' ? given(sent.at(-1).body, name) : given);
       if (!answer) throw new TypeError('no connection');
       const [status, says] = answer;
       return {
         status,
-        headers: new Headers(says ? { 'Content-Type': 'application/json' } : {}),
+        headers: new Headers(
+          says && !(says instanceof ArrayBuffer) ? { 'Content-Type': 'application/json' } : {},
+        ),
         json: async () => says,
+        arrayBuffer: async () => says,
       };
     },
   };
@@ -701,6 +710,14 @@ const named = async (...contents) =>
  */
 async function site({ live = null, number = 3, signedIn = true, undo_to = null, ...more } = {}) {
   const stored = new Set();
+  // What the site holds, by its fingerprint.
+  const contents = new Map();
+  const keepContents = async (texts) => {
+    for (const { sha256, bytes } of await listOf(handOver(0, ...texts).files)) {
+      contents.set(sha256, bytes);
+    }
+  };
+  await keepContents(live ?? []);
   const at = {
     said: [],
     signedIn,
@@ -744,7 +761,9 @@ async function site({ live = null, number = 3, signedIn = true, undo_to = null, 
         },
       ];
     }),
-    PUT: signedInOnly((_body, name) => {
+    'GET files': signedInOnly((_body, name) => [200, contents.get(name.replace('GET files/', ''))]),
+    PUT: signedInOnly((body, name) => {
+      contents.set(name.replace('PUT files/', ''), body);
       stored.add(name.replace('PUT files/', ''));
       return [204];
     }),
@@ -1183,7 +1202,7 @@ test('files that the site says are missing are sent, but not for ever', async ()
 
 test('a file that is not taken says why', async () => {
   for (const [answer, why] of [
-    [[413, { error: 'too_large' }], /^0\.html is larger than your site takes/],
+    [[413, { error: 'too_large' }], /^\u20680\.html\u2069 is larger than your site takes/],
     [[507, { error: 'no_room' }], /no room/],
     [[400, { error: 'other_content' }], /did not take this/],
     [[503, { error: 'unavailable' }], /did not answer/],
@@ -1737,4 +1756,155 @@ test('the page calls the sandbox by what the owner knows of it', () => {
     const named = said.filter((text) => /sandbox/i.test(text));
     assert.deepEqual(named, name === 'pages.js' ? ["'sandboxes'"] : [], name);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Seeing the new pages, and where they lead
+// ---------------------------------------------------------------------------
+
+/** What is in the frame now. */
+const inFrame = (tab) => {
+  let frame = tab.find('[data-frame]');
+  while (frame.replacedBy) frame = frame.replacedBy;
+  return frame;
+};
+const link = (address, more = '') => `<a href="${address}">write to us</a>${more}`;
+const saysOfLeads = (tab) => tab.find('[data-leads-say]').textContent;
+const leads = (tab) =>
+  (tab.find('[data-list=leads]').querySelector('ul').children ?? []).map((item) =>
+    item.children[0].children.map((it) => it.textContent ?? it).join(''),
+  );
+/** Let the page look at what it was given. */
+const looked = async (tab) => {
+  for (let n = 0; n < 50 && /^Looking/.test(saysOfLeads(tab)); n += 1) await settle();
+};
+const NEW_ADDRESSES = /^These pages lead to addresses that are not on your site today/;
+const NO_NEW_ADDRESS = 'Nothing in these pages leads to a new address.';
+
+test('what is seen and what is listed is what goes online', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  await tab.hand(handOver(3, link('mailto:first@a.example')));
+  await looked(tab);
+  assert.match(inFrame(tab).srcdoc, /write to us/);
+  const seen = inFrame(tab);
+  assert.deepEqual(leads(tab), ['E-mail to first@a.example']);
+
+  // Newer pages change nothing of it before somebody asks for them.
+  await tab.hand(handOver(3, link('mailto:second@a.example', 'second')));
+  await looked(tab);
+  assert.equal(inFrame(tab), seen);
+  assert.deepEqual(leads(tab), ['E-mail to first@a.example']);
+  assert.equal(publishButton(tab).disabled, true);
+  await tab.press('open');
+  await looked(tab);
+  assert.match(inFrame(tab).srcdoc, /second/);
+  assert.deepEqual(leads(tab), ['E-mail to second@a.example']);
+
+  // Nor does an answer that gets lost.
+  at.loseAnswer('POST versions');
+  const last = inFrame(tab);
+  await submit(tab);
+  assert.match(says(tab), /may already be online/);
+  assert.equal(inFrame(tab), last);
+  await submit(tab);
+  assert.deepEqual(at.live.files, await named(link('mailto:second@a.example', 'second')));
+});
+
+test('a page that is chosen takes the place of the other at once', async () => {
+  const { tab } = await site();
+  await tab.hand(handOver(null, 'zero', 'one', 'two'));
+  const first = inFrame(tab);
+  assert.match(first.srcdoc, /zero/);
+  const choice = tab.find('#seen');
+  for (const n of [1, 2]) {
+    choice.value = `${n}.html`;
+    choice.fire('change');
+  }
+  assert.match(inFrame(tab).srcdoc, /two/);
+  assert.match(inFrame(tab).title, /2\.html/);
+  assert.notEqual(inFrame(tab), first, 'and leaves no step in the history of the tab');
+});
+
+test('what is online is asked for only to know an address', async () => {
+  const known = link('mailto:known@a.example');
+  const { tab } = await site({ live: [known, 'two', 'three'] });
+  const asked = () => names(tab).filter((it) => it.startsWith('GET files')).length;
+  await tab.hand(handOver(3, known, 'changed'));
+  await looked(tab);
+  assert.equal(saysOfLeads(tab), NO_NEW_ADDRESS);
+  assert.equal(asked(), 0);
+
+  // Known from a page that did not change, then from one that did.
+  await tab.hand(handOver(3, known, known + 'changed'));
+  await tab.press('open');
+  await looked(tab);
+  assert.equal(saysOfLeads(tab), NO_NEW_ADDRESS);
+  assert.equal(asked(), 0);
+  await tab.hand(handOver(3, 'changed', known));
+  await tab.press('open');
+  await looked(tab);
+  assert.equal(saysOfLeads(tab), NO_NEW_ADDRESS);
+  assert.ok(asked() > 0);
+});
+
+test('a page that is online and cannot be read is said to, and is asked for again', async () => {
+  for (const answer of [[503, { error: 'unreadable' }], [404, { error: 'no_file' }], undefined]) {
+    const { tab, at } = await site({ live: [link('mailto:known@a.example')] });
+    const works = tab.answers['GET files'];
+    tab.answers['GET files'] = () => answer;
+    await tab.hand(handOver(3, link('mailto:known@a.example', 'changed')));
+    await looked(tab);
+    assert.match(saysOfLeads(tab), NEW_ADDRESSES);
+    assert.equal(tab.find('[data-leads-doubt]').hidden, false);
+    assert.match(tab.find('[data-leads-doubt]').textContent, /could not be read in .*0\.html/);
+    assert.equal(publishButton(tab).disabled, false);
+
+    tab.answers['GET files'] = works;
+    await tab.find('[data-leads-again]').fire('click');
+    assert.equal(saysOfLeads(tab), NO_NEW_ADDRESS);
+    assert.equal(tab.find('[data-leads-doubt]').hidden, true);
+    assert.equal(at.live.number, 3);
+  }
+});
+
+test('somebody who was signed out meanwhile hears it, and keeps the pages', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  tab.answers['GET files'] = () => {
+    at.signedIn = false;
+    return [401, { error: 'signed_out' }];
+  };
+  await tab.hand(handOver(3, link('mailto:new@a.example')));
+  await looked(tab);
+  assert.equal(tab.state(), 'enter');
+  assert.match(says(tab), /^You were signed out/);
+  assert.match(isWaiting(tab), /^New pages from/);
+});
+
+test('a look that the owner is ahead of changes nothing', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  const wait = later();
+  tab.answers['GET files'] = () => wait.answer;
+  await tab.hand(handOver(3, link('mailto:new@a.example')));
+  // Published before the site has said what was online.
+  await submit(tab);
+  assert.equal(at.live.number, 4);
+  assert.equal(tab.state(), 'open');
+  wait.come([401, { error: 'signed_out' }]);
+  await settle();
+  assert.equal(tab.state(), 'open');
+
+  // While a publication is on its way, the publication says what became of it.
+  const other = later();
+  const publication = later();
+  tab.answers['GET files'] = () => other.answer;
+  await tab.hand(handOver(4, link('mailto:other@a.example')));
+  tab.answers['POST versions'] = () => publication.answer;
+  const sending = submit(tab);
+  other.come([401, { error: 'signed_out' }]);
+  await looked(tab);
+  assert.equal(tab.state(), 'changes');
+  assert.match(tab.find('[data-leads-doubt]').textContent, /could not be read/);
+  publication.come([401, { error: 'signed_out' }]);
+  await sending;
+  assert.equal(tab.state(), 'enter');
 });

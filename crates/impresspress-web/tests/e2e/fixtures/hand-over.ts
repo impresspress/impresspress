@@ -4,8 +4,8 @@ import type { AddressInfo } from 'node:net';
 
 const PAGE = readFileSync(new URL('./hand-over.html', import.meta.url));
 
-/** One file that is handed over: with this text, or without one this large. */
-export type HandedOver = { path: string; text?: string; size?: number };
+/** One file that is handed over: with this text, with these bytes, or this large. */
+export type HandedOver = { path: string; text?: string; base64?: string; size?: number };
 
 /** A server on this computer with the page that hands files over to a site. */
 export async function handOverServer() {
