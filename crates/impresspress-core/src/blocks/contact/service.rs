@@ -5,9 +5,13 @@
 
 use std::time::Duration;
 
-use serde::Serialize;
+use chrono::{DateTime, Datelike, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use wafer_block::db::{Filter, FilterOp, ListOptions, SortField};
+use wafer_block::{
+    db::{Filter, FilterOp, ListOptions, SortField},
+    wire::database::InsertGuardedResponse,
+};
 use wafer_core::clients::database::{self as db, CapGuard, Record};
 use wafer_run::{context::Context, InputStream, Message, OutputStream, WaferError};
 
@@ -19,7 +23,7 @@ use crate::{
     },
     csrf::{request_origin, Origin},
     http::is_media_type,
-    util::{json_map, parse_form_body, sha256_hex, validate_email, RecordExt},
+    util::{at_most, json_map, parse_form_body, sha256_hex, validate_email, RecordExt},
 };
 
 /// One row per message.
@@ -32,6 +36,12 @@ pub const MAX_MESSAGE_CHARS: usize = 4_000;
 /// 4,000 characters of four bytes, each twelve bytes in a plain form
 /// (`%F0%9F%98%80`) or as JSON escapes, are 48,000 bytes.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// The most messages of one import.
+pub const MAX_IMPORT: usize = 100;
+
+/// The largest body of an import: as many messages, each as large as a post.
+pub const MAX_IMPORT_BYTES: usize = MAX_IMPORT * MAX_BODY_BYTES;
 
 /// What one visitor may send, by network address (category `contact`).
 pub const PER_VISITOR: RateLimit = RateLimit {
@@ -75,13 +85,23 @@ pub struct MessageRequest {
     trapped: bool,
 }
 
-/// One of the three fields, by its name in a post.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+/// One of the three fields.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     Name,
     Email,
     Message,
+}
+
+impl Field {
+    /// What it is called in a post.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Email => "email",
+            Self::Message => "message",
+        }
+    }
 }
 
 /// Why a post was not taken.
@@ -107,17 +127,10 @@ pub async fn read(
     msg: &Message,
     input: InputStream,
 ) -> Result<MessageRequest, Refusal> {
-    let announced = msg.header("content-length").parse::<usize>();
-    if announced.is_ok_and(|size| size > MAX_BODY_BYTES) {
-        return Err(Refusal::TooLarge);
-    }
-    let body = input
-        .collect_to_bytes()
+    let body = body_of(msg, input, MAX_BODY_BYTES)
         .await
-        .map_err(|e| Refusal::Answer(OutputStream::error(e)))?;
-    if body.len() > MAX_BODY_BYTES {
-        return Err(Refusal::TooLarge);
-    }
+        .map_err(|e| Refusal::Answer(OutputStream::error(e)))?
+        .ok_or(Refusal::TooLarge)?;
     // A post that says nothing about its page is refused too: every browser a
     // person fills the form in with does.
     let origin = request_origin(ctx, msg).await.map_err(|e| {
@@ -136,18 +149,20 @@ pub async fn read(
         Some(Value::String(text)) => text,
         _ => String::new(),
     };
-    Ok(MessageRequest {
-        // A name is one line: a tab or a line break pasted into it is a space.
-        name: text("name").replace(char::is_control, " "),
-        email: text("email"),
-        // One character for a line break, which a plain form sends as two;
-        // and no U+0000, which PostgreSQL does not store.
-        message: text("message")
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\0', ""),
-        trapped: is_media_type(content_type, FORM) && form_trap::is_filled_in(&text(HIDDEN_FIELD)),
-    })
+    let mut typed = MessageRequest::typed(&text("name"), text("email"), &text("message"));
+    typed.trapped =
+        is_media_type(content_type, FORM) && form_trap::is_filled_in(&text(HIDDEN_FIELD));
+    Ok(typed)
+}
+
+/// The body of `msg`, or `None` when it has more than `most` bytes.
+async fn body_of(
+    msg: &Message,
+    input: InputStream,
+    most: usize,
+) -> Result<Option<Vec<u8>>, WaferError> {
+    let announced = msg.header("content-length").parse().unwrap_or(0);
+    at_most(most, announced, input).await
 }
 
 /// What a browser's own form is posted as.
@@ -168,6 +183,23 @@ fn fields_of(content_type: &str, body: &[u8]) -> serde_json::Map<String, Value> 
 }
 
 impl MessageRequest {
+    /// The three fields, as they are kept.
+    fn typed(name: &str, email: String, message: &str) -> Self {
+        Self {
+            // A name is one line: a tab or a line break pasted into it is a
+            // space.
+            name: name.replace(char::is_control, " "),
+            email,
+            // One character for a line break, which a plain form sends as two;
+            // and no U+0000, which PostgreSQL does not store.
+            message: message
+                .replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .replace('\0', ""),
+            trapped: false,
+        }
+    }
+
     /// The fields that do not hold what they should.
     fn wrong_fields(&self) -> Vec<Field> {
         let name = self.name.trim();
@@ -218,20 +250,12 @@ pub async fn take(
         return Ok(());
     }
 
-    let now = chrono::Utc::now();
+    let now = Utc::now();
     let content_hash = typed.content_hash();
     let since = now - chrono::TimeDelta::seconds(DOUBLE_WINDOW_SECS as i64);
     let doubles = vec![
-        Filter {
-            field: "content_hash".to_string(),
-            operator: FilterOp::Equal,
-            value: json!(content_hash),
-        },
-        Filter {
-            field: "created_at".to_string(),
-            operator: FilterOp::GreaterThan,
-            value: json!(since.to_rfc3339()),
-        },
+        filter("content_hash", FilterOp::Equal, &content_hash),
+        filter("created_at", FilterOp::GreaterThan, &since.to_rfc3339()),
     ];
     let failed = |e: WaferError| {
         Refusal::Answer(crud::db_error_internal(
@@ -255,26 +279,159 @@ pub async fn take(
         }
     }
 
-    let now = now.to_rfc3339();
+    // Two clicks on Send can reach the store at the same moment, each before
+    // the other's row is there to be found above.
+    store(ctx, typed, &content_hash, &now.to_rfc3339(), doubles)
+        .await
+        .map_err(failed)?;
+    Ok(())
+}
+
+fn filter(field: &str, operator: FilterOp, value: &str) -> Filter {
+    Filter {
+        field: field.to_string(),
+        operator,
+        value: json!(value),
+    }
+}
+
+/// Store a message that was sent at `created_at`, unless there is one that
+/// `doubles` finds. Whether it was stored.
+async fn store(
+    ctx: &dyn Context,
+    typed: &MessageRequest,
+    content_hash: &str,
+    created_at: &str,
+    doubles: Vec<Filter>,
+) -> Result<bool, WaferError> {
     let row = json_map(json!({
         "name": typed.name.trim(),
         "email": typed.email.trim(),
         "message": typed.message.trim(),
         "content_hash": content_hash,
-        "created_at": now,
-        "updated_at": now,
+        "created_at": created_at,
+        "updated_at": created_at,
     }));
-    // Two clicks on Send can reach the store at the same moment, each before
-    // the other's row is there to be found above. The guard stores one of
-    // them, and refuses the other without an error.
     let once = [CapGuard::CountBelow {
         filters: doubles,
         cap: 1,
     }];
-    db::insert_guarded(ctx, TABLE, row, &once)
-        .await
-        .map_err(failed)?;
-    Ok(())
+    let stored = db::insert_guarded(ctx, TABLE, row, &once).await?;
+    Ok(matches!(stored, InsertGuardedResponse::Inserted { .. }))
+}
+
+// ---------------------------------------------------------------------------
+// Messages from another site
+// ---------------------------------------------------------------------------
+
+/// Messages that another site took, to keep here too.
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct ImportRequest {
+    /// The messages, in any order.
+    #[schemars(length(min = 1, max = MAX_IMPORT))]
+    pub messages: Vec<ImportedMessage>,
+}
+
+/// A message as the other site lists it. Its id stays there.
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct ImportedMessage {
+    /// The visitor's name, on one line.
+    #[schemars(length(min = 1, max = MAX_NAME_CHARS))]
+    pub name: String,
+    /// The address to answer to.
+    #[schemars(email)]
+    pub email: String,
+    /// What the visitor wrote.
+    #[schemars(length(min = 1, max = MAX_MESSAGE_CHARS))]
+    pub message: String,
+    /// When the message was sent (RFC 3339), not in the future.
+    pub created_at: String,
+}
+
+/// What became of the messages of an import.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct Imported {
+    /// How many were stored.
+    pub stored: usize,
+    /// How many were here already, with the same text and time.
+    pub known: usize,
+}
+
+/// The first message of an import that breaks a rule.
+#[derive(Deserialize, Serialize)]
+pub struct WrongMessage {
+    /// Its place in the list, from 0.
+    pub index: usize,
+    /// The names of the fields that do not hold what they should.
+    pub fields: Vec<String>,
+}
+
+/// Why nothing of an import was stored.
+pub enum NotImported {
+    /// The body is larger than [`MAX_IMPORT_BYTES`].
+    TooLarge,
+    /// The body is not an [`ImportRequest`] with 1 to [`MAX_IMPORT`] messages.
+    NotUnderstood,
+    Wrong(WrongMessage),
+}
+
+/// Take in the messages of `input`. All of them are judged before the first is
+/// stored, by the rules for a post; what limits a visitor does not count here.
+///
+/// A message that is here already is left alone, so an import that stopped
+/// half-way is finished by the same one again.
+pub async fn import(
+    ctx: &dyn Context,
+    msg: &Message,
+    input: InputStream,
+) -> Result<Result<Imported, NotImported>, WaferError> {
+    let Some(body) = body_of(msg, input, MAX_IMPORT_BYTES).await? else {
+        return Ok(Err(NotImported::TooLarge));
+    };
+    let messages = match serde_json::from_slice::<ImportRequest>(&body) {
+        Ok(sent) if (1..=MAX_IMPORT).contains(&sent.messages.len()) => sent.messages,
+        // The parser's error can quote what a visitor wrote.
+        _ => return Ok(Err(NotImported::NotUnderstood)),
+    };
+    let now = Utc::now();
+    let mut judged = Vec::with_capacity(messages.len());
+    for (index, sent) in messages.into_iter().enumerate() {
+        let created_at = stored_time(&sent.created_at, now);
+        let typed = MessageRequest::typed(&sent.name, sent.email, &sent.message);
+        let wrong = typed.wrong_fields().into_iter().map(Field::name);
+        let wrong_time = created_at.is_none().then_some("created_at");
+        let fields: Vec<_> = wrong.chain(wrong_time).map(String::from).collect();
+        if !fields.is_empty() {
+            return Ok(Err(NotImported::Wrong(WrongMessage { index, fields })));
+        }
+        judged.extend(created_at.map(|created_at| (typed, created_at)));
+    }
+
+    let mut imported = Imported {
+        stored: 0,
+        known: 0,
+    };
+    for (typed, created_at) in &judged {
+        let content_hash = typed.content_hash();
+        let same = vec![
+            filter("content_hash", FilterOp::Equal, &content_hash),
+            filter("created_at", FilterOp::Equal, created_at),
+        ];
+        if store(ctx, typed, &content_hash, created_at, same).await? {
+            imported.stored += 1;
+        } else {
+            imported.known += 1;
+        }
+    }
+    Ok(Ok(imported))
+}
+
+/// `time` in the form that every row has, which the list is sorted by. `None`
+/// when it is no time, or not one before `now`.
+fn stored_time(time: &str, now: DateTime<Utc>) -> Option<String> {
+    let time = DateTime::parse_from_rfc3339(time).ok()?.to_utc();
+    // A year before 0 is written with a sign, and would be sorted wrongly.
+    (time <= now && time.year() >= 0).then(|| time.to_rfc3339())
 }
 
 // ---------------------------------------------------------------------------

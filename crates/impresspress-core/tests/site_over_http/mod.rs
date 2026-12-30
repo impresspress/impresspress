@@ -102,8 +102,11 @@ impl Site {
         (site, browser)
     }
 
+    /// The rows of `table`, as the block that owns it reads them.
     pub async fn rows(&self, table: &str) -> Vec<Record> {
-        db::list_all(&self.ctx, table, vec![])
+        let (block, _) = table.rsplit_once("__").expect("the name of a table");
+        let owner = self.ctx.clone().running_as(&block.replace("__", "/"));
+        db::list_all(&owner, table, vec![])
             .await
             .expect("read a table")
     }
@@ -170,7 +173,8 @@ pub async fn send(
     headers: &[(&str, &str)],
     body: &Value,
 ) -> HttpResponseParts {
-    let msg = build_http_message(method, path, "", "127.0.0.1", headers.iter().copied());
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let msg = build_http_message(method, path, query, "127.0.0.1", headers.iter().copied());
     let body = match body {
         Value::Null => InputStream::empty(),
         Value::String(text) => InputStream::from_bytes(text.clone().into_bytes()),

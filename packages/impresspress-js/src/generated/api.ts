@@ -1813,6 +1813,75 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/b/contact/api/messages/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Take in messages that another site's contact form took
+         * @description 1 to 100 at a time, each with the time it was sent. One that is here already is not stored again. 400 names the first message that breaks a rule of the form by its index, and its fields; then none is stored
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        /** @description The messages, in any order. */
+                        messages: {
+                            /** @description When the message was sent (RFC 3339), not in the future. */
+                            created_at: string;
+                            /**
+                             * Format: email
+                             * @description The address to answer to.
+                             */
+                            email: string;
+                            /** @description What the visitor wrote. */
+                            message: string;
+                            /** @description The visitor's name, on one line. */
+                            name: string;
+                        }[];
+                    };
+                };
+            };
+            responses: {
+                /** @description Successful response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /**
+                             * Format: uint
+                             * @description How many were here already, with the same text and time.
+                             */
+                            known: number;
+                            /**
+                             * Format: uint
+                             * @description How many were stored.
+                             */
+                            stored: number;
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/b/dev/api/blocks": {
         parameters: {
             query?: never;

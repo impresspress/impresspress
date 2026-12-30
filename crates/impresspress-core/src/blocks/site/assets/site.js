@@ -4,12 +4,14 @@
 // A key or a code is in this script and on the page, and in the body of the one
 // request that needs it. It is never in an address that is sent, nor stored.
 
+import { messagesFrom, showMessages } from './messages.js';
 import { newPages } from './pages.js';
 import { fingerprint, make } from './secrets.js';
 import { CHANGED_MEANWHILE, DID_NOT_ANSWER, dateOf, isAnswer, problem } from './words.js';
 
 const HERE = '/b/site';
 const NOT_THIS_KEY = 'That is not the key of this site.';
+const SIGNED_OUT = 'You were signed out. Open your site again with your key.';
 const KEY_SET = 'The key you saved is set. It opens your site.';
 const KEY_NOT_SET = 'The key you just saw was not set. If you saved it, delete it.';
 const KEY_REPLACED = 'The key was replaced. You can delete the old one now.';
@@ -17,7 +19,6 @@ const MAY_BE_REPLACED =
   'The site did not answer, so the key may already be replaced. Keep both keys';
 const KEY_NOT_REPLACED =
   'The key was not replaced. Keep the old one. If you saved the new one, delete it.';
-const SIGNED_OUT = 'You were signed out in the meantime.';
 const MAY_BE_BACK =
   'The site did not answer, so the version may already be back online. Press "Put it back ' +
   'online" again: it goes back only once.';
@@ -64,7 +65,7 @@ export function describe(live) {
       ? `${Math.max(1, Math.round(bytes / 1024))} KB`
       : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
   const files = live.files.length === 1 ? '1 file' : `${live.files.length} files`;
-  return `Online since ${dateOf(live)}: ${files}, ${size}.`;
+  return `Online since ${dateOf(live.published_at)}: ${files}, ${size}.`;
 }
 
 export async function start(window) {
@@ -84,6 +85,7 @@ export async function start(window) {
     leave,
     undo: () => undo(online),
     drop: () => pages.drop(),
+    messages,
   };
   // Counts what moves the page on: an answer to something asked before that
   // has nothing to say any more.
@@ -374,7 +376,7 @@ export async function start(window) {
   /** Ask whether the version `undo_to` shall come back, and bring it back. */
   function undo({ live, undo_to: to }) {
     show('undo');
-    const version = `version ${to.number} of ${dateOf(to)}`;
+    const version = `version ${to.number} of ${dateOf(to.published_at)}`;
     find('[data-question]').textContent = `Put ${version} back online?`;
     whenSent(async () => {
       news = '';
@@ -394,7 +396,7 @@ export async function start(window) {
         news =
           other.number < to.number
             ? `V${version.slice(1)} is damaged and cannot come back. An older one can.`
-            : `Version ${other.number} of ${dateOf(other)} can come back again.`;
+            : `Version ${other.number} of ${dateOf(other.published_at)} can come back again.`;
         return undo({ live, undo_to: other });
       }
       if (says.error in NOT_UNDONE) {
@@ -408,6 +410,17 @@ export async function start(window) {
       }
       explain(problem(status));
     }, UNDO_TAKES_LONG);
+  }
+
+  /** What visitors wrote. Until it is there the page stays as it is. */
+  async function messages() {
+    const refused = (status) => (status === 401 ? signedOut() : say(problem(status)));
+    say('One moment…');
+    const { status, says } = await ask('GET', messagesFrom(0));
+    if (status === null) return;
+    if (status !== 200) return refused(status);
+    show('messages');
+    showMessages({ document, host: location.host, find, ask, say, refused, first: says });
   }
 
   function replace() {

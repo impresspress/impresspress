@@ -1,14 +1,14 @@
-import { expect } from '@playwright/test';
 import { networkAddress, oneTimeCode } from './fixtures/live-site';
 import {
   button,
+  expect,
   heading,
   isFitForAPhone,
   makeKey,
   saveKey,
   signIn,
   test,
-} from './fixtures/site-page';
+} from './fixtures/owner-page';
 
 /**
  * The page of a site's owner, `/b/site`: from the link that made the site to

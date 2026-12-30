@@ -1,14 +1,15 @@
-import { expect, type Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
 import { handOverServer, type HandedOver } from './fixtures/hand-over';
 import type { LiveSite } from './fixtures/live-site';
 import {
   button,
+  expect,
   heading,
   isFitForAPhone,
   makeKey,
   signIn,
   test as withSite,
-} from './fixtures/site-page';
+} from './fixtures/owner-page';
 
 /**
  * New pages for a site: a sandbox's tab hands them to `/b/site`, whose owner
@@ -130,8 +131,13 @@ test('pages from the sandbox are published, changed and brought back', async ({
   });
   await expect(button(tab, 'Undo')).toHaveCount(0);
 
-  // A change, in the same tab.
+  // A change, in the same tab, while the owner reads the messages.
+  await button(tab, 'Read your messages').click();
+  await expect(heading(tab)).toHaveText('Your messages');
   await send(page, 1, [...pagesOf('Second'), { path: 'new.html', text: 'new' }]);
+  await expect(status(tab).first()).toContainText(`New pages from ${sandbox} are here.`);
+  await isFitForAPhone(tab);
+  await button(tab, 'Back to your site').click();
   await expect(tab.getByText('Changed (1)')).toBeVisible();
   await expect(tab.getByText('New (1)')).toBeVisible();
   await expect(tab.getByText('Removed (4)')).toBeVisible();
@@ -268,7 +274,9 @@ test('a connection that breaks costs no page', async ({ page, site, sandbox }) =
   });
   go();
   await expect(heading(tab)).toHaveText('Open your site');
-  await expect(status(tab).first()).toHaveText('You were signed out in the meantime.');
+  await expect(status(tab).first()).toHaveText(
+    'You were signed out. Open your site again with your key.',
+  );
   await isFitForAPhone(tab);
   await tab.unroute(versions);
   await signIn(tab, key);

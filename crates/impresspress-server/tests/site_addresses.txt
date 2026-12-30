@@ -6,6 +6,7 @@ GET /b/contact/form.js
 GET /b/contact/sent
 GET /b/site/
 GET /b/site/api/files/{sha256}
+GET /b/site/api/messages
 GET /b/site/api/state
 GET /b/site/api/versions
 GET /b/site/assets/{name}
@@ -17,6 +18,7 @@ POST /b/contact/api/messages
 POST /b/site/api/check
 POST /b/site/api/code
 POST /b/site/api/key
+POST /b/site/api/messages
 POST /b/site/api/session
 POST /b/site/api/undo
 POST /b/site/api/versions

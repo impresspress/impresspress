@@ -2,7 +2,9 @@ import AxeBuilder from '@axe-core/playwright';
 import { test as base, expect, type Page } from '@playwright/test';
 import { LiveSite, oneTimeCode } from './live-site';
 
-// The page of a site's owner, `/b/site`, for the tests of it.
+/** The page of a site's owner, `/b/site`, for the specs that work with it. */
+
+export { expect };
 
 const KEY = /^site_[0-9a-hjkmnp-tv-z]{32}$/;
 

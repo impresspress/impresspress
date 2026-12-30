@@ -171,6 +171,108 @@
           "contact"
         ]
       }
+    },
+    "/b/contact/api/messages/import": {
+      "post": {
+        "description": "1 to 100 at a time, each with the time it was sent. One that is here already is not stored again. 400 names the first message that breaks a rule of the form by its index, and its fields; then none is stored",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "Messages that another site took, to keep here too.",
+                "properties": {
+                  "messages": {
+                    "description": "The messages, in any order.",
+                    "items": {
+                      "description": "A message as the other site lists it. Its id stays there.",
+                      "properties": {
+                        "created_at": {
+                          "description": "When the message was sent (RFC 3339), not in the future.",
+                          "type": "string"
+                        },
+                        "email": {
+                          "description": "The address to answer to.",
+                          "format": "email",
+                          "type": "string"
+                        },
+                        "message": {
+                          "description": "What the visitor wrote.",
+                          "maxLength": 4000,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "name": {
+                          "description": "The visitor's name, on one line.",
+                          "maxLength": 100,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "email",
+                        "message",
+                        "created_at"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 100,
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "messages"
+                ],
+                "title": "ImportRequest",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "What became of the messages of an import.",
+                  "properties": {
+                    "known": {
+                      "description": "How many were here already, with the same text and time.",
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "stored": {
+                      "description": "How many were stored.",
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "stored",
+                    "known"
+                  ],
+                  "title": "Imported",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Take in messages that another site's contact form took",
+        "tags": [
+          "contact"
+        ]
+      }
     }
   }
 }

@@ -148,7 +148,8 @@ export function newPages(page) {
     if (isLikeThese(held)) return;
     held = isLikeThese(shown?.mine) ? shown.mine : came;
     window.sessionStorage.setItem(HAS_PAGES, 'yes');
-    if (page.state() === 'enter') return showNote();
+    // These have a place for the note, and the owner goes on from there.
+    if (['enter', 'messages'].includes(page.state())) return showNote();
     if (page.isSending()) return;
     if (page.state() === 'changes') return offerNewer();
     // Anywhere else the owner is busy, and sees them afterwards.
@@ -258,7 +259,7 @@ export function newPages(page) {
     if (start === 'older') {
       return showWhyNot(mine, {
         why:
-          `Version ${live.number} has been online since ${dateOf(live)}, after these pages ` +
+          `Version ${live.number} has been online since ${dateOf(live.published_at)}, after these pages ` +
           'were started. Publishing them now would undo it.',
         refused: [],
         next:
@@ -291,7 +292,7 @@ export function newPages(page) {
     const isReplacing = start !== 'live';
     if (start === 'undone') {
       find('[data-start]').textContent =
-        `Something was undone on ${dateOf(live)}, after these pages were started. ` +
+        `Something was undone on ${dateOf(live.published_at)}, after these pages were started. ` +
         'Publishing them replaces the whole site.';
     }
     if (!isReplacing) find('[data-replaces]').remove();

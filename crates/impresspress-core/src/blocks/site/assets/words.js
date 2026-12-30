@@ -16,9 +16,9 @@ export function problem(status) {
   return isAnswer(status) ? NOT_TAKEN : NO_ANSWER;
 }
 
-/** When `version` went online. */
-export function dateOf(version) {
-  return new Date(version.published_at).toLocaleString('en-GB', {
+/** The day and the time of `time`, where and how the reader tells them. */
+export function dateOf(time) {
+  return new Date(time).toLocaleString(undefined, {
     dateStyle: 'long',
     timeStyle: 'short',
   });

@@ -6,7 +6,7 @@
 // asks it for; that they are there is what the browser test shows.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { describe, listOf, scripts, start } from './load.mjs';
+import { dateOf, describe, listOf, scripts, start } from './load.mjs';
 
 const SANDBOX = 'https://sandbox.impresspress.org';
 const CODE = `code_${'7'.repeat(32)}`;
@@ -44,6 +44,9 @@ class StubElement {
   fire(type) {
     return this.listeners.get(type)({ preventDefault() {} });
   }
+  append(...children) {
+    this.children = [...(this.children ?? []), ...children];
+  }
   focus() {}
   select() {}
   remove() {
@@ -58,7 +61,8 @@ const BUTTONS = {
   enter: ['lost'],
   lost: ['enter'],
   lostLink: ['open'],
-  open: ['undo', 'replace', 'leave'],
+  open: ['undo', 'messages', 'replace', 'leave'],
+  messages: ['open', 'messages'],
   changes: ['open', 'drop'],
   cannot: ['drop'],
   undo: ['open'],
@@ -83,7 +87,8 @@ class StubState {
   }
   querySelector(selector) {
     if (selector === '#address' && !['make', 'enter', 'replace'].includes(this.name)) return null;
-    if (selector === '[data-pages]' && !['enter', 'open'].includes(this.name)) return null;
+    if (selector === '[data-pages]' && !['enter', 'open', 'messages'].includes(this.name))
+      return null;
     if (selector === '[data-do=undo]') return this.buttons.find((it) => it.name === 'undo');
     if (selector === '[data-newer]') return this.buttons.find((it) => it.name === 'open');
     if (!this.elements.has(selector)) {
@@ -214,6 +219,11 @@ const NOTHING_ONLINE = [200, { live: null }];
 const GOOD_CODE = { 'POST code': [204] };
 const OTHER_CODE = `code_${'8'.repeat(32)}`;
 const names = (tab) => tab.sent.map((it) => it.name);
+const DATE = '2026-12-30T14:05:00Z';
+const OLD = '2026-11-02T10:00:00Z';
+/** A pattern in which each time stands as the page shows it. */
+const sentence = ({ raw }, ...times) =>
+  new RegExp(raw.reduce((some, more, n) => some + dateOf(times[n - 1]) + more));
 const says = (tab) => tab.find('#says').textContent;
 
 test('the code leaves the address first', async () => {
@@ -587,6 +597,59 @@ test('a wrong key is said at the field, and the right one opens the site', async
   assert.equal(tab.state(), 'open');
 });
 
+const MESSAGES = 'GET messages?limit=50&offset=0';
+
+test('the messages are read when they are asked for, and only then', async () => {
+  const one = { id: '1', name: 'Ann', email: 'ann@example.test', message: 'Hello' };
+  const tab = open({
+    answers: {
+      'GET state': SIGNED_IN,
+      'GET versions': NOTHING_ONLINE,
+      [MESSAGES]: [200, { messages: [one], total: 1 }],
+    },
+  });
+  await start(tab.window);
+  assert.deepEqual(names(tab), ['GET state', 'GET versions']);
+  await tab.press('messages');
+  assert.equal(tab.state(), 'messages');
+  assert.equal(tab.find('[data-count]').textContent, '1 message.');
+  assert.equal(tab.find('[data-messages]').children.length, 1);
+  await tab.press('messages');
+  assert.equal(names(tab).filter((it) => it === MESSAGES).length, 2);
+  await tab.press('open');
+  assert.equal(tab.state(), 'open');
+});
+
+test('messages that do not come leave the page as it is, and say why', async () => {
+  for (const [nothing, why] of [
+    [undefined, /did not answer/],
+    [[500, {}], /did not answer/],
+    [[404, {}], /open it again/],
+  ]) {
+    const tab = open({
+      answers: { 'GET state': SIGNED_IN, 'GET versions': NOTHING_ONLINE, [MESSAGES]: nothing },
+    });
+    await start(tab.window);
+    await tab.press('messages');
+    assert.equal(tab.state(), 'open');
+    assert.match(says(tab), why);
+  }
+});
+
+test('somebody who was signed out hears it, and is asked for the key', async () => {
+  const tab = open({
+    answers: {
+      'GET state': SIGNED_IN,
+      'GET versions': NOTHING_ONLINE,
+      [MESSAGES]: [401, { error: 'signed_out' }],
+    },
+  });
+  await start(tab.window);
+  await tab.press('messages');
+  assert.equal(tab.state(), 'enter');
+  assert.match(says(tab), /signed out/);
+});
+
 test('an answer that comes after the page went on says nothing', async () => {
   const [state, code] = [later(), later()];
   const tab = open({ answers: { 'GET state': state.answer, 'POST code': code.answer } });
@@ -605,8 +668,8 @@ test('an answer that comes after the page went on says nothing', async () => {
 
 test('what is online is one sentence', () => {
   assert.equal(describe(null), 'Nothing is online yet.');
-  const live = { published_at: '2026-12-30T14:05:00Z', files: [{ size: 10 }] };
-  assert.match(describe(live), /^Online since 3[01] December 2026.*: 1 file, 1 KB\.$/);
+  const live = { published_at: DATE, files: [{ size: 10 }] };
+  assert.match(describe(live), sentence`^Online since ${DATE}: 1 file, 1 KB\.$`);
   live.files = [{ size: 3 * 1024 * 1024 }, { size: 512 * 1024 }];
   assert.match(describe(live), /: 2 files, 3\.5 MB\.$/);
 });
@@ -623,7 +686,6 @@ const handOver = (base, ...contents) => ({
   base,
   files: contents.map((text, n) => ({ path: `${n}.html`, bytes: bytes(text) })),
 });
-const DATE = '2026-12-30T14:05:00Z';
 
 /** What the site is asked for a set of files, without their content. */
 const named = async (...contents) =>
@@ -814,7 +876,7 @@ test('an outdated start offers no way past', async () => {
   assert.equal(tab.state(), 'cannot');
   assert.match(
     tab.find('[data-why]').textContent,
-    /^Version 3 has been online since 3[01] December 2026.*, after these pages were started\. Publishing them now would undo it\.$/,
+    sentence`^Version 3 has been online since ${DATE}, after these pages were started\. Publishing them now would undo it\.$`,
   );
   await tab.press('drop');
   assert.equal(tab.state(), 'open');
@@ -1014,6 +1076,19 @@ test('pages do not take the page from somebody who is busy', async () => {
   await tab.press('replace');
   await tab.hand(handOver(3, 'two'));
   assert.equal(tab.state(), 'replace');
+  await tab.press('open');
+  assert.equal(tab.state(), 'changes');
+});
+
+test('pages that come while the messages are read are announced there', async () => {
+  const { tab } = await site({ live: ['one'] });
+  tab.answers[MESSAGES] = [200, { messages: [], total: 0 }];
+  await tab.press('messages');
+  assert.equal(tab.state(), 'messages');
+  assert.match(isWaiting(tab), /^Waiting for the pages/);
+  await tab.hand(handOver(3, 'two'));
+  assert.equal(tab.state(), 'messages', 'nobody is taken from what they read');
+  assert.match(isWaiting(tab), /^New pages from .* are here/);
   await tab.press('open');
   assert.equal(tab.state(), 'changes');
 });
@@ -1252,7 +1327,7 @@ function needsTickAfterUndo(tab) {
   assert.equal(tab.state(), 'changes');
   assert.match(
     tab.find('[data-start]').textContent,
-    /^Something was undone on 3[01] December 2026.*, after these pages were started\. Publishing them replaces the whole site\.$/,
+    sentence`^Something was undone on ${DATE}, after these pages were started\. Publishing them replaces the whole site\.$`,
   );
   assert.equal(publishButton(tab).disabled, true);
 }
@@ -1363,7 +1438,7 @@ test('signed out in the middle, the pages wait for the key', async () => {
     await submit(tab);
     tab.answers[when] = does;
     assert.equal(tab.state(), 'enter');
-    assert.equal(says(tab), 'You were signed out in the meantime.');
+    assert.equal(says(tab), 'You were signed out. Open your site again with your key.');
     assert.match(isWaiting(tab), /are here/);
     await submit(tab);
     assert.equal(tab.state(), 'changes');
@@ -1523,7 +1598,7 @@ async function undoing(answer) {
   const { tab, at } = await site({ live: ['three'], undo_to: EARLIER });
   tab.answers['POST undo'] = answer;
   await tab.press('undo');
-  assert.match(tab.find('[data-question]').textContent, /^Put version 2 of 3[01] December 2026/);
+  assert.match(tab.find('[data-question]').textContent, sentence`^Put version 2 of ${DATE} back`);
   return { tab, at };
 }
 
@@ -1575,29 +1650,29 @@ test('what somebody else did is not taken for the undo', async () => {
 });
 
 test('when another version would come back the owner is asked again', async () => {
-  const undo_to = { number: 1, published_at: '2026-11-02T10:00:00Z', back_to: 0 };
+  const undo_to = { number: 1, published_at: OLD, back_to: 0 };
   const { tab } = await undoing([409, { error: 'another_version', undo_to }]);
   await submit(tab);
   assert.equal(tab.state(), 'undo');
-  assert.match(tab.find('[data-question]').textContent, /^Put version 1 of 2 November 2026/);
+  assert.match(tab.find('[data-question]').textContent, sentence`^Put version 1 of ${OLD} back`);
   assert.match(says(tab), /^Version 2 of .* is damaged/);
   tab.answers['POST undo'] = [201, { number: 4 }];
   await submit(tab);
   assert.deepEqual(tab.sent.findLast((it) => it.name === 'POST undo').body, { base: 3, to: 1 });
-  assert.match(says(tab), /^Version 1 of 2 November 2026.* is back online/);
+  assert.match(says(tab), sentence`^Version 1 of ${OLD} is back online`);
 });
 
 test('a version that became whole again is not said to be damaged', async () => {
   const undo_to = { number: 2, published_at: DATE, back_to: 1 };
   const { tab } = await site({
     live: ['three'],
-    undo_to: { number: 1, published_at: '2026-11-02T10:00:00Z', back_to: 0 },
+    undo_to: { number: 1, published_at: OLD, back_to: 0 },
   });
   tab.answers['POST undo'] = [409, { error: 'another_version', undo_to }];
   await tab.press('undo');
   await submit(tab);
   assert.match(tab.find('[data-question]').textContent, /^Put version 2 of/);
-  assert.match(says(tab), /^Version 2 of 3[01] December 2026.* can come back again\.$/);
+  assert.match(says(tab), sentence`^Version 2 of ${DATE} can come back again\.$`);
   assert.doesNotMatch(says(tab), /damaged/);
 });
 
@@ -1653,7 +1728,7 @@ test('an undo that is refused says why', async () => {
   at.signedIn = false;
   await submit(tab);
   assert.equal(tab.state(), 'enter');
-  assert.equal(says(tab), 'You were signed out in the meantime.');
+  assert.equal(says(tab), 'You were signed out. Open your site again with your key.');
 });
 
 test('the page calls the sandbox by what the owner knows of it', () => {
