@@ -156,13 +156,13 @@ ol {
 ol > li {
   margin-bottom: 1.5rem;
 }
-h2 {
+section h2 {
   margin: 2rem 0 0.75rem;
   scroll-margin-top: 6rem;
   font-size: 1.25rem;
   line-height: 1.3;
 }
-h2:focus {
+section h2:focus {
   outline: none;
 }
 select {

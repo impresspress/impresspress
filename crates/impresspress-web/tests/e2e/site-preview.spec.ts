@@ -286,7 +286,7 @@ test('a page brings its styles and pictures with it', async ({ page, site, sandb
   const picture = { base64: PIXEL.toString('base64') };
   const files: HandedOver[] = [
     {
-      path: 'docs/index.html',
+      path: 'cakes/index.html',
       text: html(
         `<img id="relative" src="../My%20Photo.png" alt=""><img id="root" src="/caf%C3%A9.png" alt="">
          <img id="set" srcset="/a.png 1x, /caf%C3%A9.png 2x" alt=""><img id="gone" src="/gone.png" alt="">

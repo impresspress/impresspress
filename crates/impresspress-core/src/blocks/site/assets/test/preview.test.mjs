@@ -13,7 +13,7 @@ test('an address means the files that the site looks for', () => {
     ['/', ['index.html']],
     ['/about', ['about', 'about.html', 'about/index.html']],
     ['/about.html', ['about.html']],
-    ['/docs/', ['docs', 'docs.html', 'docs/index.html']],
+    ['/cakes/', ['cakes', 'cakes.html', 'cakes/index.html']],
     ['/v1.2/notes', ['v1.2/notes', 'v1.2/notes.html', 'v1.2/notes/index.html']],
     ['/v1.2', ['v1.2']],
     ['/My%20Photo.png', ['My Photo.png']],
