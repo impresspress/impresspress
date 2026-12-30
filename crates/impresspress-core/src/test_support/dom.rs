@@ -844,6 +844,7 @@ mod tests {
             favicon_url: String::new(),
             primary_color: String::new(),
             embedded_scripts: Vec::new(),
+            has_tools: true,
             auth_headline: String::new(),
             auth_tagline: String::new(),
         };

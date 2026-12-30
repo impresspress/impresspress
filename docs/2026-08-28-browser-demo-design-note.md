@@ -31,7 +31,7 @@ runs. `impresspress-browser`'s `dispatch_request` dispatches into that same
 
 - `/b/webmcp/manifest.json` — auth-filtered, same code path
 - every tool endpoint (`storefront`, `pricing/preview`, `checkout`, `catalog`)
-- `/openapi.json`, `/.well-known/agent.json`
+- `/openapi.json`
 - the admin SSR pages under `/b/admin/**`
 
 No new server-side code is needed for any of it.

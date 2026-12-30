@@ -18,7 +18,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message, input: InputStream) -> Out
     // Through the async loader, not `ctx.config_get`: that snapshot is frozen
     // at boot, so an admin's saved branding never reached this page without a
     // restart, and on Cloudflare never reached it at all.
-    let site = match ui::SiteConfig::load_for_auth(ctx).await {
+    let site = match ui::SiteConfig::load_for_auth(ctx, msg).await {
         Ok(site) => site,
         Err(e) => {
             return crate::blocks::crud::db_error_page(msg, e, "page: site config read failed")
@@ -235,6 +235,8 @@ fn html_respond(
         favicon_url: crate::ui::assets::favicon_url(),
         primary_color: String::new(),
         embedded_scripts: Vec::new(),
+        // A runtime with accounts has every answer of its own.
+        has_tools: true,
         auth_headline: auth_headline.to_string(),
         auth_tagline: auth_tagline.to_string(),
     };

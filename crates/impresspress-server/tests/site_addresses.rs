@@ -356,6 +356,7 @@ async fn the_contact_forms_pages_have_their_stylesheet() {
         for link in leads_to {
             let (status, _) = site.page(link).await;
             assert_eq!(status, 200, "{link} on {address}");
+            assert!(!link.contains("webmcp"), "a site has no tools: {link}");
         }
     }
     site.stop().await;

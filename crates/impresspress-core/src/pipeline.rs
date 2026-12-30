@@ -9,7 +9,7 @@ use std::{
 };
 
 use wafer_block::{http_codec, stream::StreamEvent};
-use wafer_core::clients::config as config_client;
+use wafer_core::{clients::config as config_client, discovery::SignIn};
 use wafer_run::{
     context::Context,
     streams::output::{BufferedResponse, TerminalNotResponse},
@@ -57,9 +57,9 @@ fn caller_auth_level(msg: &Message) -> AuthLevel {
     AuthLevel::Authenticated
 }
 
-/// How every discovery projection (`/openapi.json`, the agent card and the
-/// WebMCP manifest) publishes `ep` of `block` in this runtime: at the level
-/// the router enforces on it ([`routing::effective_access`]), or not at all.
+/// How both discovery projections (`/openapi.json` and the WebMCP manifest)
+/// publish `ep` of `block` in this runtime: at the level the router enforces on
+/// it ([`routing::effective_access`]), or not at all.
 ///
 /// `block_infos` is every REGISTERED block, but `route_to_block` 404s any
 /// block the toggle has turned off (routing.rs's feature gate, backed by the
@@ -71,8 +71,8 @@ fn caller_auth_level(msg: &Message) -> AuthLevel {
 ///
 /// In the browser runtime every endpoint declared `server_only` is not
 /// published either: it needs something only a server holds and can never
-/// succeed there. Both discovery branches use this one resolver, so the
-/// three documents agree. An endpoint the runtime has no route to
+/// succeed there. Both projections use this one resolver, so the two documents
+/// agree. An endpoint the runtime has no route to
 /// ([`Served::has_route`], which the router asks too) is left out the same
 /// way. The generators leave an unpublished endpoint out entirely
 /// (wafer-run#482), so no declaration is copied to filter it.
@@ -119,16 +119,6 @@ fn name_of_a_site(app_name: String) -> String {
         "" | DEFAULT_APP_NAME => "Website".to_string(),
         _ => app_name,
     }
-}
-
-/// Leave out of `openapi` the way to sign in, which the generator writes into
-/// every document and a runtime without accounts does not have.
-fn without_sign_in(mut openapi: serde_json::Value) -> serde_json::Value {
-    let components = openapi.get_mut("components");
-    if let Some(components) = components.and_then(serde_json::Value::as_object_mut) {
-        components.remove("securitySchemes");
-    }
-    openapi
 }
 
 /// The 413 a request whose body exceeded
@@ -272,8 +262,8 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
     block_infos: &[B],
     extra_routes: &[ExtraRoute],
 ) -> OutputStream {
-    // 0. (Discovery documents moved below step 2 — they are filtered by the
-    //    caller's tier, which is not known here.)
+    // 0. (`/openapi.json` moved below step 2 — it is filtered by the caller's
+    //    tier, which is not known here.)
 
     // 1. A body the transport refused to carry never becomes a block call.
     //    The adapter marked the message and handed over an empty body, so
@@ -364,18 +354,17 @@ pub(crate) async fn handle_request_from_nobody<B: Borrow<BlockInfo>>(
     .await
 }
 
-/// The two discovery documents: `/openapi.json` or, unless `is_openapi`, the
-/// agent card. Placed after step 2 of [`handle_request`], with the manifest,
-/// because they are filtered by the caller's tier: an endpoint the caller could not invoke is not described to
-/// them. At step 0 `msg.user_id()` is always empty, so a filter there
-/// would hand every caller the anonymous document — silently, since that
-/// is a valid document (`openapi_describes_admin_endpoints_to_an_admin`
+/// `/openapi.json`. Placed after step 2 of [`handle_request`], with the
+/// manifest, because it is filtered by the caller's tier: an endpoint the
+/// caller could not invoke is not described to them. At step 0
+/// `msg.user_id()` is always empty, so a filter there would hand every caller
+/// the anonymous document — silently, since that is a valid document
+/// (`openapi_describes_admin_endpoints_to_an_admin`
 /// pins the placement).
 ///
 /// The route itself stays reachable without credentials: an anonymous
 /// caller gets the Public subset, which is exactly what they can use.
-async fn api_description<B: Borrow<BlockInfo>>(
-    is_openapi: bool,
+async fn openapi_document<B: Borrow<BlockInfo>>(
     served: Served<'_>,
     ctx: &dyn Context,
     msg: &Message,
@@ -389,14 +378,13 @@ async fn api_description<B: Borrow<BlockInfo>>(
             return crate::blocks::crud::db_error_internal(e, "discovery: site address read failed")
         }
     };
-    // The project/display name for the discovery documents (OpenAPI
-    // `info.title` and the agent-card `name`). Previously this was
+    // The project/display name, for `info.title`. Previously this was
     // derived from the `Host` header (`host.split('.').next()`), which
     // produced garbage for IP-addressed hosts — e.g. `127.0.0.1:8093`
     // yielded the literal title `"127"`. `WAFER_RUN_SHARED__APP_NAME` is
     // the existing single-sourced display-name config var (already used
     // for emails, the login page, and the browser `<title>` — see
-    // `blocks/email.rs`, `ui/mod.rs`), so discovery documents reuse it
+    // `blocks/email.rs`, `ui/mod.rs`), so this document reuses it
     // instead of inventing a second name knob; it falls back to
     // `DEFAULT_APP_NAME`, never to the host.
     let project_name = match config_client::get_default(ctx, APP_NAME_KEY, DEFAULT_APP_NAME).await {
@@ -412,7 +400,7 @@ async fn api_description<B: Borrow<BlockInfo>>(
     };
 
     // Same block set, ceiling and resolver as the manifest below, so the
-    // three projections of one declaration agree on who is told about
+    // two projections of one declaration agree on who is told about
     // it. Two projections with different disclosure rules is the pattern
     // that produced the `dedupe_hash` leak. The resolver also decides
     // each operation's OpenAPI `security` requirement, so a Public
@@ -420,32 +408,21 @@ async fn api_description<B: Borrow<BlockInfo>>(
     let caller = caller_auth_level(msg);
     let effective_auth = published_access(ctx, block_infos, features, extra_routes, served);
 
-    let body = if is_openapi {
-        let openapi = wafer_core::discovery::generate_openapi(
-            block_infos,
-            caller,
-            effective_auth,
-            &project_name,
-            &crate::blocks::errors::openapi_description(),
-            // Relative to where the document was read.
-            described_at.known.as_deref().unwrap_or("/"),
-        );
-        if served.has_accounts() {
-            openapi
-        } else {
-            without_sign_in(openapi)
-        }
+    let sign_in = if served.has_accounts() {
+        SignIn::BearerJwt
     } else {
-        wafer_core::discovery::generate_agent_card(
-            block_infos,
-            caller,
-            effective_auth,
-            &project_name,
-            "",
-            // The A2A specification wants an absolute address here.
-            &described_at.absolute,
-        )
+        SignIn::Nobody
     };
+    let body = wafer_core::discovery::generate_openapi(
+        block_infos,
+        caller,
+        effective_auth,
+        sign_in,
+        &project_name,
+        &crate::blocks::errors::openapi_description(),
+        // Relative to where the document was read.
+        described_at.as_deref().unwrap_or("/"),
+    );
 
     // [SEC-073] Only emit `Access-Control-Allow-Origin: *` on plain HTTP:
     // on a developer's own machine, and where a site in a home or office
@@ -474,7 +451,7 @@ async fn api_description<B: Borrow<BlockInfo>>(
 }
 
 /// WebMCP tool manifest. Placed after step 2 because it needs the resolved
-/// identity, like the discovery documents above.
+/// identity, like `/openapi.json` above.
 fn webmcp_manifest<B: Borrow<BlockInfo>>(
     served: Served<'_>,
     ctx: &dyn Context,
@@ -532,7 +509,7 @@ fn webmcp_manifest<B: Borrow<BlockInfo>>(
 }
 
 /// WebMCP registration script at a stable path — beside the manifest
-/// above for the same reason the discovery documents sit here: it needs
+/// above for the same reason `/openapi.json` sits here: it needs
 /// no routing through `SystemBlock`/`route_to_block` at all. SSR pages get
 /// `webmcp.js` injected by `ui::layout` at the content-hashed URL
 /// `ui::assets::webmcp_js_url()` embeds (`/b/static/webmcp-{hash}.js`,
@@ -599,24 +576,18 @@ async fn serve<B: Borrow<BlockInfo>>(
     // the router, where no route claims its address.
     if let Some(own) = served.own_answer(&msg) {
         return match own {
-            OwnAnswer::OpenApi | OwnAnswer::AgentCard => {
-                let is_openapi = own == OwnAnswer::OpenApi;
-                api_description(
-                    is_openapi,
-                    served,
-                    ctx,
-                    &msg,
-                    features,
-                    block_infos,
-                    extra_routes,
-                )
-                .await
+            OwnAnswer::OpenApi => {
+                openapi_document(served, ctx, &msg, features, block_infos, extra_routes).await
             }
             OwnAnswer::WebMcpManifest => {
                 webmcp_manifest(served, ctx, &msg, features, block_infos, extra_routes)
             }
             OwnAnswer::WebMcpScript => webmcp_script(&msg),
         };
+    }
+
+    if !served.has_tools() {
+        msg.set_meta(routing::META_NO_TOOLS, "1");
     }
 
     // 2a. CSRF: cookie-authenticated unsafe-method requests must pass the
@@ -1449,8 +1420,8 @@ fn replay_buffered(body: Vec<u8>, meta: Vec<MetaEntry>) -> OutputStream {
     feature = "block-vector"
 ))]
 mod discovery_tests {
-    //! Covers the two OpenAPI/agent-card fixes:
-    //!  1. `info.title` (and the agent-card `name`) comes from
+    //! Covers the two OpenAPI fixes:
+    //!  1. `info.title` comes from
     //!     `WAFER_RUN_SHARED__APP_NAME` (fallback `DEFAULT_APP_NAME`), never from
     //!     the `Host` header — an IP-addressed host used to yield the
     //!     literal title `"127"`.
@@ -1502,20 +1473,6 @@ mod discovery_tests {
         let body = discovery_json(&ctx, "/openapi.json", "127.0.0.1:8093").await;
 
         assert_eq!(body["info"]["title"], "Acme Corp");
-    }
-
-    #[tokio::test]
-    async fn agent_card_name_uses_the_same_configured_project_name() {
-        let mut ctx = TestContext::new()
-            .await
-            .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        ctx.set_config(APP_NAME_KEY, "Acme Corp");
-        let body = discovery_json(&ctx, "/.well-known/agent.json", "127.0.0.1:8093").await;
-
-        assert_eq!(
-            body["name"], "Acme Corp",
-            "agent-card generation must use the same corrected project_name as openapi: {body}"
-        );
     }
 
     #[tokio::test]
@@ -2050,9 +2007,7 @@ mod discovery_tests {
 
     // -------------------------------------------------------------------
     // -------------------------------------------------------------------
-    // WebMCP manifest — the third discovery document, but auth-filtered and
-    // per-session (unlike `/openapi.json` and the agent card, which are
-    // anonymous by design).
+    // WebMCP manifest — auth-filtered and per-session, like `/openapi.json`.
     // -------------------------------------------------------------------
 
     /// What the descriptions name and what the router answers are one
@@ -2165,12 +2120,12 @@ mod discovery_tests {
         serde_json::from_slice(&buf.body).expect("manifest response is valid JSON")
     }
 
-    /// `/openapi.json` and the agent card were generated at step 0, before
-    /// auth, so every caller received the complete document — Admin paths
-    /// included. They now mirror the manifest: an endpoint the caller could
-    /// not invoke is not described to them. Two projections of one
-    /// declaration with different disclosure rules was the pattern behind
-    /// the `dedupe_hash` leak; this closes the discovery-side half.
+    /// `/openapi.json` was generated at step 0, before auth, so every caller
+    /// received the complete document — Admin paths included. It now mirrors
+    /// the manifest: an endpoint the caller could not invoke is not described
+    /// to them. Two projections of one declaration with different disclosure
+    /// rules was the pattern behind the `dedupe_hash` leak; this closes the
+    /// discovery-side half.
     #[tokio::test]
     async fn openapi_omits_endpoints_above_the_callers_tier() {
         let ctx = TestContext::new()
@@ -2278,66 +2233,30 @@ mod discovery_tests {
         );
     }
 
-    #[tokio::test]
-    async fn agent_card_omits_skills_above_the_callers_tier() {
-        let ctx = TestContext::new()
-            .await
-            .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        let host = "impresspress.example.com";
-        fn skill_ids(card: &serde_json::Value) -> Vec<String> {
-            card["skills"]
-                .as_array()
-                .expect("agent card skills array")
-                .iter()
-                .map(|s| s["id"].as_str().expect("skill id").to_string())
-                .collect()
-        }
-
-        let anon = skill_ids(&discovery_json_as(&ctx, "/.well-known/agent.json", host, None).await);
-        assert!(
-            anon.iter().any(|id| id.contains("storefront")),
-            "Public skills are listed for everyone: {anon:?}"
-        );
-        assert!(
-            !anon.iter().any(|id| id.starts_with("impresspress/admin/")),
-            "an anonymous card must not list an Admin block's skills: {anon:?}"
-        );
-
-        let admin = skill_ids(
-            &discovery_json_as(&ctx, "/.well-known/agent.json", host, Some(&["admin"])).await,
-        );
-        assert!(
-            admin.iter().any(|id| id.starts_with("impresspress/admin/")),
-            "an admin's card lists the Admin block's skills: {admin:?}"
-        );
-    }
-
     /// Per-caller by construction now, so a shared cache serving one
     /// visitor's document to another would leak the privileged surface —
     /// the same reasoning as the manifest's `no-store`.
     #[tokio::test]
-    async fn discovery_documents_are_not_cacheable() {
+    async fn openapi_is_not_cacheable() {
         let ctx = TestContext::new()
             .await
             .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
-        for path in ["/openapi.json", "/.well-known/agent.json"] {
-            let headers = discovery_headers(&ctx, path, "impresspress.example.com").await;
-            let cache_control = headers
-                .get("Cache-Control")
-                .map(String::as_str)
-                .unwrap_or_default();
-            assert!(
-                cache_control.contains("no-store"),
-                "{path} is per-caller and must not be cached, got: {cache_control:?}"
-            );
-        }
+        let headers = discovery_headers(&ctx, "/openapi.json", "impresspress.example.com").await;
+        let cache_control = headers
+            .get("Cache-Control")
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(
+            cache_control.contains("no-store"),
+            "it is per-caller and must not be cached, got: {cache_control:?}"
+        );
     }
 
     /// Where the site is on plain HTTP, which is where somebody develops
-    /// against it, a page of any origin may read the documents. On an https
+    /// against it, a page of any origin may read the document. On an https
     /// site no other page's script may.
     #[tokio::test]
-    async fn other_pages_may_read_the_discovery_documents_on_http_only() {
+    async fn other_pages_may_read_openapi_on_http_only() {
         for (address, host, allowed) in [
             (None, "localhost:8090", Some("*")),
             (
@@ -2354,132 +2273,92 @@ mod discovery_tests {
             if let Some(address) = address {
                 ctx.set_config(FRONTEND_URL_KEY, address);
             }
-            for path in ["/openapi.json", "/.well-known/agent.json"] {
-                let headers = discovery_headers(&ctx, path, host).await;
-                assert_eq!(
-                    headers
-                        .get("Access-Control-Allow-Origin")
-                        .map(String::as_str),
-                    allowed,
-                    "{address:?}, {host}, {path}"
-                );
-            }
+            let headers = discovery_headers(&ctx, "/openapi.json", host).await;
+            assert_eq!(
+                headers
+                    .get("Access-Control-Allow-Origin")
+                    .map(String::as_str),
+                allowed,
+                "{address:?}, {host}"
+            );
         }
     }
 
-    /// The documents say where the site is: at its address, and where it has
+    /// `/openapi.json` says where the site is: at its address, and where it has
     /// none, at the `Host` that was asked, under the scheme in use. The server
     /// knows that from the URL a Worker or the browser was called with
-    /// (`req.scheme`), or from a proxy. Where nobody says, `/openapi.json`
-    /// names no scheme. An agent card's address has to have one, and gets the
-    /// one the native listener speaks.
+    /// (`req.scheme`), or from a proxy. Where nobody says, it names no scheme.
     #[tokio::test]
-    async fn the_discovery_documents_name_the_sites_address() {
+    async fn openapi_names_the_sites_address() {
         const SCHEME: &str = "req.scheme";
         const PROXY: &str = "http.header.x-forwarded-proto";
         let app = "app.example";
         let lan = "nas.lan:8090";
-        type Case<'a> = (
-            &'a str,
-            &'a str,
-            &'a [(&'a str, &'a str)],
-            &'a str,
-            Option<&'a str>,
-        );
+        type Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a str);
         let cases: &[Case] = &[
             (
                 "https://app.example",
                 "127.0.0.1:8090",
                 &[],
                 "https://app.example",
-                None,
             ),
             (
                 "http://nas.lan:8090",
                 lan,
                 &[(PROXY, "https")],
                 "http://nas.lan:8090",
-                None,
             ),
-            ("", "localhost:8090", &[], "http://localhost:8090", None),
+            ("", "localhost:8090", &[], "http://localhost:8090"),
             // An address on loopback says nothing about anybody else.
             (
                 "http://localhost:8090",
                 app,
                 &[(SCHEME, "https")],
                 "https://app.example",
-                None,
             ),
-            ("", app, &[(SCHEME, "https")], "https://app.example", None),
-            (
-                "",
-                "localhost",
-                &[(SCHEME, "https")],
-                "https://localhost",
-                None,
-            ),
-            ("", lan, &[(SCHEME, "http")], "http://nas.lan:8090", None),
-            ("", app, &[(PROXY, "https")], "https://app.example", None),
-            (
-                "",
-                app,
-                &[(PROXY, "HTTPS, http")],
-                "https://app.example",
-                None,
-            ),
+            ("", app, &[(SCHEME, "https")], "https://app.example"),
+            ("", "localhost", &[(SCHEME, "https")], "https://localhost"),
+            ("", lan, &[(SCHEME, "http")], "http://nas.lan:8090"),
+            ("", app, &[(PROXY, "https")], "https://app.example"),
+            ("", app, &[(PROXY, "HTTPS, http")], "https://app.example"),
             // The URL the adapter was called with, whatever the visitor sends.
             (
                 "",
                 app,
                 &[(SCHEME, "https"), (PROXY, "http")],
                 "https://app.example",
-                None,
             ),
-            (
-                "",
-                app,
-                &[(PROXY, "javascript")],
-                "/",
-                Some("http://app.example"),
-            ),
-            ("", lan, &[], "/", Some("http://nas.lan:8090")),
+            ("", app, &[(PROXY, "javascript")], "/"),
+            ("", lan, &[], "/"),
         ];
-        for &(address, host, said, server, card) in cases {
+        for &(address, host, said, server) in cases {
             let mut ctx = TestContext::new()
                 .await
                 .running_as(crate::blocks::router::ROUTER_BLOCK_ID);
             ctx.set_config(FRONTEND_URL_KEY, address);
-            let document = async |path: &str| {
-                let mut msg = anon_msg("retrieve", path);
-                msg.set_meta("http.header.host", host);
-                for &(key, scheme) in said {
-                    msg.set_meta(key, scheme);
-                }
-                let out = handle_request(
-                    &ctx,
-                    msg,
-                    InputStream::from_bytes(Vec::new()),
-                    None,
-                    &test_jwt_secret(),
-                    false,
-                    &AllEnabled,
-                    &real_block_infos(),
-                    &[],
-                )
-                .await;
-                let body = collect_or_panic(out).await.body;
-                serde_json::from_slice::<serde_json::Value>(&body).expect("a JSON document")
-            };
-            let request = format!("{address:?}, {host}, {said:?}");
+            let mut msg = anon_msg("retrieve", "/openapi.json");
+            msg.set_meta("http.header.host", host);
+            for &(key, scheme) in said {
+                msg.set_meta(key, scheme);
+            }
+            let out = handle_request(
+                &ctx,
+                msg,
+                InputStream::from_bytes(Vec::new()),
+                None,
+                &test_jwt_secret(),
+                false,
+                &AllEnabled,
+                &real_block_infos(),
+                &[],
+            )
+            .await;
+            let body = collect_or_panic(out).await.body;
+            let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON document");
             assert_eq!(
-                document("/openapi.json").await["servers"],
+                body["servers"],
                 serde_json::json!([{ "url": server }]),
-                "{request}"
-            );
-            assert_eq!(
-                document("/.well-known/agent.json").await["supported_interfaces"][0]["url"],
-                format!("{}/a2a", card.unwrap_or(server)),
-                "{request}"
+                "{address:?}, {host}, {said:?}"
             );
         }
     }
@@ -2586,8 +2465,8 @@ mod discovery_tests {
     }
 
     /// In the browser runtime a `server_only` endpoint can never succeed
-    /// (checkout needs the Stripe secret key a browser cannot hold), so all
-    /// three discovery documents leave it out. The server-runtime case is
+    /// (checkout needs the Stripe secret key a browser cannot hold), so
+    /// both discovery documents leave it out. The server-runtime case is
     /// `anonymous_manifest_exposes_the_storefront_purchase_path` above.
     #[tokio::test]
     async fn browser_runtime_discovery_omits_server_only_endpoints() {
@@ -2615,22 +2494,6 @@ mod discovery_tests {
         assert!(
             !openapi["paths"]["/b/products/storefront/config"].is_null(),
             "a browser-callable Public endpoint is still described"
-        );
-
-        let card = discovery_json_as(&ctx, "/.well-known/agent.json", host, None).await;
-        let skills: Vec<&str> = card["skills"]
-            .as_array()
-            .expect("agent card skills array")
-            .iter()
-            .map(|s| s["id"].as_str().expect("skill id"))
-            .collect();
-        assert!(
-            !skills.iter().any(|id| id.contains("checkout")),
-            "agent card still lists checkout: {skills:?}"
-        );
-        assert!(
-            skills.iter().any(|id| id.contains("storefront")),
-            "the card keeps the browser-callable skills: {skills:?}"
         );
     }
 
@@ -3212,11 +3075,11 @@ mod discovery_tests {
         );
     }
 
-    /// `/openapi.json` and the agent card describe the same block set as the
-    /// manifest above: a block the admin toggle turned off 404s every route,
-    /// so neither document may describe one of its endpoints.
+    /// `/openapi.json` describes the same block set as the manifest above: a
+    /// block the admin toggle turned off 404s every route, so none of its
+    /// endpoints may be described.
     #[tokio::test]
-    async fn disabled_block_is_described_in_no_discovery_document() {
+    async fn openapi_describes_no_disabled_block() {
         struct ProductsDisabled;
         impl FeatureConfig for ProductsDisabled {
             fn is_block_enabled(&self, full_name: &str) -> bool {
@@ -3246,15 +3109,6 @@ mod discovery_tests {
             serde_json::from_slice(&collect_or_panic(out).await.body)
                 .expect("discovery response is valid JSON")
         }
-        fn product_skills(card: &serde_json::Value) -> Vec<String> {
-            card["skills"]
-                .as_array()
-                .expect("agent card skills array")
-                .iter()
-                .map(|s| s["id"].as_str().expect("skill id").to_string())
-                .filter(|id| id.starts_with("impresspress/products/"))
-                .collect()
-        }
         const STOREFRONT: &str = "/b/products/storefront/config";
 
         let ctx = TestContext::new()
@@ -3272,18 +3126,6 @@ mod discovery_tests {
             disabled["paths"][STOREFRONT].is_null(),
             "a disabled block's endpoints must not be in /openapi.json: {}",
             disabled["paths"]
-        );
-
-        let enabled = document(&ctx, "/.well-known/agent.json", &AllEnabled).await;
-        assert!(
-            !product_skills(&enabled).is_empty(),
-            "precondition: the products block lists skills while enabled: {enabled}"
-        );
-        let disabled = document(&ctx, "/.well-known/agent.json", &ProductsDisabled).await;
-        assert_eq!(
-            product_skills(&disabled),
-            Vec::<String>::new(),
-            "a disabled block must list no skills in the agent card"
         );
     }
 

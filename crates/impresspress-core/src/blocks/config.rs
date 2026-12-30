@@ -1043,6 +1043,7 @@ mod tests {
         let site = crate::ui::SiteConfig::load_for_auth(
             &ctx.clone()
                 .running_as(crate::blocks::auth_ui::AUTH_UI_BLOCK_ID),
+            &wafer_run::Message::new(""),
         )
         .await
         .expect("site config");

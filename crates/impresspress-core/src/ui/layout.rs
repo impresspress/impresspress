@@ -117,7 +117,9 @@ pub fn page(title: &str, config: &SiteConfig, body: Markup) -> Markup {
                 // search re-renders: a live region announces changes to
                 // itself, not its own replacement.
                 div #search-status .sr-only role="status" aria-live="polite" {}
-                script src=(assets::webmcp_js_url()) defer {}
+                @if config.has_tools {
+                    script src=(assets::webmcp_js_url()) defer {}
+                }
                 @for src in &config.embedded_scripts {
                     script type="module" src=(src) {}
                 }
@@ -139,6 +141,7 @@ mod tests {
             favicon_url: String::new(),
             primary_color: String::new(),
             embedded_scripts: Vec::new(),
+            has_tools: true,
             auth_headline: String::new(),
             auth_tagline: String::new(),
         };
@@ -159,6 +162,7 @@ mod tests {
             favicon_url: String::new(),
             primary_color: String::new(),
             embedded_scripts: Vec::new(),
+            has_tools: true,
             auth_headline: String::new(),
             auth_tagline: String::new(),
         };
@@ -185,6 +189,7 @@ mod tests {
             favicon_url: String::new(),
             primary_color: String::new(),
             embedded_scripts: Vec::new(),
+            has_tools: true,
             auth_headline: String::new(),
             auth_tagline: String::new(),
         };
@@ -216,6 +221,7 @@ mod tests {
             favicon_url: String::new(),
             primary_color: String::new(),
             embedded_scripts: Vec::new(),
+            has_tools: true,
             auth_headline: String::new(),
             auth_tagline: String::new(),
         };

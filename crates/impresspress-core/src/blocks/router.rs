@@ -47,8 +47,8 @@ pub(crate) enum Callers {
 pub struct ImpresspressRouterBlock {
     callers: Callers,
     features: Arc<dyn FeatureConfig>,
-    /// BlockInfo for all registered impresspress blocks — used by the discovery
-    /// endpoints (`/openapi.json`, `/.well-known/agent.json`). Populated from
+    /// BlockInfo for all registered impresspress blocks — used by
+    /// `/openapi.json` and the WebMCP manifest. Populated from
     /// `Wafer::block_infos()` after all blocks are registered — the runtime's
     /// own declarations, shared with `impresspress/body-limit`, never copied.
     block_infos: Arc<[Arc<BlockInfo>]>,

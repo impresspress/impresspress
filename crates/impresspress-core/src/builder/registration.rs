@@ -437,9 +437,8 @@ impl ImpresspressBuilder {
 
         // 10. Build and register the impresspress router.
         //     Collect BlockInfo from the registry AFTER all blocks are registered
-        //     so that the discovery endpoints (/openapi.json, /.well-known/agent.json)
-        //     see the full set. Wafer is the single source of truth — no parallel
-        //     HashMap needed.
+        //     so that `/openapi.json` and the WebMCP manifest see the full set.
+        //     Wafer is the single source of truth — no parallel HashMap needed.
         // Pass the shared lock directly — the router's Arc<dyn FeatureConfig>
         // sees post-build mutations via the same RwLock. See the doc comment
         // on `block_settings_handle()` for why this matters.
@@ -645,14 +644,7 @@ fn named_blocks(
         }
         return Ok(None);
     };
-    let own_answers = own_answers.unwrap_or(OwnAnswer::OF_NAMED_BLOCKS);
-    if own_answers.contains(&OwnAnswer::AgentCard) {
-        return Err(RuntimeError::Config(format!(
-            "ImpresspressBuilder::own_answers: no agent answers in a runtime of named blocks, so \
-             it has no {}",
-            OwnAnswer::AgentCard.address()
-        )));
-    }
+    let own_answers = own_answers.unwrap_or(OwnAnswer::ALL);
     // The blocks that are accounts: the sign-in pages, and the pages for an
     // administrator, whose name the owner of the platform's tables has here.
     for block in [

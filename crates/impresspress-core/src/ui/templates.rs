@@ -449,7 +449,9 @@ pub fn public_page(opts: PublicPage<'_>, body: Markup) -> Markup {
                 @if let Some(f) = opts.footer {
                     footer .public-page__footer { (f) }
                 }
-                script src=(assets::webmcp_js_url()) defer {}
+                @if opts.config.has_tools {
+                    script src=(assets::webmcp_js_url()) defer {}
+                }
                 @for src in &opts.config.embedded_scripts {
                     script type="module" src=(src) {}
                 }
@@ -796,6 +798,7 @@ mod tests {
             favicon_url: "/favicon.ico".to_string(),
             primary_color: String::new(),
             embedded_scripts: Vec::new(),
+            has_tools: true,
             auth_headline: String::new(),
             auth_tagline: String::new(),
         }
@@ -921,6 +924,7 @@ mod tests {
             favicon_url: String::new(),
             primary_color: String::new(),
             embedded_scripts: Vec::new(),
+            has_tools: true,
             auth_headline: String::new(),
             auth_tagline: String::new(),
         };
