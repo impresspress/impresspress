@@ -33,6 +33,9 @@ Some Rust interfaces changed with it:
   `impresspress_server::filter_to_declared_keys`, take a new last argument: whose
   settings the start takes, a `config_vars::StartSettings`.
 - `ImpresspressRouterBlock::with_extra_routes_arc` is no longer public.
+- `impresspress/contact`, `impresspress/files`, `impresspress/legalpages`,
+  `impresspress/tickets` and `impresspress/dev` now require
+  `impresspress/system`, which has the styles and scripts of their pages.
 
 **Who has to act.** Whoever builds a program of their own on these crates and
 uses one of them. Whoever uses `impresspress serve` has nothing to do.
@@ -40,6 +43,9 @@ uses one of them. Whoever uses `impresspress serve` has nothing to do.
 **What to do.** End an `AppHooks { … }` with `..AppHooks::none()`, or set
 `only_blocks: None`. Pass `&StartSettings::of_every_block()` as the new argument.
 Call `ImpresspressRouterBlock::with_extra_routes` with the list of routes itself.
+A program that registers one of the five blocks above on a runtime of its own
+registers `impresspress/system` there too; `ImpresspressBuilder` does that by
+itself when it runs every block.
 
 ### Browser: the start page can say what an app is
 
