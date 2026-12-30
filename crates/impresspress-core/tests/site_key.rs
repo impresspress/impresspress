@@ -38,6 +38,7 @@ const OPEN: &[&str] = &[
     "GET /b/site/",
     "GET /b/site/assets/{name}",
     "GET /b/site/api/state",
+    "POST /b/site/api/code",
     "POST /b/site/api/key",
     "POST /b/site/api/session",
     "DELETE /b/site/api/session",
@@ -192,6 +193,12 @@ impl Browser {
         self.ask(site, "POST", "/b/site/api/key", &body).await
     }
 
+    /// Ask whether a key can be made with this code.
+    async fn ask_about(&mut self, site: &Site, code: String) -> HttpResponseParts {
+        let body = json!({ "code": code });
+        self.ask(site, "POST", "/b/site/api/code", &body).await
+    }
+
     async fn replace_key(
         &mut self,
         site: &Site,
@@ -301,6 +308,37 @@ async fn a_code_makes_one_key_and_never_another() {
     assert_eq!(json(&state), json!({ "key_set": true, "signed_in": false }));
     refuses(&other.sign_in(&site, key(2)).await, 401, "wrong");
     assert!(owner.is_signed_in(&site).await, "it changed nothing");
+}
+
+/// The page asks before it shows a key. That is no use of the code.
+#[tokio::test]
+async fn asking_about_a_code_changes_nothing() {
+    let site = Site::waiting_for(1).await;
+    let mut browser = Browser::at(BAKERY);
+    for _ in 0..2 {
+        let good = browser.ask_about(&site, code(1)).await;
+        assert_eq!((good.status, good.body.len()), (204, 0), "{}", text(&good));
+        assert_eq!(headers(&good, "Set-Cookie"), Vec::<&str>::new());
+        assert_eq!(headers(&good, "Cache-Control"), ["no-store"]);
+        for wrong in [code(2), key(1), String::new()] {
+            refuses(&browser.ask_about(&site, wrong).await, 401, "wrong");
+        }
+    }
+    for table in TABLES {
+        assert_eq!(site.rows(table).await.len(), 0, "{table}");
+    }
+
+    let made = browser.make_key(&site, code(1), key(1)).await;
+    assert_eq!(made.status, 204, "the code was still to be used");
+    let before = format!("{:?}", site.rows(KEYS).await);
+    // Whoever asks, and also when the key made with it is not the site's.
+    for mut asks in [browser.clone(), Browser::at(BAKERY)] {
+        refuses(&asks.ask_about(&site, code(1)).await, 409, "code_used");
+    }
+    assert_eq!(format!("{:?}", site.rows(KEYS).await), before);
+    let replaced = browser.replace_key(&site, key(1), key(2)).await;
+    assert_eq!(replaced.status, 204);
+    refuses(&browser.ask_about(&site, code(1)).await, 409, "code_used");
 }
 
 /// The answer that was lost: the browser asks again and is let in.
@@ -440,12 +478,13 @@ async fn no_answer_repeats_a_secret() {
         json!({ secret.clone(): 1 }),
         json!({ "key": { "is": secret.clone() } }),
         json!({ "key": secret.clone() }),
+        json!({ "code": secret.clone() }),
         json!({ "key": secret.clone(), "code": secret.clone(), "current": secret.clone() }),
         json!(format!("\"{secret}")),
         // The parser quotes a whole string that stands where an object should.
         json!(format!("\"{secret}\"")),
     ] {
-        for path in ["/b/site/api/key", "/b/site/api/session"] {
+        for path in ["/b/site/api/code", "/b/site/api/key", "/b/site/api/session"] {
             let answer = Browser::at(BAKERY).ask(&site, "POST", path, &body).await;
             assert!((400..=401).contains(&answer.status), "{body}");
             let said = format!("{:?} {}", answer.headers, text(&answer));
@@ -476,6 +515,8 @@ async fn a_key_sent_from_a_page_without_https_is_refused() {
             refuses(&made, 403, "needs_https");
             let signed_in = browser.sign_in(site, key(1)).await;
             refuses(&signed_in, 403, "needs_https");
+            let asked = browser.ask_about(site, code(1)).await;
+            refuses(&asked, 403, "needs_https");
         }
         assert_eq!(site.keys().await, 0);
 

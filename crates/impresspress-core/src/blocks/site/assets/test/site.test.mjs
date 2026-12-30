@@ -42,11 +42,31 @@ class StubElement {
   }
 }
 
+/** What the buttons of a state do, as `page.rs` has them. */
+const BUTTONS = {
+  waiting: ['lostLink'],
+  refused: ['open', 'lost'],
+  enter: ['lost'],
+  lost: ['enter'],
+  lostLink: ['open'],
+  open: ['replace', 'leave'],
+  replace: ['open'],
+  failed: ['open'],
+};
+
 /** One state of the page: each element it is asked for. */
 class StubState {
   constructor(name) {
     this.name = name;
     this.elements = new Map();
+    this.buttons = (BUTTONS[name] ?? []).map((what) => {
+      const button = new StubElement(what);
+      button.dataset.do = what;
+      return button;
+    });
+  }
+  querySelectorAll(selector) {
+    return selector.includes('[data-do]') ? this.buttons : [];
   }
   querySelector(selector) {
     if (selector === '#address' && !['make', 'enter', 'replace'].includes(this.name)) return null;
@@ -70,7 +90,7 @@ function open({ hash = '', isSecureContext = true, answers = {} } = {}) {
       log.push(`show ${state.name}`);
     },
     querySelector: (selector) => shown.at(-1).querySelector(selector),
-    querySelectorAll: () => [],
+    querySelectorAll: (selector) => shown.at(-1).querySelectorAll(selector),
   };
   const location = {
     hash,
@@ -100,7 +120,7 @@ function open({ hash = '', isSecureContext = true, answers = {} } = {}) {
       const name = `${method} ${address.replace('/b/site/api/', '')}`;
       log.push(name);
       sent.push({ name, body: body && JSON.parse(body) });
-      const answer = answers[name];
+      const answer = await answers[name];
       if (!answer) throw new TypeError('no connection');
       const [status, says] = answer;
       return {
@@ -116,18 +136,38 @@ function open({ hash = '', isSecureContext = true, answers = {} } = {}) {
     location.hash = newHash;
     return listeners.get('hashchange')();
   };
-  return { window, log, sent, answers, state, find, bring };
+  /** Press the button that does `what`, as a browser does: not a disabled one. */
+  const press = (what) => {
+    const button = shown.at(-1).buttons.find((it) => it.dataset.do === what);
+    assert.ok(button, `${state()} has a button for ${what}`);
+    return button.disabled ? undefined : button.fire('click');
+  };
+  return { window, log, sent, answers, state, find, bring, press };
 }
+
+/** An answer that comes when the test says so. */
+function later() {
+  let come;
+  const answer = new Promise((resolve) => (come = resolve));
+  return { answer, come };
+}
+
+/** Let everything run that waits for nothing from outside. */
+const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 const NO_KEY = [200, { key_set: false, signed_in: false }];
 const SIGNED_OUT = [200, { key_set: true, signed_in: false }];
 const SIGNED_IN = [200, { key_set: true, signed_in: true }];
 const NOTHING_ONLINE = [200, { live: null }];
+const GOOD_CODE = { 'POST code': [204] };
+const OTHER_CODE = `code_${'8'.repeat(32)}`;
+const names = (tab) => tab.sent.map((it) => it.name);
+const says = (tab) => tab.find('#says').textContent;
 
 test('the code leaves the address first', async () => {
-  const tab = open({ hash: `#${CODE}` });
+  const tab = open({ hash: `#${CODE}`, answers: GOOD_CODE });
   await start(tab.window);
-  assert.deepEqual(tab.log, ['address /b/site', 'show make']);
+  assert.deepEqual(tab.log, ['address /b/site', 'POST code', 'show make']);
 
   const insecure = open({ hash: `#${CODE}`, isSecureContext: false });
   await start(insecure.window);
@@ -135,12 +175,12 @@ test('the code leaves the address first', async () => {
 });
 
 test('a link opened in a tab that shows the page is taken too', async () => {
-  const tab = open({ answers: { 'GET state': SIGNED_OUT } });
+  const tab = open({ answers: { ...GOOD_CODE, 'GET state': SIGNED_OUT } });
   await start(tab.window);
   assert.equal(tab.state(), 'enter');
   await tab.bring(`#${CODE}`);
   assert.equal(tab.state(), 'make');
-  assert.deepEqual(tab.log.slice(-2), ['address /b/site', 'show make']);
+  assert.deepEqual(tab.log.slice(-3), ['address /b/site', 'POST code', 'show make']);
   await tab.bring('#elsewhere');
   assert.equal(tab.window.location.hash, '#elsewhere', 'any other is left alone');
 });
@@ -155,14 +195,14 @@ test('no field without a secure context', async () => {
 });
 
 test('the button waits for the tick', async () => {
-  const tab = open({ hash: `#${CODE}` });
+  const tab = open({ hash: `#${CODE}`, answers: { ...GOOD_CODE } });
   await start(tab.window);
   const button = tab.find('form button[type=submit]');
   const tick = tab.find('#saved');
   assert.equal(button.disabled, true);
   // Enter in a field sends a form too.
   await tab.find('form').fire('submit');
-  assert.deepEqual(tab.sent, []);
+  assert.deepEqual(names(tab), ['POST code']);
   tick.checked = true;
   tick.fire('change');
   assert.equal(button.disabled, false);
@@ -182,6 +222,7 @@ test('the key that is shown is the one that is sent, with the code', async () =>
   const tab = open({
     hash: `#${CODE}`,
     answers: {
+      ...GOOD_CODE,
       'POST key': [204],
       'GET state': SIGNED_IN,
       'GET versions': NOTHING_ONLINE,
@@ -192,12 +233,12 @@ test('the key that is shown is the one that is sent, with the code', async () =>
   assert.equal(shown.type, 'text');
   await sendNewKey(tab);
   assert.equal(shown.type, 'password', 'a password manager looks when it is sent');
-  assert.deepEqual(tab.sent[0], { name: 'POST key', body: { code: CODE, key: shown.value } });
+  assert.deepEqual(tab.sent[1], { name: 'POST key', body: { code: CODE, key: shown.value } });
   assert.equal(tab.state(), 'open');
 });
 
 test('a key stays the same until the site has answered', async () => {
-  const tab = open({ hash: `#${CODE}` });
+  const tab = open({ hash: `#${CODE}`, answers: { ...GOOD_CODE } });
   await start(tab.window);
   const { value } = tab.find('#new');
   await sendNewKey(tab);
@@ -206,28 +247,208 @@ test('a key stays the same until the site has answered', async () => {
   assert.match(tab.find('#says').textContent, /did not answer/);
   await tab.find('form').fire('submit');
   assert.deepEqual(
-    tab.sent.map((it) => it.body.key),
+    tab.sent.slice(1).map((it) => it.body.key),
     [value, value],
   );
 });
 
-test('a link that was used or is not whole says so', async () => {
-  for (const [error, says] of [
-    ['code_used', /already used/],
-    ['wrong', /newest link/],
-  ]) {
-    const tab = open({ hash: `#${CODE}`, answers: { 'POST key': [409, { error }] } });
+const REFUSALS = [
+  ['code_used', 409, /link was already used/],
+  ['wrong', 401, /newest link/],
+];
+
+test('a link that makes no key shows none', async () => {
+  for (const [error, status, why] of REFUSALS) {
+    const tab = open({ hash: `#${CODE}`, answers: { 'POST code': [status, { error }] } });
     await start(tab.window);
-    await sendNewKey(tab);
-    assert.equal(tab.state(), 'refused');
-    assert.match(tab.find('[data-why]').textContent, says);
-    assert.equal(tab.find('[data-not-set]').isGone, undefined);
+    assert.deepEqual(tab.log, ['address /b/site', 'POST code', 'show refused']);
+    assert.deepEqual(tab.sent[0].body, { code: CODE });
+    assert.match(tab.find('[data-why]').textContent, why);
+    assert.equal(says(tab), '', 'no key was shown');
   }
   const cut = open({ hash: `#${CODE.slice(0, 30)}` });
   await start(cut.window);
-  assert.equal(cut.state(), 'refused');
+  assert.deepEqual(cut.log, ['address /b/site', 'show refused']);
   assert.match(cut.find('[data-why]').textContent, /whole link/);
-  assert.equal(cut.find('[data-not-set]').isGone, true, 'no key was shown');
+  assert.equal(says(cut), '');
+});
+
+test('a link that was used after the key was shown says that the key is not set', async () => {
+  for (const [error, status, why] of REFUSALS) {
+    const answers = { ...GOOD_CODE, 'POST key': [status, { error }] };
+    const tab = open({ hash: `#${CODE}`, answers });
+    await start(tab.window);
+    await sendNewKey(tab);
+    assert.equal(tab.state(), 'refused');
+    assert.match(tab.find('[data-why]').textContent, why);
+    assert.match(says(tab), /was not set/);
+  }
+});
+
+test('without an answer about the link no key is shown, and it is asked again', async () => {
+  for (const nothing of [undefined, [500, { error: 'internal' }]]) {
+    const tab = open({ hash: `#${CODE}`, answers: { 'POST code': nothing } });
+    await start(tab.window);
+    assert.equal(tab.state(), 'failed');
+    Object.assign(tab.answers, GOOD_CODE);
+    await tab.press('open');
+    assert.equal(tab.state(), 'make');
+    assert.deepEqual(tab.sent[1], { name: 'POST code', body: { code: CODE } });
+  }
+});
+
+/** The page with the form to replace the key, filled in. */
+async function replacing(answers = {}) {
+  const tab = open({
+    answers: { 'GET state': SIGNED_IN, 'GET versions': NOTHING_ONLINE, ...GOOD_CODE, ...answers },
+  });
+  await start(tab.window);
+  await tab.press('replace');
+  tab.find('#current').value = 'the old one';
+  return tab;
+}
+
+test('while a key is being set nothing else moves the page on', async () => {
+  const { answer, come } = later();
+  const tab = await replacing({ 'POST key': answer });
+  const sending = sendNewKey(tab);
+  await settle();
+  await tab.press('open');
+  assert.equal(tab.state(), 'replace');
+  come([204]);
+  await sending;
+  assert.equal(tab.state(), 'open');
+  assert.equal(says(tab), 'The key was replaced. You can delete the old one now.');
+  await tab.press('replace');
+  assert.equal(tab.state(), 'replace', 'and then the buttons work');
+});
+
+test('after an answer that changes nothing the buttons work again', async () => {
+  for (const nothing of [undefined, [401, { error: 'wrong' }], [500, {}]]) {
+    const tab = await replacing({ 'POST key': nothing });
+    await sendNewKey(tab);
+    assert.equal(tab.state(), 'replace');
+    await tab.press('open');
+    assert.equal(tab.state(), 'open');
+  }
+});
+
+test('an older question does not take the page from a key that is being set', async () => {
+  const [state, key] = [later(), later()];
+  const tab = await replacing({ 'POST key': key.answer });
+  tab.answers['GET state'] = state.answer;
+  const goingBack = tab.press('open');
+  const sending = sendNewKey(tab);
+  state.come(SIGNED_IN);
+  await goingBack;
+  assert.equal(tab.state(), 'replace');
+  key.come([204]);
+  await sending;
+  assert.match(says(tab), /was replaced/);
+});
+
+test('a link that is opened while a key is being set waits, and nothing is lost', async () => {
+  for (const [answer, outcome] of [
+    [[204], /was replaced/],
+    [[401, { error: 'wrong' }], /was not replaced/],
+  ]) {
+    const key = later();
+    const tab = await replacing({ 'POST key': key.answer });
+    const sending = sendNewKey(tab);
+    await settle();
+    await tab.bring(`#${CODE}`);
+    assert.equal(tab.window.location.hash, '', 'its code leaves the address at once');
+    assert.equal(tab.state(), 'replace');
+    key.come(answer);
+    await sending;
+    assert.equal(tab.state(), 'make');
+    assert.match(says(tab), outcome);
+  }
+});
+
+test('a link that is opened while the answer is being shown does not wipe it', async () => {
+  const state = later();
+  const tab = await replacing({ 'POST key': [204] });
+  tab.answers['GET state'] = state.answer;
+  const sending = sendNewKey(tab);
+  await settle();
+  await tab.bring(`#${CODE}`);
+  state.come(SIGNED_IN);
+  await sending;
+  assert.equal(tab.state(), 'make');
+  assert.match(says(tab), /was replaced/);
+});
+
+test('another link does not take the place of a key that may be set', async () => {
+  const first = later();
+  const tab = open({ hash: `#${CODE}`, answers: { ...GOOD_CODE, 'POST key': first.answer } });
+  await start(tab.window);
+  const { value } = tab.find('#new');
+  const sending = sendNewKey(tab);
+  await settle();
+  await tab.bring(`#${OTHER_CODE}`);
+  first.come([500, {}]);
+  await sending;
+  assert.equal(tab.find('#new').value, value);
+  assert.match(says(tab), /did not answer/);
+
+  tab.answers['POST key'] = [204];
+  await tab.find('form').fire('submit');
+  assert.deepEqual(tab.sent.at(-2), { name: 'POST key', body: { code: CODE, key: value } });
+  assert.deepEqual(tab.sent.at(-1), { name: 'POST code', body: { code: OTHER_CODE } });
+  assert.equal(tab.state(), 'make');
+  assert.match(says(tab), /is set/);
+});
+
+test('the same link again while its key is being set opens the site', async () => {
+  const key = later();
+  const tab = open({
+    hash: `#${CODE}`,
+    answers: {
+      ...GOOD_CODE,
+      'POST key': key.answer,
+      'GET state': SIGNED_IN,
+      'GET versions': NOTHING_ONLINE,
+    },
+  });
+  await start(tab.window);
+  const sending = sendNewKey(tab);
+  await settle();
+  await tab.bring(`#${CODE}`);
+  key.come([204]);
+  await sending;
+  assert.equal(tab.state(), 'open');
+});
+
+test('what became of the key is kept until the site answers', async () => {
+  for (const name of ['GET state', 'GET versions']) {
+    const tab = await replacing({ 'POST key': [204] });
+    const good = tab.answers[name];
+    tab.answers[name] = undefined;
+    await sendNewKey(tab);
+    for (let tries = 0; tries < 2; tries += 1) {
+      assert.equal(tab.state(), 'failed');
+      assert.match(says(tab), /was replaced/);
+      if (tries === 1) tab.answers[name] = good;
+      await tab.press('open');
+    }
+    assert.equal(tab.state(), 'open');
+    assert.match(says(tab), /was replaced/);
+    await tab.press('replace');
+    await tab.press('open');
+    assert.equal(says(tab), '', 'once');
+  }
+});
+
+test('somebody without the first link gets a fresh one', async () => {
+  const tab = open({ answers: { 'GET state': NO_KEY } });
+  await start(tab.window);
+  await tab.press('lostLink');
+  assert.equal(tab.state(), 'lostLink');
+  assert.match(tab.find('#link').value, /^https:\/\/bakery\.example\/b\/site#code_/);
+  assert.match(tab.find('#value').value, /^[0-9a-f]{64}$/);
+  await tab.press('open');
+  assert.equal(tab.state(), 'waiting');
 });
 
 test('what is shown is what the site says', async () => {
@@ -265,13 +486,18 @@ test('a wrong key is said at the field, and the right one opens the site', async
 });
 
 test('an answer that comes after the page went on says nothing', async () => {
-  let answer;
-  const tab = open();
-  tab.window.fetch = () => new Promise((resolve) => (answer = resolve));
+  const [state, code] = [later(), later()];
+  const tab = open({ answers: { 'GET state': state.answer, 'POST code': code.answer } });
   const started = start(tab.window);
-  await tab.bring(`#${CODE}`);
-  answer({ status: 200, headers: new Headers(), json: async () => ({}) });
+  const brought = tab.bring(`#${CODE}`);
+  state.come(SIGNED_OUT);
   await started;
+  assert.deepEqual(
+    tab.log.filter((it) => it.startsWith('show')),
+    [],
+  );
+  code.come([204]);
+  await brought;
   assert.equal(tab.state(), 'make');
 });
 

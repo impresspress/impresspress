@@ -107,13 +107,13 @@ test('the link makes the key, and leaves nothing of the code', async ({ page, si
   // The page of a site without a version is a 404.
   expect(refused.filter((it) => !it.includes('404'))).toEqual([]);
 
-  // The same link once more: it was used, and the key stays.
+  // The same link once more: it was used, so no other key is shown.
   await page.goto('about:blank');
   await page.goto(`${site.address}/b/site#${code}`);
-  await saveKey(page);
-  await button(page, 'Open my site').click();
-  await expect(page.getByText('This code was already used.')).toBeVisible();
-  await expect(page.getByText('The key you just saw was not set.')).toBeVisible();
+  await expect(heading(page)).toHaveText('This link does not work');
+  await expect(page.getByText('This link was already used')).toBeVisible();
+  await expect(page.getByRole('status')).toBeEmpty();
+  await expect(page.locator('input')).toHaveCount(0);
   await isFitForAPhone(page);
   await button(page, 'Go to my site').click();
   await expect(heading(page)).toHaveText('Your site');
@@ -137,6 +137,54 @@ test('sign out, and in again with the key', async ({ page, site }) => {
   await expect(heading(page)).toHaveText('Your site');
   await page.reload();
   await expect(heading(page)).toHaveText('Your site');
+});
+
+test('a link that was used after it showed a key says that this key is not set', async ({
+  page,
+  site,
+  browser,
+}) => {
+  const { code, fingerprint } = oneTimeCode();
+  await site.start(fingerprint);
+  const second = await (await browser.newContext()).newPage();
+  for (const tab of [page, second]) {
+    await tab.goto(`${site.address}/b/site#${code}`);
+    await saveKey(tab);
+  }
+  await button(page, 'Open my site').click();
+  await expect(heading(page)).toHaveText('Your site');
+  await button(second, 'Open my site').click();
+  await expect(heading(second)).toHaveText('This link does not work');
+  await expect(second.getByRole('status')).toContainText('The key you just saw was not set.');
+  await isFitForAPhone(second);
+  await second.context().close();
+});
+
+test('nothing moves the page on while the key is being replaced', async ({ page, site }) => {
+  const { key } = await makeKey(page, site);
+  await button(page, 'Replace the key').click();
+  await saveKey(page, 'The new key');
+  await page.getByLabel('The key you have now').fill(key);
+  let answer = () => {};
+  const held = new Promise<void>((resolve) => (answer = resolve));
+  await page.route('**/b/site/api/key', async (route) => {
+    await held;
+    await route.continue();
+  });
+  await button(page, 'Replace the key').click();
+  await expect(button(page, 'Keep the key I have')).toBeDisabled();
+  await expect(button(page, 'Copy')).toBeDisabled();
+  await page.route('**/b/site/api/state', (route) => route.abort());
+  answer();
+
+  // The site has the new key, and then the connection is gone for a while.
+  await expect(heading(page)).toHaveText('The site did not answer');
+  await expect(page.getByRole('status')).toContainText('The key was replaced.');
+  await isFitForAPhone(page);
+  await page.unroute('**/b/site/api/state');
+  await button(page, 'Try again').click();
+  await expect(heading(page)).toHaveText('Your site');
+  await expect(page.getByRole('status')).toContainText('The key was replaced.');
 });
 
 test('a new key ends the sign-in of every other window', async ({ page, site, browser }) => {
@@ -200,7 +248,18 @@ test('without its owner and without an answer the page says what to do', async (
   await expect(heading(page)).toHaveText('Your site is not set up yet');
   await isFitForAPhone(page);
 
+  await button(page, 'I lost the link').click();
+  await expect(heading(page)).toHaveText('Get a new link');
+  await expect(page.getByLabel('The link')).toHaveValue(/#code_/);
+  await isFitForAPhone(page);
+  await button(page, 'I found the link').click();
+  await expect(heading(page)).toHaveText('Your site is not set up yet');
+
+  await page.route('**/b/site/api/code', (route) => route.abort());
   await page.goto(`${site.address}/b/site#${code}`);
+  await expect(heading(page)).toHaveText('The site did not answer');
+  await page.unroute('**/b/site/api/code');
+  await button(page, 'Try again').click();
   const key = await saveKey(page);
   await site.stop();
   await button(page, 'Open my site').click();

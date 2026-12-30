@@ -28,6 +28,7 @@ pub(super) enum Route {
     Page,
     Asset,
     State,
+    CheckCode,
     SetKey,
     SignIn,
     SignOut,
@@ -54,6 +55,8 @@ pub(super) const ROUTES: &[Row] = &[
         .summary("The script and the styles of that page"),
     open(HttpMethod::Get, "/b/site/api/state", Route::State)
         .summary("Whether the site has a key, and whether this browser is signed in"),
+    open(HttpMethod::Post, "/b/site/api/code", Route::CheckCode)
+        .summary("Whether a key can be made with a one-time code"),
     open(HttpMethod::Post, "/b/site/api/key", Route::SetKey)
         .summary("Set the key, with a one-time code or with the current key"),
     open(HttpMethod::Post, "/b/site/api/session", Route::SignIn).summary("Sign in with the key"),
@@ -98,6 +101,7 @@ async fn handle(
             Ok(state) => ok_json(&state),
             Err(e) => failed(e),
         },
+        Route::CheckCode => check_code(ctx, msg, input).await,
         Route::SetKey => set_key(ctx, msg, input).await,
         Route::SignIn => sign_in(ctx, msg, input).await,
         Route::SignOut => match sessions::end(ctx, msg).await {
@@ -161,8 +165,14 @@ struct Key {
     key: String,
 }
 
-/// The body of a request that carries a key, or why it is not looked at.
-async fn with_a_key<T: DeserializeOwned>(
+#[derive(Deserialize)]
+struct Code {
+    code: String,
+}
+
+/// The body of a request that carries a key or a code, or why it is not looked
+/// at.
+async fn with_a_secret<T: DeserializeOwned>(
     msg: &Message,
     input: InputStream,
 ) -> Result<T, OutputStream> {
@@ -180,8 +190,28 @@ async fn with_a_key<T: DeserializeOwned>(
     serde_json::from_slice(&body).map_err(|_| refused(400, "not_understood"))
 }
 
+fn no_key(why: KeyRefusal) -> OutputStream {
+    match why {
+        KeyRefusal::Wrong => refused(401, "wrong"),
+        KeyRefusal::CodeUsed => refused(409, "code_used"),
+        KeyRefusal::Shape => refused(400, "not_understood"),
+    }
+}
+
+async fn check_code(ctx: &dyn Context, msg: &Message, input: InputStream) -> OutputStream {
+    let sent: Code = match with_a_secret(msg, input).await {
+        Ok(sent) => sent,
+        Err(refused) => return refused,
+    };
+    match keys::check_code(ctx, &sent.code).await {
+        Ok(None) => ResponseBuilder::new().status(204).empty(),
+        Ok(Some(why)) => no_key(why),
+        Err(e) => failed(e),
+    }
+}
+
 async fn set_key(ctx: &dyn Context, msg: &Message, input: InputStream) -> OutputStream {
-    let sent: NewKey = match with_a_key(msg, input).await {
+    let sent: NewKey = match with_a_secret(msg, input).await {
         Ok(sent) => sent,
         Err(refused) => return refused,
     };
@@ -192,15 +222,13 @@ async fn set_key(ctx: &dyn Context, msg: &Message, input: InputStream) -> Output
     };
     match keys::set_key(ctx, authority, &sent.key).await {
         Ok(Ok(number)) => signed_in(ctx, msg, number).await,
-        Ok(Err(KeyRefusal::Wrong)) => refused(401, "wrong"),
-        Ok(Err(KeyRefusal::CodeUsed)) => refused(409, "code_used"),
-        Ok(Err(KeyRefusal::Shape)) => refused(400, "not_understood"),
+        Ok(Err(why)) => no_key(why),
         Err(e) => failed(e),
     }
 }
 
 async fn sign_in(ctx: &dyn Context, msg: &Message, input: InputStream) -> OutputStream {
-    let sent: Key = match with_a_key(msg, input).await {
+    let sent: Key = match with_a_secret(msg, input).await {
         Ok(sent) => sent,
         Err(refused) => return refused,
     };

@@ -86,12 +86,17 @@ fn document() -> Markup {
                 "This site is waiting for its owner. Open the link that was shown when it \
                  was set up."
             }
+            button .quiet type="button" data-do="lostLink" { "I lost the link" }
         }))
         (state("make", "Save the key to your site", html! {
             p {
                 "This is the key to your site. Save it in your password manager now: it \
                  is shown only once. Whoever has it can change your site and read its \
                  messages."
+            }
+            p {
+                "If you saved a key from this page before, replace it with this one: only \
+                 the key you see now will work."
             }
             form novalidate {
                 (address())
@@ -107,7 +112,7 @@ fn document() -> Markup {
         }))
         (state("refused", "This link does not work", html! {
             p data-why {}
-            p data-not-set { "The key you just saw was not set. If you saved it, delete it." }
+            (says())
             button type="button" data-do="open" { "Go to my site" }
             button .quiet type="button" data-do="lost" { "I lost the key" }
         }))
@@ -124,38 +129,23 @@ fn document() -> Markup {
             }
             button .quiet type="button" data-do="lost" { "I lost the key" }
         }))
+        (state("lostLink", "Get a new link", html! {
+            p {
+                "You can make a new link if you can change the settings of the place where \
+                 your site runs."
+            }
+            (fresh_link("Open the link you saved. It gives you the key to your site."))
+            (says())
+            button .quiet type="button" data-do="open" { "I found the link" }
+        }))
         (state("lost", "Get a new key", html! {
             p {
                 "You can make a new key if you can change the settings of the place where \
                  your site runs. Until you have done all three steps, nothing changes."
             }
-            ol {
-                li {
-                    p {
-                        "Save this link. It works once, and whoever opens it first gets \
-                         your site."
-                    }
-                    (to_copy("link", "The link", "Copy the link"))
-                }
-                li {
-                    p {
-                        "Where your site runs, give the setting "
-                        code { (CODE_FINGERPRINT_KEY) }
-                        " this value. Then start the site again."
-                    }
-                    (to_copy("value", "The value", "Copy the value"))
-                }
-                li {
-                    p {
-                        "Open the link you saved. You get a new key, and the old one \
-                         stops working."
-                    }
-                }
-            }
-            p .small {
-                "The link and the value belong together. If you open this page again, it \
-                 shows two new ones."
-            }
+            (fresh_link(
+                "Open the link you saved. You get a new key, and the old one stops working."
+            ))
             (says())
             button .quiet type="button" data-do="enter" { "I found the key" }
         }))
@@ -175,17 +165,23 @@ fn document() -> Markup {
                 (address())
                 (current_key("The key you have now"))
                 p {
-                    "This is the new key. Save it in your password manager now, in place \
-                     of the old one: it is shown only once."
+                    "This is the new key. Save it now, beside the old one: it is shown only \
+                     once. Keep the old one too. You need it once more here, and it works \
+                     until the key is replaced."
                 }
                 (new_key("The new key"))
                 (saved())
                 button type="submit" disabled { "Replace the key" }
                 (says())
+                p .small {
+                    "Some browsers offer to save the new key only after you press \"Replace \
+                     the key\". Copy it to a safe place first, and then say yes."
+                }
             }
             button .quiet type="button" data-do="open" { "Keep the key I have" }
         }))
         (state("failed", "The site did not answer", html! {
+            (says())
             p { "Please check your connection and try again." }
             button type="button" data-do="open" { "Try again" }
         }))
@@ -246,6 +242,36 @@ fn saved() -> Markup {
         label .tick {
             input #saved type="checkbox";
             span { "I have saved the key" }
+        }
+    }
+}
+
+/// The three steps to a fresh link, of which the last is to open it.
+fn fresh_link(then: &str) -> Markup {
+    html! {
+        ol {
+            li {
+                p {
+                    "Save this link. It works once, and whoever opens it first gets your \
+                     site."
+                }
+                (to_copy("link", "The link", "Copy the link"))
+            }
+            li {
+                p {
+                    "Where your site runs, give the setting "
+                    code { (CODE_FINGERPRINT_KEY) }
+                    " this value. Then start the site again."
+                }
+                (to_copy("value", "The value", "Copy the value"))
+            }
+            li {
+                p { (then) }
+            }
+        }
+        p .small {
+            "The link and the value belong together. If you open this page again, it shows \
+             two new ones."
         }
     }
 }

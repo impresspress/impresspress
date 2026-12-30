@@ -102,6 +102,19 @@ pub async fn check_key(ctx: &dyn Context, key: &str) -> Result<Option<i64>, Wafe
         .map(|current| current.i64_field("number")))
 }
 
+/// Why no key can be made with this one-time `code`, `None` when one can. It
+/// writes nothing, and the code is as good as before.
+pub async fn check_code(ctx: &dyn Context, code: &str) -> Result<Option<KeyRefusal>, WaferError> {
+    let Some(code) = fingerprint(code, CODE) else {
+        return Ok(Some(KeyRefusal::Wrong));
+    };
+    Ok(match judge_code(ctx, &code).await? {
+        JudgedCode::Good => None,
+        JudgedCode::MadeKey(_) => Some(KeyRefusal::CodeUsed),
+        JudgedCode::Wrong => Some(KeyRefusal::Wrong),
+    })
+}
+
 /// Make `key` the site's key, and say its number. It ends every session of the
 /// one before.
 ///
@@ -123,9 +136,11 @@ pub async fn set_key(
     let Some(key) = fingerprint(key, KEY) else {
         return Ok(Err(KeyRefusal::Shape));
     };
-    // The second time, the row of whoever was faster is there to be read.
+    // The second time, the row of whoever was faster is there to be read, by
+    // both reads.
     for _ in 0..2 {
         let number = match judge(ctx, &authority, &key).await? {
+            Judged::Overtaken => continue,
             Judged::IsTheKey(number) => return Ok(Ok(number)),
             Judged::Refused(why) => return Ok(Err(why)),
             Judged::Next(number) => number,
@@ -152,6 +167,34 @@ enum Judged {
     Refused(KeyRefusal),
     /// The key can be set, with this number.
     Next(i64),
+    /// A key was made between the two reads, so they do not fit together.
+    Overtaken,
+}
+
+enum JudgedCode {
+    /// It is the setting's, and no key was made with it.
+    Good,
+    /// The key with this number was made with it.
+    MadeKey(i64),
+    Wrong,
+}
+
+/// What the one-time code with this fingerprint is good for.
+async fn judge_code(ctx: &dyn Context, code: &str) -> Result<JudgedCode, WaferError> {
+    let names_it = Filter {
+        field: "code_hash".into(),
+        operator: FilterOp::Equal,
+        value: json!(code),
+    };
+    if let Some(used) = newest(ctx, vec![names_it]).await? {
+        return Ok(JudgedCode::MadeKey(used.i64_field("number")));
+    }
+    let wanted = settings::get_default(ctx, CODE_FINGERPRINT_KEY, "").await?;
+    Ok(if is_same(&wanted, code) {
+        JudgedCode::Good
+    } else {
+        JudgedCode::Wrong
+    })
 }
 
 /// The site's key is read before the row that names the code. A key made in
@@ -164,31 +207,18 @@ async fn judge(ctx: &dyn Context, proof: &Proof, key: &str) -> Result<Judged, Wa
             .as_ref()
             .is_some_and(|row| is_same(row.str_field("key_hash"), fingerprint))
     };
-    match proof {
-        Proof::Current(_) if has(key) => return Ok(Judged::IsTheKey(number)),
-        Proof::Current(current) if has(current) => {}
-        Proof::Current(_) => return Ok(Judged::Refused(KeyRefusal::Wrong)),
-        Proof::Code(code) => {
-            let names_it = Filter {
-                field: "code_hash".into(),
-                operator: FilterOp::Equal,
-                value: json!(code),
-            };
-            if let Some(used) = newest(ctx, vec![names_it]).await? {
-                let is_this = used.i64_field("number") == number && has(key);
-                return Ok(if is_this {
-                    Judged::IsTheKey(number)
-                } else {
-                    Judged::Refused(KeyRefusal::CodeUsed)
-                });
-            }
-            let wanted = settings::get_default(ctx, CODE_FINGERPRINT_KEY, "").await?;
-            if !is_same(&wanted, code) {
-                return Ok(Judged::Refused(KeyRefusal::Wrong));
-            }
-        }
-    }
-    Ok(Judged::Next(number + 1))
+    Ok(match proof {
+        Proof::Current(_) if has(key) => Judged::IsTheKey(number),
+        Proof::Current(current) if has(current) => Judged::Next(number + 1),
+        Proof::Current(_) => Judged::Refused(KeyRefusal::Wrong),
+        Proof::Code(code) => match judge_code(ctx, code).await? {
+            JudgedCode::Good => Judged::Next(number + 1),
+            JudgedCode::MadeKey(made) if made > number => Judged::Overtaken,
+            JudgedCode::MadeKey(made) if made == number && has(key) => Judged::IsTheKey(number),
+            JudgedCode::MadeKey(_) => Judged::Refused(KeyRefusal::CodeUsed),
+            JudgedCode::Wrong => Judged::Refused(KeyRefusal::Wrong),
+        },
+    })
 }
 
 /// Whether the row was inserted, which it is not when its number is taken.
@@ -286,6 +316,21 @@ mod tests {
             slower.expect("the database works"),
             Err(KeyRefusal::CodeUsed)
         );
+        assert_eq!(keys(&ctx).await, 1);
+    }
+
+    /// The same browser asks again while its first request is still on the way,
+    /// and that one makes the key between the two reads of the second.
+    #[tokio::test]
+    async fn the_same_key_set_between_two_reads_is_a_sign_in() {
+        let ctx = waiting_for_its_key().await;
+        let first = ctx.clone();
+        let between = AfterDbOpContext::new(ctx.clone(), "database.list", TABLE, async move {
+            let set = set_key(&first, code(), &key(1)).await;
+            assert_eq!(set.expect("the database works"), Ok(1));
+        });
+        let again = set_key(&between, code(), &key(1)).await;
+        assert_eq!(again.expect("the database works"), Ok(1));
         assert_eq!(keys(&ctx).await, 1);
     }
 
