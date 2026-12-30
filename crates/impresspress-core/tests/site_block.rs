@@ -276,6 +276,17 @@ impl Site {
             .expect("nothing is in the way")
     }
 
+    /// Publish `files`, which are live as the version `number`: every file is
+    /// sent, and there is no new version.
+    async fn send_live_again(&self, number: i64, files: Files<'_>) {
+        let again = self.publish_as(&self.ctx, number, files).await;
+        let again = again.expect("the database and the store work");
+        assert!(
+            matches!(&again, Err(NotPublished::AlreadyLive(live)) if live.number == number),
+            "{again:?}"
+        );
+    }
+
     /// Publish `n` versions whose start page says which one it is.
     async fn publish_many(&self, n: i64) {
         for number in 1..=n {
@@ -710,8 +721,12 @@ async fn a_crash_at_any_write_leaves_the_old_site_live() {
         }
 
         let live = site.live().await;
-        let again = site.publish(live, SECOND).await;
-        assert_eq!(again.number, live + 1, "{stop}");
+        let again = site.publish_as(&site.ctx, live, SECOND).await;
+        let again = match again.expect("the database and the store work") {
+            Err(NotPublished::AlreadyLive(version)) if is_live => version,
+            again => again.expect("nothing is in the way"),
+        };
+        assert_eq!(again.number, 2, "{stop}");
         assert_eq!(site.page("/").await, (200, "second page".into()), "{stop}");
         assert_eq!(site.page("/style.css").await, (200, "second style".into()));
     }
@@ -938,7 +953,7 @@ async fn a_damaged_file_is_an_error_and_publishing_again_repairs_it() {
     let answer = versions::publish(&site.ctx, &site.shared, 1, entries(FIRST)).await;
     assert_eq!(answer, Ok(Err(NotPublished::Missing(vec![sha256]))));
 
-    site.publish(1, FIRST).await;
+    site.send_live_again(1, FIRST).await;
     assert_eq!(site.page("/").await, (200, "first page".into()));
 }
 
@@ -1157,7 +1172,7 @@ async fn a_file_that_is_gone_comes_back_by_publishing_again() {
     let again = versions::publish(&site.ctx, &site.shared, 1, entries(FIRST)).await;
     let missing = vec![sha256_hex(b"first page")];
     assert_eq!(again, Ok(Err(NotPublished::Missing(missing))));
-    site.publish(1, FIRST).await;
+    site.send_live_again(1, FIRST).await;
     assert_eq!(site.page("/").await, (200, "first page".into()));
 }
 
@@ -1455,7 +1470,7 @@ async fn a_file_written_at_a_time_to_come_comes_back_too() {
         }
         says(&site.ask("/").await, 503, "cannot be shown right now");
         assert_eq!(site.stored("first page").await, (damaged, Some(0)));
-        site.publish(1, FIRST).await;
+        site.send_live_again(1, FIRST).await;
         assert_eq!(site.page("/").await, (200, "first page".into()));
     }
 }

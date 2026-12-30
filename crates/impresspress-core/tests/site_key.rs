@@ -1,26 +1,24 @@
 #![cfg(feature = "block-site")]
-//! The key of a site, and the page at `/b/site` that it opens, over HTTP: a
-//! runtime of the site's blocks alone, through its `site-main` flow, as a
-//! browser asks it.
-
-use std::sync::Arc;
+//! The key of a site, and the page at `/b/site` that it opens, over HTTP.
 
 use impresspress_core::{
-    builder::{fill_config_service, ImpresspressBuilder, RuntimeConfig},
+    blocks::site::{
+        store,
+        versions::{self, FileEntry},
+        SiteShared,
+    },
     config_vars::FRONTEND_URL_KEY,
-    routing::OwnAnswer,
     test_support::TestContext,
     util::{json_map, sha256_hex, RecordExt},
 };
 use serde_json::{json, Value};
-use wafer_block::http_codec::{build_http_message, collect_http_response, HttpResponseParts};
-use wafer_core::{
-    clients::database::{self as db, Record},
-    interfaces::network::service::{NetworkError, NetworkService, Request, Response},
-};
-use wafer_run::{HttpMethod, InputStream, Wafer};
+use wafer_block::http_codec::HttpResponseParts;
+use wafer_core::clients::database as db;
+use wafer_run::HttpMethod;
 
-const CODE_SETTING: &str = "IMPRESSPRESS__SITE__CODE_FINGERPRINT";
+mod site_over_http;
+use site_over_http::*;
+
 const KEYS: &str = "impresspress__site__keys";
 const SESSIONS: &str = "impresspress__site__sessions";
 const TABLES: [&str; 4] = [
@@ -29,8 +27,6 @@ const TABLES: [&str; 4] = [
     "impresspress__site__versions",
     "impresspress__site__files",
 ];
-
-const BAKERY: &str = "https://bakery.example";
 
 /// What everybody may ask, signed in or not. An address that is not here needs
 /// a session.
@@ -44,76 +40,10 @@ const OPEN: &[&str] = &[
     "DELETE /b/site/api/session",
 ];
 
-fn key(n: u32) -> String {
-    format!("site_{n:032}")
-}
-
-fn code(n: u32) -> String {
-    format!("code_{n:032}")
-}
-
-struct NoNetwork;
-
-#[wafer_block::wafer_async_trait]
-impl NetworkService for NoNetwork {
-    async fn do_request(&self, request: &Request) -> Result<Response, NetworkError> {
-        Err(NetworkError::Other(request.url.clone()))
-    }
-}
-
-/// A runtime over the database and the store of `ctx`, with these settings.
-async fn runtime(ctx: &TestContext, settings: &[(&str, &str)]) -> Wafer {
-    let mut config = RuntimeConfig::new();
-    for (name, value) in settings {
-        config.both(*name, *value);
-    }
-    let (builder, ()) = config
-        .install(
-            ImpresspressBuilder::new()
-                .database(ctx.database_service(), wafer_sql_utils::Backend::Sqlite)
-                .storage(ctx.storage_service()),
-            |map| {
-                let service = Arc::new(wafer_core::service_blocks::config::EnvConfigService::new());
-                (fill_config_service(service, map), ())
-            },
-        )
-        .expect("read the shared configuration");
-    let builder = builder
-        .network(Arc::new(NoNetwork))
-        .logger(Arc::new(wafer_core::service_blocks::logger::TracingLogger));
-    let mut wafer = impresspress_core::blocks::site::install(builder)
-        .only_blocks(&[
-            "impresspress/site",
-            "impresspress/contact",
-            "impresspress/system",
-        ])
-        .own_answers(&[OwnAnswer::OpenApi])
-        .build()
-        .expect("build the runtime");
-    wafer.seal().await.expect("seal the runtime");
-    wafer
-}
-
-struct Site {
-    ctx: TestContext,
-    wafer: Wafer,
-}
-
 impl Site {
     /// A site that takes the code `n`, and has no key yet.
     async fn waiting_for(n: u32) -> Self {
-        let ctx = TestContext::with_site().await;
-        let wafer = runtime(&ctx, &[(CODE_SETTING, &sha256_hex(code(n).as_bytes()))]).await;
-        Self { ctx, wafer }
-    }
-
-    /// A site with key 1, made with code 1, and the browser that made it.
-    async fn with_key_1() -> (Self, Browser) {
-        let site = Self::waiting_for(1).await;
-        let mut browser = Browser::at(BAKERY);
-        let made = browser.make_key(&site, code(1), key(1)).await;
-        assert_eq!(made.status, 204, "{}", text(&made));
-        (site, browser)
+        Self::waiting_with(n, &[]).await
     }
 
     /// The same site, started again so that it takes the code `n`.
@@ -129,70 +59,12 @@ impl Site {
         }
     }
 
-    async fn rows(&self, table: &str) -> Vec<Record> {
-        db::list_all(&self.ctx, table, vec![])
-            .await
-            .expect("read a table")
-    }
-
     async fn keys(&self) -> usize {
         self.rows(KEYS).await.len()
     }
 }
 
-/// A browser with the page open at one address. It keeps the site's cookie.
-#[derive(Clone)]
-struct Browser {
-    origin: String,
-    cookie: Option<String>,
-}
-
 impl Browser {
-    fn at(origin: &str) -> Self {
-        Self {
-            origin: origin.to_string(),
-            cookie: None,
-        }
-    }
-
-    /// What a browser says of a request that its page makes. One on plain http
-    /// that is not from the same computer says nothing of `Sec-Fetch-Site`.
-    fn headers(&self) -> Vec<(&str, &str)> {
-        let (_, host) = self.origin.split_once("://").expect("an origin");
-        let mut headers = vec![
-            ("Host", host),
-            ("Origin", self.origin.as_str()),
-            ("Content-Type", "application/json"),
-        ];
-        if self.origin.starts_with("https://") || host.starts_with("localhost") {
-            headers.push(("Sec-Fetch-Site", "same-origin"));
-        }
-        if let Some(cookie) = &self.cookie {
-            headers.push(("Cookie", cookie));
-        }
-        headers
-    }
-
-    async fn ask(
-        &mut self,
-        site: &Site,
-        method: &str,
-        path: &str,
-        body: &Value,
-    ) -> HttpResponseParts {
-        let answer = send(site, method, path, &self.headers(), body).await;
-        if let [cookie] = headers(&answer, "Set-Cookie")[..] {
-            let (pair, _) = cookie.split_once(';').expect("attributes");
-            self.cookie = (!cookie.contains("Max-Age=0")).then(|| pair.to_string());
-        }
-        answer
-    }
-
-    async fn make_key(&mut self, site: &Site, code: String, key: String) -> HttpResponseParts {
-        let body = json!({ "code": code, "key": key });
-        self.ask(site, "POST", "/b/site/api/key", &body).await
-    }
-
     /// Ask whether a key can be made with this code.
     async fn ask_about(&mut self, site: &Site, code: String) -> HttpResponseParts {
         let body = json!({ "code": code });
@@ -238,46 +110,6 @@ impl Browser {
             .strip_prefix("impresspress_site=")
             .expect("its cookie")
     }
-}
-
-async fn send(
-    site: &Site,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: &Value,
-) -> HttpResponseParts {
-    let msg = build_http_message(method, path, "", "127.0.0.1", headers.iter().copied());
-    let body = match body {
-        Value::Null => InputStream::empty(),
-        Value::String(text) => InputStream::from_bytes(text.clone().into_bytes()),
-        body => InputStream::from_bytes(body.to_string().into_bytes()),
-    };
-    collect_http_response(site.wafer.run("site-main", msg, body).await).await
-}
-
-fn text(answer: &HttpResponseParts) -> String {
-    String::from_utf8_lossy(&answer.body).into_owned()
-}
-
-fn json(answer: &HttpResponseParts) -> Value {
-    serde_json::from_slice(&answer.body).unwrap_or_else(|e| panic!("{e}: {}", text(answer)))
-}
-
-fn headers<'a>(answer: &'a HttpResponseParts, name: &str) -> Vec<&'a str> {
-    answer
-        .headers
-        .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.as_str())
-        .collect()
-}
-
-fn refuses(answer: &HttpResponseParts, status: u16, why: &str) {
-    assert_eq!(answer.status, status, "{}", text(answer));
-    assert_eq!(json(answer), json!({ "error": why }));
-    assert_eq!(headers(answer, "Set-Cookie"), Vec::<&str>::new());
-    assert_eq!(headers(answer, "Cache-Control"), ["no-store"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -703,6 +535,14 @@ async fn every_change_needs_a_page_of_this_site() {
 #[tokio::test]
 async fn no_get_changes_anything() {
     let (site, mut owner) = Site::with_key_1().await;
+    // The file of `sample` is one of a version.
+    let (shared, sha256) = (SiteShared::default(), sha256_hex(b""));
+    let sent = store::put(&site.ctx, &shared, &sha256, b"").await;
+    sent.expect("store a file");
+    let (path, size) = ("index.html".into(), 0);
+    let files = vec![FileEntry { path, sha256, size }];
+    let published = versions::publish(&site.ctx, &shared, 0, files).await;
+    published.expect("the database works").expect("it is new");
     let state = async || {
         let mut rows = Vec::new();
         for table in TABLES {
@@ -806,43 +646,4 @@ async fn nothing_here_is_a_tool_for_agents() {
         .await;
     assert_eq!(described.status, 200);
     assert!(!text(&described).contains("/b/site"));
-}
-
-/// What is online, for the page to show.
-#[tokio::test]
-async fn the_owner_reads_what_is_online() {
-    use impresspress_core::blocks::site::{
-        store,
-        versions::{self, FileEntry},
-        SiteShared,
-    };
-    let (site, mut owner) = Site::with_key_1().await;
-    let versions = "/b/site/api/versions";
-    let nothing = owner.ask(&site, "GET", versions, &Value::Null).await;
-    assert_eq!(json(&nothing), json!({ "live": null }));
-
-    let shared = SiteShared::default();
-    let sha256 = sha256_hex(b"page");
-    store::put(&site.ctx, &shared, &sha256, b"page")
-        .await
-        .expect("store a file");
-    let files = vec![FileEntry {
-        path: "index.html".into(),
-        sha256: sha256.clone(),
-        size: 4,
-    }];
-    let live = versions::publish(&site.ctx, &shared, 0, files)
-        .await
-        .expect("the database works")
-        .expect("nothing is in the way");
-    let answer = owner.ask(&site, "GET", versions, &Value::Null).await;
-    assert_eq!(
-        json(&answer),
-        json!({ "live": {
-            "number": 1,
-            "published_at": live.published_at,
-            "back_to": 0,
-            "files": [{ "path": "index.html", "sha256": sha256, "size": 4 }],
-        }})
-    );
 }

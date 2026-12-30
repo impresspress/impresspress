@@ -59,6 +59,8 @@ pub enum NotPublished {
     Refused(Vec<String>),
     /// The content of these files is not stored. By SHA-256.
     Missing(Vec<String>),
+    /// The live version, which is this one, has exactly these files.
+    AlreadyLive(Version),
     /// There is no version before the live one to go back to.
     NothingToUndo,
 }
@@ -120,84 +122,56 @@ async fn numbered(ctx: &dyn Context, number: i64) -> Result<Option<Record>, Wafe
 /// `base` is the number of the version they were made from, 0 for none. When
 /// that is not the live one, somebody published in the meantime and nothing
 /// happens.
+///
+/// When exactly these files are live, there is nothing to publish, whatever
+/// `base` is. So whoever did not get the answer can ask again.
 pub async fn publish(
     ctx: &dyn Context,
     shared: &SiteShared,
     base: i64,
-    files: Vec<FileEntry>,
+    mut files: Vec<FileEntry>,
 ) -> Result<Result<Version, NotPublished>, WaferError> {
+    files.sort_by(|a, b| a.path.cmp(&b.path));
     let writing = shared.writing.lock().await;
-    let live = live(ctx).await?;
-    if number_of(live.as_ref()) != base {
-        return Ok(Err(NotPublished::Outdated { live }));
+    match live(ctx).await? {
+        Some(live) if live.files == files => {
+            let not_stored = are_stored(ctx, &files).await?.err();
+            return Ok(Err(not_stored.unwrap_or(NotPublished::AlreadyLive(live))));
+        }
+        live if number_of(live.as_ref()) != base => {
+            return Ok(Err(NotPublished::Outdated { live }));
+        }
+        _ => {}
     }
+    if let Err(why) = can_go_live(ctx, &files).await? {
+        return Ok(Err(why));
+    }
+    go_live(ctx, &writing, base, base, files).await
+}
+
+/// Whether every rule holds for `files` and the store has all of them. They
+/// are wanted from now on ([`store::want`]).
+pub(super) async fn can_go_live(
+    ctx: &dyn Context,
+    files: &[FileEntry],
+) -> Result<Result<(), NotPublished>, WaferError> {
     let limits = config::limits(ctx).await?;
     let refused = pages_site::refusals(&limits, files.iter().map(|f| (f.path.as_str(), f.size)));
     if !refused.is_empty() {
         return Ok(Err(NotPublished::Refused(refused)));
     }
-    go_live(ctx, &writing, base, base, files).await
+    are_stored(ctx, files).await
 }
 
-/// Put the version before the live one back, as a new version. Done again, it
-/// goes one more step back. `base` is as in [`publish`].
-///
-/// An earlier version that cannot be read is stepped over. When there are only
-/// such ones, that is the error.
-///
-/// The rules are not asked again: the version was online, and a limit can have
-/// been lowered since.
-pub async fn undo(
+/// Whether the store has all of `files`, each with the size it says.
+async fn are_stored(
     ctx: &dyn Context,
-    shared: &SiteShared,
-    base: i64,
-) -> Result<Result<Version, NotPublished>, WaferError> {
-    let writing = shared.writing.lock().await;
-    let live = live(ctx).await?;
-    if number_of(live.as_ref()) != base {
-        return Ok(Err(NotPublished::Outdated { live }));
-    }
-    let mut back_to = live.map_or(0, |version| version.back_to);
-    let mut unread = None;
-    // As many as are kept.
-    for _ in 0..EARLIER_VERSIONS {
-        let Some(row) = numbered(ctx, back_to).await? else {
-            break;
-        };
-        match decode(&row) {
-            Ok(earlier) => {
-                return go_live(ctx, &writing, base, earlier.back_to, earlier.files).await;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "site: undo steps over a version");
-                unread = Some(e);
-                back_to = row.i64_field("back_to");
-            }
-        }
-    }
-    unread.map_or(Ok(Err(NotPublished::NothingToUndo)), Err)
-}
-
-fn number_of(version: Option<&Version>) -> i64 {
-    version.map_or(0, |version| version.number)
-}
-
-/// Insert `files` as the version after `live`, if the store has all of them.
-///
-/// The one insert is the publication. Two at the same moment, which the lock
-/// does not keep apart when they are not of one block, want the same number,
-/// and the database gives it to one of them.
-async fn go_live(
-    ctx: &dyn Context,
-    writing: &Writing<'_>,
-    live: i64,
-    back_to: i64,
-    mut files: Vec<FileEntry>,
-) -> Result<Result<Version, NotPublished>, WaferError> {
-    let stored = store::want(ctx, &files).await?;
+    files: &[FileEntry],
+) -> Result<Result<(), NotPublished>, WaferError> {
+    let stored = store::want(ctx, files).await?;
     let mut missing: Vec<String> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
-    for file in &files {
+    for file in files {
         match stored.get(&file.sha256) {
             None if missing.contains(&file.sha256) => {}
             None => missing.push(file.sha256.clone()),
@@ -208,14 +182,86 @@ async fn go_live(
             Some(_) => {}
         }
     }
-    if !refused.is_empty() {
-        return Ok(Err(NotPublished::Refused(refused)));
-    }
-    if !missing.is_empty() {
-        return Ok(Err(NotPublished::Missing(missing)));
-    }
+    Ok(if !refused.is_empty() {
+        Err(NotPublished::Refused(refused))
+    } else if !missing.is_empty() {
+        Err(NotPublished::Missing(missing))
+    } else {
+        Ok(())
+    })
+}
 
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+/// Put the version before the live one back, as a new version. Done again, it
+/// goes one more step back, at most [`EARLIER_VERSIONS`] in all, and nothing
+/// takes an undo back. `base` is as in [`publish`], and which version it is, as
+/// in [`before`].
+///
+/// The rules are not asked again: the version was online, and a limit can have
+/// been lowered since. [`NotPublished::Missing`] is about the files of that
+/// version, which are damaged or gone.
+pub async fn undo(
+    ctx: &dyn Context,
+    shared: &SiteShared,
+    base: i64,
+) -> Result<Result<Version, NotPublished>, WaferError> {
+    let writing = shared.writing.lock().await;
+    let live = live(ctx).await?;
+    if number_of(live.as_ref()) != base {
+        return Ok(Err(NotPublished::Outdated { live }));
+    }
+    let Some(earlier) = before(ctx, live.as_ref()).await? else {
+        return Ok(Err(NotPublished::NothingToUndo));
+    };
+    if let Err(why) = are_stored(ctx, &earlier.files).await? {
+        return Ok(Err(why));
+    }
+    go_live(ctx, &writing, base, earlier.back_to, earlier.files).await
+}
+
+/// The version that undoing `live` brings back, `None` when there is none.
+///
+/// An earlier version that cannot be read is stepped over. When there are only
+/// such ones, that is the error.
+pub(super) async fn before(
+    ctx: &dyn Context,
+    live: Option<&Version>,
+) -> Result<Option<Version>, WaferError> {
+    let mut back_to = live.map_or(0, |version| version.back_to);
+    let mut unread = None;
+    // As many as are kept.
+    for _ in 0..EARLIER_VERSIONS {
+        let Some(row) = numbered(ctx, back_to).await? else {
+            break;
+        };
+        match decode(&row) {
+            Ok(earlier) => return Ok(Some(earlier)),
+            Err(e) => {
+                tracing::warn!(error = %e, "site: undo steps over a version");
+                unread = Some(e);
+                back_to = row.i64_field("back_to");
+            }
+        }
+    }
+    unread.map_or(Ok(None), Err)
+}
+
+fn number_of(version: Option<&Version>) -> i64 {
+    version.map_or(0, |version| version.number)
+}
+
+/// Insert `files`, which are stored and in path order, as the version after
+/// `live`.
+///
+/// The one insert is the publication. Two at the same moment, which the lock
+/// does not keep apart when they are not of one block, want the same number,
+/// and the database gives it to one of them.
+async fn go_live(
+    ctx: &dyn Context,
+    writing: &Writing<'_>,
+    live: i64,
+    back_to: i64,
+    files: Vec<FileEntry>,
+) -> Result<Result<Version, NotPublished>, WaferError> {
     let now = store::timestamp(chrono::Utc::now());
     let list = serde_json::to_string(&files)
         .map_err(|e| WaferError::new(ErrorCode::Internal, format!("write the files: {e}")))?;

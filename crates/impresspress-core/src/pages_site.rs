@@ -17,12 +17,13 @@ use std::{
     path::Path,
 };
 
+use serde::Serialize;
 use wafer_block::http_codec::canonical_path;
 
 use crate::util::url_path_encode;
 
 /// How much a site of pages holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Limits {
     /// Most files.
     pub max_files: usize,
@@ -319,6 +320,9 @@ pub fn refusals<'a>(
         refused.push(format!("{path} is a file and a folder at once."));
     }
 
+    if count == 0 {
+        refused.push("A site has at least one file.".to_string());
+    }
     if count > limits.max_files {
         refused.push(too_many_files(limits));
     }
@@ -472,6 +476,14 @@ mod tests {
         assert_eq!(
             refused(&larger, &large(MIB + 1)),
             ["a.pdf has 1048577 bytes. A file can have at most 1024 KB."]
+        );
+    }
+
+    #[test]
+    fn a_site_without_a_file_is_refused() {
+        assert_eq!(
+            refused(&Limits::STANDARD, &[]),
+            ["A site has at least one file."]
         );
     }
 

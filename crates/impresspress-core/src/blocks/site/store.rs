@@ -176,9 +176,6 @@ pub(super) async fn want(
     files: &[FileEntry],
 ) -> Result<HashMap<String, u64>, WaferError> {
     let ids: HashSet<&str> = files.iter().map(|file| file.sha256.as_str()).collect();
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
     let ids: Vec<&str> = ids.into_iter().collect();
     let stored = || {
         vec![

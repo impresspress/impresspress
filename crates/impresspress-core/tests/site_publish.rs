@@ -1,0 +1,535 @@
+#![cfg(feature = "block-site")]
+//! Publishing a site with its key, over HTTP: what the owner's page asks for,
+//! and what a visitor gets.
+
+use std::collections::BTreeSet;
+
+use chrono::{Duration, SecondsFormat, Utc};
+use impresspress_core::{
+    blocks::site::{
+        config::{MAX_FILES_KEY, MAX_FILE_KB_KEY, MAX_SITE_MB_KEY},
+        store::{self, FOLDER},
+        versions, SiteBlock, SiteShared,
+    },
+    util::{json_map, sha256_hex},
+};
+use serde_json::{json, Value};
+use wafer_block::http_codec::HttpResponseParts;
+use wafer_core::clients::database as db;
+
+mod site_over_http;
+use site_over_http::*;
+
+const VERSIONS: &str = "/b/site/api/versions";
+const CHECK: &str = "/b/site/api/check";
+
+/// The files of a site, as path and content.
+type Files<'a> = &'a [(&'a str, &'a str)];
+
+const FIRST: Files<'_> = &[("index.html", "first page"), ("style.css", "the style")];
+const SECOND: Files<'_> = &[("index.html", "second page"), ("style.css", "the style")];
+
+/// `files` as the page names them.
+fn list(files: Files<'_>) -> Value {
+    files
+        .iter()
+        .map(|(path, content)| {
+            json!({
+                "path": path,
+                "sha256": sha256_hex(content.as_bytes()),
+                "size": content.len(),
+            })
+        })
+        .collect()
+}
+
+fn files<'a>(paths: &'a [String], contents: &'a [String]) -> Vec<(&'a str, &'a str)> {
+    let paths = paths.iter().map(String::as_str);
+    paths.zip(contents.iter().map(String::as_str)).collect()
+}
+
+fn file_address(content: &str) -> String {
+    format!("/b/site/api/files/{}", sha256_hex(content.as_bytes()))
+}
+
+fn strings(value: &Value) -> Vec<&str> {
+    let list = value.as_array().expect("a list").iter();
+    list.map(|one| one.as_str().expect("a text")).collect()
+}
+
+impl Browser {
+    async fn check(&mut self, site: &Site, files: &Value) -> Value {
+        let body = json!({ "files": files });
+        let answer = self.ask(site, "POST", CHECK, &body).await;
+        assert_eq!(answer.status, 200, "{}", text(&answer));
+        assert_eq!(headers(&answer, "Cache-Control"), ["no-store"]);
+        json(&answer)
+    }
+
+    async fn put(&mut self, site: &Site, content: &str) -> HttpResponseParts {
+        let address = file_address(content);
+        self.ask(site, "PUT", &address, &json!(content)).await
+    }
+
+    async fn post(&mut self, site: &Site, base: i64, files: &Value) -> HttpResponseParts {
+        let body = json!({ "base": base, "files": files });
+        self.ask(site, "POST", VERSIONS, &body).await
+    }
+
+    /// Everything the page does: check, send what is missing, publish.
+    async fn publish(&mut self, site: &Site, base: i64, files: Files<'_>) -> Value {
+        let check = self.check(site, &list(files)).await;
+        assert_eq!(check["refused"], json!([]));
+        assert_eq!(check["live"], base);
+        for sha256 in strings(&check["missing"]) {
+            let of_it = |(_, content): &&(&str, &str)| sha256_hex(content.as_bytes()) == sha256;
+            let (_, content) = files.iter().find(of_it).expect("one of them");
+            let sent = self.put(site, content).await;
+            assert_eq!((sent.status, sent.body.len()), (204, 0), "{}", text(&sent));
+        }
+        let published = self.post(site, base, &list(files)).await;
+        assert_eq!(published.status, 201, "{}", text(&published));
+        assert_eq!(headers(&published, "Cache-Control"), ["no-store"]);
+        json(&published)
+    }
+
+    async fn undo(&mut self, site: &Site, base: i64) -> HttpResponseParts {
+        let body = json!({ "base": base });
+        self.ask(site, "POST", "/b/site/api/undo", &body).await
+    }
+
+    async fn online(&mut self, site: &Site) -> Value {
+        let answer = self.ask(site, "GET", VERSIONS, &Value::Null).await;
+        assert_eq!(answer.status, 200, "{}", text(&answer));
+        json(&answer)
+    }
+}
+
+/// What a visitor gets.
+async fn page(site: &Site, path: &str) -> (u16, String) {
+    let visitor = [("Host", "bakery.example")];
+    let answer = send(site, "GET", path, &visitor, &Value::Null).await;
+    (answer.status, text(&answer))
+}
+
+fn is_outdated(answer: &HttpResponseParts, live: &Value) {
+    assert_eq!(answer.status, 409, "{}", text(answer));
+    assert_eq!(json(answer), json!({ "error": "outdated", "live": live }));
+}
+
+/// The sentences a publication is refused with.
+fn refusal(answer: &HttpResponseParts) -> Vec<String> {
+    assert_eq!(answer.status, 400, "{}", text(answer));
+    let answer = json(answer);
+    assert_eq!(answer["error"], "refused");
+    let why = strings(&answer["refused"]).into_iter().map(String::from);
+    why.collect()
+}
+
+// ---------------------------------------------------------------------------
+// There and back
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_site_is_published_changed_and_undone_over_http() {
+    let (site, mut owner) = Site::with_key_1().await;
+    let limits = json!({
+        "max_files": 100, "max_site_bytes": 10 * 1024 * 1024, "max_file_bytes": 512 * 1024,
+    });
+    assert_eq!(
+        owner.online(&site).await,
+        json!({ "live": null, "undo_to": null, "limits": limits })
+    );
+    let check = owner.check(&site, &list(FIRST)).await;
+    assert_eq!(
+        check,
+        json!({
+            "live": 0,
+            "added": ["index.html", "style.css"],
+            "changed": [],
+            "removed": [],
+            "missing": [sha256_hex(b"first page"), sha256_hex(b"the style")],
+            "refused": [],
+        })
+    );
+
+    let first = owner.publish(&site, 0, FIRST).await;
+    assert_eq!(
+        first,
+        json!({
+            "number": 1,
+            "published_at": first["published_at"],
+            "back_to": 0,
+            "files": list(FIRST),
+        })
+    );
+    assert_eq!(page(&site, "/").await, (200, "first page".into()));
+
+    // One file changed: only that one is sent.
+    let changed: Files<'_> = &[("index.html", "second page"), ("new.html", "the style")];
+    let check = owner.check(&site, &list(changed)).await;
+    assert_eq!(
+        check,
+        json!({
+            "live": 1,
+            "added": ["new.html"],
+            "changed": ["index.html"],
+            "removed": ["style.css"],
+            "missing": [sha256_hex(b"second page")],
+            "refused": [],
+        })
+    );
+    let second = owner.publish(&site, 1, changed).await;
+    assert_eq!(page(&site, "/").await, (200, "second page".into()));
+    let undo_to = json!({ "number": 1, "published_at": first["published_at"] });
+    assert_eq!(
+        owner.online(&site).await,
+        json!({ "live": second, "undo_to": undo_to, "limits": limits })
+    );
+
+    let undone = owner.undo(&site, 2).await;
+    assert_eq!(undone.status, 201, "{}", text(&undone));
+    assert_eq!(json(&undone)["files"], list(FIRST));
+    assert_eq!(page(&site, "/").await, (200, "first page".into()));
+    assert_eq!(
+        owner.online(&site).await,
+        json!({ "live": json(&undone), "undo_to": null, "limits": limits })
+    );
+    refuses(&owner.undo(&site, 3).await, 409, "nothing_to_undo");
+}
+
+#[tokio::test]
+async fn an_outdated_version_is_refused_and_says_which_is_live() {
+    let (site, mut owner) = Site::with_key_1().await;
+    owner.publish(&site, 0, FIRST).await;
+    let second = owner.publish(&site, 1, SECOND).await;
+    let late: Files<'_> = &[("index.html", "the style")];
+    for base in [0, 1, 3] {
+        is_outdated(&owner.post(&site, base, &list(late)).await, &second);
+    }
+    assert_eq!(page(&site, "/").await, (200, "second page".into()));
+}
+
+#[tokio::test]
+async fn pressing_undo_twice_on_one_page_undoes_once() {
+    let (site, mut owner) = Site::with_key_1().await;
+    for (base, page) in [(0, "one"), (1, "two"), (2, "three")] {
+        owner.publish(&site, base, &[("index.html", page)]).await;
+    }
+    let undone = owner.undo(&site, 3).await;
+    assert_eq!(undone.status, 201);
+    // Version 3 is not kept any more, so its number is free, as 10 is.
+    for base in [3, 2, 9] {
+        is_outdated(&owner.undo(&site, base).await, &json(&undone));
+    }
+    assert_eq!(page(&site, "/").await, (200, "two".into()));
+}
+
+/// The page cannot send a file of an earlier version, so it is told something
+/// else than when one of its own is missing.
+#[tokio::test]
+async fn undo_to_a_damaged_version_says_so_and_leaves_the_site() {
+    let (site, mut owner) = Site::with_key_1().await;
+    owner.publish(&site, 0, FIRST).await;
+    let second = owner.publish(&site, 1, SECOND).await;
+    let sha256 = sha256_hex(b"first page");
+    site.ctx
+        .storage_put(SiteBlock::BLOCK_NAME, FOLDER, &sha256, b"garbage", "x/y")
+        .await
+        .expect("damage it");
+    // Whoever reads it finds that out.
+    let address = file_address("first page");
+    let read = owner.ask(&site, "GET", &address, &Value::Null).await;
+    refuses(&read, 503, "unreadable");
+
+    refuses(&owner.undo(&site, 2).await, 409, "damaged");
+    assert_eq!(owner.online(&site).await["live"], second);
+    assert_eq!(page(&site, "/").await, (200, "second page".into()));
+
+    // The same file sent again puts it right.
+    assert_eq!(owner.put(&site, "first page").await.status, 204);
+    assert_eq!(owner.undo(&site, 2).await.status, 201);
+    assert_eq!(page(&site, "/").await, (200, "first page".into()));
+}
+
+/// What is online is shown, also when nothing before it can be.
+#[tokio::test]
+async fn an_earlier_version_that_cannot_be_read_does_not_hide_the_live_one() {
+    let (site, mut owner) = Site::with_key_1().await;
+    owner.publish(&site, 0, FIRST).await;
+    let second = owner.publish(&site, 1, SECOND).await;
+    let rows = site.rows(versions::TABLE).await;
+    let first = rows.iter().find(|row| row.data["number"] == 1);
+    let damage = json_map(json!({ "files": "no list" }));
+    db::update(&site.ctx, versions::TABLE, &first.expect("it").id, damage)
+        .await
+        .expect("damage it");
+    let online = owner.online(&site).await;
+    assert_eq!(online["live"], second);
+    assert_eq!(online["undo_to"], Value::Null);
+}
+
+#[tokio::test]
+async fn publishing_again_after_a_lost_answer_is_not_outdated() {
+    let (site, mut owner) = Site::with_key_1().await;
+    owner.publish(&site, 0, FIRST).await;
+    let second = owner.publish(&site, 1, SECOND).await;
+    // The order of the list is no difference.
+    let again: Files<'_> = &[SECOND[1], SECOND[0]];
+    for base in [1, 2, 0] {
+        let same = owner.post(&site, base, &list(again)).await;
+        assert_eq!(same.status, 200, "{}", text(&same));
+        assert_eq!(json(&same), second);
+    }
+    assert_eq!(site.rows(versions::TABLE).await.len(), 2);
+
+    // The same content at another address is another site.
+    let moved: Files<'_> = &[("index.html", "second page"), ("a.css", "the style")];
+    assert_eq!(owner.publish(&site, 2, moved).await["number"], 3);
+}
+
+// ---------------------------------------------------------------------------
+// The rules
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_rules_hold_at_the_check_and_again_at_publishing() {
+    const MIB: u64 = 1024 * 1024;
+    let (site, mut owner) = Site::with_key_1().await;
+    let first = owner.publish(&site, 0, FIRST).await;
+    let file = |path: String, size: u64| {
+        let sha256 = sha256_hex(path.as_bytes());
+        json!({ "path": path, "sha256": sha256, "size": size })
+    };
+    let pages = |count: u64, size: u64| -> Vec<Value> {
+        (0..count)
+            .map(|n| file(format!("{n}.html"), size))
+            .collect()
+    };
+    let too_large = [pages(20, MIB / 2), vec![file("a.txt".into(), 1)]].concat();
+    for (files, why) in [
+        (vec![], "A site has at least one file."),
+        (vec![file("run.js".into(), 1)], "run.js is not one of those"),
+        (pages(101, 1), "at most 100 files"),
+        (too_large, "The limit is 10 MB."),
+        (vec![file("a.pdf".into(), MIB)], "at most 512 KB"),
+    ] {
+        let files = Value::from(files);
+        let check = owner.check(&site, &files).await;
+        assert_eq!(check["missing"], json!([]), "{why}");
+        let [named] = strings(&check["refused"])[..] else {
+            panic!("{why}: {}", check["refused"])
+        };
+        assert!(named.contains(why), "{named}");
+        // Without a look at the check.
+        assert_eq!(refusal(&owner.post(&site, 1, &files).await), [named]);
+    }
+    assert_eq!(owner.online(&site).await["live"], first);
+}
+
+#[tokio::test]
+async fn sizes_are_the_stored_ones() {
+    let (site, mut owner) = Site::with_key_1().await;
+    assert_eq!(owner.put(&site, "first page").await.status, 204);
+    let mut files = list(&FIRST[..1]);
+    files[0]["size"] = json!(1);
+    let why = "index.html has 10 bytes and not 1.";
+    let check = owner.check(&site, &files).await;
+    assert_eq!(check["refused"], json!([why]));
+    assert_eq!(refusal(&owner.post(&site, 0, &files).await), [why]);
+    assert_eq!(site.rows(versions::TABLE).await.len(), 0);
+}
+
+#[tokio::test]
+async fn raised_limits_hold_everywhere() {
+    let (site, mut owner) = Site::with_key_1_and(&[
+        (MAX_FILES_KEY, "600"),
+        (MAX_SITE_MB_KEY, "20"),
+        (MAX_FILE_KB_KEY, "1024"),
+    ])
+    .await;
+    let limits = json!({
+        "max_files": 600, "max_site_bytes": 20 * 1024 * 1024, "max_file_bytes": 1024 * 1024,
+    });
+    assert_eq!(owner.online(&site).await["limits"], limits);
+
+    // Eleven files of 1 MiB, and 589 with the same page.
+    let large: Vec<_> = (0..11)
+        .map(|n| format!("{n:x}").repeat(1024 * 1024))
+        .collect();
+    let paths: Vec<_> = (0..601).map(|n| format!("{n}.html")).collect();
+    let contents = large.iter().map(|page| &page[..1024 * 1024]);
+    let contents = contents.chain(std::iter::repeat("a page"));
+    let files: Vec<_> = paths.iter().map(String::as_str).zip(contents).collect();
+    owner.publish(&site, 0, &files[..600]).await;
+    assert_eq!(page(&site, "/0.html").await, (200, large[0].clone()));
+
+    let check = owner.check(&site, &list(&files)).await;
+    assert_eq!(check["refused"], json!(["A site holds at most 600 files."]));
+    let more = "x".repeat(1024 * 1024 + 1);
+    refuses(&owner.put(&site, &more).await, 413, "too_large");
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn bytes_under_another_fingerprint_are_refused() {
+    let (site, mut owner) = Site::with_key_1().await;
+    for address in [
+        file_address("something else"),
+        file_address("a page")
+            .to_uppercase()
+            .replace("/B/SITE/API/FILES", "/b/site/api/files"),
+        "/b/site/api/files/a".to_string(),
+    ] {
+        let sent = owner.ask(&site, "PUT", &address, &json!("a page")).await;
+        refuses(&sent, 400, "other_content");
+    }
+    assert_eq!(site.rows(store::TABLE).await.len(), 0);
+}
+
+#[tokio::test]
+async fn a_file_larger_than_a_file_can_be_is_refused() {
+    let (site, mut owner) = Site::with_key_1().await;
+    let largest = "x".repeat(512 * 1024);
+    refuses(
+        &owner.put(&site, &format!("{largest}x")).await,
+        413,
+        "too_large",
+    );
+    assert_eq!(owner.put(&site, &largest).await.status, 204);
+    assert_eq!(site.rows(store::TABLE).await.len(), 1);
+
+    // A file has to fit in the site too.
+    let settings = [(MAX_SITE_MB_KEY, "1"), (MAX_FILE_KB_KEY, "2048")];
+    let (site, mut owner) = Site::with_key_1_and(&settings).await;
+    let more = "x".repeat(1024 * 1024 + 1);
+    refuses(&owner.put(&site, &more).await, 413, "too_large");
+}
+
+/// A page that stays open while a large site is sent keeps its first files.
+#[tokio::test]
+async fn a_file_sent_again_is_wanted_from_now() {
+    let (site, mut owner) = Site::with_key_1().await;
+    let contents = ["sent again", "checked again", "left"];
+    for content in contents {
+        assert_eq!(owner.put(&site, content).await.status, 204);
+        let long_ago = Utc::now() - Duration::hours(23);
+        let long_ago = long_ago.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let sha256 = sha256_hex(content.as_bytes());
+        let wanted = json_map(json!({ "wanted_at": long_ago }));
+        db::update(&site.ctx, store::TABLE, &sha256, wanted)
+            .await
+            .expect("make it old");
+    }
+    assert_eq!(owner.put(&site, contents[0]).await.status, 204);
+    let checked = list(&[("index.html", contents[1])]);
+    assert_eq!(owner.check(&site, &checked).await["missing"], json!([]));
+
+    let later = Utc::now() + Duration::hours(2);
+    store::clean_up(&site.ctx, &SiteShared::default(), later)
+        .await
+        .expect("clean up");
+    let rows = site.rows(store::TABLE).await;
+    let kept: BTreeSet<_> = rows.into_iter().map(|row| row.id).collect();
+    let wanted = contents[..2].iter().map(|page| sha256_hex(page.as_bytes()));
+    assert_eq!(kept, wanted.collect());
+}
+
+#[tokio::test]
+async fn unfinished_uploads_do_not_pile_up_and_block_nobody() {
+    let (site, mut owner) = Site::with_key_1().await;
+    // Eighteen files of 512 KiB are 9 MiB.
+    let contents = |name: char| -> Vec<String> {
+        (0..18)
+            .map(|n| format!("{name}{n:02}{}", "x".repeat(512 * 1024 - 3)))
+            .collect()
+    };
+    let paths: Vec<_> = (0..18).map(|n| format!("{n}.html")).collect();
+    let online = contents('0');
+    owner.publish(&site, 0, &files(&paths, &online)).await;
+    for name in ['a', 'b', 'c'] {
+        for content in contents(name) {
+            assert_eq!(owner.put(&site, &content).await.status, 204);
+        }
+    }
+    let rows = site.rows(store::TABLE).await;
+    assert_eq!(
+        rows.len(),
+        18 + 20,
+        "those of one site, beside the live one"
+    );
+
+    let new = contents('d');
+    owner.publish(&site, 1, &files(&paths, &new)).await;
+    assert_eq!(page(&site, "/17.html").await, (200, new[17].clone()));
+    assert_eq!(owner.undo(&site, 2).await.status, 201);
+    for (path, content) in paths.iter().zip(&online) {
+        let (status, shown) = page(&site, &format!("/{path}")).await;
+        assert!(status == 200 && shown == *content, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_of_no_kept_version_is_not_handed_out() {
+    let (site, mut owner) = Site::with_key_1().await;
+    owner.publish(&site, 0, FIRST).await;
+    owner.publish(&site, 1, SECOND).await;
+    assert_eq!(owner.put(&site, "on its way").await.status, 204);
+    for content in ["first page", "second page"] {
+        let address = file_address(content);
+        let file = owner.ask(&site, "GET", &address, &Value::Null).await;
+        assert_eq!((file.status, text(&file)), (200, content.to_string()));
+        // It is content of the site at an address of the program.
+        let kind = headers(&file, "Content-Type");
+        assert_eq!(kind, ["application/octet-stream"]);
+        assert_eq!(headers(&file, "X-Content-Type-Options"), ["nosniff"]);
+        assert_eq!(headers(&file, "Cache-Control"), ["no-store"]);
+    }
+    for content in ["on its way", "never sent"] {
+        let address = file_address(content);
+        let file = owner.ask(&site, "GET", &address, &Value::Null).await;
+        refuses(&file, 404, "no_file");
+    }
+
+    // Undone, the second version is not kept.
+    assert_eq!(owner.undo(&site, 2).await.status, 201);
+    let address = file_address("second page");
+    let file = owner.ask(&site, "GET", &address, &Value::Null).await;
+    refuses(&file, 404, "no_file");
+}
+
+// ---------------------------------------------------------------------------
+// What is sent
+// ---------------------------------------------------------------------------
+
+/// An answer says that a body was not understood, and nothing that is in it.
+#[tokio::test]
+async fn a_body_that_cannot_be_read_is_not_quoted() {
+    let (site, mut owner) = Site::with_key_1().await;
+    let mut no_fingerprint = list(FIRST);
+    no_fingerprint[1]["sha256"] = json!("../secret");
+    for address in [CHECK, VERSIONS, "/b/site/api/undo"] {
+        for body in [
+            json!("{\"secret"),
+            json!({ "base": "secret", "files": "secret" }),
+            json!({ "files": [{ "path": "secret" }] }),
+        ] {
+            let answer = owner.ask(&site, "POST", address, &body).await;
+            refuses(&answer, 400, "not_understood");
+        }
+        let mut headers = owner.headers();
+        headers.retain(|(name, _)| *name != "Content-Type");
+        headers.push(("Content-Type", "text/plain"));
+        let body = json!({ "base": 0, "files": list(FIRST) });
+        let answer = send(&site, "POST", address, &headers, &body).await;
+        refuses(&answer, 415, "not_json");
+    }
+    for address in [CHECK, VERSIONS] {
+        let body = json!({ "base": 0, "files": no_fingerprint });
+        let answer = owner.ask(&site, "POST", address, &body).await;
+        refuses(&answer, 400, "not_understood");
+    }
+}
