@@ -761,6 +761,8 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             "secret_tables.rs",
             // `BlockInfo::collections(..)` / `grants(..)` are advisory
             // declarations for WRAP and the admin database explorer
+            "platform_state/block.rs",
+            // the test that refuses a grant on this table nothing reads through
             "blocks/admin/mod.rs",
             // the export allowlist/exclusion bookkeeping; its reads go
             // through a generic `db::list_all(ctx, table, ..)` over the
@@ -787,6 +789,10 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             // restores, and its tests delete a row as fixture setup (a
             // `block_settings` row lost on its own)
             "migration_helper.rs",
+            // `BlockInfo::collections(..)` / `grants(..)` are advisory
+            // declarations for WRAP and the admin database explorer
+            "platform_state/block.rs",
+            // the test that refuses a grant on this table nothing reads through
             "blocks/admin/mod.rs",
             // names the table only to aim the fault injector
             // (`FailingDbOpContext`) at it in the toggle handler's tests
@@ -806,7 +812,7 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
         &[
             // `BlockInfo::collections(..)` / `grants(..)` are advisory
             // declarations for WRAP and the admin database explorer
-            "blocks/admin/mod.rs",
+            "platform_state/block.rs",
             // the export's exclusion bookkeeping: listed, never read
             "blocks/dev/data_snapshot.rs",
             // the migration runner's refusals name the table an operator
@@ -823,7 +829,7 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
         "wrap_grants",
         &[
             "cache_key.rs",
-            "blocks/admin/mod.rs",
+            "platform_state/block.rs",
             "blocks/dev/data_snapshot.rs",
             // Fault injectors: each admin route's WRAP-denial test refuses
             // the table its database site reads or writes, so the denial
@@ -838,7 +844,7 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
             // `after_response::persist_audit_row` (`create_many`) to write off the
             // response path; the inline path calls `request_logs::insert`
             "pipeline.rs",
-            "blocks/admin/mod.rs",
+            "platform_state/block.rs",
             "blocks/dev/data_snapshot.rs",
             // Fault injectors: each admin route's WRAP-denial test refuses
             // the table its database site reads or writes, so the denial
@@ -850,6 +856,7 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
         "user_roles",
         &[
             "blocks/admin/mod.rs",
+            "platform_state/block.rs",
             "blocks/dev/data_snapshot.rs",
             // A fault injector, the same category as `blocks/admin/pages/blocks.rs`:
             // the race test aims `RendezvousDbOpContext` at the grants read
@@ -1061,7 +1068,7 @@ const IDENT_ALLOWED: &[(&str, &[&str])] = &[
     //
     // 1. `blocks/files/mod.rs` — `BlockInfo::collections(..)`. Advisory
     //    declarations for WRAP and the admin database explorer, the same
-    //    reason `blocks/admin/mod.rs` is listed for the platform tables.
+    //    reason `platform_state/block.rs` is listed for the platform tables.
     //    Every files door needs it; there is no way to declare a collection
     //    without naming it.
     // 2. A test naming the table only to aim `FailingDbOpContext` at it, so

@@ -44,6 +44,7 @@ mod pages;
 #[cfg(any(feature = "block-llm", feature = "block-tickets"))]
 pub(crate) use pages::variables::variables_search_href;
 mod settings;
+pub(crate) use settings::seed_defaults;
 mod sql_code_view;
 #[cfg(any(test, feature = "test-support"))]
 pub mod sql_explorer_proof;
@@ -64,15 +65,14 @@ use std::sync::{Arc, RwLock};
 
 use wafer_run::{
     context::Context, BlockInfo, HttpMethod, InputStream, InstanceMode, Message, OutputStream,
+    ResourceGrant,
 };
 
 use crate::{
     endpoint_match::{self, request_schema_of, response_schema_of, EndpointRoute},
     features::BlockSettings,
     http::{err_bad_request, ok_json},
-    platform_state::{
-        applied_migrations, block_settings, request_logs, user_roles, variables, wrap_grants,
-    },
+    platform_state::{block, user_roles, wrap_grants},
 };
 
 /// Path-parameter schema for the `/iam/roles/{id}` routes.
@@ -637,8 +637,6 @@ crate::impresspress_feature_block! {
     fields: { block_settings_handle: Arc<RwLock<BlockSettings>> },
     name: "impresspress/admin",
     info: |_this| {
-        use wafer_run::CollectionSchema;
-
         BlockInfo::new("impresspress/admin", "0.0.1", "http-handler@v1", "Admin panel: users, database, IAM, logs, settings")
             .instance_mode(InstanceMode::Singleton)
             .requires(vec![
@@ -646,127 +644,8 @@ crate::impresspress_feature_block! {
                 "wafer-run/config".into(),
                 "wafer-run/crypto".into(),
             ])
-            // Advisory table list — admin "Database tables" discovery + the
-            // WRAP grant-UI read only `CollectionSchema::name`. The schema
-            // itself (columns, indexes, FKs) lives solely in the block's
-            // hand-authored `migrations/*.sqlite.sql` files (the single
-            // source for both runtime `migrations::apply()` and the
-            // Cloudflare D1 build).
-            .collections(vec![
-                CollectionSchema::new(ROLES_TABLE),
-                CollectionSchema::new(PERMISSIONS_TABLE),
-                CollectionSchema::new(user_roles::TABLE),
-                CollectionSchema::new(variables::TABLE),
-                CollectionSchema::new(AUDIT_LOGS_TABLE),
-                CollectionSchema::new(request_logs::TABLE),
-                CollectionSchema::new(STORAGE_ACCESS_LOGS_TABLE),
-                CollectionSchema::new(block_settings::TABLE),
-                CollectionSchema::new(applied_migrations::TABLE),
-                CollectionSchema::new(wrap_grants::TABLE),
-            ])
-            .grants(vec![
-                // Read and append, for both auth blocks, and nothing else.
-                //
-                // Read: they read an account's role grants (`require_role`, a
-                // token mint). auth-ui's signup/login/refresh/OAuth-callback
-                // handlers call the shared `TokenGrant::resolve` helper
-                // directly (not via the framework `wafer-run/auth` service),
-                // so WRAP authorizes on their own node_id
-                // ("impresspress/auth-ui"); without the read every sign-in in
-                // the native server hits PermissionDenied on user_roles
-                // (surfaced as a real error by SB-3).
-                //
-                // Append: an account is created holding its first grant, in
-                // the account's own batch (`repo::users::insert_with_ops`) —
-                // `user` at signup (auth-ui, password and OAuth), `admin` for
-                // a bootstrapped admin (auth's `Init`, auth-ui's token
-                // redemption). An append-only insert cannot pick the row's
-                // id or timestamps, and they may not update, delete or
-                // re-point a grant: every change to an existing account's
-                // roles is admin's IAM endpoints', running as this block.
-                wafer_run::ResourceGrant::read(super::auth::AUTH_BLOCK_ID, user_roles::TABLE),
-                wafer_run::ResourceGrant::append(super::auth::AUTH_BLOCK_ID, user_roles::TABLE),
-                wafer_run::ResourceGrant::read(super::auth_ui::AUTH_UI_BLOCK_ID, user_roles::TABLE),
-                wafer_run::ResourceGrant::append(
-                    super::auth_ui::AUTH_UI_BLOCK_ID,
-                    user_roles::TABLE,
-                ),
-                // The pipeline router authenticates an API key by reading its
-                // user's roles (`blocks::auth::authenticate_api_key`), in the
-                // router's own context, on every request that carries one.
-                wafer_run::ResourceGrant::read(
-                    crate::blocks::router::ROUTER_BLOCK_ID,
-                    user_roles::TABLE,
-                ),
-                // Every block may upsert its own migration state into block_settings.
-                wafer_run::ResourceGrant::read_write("*", block_settings::TABLE),
-                // Every block's migration runner reads its own rows of the
-                // ledger. Nothing writes it through a grant: a row is written
-                // only inside its migration file's transaction, on the
-                // `__ddl__` channel that file runs on
-                // (`platform_state::applied_migrations`).
-                wafer_run::ResourceGrant::read("*", applied_migrations::TABLE),
-                // Infrastructure logging: storage wrapper + pipeline write logs
-                wafer_run::ResourceGrant::read_write("*", STORAGE_ACCESS_LOGS_TABLE),
-                wafer_run::ResourceGrant::read_write("*", request_logs::TABLE),
-                // The admin audit trail is one table, so an admin mutation
-                // served by another block writes its row here rather than
-                // into a second log nobody reads. `logs::audit_log` runs
-                // under the CALLING block's WRAP identity, so each such block
-                // is named. The four below reach it through
-                // `ui::settings_form::save_settings`, which audits the
-                // settings page it served; userportal also audits its portal
-                // buttons. Named rather than `"*"`: the two wildcard grants
-                // above are for logs every block writes by construction,
-                // where this list is the set of admin surfaces that happen
-                // not to live in the admin block.
-                //
-                // Append-only: each grantee may insert audit rows and do
-                // nothing else to the table — not read, update, delete,
-                // upsert, reshape it, or pick a row's `id`, `created_at` or
-                // `updated_at` (the database assigns those, so an entry
-                // cannot be forged over another or back-dated). The
-                // database handler classifies every op
-                // (`wafer_block::wrap::DATABASE_OP_ACCESS`) and admits only
-                // `database.create` / `create_many` / a batch of `Create`s
-                // under an append grant. Their only access is
-                // `logs::audit_log` → `db::create`. The grant is still
-                // block-scoped, not route-scoped: it covers every code path
-                // in that block, not just the settings-save and portal-button
-                // handlers that need it.
-                //
-                // `ResourceGrant::append` is typed `Db` by construction — an
-                // append grant of any other type is refused at registration.
-                wafer_run::ResourceGrant::append("impresspress/userportal", AUDIT_LOGS_TABLE),
-                wafer_run::ResourceGrant::append("impresspress/products", AUDIT_LOGS_TABLE),
-                wafer_run::ResourceGrant::append("impresspress/legalpages", AUDIT_LOGS_TABLE),
-                wafer_run::ResourceGrant::append(
-                    super::auth_ui::AUTH_UI_BLOCK_ID,
-                    AUDIT_LOGS_TABLE,
-                ),
-                // Default: allow all blocks to make outbound network requests.
-                // Remove this grant via the admin UI to restrict network access.
-                wafer_run::ResourceGrant::read("*", "*")
-                    .typed(wafer_run::ResourceType::Network),
-                // Default: allow all blocks to perform any crypto operation
-                // (hash/compare_hash/sign/verify/random_bytes). The runtime
-                // already isolates JWT signing keys per caller via HKDF
-                // (SEC-016), so this wildcard does not let a block forge
-                // another block's tokens. Tighten via the admin UI (e.g.
-                // restrict sign/verify to specific blocks) if a deployment
-                // wants per-op control.
-                wafer_run::ResourceGrant::read_write("*", "*")
-                    .typed(wafer_run::ResourceType::Crypto),
-                // Wave 26 (c18) made Storage WRAP namespace-aware: every
-                // block self-admits its own `{org}/{block}/*` namespace
-                // via Rule 3 without any grant. The previous
-                // `read_write("impresspress/files", "*")` grant the admin
-                // block used to declare on behalf of the files block was
-                // removed because the files block now reaches its own
-                // storage namespace under the new self-admit rule.
-                // Cross-block Storage grants are declared by the owning
-                // block, the same way Db grants are.
-            ])
+            .collections(block::collections())
+            .grants(declared_grants())
             .category(wafer_run::BlockCategory::Feature)
             .description("Administration panel for managing users, roles, variables, blocks, and logs. Provides SSR dashboard with stats, user management with role assignment, IAM (roles and API keys), environment variables editor, block management with feature toggles, and system/audit log viewer.")
             .endpoints(endpoint_match::declare(ROUTES))
@@ -898,25 +777,90 @@ crate::impresspress_feature_block! {
         }
     },
     lifecycle: |_this, ctx, event| {
-        // Migration 010 seeds the two system roles once per database, so
-        // Init reads nothing from the roles table.
-        let outcome = crate::migration_helper::lifecycle_init(
-            ctx,
-            &event,
-            &migrations::MIGRATIONS)
-        .await?;
-        // Seed the shared variables after the schema is in place, on a
-        // provisioning build or when admin's own migrations ran now — never
-        // on every Cloudflare cold isolate. A failed seed fails Init, so the
-        // funnel's policy decides: a Cloudflare deploy fails before
-        // promotion, a native server refuses to start, a browser logs.
-        if let Some(outcome) = outcome {
-            if crate::migration_helper::provisions(ctx, outcome) {
-                settings::seed_defaults(ctx).await?;
-            }
-        }
-        Ok(())
+        block::start(ctx, &event).await
     },
+}
+
+/// The grants to every block ([`block::grants_for_every_block`]) and, among
+/// them, the ones to the blocks named here: accounts, the router, the portal,
+/// the shop and the legal pages. The permissions pages list them in this
+/// order.
+fn declared_grants() -> Vec<ResourceGrant> {
+    let mut grants = vec![
+        // Read and append, for both auth blocks, and nothing else.
+        //
+        // Read: they read an account's role grants (`require_role`, a
+        // token mint). auth-ui's signup/login/refresh/OAuth-callback
+        // handlers call the shared `TokenGrant::resolve` helper
+        // directly (not via the framework `wafer-run/auth` service),
+        // so WRAP authorizes on their own node_id
+        // ("impresspress/auth-ui"); without the read every sign-in in
+        // the native server hits PermissionDenied on user_roles
+        // (surfaced as a real error by SB-3).
+        //
+        // Append: an account is created holding its first grant, in
+        // the account's own batch (`repo::users::insert_with_ops`) —
+        // `user` at signup (auth-ui, password and OAuth), `admin` for
+        // a bootstrapped admin (auth's `Init`, auth-ui's token
+        // redemption). An append-only insert cannot pick the row's
+        // id or timestamps, and they may not update, delete or
+        // re-point a grant: every change to an existing account's
+        // roles is admin's IAM endpoints', running as this block.
+        ResourceGrant::read(super::auth::AUTH_BLOCK_ID, user_roles::TABLE),
+        ResourceGrant::append(super::auth::AUTH_BLOCK_ID, user_roles::TABLE),
+        ResourceGrant::read(super::auth_ui::AUTH_UI_BLOCK_ID, user_roles::TABLE),
+        ResourceGrant::append(super::auth_ui::AUTH_UI_BLOCK_ID, user_roles::TABLE),
+        // The pipeline router authenticates an API key by reading its
+        // user's roles (`blocks::auth::authenticate_api_key`), in the
+        // router's own context, on every request that carries one.
+        ResourceGrant::read(crate::blocks::router::ROUTER_BLOCK_ID, user_roles::TABLE),
+    ];
+    grants.extend(block::table_grants_for_every_block());
+    grants.extend([
+        // The admin audit trail is one table, so an admin mutation
+        // served by another block writes its row here rather than
+        // into a second log nobody reads. `logs::audit_log` runs
+        // under the CALLING block's WRAP identity, so each such block
+        // is named. The four below reach it through
+        // `ui::settings_form::save_settings`, which audits the
+        // settings page it served; userportal also audits its portal
+        // buttons. Named rather than `"*"`: the two wildcard grants
+        // above are for logs every block writes by construction,
+        // where this list is the set of admin surfaces that happen
+        // not to live in the admin block.
+        //
+        // Append-only: each grantee may insert audit rows and do
+        // nothing else to the table — not read, update, delete,
+        // upsert, reshape it, or pick a row's `id`, `created_at` or
+        // `updated_at` (the database assigns those, so an entry
+        // cannot be forged over another or back-dated). The
+        // database handler classifies every op
+        // (`wafer_block::wrap::DATABASE_OP_ACCESS`) and admits only
+        // `database.create` / `create_many` / a batch of `Create`s
+        // under an append grant. Their only access is
+        // `logs::audit_log` → `db::create`. The grant is still
+        // block-scoped, not route-scoped: it covers every code path
+        // in that block, not just the settings-save and portal-button
+        // handlers that need it.
+        //
+        // `ResourceGrant::append` is typed `Db` by construction — an
+        // append grant of any other type is refused at registration.
+        ResourceGrant::append("impresspress/userportal", AUDIT_LOGS_TABLE),
+        ResourceGrant::append("impresspress/products", AUDIT_LOGS_TABLE),
+        ResourceGrant::append("impresspress/legalpages", AUDIT_LOGS_TABLE),
+        ResourceGrant::append(super::auth_ui::AUTH_UI_BLOCK_ID, AUDIT_LOGS_TABLE),
+    ]);
+    grants.extend(block::service_grants_for_every_block());
+    // Wave 26 (c18) made Storage WRAP namespace-aware: every
+    // block self-admits its own `{org}/{block}/*` namespace
+    // via Rule 3 without any grant. The previous
+    // `read_write("impresspress/files", "*")` grant the admin
+    // block used to declare on behalf of the files block was
+    // removed because the files block now reaches its own
+    // storage namespace under the new self-admit rule.
+    // Cross-block Storage grants are declared by the owning
+    // block, the same way Db grants are.
+    grants
 }
 
 /// `GET /b/admin/api/extensions`: every registered block, as the SDK's
@@ -1620,6 +1564,103 @@ mod grant_tests {
     use wafer_run::{Block, ResourceType};
 
     use super::AdminBlock;
+
+    /// What the block declares about the platform's tables, written out: the
+    /// tables, the blocks it calls, and every grant with its access and type,
+    /// in the order the permissions pages list them.
+    #[test]
+    fn the_admin_block_declares_what_it_declared() {
+        use wafer_block::GrantWrite::{self, Append, Full, None as Read};
+
+        const PREFIX: &str = "impresspress__admin__";
+        let info = AdminBlock::new().info();
+
+        assert_eq!(info.name, "impresspress/admin");
+        assert_eq!(
+            info.requires,
+            ["wafer-run/database", "wafer-run/config", "wafer-run/crypto"]
+        );
+
+        let collections: Vec<&str> = info
+            .collections
+            .iter()
+            .map(|c| c.name.strip_prefix(PREFIX).expect("a table of the block"))
+            .collect();
+        assert_eq!(
+            collections,
+            [
+                "roles",
+                "permissions",
+                "user_roles",
+                "variables",
+                "audit_logs",
+                "request_logs",
+                "storage_access_logs",
+                "block_settings",
+                "applied_migrations",
+                "wrap_grants",
+            ]
+        );
+        assert!(info
+            .collections
+            .iter()
+            .all(|c| c.fields.is_empty() && c.indexes.is_empty()));
+
+        let grants: Vec<(&str, String, GrantWrite, Option<ResourceType>)> = info
+            .grants
+            .iter()
+            .map(|g| {
+                (
+                    g.grantee.as_str(),
+                    g.resource.clone(),
+                    g.write,
+                    g.resource_type.clone(),
+                )
+            })
+            .collect();
+        let table = |name: &str| format!("{PREFIX}{name}");
+        let db = Some(ResourceType::Db);
+        assert_eq!(
+            grants,
+            [
+                ("wafer-run/auth", table("user_roles"), Read, None),
+                ("wafer-run/auth", table("user_roles"), Append, db.clone()),
+                ("impresspress/auth-ui", table("user_roles"), Read, None),
+                (
+                    "impresspress/auth-ui",
+                    table("user_roles"),
+                    Append,
+                    db.clone()
+                ),
+                ("impresspress/router", table("user_roles"), Read, None),
+                ("*", table("block_settings"), Full, None),
+                ("*", table("applied_migrations"), Read, None),
+                ("*", table("storage_access_logs"), Full, None),
+                ("*", table("request_logs"), Full, None),
+                (
+                    "impresspress/userportal",
+                    table("audit_logs"),
+                    Append,
+                    db.clone()
+                ),
+                (
+                    "impresspress/products",
+                    table("audit_logs"),
+                    Append,
+                    db.clone()
+                ),
+                (
+                    "impresspress/legalpages",
+                    table("audit_logs"),
+                    Append,
+                    db.clone()
+                ),
+                ("impresspress/auth-ui", table("audit_logs"), Append, db),
+                ("*", "*".to_string(), Read, Some(ResourceType::Network)),
+                ("*", "*".to_string(), Full, Some(ResourceType::Crypto)),
+            ]
+        );
+    }
 
     #[test]
     fn admin_block_no_longer_declares_storage_grant_for_files() {
@@ -2379,6 +2420,7 @@ pub(crate) mod page_link_tests {
             auth_ui::AuthUiBlock,
         },
         endpoint_match::endpoint_auth,
+        platform_state::{request_logs, variables},
         test_support::{
             anon_msg,
             htmx::{self, crawl, Fixture},
