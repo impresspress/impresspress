@@ -1082,6 +1082,11 @@ async fn seed_one_secret(
 /// does — see
 /// `a_boot_with_no_environment_records_no_transition_and_writes_nothing`.
 ///
+/// A start of named blocks takes only their exports and the shared ones. It
+/// could not judge the others, and a gate recorded by it would leave them
+/// unclaimed, so it neither pins nor records: a row the transition would keep
+/// stays as it is, counts, and is named in the log.
+///
 /// None of this is closed by stamping the rows the transition passes over. A row
 /// that AGREES with its export is most rows on most deployments, and pinning
 /// those re-breaks the headline bug for every key an operator has been waiting
@@ -1206,10 +1211,12 @@ pub async fn seed_and_load(
 ) -> Result<HashMap<String, String>, String> {
     // 0. Does the one-time upgrade transition run on this boot? Only with an
     //    environment to compare the rows with, only once, and only over rows
-    //    that may be from before edit tracking.
-    let transition = !env_vars.is_empty()
+    //    that may be from before edit tracking. A start of named blocks does
+    //    not see every export, so it leaves the transition to one that does.
+    let undecided = !env_vars.is_empty()
         && !transition_has_run(db).await
         && may_hold_rows_from_before_edit_tracking(db).await?;
+    let transition = undecided && settings.has_accounts();
 
     // 1. Apply env-provided values to keys nothing has pinned (see above).
     //
@@ -1328,8 +1335,10 @@ pub async fn seed_and_load(
             // reads as unpinned but is not unclaimed, and must not be re-pinned
             // here: that reset is the operator saying the environment owns the
             // key.
-            if transition && is_unclaimed(row) && row.value != *value {
-                if pin_at_upgrade(db, row).await {
+            if undecided && is_unclaimed(row) && row.value != *value {
+                if !transition {
+                    warn_export_waits_for_the_transition(key);
+                } else if pin_at_upgrade(db, row).await {
                     inert_exports += 1;
                     upgrade_pins += 1;
                 }
@@ -2375,6 +2384,18 @@ fn warn_export_is_inert(key: &str, pin: Pin) {
         key = %key,
         "this environment variable is set but has NO EFFECT — {reason}; the stored value \
          is what boots{}.",
+        secrecy_note(key),
+    );
+}
+
+/// The WARN for an export that differs from a row the upgrade transition has
+/// not judged, on a start that does not run it (a start of named blocks).
+fn warn_export_waits_for_the_transition(key: &str) {
+    tracing::warn!(
+        key = %key,
+        "this environment variable is not in effect: the stored value differs from it and \
+         may be an admin's edit from before edits were marked. The first start with every \
+         block decides about it; until then the stored value counts{}.",
         secrecy_note(key),
     );
 }

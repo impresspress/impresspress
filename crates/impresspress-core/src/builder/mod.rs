@@ -205,15 +205,19 @@ impl ImpresspressBuilder {
     /// [`Self::extra_block`]; `build()` refuses a name nothing has, and an
     /// added block that is not named. The platform's tables keep an owner
     /// ([`PlatformTables`](crate::platform_state::block::PlatformTables)).
-    /// Blocks and flows in the working directory are not looked for. A program
-    /// that wants `/health` names `impresspress/system`, whose route it is.
+    /// A `wafer.lock`, and blocks and flows in the working directory, are not
+    /// looked for. `/health` and the styles and scripts of every page belong to
+    /// `impresspress/system`: a block of this build with public pages requires
+    /// it, and `seal` says so when it is not named.
     ///
     /// Nobody can sign in: no token, cookie or API key is read, and the only
     /// addresses are the public ones of the named blocks and
     /// [`Self::own_answers`]. So a token secret is refused, as is a route that
-    /// is not public, and no crypto service is asked for: a named block that
-    /// needs one requires it, and `seal` says so. A named block runs even if a
-    /// stored setting switched it off.
+    /// is not public or goes to a block that is not named. A block registered
+    /// on the built runtime can be called by other blocks, but no route can
+    /// lead to it. No crypto service is asked for: a named block that needs one
+    /// requires it, and `seal` says so. A named block runs even if a stored
+    /// setting switched it off.
     pub fn only_blocks(mut self, names: &'static [&'static str]) -> Self {
         self.only_blocks = Some(names);
         self

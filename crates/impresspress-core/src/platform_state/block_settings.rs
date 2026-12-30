@@ -127,11 +127,26 @@ impl BlockSettingsPatch {
         data
     }
 
-    /// The row to create when `block_name` has none yet: `enabled` defaults
-    /// to `true` (the fallback every reader applies to an absent row), the
-    /// hashes to empty, with a synthesised `bs_<uuid>` id and both timestamps
-    /// set to now.
-    fn into_row(self, block_name: &str) -> BlockSettingsRow {
+    /// The row to create when `block_name` has none yet, with a synthesised
+    /// `bs_<uuid>` id and both timestamps set to now.
+    ///
+    /// A patch that says nothing about `enabled` (the migration runner's, which
+    /// may be the first to store a row) creates the row [`load_and_seed`]
+    /// would: at the default the block declares, marked with it. Unmarked, the
+    /// row would read as somebody's choice and keep its value for good. A block
+    /// that has no switch gets `true`, the fallback every reader applies to an
+    /// absent row, and no mark.
+    fn into_row(mut self, block_name: &str) -> BlockSettingsRow {
+        if self.enabled.is_none() {
+            let default = crate::blocks::block_enabled_defaults()
+                .into_iter()
+                .find_map(|(name, default)| (name == block_name).then_some(default));
+            if let Some(default) = default {
+                self.enabled = Some(default);
+                self.seed_defaults_hash
+                    .get_or_insert_with(|| crate::features::seed_hash_for(default));
+            }
+        }
         let now = crate::util::now_rfc3339();
         BlockSettingsRow {
             id: format!("bs_{}", uuid::Uuid::new_v4()),

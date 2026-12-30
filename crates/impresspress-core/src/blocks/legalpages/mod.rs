@@ -748,7 +748,12 @@ crate::impresspress_feature_block! {
             // `SiteConfig::load` reads the shared site keys; without the
             // entry the runtime refuses every one of those calls and the
             // public page answers the refusal.
-            .requires(vec!["wafer-run/database".into(), "wafer-run/config".into()])
+            .requires(vec![
+                "wafer-run/database".into(),
+                "wafer-run/config".into(),
+                // The styles and scripts of its public pages.
+                "impresspress/system".into(),
+            ])
             .category(wafer_run::BlockCategory::Feature)
             .description("Legal document management with versioning and publishing. Create and manage terms of service, privacy policies, and other legal documents. Supports draft/published workflow with version tracking.")
             .endpoints(endpoint_match::declare(ROUTES))

@@ -494,7 +494,7 @@ impl Block for Probe {
 }
 
 #[tokio::test]
-async fn a_route_that_is_not_public_stops_the_build() {
+async fn a_route_that_nobody_can_open_stops_the_build() {
     const WITH_PROBE: &[&str] = &["test/probe"];
     for access in [RouteAccess::Authenticated, RouteAccess::Admin] {
         let refused = refusal(
@@ -505,6 +505,15 @@ async fn a_route_that_is_not_public_stops_the_build() {
         );
         assert!(refused.contains("/b/probe"), "{refused}");
     }
+
+    // Nor does one to a block that is not named: it would never answer.
+    let to_another = named(WITH_PROBE)
+        .await
+        .extra_block("test/probe", Arc::new(Probe))
+        .add_route("/b/write-to-us", CONTACT, RouteAccess::Public);
+    let refused = refusal(to_another);
+    assert!(refused.contains("/b/write-to-us"), "{refused}");
+    assert!(refused.contains(CONTACT), "{refused}");
 
     // A public one answers, `/` too: no other page of the runtime claims it.
     let dir = tempfile::tempdir().expect("a folder");
@@ -583,6 +592,88 @@ async fn a_block_that_needs_crypto_is_named_at_the_start() {
     let error = error.to_string();
     assert!(error.contains("test/signs"), "{error}");
     assert!(error.contains("wafer-run/crypto"), "{error}");
+}
+
+/// Every page of the shared layout links its styles and scripts below
+/// `/b/static/`, which `impresspress/system` answers. A block with a public
+/// page like that requires it, so a runtime that names one without the other
+/// is told before it starts.
+#[tokio::test]
+async fn a_block_with_public_pages_needs_their_styles() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let mut wafer = platform(&dir.path().join("contact.sqlite3"), Arc::default())
+        .await
+        .only_blocks(&[CONTACT])
+        .build()
+        .expect("the runtime builds");
+    let error = wafer.seal().await.expect_err("the styles are missing");
+    assert!(matches!(error, RuntimeError::BlocksNotFound(_)), "{error}");
+    let error = error.to_string();
+    assert!(error.contains(CONTACT), "{error}");
+    assert!(error.contains(SYSTEM), "{error}");
+
+    // Every block of the build that can be named, and what its pages link to.
+    let accounts = ["impresspress/admin", "impresspress/auth-ui"];
+    let mut blocks = all_block_infos();
+    blocks.retain(|block| !accounts.contains(&block.name.as_str()));
+    let names: Vec<&'static str> = blocks
+        .iter()
+        .map(|block| &*block.name.clone().leak())
+        .collect();
+    let crypto = wafer_block_crypto::service::Argon2JwtCryptoService::new(SECRET.to_string());
+    let builder = platform(&dir.path().join("all.sqlite3"), Arc::default())
+        .await
+        .crypto(Arc::new(crypto.expect("a crypto service")))
+        .only_blocks(names.leak());
+    let site = Site::boot(builder).await;
+    let parameter = regex::Regex::new(r"\{[^}]*\}").expect("a pattern");
+    let mut with_pages = BTreeSet::new();
+    for block in &blocks {
+        for endpoint in &block.endpoints {
+            if endpoint.auth != AuthLevel::Public || endpoint.method.to_string() != "GET" {
+                continue;
+            }
+            let address = parameter.replace_all(&endpoint.path, "x");
+            let page = site.get(&address, &[("accept", BROWSER)]).await;
+            if page.body.contains("/b/static/") {
+                with_pages.insert(block.name.as_str());
+            }
+        }
+    }
+    let requires_them = |block: &&BlockInfo| block.requires.iter().any(|name| name == SYSTEM);
+    let requiring = blocks.iter().filter(requires_them);
+    let requiring: BTreeSet<&str> = requiring.map(|block| block.name.as_str()).collect();
+    assert_eq!(requiring, with_pages);
+    assert!(with_pages.contains(CONTACT), "{with_pages:?}");
+}
+
+/// The account page's public settings say what the runtime has.
+#[cfg(feature = "block-userportal")]
+#[tokio::test]
+async fn the_portal_settings_offer_only_what_is_there() {
+    const PORTAL: &str = "impresspress/userportal";
+    let dir = tempfile::tempdir().expect("a folder");
+    let path = dir.path().join("site.sqlite3");
+    let settings_of = async |builder| {
+        let site = Site::boot(builder).await;
+        site.get("/b/userportal/config", &[]).await.json()
+    };
+    let every_block = settings_of(with_accounts(platform(&path, Arc::default()).await)).await;
+    assert_eq!(every_block["allow_signup"], json!("true"));
+    assert_eq!(every_block["features"]["files"], json!(true));
+
+    let builder = platform(&path, Arc::default()).await;
+    let named = settings_of(builder.only_blocks(&[SYSTEM, PORTAL])).await;
+    assert_eq!(named["allow_signup"], json!("false"), "{named}");
+    assert_eq!(named["enable_oauth"], json!("false"), "{named}");
+    for (feature, there) in [
+        ("files", false),
+        ("products", false),
+        ("legal_pages", false),
+        ("userportal", true),
+    ] {
+        assert_eq!(named["features"][feature], json!(there), "{feature}");
+    }
 }
 
 /// `METHOD /path` of every operation an OpenAPI document describes.

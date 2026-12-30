@@ -514,7 +514,14 @@ crate::impresspress_feature_block! {
             // `capability::mint`. Without the entry,
             // `POST /b/cloudstorage/shares` is refused at the `call_block`
             // boundary — above every grant check — and sharing is dead.
-            .requires(vec!["wafer-run/database".into(), "wafer-run/storage".into(), "wafer-run/config".into(), "wafer-run/crypto".into()])
+            .requires(vec![
+                "wafer-run/database".into(),
+                "wafer-run/storage".into(),
+                "wafer-run/config".into(),
+                "wafer-run/crypto".into(),
+                // The styles and scripts of its public pages.
+                "impresspress/system".into(),
+            ])
             // No explicit Storage grant needed. Wave 26 (c18) made WRAP
             // namespace-aware for Storage; this block self-admits its
             // own `impresspress/files/*` namespace via Rule 3.

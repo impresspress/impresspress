@@ -19,6 +19,12 @@ pub const BLOCK_SETTINGS_CONFIG_KEY: &str = "__IMPRESSPRESS_BLOCK_SETTINGS_JSON_
 pub trait FeatureConfig: wafer_run::MaybeSend + wafer_run::MaybeSync {
     /// Check if a block is enabled by its full name (e.g., "impresspress/products").
     fn is_block_enabled(&self, full_name: &str) -> bool;
+
+    /// Whether the runtime was told to have this block at all. Only one of
+    /// named blocks ([`NamedBlocks`](crate::routing::NamedBlocks)) says no.
+    fn has_block(&self, _full_name: &str) -> bool {
+        true
+    }
 }
 
 /// THE enablement rule: whether the block the router gates as `gate_name`
@@ -355,8 +361,7 @@ pub fn plan_seed_decisions(
     out
 }
 
-/// Every block enabled, whatever a stored row says: a runtime of named blocks,
-/// where nobody could switch one on again, and tests.
+/// All features enabled (for testing).
 pub struct AllEnabled;
 
 impl FeatureConfig for AllEnabled {

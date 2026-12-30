@@ -37,7 +37,7 @@ use super::boot::register_vector_block;
 use super::ImpresspressBuilder;
 use crate::{
     blocks::router::{Callers, ImpresspressRouterBlock},
-    features::{AllEnabled, FeatureConfig},
+    features::FeatureConfig,
     routing::{ExtraRoute, NamedBlocks, RouteAccess, OWN_ANSWERS},
 };
 
@@ -217,8 +217,12 @@ impl ImpresspressBuilder {
             .unwrap_or_else(|| Arc::new(wafer_run::StaticConfigSource::default()));
         let mut wafer = Wafer::builder()
             .config_source(config_source)
-            .init_wait(self.init_wait)
-            .build()?;
+            .init_wait(self.init_wait);
+        // Nobody named what a `wafer.lock` lists.
+        if named.is_some() {
+            wafer = wafer.disable_lockfile();
+        }
+        let mut wafer = wafer.build()?;
         wafer.set_admin_block(crate::blocks::admin::ADMIN_BLOCK_ID);
 
         // 4. Register service blocks
@@ -444,7 +448,7 @@ impl ImpresspressBuilder {
         // again, so a stored switch does not count there.
         let feature_config: Arc<dyn FeatureConfig> = match &named {
             None => self.block_settings.clone(),
-            Some(_) => Arc::new(AllEnabled),
+            Some(named) => Arc::new(*named),
         };
         // The registration-time declarations, as the runtime lends them: one
         // list of `Arc`s, shared by the router and the body-limit block below
@@ -664,7 +668,8 @@ fn named_blocks(
 
 /// Refuse a runtime of `named` blocks that would run anything else, or leave
 /// one of them out: every name is a `registered` block of the build or an
-/// `added` one, every added one is named, and every route is public.
+/// `added` one, every added one is named, and every route is a public one to a
+/// named block.
 fn check_named_blocks(
     named: &NamedBlocks,
     registered: &[&str],
@@ -690,6 +695,15 @@ fn check_named_blocks(
     {
         return refuse(format!(
             "nobody can sign in, so the route {} to {} cannot ask for more than public",
+            route.prefix, route.block_name
+        ));
+    }
+    if let Some(route) = extra_routes
+        .iter()
+        .find(|route| !named.names(&route.block_name))
+    {
+        return refuse(format!(
+            "the route {} is to {}, which is not named, so it would never answer",
             route.prefix, route.block_name
         ));
     }

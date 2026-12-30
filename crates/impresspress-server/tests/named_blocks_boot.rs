@@ -22,7 +22,7 @@ use impresspress_core::{
         user_roles, variables, wrap_grants,
     },
     routing::RouteAccess,
-    test_support::CapturedEvents,
+    test_support::{migration_history::build_admin_before_edit_tracking, CapturedEvents},
 };
 use impresspress_native::{InfraConfig, ListenerEnv};
 use impresspress_server::{start_native, AppHooks};
@@ -48,9 +48,15 @@ fn infra(folder: &Path) -> InfraConfig {
     }
 }
 
-async fn database(folder: &Path) -> Arc<dyn DatabaseService> {
-    let infra = infra(folder);
-    impresspress_native::make_database_service(infra.db_type, &infra.db_path, None)
+/// The folder of a site that never started, which goes with the first value.
+fn empty_site() -> (tempfile::TempDir, InfraConfig) {
+    let folder = tempfile::tempdir().expect("a folder");
+    let site = infra(folder.path());
+    (folder, site)
+}
+
+async fn database(site: &InfraConfig) -> Arc<dyn DatabaseService> {
+    impresspress_native::make_database_service(site.db_type, &site.db_path, site.db_url.as_deref())
         .await
         .expect("open the database")
 }
@@ -83,7 +89,7 @@ struct Server {
 
 impl Server {
     async fn start(
-        folder: &Path,
+        site: &InfraConfig,
         env: &[(&str, &str)],
         only_blocks: Option<&'static [&'static str]>,
     ) -> Self {
@@ -91,18 +97,18 @@ impl Server {
             only_blocks,
             ..AppHooks::none()
         };
-        Self::start_with(folder, env, hooks).await
+        Self::start_with(site, env, hooks).await
     }
 
-    async fn start_with(folder: &Path, env: &[(&str, &str)], hooks: AppHooks) -> Self {
+    async fn start_with(site: &InfraConfig, env: &[(&str, &str)], hooks: AppHooks) -> Self {
         let log = CapturedEvents::install();
         let env: HashMap<String, String> = env
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect();
         let wafer = start_native(
-            &infra(folder),
-            database(folder).await,
+            site,
+            database(site).await,
             &env,
             Default::default(),
             "site-main",
@@ -152,8 +158,8 @@ impl Server {
 }
 
 /// Every row of `table`, in the order of its key.
-async fn rows(folder: &Path, table: &str) -> Vec<String> {
-    let listed = database(folder)
+async fn rows(site: &InfraConfig, table: &str) -> Vec<String> {
+    let listed = database(site)
         .await
         .list(table, &ListOptions::default())
         .await
@@ -170,8 +176,29 @@ async fn rows(folder: &Path, table: &str) -> Vec<String> {
     rows
 }
 
-async fn stored(folder: &Path, key: &str) -> Option<String> {
-    variables::find_by_key(&database(folder).await, key)
+/// A fresh PostgreSQL database named `name` on the server
+/// `IMPRESSPRESS_TEST_POSTGRES_URL` names, for the site in `folder`.
+async fn on_postgres(folder: &Path, name: &str) -> InfraConfig {
+    let url = std::env::var("IMPRESSPRESS_TEST_POSTGRES_URL")
+        .expect("IMPRESSPRESS_TEST_POSTGRES_URL must name a PostgreSQL database");
+    let mut site = infra(folder);
+    site.db_type = wafer_sql_utils::Backend::Postgres;
+    site.db_url = Some(url.clone());
+    let server = database(&site).await;
+    // Test-fixture setup: a database of its own, created fresh.
+    for statement in ["DROP DATABASE IF EXISTS", "CREATE DATABASE"] {
+        server
+            .exec_raw(&format!("{statement} {name}"), &[])
+            .await
+            .expect("make the test's database");
+    }
+    let (base, _) = url.rsplit_once('/').expect("a database URL");
+    site.db_url = Some(format!("{base}/{name}"));
+    site
+}
+
+async fn stored(site: &InfraConfig, key: &str) -> Option<String> {
+    variables::find_by_key(&database(site).await, key)
         .await
         .expect("read the variables")
         .map(|row| row.value)
@@ -179,8 +206,8 @@ async fn stored(folder: &Path, key: &str) -> Option<String> {
 
 #[tokio::test]
 async fn it_starts_in_an_empty_folder_without_a_setting() {
-    let folder = tempfile::tempdir().expect("a folder");
-    let server = Server::start(folder.path(), &[], Some(NAMED)).await;
+    let (_folder, site) = empty_site();
+    let server = Server::start(&site, &[], Some(NAMED)).await;
     assert_eq!(server.status("/b/contact/form").await, 200);
     assert_eq!(server.status("/health").await, 200);
     for address in ["/b/auth/login", "/b/admin", "/b/inspector", "/"] {
@@ -192,25 +219,25 @@ async fn it_starts_in_an_empty_folder_without_a_setting() {
         assert!(lines.is_empty(), "the log speaks of {word}: {lines:#?}");
     }
     server.stop().await;
-    assert_eq!(stored(folder.path(), JWT_SECRET_KEY).await, None);
+    assert_eq!(stored(&site, JWT_SECRET_KEY).await, None);
 
     // One with every block makes its secret, and says that nobody can sign in.
-    let folder = tempfile::tempdir().expect("a folder");
-    let server = Server::start(folder.path(), &[], None).await;
+    let (_folder, site) = empty_site();
+    let server = Server::start(&site, &[], None).await;
     assert!(server.logged().contains("administrator"));
     server.stop().await;
-    assert!(stored(folder.path(), JWT_SECRET_KEY).await.is_some());
+    assert!(stored(&site, JWT_SECRET_KEY).await.is_some());
 }
 
 #[tokio::test]
 async fn accounts_left_from_before_stay_as_they_were() {
-    let folder = tempfile::tempdir().expect("a folder");
+    let (_folder, site) = empty_site();
     let env = [
         (BOOTSTRAP_ADMIN_EMAIL_KEY, "admin@example.com"),
         (BOOTSTRAP_ADMIN_PASSWORD_KEY, "correct-horse-battery-staple"),
         (APP_NAME_KEY, "The Bakery"),
     ];
-    Server::start(folder.path(), &env, None).await.stop().await;
+    Server::start(&site, &env, None).await.stop().await;
 
     let of_accounts = [
         repo::users::TABLE,
@@ -223,11 +250,11 @@ async fn accounts_left_from_before_stay_as_they_were() {
     ];
     let mut before = Vec::new();
     for table in of_accounts {
-        before.push(rows(folder.path(), table).await);
+        before.push(rows(&site, table).await);
     }
     assert_eq!(before[0].len(), 1, "there is an administrator");
 
-    let server = Server::start(folder.path(), &[], Some(NAMED)).await;
+    let server = Server::start(&site, &[], Some(NAMED)).await;
     assert_eq!(server.status("/b/auth/login").await, 404);
     let form = reqwest::get(format!("http://{}/b/contact/form", server.address)).await;
     let form = form.expect("an answer").text().await.expect("a page");
@@ -235,27 +262,27 @@ async fn accounts_left_from_before_stay_as_they_were() {
     server.stop().await;
 
     for (table, before) in of_accounts.into_iter().zip(before) {
-        assert_eq!(rows(folder.path(), table).await, before, "{table}");
+        assert_eq!(rows(&site, table).await, before, "{table}");
     }
 }
 
 #[tokio::test]
 async fn a_named_block_that_was_once_switched_off_runs() {
-    let folder = tempfile::tempdir().expect("a folder");
-    let server = Server::start(folder.path(), &[], None).await;
+    let (_folder, site) = empty_site();
+    let server = Server::start(&site, &[], None).await;
     server.stop().await;
     let off = BlockSettingsPatch {
         enabled: Some(false),
         ..Default::default()
     };
-    block_settings::upsert_fields_via_service(&database(folder.path()).await, CONTACT, off)
+    block_settings::upsert_fields_via_service(&database(&site).await, CONTACT, off)
         .await
         .expect("switch the form off");
-    let server = Server::start(folder.path(), &[], None).await;
+    let server = Server::start(&site, &[], None).await;
     assert_eq!(server.status("/b/contact/form").await, 404, "it is off");
     server.stop().await;
 
-    let server = Server::start(folder.path(), &[], Some(NAMED)).await;
+    let server = Server::start(&site, &[], Some(NAMED)).await;
     assert_eq!(server.status("/b/contact/form").await, 200);
     server.stop().await;
 }
@@ -263,28 +290,25 @@ async fn a_named_block_that_was_once_switched_off_runs() {
 #[tokio::test]
 async fn a_setting_of_a_block_that_is_not_there_is_not_taken() {
     const OF_ANOTHER_BLOCK: &str = "IMPRESSPRESS__TICKETS__SUPPORT_EMAIL";
-    let folder = tempfile::tempdir().expect("a folder");
+    let (_folder, site) = empty_site();
     let env = [
         (OF_ANOTHER_BLOCK, "help@example.com"),
         (BOOTSTRAP_ADMIN_EMAIL_KEY, "admin@example.com"),
         (APP_NAME_KEY, "The Bakery"),
     ];
-    Server::start(folder.path(), &env, Some(NAMED))
-        .await
-        .stop()
-        .await;
-    assert_eq!(stored(folder.path(), OF_ANOTHER_BLOCK).await, None);
-    let email = stored(folder.path(), BOOTSTRAP_ADMIN_EMAIL_KEY).await;
+    Server::start(&site, &env, Some(NAMED)).await.stop().await;
+    assert_eq!(stored(&site, OF_ANOTHER_BLOCK).await, None);
+    let email = stored(&site, BOOTSTRAP_ADMIN_EMAIL_KEY).await;
     assert_ne!(email.as_deref(), Some("admin@example.com"));
     assert_eq!(
-        stored(folder.path(), APP_NAME_KEY).await.as_deref(),
+        stored(&site, APP_NAME_KEY).await.as_deref(),
         Some("The Bakery")
     );
 
-    let folder = tempfile::tempdir().expect("a folder");
-    Server::start(folder.path(), &env, None).await.stop().await;
+    let (_folder, site) = empty_site();
+    Server::start(&site, &env, None).await.stop().await;
     assert_eq!(
-        stored(folder.path(), OF_ANOTHER_BLOCK).await.as_deref(),
+        stored(&site, OF_ANOTHER_BLOCK).await.as_deref(),
         Some("help@example.com")
     );
 }
@@ -294,7 +318,7 @@ async fn a_setting_of_a_block_that_is_not_there_is_not_taken() {
 #[tokio::test]
 async fn a_stored_grant_opens_nothing() {
     const WITH_READER: &[&str] = &["impresspress/system", CONTACT, READER];
-    let folder = tempfile::tempdir().expect("a folder");
+    let (_folder, site) = empty_site();
     let answer = async |only_blocks| {
         let hooks = AppHooks {
             register_blocks: Box::new(|builder| {
@@ -307,7 +331,7 @@ async fn a_stored_grant_opens_nothing() {
             only_blocks,
             ..AppHooks::none()
         };
-        let server = Server::start_with(folder.path(), &[], hooks).await;
+        let server = Server::start_with(&site, &[], hooks).await;
         let answer = reqwest::get(format!("http://{}/b/reader", server.address)).await;
         let answer = answer.expect("the server answers").text().await;
         server.stop().await;
@@ -326,21 +350,21 @@ async fn a_stored_grant_opens_nothing() {
         resource_type: "db".to_string(),
         description: String::new(),
     };
-    database(folder.path())
+    database(&site)
         .await
         .create(wrap_grants::TABLE, grant.into_row().to_data())
         .await
         .expect("store the grant");
-    let stored = rows(folder.path(), wrap_grants::TABLE).await;
+    let stored = rows(&site, wrap_grants::TABLE).await;
     assert_eq!(answer(None).await, "read");
     assert_eq!(answer(Some(WITH_READER)).await, "PermissionDenied");
-    assert_eq!(rows(folder.path(), wrap_grants::TABLE).await, stored);
+    assert_eq!(rows(&site, wrap_grants::TABLE).await, stored);
 }
 
 #[tokio::test]
 async fn the_form_still_counts() {
-    let folder = tempfile::tempdir().expect("a folder");
-    let server = Server::start(folder.path(), &[], Some(NAMED)).await;
+    let (_folder, site) = empty_site();
+    let server = Server::start(&site, &[], Some(NAMED)).await;
     for message in ["One", "Two", "Three"] {
         assert_eq!(server.send_message(message).await, 201, "{message}");
     }
@@ -350,4 +374,123 @@ async fn the_form_still_counts() {
         "the fourth of an hour"
     );
     server.stop().await;
+}
+
+const TICKETS: &str = "impresspress/tickets";
+const TICKETS_PAGE: &str = "/b/tickets/submit";
+
+/// The switch of the tickets block, as `site` stores it, and what its default
+/// was when it was stored.
+async fn tickets_switch(site: &InfraConfig) -> (bool, String) {
+    let settings = block_settings::load(&database(site).await)
+        .await
+        .expect("read the switches");
+    let state = settings.state(TICKETS);
+    (state.enabled, state.seed_defaults_hash)
+}
+
+/// A block that is off until somebody switches it on stays off for a site
+/// that first ran it by name and has every block later.
+async fn a_block_run_by_name_is_not_switched_on(site: &InfraConfig, always_full: &InfraConfig) {
+    const WITH_TICKETS: &[&str] = &["impresspress/system", TICKETS];
+    let server = Server::start(site, &[], Some(WITH_TICKETS)).await;
+    assert_eq!(server.status(TICKETS_PAGE).await, 200, "it is named");
+    server.stop().await;
+
+    for site in [site, always_full] {
+        let server = Server::start(site, &[], None).await;
+        assert_eq!(server.status(TICKETS_PAGE).await, 404, "nobody chose it");
+        server.stop().await;
+    }
+    assert_eq!(
+        tickets_switch(site).await,
+        tickets_switch(always_full).await
+    );
+}
+
+#[tokio::test]
+async fn a_block_run_by_name_is_not_switched_on_for_later() {
+    let ((_named, site), (_full, always_full)) = (empty_site(), empty_site());
+    a_block_run_by_name_is_not_switched_on(&site, &always_full).await;
+}
+
+/// A site from before edits were marked does not say who chose a stored value.
+/// A start of named blocks decides that for none of them: not for a setting it
+/// has, whose stored value counts, and not for one it does not have. The first
+/// start with every block still keeps them all.
+async fn an_unmarked_edit_waits_for_every_block(site: &InfraConfig) {
+    const OF_ANOTHER_BLOCK: &str = "IMPRESSPRESS__TICKETS__SUPPORT_EMAIL";
+    const EDITS: [(&str, &str); 2] = [
+        (OF_ANOTHER_BLOCK, "edited@example.com"),
+        (APP_NAME_KEY, "The Edited Bakery"),
+    ];
+    let env = [
+        (OF_ANOTHER_BLOCK, "exported@example.com"),
+        (APP_NAME_KEY, "The Exported Bakery"),
+    ];
+    let db = database(site).await;
+    build_admin_before_edit_tracking(&db, site.db_type)
+        .await
+        .expect("build the older database");
+    for (key, value) in EDITS {
+        variables::set(&db, key, value, "", "", None)
+            .await
+            .expect("store the edit");
+    }
+    drop(db);
+    let mark = async |key| {
+        let row = variables::find_by_key(&database(site).await, key).await;
+        row.expect("read the variables").expect("a row").updated_by
+    };
+
+    for _ in 0..2 {
+        let server = Server::start(site, &env, Some(NAMED)).await;
+        let log = server.logged();
+        assert!(
+            log.contains(&APP_NAME_KEY.to_lowercase()) && log.contains("not in effect"),
+            "an export that does not count is named: {log}"
+        );
+        server.stop().await;
+        for (key, value) in EDITS {
+            assert_eq!(stored(site, key).await.as_deref(), Some(value), "{key}");
+            assert_eq!(mark(key).await, "", "{key}: nothing is decided");
+        }
+        let decided = stored(site, variables::ENV_PRECEDENCE_TRANSITION_KEY).await;
+        assert_eq!(decided, None);
+    }
+
+    Server::start(site, &env, None).await.stop().await;
+    for (key, value) in EDITS {
+        assert_eq!(stored(site, key).await.as_deref(), Some(value), "{key}");
+        assert_ne!(mark(key).await, "", "{key}: kept for good");
+    }
+    let decided = stored(site, variables::ENV_PRECEDENCE_TRANSITION_KEY).await;
+    assert!(decided.is_some());
+}
+
+#[tokio::test]
+async fn an_unmarked_edit_waits_for_a_start_with_every_block() {
+    let (_folder, site) = empty_site();
+    an_unmarked_edit_waits_for_every_block(&site).await;
+}
+
+/// The same two against PostgreSQL, each on databases of its own.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server named by IMPRESSPRESS_TEST_POSTGRES_URL"]
+async fn on_postgres_a_block_run_by_name_is_not_switched_on_for_later() {
+    let folders = [(); 2].map(|()| tempfile::tempdir().expect("a folder"));
+    let [named, full] = &folders;
+    a_block_run_by_name_is_not_switched_on(
+        &on_postgres(named.path(), "impresspress_named_blocks_named").await,
+        &on_postgres(full.path(), "impresspress_named_blocks_full").await,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server named by IMPRESSPRESS_TEST_POSTGRES_URL"]
+async fn on_postgres_an_unmarked_edit_waits_for_a_start_with_every_block() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let site = on_postgres(folder.path(), "impresspress_named_blocks_edited").await;
+    an_unmarked_edit_waits_for_every_block(&site).await;
 }

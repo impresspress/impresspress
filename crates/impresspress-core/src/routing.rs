@@ -399,6 +399,18 @@ impl NamedBlocks {
     }
 }
 
+/// Nobody could switch a block on again, so a stored switch does not count: a
+/// named block is on.
+impl FeatureConfig for NamedBlocks {
+    fn is_block_enabled(&self, _: &str) -> bool {
+        true
+    }
+
+    fn has_block(&self, full_name: &str) -> bool {
+        self.names(full_name)
+    }
+}
+
 /// Which addresses a runtime has. Every answer asks here: a route before it is
 /// dispatched ([`route_to`]), the pipeline's own answers, and what the API
 /// descriptions name (`pipeline::published_access`).
@@ -741,16 +753,23 @@ pub const META_DISABLED_BLOCKS: &str = "routing.disabled_blocks";
 ///
 /// Derived by testing each registered block rather than read off a
 /// `BlockSettings`, because the router holds `Arc<dyn FeatureConfig>` and the
-/// trait's only method is the predicate. That is one in-memory map lookup per
-/// registered block — and on any ordinary deployment the answer is `[]`.
+/// trait has only predicates. That is one in-memory map lookup per
+/// registered block — and on any ordinary deployment the answer is `[]`. A
+/// runtime of named blocks adds those of [`ROUTES`] that it was not told to
+/// have.
 fn disabled_blocks_json<B: std::borrow::Borrow<BlockInfo>>(
     features: &dyn FeatureConfig,
     block_infos: &[B],
 ) -> String {
+    let absent = ROUTES
+        .iter()
+        .map(|route| route.block)
+        .filter(|gate| !features.has_block(gate));
     let disabled: Vec<&str> = wafer_block::declarations(block_infos)
         .into_iter()
         .map(|b| feature_gate_name(&b.name))
         .filter(|gate| !crate::features::is_enabled(features, block_infos, gate))
+        .chain(absent)
         .collect();
     serde_json::to_string(&disabled).unwrap_or_else(|_| "[]".to_string())
 }
@@ -1408,6 +1427,54 @@ mod tests {
             assert_eq!(parts.status, 404, "{body}");
             assert_eq!(body.contains(r#"data-nav="portal""#), in_shell, "{body}");
             assert_eq!(body.contains("Go home"), !in_shell, "{body}");
+        }
+    }
+
+    /// A runtime of named blocks has no route to another one, public or not.
+    /// Its build refuses such a route and registers no such block, so this is
+    /// asked of the router itself.
+    #[cfg(feature = "block-contact")]
+    #[tokio::test]
+    async fn a_public_route_to_a_block_that_is_not_named_does_not_exist() {
+        use wafer_run::Block as _;
+
+        const CONTACT: &str = "impresspress/contact";
+        let contact = crate::blocks::contact::ContactBlock::new();
+        let infos = vec![contact.info()];
+        let mut ctx = crate::test_support::TestContext::with_admin()
+            .await
+            .fixture();
+        ctx.register_block(CONTACT, std::sync::Arc::new(contact));
+        let extra = [ExtraRoute::new(
+            "/write-to-us",
+            CONTACT,
+            RouteAccess::Public,
+        )];
+
+        for (names, status) in [
+            (&[CONTACT] as &'static [&'static str], 200),
+            (&["impresspress/system"], 404),
+        ] {
+            let named = NamedBlocks::new(names, OWN_ANSWERS);
+            for address in ["/b/contact/form.js", "/write-to-us"] {
+                let answer = route_to(
+                    Served::OnlyPublic(&named),
+                    &ctx,
+                    crate::test_support::anon_msg("retrieve", address),
+                    InputStream::empty(),
+                    &AllEnabled,
+                    &infos,
+                    &extra,
+                )
+                .await;
+                let answer = wafer_block::http_codec::collect_http_response(answer).await;
+                let body = String::from_utf8_lossy(&answer.body);
+                let no_page = body.contains("There is no page at this address.");
+                assert_eq!(no_page, status == 404, "{address} of {names:?}: {body}");
+                if address.starts_with("/b/") {
+                    assert_eq!(answer.status, status, "{address} of {names:?}: {body}");
+                }
+            }
         }
     }
 
