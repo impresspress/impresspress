@@ -7,7 +7,7 @@
 
 use std::{fs, path::Path};
 
-use impresspress_core::pages_site;
+use impresspress_core::pages_site::{self, Limits};
 
 fn seed_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/pages-sandbox/seeds/bakery")
@@ -47,13 +47,15 @@ fn pages() -> Vec<(String, String)> {
 #[test]
 fn the_example_is_a_site_of_pages() {
     let site = site();
-    for (path, bytes) in &site {
-        assert_eq!(pages_site::admits(path), Ok(()));
-        assert!(bytes.len() <= pages_site::MAX_FILE_BYTES, "{path}");
-    }
-    assert!(site.len() <= pages_site::MAX_FILES);
+    let files = site.iter().map(|(path, bytes)| {
+        let path = path.strip_prefix("site/").expect("a file of the site");
+        (path, bytes.len() as u64)
+    });
+    assert_eq!(
+        pages_site::refusals(&Limits::STANDARD, files),
+        Vec::<String>::new()
+    );
     let total: usize = site.iter().map(|(_, bytes)| bytes.len()).sum();
-    assert!(total as u64 <= pages_site::MAX_SITE_BYTES);
     // Every new visitor waits for it.
     assert!(total < 100 * 1024, "{total} bytes");
 }
@@ -143,9 +145,9 @@ fn the_guide_names_the_limits() {
     let guide = guide.split_whitespace().collect::<Vec<_>>().join(" ");
     let limits = format!(
         "up to {} files, {} KB each, {} MB in all",
-        pages_site::MAX_FILES,
-        pages_site::MAX_FILE_BYTES / 1024,
-        pages_site::MAX_SITE_BYTES / (1024 * 1024)
+        Limits::STANDARD.max_files,
+        Limits::STANDARD.max_file_bytes / 1024,
+        Limits::STANDARD.max_site_bytes / (1024 * 1024)
     );
     assert!(guide.contains(&limits), "{limits}");
 }

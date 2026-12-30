@@ -184,13 +184,7 @@ fn no_start_page(in_a_frame: bool) -> Vec<u8> {
 /// answers. `/` is one of those places: in a sandbox of pages the site is
 /// always what opens.
 fn routes() -> serde_json::Value {
-    let mut routes = site_main::default_routes();
-    for row in routes.as_array_mut().into_iter().flatten() {
-        if row["path"] == "/" || row["block"] == SITE_BLOCK {
-            row["block"] = BLOCK_NAME.into();
-        }
-    }
-    routes
+    site_main::routes_with_site_at(BLOCK_NAME)
 }
 
 /// Puts the frame around the site of the runtime that `builder` builds.

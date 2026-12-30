@@ -47,12 +47,13 @@ use wafer_core::clients::storage;
 use wafer_run::{context::Context, ErrorCode, WaferError};
 
 use super::{
-    blobs, content,
+    blobs,
     generation::{self, SiteManifest},
     publisher,
     repo::{self, generations},
     workspace,
 };
+use crate::stored_content;
 
 /// The key every stored entry used to carry.
 const KEY: &str = "content_type";
@@ -149,9 +150,9 @@ async fn republish_without_types(
 ) -> Result<(), WaferError> {
     let site = site_without_types(active)?;
     for file in &site.files {
-        if content::unless_lost(blobs::get(ctx, &file.sha256).await)?.is_none() {
+        if stored_content::unless_lost(blobs::get(ctx, &file.sha256).await)?.is_none() {
             let published = publisher::published_copy(ctx, file).await;
-            if let Some(bytes) = content::unless_lost(published)? {
+            if let Some(bytes) = stored_content::unless_lost(published)? {
                 blobs::put_hashed(ctx, &file.sha256, &bytes).await?;
             }
         }

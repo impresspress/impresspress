@@ -1139,6 +1139,16 @@ impl TestContext {
         self.with_dev_added(control).await
     }
 
+    /// Add a real object store behind the production `wafer-run/storage`
+    /// block, for a block that keeps files.
+    #[cfg(feature = "stored-content")]
+    pub fn with_storage_added(mut self) -> Self {
+        let store = Arc::new(InMemoryStorageService::new());
+        self.storage = Some(store.clone());
+        self.register_block("wafer-run/storage", crate::blocks::storage::create(store));
+        self
+    }
+
     /// The one function that wires the `impresspress/dev` block into a
     /// fixture, in the one form this build has: its migrations, the block,
     /// the object store behind `wafer-run/storage`, the extra routes that
@@ -1157,14 +1167,11 @@ impl TestContext {
             .await;
         self.dev_shared = Some(shared);
         self.register_block(dev::BLOCK_NAME, Arc::new(block));
-        // The workspace store (blobs + `workspace.json`) lives in storage,
-        // so the fixture needs a real object store behind the production
-        // `wafer-run/storage` block — its handler is what turns the block's
-        // own `blobs` / `""` folders into `impresspress/dev/…`, and what
-        // refuses a cross-block reach the grants below do not cover.
-        let store = Arc::new(InMemoryStorageService::new());
-        self.storage = Some(store.clone());
-        self.register_block("wafer-run/storage", crate::blocks::storage::create(store));
+        // The workspace store (blobs + `workspace.json`) lives in storage. Its
+        // handler is what turns the block's own `blobs` / `""` folders into
+        // `impresspress/dev/…`, and what refuses a cross-block reach the
+        // grants below do not cover.
+        self = self.with_storage_added();
         for route in routes {
             self.add_extra_route(route);
         }

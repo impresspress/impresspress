@@ -231,7 +231,7 @@ impl Workspace {
     /// Charge the workspace for one blob of `bytes`.
     ///
     /// Once per content, however many paths hold it. A write that found its
-    /// blob stored already ([`super::blobs::Stored::Deduplicated`]) is not
+    /// blob stored already ([`crate::stored_content::Stored::Deduplicated`]) is not
     /// charged for it. A seed import is, for every content its bundle
     /// declares: the workspace it saves replaces the one before, counters
     /// included.
@@ -281,7 +281,7 @@ impl Workspace {
     /// that names a storage type mismatch rather than the two files that
     /// caused it.
     ///
-    /// This is the same reasoning that puts the [`super::paths::META_SUFFIX`]
+    /// This is the same reasoning that puts the [`crate::pages_site::META_SUFFIX`]
     /// rule in `validate_path` rather than in the backend, applied to the one
     /// shape a single path cannot reveal. Refusing it on the way in is what
     /// makes it a 400 naming both paths instead.
@@ -382,7 +382,7 @@ fn block_name_of(path: &str) -> Option<&str> {
 /// workspace: answering "no files" for a workspace that has some would let the
 /// next write save a manifest that had dropped every existing entry. It is
 /// [`ErrorCode::DataLoss`], like other content that was read and is not what
-/// it should be ([`super::content`]); the next start deals with it
+/// it should be ([`crate::stored_content`]); the next start deals with it
 /// (`super::lost_list`).
 pub async fn load(ctx: &dyn Context) -> Result<Workspace, WaferError> {
     let bytes = match storage::get(ctx, FOLDER, KEY).await {

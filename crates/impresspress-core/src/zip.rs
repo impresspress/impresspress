@@ -24,7 +24,7 @@
 //!
 //! No ZIP64 — entries and the archive as a whole are refused once they would
 //! carry the classic format's `u32` offset/size fields past 4 GiB. The
-//! sandbox's own per-file and per-workspace quotas ([`super::paths`]) keep a
+//! limits of a sandbox and of a site of pages ([`crate::pages_site`]) keep a
 //! real export orders of magnitude under that; this is a hard backstop, not a
 //! limit anyone is expected to hit.
 
@@ -81,7 +81,7 @@ const EOCD_LEN: u64 = 22;
 ///
 /// `u64`, and the projected total in [`ZipWriter::add`] is widened to match,
 /// because `usize` is 32 bits on wasm32 — one of the two targets
-/// [`super::export`] serves `/b/dev/api/export` from, the browser sandbox
+/// the sandbox's export serves `/b/dev/api/export` from, the browser sandbox
 /// being the other half of the native dev server. As a `usize` this constant
 /// WAS `usize::MAX` there, so `projected_total > MAX_ARCHIVE_BYTES` could
 /// never be true and the ceiling silently refused nothing on that target. It

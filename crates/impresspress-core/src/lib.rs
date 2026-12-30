@@ -95,9 +95,13 @@ pub mod site_address;
 pub mod sqlite_text_error;
 pub mod sse;
 pub mod ssrf;
+#[cfg(feature = "stored-content")]
+pub mod stored_content;
 pub mod streaming;
 pub mod ui;
 pub mod util;
+#[cfg(feature = "zip-writer")]
+pub mod zip;
 
 // Exposed to the `tests/` integration-test crates (and any consumer that
 // wants the shared `TestContext` harness) behind the `test-support` feature,

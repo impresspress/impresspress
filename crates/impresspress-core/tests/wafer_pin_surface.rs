@@ -34,6 +34,24 @@ fn producer_surface_is_pinned() {
     assert_eq!(wafer_block::wrap::SCHEMA_RESOURCE, "__schema__");
 }
 
+/// `live_page_names.json` is what everything that serves the pages of a site
+/// agrees with: which files an address can mean. The web block decides that,
+/// so this holds every row to the web block of the pin.
+#[test]
+fn the_table_of_page_names_says_what_the_web_block_does() {
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("live_page_names.json")).expect("a list of rows");
+    assert!(!rows.is_empty());
+    for row in rows {
+        let path = row["path"].as_str().expect("a path");
+        assert_eq!(
+            serde_json::json!(wafer_block_web::file_names(path, "index.html")),
+            row["names"],
+            "{path:?}"
+        );
+    }
+}
+
 /// The producer surface the phase-4 adapter work consumes, pinned at the bump
 /// so a later pin move fails here by name rather than mid-refactor.
 ///

@@ -49,6 +49,9 @@ pub struct Limits {
     pub max_blocks: usize,
 }
 
+/// How much the site of a sandbox of pages holds.
+pub const SITE: pages_site::Limits = pages_site::Limits::STANDARD;
+
 /// What refuses a path that is not one of the site's, where only a site is
 /// kept.
 const NOT_THE_SITES: &str =
@@ -190,10 +193,10 @@ impl Offer {
                 max_blocks: paths::MAX_BLOCKS,
             },
             Self::Pages => Limits {
-                max_files: pages_site::MAX_FILES,
-                max_file_bytes: pages_site::MAX_FILE_BYTES,
+                max_files: SITE.max_files,
+                max_file_bytes: SITE.max_file_bytes,
                 max_stored_bytes: paths::MAX_WORKSPACE_BYTES,
-                max_site_bytes: Some(pages_site::MAX_SITE_BYTES),
+                max_site_bytes: Some(SITE.max_site_bytes),
                 max_blocks: 0,
             },
         }
@@ -231,7 +234,7 @@ impl Offer {
                 "the workspace already holds {} files, which is the limit",
                 self.limits().max_files
             ),
-            Self::Pages => pages_site::too_many_files(),
+            Self::Pages => pages_site::too_many_files(&SITE),
         }
     }
 

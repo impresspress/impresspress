@@ -144,7 +144,7 @@ use super::{
     activation::{
         self, ActivationError, ActivationIntent, ActivationOutcome, Maintenance, ProgressStep,
     },
-    blobs, content,
+    blobs,
     contracts::{
         FileConflict, FileDeleteRequest, FileDeleteResponse, FileEncoding, FileListQuery,
         FileListResponse, FileReadRequest, FileReadResponse, FileWriteBatchConflict,
@@ -152,17 +152,17 @@ use super::{
     },
     generation::GenerationSummary,
     no_store, no_store_db_error_internal, no_store_error, no_store_error_status,
-    offer::{Limits, Offer},
+    offer::{self, Limits, Offer},
     paths::{self, WorkspaceArea},
     repo::generations::GenerationCause,
     room::{self, NoRoom},
     workspace::{self, FileEntry, Workspace},
     DevShared,
 };
-use crate::{blocks::crud, pages_site};
+use crate::{blocks::crud, pages_site, stored_content};
 
 /// What helps when the content of a file is damaged or gone: follows
-/// [`content::lost`]'s sentence, which names the file. Writing it stores its
+/// [`stored_content::lost`]'s sentence, which names the file. Writing it stores its
 /// content again ([`blobs::put_hashed`]).
 pub(super) const LOST_REMEDY: &str = "Write the file again, or delete it";
 
@@ -227,7 +227,7 @@ pub async fn handle_read(
         // Under the lock this cannot mean "a mutation moved underneath the
         // read".
         Err(e) => {
-            return match content::lost(&entry.path, &e) {
+            return match stored_content::lost(&entry.path, &e) {
                 Some(lost) => {
                     no_store_error(ErrorCode::DataLoss, &format!("{lost}. {LOST_REMEDY}."))
                 }
@@ -637,8 +637,8 @@ pub(super) async fn store_files(
     for (_, sha, bytes) in &planned {
         match blobs::put_hashed(ctx, sha, bytes).await {
             // Charge the workspace only when the store actually grew.
-            Ok(blobs::Stored::New) => ws.record_blob_stored(bytes.len() as u64),
-            Ok(blobs::Stored::Deduplicated | blobs::Stored::Repaired) => {}
+            Ok(stored_content::Stored::New) => ws.record_blob_stored(bytes.len() as u64),
+            Ok(stored_content::Stored::Deduplicated | stored_content::Stored::Repaired) => {}
             Err(e) => {
                 if let Err(save) = workspace::save(ctx, ws).await {
                     tracing::error!(
@@ -1020,7 +1020,9 @@ impl QuotaError {
         let limits = offer.limits();
         match self {
             Self::TooManyFiles => too_large(&offer.too_many_files()),
-            Self::SiteTooLarge { would_be } => too_large(&pages_site::too_large(would_be)),
+            Self::SiteTooLarge { would_be } => {
+                too_large(&pages_site::too_large(&offer::SITE, would_be))
+            }
             Self::TooManyBlocks => no_store_error(
                 ErrorCode::AlreadyExists,
                 &format!(
