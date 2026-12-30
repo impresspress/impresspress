@@ -227,14 +227,18 @@ async fn portal_config(
 ) -> Result<serde_json::Value, wafer_run::WaferError> {
     use crate::features::FeatureConfig;
     let is_enabled = |name: &str| settings.is_block_enabled(name);
+    // Signing up and in is the sign-in pages'. They are always on in a runtime
+    // that has them; one of named blocks has none.
+    let signs_in = is_enabled(crate::blocks::auth_ui::AUTH_UI_BLOCK_ID);
+    let sign_in_setting = |value: String| if signs_in { value } else { "false".to_string() };
     Ok(serde_json::json!({
         "logo_url": config::get_default(ctx, crate::config_vars::LOGO_URL_KEY, "").await?,
         "app_name": config::get_default(ctx, APP_NAME_KEY, DEFAULT_APP_NAME).await?,
         // Blank = "use the built-in brand accent" (same contract as the
         // admin chrome; see layout::page).
         "primary_color": config::get_default(ctx, PRIMARY_COLOR_KEY, "").await?,
-        "enable_oauth": config::get_default(ctx, ENABLE_OAUTH_KEY, "false").await?,
-        "allow_signup": config::get_default(ctx, ALLOW_SIGNUP_KEY, "true").await?,
+        "enable_oauth": sign_in_setting(config::get_default(ctx, ENABLE_OAUTH_KEY, "false").await?),
+        "allow_signup": sign_in_setting(config::get_default(ctx, ALLOW_SIGNUP_KEY, "true").await?),
         "show_powered_by": true,
         "features": {
             "files": is_enabled("impresspress/files"),

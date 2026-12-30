@@ -7,16 +7,17 @@
 
 use std::collections::HashMap;
 
-/// Keep the env vars whose key some block or shared `ConfigVar` declares.
-pub fn filter_to_declared_keys(env_vars: HashMap<String, String>) -> Vec<(String, String)> {
-    // `config_vars::is_declared_key` owns this rule, over a memoized set.
-    // This used to re-derive it by hand — `all_block_infos()` +
-    // `collect_all_config_vars()` into a local `HashSet`, rebuilding every
-    // block on every call — which is the second copy of a rule that CLAUDE.md
-    // forbids and that this change set argues against everywhere else.
+use impresspress_core::config_vars::StartSettings;
+
+/// Keep the env vars whose key is one of `settings`: what the blocks of this
+/// start and the shared `ConfigVar`s declare.
+pub fn filter_to_declared_keys(
+    env_vars: HashMap<String, String>,
+    settings: &StartSettings,
+) -> Vec<(String, String)> {
     env_vars
         .into_iter()
-        .filter(|(key, _)| impresspress_core::config_vars::is_declared_key(key))
+        .filter(|(key, _)| settings.declares(key))
         .collect()
 }
 
@@ -24,7 +25,7 @@ pub fn filter_to_declared_keys(env_vars: HashMap<String, String>) -> Vec<(String
 mod tests {
     use std::collections::HashMap;
 
-    use impresspress_core::config_vars::{APP_NAME_KEY, DEPLOY_TOKEN_KEY};
+    use impresspress_core::config_vars::{StartSettings, APP_NAME_KEY, DEPLOY_TOKEN_KEY};
 
     use super::filter_to_declared_keys;
 
@@ -34,6 +35,7 @@ mod tests {
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect(),
+            &StartSettings::of_every_block(),
         )
         .into_iter()
         .collect()

@@ -25,7 +25,7 @@ use crate::{
     features::FeatureConfig,
     http::ResponseBuilder,
     platform_state::request_logs::{self, NewRequestLog},
-    routing::{self, ExtraRoute},
+    routing::{self, ExtraRoute, NamedBlocks, RouteAccess, Served},
     ui,
 };
 
@@ -72,13 +72,16 @@ fn caller_auth_level(msg: &Message) -> AuthLevel {
 /// In the browser runtime every endpoint declared `server_only` is not
 /// published either: it needs something only a server holds and can never
 /// succeed there. Both discovery branches use this one resolver, so the
-/// three documents agree. The generators leave an unpublished endpoint out
-/// entirely (wafer-run#482), so no declaration is copied to filter it.
+/// three documents agree. An endpoint the runtime has no route to
+/// ([`Served::has_route`], which the router asks too) is left out the same
+/// way. The generators leave an unpublished endpoint out entirely
+/// (wafer-run#482), so no declaration is copied to filter it.
 fn published_access<'a, B: Borrow<BlockInfo>>(
     ctx: &dyn Context,
     block_infos: &'a [B],
     features: &'a dyn FeatureConfig,
     extra_routes: &'a [ExtraRoute],
+    served: Served<'a>,
 ) -> impl Fn(&BlockInfo, &BlockEndpoint) -> Option<AuthLevel> + 'a {
     let browser = crate::runtime_kind::is_browser(ctx);
     // Enablement is a property of the block, decided once per document for
@@ -95,8 +98,16 @@ fn published_access<'a, B: Borrow<BlockInfo>>(
         .map(|block| block.name.as_str())
         .collect();
     move |block: &BlockInfo, ep: &BlockEndpoint| {
-        let served = !disabled.contains(block.name.as_str()) && !(browser && ep.server_only);
-        served.then(|| routing::effective_access(block, ep, extra_routes))
+        if disabled.contains(block.name.as_str()) || (browser && ep.server_only) {
+            return None;
+        }
+        let level = routing::effective_access(block, ep, extra_routes);
+        served
+            .has_route(
+                routing::feature_gate_name(&block.name),
+                RouteAccess::from_auth_level(level),
+            )
+            .then_some(level)
     }
 }
 
@@ -292,6 +303,62 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
         }
     }
 
+    serve(
+        Served::Everything,
+        ctx,
+        msg,
+        input,
+        cookie_authenticated,
+        features,
+        block_infos,
+        extra_routes,
+    )
+    .await
+}
+
+/// [`handle_request`] in a runtime without accounts: whatever credential the
+/// request carries is not read, and only the public routes of the `named`
+/// blocks exist.
+pub(crate) async fn handle_request_from_nobody<B: Borrow<BlockInfo>>(
+    ctx: &dyn Context,
+    msg: Message,
+    input: InputStream,
+    named: &NamedBlocks,
+    features: &dyn FeatureConfig,
+    block_infos: &[B],
+    extra_routes: &[ExtraRoute],
+) -> OutputStream {
+    if crate::streaming::body_too_large(&msg) {
+        return refuse_oversized_body(ctx, &msg, block_infos, extra_routes).await;
+    }
+    serve(
+        Served::OnlyPublic(named),
+        ctx,
+        msg,
+        input,
+        false,
+        features,
+        block_infos,
+        extra_routes,
+    )
+    .await
+}
+
+/// Steps 3 to 5 of [`handle_request`], once it is settled who asks.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments of `handle_request`, which it is the second half of"
+)]
+async fn serve<B: Borrow<BlockInfo>>(
+    served: Served<'_>,
+    ctx: &dyn Context,
+    mut msg: Message,
+    input: InputStream,
+    cookie_authenticated: bool,
+    features: &dyn FeatureConfig,
+    block_infos: &[B],
+    extra_routes: &[ExtraRoute],
+) -> OutputStream {
     // Capture request info before routing (for logging)
     let method = http_method(&msg).to_string();
     let path = msg.path().to_string();
@@ -309,7 +376,11 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
     //
     // The route itself stays reachable without credentials: an anonymous
     // caller gets the Public subset, which is exactly what they can use.
-    if path == "/openapi.json" || path == "/.well-known/agent.json" {
+    //
+    // An address of [`routing::OWN_ANSWERS`] this runtime does not answer is
+    // left to the router, where no route claims it.
+    let has_own_answer = served.has_own_answer(&path);
+    if has_own_answer && (path == "/openapi.json" || path == "/.well-known/agent.json") {
         let is_openapi = path == "/openapi.json";
         let described_at = match crate::site_address::described_at(ctx, &msg).await {
             Ok(described_at) => described_at,
@@ -346,7 +417,7 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
         // each operation's OpenAPI `security` requirement, so a Public
         // endpoint the router gates as Admin is published with `bearerAuth`.
         let caller = caller_auth_level(&msg);
-        let effective_auth = published_access(ctx, block_infos, features, extra_routes);
+        let effective_auth = published_access(ctx, block_infos, features, extra_routes, served);
 
         let body = if is_openapi {
             wafer_core::discovery::generate_openapi(
@@ -401,7 +472,7 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
 
     // WebMCP tool manifest. Placed after step 2 because it needs the resolved
     // identity, like the discovery documents above.
-    if path == "/b/webmcp/manifest.json" {
+    if has_own_answer && path == "/b/webmcp/manifest.json" {
         let caller = caller_auth_level(&msg);
 
         // MUST resolve the auth ceiling with `routing::effective_access`, not
@@ -440,7 +511,7 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
         let (body, _refused) = wafer_core::discovery::generate_webmcp_report(
             block_infos,
             caller,
-            published_access(ctx, block_infos, features, extra_routes),
+            published_access(ctx, block_infos, features, extra_routes, served),
         );
 
         // Per-session by construction: a shared cache serving one visitor's
@@ -461,7 +532,7 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
     // current hash, so it needs one path that never moves. Public like the
     // manifest: the script bytes don't vary by caller, only the manifest it
     // fetches does, so there's no identity to resolve here.
-    if path == ui::assets::WEBMCP_JS_STABLE_PATH {
+    if has_own_answer && path == ui::assets::WEBMCP_JS_STABLE_PATH {
         // Served from embedded bytes in every build. `ui::assets::webmcp_js`
         // is deliberately ungated for this reason — see its doc comment.
         //
@@ -514,7 +585,9 @@ pub async fn handle_request<B: Borrow<BlockInfo>>(
     let mut stream = match crate::csrf::enforce_origin_policy(ctx, &msg, cookie_authenticated).await
     {
         Some(denied) => denied,
-        None => routing::route_to_block(ctx, msg, input, features, block_infos, extra_routes).await,
+        None => {
+            routing::route_to(served, ctx, msg, input, features, block_infos, extra_routes).await
+        }
     };
 
     // 3a. A response that declares streaming intent up front (its headers in a
@@ -1925,6 +1998,36 @@ mod discovery_tests {
     // per-session (unlike `/openapi.json` and the agent card, which are
     // anonymous by design).
     // -------------------------------------------------------------------
+
+    /// What the descriptions name and what the router answers are one
+    /// decision ([`routing::Served::has_route`]): in a runtime of named blocks
+    /// that is the public routes of those blocks, whatever other block it
+    /// holds.
+    #[cfg(feature = "block-contact")]
+    #[tokio::test]
+    async fn a_runtime_of_named_blocks_publishes_their_public_endpoints() {
+        const CONTACT: &str = "impresspress/contact";
+        let named = routing::NamedBlocks::new(&[CONTACT], routing::OWN_ANSWERS);
+        let ctx = TestContext::new().await;
+        let infos = real_block_infos();
+        let published = |served| {
+            let level = super::published_access(&ctx, &infos, &AllEnabled, &[], served);
+            let endpoints = infos
+                .iter()
+                .flat_map(|block| block.endpoints.iter().map(move |ep| (block, ep)));
+            endpoints
+                .filter(|(block, ep)| level(block, ep).is_some())
+                .map(|(block, ep)| (block.name.clone(), ep.auth))
+                .collect::<Vec<_>>()
+        };
+        let every = published(routing::Served::Everything);
+        assert!(every.contains(&(CONTACT.to_string(), AuthLevel::Admin)));
+        let public = (CONTACT.to_string(), AuthLevel::Public);
+        assert_eq!(
+            published(routing::Served::OnlyPublic(&named)),
+            vec![public; 4]
+        );
+    }
 
     /// Like `discovery_json`, but asked for by the script of another origin's
     /// page, in a browser that sends no `Sec-Fetch-Site`, and returns the
@@ -3371,6 +3474,39 @@ mod csrf_wiring_tests {
             html.contains(r#"href="/b/storage/""#),
             "the sidebar follows the live gate (Files on), not the boot snapshot: {html}"
         );
+    }
+
+    /// The router of a runtime of named blocks reads no credential: on a
+    /// database that knows all three, each of them reaches the block as nobody.
+    #[tokio::test]
+    async fn a_router_that_recognises_nobody_reads_no_credential() {
+        use crate::blocks::router::{Callers, ImpresspressRouterBlock, ROUTER_BLOCK_ID};
+
+        const NAMED: NamedBlocks = NamedBlocks::new(&["test/csrf-probe"], &[]);
+        let (ctx, session) = ctx_with_probe().await;
+        let key = session.create_api_key(&ctx, "the test's key").await;
+        let probe = ExtraRoute::new("/x/csrf-probe", "test/csrf-probe", RouteAccess::Public);
+        let router = ImpresspressRouterBlock::for_callers(
+            Callers::Nobody(NAMED),
+            std::sync::Arc::new(crate::features::AllEnabled),
+            Vec::new(),
+            std::sync::Arc::new(vec![probe]),
+        );
+        for signed in [
+            session.bearer(probe_post("same-origin")),
+            session.cookie(probe_post("same-origin")),
+            crate::test_support::api_key_header(probe_post("same-origin"), &key),
+        ] {
+            let known = ctx.request(signed.clone()).await.collect_buffered().await;
+            let known = known.expect("a runtime with accounts answers");
+            assert_eq!(known.body, dispatched_as(&session.user_id));
+
+            // In the router's own frame, which may read the accounts.
+            let frame = ctx.clone().running_as(ROUTER_BLOCK_ID);
+            let out = router.handle(&frame, signed, InputStream::empty()).await;
+            let nobody = out.collect_buffered().await.expect("the block answers");
+            assert_eq!(nobody.body, dispatched_as(""));
+        }
     }
 
     #[tokio::test]

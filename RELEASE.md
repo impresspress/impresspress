@@ -19,6 +19,28 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Rust: a program can run a few named blocks, without accounts
+
+**What changes.** `ImpresspressBuilder::only_blocks` and
+`impresspress_server::AppHooks::only_blocks` run only the blocks they name.
+Nobody can sign in to such a program, and it answers nothing but the public
+addresses of those blocks. A program that does not use them runs as before.
+
+Some Rust interfaces changed with it:
+
+- `AppHooks` has a new field, `only_blocks`.
+- `platform_state::variables::seed_and_load` and `seed_auto_generated`, and
+  `impresspress_server::filter_to_declared_keys`, take a new last argument: whose
+  settings the start takes, a `config_vars::StartSettings`.
+- `ImpresspressRouterBlock::with_extra_routes_arc` is no longer public.
+
+**Who has to act.** Whoever builds a program of their own on these crates and
+uses one of them. Whoever uses `impresspress serve` has nothing to do.
+
+**What to do.** End an `AppHooks { … }` with `..AppHooks::none()`, or set
+`only_blocks: None`. Pass `&StartSettings::of_every_block()` as the new argument.
+Call `ImpresspressRouterBlock::with_extra_routes` with the list of routes itself.
+
 ### Browser: the start page can say what an app is
 
 **What changes.** `[app] boot_about` in `impresspress.toml` names a file with a

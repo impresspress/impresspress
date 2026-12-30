@@ -1793,9 +1793,13 @@ impl TestContext {
             .iter()
             .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
             .collect();
-        crate::platform_state::variables::seed_and_load(&self.db_service, &owned)
-            .await
-            .map(|_| ())
+        crate::platform_state::variables::seed_and_load(
+            &self.db_service,
+            &owned,
+            &crate::config_vars::StartSettings::of_every_block(),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// [`Self::boot_config_service`], then layer `adapter_values` onto BOTH
@@ -1808,9 +1812,13 @@ impl TestContext {
     /// the two: a fixture that can only seed from the table cannot express an
     /// adapter-injected value at all.
     pub async fn boot_config_service_with(&mut self, adapter_values: &[(&str, &str)]) {
-        let mut vars = crate::platform_state::variables::seed_and_load(&self.db_service, &[])
-            .await
-            .expect("seed and load variables at boot");
+        let mut vars = crate::platform_state::variables::seed_and_load(
+            &self.db_service,
+            &[],
+            &crate::config_vars::StartSettings::of_every_block(),
+        )
+        .await
+        .expect("seed and load variables at boot");
         for (key, value) in adapter_values {
             vars.insert((*key).to_string(), (*value).to_string());
         }

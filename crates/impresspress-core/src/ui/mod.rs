@@ -843,6 +843,21 @@ pub async fn not_found_response(
     .await
 }
 
+/// What [`no_page_response`] says.
+const NO_PAGE: &str = "There is no page at this address.";
+
+/// The 404 of a runtime of named blocks: one sentence, as plain text for a
+/// browser and as JSON for an API call. It has no accounts, so there is no
+/// shell to draw it in and no page to send the visitor on to.
+pub fn no_page_response(msg: &wafer_run::Message) -> wafer_run::OutputStream {
+    if !wants_page(msg) {
+        return crate::http::err_not_found(NO_PAGE);
+    }
+    without_page_policy(msg, crate::http::ResponseBuilder::new())
+        .status(404)
+        .body(NO_PAGE.as_bytes().to_vec(), "text/plain; charset=utf-8")
+}
+
 /// Return styled 500 for browser requests, JSON for API requests (see
 /// [`wants_page`]).
 ///

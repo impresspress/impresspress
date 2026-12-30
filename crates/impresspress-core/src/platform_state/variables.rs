@@ -32,6 +32,7 @@ use wafer_run::{context::Context, ErrorCode, WaferError};
 use super::{applied_migrations, user_roles};
 use crate::{
     blocks::auth::config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
+    config_vars::StartSettings,
     crypto::JwtSecret,
     db_read::{self, Bound},
     util::RecordExt,
@@ -911,8 +912,8 @@ pub enum Wrote {
 }
 
 /// Auto-generate random 32-byte hex secrets for every [`wafer_block::ConfigVar`]
-/// declared with `.auto_generate()` that lacks a row. Shared by all three
-/// targets.
+/// declared with `.auto_generate()` in `settings` that lacks a row. Shared by
+/// all three targets.
 ///
 /// Idempotent: a key that already has a row is left untouched. Per-key
 /// failures are logged and tolerated — operators retain the manual seed
@@ -925,28 +926,22 @@ pub enum Wrote {
 /// occupies in [`crate::builder::boot`]. Native seeds pre-wafer, so it applies
 /// admin's list itself first, through
 /// [`crate::migration_helper::apply_pending_via_service`].
-pub async fn seed_auto_generated(db: &Arc<dyn DatabaseService>) {
-    let block_infos = crate::blocks::all_block_infos();
-    for info in &block_infos {
-        let block_col = crate::config_vars::screaming_block(&info.name);
-        for var in &info.config_keys {
-            if !var.auto_generate {
-                continue;
-            }
-            match seed_one_secret(db, &block_col, var).await {
-                Ok(true) => tracing::warn!(
-                    key = %var.key,
-                    block = %info.name,
-                    "auto-generated secret seeded (no row existed)"
-                ),
-                Ok(false) => {}
-                Err(e) => tracing::warn!(
-                    key = %var.key,
-                    block = %info.name,
-                    error = %e,
-                    "seed_auto_generated failed"
-                ),
-            }
+pub async fn seed_auto_generated(db: &Arc<dyn DatabaseService>, settings: &StartSettings) {
+    for (block, var) in settings.generated() {
+        let block_col = crate::config_vars::screaming_block(block);
+        match seed_one_secret(db, &block_col, var).await {
+            Ok(true) => tracing::warn!(
+                key = %var.key,
+                block = %block,
+                "auto-generated secret seeded (no row existed)"
+            ),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                key = %var.key,
+                block = %block,
+                error = %e,
+                "seed_auto_generated failed"
+            ),
         }
     }
 }
@@ -984,6 +979,10 @@ async fn seed_one_secret(
 ///
 /// `env_vars` carries the declared-key-filtered process environment on native
 /// and is empty in the browser, which has none. Cloudflare does not call this.
+///
+/// `settings` are those of the blocks this start runs. One without accounts
+/// ([`StartSettings::of_named_blocks`]) gets no token secret, and what is
+/// stored for accounts is neither read for a first administrator nor removed.
 ///
 /// ## Precedence: the environment seeds, and an admin edit wins for good
 ///
@@ -1082,6 +1081,11 @@ async fn seed_one_secret(
 /// that exports nothing yet keeps the transition armed for the first boot that
 /// does — see
 /// `a_boot_with_no_environment_records_no_transition_and_writes_nothing`.
+///
+/// A start of named blocks takes only their exports and the shared ones. It
+/// could not judge the others, and a gate recorded by it would leave them
+/// unclaimed, so it neither pins nor records: a row the transition would keep
+/// stays as it is, counts, and is named in the log.
 ///
 /// None of this is closed by stamping the rows the transition passes over. A row
 /// that AGREES with its export is most rows on most deployments, and pinning
@@ -1203,13 +1207,16 @@ async fn seed_one_secret(
 pub async fn seed_and_load(
     db: &Arc<dyn DatabaseService>,
     env_vars: &[(String, String)],
+    settings: &StartSettings,
 ) -> Result<HashMap<String, String>, String> {
     // 0. Does the one-time upgrade transition run on this boot? Only with an
     //    environment to compare the rows with, only once, and only over rows
-    //    that may be from before edit tracking.
-    let transition = !env_vars.is_empty()
+    //    that may be from before edit tracking. A start of named blocks does
+    //    not see every export, so it leaves the transition to one that does.
+    let undecided = !env_vars.is_empty()
         && !transition_has_run(db).await
         && may_hold_rows_from_before_edit_tracking(db).await?;
+    let transition = undecided && settings.has_accounts();
 
     // 1. Apply env-provided values to keys nothing has pinned (see above).
     //
@@ -1221,7 +1228,11 @@ pub async fn seed_and_load(
     // admin edit: the ones the page's BULK release would act on, and so the only
     // ones the summary line may point at it for.
     let mut upgrade_pins = 0usize;
-    let first_admin_login = first_admin_login(db, env_vars).await?;
+    let first_admin_login = if settings.has_accounts() {
+        first_admin_login(db, env_vars).await?
+    } else {
+        FirstAdminLogin::Any
+    };
     for (key, value) in env_vars {
         match check_env_export(key, value) {
             Ok(()) => {}
@@ -1324,8 +1335,10 @@ pub async fn seed_and_load(
             // reads as unpinned but is not unclaimed, and must not be re-pinned
             // here: that reset is the operator saying the environment owns the
             // key.
-            if transition && is_unclaimed(row) && row.value != *value {
-                if pin_at_upgrade(db, row).await {
+            if undecided && is_unclaimed(row) && row.value != *value {
+                if !transition {
+                    warn_export_waits_for_the_transition(key);
+                } else if pin_at_upgrade(db, row).await {
                     inert_exports += 1;
                     upgrade_pins += 1;
                 }
@@ -1387,8 +1400,10 @@ pub async fn seed_and_load(
     }
 
     // 2. Auto-generate declared secrets (incl. the auth JWT secret).
-    seed_auto_generated(db).await;
-    seed_jwt_secret(db).await;
+    seed_auto_generated(db, settings).await;
+    if settings.has_accounts() {
+        seed_jwt_secret(db).await;
+    }
 
     // 3. Load the full set back, reconciling any row whose stored `sensitive`
     //    flag disagrees with what its key requires while passing over it.
@@ -1396,7 +1411,11 @@ pub async fn seed_and_load(
     repair_sensitive_flags_in(db, &rows).await;
     // 4. What an earlier version stored for the first administrator. After the
     //    repair, which says of such a row whether it was ever readable.
-    let removed = remove_first_admin_secrets(db, env_vars).await;
+    let removed = if settings.has_accounts() {
+        remove_first_admin_secrets(db, env_vars).await
+    } else {
+        Vec::new()
+    };
     Ok(rows
         .into_iter()
         .filter(|loaded| !removed.contains(&loaded.row.key))
@@ -2369,6 +2388,18 @@ fn warn_export_is_inert(key: &str, pin: Pin) {
     );
 }
 
+/// The WARN for an export that differs from a row the upgrade transition has
+/// not judged, on a start that does not run it (a start of named blocks).
+fn warn_export_waits_for_the_transition(key: &str) {
+    tracing::warn!(
+        key = %key,
+        "this environment variable is not in effect: the stored value differs from it and \
+         may be an admin's edit from before edits were marked. The first start with every \
+         block decides about it; until then the stored value counts{}.",
+        secrecy_note(key),
+    );
+}
+
 /// The clause that stands in for "the two values are X and Y" on a key whose
 /// value is a credential.
 ///
@@ -3027,6 +3058,15 @@ mod boot_tests {
             PRIMARY_COLOR_KEY,
         },
     };
+
+    /// [`super::seed_and_load`] of a start with every block, which every test
+    /// here is about.
+    async fn seed_and_load(
+        db: &Arc<dyn DatabaseService>,
+        env_vars: &[(String, String)],
+    ) -> Result<HashMap<String, String>, String> {
+        super::seed_and_load(db, env_vars, &StartSettings::of_every_block()).await
+    }
 
     /// A `DatabaseService` with the admin schema applied through the real
     /// migration runner (`test_support::migrate_sqlite`), the

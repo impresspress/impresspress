@@ -71,6 +71,7 @@ async fn the_consumers_hooks_and_listener_flow_serve_requests() {
             ))?;
             Ok(())
         }),
+        only_blocks: None,
     };
     let logged = CapturedEvents::install();
     let wafer = start_native(
