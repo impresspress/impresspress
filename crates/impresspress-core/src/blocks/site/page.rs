@@ -34,6 +34,7 @@ const STYLES: &str = concat!(
 /// What is at `/b/site/assets/{name}`.
 const ASSETS: &[(&str, &str, &str)] = &[
     ("site.js", JS, include_str!("assets/site.js")),
+    ("messages.js", JS, include_str!("assets/messages.js")),
     ("secrets.js", JS, include_str!("assets/secrets.js")),
     ("site.css", CSS, STYLES),
 ];
@@ -154,8 +155,17 @@ fn document() -> Markup {
             (says())
             p data-live {}
             p data-look { a href="/" { "Look at your site" } }
+            button .quiet type="button" data-do="messages" { "Read your messages" }
             button .quiet type="button" data-do="replace" { "Replace the key" }
             button .quiet type="button" data-do="leave" { "Sign out" }
+        }))
+        (state("messages", "Your messages", html! {
+            p data-count {}
+            button .quiet type="button" data-do="open" { "Back to your site" }
+            ul .messages data-messages {}
+            (says())
+            button type="button" data-older { "Show older messages" }
+            button .quiet type="button" data-do="messages" { "Look for new messages" }
         }))
         (state("replace", "Replace the key", html! {
             p {

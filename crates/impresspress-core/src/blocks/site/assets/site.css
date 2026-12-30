@@ -125,6 +125,35 @@ a {
   padding: 0.625rem 0;
   color: var(--navy-900);
 }
+/* What strangers wrote (messages.js). Nothing of one message leaves its box. */
+.messages {
+  margin: 1.5rem 0;
+  padding: 0;
+  list-style: none;
+}
+.messages li {
+  margin: 0;
+  padding: 1rem 0;
+  border-top: 1px solid var(--border-control);
+  overflow: hidden;
+}
+.messages li:focus {
+  outline: none;
+}
+.messages h2 {
+  margin: 0;
+  font-size: 1.125rem;
+}
+.messages p {
+  margin: 0;
+}
+.messages time {
+  color: var(--text-secondary);
+}
+.messages .wrote {
+  margin-top: 0.75rem;
+  white-space: pre-wrap;
+}
 @media (min-width: 40rem) {
   body {
     padding-top: 4rem;

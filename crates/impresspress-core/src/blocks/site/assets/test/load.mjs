@@ -9,7 +9,13 @@ const read = (name) => fs.readFileSync(path.join(assets, name), 'utf8');
 const asModule = (source) => `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
 
 const secrets = asModule(read('secrets.js'));
+const messages = asModule(read('messages.js'));
 export const { fingerprint, make } = await import(secrets);
+export const { letterTo, messagesFrom, showMessages, whenSent } = await import(messages);
 export const { describe, start, takeCode } = await import(
-  asModule(read('site.js').replace("'./secrets.js'", JSON.stringify(secrets)))
+  asModule(
+    read('site.js')
+      .replace("'./secrets.js'", JSON.stringify(secrets))
+      .replace("'./messages.js'", JSON.stringify(messages)),
+  )
 );

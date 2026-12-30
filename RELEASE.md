@@ -19,6 +19,20 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Contact form: messages can be taken in
+
+**What changes.** `POST /b/contact/api/messages/import` takes in messages that
+another site's contact form took, for an administrator:
+`{"messages":[{"name","email","message","created_at"}]}`, 1 to 100 at a time, as
+`GET /b/contact/api/messages` lists them. Each keeps the time it was sent. The
+answer says how many were stored and how many were here already, so the same
+messages can be sent again without a double. When one breaks a rule of the form,
+none is stored, and the answer names it by its `index` and `fields`.
+
+Rust: `stored_content::at_most` is now `util::at_most`.
+
+**Who has to act.** Nobody, unless a Rust program calls `at_most`.
+
 ### There is no agent card
 
 **What changes.** `/.well-known/agent.json` is a 404. The A2A agent card that was

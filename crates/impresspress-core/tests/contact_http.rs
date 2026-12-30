@@ -933,6 +933,55 @@ async fn the_list_needs_an_administrator() {
 }
 
 #[tokio::test]
+async fn only_an_administrator_takes_messages_in() {
+    let ctx = TestContext::with_contact().await;
+    let mut body = about("Hello");
+    body["created_at"] = json!("2026-05-01T09:30:00Z");
+    let body = serde_json::to_vec(&json!({ "messages": [body] })).expect("a JSON body");
+    let path = format!("{MESSAGES}/import");
+    for (mut msg, status) in [
+        (anon_msg("create", &path), 401),
+        (auth_msg("create", &path, "user_1"), 403),
+        (admin_msg("create", &path), 200),
+    ] {
+        msg.set_meta("http.header.content-type", JSON);
+        let input = InputStream::from_bytes(body.clone());
+        let answer = Answer::of(ctx.dispatch_resolved_with_input(msg, input).await).await;
+        assert_eq!(answer.status, status, "{}", answer.body);
+        assert_eq!(stored(&ctx).await.len(), usize::from(status == 200));
+    }
+}
+
+/// The refusal of an import names what is wrong and repeats nothing of it.
+#[tokio::test]
+async fn an_import_that_is_refused_is_not_said_again() {
+    let ctx = TestContext::with_contact().await;
+    let block = ContactBlock::new();
+    let path = format!("{MESSAGES}/import");
+    let import = async |content_type: &str, body: &Value| {
+        let mut msg = admin_msg("create", &path);
+        msg.set_meta("http.header.content-type", content_type);
+        let body = serde_json::to_vec(body).expect("a JSON body");
+        let answer = send(&block, &ctx, msg, &body).await;
+        assert!(!answer.body.contains("heating"), "{}", answer.body);
+        answer
+    };
+    let mut sent = about("The heating broke");
+    sent["created_at"] = json!("The heating");
+    let wrong = import(JSON, &json!({ "messages": [sent] })).await;
+    assert_eq!(wrong.status, 400);
+    assert_eq!(
+        wrong.json(),
+        json!({ "index": 0, "fields": ["created_at"] })
+    );
+    let no_list = import(JSON, &json!({ "messages": "The heating broke" })).await;
+    assert_eq!(no_list.status, 400);
+    let no_json = import("text/plain", &json!({ "messages": [sent] })).await;
+    assert_eq!(no_json.status, 415);
+    assert_eq!(stored(&ctx).await.len(), 0);
+}
+
+#[tokio::test]
 async fn the_script_and_the_post_need_nobody() {
     let ctx = TestContext::with_contact().await;
     let script = Answer::of(

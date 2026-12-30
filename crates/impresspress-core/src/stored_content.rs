@@ -22,13 +22,15 @@
 
 use std::sync::Arc;
 
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use wafer_block::hash::sha256_hex;
 use wafer_core::{
     clients::storage,
     interfaces::storage::{handler::storage_error_to_wafer, service::StorageService},
 };
 use wafer_run::{context::Context, ErrorCode, WaferError};
+
+use crate::util::at_most;
 
 /// Content type content is stored under. The *file's* content type is a
 /// property of the path that names the content, not of the content: the same
@@ -173,33 +175,6 @@ async fn check(
     }
 }
 
-/// `body`, whole, or `None` when it has more than `max_bytes`.
-///
-/// `size` is what the store says it has. When that is too much already,
-/// nothing is read: an object that went wrong while it was stored can be as
-/// large as the memory of the program that stored it, and a start that looks
-/// at a hundred of those must not read them all. A store that sends more than
-/// it said is stopped there.
-pub async fn at_most(
-    max_bytes: usize,
-    size: i64,
-    body: impl Stream<Item = Result<Vec<u8>, WaferError>>,
-) -> Result<Option<Vec<u8>>, WaferError> {
-    let size = usize::try_from(size).unwrap_or(0);
-    if size > max_bytes {
-        return Ok(None);
-    }
-    let mut body = std::pin::pin!(body);
-    let mut bytes = Vec::with_capacity(size);
-    while let Some(chunk) = body.next().await {
-        bytes.extend_from_slice(&chunk?);
-        if bytes.len() > max_bytes {
-            return Ok(None);
-        }
-    }
-    Ok(Some(bytes))
-}
-
 /// Whether a read that failed with `error` says that the content is not there
 /// any more. When it does not, the read itself failed.
 pub fn is_lost(error: &WaferError) -> bool {
@@ -229,6 +204,8 @@ pub fn lost(what: &str, error: &WaferError) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use futures::StreamExt;
+
     use super::*;
     use crate::test_support::{InMemoryStorageService, TestContext};
 

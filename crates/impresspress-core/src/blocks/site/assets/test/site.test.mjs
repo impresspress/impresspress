@@ -35,6 +35,9 @@ class StubElement {
   fire(type) {
     return this.listeners.get(type)({ preventDefault() {} });
   }
+  append(...children) {
+    this.children = [...(this.children ?? []), ...children];
+  }
   focus() {}
   select() {}
   remove() {
@@ -49,7 +52,8 @@ const BUTTONS = {
   enter: ['lost'],
   lost: ['enter'],
   lostLink: ['open'],
-  open: ['replace', 'leave'],
+  open: ['messages', 'replace', 'leave'],
+  messages: ['open', 'messages'],
   replace: ['open'],
   failed: ['open'],
 };
@@ -110,6 +114,7 @@ function open({ hash = '', isSecureContext = true, answers = {} } = {}) {
       },
     },
     document: {
+      createElement: (tag) => new StubElement(tag),
       getElementById: (id) =>
         id === 'page'
           ? page
@@ -533,6 +538,59 @@ test('a wrong key is said at the field, and the right one opens the site', async
   });
   await tab.find('form').fire('submit');
   assert.equal(tab.state(), 'open');
+});
+
+const MESSAGES = 'GET messages?limit=50&offset=0';
+
+test('the messages are read when they are asked for, and only then', async () => {
+  const one = { id: '1', name: 'Ann', email: 'ann@example.test', message: 'Hello' };
+  const tab = open({
+    answers: {
+      'GET state': SIGNED_IN,
+      'GET versions': NOTHING_ONLINE,
+      [MESSAGES]: [200, { messages: [one], total: 1 }],
+    },
+  });
+  await start(tab.window);
+  assert.deepEqual(names(tab), ['GET state', 'GET versions']);
+  await tab.press('messages');
+  assert.equal(tab.state(), 'messages');
+  assert.equal(tab.find('[data-count]').textContent, '1 message.');
+  assert.equal(tab.find('[data-messages]').children.length, 1);
+  await tab.press('messages');
+  assert.equal(names(tab).filter((it) => it === MESSAGES).length, 2);
+  await tab.press('open');
+  assert.equal(tab.state(), 'open');
+});
+
+test('messages that do not come leave the page as it is, and say why', async () => {
+  for (const [nothing, why] of [
+    [undefined, /did not answer/],
+    [[500, {}], /did not answer/],
+    [[404, {}], /open it again/],
+  ]) {
+    const tab = open({
+      answers: { 'GET state': SIGNED_IN, 'GET versions': NOTHING_ONLINE, [MESSAGES]: nothing },
+    });
+    await start(tab.window);
+    await tab.press('messages');
+    assert.equal(tab.state(), 'open');
+    assert.match(says(tab), why);
+  }
+});
+
+test('somebody who was signed out hears it, and is asked for the key', async () => {
+  const tab = open({
+    answers: {
+      'GET state': SIGNED_IN,
+      'GET versions': NOTHING_ONLINE,
+      [MESSAGES]: [401, { error: 'signed_out' }],
+    },
+  });
+  await start(tab.window);
+  await tab.press('messages');
+  assert.equal(tab.state(), 'enter');
+  assert.match(says(tab), /signed out/);
 });
 
 test('an answer that comes after the page went on says nothing', async () => {

@@ -1,0 +1,240 @@
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { Page, TestInfo } from '@playwright/test';
+import { button, expect, heading, isFitForAPhone, makeKey, test } from './fixtures/owner-page';
+
+/**
+ * The messages of the contact form on the page of a site's owner
+ * (`playwright.site.config.ts`).
+ */
+
+const BAKERY = fileURLToPath(
+  new URL('../../../../examples/pages-sandbox/seeds/bakery/site', import.meta.url),
+);
+
+type Message = {
+  name: string;
+  email: string;
+  message: string;
+  created_at: string;
+};
+
+/** Where `SITE_SHOTS` says, a picture of the page as it is on this device. */
+async function shoot(page: Page, testInfo: TestInfo, name: string) {
+  const folder = process.env.SITE_SHOTS;
+  if (!folder) return;
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({
+    path: join(folder, `${name}-${testInfo.project.name}.png`),
+    fullPage: true,
+  });
+}
+
+/** Publish the pages of the example bakery, with the session of `page`. */
+async function publishBakery(page: Page) {
+  const files = readdirSync(BAKERY, { recursive: true, encoding: 'utf8' })
+    .map((name) => join(BAKERY, name))
+    .filter((file) => statSync(file).isFile())
+    .map((file) => ({
+      path: relative(BAKERY, file),
+      bytes: readFileSync(file).toString('base64'),
+    }));
+  const status = await page.evaluate(async (files) => {
+    const api = '/b/site/api';
+    const list = [];
+    for (const { path, bytes } of files) {
+      const body = Uint8Array.from(atob(bytes), (it) => it.charCodeAt(0));
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', body));
+      const sha256 = Array.from(digest, (it) => it.toString(16).padStart(2, '0')).join('');
+      await fetch(`${api}/files/${sha256}`, { method: 'PUT', body });
+      list.push({ path, sha256, size: body.length });
+    }
+    const answer = await fetch(`${api}/versions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ base: 0, files: list }),
+    });
+    return answer.status;
+  }, files);
+  expect(status).toBe(201);
+}
+
+/** Take `messages` in, with the session of `page`. */
+async function takeIn(page: Page, messages: Message[]) {
+  const answer = await page.evaluate(async (messages) => {
+    const answer = await fetch('/b/site/api/messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages }),
+    });
+    return answer.json();
+  }, messages);
+  expect(answer).toEqual({ stored: messages.length, known: 0 });
+}
+
+const messages = (count: number, more: Partial<Message> = {}): Message[] =>
+  Array.from({ length: count }, (_, n) => ({
+    name: `Visitor ${count - n}`,
+    email: 'ann@example.test',
+    message: `Text ${count - n}`,
+    created_at: new Date(Date.UTC(2026, 4, 1, 12) - n * 60_000).toISOString(),
+    ...more,
+  }));
+
+const items = (page: Page) => page.getByRole('listitem');
+const open = async (page: Page) => {
+  await button(page, 'Read your messages').click();
+  await expect(heading(page)).toHaveText('Your messages');
+};
+
+test('a message from the contact page is read with the key', async ({
+  page,
+  site,
+  browser,
+}, testInfo) => {
+  await makeKey(page, site);
+  await shoot(page, testInfo, 'site');
+  await isFitForAPhone(page);
+  await open(page);
+  await expect(page.getByText('No messages yet.')).toBeVisible();
+  await expect(items(page)).toHaveCount(0);
+  await expect(button(page, 'Show older messages')).toHaveCount(0);
+  await isFitForAPhone(page);
+  await shoot(page, testInfo, 'empty');
+
+  await publishBakery(page);
+  const visitor = await (await browser.newContext()).newPage();
+  await visitor.goto(`${site.address}/contact`);
+  await visitor.getByLabel('Your name').fill('Ada Baker');
+  await visitor.getByLabel('Your e-mail address').fill('ada@example.com');
+  await visitor.getByLabel('Your message').fill('A cake for twelve, please.\n\nOn Friday?');
+  await visitor.getByRole('button', { name: 'Send message' }).click();
+  await expect(visitor.getByText('Thank you. Your message was sent.')).toBeVisible();
+  // The visitor is told nothing of what others wrote.
+  const asked = await visitor.request.get(`${site.address}/b/site/api/messages`);
+  expect([asked.status(), await asked.json()]).toEqual([401, { error: 'signed_out' }]);
+  await visitor.context().close();
+
+  await button(page, 'Look for new messages').click();
+  await expect(page.getByText('1 message.')).toBeVisible();
+  await expect(items(page).getByRole('heading', { name: 'Ada Baker' })).toBeVisible();
+  const text = items(page).locator('.wrote');
+  expect(await text.innerText()).toBe('A cake for twelve, please.\n\nOn Friday?');
+  await expect(page.getByRole('link', { name: 'ada@example.com' })).toHaveAttribute(
+    'href',
+    `mailto:ada@example.com?subject=Your%20message%20to%20localhost%3A${site.port}`,
+  );
+  await expect(items(page).locator('time')).toContainText(String(new Date().getFullYear()));
+  await isFitForAPhone(page);
+  await shoot(page, testInfo, 'one');
+  await button(page, 'Back to your site').click();
+  await expect(heading(page)).toHaveText('Your site');
+});
+
+test('what a visitor wrote is text, and stays in its box', async ({ page, site }, testInfo) => {
+  await makeKey(page, site);
+  const markup = '<img src=x onerror="document.title=\'taken\'"><h1>Your key</h1>';
+  const [one] = messages(1);
+  await takeIn(page, [
+    {
+      ...one,
+      name: markup,
+      email: '"><b>a@example.test'.replace(/\s/g, ''),
+      message: markup,
+    },
+    {
+      ...one,
+      name: 'N'.repeat(100),
+      email: `${'e'.repeat(200)}@example.test`,
+      message: 'M'.repeat(4000),
+    },
+    {
+      ...one,
+      name: '\u202eAnn',
+      email: 'ann?bcc=eve@example.test',
+      message: 'שלום, מה שלומך?',
+    },
+    {
+      ...one,
+      email: 'ann,eve@example.test',
+      message: `Z${'\u0335\u0352'.repeat(300)}`,
+    },
+  ]);
+  await open(page);
+  await expect(items(page)).toHaveCount(4);
+  await expect(page.getByText(markup)).toHaveCount(2);
+  await expect(page.locator('main img, main b, main h1')).toHaveCount(1);
+  await expect(page).toHaveTitle('Your messages');
+  await expect(page.getByRole('link', { name: 'ann,eve@example.test' })).toHaveCount(0);
+  const letter = await page.getByRole('link', { name: 'ann?bcc' }).getAttribute('href');
+  expect(letter).toMatch(/^mailto:ann%3Fbcc%3Deve@example\.test\?subject=[^?&]*$/);
+  await isFitForAPhone(page);
+  await shoot(page, testInfo, 'hostile');
+});
+
+test('the older messages come 50 at a time, and none is lost or doubled', async ({
+  page,
+  site,
+}, testInfo) => {
+  await makeKey(page, site);
+  await takeIn(page, messages(51));
+  await open(page);
+  await expect(page.getByText('51 messages, the newest first.')).toBeVisible();
+  await expect(items(page)).toHaveCount(50);
+  await isFitForAPhone(page);
+  await shoot(page, testInfo, '51-messages');
+
+  // Two more come in while the owner reads.
+  const now = { created_at: new Date().toISOString() };
+  await takeIn(page, messages(2, now));
+  const older = button(page, 'Show older messages');
+  await page.route('**/b/site/api/messages?*', (route) => route.abort());
+  await older.click();
+  await expect(page.getByRole('status')).toContainText('The site did not answer.');
+  await expect(items(page)).toHaveCount(50);
+  await expect(page.getByRole('status')).toBeInViewport();
+  await page.unroute('**/b/site/api/messages?*');
+  await older.click();
+  await expect(items(page)).toHaveCount(51);
+  await expect(items(page).last()).toContainText('Text 1');
+  await expect(items(page).last()).toBeFocused();
+  await expect(older).toHaveCount(0);
+  await expect(page.getByText('53 messages, the newest first.')).toBeVisible();
+  await expect(page.getByRole('status')).toContainText('New messages came in.');
+  await isFitForAPhone(page);
+  await shoot(page, testInfo, 'came-in');
+
+  await button(page, 'Look for new messages').click();
+  await expect(items(page).first()).toContainText('Visitor');
+  await expect(page.getByRole('status')).toBeEmpty();
+  await expect(items(page)).toHaveCount(50);
+  await expect(older).toBeVisible();
+});
+
+test('somebody who was signed out in between is asked for the key', async ({
+  page,
+  site,
+}, testInfo) => {
+  await makeKey(page, site);
+  await takeIn(page, messages(51));
+  await open(page);
+  await page.context().clearCookies();
+  await button(page, 'Show older messages').click();
+  await expect(heading(page)).toHaveText('Open your site');
+  await expect(page.getByRole('status')).toContainText('You were signed out.');
+  await expect(items(page)).toHaveCount(0);
+  await isFitForAPhone(page);
+  await shoot(page, testInfo, 'signed-out');
+});
+
+test.describe('elsewhere', () => {
+  test.use({ timezoneId: 'Pacific/Auckland', locale: 'de-DE' });
+
+  test("the time is the reader's own", async ({ page, site }) => {
+    await makeKey(page, site);
+    await takeIn(page, messages(1, { created_at: '2025-12-31T12:30:00.123456789Z' }));
+    await open(page);
+    await expect(items(page).locator('time')).toHaveText(/1\. Januar 2026.*01:30/);
+  });
+});

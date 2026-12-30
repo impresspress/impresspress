@@ -22,7 +22,8 @@
 //! is deleted only if nobody wanted it since it was judged.
 //!
 //! The owner has a page at `/b/site` ([`owner`]), which a key opens ([`keys`])
-//! and below it the addresses for publishing ([`publish`]).
+//! and below it the addresses for publishing ([`publish`]) and for the messages
+//! of the contact form ([`messages`]).
 //!
 //! The block is in no build that does not ask for it (feature `block-site`),
 //! and in no runtime that was not built through [`install`].
@@ -30,6 +31,7 @@
 pub mod config;
 pub mod guard;
 pub mod keys;
+mod messages;
 pub mod migrations;
 mod owner;
 mod page;
@@ -109,7 +111,7 @@ crate::impresspress_feature_block! {
             "wafer-run/database".into(),
             "wafer-run/storage".into(),
             "wafer-run/config".into(),
-            // The pages hold its form.
+            // The pages hold its form, and the owner reads its messages.
             "impresspress/contact".into(),
         ])
         .collections(TABLES.into_iter().map(CollectionSchema::new).collect())

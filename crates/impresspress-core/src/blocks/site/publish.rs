@@ -22,8 +22,7 @@ use super::{
 use crate::{
     http::{ok_json, ResponseBuilder},
     pages_site::Limits,
-    stored_content,
-    util::sha256_hex,
+    util::{at_most, sha256_hex},
 };
 
 #[derive(Serialize)]
@@ -135,7 +134,7 @@ pub(super) async fn put_file(
     let site = usize::try_from(limits.max_site_bytes).unwrap_or(usize::MAX);
     let most = limits.max_file_bytes.min(site);
     let declared = msg.header("content-length").parse().unwrap_or(0);
-    let bytes = match stored_content::at_most(most, declared, input).await {
+    let bytes = match at_most(most, declared, input).await {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Ok(refused(413, "too_large")),
         // It did not arrive whole.
