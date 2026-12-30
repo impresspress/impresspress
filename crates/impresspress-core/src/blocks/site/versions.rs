@@ -98,8 +98,8 @@ pub async fn live(ctx: &dyn Context) -> Result<Option<Version>, WaferError> {
     rows.records.first().map(decode).transpose()
 }
 
-/// The version `number`, `None` when it is not kept.
-async fn numbered(ctx: &dyn Context, number: i64) -> Result<Option<Version>, WaferError> {
+/// The row of the version `number`, `None` when it is not kept.
+async fn numbered(ctx: &dyn Context, number: i64) -> Result<Option<Record>, WaferError> {
     let rows = db_read::list_bounded(
         ctx,
         TABLE,
@@ -112,7 +112,7 @@ async fn numbered(ctx: &dyn Context, number: i64) -> Result<Option<Version>, Waf
     )
     .await
     .map_err(|e| db_failed("site: read a version", e))?;
-    rows.first().map(decode).transpose()
+    Ok(rows.into_iter().next())
 }
 
 /// Make `files` the live site.
@@ -142,6 +142,9 @@ pub async fn publish(
 /// Put the version before the live one back, as a new version. Done again, it
 /// goes one more step back. `base` is as in [`publish`].
 ///
+/// An earlier version that cannot be read is stepped over. When there are only
+/// such ones, that is the error.
+///
 /// The rules are not asked again: the version was online, and a limit can have
 /// been lowered since.
 pub async fn undo(
@@ -154,11 +157,25 @@ pub async fn undo(
     if number_of(live.as_ref()) != base {
         return Ok(Err(NotPublished::Outdated { live }));
     }
-    let back_to = live.map_or(0, |version| version.back_to);
-    let Some(earlier) = numbered(ctx, back_to).await? else {
-        return Ok(Err(NotPublished::NothingToUndo));
-    };
-    go_live(ctx, &writing, base, earlier.back_to, earlier.files).await
+    let mut back_to = live.map_or(0, |version| version.back_to);
+    let mut unread = None;
+    // As many as are kept.
+    for _ in 0..EARLIER_VERSIONS {
+        let Some(row) = numbered(ctx, back_to).await? else {
+            break;
+        };
+        match decode(&row) {
+            Ok(earlier) => {
+                return go_live(ctx, &writing, base, earlier.back_to, earlier.files).await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "site: undo steps over a version");
+                unread = Some(e);
+                back_to = row.i64_field("back_to");
+            }
+        }
+    }
+    unread.map_or(Ok(Err(NotPublished::NothingToUndo)), Err)
 }
 
 fn number_of(version: Option<&Version>) -> i64 {
@@ -280,8 +297,33 @@ pub(super) async fn drop_old(ctx: &dyn Context, _: &Writing<'_>) -> Result<(), W
         .map_err(|e| db_failed("site: delete old versions", e))
 }
 
-/// The SHA-256 of every file that a kept version names.
-pub(super) async fn named_files(ctx: &dyn Context) -> Result<HashSet<String>, WaferError> {
+/// The files that the kept versions name.
+pub(super) struct Named {
+    /// By SHA-256, those of every version that can be read.
+    pub files: HashSet<String>,
+    /// The versions that cannot be read. They may name any other file.
+    pub unread: Option<Unread>,
+}
+
+/// The versions whose lists of files cannot be read.
+pub(super) struct Unread {
+    /// The size of their files, which has a column of its own.
+    pub bytes: u64,
+    /// What is wrong with the last one.
+    pub error: WaferError,
+}
+
+impl Named {
+    /// Every file that a kept version names, an error when that is not known.
+    pub fn all(self) -> Result<HashSet<String>, WaferError> {
+        match self.unread {
+            Some(unread) => Err(unread.error),
+            None => Ok(self.files),
+        }
+    }
+}
+
+pub(super) async fn named_files(ctx: &dyn Context) -> Result<Named, WaferError> {
     let rows = db_read::list_bounded(
         ctx,
         TABLE,
@@ -292,11 +334,19 @@ pub(super) async fn named_files(ctx: &dyn Context) -> Result<HashSet<String>, Wa
     )
     .await
     .map_err(|e| db_failed("site: read the versions", e))?;
-    let mut named = HashSet::new();
+    let mut files = HashSet::new();
+    let mut unread: Option<Unread> = None;
     for row in &rows {
-        named.extend(decode(row)?.files.into_iter().map(|file| file.sha256));
+        match decode(row) {
+            Ok(version) => files.extend(version.files.into_iter().map(|file| file.sha256)),
+            Err(error) => {
+                let before = unread.map_or(0, |unread| unread.bytes);
+                let bytes = before + row.u64_field("total_bytes");
+                unread = Some(Unread { bytes, error });
+            }
+        }
     }
-    Ok(named)
+    Ok(Named { files, unread })
 }
 
 #[cfg(test)]

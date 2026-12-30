@@ -22,7 +22,7 @@ use wafer_run::{context::Context, ErrorCode, WaferError};
 use super::{
     config::{self, MOST_FILE_BYTES},
     versions::{self, FileEntry},
-    SiteShared, Writing,
+    SiteShared, Writing, EARLIER_VERSIONS,
 };
 use crate::{
     blocks::errors::db_failed,
@@ -42,10 +42,6 @@ const KEPT_UNNAMED: Duration = Duration::hours(24);
 /// How long after it was written a file may not be found yet: a store can take
 /// a while to show what it was given.
 const SHOWS_LATE: Duration = Duration::minutes(10);
-
-/// How long a file is left alone that somebody wants to publish: between that
-/// and the version that names it, only the publication knows of it.
-const BEING_PUBLISHED: Duration = Duration::minutes(1);
 
 /// `at` as the tables hold it: always the same number of digits, so that the
 /// texts sort as the times do.
@@ -71,11 +67,7 @@ pub async fn put(
     }
 
     let writing = shared.writing.lock().await;
-    if let Err(e) = make_room(ctx, &writing, sha256, size, limits.max_site_bytes).await {
-        // Unfinished uploads take more room than they should, until the
-        // clean-up a day later. That is no reason to refuse this one.
-        tracing::warn!(error = %e, "site: no room was made for an upload");
-    }
+    make_room(ctx, &writing, sha256, size, limits.max_site_bytes).await?;
     let now = timestamp(Utc::now());
     let row = [
         ("id", json!(sha256)),
@@ -127,8 +119,9 @@ pub async fn get(ctx: &dyn Context, sha256: &str) -> Result<Vec<u8>, WaferError>
 }
 
 /// Take the mark of a file that was written before `written_before`, unless it
-/// is written again in the meantime. A file that has none costs no write,
-/// however often it is asked for.
+/// is written again in the meantime. A time that is still to come, from before
+/// the clock was set back, says nothing and keeps no mark. A file that has none
+/// costs no write, however often it is asked for.
 async fn lose_mark(
     ctx: &dyn Context,
     sha256: &str,
@@ -140,7 +133,9 @@ async fn lose_mark(
         Err(e) => return Err(db_failed("site: read a file's mark", e)),
     };
     let stored_at = row.str_field("stored_at");
-    if stored_at.is_empty() || stored_at >= written_before {
+    let now = timestamp(Utc::now());
+    let written_since = written_before <= stored_at && stored_at <= now.as_str();
+    if stored_at.is_empty() || written_since {
         return Ok(());
     }
     take_mark(ctx, sha256, Some(("stored_at", stored_at)))
@@ -219,9 +214,17 @@ pub(super) async fn want(
 }
 
 /// Make room for the file `sha256` of `size` bytes among those no version
-/// names. Together they have at most `most` bytes, so uploads that nobody
-/// finished do not pile up. The ones wanted longest ago go. Those that may be
-/// on their way into a version stay ([`BEING_PUBLISHED`]).
+/// names. Together they have at most `most` bytes, the size of a site, so
+/// uploads that nobody finished do not pile up. The ones wanted longest ago go.
+///
+/// Files that cannot be deleted make no others go in their place. With them,
+/// the unnamed files have at most twice the size of a site.
+///
+/// Beside a version that cannot be read nothing is deleted, since it may name
+/// any file. That lasts until it is out of reach of *Undo*, and each of up to
+/// [`EARLIER_VERSIONS`] publications before that can leave the files of the
+/// version it drops. So those have room, beside twice the size of a site and
+/// what the versions that cannot be read had themselves.
 async fn make_room(
     ctx: &dyn Context,
     writing: &Writing<'_>,
@@ -240,29 +243,52 @@ async fn make_room(
     let mut unnamed = db_read::list_every(ctx, TABLE, Vec::new())
         .await
         .map_err(|e| db_failed("site: read the files", e))?;
+    let now = timestamp(Utc::now());
     let named = versions::named_files(ctx).await?;
-    if named.contains(sha256) {
+    if named.files.contains(sha256) {
         return Ok(());
     }
-    unnamed.retain(|row| row.id != sha256 && !named.contains(&row.id));
-    unnamed.sort_by(|a, b| a.str_field("wanted_at").cmp(b.str_field("wanted_at")));
+    unnamed.retain(|row| row.id != sha256 && !named.files.contains(&row.id));
     let mut taken: u64 = unnamed.iter().map(|row| row.u64_field("size")).sum();
-    let left_alone = timestamp(Utc::now() - BEING_PUBLISHED);
-    let can_go = unnamed
-        .iter()
-        .take_while(|row| row.str_field("wanted_at") < left_alone.as_str());
-    let mut failed = Ok(());
-    for row in can_go {
+    let too_much = |why: &str| {
+        let message = format!(
+            "there is no room for the file: {why}. Try again later, or allow a larger site"
+        );
+        Err(WaferError::new(ErrorCode::ResourceExhausted, message))
+    };
+    if let Some(unread) = named.unread {
+        let room = unread.bytes + (EARLIER_VERSIONS as u64 + 2) * most;
+        if taken + size > room {
+            return too_much("an earlier version cannot be read, so no old files are deleted");
+        }
+        return Ok(());
+    }
+
+    // A time still to come is from before the clock was set back: the oldest.
+    unnamed.sort_by_key(|row| {
+        let wanted_at = row.str_field("wanted_at").to_string();
+        (wanted_at <= now, wanted_at)
+    });
+    let mut stuck = 0;
+    for row in &unnamed {
         if taken + size <= most {
             break;
         }
+        let bytes = row.u64_field("size");
         match delete(ctx, writing, row).await {
-            Ok(true) => taken -= row.u64_field("size"),
+            Ok(true) => taken -= bytes,
             Ok(false) => {}
-            Err(e) => failed = Err(e),
+            Err(e) => {
+                tracing::warn!(sha256 = row.id, error = %e, "site: an unfinished upload stays");
+                taken -= bytes;
+                stuck += bytes;
+            }
         }
     }
-    failed
+    if taken + stuck + size > 2 * most {
+        return too_much("older uploads that are in no version cannot be deleted");
+    }
+    Ok(())
 }
 
 /// Delete the file of `row`, which no version names, unless somebody wants it
@@ -290,7 +316,8 @@ async fn delete(ctx: &dyn Context, _: &Writing<'_>, row: &Record) -> Result<bool
 }
 
 /// Delete the versions that *Undo* does not reach, and the files that no kept
-/// version names and nobody wanted in the 24 hours before `now`.
+/// version names and nobody wanted in the 24 hours before `now`. For a file
+/// that was wanted at a time still to come, the 24 hours begin `now`.
 ///
 /// A file that cannot be deleted does not keep the others from going. The
 /// error of the last one is the answer.
@@ -310,6 +337,17 @@ pub(super) async fn clean_up_held(
     now: DateTime<Utc>,
 ) -> Result<(), WaferError> {
     versions::drop_old(ctx, writing).await?;
+    // Such a time is from before the clock was set back, or from a publication
+    // of this very moment, which must keep its files.
+    let to_come = Filter {
+        field: "wanted_at".into(),
+        operator: FilterOp::GreaterThan,
+        value: json!(timestamp(now)),
+    };
+    let wanted_now = json_map(json!({ "wanted_at": timestamp(now) }));
+    db::update_by_filters(ctx, TABLE, vec![to_come], wanted_now)
+        .await
+        .map_err(|e| db_failed("site: correct when files were wanted", e))?;
     let unwanted = Filter {
         field: "wanted_at".into(),
         operator: FilterOp::LessThan,
@@ -322,7 +360,7 @@ pub(super) async fn clean_up_held(
     if candidates.is_empty() {
         return Ok(());
     }
-    let named = versions::named_files(ctx).await?;
+    let named = versions::named_files(ctx).await?.all()?;
     let mut failed = Ok(());
     for row in candidates.iter().filter(|row| !named.contains(&row.id)) {
         if let Err(e) = delete(ctx, writing, row).await {

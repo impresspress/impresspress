@@ -877,10 +877,8 @@ async fn unfinished_uploads_make_way_for_a_new_one() {
     let part = |name: char| name.to_string().repeat(400 * 1024);
     let live = part('a');
     site.publish(0, &[("index.html", &live)]).await;
-    for (name, minutes) in [('b', 5), ('c', 4), ('d', 3)] {
+    for name in ['b', 'c', 'd'] {
         site.put(&part(name)).await;
-        let earlier = Utc::now() - Duration::minutes(minutes);
-        site.set_time(&part(name), "wanted_at", earlier).await;
     }
     assert_eq!(site.stored(&live).await, (true, Some(1)));
     assert_eq!(site.stored(&part('b')).await, (false, None));
@@ -1289,31 +1287,18 @@ async fn a_file_that_somebody_sends_while_it_is_deleted_is_asked_for_again() {
     assert_eq!(site.stored("first page").await, (false, Some(0)));
 }
 
-/// What somebody wants to publish this minute can be on its way into a version
-/// that this process does not see yet.
-#[tokio::test]
-async fn room_is_not_made_with_what_is_being_published() {
-    let mut site = Site::new().await;
-    site.ctx.set_config(config::MAX_SITE_MB_KEY, "1");
-    let part = |name: &str| name.repeat(400 * 1024);
-    for name in ["a", "b", "c"] {
-        site.put(&part(name)).await;
-    }
-    for name in ["a", "b", "c"] {
-        assert_eq!(site.stored(&part(name)).await, (true, Some(1)), "{name}");
-    }
-}
-
 #[tokio::test]
 async fn a_file_that_cannot_be_deleted_stops_nobody() {
     let mut site = Site::new().await;
     site.ctx.set_config(config::MAX_SITE_MB_KEY, "1");
+    site.ctx.set_config(config::MAX_FILE_KB_KEY, "1024");
     let part = |name: &str| name.repeat(400 * 1024);
     for (name, hours) in [("a", 27), ("b", 26)] {
         site.put(&part(name)).await;
         let earlier = Utc::now() - Duration::hours(hours);
         site.set_time(&part(name), "wanted_at", earlier).await;
     }
+    site.put("small").await;
     let stuck = sha256_hex(part("a").as_bytes());
     let refuse = || {
         let block = SiteBlock::BLOCK_NAME;
@@ -1321,17 +1306,16 @@ async fn a_file_that_cannot_be_deleted_stops_nobody() {
             .fail_next_storage_delete_of(block, FOLDER, &stuck, "it stays");
     };
     refuse();
-    site.put(&part("c")).await;
+    site.put(&part("cc")).await;
     assert_eq!(site.stored(&part("a")).await, (true, Some(0)));
     assert_eq!(site.stored(&part("b")).await, (false, None));
-    assert_eq!(site.stored(&part("c")).await, (true, Some(1)));
+    assert_eq!(site.stored(&part("cc")).await, (true, Some(1)));
 
-    site.put("small").await;
     refuse();
     let stopped = site.clean_up_after(25).await;
     assert!(stopped.is_err());
     assert_eq!(site.stored(&part("a")).await, (true, Some(0)));
-    assert_eq!(site.stored(&part("c")).await, (false, None));
+    assert_eq!(site.stored(&part("cc")).await, (false, None));
     assert_eq!(site.stored("small").await, (false, None));
     site.clean_up_after(25).await.expect("it goes now");
     assert_eq!(site.stored(&part("a")).await, (false, None));
@@ -1346,16 +1330,196 @@ async fn an_earlier_version_that_cannot_be_read_stops_no_publication() {
     let part = |name: &str| name.repeat(400 * 1024);
     site.publish(0, &[("index.html", &part("a"))]).await;
     site.publish(1, &[("index.html", &part("b"))]).await;
-    for name in ["a", "b"] {
-        let earlier = Utc::now() - Duration::minutes(5);
-        site.set_time(&part(name), "wanted_at", earlier).await;
-    }
     damage_version(&site, 1).await;
     site.publish(2, &[("index.html", &part("c"))]).await;
     assert_eq!(site.page("/").await, (200, part("c")));
     for name in ["a", "b", "c"] {
         assert_eq!(site.stored(&part(name)).await, (true, Some(1)), "{name}");
     }
+}
+
+/// A page of a megabyte, another one for each `n`.
+fn megabyte(n: i64) -> String {
+    format!("{n:04}{}", "x".repeat(1024 * 1024 - 4))
+}
+
+/// Until a version that cannot be read is out of reach of *Undo*, every
+/// publication leaves the files of the version it drops. There is room for
+/// them, and then they go.
+#[tokio::test]
+async fn a_site_outlives_a_version_that_cannot_be_read() {
+    let mut site = Site::new().await;
+    site.ctx.set_config(config::MAX_SITE_MB_KEY, "1");
+    site.ctx.set_config(config::MAX_FILE_KB_KEY, "1024");
+    for number in 1..=41 {
+        let page = megabyte(number);
+        site.publish(number - 1, &[("index.html", &page)]).await;
+        if number == 21 {
+            damage_version(&site, 20).await;
+        }
+    }
+    assert_eq!(site.kept().await, Vec::from_iter(21..=41));
+    site.clean_up_after(25).await.expect("all can be read");
+    assert_eq!(site.stored(&megabyte(20)).await, (false, None));
+    assert_eq!(site.stored(&megabyte(21)).await, (true, Some(1)));
+}
+
+/// What such a version names is not known, how much it had is.
+#[tokio::test]
+async fn uploads_beside_a_version_that_cannot_be_read_have_an_end() {
+    let mut site = Site::new().await;
+    site.ctx.set_config(config::MAX_SITE_MB_KEY, "1");
+    site.ctx.set_config(config::MAX_FILE_KB_KEY, "1024");
+    site.publish(0, &[("index.html", &megabyte(0))]).await;
+    site.publish(1, FIRST).await;
+    damage_version(&site, 1).await;
+    for n in 1..=22 {
+        site.put(&megabyte(n)).await;
+    }
+    let refused = site.put_as(&site.ctx, &megabyte(23)).await;
+    let refused = refused.expect_err("there is no room");
+    assert_eq!(refused.code, ErrorCode::ResourceExhausted);
+    assert!(refused
+        .message
+        .contains("an earlier version cannot be read"));
+    assert_eq!(site.stored(&megabyte(23)).await, (false, None));
+    // A file that a version is known to name takes no more room.
+    site.put("first page").await;
+}
+
+/// Files that cannot be deleted are no reason to refuse an upload until the
+/// unnamed ones have twice the size of a site.
+#[tokio::test]
+async fn uploads_that_cannot_be_deleted_have_an_end() {
+    let mut site = Site::new().await;
+    site.ctx.set_config(config::MAX_SITE_MB_KEY, "1");
+    let outage = WaferError::new(ErrorCode::Internal, "it stays");
+    let block = "wafer-run/storage";
+    let failing = vec!["storage.delete"];
+    let stuck = FailingServiceOpContext::failing_with(site.ctx.clone(), block, failing, outage);
+    let part = |name: &str| name.repeat(400 * 1024);
+    for name in ["a", "b", "c", "d", "e"] {
+        site.put_as(&stuck, &part(name)).await.expect(name);
+    }
+    let refused = site.put_as(&stuck, &part("f")).await;
+    let refused = refused.expect_err("there is no room");
+    assert_eq!(refused.code, ErrorCode::ResourceExhausted);
+    assert!(refused.message.contains("cannot be deleted"));
+    assert_eq!(site.stored(&part("f")).await, (false, None));
+
+    site.put(&part("f")).await;
+    for (name, stored) in [("a", None), ("d", None), ("e", Some(1)), ("f", Some(1))] {
+        assert_eq!(site.stored(&part(name)).await, (stored.is_some(), stored));
+    }
+}
+
+/// Such a file does not make an upload throw out its own first files.
+#[tokio::test]
+async fn a_file_that_cannot_be_deleted_costs_an_upload_nothing() {
+    let mut site = Site::new().await;
+    site.ctx.set_config(config::MAX_SITE_MB_KEY, "1");
+    let part = |name: &str| name.repeat(400 * 1024);
+    let stuck = sha256_hex(part("a").as_bytes());
+    for name in ["a", "b", "c"] {
+        let block = SiteBlock::BLOCK_NAME;
+        site.ctx
+            .fail_next_storage_delete_of(block, FOLDER, &stuck, "it stays");
+        site.put(&part(name)).await;
+    }
+    assert_eq!(site.stored(&part("a")).await, (true, Some(0)));
+    let files = [("index.html", part("b")), ("cake.html", part("c"))];
+    let files = files.each_ref().map(|(path, page)| (*path, page.as_str()));
+    let published = versions::publish(&site.ctx, &site.shared, 0, entries(&files)).await;
+    published
+        .expect("the database works")
+        .expect("both files are stored");
+}
+
+/// The clock was set back: a file seems to be written tomorrow. When it is
+/// damaged or gone, publishing the same pages still puts it right.
+#[tokio::test]
+async fn a_file_written_at_a_time_to_come_comes_back_too() {
+    for damaged in [true, false] {
+        let site = Site::new().await;
+        site.publish(0, FIRST).await;
+        let tomorrow = Utc::now() + Duration::days(1);
+        site.set_time("first page", "stored_at", tomorrow).await;
+        if damaged {
+            let sha256 = sha256_hex(b"first page");
+            site.ctx
+                .storage_put(SiteBlock::BLOCK_NAME, FOLDER, &sha256, b"garbage", "x/y")
+                .await
+                .expect("damage it");
+        } else {
+            site.lose("first page").await;
+        }
+        says(&site.ask("/").await, 503, "cannot be shown right now");
+        assert_eq!(site.stored("first page").await, (damaged, Some(0)));
+        site.publish(1, FIRST).await;
+        assert_eq!(site.page("/").await, (200, "first page".into()));
+    }
+}
+
+/// The clock was set back: an unfinished upload seems to be wanted next month.
+/// It goes a day after the clean-up that finds it, not a day after that month.
+#[tokio::test]
+async fn an_upload_wanted_at_a_time_to_come_goes_too() {
+    let site = Site::new().await;
+    let next_month = Utc::now() + Duration::days(30);
+    for page in ["first page", "unfinished"] {
+        site.put(page).await;
+    }
+    site.publish(0, FIRST).await;
+    for page in ["first page", "unfinished"] {
+        site.set_time(page, "wanted_at", next_month).await;
+    }
+    site.clean_up_after(0).await.expect("clean up");
+    assert_eq!(site.stored("unfinished").await, (true, Some(1)));
+    site.clean_up_after(25).await.expect("clean up");
+    assert_eq!(site.stored("unfinished").await, (false, None));
+    assert_eq!(site.stored("first page").await, (true, Some(1)));
+}
+
+/// It is also the first to make way for a new one.
+#[tokio::test]
+async fn an_upload_wanted_at_a_time_to_come_makes_way_first() {
+    let mut site = Site::new().await;
+    site.ctx.set_config(config::MAX_SITE_MB_KEY, "1");
+    let part = |name: &str| name.repeat(400 * 1024);
+    site.put(&part("a")).await;
+    let tomorrow = Utc::now() + Duration::days(1);
+    site.set_time(&part("a"), "wanted_at", tomorrow).await;
+    site.put(&part("b")).await;
+    site.put(&part("c")).await;
+    assert_eq!(site.stored(&part("a")).await, (false, None));
+    assert_eq!(site.stored(&part("b")).await, (true, Some(1)));
+    assert_eq!(site.stored(&part("c")).await, (true, Some(1)));
+}
+
+/// *Undo* steps over a version that cannot be read, to the one before it, and
+/// goes on from there.
+#[tokio::test]
+async fn undo_steps_over_a_version_that_cannot_be_read() {
+    let site = Site::new().await;
+    site.publish_many(5).await;
+    damage_version(&site, 4).await;
+    damage_version(&site, 3).await;
+    assert_eq!(site.undo(5).await.expect("version 2").number, 6);
+    assert_eq!(site.page("/").await, (200, "page 2".into()));
+    assert_eq!(site.undo(6).await.expect("version 1").number, 7);
+    assert_eq!(site.page("/").await, (200, "page 1".into()));
+    assert_eq!(site.undo(7).await, Err(NotPublished::NothingToUndo));
+}
+
+/// With nothing else to go back to, the damage is said and not hidden.
+#[tokio::test]
+async fn undo_to_nothing_but_damage_is_an_error() {
+    let site = Site::new().await;
+    site.publish_many(2).await;
+    damage_version(&site, 1).await;
+    let stopped = versions::undo(&site.ctx, &site.shared, 2).await;
+    assert_eq!(stopped.expect_err("damaged").code, ErrorCode::DataLoss);
+    assert_eq!(site.page("/").await, (200, "page 2".into()));
 }
 
 /// Sending a file again is wanting it.
