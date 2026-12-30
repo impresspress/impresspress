@@ -96,5 +96,6 @@ export const { letterTo, messagesFrom, showMessages } = await import(load('messa
 export const { dateOf, isolated } = await import(load('words.js'));
 export const { listOf, sendMissing } = await import(load('changes.js'));
 export const { addressOf, fileNames, kindOf, textOf } = await import(load('markup.js'));
-export const { choices, closed, pageForFrame, withPictures } = await import(load('preview.js'));
+export const { choices, closed, filesOf, namesBeside, pageForFrame, withNames, withPictures } =
+  await import(load('preview.js'));
 export const { describeLead, leadsOf, newLeads, refreshesTo } = await import(load('leads.js'));

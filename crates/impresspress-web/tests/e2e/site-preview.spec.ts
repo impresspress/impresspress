@@ -691,7 +691,7 @@ test('many and long addresses stay readable on a phone', async ({ page, site, sa
   }
   await expect(tab.getByRole('button', { name: /^Show more/ })).toBeHidden();
   await expect(leads(tab).last()).toContainText(
-    'Named in a form, which sends nothing on your site: forms.example',
+    'A form that will not work on your site. It names: forms.example',
   );
   const strange = leads(tab).filter({ hasText: 'evil.example' });
   await expect(strange.locator('strong')).toHaveText(`${'long.'.repeat(30)}evil.example`);

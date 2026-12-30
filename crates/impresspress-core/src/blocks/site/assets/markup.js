@@ -91,9 +91,13 @@ export function readXml(text) {
 
 /** Every element of `root`, with those that a browser draws out of a `<template>`. */
 export function* elementsOf(root) {
-  for (const element of root.querySelectorAll('*')) {
-    yield element;
-    if (element.content?.querySelectorAll) yield* elementsOf(element.content);
+  const roots = [root];
+  // It gets longer while it is gone through.
+  for (const one of roots) {
+    for (const element of one.querySelectorAll('*')) {
+      yield element;
+      if (element.content?.querySelectorAll) roots.push(element.content);
+    }
   }
 }
 

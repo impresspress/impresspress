@@ -61,11 +61,15 @@ const MOST = 16 * 1024 * 1024;
 /** What each time costs besides, so that empty files have an end too. */
 const EACH = 1000;
 
+/** How deep stylesheets import each other. Each is written into all those above it. */
+const DEEPEST = 50;
+
 /** How often a page is read until it stays the same. */
 const READINGS = 5;
 
 // Each of these matches to its end or to the end of the text, whatever the
-// text is, so no style can keep the page busy. A string ends with its line too.
+// text is, and so the time that a style takes grows only with its length (the
+// tests measure it). A string ends with its line too.
 const ESCAPE = String.raw`\\(?:\r\n|[^])?`;
 const STRING = ['"', "'"]
   .map((quote) => String.raw`${quote}(?:[^${quote}\\\n\r\f]+|${ESCAPE})*${quote}?`)
@@ -95,6 +99,13 @@ const OPEN_IN_CSS = new RegExp(
 );
 const CLOSES = { '{': '}', '(': ')', '[': ']' };
 
+/** Whether the backslashes at the end of `text` leave one without its partner. */
+function endsInEscape(text) {
+  let end = text.length;
+  while (text[end - 1] === '\\') end -= 1;
+  return (text.length - end) % 2 === 1;
+}
+
 /**
  * The stylesheet `css` with an end to all that is open where it ends, as a
  * browser reads a file. Other rules can come after it and around it then.
@@ -109,7 +120,7 @@ export function closed(css) {
     // It would end what is around the stylesheet. This is as wrong, and does not.
     else if (part === '}' && open.length === 0) return '!';
     if (more.at(-3) + part.length < css.length) return part;
-    const isEscaping = /\\*$/.exec(part)[0].length % 2 === 1;
+    const isEscaping = endsInEscape(part);
     if (comment === '') end = '*/';
     else if (double === '') end = isEscaping ? '\n"' : '"';
     else if (single === '') end = isEscaping ? "\n'" : "'";
@@ -155,7 +166,7 @@ function base64(bytes) {
 }
 
 /** What pages take of `files`, which are those of the site at `origin`. */
-function filesOf(files, origin) {
+export function filesOf(files, origin) {
   const byPath = new Map(files.map(({ path, bytes }) => [path, bytes]));
   const encoded = new Map();
   const drawings = new Map();
@@ -232,6 +243,10 @@ function filesOf(files, origin) {
   function imported(written, how, base, within) {
     const path = find(written, base, ['css']);
     if (!path || within.includes(path)) return '';
+    if (within.length >= DEEPEST) {
+      isWhole = false;
+      return '';
+    }
     const text = closed(textOf(byPath.get(path)));
     return underConditions(css(text, addressOf(path, origin), [...within, path]), how);
   }
@@ -240,8 +255,11 @@ function filesOf(files, origin) {
   function drawing(written, base) {
     const path = named(written, base);
     if (!path || kindOf(path) !== 'svg') return null;
-    if (!drawings.has(path)) drawings.set(path, readXml(textOf(byPath.get(path))));
-    return { path, read: drawings.get(path) };
+    if (!drawings.has(path)) {
+      const read = readXml(textOf(byPath.get(path)));
+      drawings.set(path, { path, read, hasStyles: Boolean(read?.querySelector('style')) });
+    }
+    return drawings.get(path);
   }
 
   return {
@@ -279,6 +297,25 @@ const isUse = (element) => element.namespaceURI === SVG && element.localName ===
 const drawnFrom = (element) =>
   element.getAttribute('href') ?? element.getAttributeNS(XLINK, 'href') ?? '';
 
+/** What gives one name after another that is not in `text`. */
+export function namesBeside(text) {
+  const taken = new Set(text.match(/drawing\d+/g));
+  let next = 0;
+  return () => {
+    while (taken.has(`drawing${next}`)) next += 1;
+    next += 1;
+    return `drawing${next - 1}`;
+  };
+}
+
+/** The attribute `value` with the name that `nameOf` gives each `url(#part)` in it. */
+export function withNames(value, nameOf) {
+  return value.replace(/url\(\s*["']?(#[^"'()\s]+)["']?\s*\)/gi, (all, hash) => {
+    const name = nameOf(hash);
+    return name ? `url(#${name})` : all;
+  });
+}
+
 /**
  * Bring into `page` what it uses of drawings in other files, such as the icons
  * of a site. Each part is there once, under a name that the page does not have,
@@ -287,9 +324,7 @@ const drawnFrom = (element) =>
 function bringDrawings(page, base, site) {
   const uses = [...elementsOf(page)].filter((it) => isUse(it) && !/^(#|$)/.test(drawnFrom(it)));
   if (uses.length === 0 || !page.body) return;
-  const text = page.documentElement.outerHTML;
-  let mark = 'drawing';
-  while (text.includes(mark)) mark += '-';
+  const newName = namesBeside(page.documentElement.outerHTML);
   const names = new Map();
   const around = page.createElementNS(SVG, 'svg');
   around.setAttribute('style', 'position: absolute; width: 0; height: 0');
@@ -299,7 +334,7 @@ function bringDrawings(page, base, site) {
 
   /** The name in `page` of the part that `written` means, or `null`. */
   const bring = (written, from) => {
-    const { path, read } = site.drawing(written, from) ?? {};
+    const { path, read, hasStyles } = site.drawing(written, from) ?? {};
     if (!read) return null;
     const hash = resolve(written, from).hash.slice(1);
     const id = decoded(hash) ?? hash;
@@ -308,19 +343,17 @@ function bringDrawings(page, base, site) {
     if (names.has(key)) return names.get(key);
     const part = id ? read.getElementById(id) : null;
     // Its styles are for the whole file, and those of `page` are not for it.
-    if (part && read.querySelector('style')) site.leaveOut();
-    if (!part || !site.hasRoom(part.outerHTML.length)) return null;
-    const name = `${mark}${names.size}`;
+    if (part && hasStyles) site.leaveOut();
+    // Without room nothing is written any more, not even to know its length.
+    if (!part || !site.hasRoom(0) || !site.hasRoom(part.outerHTML.length)) return null;
+    const name = newName();
     names.set(key, name);
     const copy = page.importNode(part, true);
     const address = addressOf(path, base.origin);
     for (const element of [copy, ...copy.querySelectorAll('*')]) {
       element.removeAttribute('id');
       for (const { name: attribute, value } of [...element.attributes]) {
-        const here = value.replace(/url\(\s*["']?(#[^"')]+)["']?\s*\)/gi, (all, hash) => {
-          const other = bring(hash, address);
-          return other ? `url(#${other})` : all;
-        });
+        const here = withNames(value, (hash) => bring(hash, address));
         if (here !== value) element.setAttribute(attribute, here);
       }
       const drawn = drawnFrom(element);
@@ -380,10 +413,8 @@ export function isHarmless(html) {
   return policies <= 1;
 }
 
-/** The page `text`, whose address is `address`, as the frame shows it, or `null`. */
-function rewritten(text, address, site) {
-  const first = readPage(text);
-  if (!first) return null;
+/** The page `first`, whose address is `address`, as the frame shows it, or `null`. */
+function rewritten(first, address, site) {
   bringDrawings(first, baseOf(first, address), site);
   const page = steady(first);
   if (!page) return null;
@@ -417,7 +448,8 @@ function rewritten(text, address, site) {
     // A page of its own is in no frame of the site's pages (`pages_site.rs`).
     if (isHtml(element, 'iframe', 'frame')) element.removeAttribute('src');
     if (the('srcdoc') !== null) {
-      const inner = rewritten(the('srcdoc'), base, site);
+      const read = readPage(the('srcdoc'));
+      const inner = read && rewritten(read, base, site);
       if (inner === null) {
         element.removeAttribute('srcdoc');
         site.leaveOut();
@@ -456,9 +488,10 @@ function rewritten(text, address, site) {
 export function pageForFrame(path, files, origin) {
   const site = filesOf(files, origin);
   const { bytes } = files.find((file) => file.path === path);
-  const text = textOf(bytes);
-  const html = rewritten(text, addressOf(path, origin), site);
-  return { html, isWhole: site.isWhole(), isOld: readPage(text)?.compatMode === 'BackCompat' };
+  const page = readPage(textOf(bytes));
+  const isOld = page?.compatMode === 'BackCompat';
+  const html = page && rewritten(page, addressOf(path, origin), site);
+  return { html, isWhole: site.isWhole(), isOld };
 }
 
 /** The pages of `files` by what `check` says of them, the start page first. */

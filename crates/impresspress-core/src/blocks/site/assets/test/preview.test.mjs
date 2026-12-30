@@ -7,10 +7,13 @@ import {
   addressOf,
   choices,
   closed,
+  filesOf,
   fileNames,
+  namesBeside,
   pageForFrame,
   scripts,
   textOf,
+  withNames,
   withPictures,
 } from './load.mjs';
 
@@ -93,18 +96,103 @@ test('a stylesheet is closed where it ends', () => {
   }
 });
 
+/** What reads a style or an attribute, with how a text for it can begin. */
+const READERS = [
+  // This one closes the stylesheet, and then looks for what it names.
+  [
+    (text) =>
+      filesOf([{ path: 'a.css', bytes: bytes(text) }], ORIGIN).imported('/a.css', '', ORIGIN, []),
+    ['', '"', 'url(', 'image-set(', '@import "b.css" supports(', '@import url('],
+  ],
+  [
+    (text) =>
+      filesOf([{ path: 'a.css', bytes: bytes('') }], ORIGIN).imported('/a.css', text, ORIGIN, []),
+    ['', 'supports(', 'layer('],
+  ],
+  [(text) => withPictures(text, () => null), ['', 'a']],
+  [(text) => withNames(text, () => 'x'), ['', 'url(#a']],
+  [(text) => namesBeside(text)(), ['', 'drawing']],
+];
+
+test('the time for a style or an attribute grows only with its length', () => {
+  const over = [];
+  for (const [reader, starts] of READERS) {
+    for (const start of starts) {
+      for (const part of [
+        ...['\\', '"', "'", '\\"', '(', '[', '{', '}', ')', ',', ' ', '\n', '-', '1', '/*'],
+        ...['url(', 'url(#', 'url(#a ', 'image-set(', '@import ', '@import "b"', 'drawing'],
+      ]) {
+        const text = `${start}${part.repeat(2 ** 19 / part.length)}x`;
+        const began = performance.now();
+        reader(text);
+        const took = Math.round(performance.now() - began);
+        // Each takes less than a second, and one that is not in step with the
+        // length of the text takes a minute.
+        if (took > 5000) over.push([String(reader), start, part, took]);
+      }
+    }
+  }
+  assert.deepEqual(over, []);
+});
+
+test('stylesheets that import each other end somewhere', () => {
+  const files = Array.from({ length: 2000 }, (_, n) => ({
+    path: `${n}.css`,
+    bytes: bytes(`@import "${n + 1}.css"; a { top: ${n}px }`),
+  }));
+  const site = filesOf(files, ORIGIN);
+  assert.match(site.imported('/1.css', '', ORIGIN, []), /top: 40px/);
+  assert.equal(site.isWhole(), false);
+});
+
+test('a drawing gets names that the page does not have', () => {
+  const next = namesBeside('<i id="drawing0"></i><i id="drawing2"></i>');
+  assert.deepEqual([next(), next(), next()], ['drawing1', 'drawing3', 'drawing4']);
+  assert.equal(
+    withNames(`url(#a) url( "#b" ) url('#c')`, (hash) => (hash === '#c' ? null : `${hash[1]}1`)),
+    `url(#a1) url(#b1) url('#c')`,
+  );
+});
+
 test('the scripts have nothing that Safari 15.4 does not know', () => {
+  const generators = Object.values(scripts).flatMap((source) =>
+    [...source.matchAll(/function\*\s*(\w+)/g)].map(([, name]) => name),
+  );
+  // What gives an iterator, and its arguments.
+  const iterator = String.raw`(?:(?<!\bObject)\.(?:values|keys|entries|matchAll)|\b(?:${generators.join('|')}))\((?:[^()]|\([^()]*\))*\)`;
   const newer = new RegExp(
     [
       String.raw`\(\?<[=!]`,
-      String.raw`\.(toSorted|toReversed|toSpliced|with|isWellFormed|toWellFormed|checkVisibility|setHTML\w*|union|difference|intersection|toBase64|toHex)\(`,
-      String.raw`\b(AbortSignal\.(timeout|any)|URL\.(canParse|parse)|Promise\.(withResolvers|try)|Array\.fromAsync|(Object|Map)\.groupBy|Set(Union)?\.from)\b`,
+      String.raw`\(\?(?=[a-z-])[a-z]*-?[a-z]*:`,
+      String.raw`\.(toSorted|toReversed|toSpliced|with|isWellFormed|toWellFormed|checkVisibility|setHTML\w*|toBase64|toHex)\(`,
+      String.raw`\.(union|difference|intersection|symmetricDifference|isSubsetOf|isSupersetOf|isDisjointFrom)\(`,
+      String.raw`\b(AbortSignal\.(timeout|any)|URL\.(canParse|parse)|Promise\.(withResolvers|try)|Array\.fromAsync|(Object|Map)\.groupBy|Iterator\.\w+)\b`,
       String.raw`\b(requestIdleCallback|scheduler\.|new CSSStyleSheet|showPopover|static \{)`,
       String.raw`/[dgimsuy]*v[dgimsuy]*[;,)]`,
+      String.raw`\b(with|assert):?\s*\{\s*['"]?type`,
+      String.raw`\.toArray\(`,
+      String.raw`${iterator}\s*\.\w+\(`,
     ].join('|'),
   );
-  for (const known of ['/(?<=a)b/', 'a.toSorted()', 'AbortSignal.timeout(1)', '/a/v;']) {
-    assert.match(known, newer);
+  for (const example of [
+    ...['/(?<=a)b/', 'a.toSorted()', 'AbortSignal.timeout(1)', '/a/v;'],
+    ...['map.values().map(f)', 'a.entries().toArray()', 'Iterator.from(a)', 'it.toArray()'],
+    ...['a.keys()\n    .filter(f)', 'text.matchAll(f(a)).map(g)', 'elementsOf(page).some(f)'],
+    ...['a.isSubsetOf(b)', 'a.isSupersetOf(b)', 'a.isDisjointFrom(b)', 'a.union(b)'],
+    ...['a.intersection(b)', 'a.difference(b)', 'a.symmetricDifference(b)'],
+    ...['/(?i:a)/', '/(?-i:a)/', '/(?i-s:a)/'],
+    ...[
+      'import a from "./a.json" with { type: "json" }',
+      "import('./a', { with: { type: 'json' } })",
+    ],
+  ]) {
+    assert.match(example, newer);
+  }
+  for (const known of [
+    ...['Object.values(a).map(f)', 'Object.entries(f(a)).map(g)', '[...a.values()].map(f)'],
+    ...['/(?:a)(?=b)(?!c)(?<d>e)/', 'for (const a of b.values()) f(a)'],
+  ]) {
+    assert.doesNotMatch(known, newer);
   }
   for (const [name, source] of Object.entries(scripts)) {
     assert.equal(newer.exec(source)?.[0], undefined, name);

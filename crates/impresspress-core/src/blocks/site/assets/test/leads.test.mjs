@@ -142,7 +142,7 @@ test('whose address it is comes first', () => {
   ]);
   assert.deepEqual(
     said('form', 'https://a.example/x')[0],
-    'Named in a form, which sends nothing on your site: a.example',
+    'A form that will not work on your site. It names: a.example',
   );
   assert.deepEqual(said('phone', 'tel:+4930123'), ['Phone call to +4930123', '']);
   assert.deepEqual(said('other', 'whatsapp://send?x=1')[0], 'Link to whatsapp://send?x=1');

@@ -43,7 +43,7 @@ const KINDS = [
   ['other', 'Link to '],
   ['web', 'Link to '],
   // The policy of the site's pages has `form-action 'none'`.
-  ['form', 'Named in a form, which sends nothing on your site: '],
+  ['form', 'A form that will not work on your site. It names: '],
 ];
 
 /** The address in the `content` of a refresh, by the rule that browsers have. */
