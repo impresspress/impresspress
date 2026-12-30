@@ -79,7 +79,7 @@ function* addressesIn(root) {
 function kindOfLead(how, { protocol }) {
   if (how !== 'link') return how;
   if (protocol === 'mailto:') return 'mail';
-  if (protocol === 'tel:' || protocol === 'sms:') return 'phone';
+  if (protocol === 'tel:') return 'phone';
   return protocol === 'https:' || protocol === 'http:' ? 'web' : 'other';
 }
 

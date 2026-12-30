@@ -53,7 +53,7 @@ class StubElement {
     return new StubElement(this.name);
   }
   replaceWith(other) {
-    this.replacedBy = other;
+    if (other !== this) this.replacedBy = other;
   }
   remove() {
     this.isGone = true;

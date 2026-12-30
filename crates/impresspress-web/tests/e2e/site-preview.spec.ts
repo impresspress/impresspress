@@ -94,7 +94,12 @@ async function inPage<Asked, Made>(
   return (await module.evaluate(make as any, asked)) as Made;
 }
 
-test('the bakery is seen as it will look, and then published', async ({ page, site, sandbox }) => {
+test('the bakery is seen as it will look, and then published', async ({
+  page,
+  site,
+  sandbox,
+  browserName,
+}) => {
   await siteFor(page, site, sandbox);
   await openSandbox(page, site, sandbox, null, bakery());
   const tab = await putOnline(page);
@@ -117,6 +122,15 @@ test('the bakery is seen as it will look, and then published', async ({ page, si
   await tab.getByRole('link', { name: 'Go on below the page' }).click();
   await expect(tab.getByRole('heading', { name: 'Where these pages lead' })).toBeInViewport();
   await expect(tab.getByRole('heading', { name: 'Where these pages lead' })).toBeFocused();
+  // The keyboard goes into the page and out of it again. In WebKit it passes
+  // links only when somebody has set that.
+  if (browserName !== 'webkit') {
+    await tab.locator('iframe').focus();
+    const isAtPublish = () =>
+      tab.evaluate(() => document.activeElement?.textContent?.trim() === 'Publish');
+    for (let n = 0; n < 20 && !(await isAtPublish()); n += 1) await tab.keyboard.press('Tab');
+    await expect(button(tab, 'Publish')).toBeFocused();
+  }
   await publish(tab, 1);
 
   // A swapped mail address behind the same text, and nothing else.
