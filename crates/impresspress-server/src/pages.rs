@@ -131,16 +131,23 @@ impl Pages {
         Ok(())
     }
 
-    /// `storage` with these pages in front of it.
-    pub(crate) fn in_front_of(self, storage: Arc<dyn StorageService>) -> Arc<dyn StorageService> {
+    /// Say in the log where the project's pages are.
+    pub(crate) fn log(&self) {
         if self.sources.is_empty() {
             tracing::info!(
                 "the project has no pages' folder; its pages are the ones in the storage"
             );
+        } else {
+            let sources: Vec<_> = self.sources.iter().map(|(from, _)| from).collect();
+            tracing::info!(folders = ?sources, "the project's pages are served from their files");
+        }
+    }
+
+    /// `storage` with these pages in front of it.
+    pub(crate) fn in_front_of(self, storage: Arc<dyn StorageService>) -> Arc<dyn StorageService> {
+        if self.sources.is_empty() {
             return storage;
         }
-        let sources: Vec<_> = self.sources.iter().map(|(from, _)| from).collect();
-        tracing::info!(folders = ?sources, "the project's pages are served from their files");
         Arc::new(PagesInFront {
             pages: self,
             storage,

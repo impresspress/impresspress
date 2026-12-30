@@ -193,6 +193,7 @@ pub async fn run_with_overlays(
         Some(PathBuf::from(path))
     }));
     pages.refuse(repo_root, &private).with_context(serves)?;
+    pages.log();
 
     serve(infra, listener_flow, hooks, pages).await
 }

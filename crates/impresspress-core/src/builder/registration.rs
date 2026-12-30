@@ -38,7 +38,7 @@ use super::ImpresspressBuilder;
 use crate::{
     blocks::router::{Callers, ImpresspressRouterBlock},
     features::FeatureConfig,
-    routing::{ExtraRoute, NamedBlocks, RouteAccess, OWN_ANSWERS},
+    routing::{ExtraRoute, NamedBlocks, OwnAnswer, RouteAccess},
 };
 
 /// The six `wafer-run/*` middleware blocks, by the name each crate's
@@ -633,7 +633,7 @@ impl ImpresspressBuilder {
 /// every block.
 fn named_blocks(
     only_blocks: Option<&'static [&'static str]>,
-    own_answers: Option<&'static [&'static str]>,
+    own_answers: Option<&'static [OwnAnswer]>,
 ) -> Result<Option<NamedBlocks>, RuntimeError> {
     let Some(blocks) = only_blocks else {
         if own_answers.is_some() {
@@ -645,10 +645,12 @@ fn named_blocks(
         }
         return Ok(None);
     };
-    let own_answers = own_answers.unwrap_or(OWN_ANSWERS);
-    if let Some(unknown) = own_answers.iter().find(|a| !OWN_ANSWERS.contains(a)) {
+    let own_answers = own_answers.unwrap_or(OwnAnswer::OF_NAMED_BLOCKS);
+    if own_answers.contains(&OwnAnswer::AgentCard) {
         return Err(RuntimeError::Config(format!(
-            "ImpresspressBuilder::own_answers: {unknown} is none of {OWN_ANSWERS:?}"
+            "ImpresspressBuilder::own_answers: no agent answers in a runtime of named blocks, so \
+             it has no {}",
+            OwnAnswer::AgentCard.address()
         )));
     }
     // The blocks that are accounts: the sign-in pages, and the pages for an
@@ -669,7 +671,7 @@ fn named_blocks(
 /// Refuse a runtime of `named` blocks that would run anything else, or leave
 /// one of them out: every name is a `registered` block of the build or an
 /// `added` one, every added one is named, and every route is a public one to a
-/// named block.
+/// named block, for the addresses that the block declares.
 fn check_named_blocks(
     named: &NamedBlocks,
     registered: &[&str],
@@ -695,6 +697,16 @@ fn check_named_blocks(
     {
         return refuse(format!(
             "nobody can sign in, so the route {} to {} cannot ask for more than public",
+            route.prefix, route.block_name
+        ));
+    }
+    if let Some(route) = extra_routes
+        .iter()
+        .find(|route| !route.refines_undeclared())
+    {
+        return refuse(format!(
+            "the route {} to {} would open addresses that the block does not declare: make it \
+             with ExtraRoute::refined",
             route.prefix, route.block_name
         ));
     }

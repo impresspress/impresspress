@@ -24,9 +24,10 @@ what it did happens on every native boot.
 **What changes.** `ImpresspressBuilder::only_blocks` and
 `impresspress_server::AppHooks::only_blocks` run only the blocks they name.
 Nobody can sign in to such a program, and it answers nothing but the public
-addresses of those blocks. Its API descriptions offer no sign-in, and their name
-is the one in `WAFER_RUN_SHARED__APP_NAME`, or "Website" when that is not set. A
-program that does not use them runs as before.
+addresses of those blocks. Its `/openapi.json` offers no sign-in, and its title
+is `WAFER_RUN_SHARED__APP_NAME`, or "Website" when that is not set. It has no
+agent card. A route that such a program adds is an `ExtraRoute::refined` one, and
+its block declares each address. A program that does not use them runs as before.
 
 Some Rust interfaces changed with it:
 

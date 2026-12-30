@@ -2,19 +2,20 @@
 //! The addresses of a server that is a site of pages (`site::hooks`), built
 //! with every block of the released program: those in `site_addresses.txt`, and
 //! no other one. `/**` there is a file of the site at any address that is not
-//! below `/b/`.
+//! below `/b/`, and `GET` stands for `HEAD` too.
+//!
+//! `OPTIONS` tells nobody which addresses there are: the flow answers it with
+//! an empty 204 at every address.
 
-use std::{collections::BTreeSet, path::Path, process::Stdio};
+use std::{collections::BTreeSet, path::Path, process::Stdio, sync::Arc};
 
 use impresspress_core::{
     blocks::{
         all_block_infos,
         auth::config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
-        site::SiteBlock,
     },
     config_vars::APP_NAME_KEY,
-    flows::site_main,
-    routing::{OWN_ANSWERS, ROUTES},
+    routing::{OwnAnswer, ROUTES},
     test_support::SERVER_PATIENCE,
 };
 use impresspress_server::{
@@ -23,6 +24,7 @@ use impresspress_server::{
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
+use wafer_run::{Block, BlockInfo, Context, InputStream, Message, OutputStream};
 
 mod live_site;
 use live_site::{publisher, storage_of, Server, NO_PAGES_YET};
@@ -30,7 +32,7 @@ use live_site::{publisher, storage_of, Server, NO_PAGES_YET};
 /// What is said below `/b/` where nothing is.
 const NO_PAGE: &str = "There is no page at this address.";
 
-const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+const METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 
 /// Addresses that somebody may try, on a site without a version.
 const TRIED: &[&str] = &[
@@ -57,6 +59,8 @@ const TRIED: &[&str] = &[
     "/b/site/",
     "/b/site/api/versions",
     "/b/webmcp/webmcp.js",
+    "/b/webmcp/manifest.json",
+    "/.well-known/agent.json",
     "/a2a",
 ];
 
@@ -70,10 +74,39 @@ async fn publish(folder: &Path, files: &[(&str, &'static str)]) {
     server.stop().await;
 }
 
+const FLOW_ROUTES: &str = "test/flow-routes";
+
+/// Answers the routes of the flow as this runtime has them.
+struct FlowRoutes;
+
+#[wafer_block::wafer_async_trait]
+impl Block for FlowRoutes {
+    fn info(&self) -> BlockInfo {
+        BlockInfo::new(FLOW_ROUTES, "0.0.1", "http-handler@v1", "reads the routes")
+    }
+
+    async fn handle(&self, ctx: &dyn Context, _: Message, _: InputStream) -> OutputStream {
+        let routes = &ctx.block_configs()["wafer-run/router"]["routes"];
+        OutputStream::respond(routes.to_string().into_bytes())
+    }
+}
+
+/// [`site::hooks`], and a block that no address leads to.
+fn site_with_flow_routes() -> AppHooks {
+    AppHooks {
+        register_post_build: Box::new(|wafer, _| {
+            wafer.register_block(FLOW_ROUTES, Arc::new(FlowRoutes))?;
+            Ok(())
+        }),
+        ..site::hooks()
+    }
+}
+
 /// Every address that this build could have, as its owner writes it: what the
 /// blocks declare, the routing table, the answers of the pipeline itself and
-/// the flow in front of them.
-fn addresses_of_the_build(server: &Server) -> BTreeSet<String> {
+/// the routes of the flow in front of them, by a server of
+/// [`site_with_flow_routes`].
+async fn addresses_of_the_build(server: &Server) -> BTreeSet<String> {
     let declared = all_block_infos();
     let registered = server.wafer.block_infos();
     let blocks = declared
@@ -83,9 +116,13 @@ fn addresses_of_the_build(server: &Server) -> BTreeSet<String> {
         .flat_map(|block| block.endpoints.iter().map(|ep| ep.path.clone()))
         .collect();
     addresses.extend(ROUTES.iter().map(|route| route.prefix.to_string()));
-    addresses.extend(OWN_ANSWERS.iter().map(|address| address.to_string()));
-    let flow = site_main::routes_with_site_at(SiteBlock::BLOCK_NAME);
-    let flow = flow.as_array().expect("the flow's routes");
+    addresses.extend(OwnAnswer::ALL.iter().map(|own| own.address().to_string()));
+    let asked = Message::new("retrieve:/");
+    let routes = server
+        .wafer
+        .run_block(FLOW_ROUTES, asked, InputStream::empty());
+    let routes = routes.await.collect_buffered().await.expect("the routes");
+    let flow: Vec<Value> = serde_json::from_slice(&routes.body).expect("a list");
     addresses.extend(
         flow.iter()
             .map(|row| row["path"].as_str().expect("a path").to_string()),
@@ -138,18 +175,26 @@ async fn these_are_all_the_addresses() {
     let folder = tempfile::tempdir().expect("a folder");
     let pages = [("index.html", "start"), ("a/page.html", "a page")];
     publish(folder.path(), &pages).await;
-    let site = Server::start(folder.path(), &[], site::hooks()).await;
+    let site = Server::start(folder.path(), &[], site_with_flow_routes()).await;
 
     let style = a_style(&site).await;
     let mut answered = BTreeSet::new();
-    for address in addresses_of_the_build(&site) {
+    for address in addresses_of_the_build(&site).await {
+        let mut read = Vec::new();
         for method in METHODS {
             let answer = site.send(method, &sample(&address, &style), &[], "").await;
+            let status = answer.status().as_u16();
+            match method {
+                "OPTIONS" => assert_eq!(status, 204, "{method} {address}"),
+                "GET" | "HEAD" => read.push(status),
+                _ => {}
+            }
             // 405 is the site's word for a page that is only read.
-            if ![404, 405].contains(&answer.status().as_u16()) {
+            if !["HEAD", "OPTIONS"].contains(&method) && ![404, 405].contains(&status) {
                 answered.insert(format!("{method} {address}"));
             }
         }
+        assert_eq!(read[0], read[1], "GET and HEAD of {address}");
     }
     let listed: Vec<&str> = include_str!("site_addresses.txt").lines().collect();
     assert_eq!(
@@ -189,15 +234,16 @@ async fn every_other_address_of_impresspress_is_404() {
     assert_eq!(users.status(), 200, "the cookie is an administrator's");
     before.stop().await;
 
-    let site = Server::start(folder.path(), &[], site::hooks()).await;
+    let site = Server::start(folder.path(), &[], site_with_flow_routes()).await;
     let listed: BTreeSet<&str> = include_str!("site_addresses.txt").lines().collect();
     let mut others: BTreeSet<(&str, String)> = TRIED
         .iter()
         .map(|address| ("GET", address.to_string()))
         .collect();
-    for address in addresses_of_the_build(&site) {
+    for address in addresses_of_the_build(&site).await {
         for method in METHODS {
-            if !listed.contains(format!("{method} {address}").as_str()) {
+            let listed_as = if method == "HEAD" { "GET" } else { method };
+            if !listed.contains(format!("{listed_as} {address}").as_str()) {
                 others.insert((method, sample(&address, "x")));
             }
         }
@@ -207,11 +253,16 @@ async fn every_other_address_of_impresspress_is_404() {
         for headers in [&[][..], &signed_in[..]] {
             let answer = site.send(method, address, headers, "").await;
             let what = format!("{method} {address}, signed in: {}", !headers.is_empty());
-            assert_eq!(answer.status(), 404, "{what}");
+            let status = if *method == "OPTIONS" { 204 } else { 404 };
+            assert_eq!(answer.status(), status, "{what}");
             for header in ["location", "set-cookie", "www-authenticate"] {
                 assert_eq!(answer.headers().get(header), None, "{what}");
             }
             let says = answer.text().await.expect("the answer");
+            if ["HEAD", "OPTIONS"].contains(method) {
+                assert_eq!(says, "", "{what}");
+                continue;
+            }
             let sentence = match address.starts_with("/b/") {
                 true => says.contains(NO_PAGE),
                 false => says.contains(NO_PAGE) || says.contains(NO_PAGES_YET),
@@ -310,29 +361,22 @@ async fn the_contact_forms_pages_have_their_stylesheet() {
     site.stop().await;
 }
 
-/// The descriptions are the site's: they have its name, and offer neither a
-/// way to sign in nor an address that is not there.
+/// The description is the site's: it has its name, and offers no way to sign
+/// in.
 #[tokio::test]
-async fn the_descriptions_are_the_sites_own() {
+async fn the_description_is_the_sites_own() {
     let folder = tempfile::tempdir().expect("a folder");
     let named = [(APP_NAME_KEY, "The Bakery")];
     for (env, name) in [(&[][..], "Website"), (&named[..], "The Bakery")] {
         let site = Server::start(folder.path(), env, site::hooks()).await;
         let openapi = site.page("/openapi.json").await.1;
-        let card = site.page("/.well-known/agent.json").await.1;
-        for document in [&openapi, &card] {
-            for absent in ["Impresspress", "JWT", "earer", "ecurity", "a2a", "/b/auth"] {
-                assert!(!document.contains(absent), "{absent}: {document}");
-            }
+        for absent in ["Impresspress", "JWT", "earer", "ecurity", "/b/auth"] {
+            assert!(!openapi.contains(absent), "{absent}: {openapi}");
         }
         let openapi: Value = serde_json::from_str(&openapi).expect("JSON");
         assert_eq!(openapi["info"]["title"], name);
         let operations = openapi["paths"].as_object().expect("paths").keys();
         assert_eq!(operations.collect::<Vec<_>>(), ["/b/contact/api/messages"]);
-        let card: Value = serde_json::from_str(&card).expect("JSON");
-        assert_eq!(card["name"], name);
-        assert_eq!(card["supported_interfaces"], json!([]));
-        assert_eq!(card["skills"].as_array().map(Vec::len), Some(1));
         site.stop().await;
     }
 }
@@ -347,22 +391,29 @@ async fn a_site_starts_in_a_folder_of_its_own() {
     let folder = tempfile::tempdir().expect("a folder");
     // A start that read it would stop at this line.
     std::fs::write(folder.path().join(".env"), "no setting at all\n").expect("write the file");
+    // Pages that are not the site's: it has the ones its owner publishes.
+    std::fs::create_dir(folder.path().join("public")).expect("a folder of pages");
+    std::fs::write(folder.path().join("public/index.html"), "a page").expect("a page");
     let mut server =
         tokio::process::Command::new(std::env::current_exe().expect("this test binary"))
             .args(["serve_a_site", "--exact", "--ignored", "--nocapture"])
             .env_clear()
             .env(FOLDER_VAR, folder.path())
             .env(APP_NAME_KEY, "The Bakery")
+            // `Start::listen` says where, and not this.
+            .env("IMPRESSPRESS_LISTEN", "127.0.0.2:0")
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .expect("start the server");
     let log = server.stdout.take().expect("the server's log");
     let mut log = BufReader::new(log).lines();
+    let mut logged = Vec::new();
     let address = tokio::time::timeout(SERVER_PATIENCE, async {
         loop {
             let line = log.next_line().await.expect("read the log");
             let line = line.expect("the server stopped before it listened");
+            logged.push(line.clone());
             if let Some((_, address)) = line.split_once("event=\"listening\" addr=") {
                 return address.to_string();
             }
@@ -370,6 +421,12 @@ async fn a_site_starts_in_a_folder_of_its_own() {
     })
     .await
     .expect("the server did not listen");
+    assert!(address.starts_with("127.0.0.1:"), "{address}");
+    let of_pages: Vec<_> = logged
+        .iter()
+        .filter(|line| line.contains("the project"))
+        .collect();
+    assert_eq!(of_pages, Vec::<&String>::new(), "a site has no project");
 
     let page = async |path: &str| {
         let answer = reqwest::get(format!("http://{address}{path}")).await;

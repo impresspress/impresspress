@@ -1,7 +1,7 @@
 //! A server that is a site of pages, published by its owner
 //! (`impresspress/site`, feature `site`).
 
-use impresspress_core::blocks::site;
+use impresspress_core::{blocks::site, routing::OwnAnswer};
 
 use crate::AppHooks;
 
@@ -16,15 +16,10 @@ pub const BLOCKS: &[&str] = &[
     "impresspress/system",
 ];
 
-/// The answers of the program itself
-/// ([`OWN_ANSWERS`](impresspress_core::routing::OWN_ANSWERS)) that such a
-/// server has: the descriptions. The policy of a site of pages lets none of
-/// them run the script that offers the tools to a browser, so it is left out.
-pub const OWN_ANSWERS: &[&str] = &[
-    "/openapi.json",
-    "/.well-known/agent.json",
-    "/b/webmcp/manifest.json",
-];
+/// The answers of the program itself that such a server has. `/openapi.json`
+/// describes the contact form. The pages can run no script, so there is
+/// neither the one that offers tools to a browser nor its list of them.
+pub const OWN_ANSWERS: &[OwnAnswer] = &[OwnAnswer::OpenApi];
 
 /// The hooks that make [`run`](crate::run) serve such a site, with
 /// [`IMPRESSPRESS_LISTENER_FLOW`](crate::IMPRESSPRESS_LISTENER_FLOW). It runs

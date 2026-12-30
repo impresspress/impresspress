@@ -31,7 +31,9 @@ use wafer_core::interfaces::{
 use wafer_run::Block;
 use wafer_sql_utils::Backend;
 
-use crate::{crypto::JwtSecret, features::BlockSettings, ExtraRoute, RouteAccess};
+use crate::{
+    crypto::JwtSecret, features::BlockSettings, routing::OwnAnswer, ExtraRoute, RouteAccess,
+};
 
 mod boot;
 mod config;
@@ -153,7 +155,7 @@ pub struct ImpresspressBuilder {
     /// See [`Self::only_blocks`].
     only_blocks: Option<&'static [&'static str]>,
     /// See [`Self::own_answers`].
-    own_answers: Option<&'static [&'static str]>,
+    own_answers: Option<&'static [OwnAnswer]>,
 }
 
 impl Default for ImpresspressBuilder {
@@ -213,7 +215,8 @@ impl ImpresspressBuilder {
     /// Nobody can sign in: no token, cookie or API key is read, and the only
     /// addresses are the public ones of the named blocks and
     /// [`Self::own_answers`]. So a token secret is refused, as is a route that
-    /// is not public or goes to a block that is not named. A block registered
+    /// is not public, is not an [`ExtraRoute::refined`] one, or goes to a block
+    /// that is not named: an address exists when a named block declares it. A block registered
     /// on the built runtime can be called by other blocks, but no route can
     /// lead to it. No crypto service is asked for: a named block that needs one
     /// requires it, and `seal` says so. A named block runs even if a stored
@@ -223,10 +226,11 @@ impl ImpresspressBuilder {
         self
     }
 
-    /// Which of [`OWN_ANSWERS`](crate::routing::OWN_ANSWERS) a runtime of
-    /// [`Self::only_blocks`] has. All of them without this call.
-    pub fn own_answers(mut self, addresses: &'static [&'static str]) -> Self {
-        self.own_answers = Some(addresses);
+    /// Which answers of its own a runtime of [`Self::only_blocks`] has. All but
+    /// [`OwnAnswer::AgentCard`] without this call, and `build()` refuses that
+    /// one: no agent answers there.
+    pub fn own_answers(mut self, answers: &'static [OwnAnswer]) -> Self {
+        self.own_answers = Some(answers);
         self
     }
 

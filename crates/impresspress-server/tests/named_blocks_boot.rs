@@ -21,14 +21,16 @@ use impresspress_core::{
         block_settings::{self, BlockSettingsPatch},
         user_roles, variables, wrap_grants,
     },
-    routing::RouteAccess,
+    routing::{ExtraRoute, RouteAccess},
     test_support::{migration_history::build_admin_before_edit_tracking, CapturedEvents},
 };
 use impresspress_native::{InfraConfig, ListenerEnv};
 use impresspress_server::{start_native, AppHooks};
 use wafer_block::{db::ListOptions, GrantWrite};
 use wafer_core::{clients::database as db, interfaces::database::service::DatabaseService};
-use wafer_run::{Block, BlockInfo, Context, InputStream, Message, OutputStream};
+use wafer_run::{
+    AuthLevel, Block, BlockEndpoint, BlockInfo, Context, InputStream, Message, OutputStream,
+};
 
 const CONTACT: &str = "impresspress/contact";
 const NAMED: &[&str] = &["impresspress/system", CONTACT];
@@ -71,6 +73,7 @@ struct Reader;
 impl Block for Reader {
     fn info(&self) -> BlockInfo {
         BlockInfo::new(READER, "0.0.1", "http-handler@v1", "reads another's table")
+            .endpoints(vec![BlockEndpoint::get("/b/reader").auth(AuthLevel::Public)])
     }
 
     async fn handle(&self, ctx: &dyn Context, _: Message, _: InputStream) -> OutputStream {
@@ -322,11 +325,13 @@ async fn a_stored_grant_opens_nothing() {
     let answer = async |only_blocks| {
         let hooks = AppHooks {
             register_blocks: Box::new(|builder| {
-                Ok(builder.extra_block(READER, Arc::new(Reader)).add_route(
-                    "/b/reader",
-                    READER,
-                    RouteAccess::Public,
-                ))
+                Ok(builder
+                    .extra_block(READER, Arc::new(Reader))
+                    .add_extra_route(ExtraRoute::refined(
+                        "/b/reader",
+                        READER,
+                        RouteAccess::Public,
+                    )))
             }),
             only_blocks,
             ..AppHooks::none()

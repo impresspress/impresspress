@@ -1,11 +1,9 @@
 GET /
 GET /**
-GET /.well-known/agent.json
 GET /b/contact/form
 GET /b/contact/form.js
 GET /b/contact/sent
 GET /b/static/{filename}
-GET /b/webmcp/manifest.json
 GET /health
 GET /openapi.json
 POST /b/contact/api/messages
