@@ -10,6 +10,7 @@ GET /b/site/api/messages
 GET /b/site/api/state
 GET /b/site/api/versions
 GET /b/site/assets/{name}
+GET /b/site/download
 GET /b/static/{filename}
 GET /health
 GET /openapi.json

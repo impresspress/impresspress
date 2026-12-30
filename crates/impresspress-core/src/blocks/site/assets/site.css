@@ -42,7 +42,8 @@ label {
   font-weight: 600;
 }
 input[type='text'],
-input[type='password'] {
+input[type='password'],
+input[type='file'] {
   width: 100%;
   min-height: var(--control-height);
   padding: 0.625rem;

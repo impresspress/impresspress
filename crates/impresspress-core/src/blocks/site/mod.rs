@@ -22,13 +22,14 @@
 //! is deleted only if nobody wanted it since it was judged.
 //!
 //! The owner has a page at `/b/site` ([`owner`]), which a key opens ([`keys`])
-//! and below it the addresses for publishing ([`publish`]) and for the messages
-//! of the contact form ([`messages`]).
+//! and below it the addresses for publishing ([`publish`]), for the messages of
+//! the contact form ([`messages`]) and for the site as a zip ([`download`]).
 //!
 //! The block is in no build that does not ask for it (feature `block-site`),
 //! and in no runtime that was not built through [`install`].
 
 pub mod config;
+mod download;
 pub mod guard;
 pub mod keys;
 mod messages;

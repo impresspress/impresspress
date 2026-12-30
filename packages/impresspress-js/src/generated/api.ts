@@ -1838,7 +1838,7 @@ export interface paths {
                     "application/json": {
                         /** @description The messages, in any order. */
                         messages: {
-                            /** @description When the message was sent (RFC 3339), not in the future. */
+                            /** @description When the message was sent (RFC 3339), at most five minutes from now. */
                             created_at: string;
                             /**
                              * Format: email

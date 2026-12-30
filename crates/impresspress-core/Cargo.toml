@@ -295,6 +295,9 @@ reqwest = { workspace = true, optional = true }
 # drives `url_path_encode`'s RFC-3986 path-segment AsciiSet.
 url = "2"
 percent-encoding = "2"
+# Whether two names of files are the same letters (`pages_site`). `url` brings
+# the same crate, with its tables, into every target.
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
 # Substring search for `multipart`: finds every delimiter of an upload in one
 # pass over the body. `serde_json` brings the same crate into every target.
 memchr = { workspace = true }

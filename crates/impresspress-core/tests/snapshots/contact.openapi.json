@@ -187,7 +187,7 @@
                       "description": "A message as the other site lists it. Its id stays there.",
                       "properties": {
                         "created_at": {
-                          "description": "When the message was sent (RFC 3339), not in the future.",
+                          "description": "When the message was sent (RFC 3339), at most five minutes from now.",
                           "type": "string"
                         },
                         "email": {

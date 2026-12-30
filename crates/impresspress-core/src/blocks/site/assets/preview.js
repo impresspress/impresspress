@@ -45,8 +45,7 @@ const PICTURES = {
 /** A link that looks like one, and does nothing when it is pressed. */
 const NOWHERE = 'javascript:void 0';
 
-const NOT_SHOWN =
-  'This page cannot be shown here. Look at it in the tab where you built your site.';
+const NOT_SHOWN = 'This page cannot be shown here. Look at it where you made it.';
 const NOT_WHOLE = 'Not all of this page can be shown here: some pictures or styles are missing.';
 const OLD =
   'This page does not begin with <!doctype html>, so sizes and distances can be a little ' +
@@ -168,6 +167,8 @@ function base64(bytes) {
 /** What pages take of `files`, which are those of the site at `origin`. */
 export function filesOf(files, origin) {
   const byPath = new Map(files.map(({ path, bytes }) => [path, bytes]));
+  // The site finds a file in either form of an accent (`pages.rs`).
+  const composed = new Map(files.map(({ path }) => [path.normalize('NFC'), path]));
   const encoded = new Map();
   const drawings = new Map();
   let left = MOST;
@@ -184,7 +185,10 @@ export function filesOf(files, origin) {
   function named(written, base) {
     const address = resolve(written, base);
     if (address?.origin !== origin) return null;
-    return fileNames(address).find((name) => byPath.has(name)) ?? null;
+    const names = fileNames(address).map((name) =>
+      byPath.has(name) ? name : composed.get(name.normalize('NFC')),
+    );
+    return names.find(Boolean) ?? null;
   }
 
   /** The same, when it is one of `kinds` and there is room. */

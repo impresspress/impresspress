@@ -11,6 +11,21 @@ export function isAnswer(status) {
   return status > 0 && status < 500;
 }
 
+/** How often it is said how far something is. A bar shows each step. */
+export const MS_BETWEEN = 5000;
+
+/** `count` of something, whose name for a single one is `one`. */
+export function many(count, one, more) {
+  return `${count.toLocaleString()} ${count === 1 ? one : more}`;
+}
+
+/** How large `bytes` is. */
+export function sizeOf(bytes) {
+  return bytes < 1024 * 1024
+    ? `${Math.max(1, Math.round(bytes / 1024))} KB`
+    : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
 /** What to say when a request came to nothing for no reason of the person's. */
 export function problem(status) {
   return isAnswer(status) ? NOT_TAKEN : NO_ANSWER;

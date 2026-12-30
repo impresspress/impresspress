@@ -93,18 +93,19 @@ pub(super) async fn check(
     msg: &Message,
     input: InputStream,
 ) -> Result<OutputStream, WaferError> {
-    let files = match json_body::<Files>(msg, input).await {
+    let mut files = match json_body::<Files>(msg, input).await {
         Ok(sent) if have_fingerprints(&sent.files) => sent.files,
         Ok(_) => return Ok(refused(400, "not_understood")),
         Err(refused) => return Ok(refused),
     };
+    files.sort_by(|a, b| a.path.cmp(&b.path));
     let live = versions::live(ctx).await?;
     let mut check = Check {
         live: live.as_ref().map_or(0, |live| live.number),
         ..Check::default()
     };
-    let online = live.map_or(Vec::new(), |live| live.files);
-    let (old, new) = (by_path(&online), by_path(&files));
+    let online = live.as_ref().map_or(&[][..], |live| &live.files);
+    let (old, new) = (by_path(online), by_path(&files));
     for (path, sha256) in &new {
         match old.get(path) {
             None => check.added.push(path.to_string()),
@@ -114,7 +115,7 @@ pub(super) async fn check(
     }
     let removed = old.keys().filter(|path| !new.contains_key(*path));
     check.removed = removed.map(ToString::to_string).collect();
-    match versions::can_go_live(ctx, &files).await? {
+    match versions::can_be_live(ctx, live.as_ref(), &files).await? {
         Err(NotPublished::Refused(why)) => check.refused = why,
         Err(NotPublished::Missing(files)) => check.missing = files,
         _ => {}

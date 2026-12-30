@@ -197,6 +197,21 @@ test('the scripts have nothing that Safari 15.4 does not know', () => {
   for (const [name, source] of Object.entries(scripts)) {
     assert.equal(newer.exec(source)?.[0], undefined, name);
   }
+  // Safari has it from 16.4 on. The page asks before it opens a zip (`zip.js`).
+  const unpacking = Object.keys(scripts).filter((name) =>
+    /\bDecompressionStream\b/.test(scripts[name].replace(/^\s*(\/\/|\/?\*).*$/gm, '')),
+  );
+  assert.deepEqual(unpacking, ['unzip.js']);
+});
+
+test('a file is found in either form of an accent', () => {
+  const files = [{ path: 'cafe\u0301.png', bytes: bytes('coffee') }];
+  const { picture } = filesOf(files, ORIGIN);
+  const found = 'data:image/png;base64,Y29mZmVl';
+  for (const written of ['caf\u00e9.png', 'cafe\u0301.png', '/caf%C3%A9.png']) {
+    assert.equal(picture(written, `${ORIGIN}/`), found, written);
+  }
+  assert.equal(picture('cafe.png', `${ORIGIN}/`), null);
 });
 
 test('changed pages come first, and the start page ahead of its like', () => {
