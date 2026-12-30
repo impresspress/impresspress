@@ -704,6 +704,11 @@ struct DeclaredKeys {
     sensitive: std::collections::HashSet<String>,
 }
 
+/// The blocks of this build that can declare settings.
+fn blocks_with_settings() -> Vec<wafer_run::BlockInfo> {
+    crate::blocks::all_block_infos()
+}
+
 fn declared_key_sets() -> &'static DeclaredKeys {
     // Every read counts as a use of the block set, the first one on a cold
     // process being the sweep that builds it: see `blocks::block_set_sweeps`.
@@ -711,7 +716,7 @@ fn declared_key_sets() -> &'static DeclaredKeys {
     crate::blocks::note_block_set_sweep();
     static SETS: std::sync::OnceLock<DeclaredKeys> = std::sync::OnceLock::new();
     SETS.get_or_init(|| {
-        let vars = collect_all_config_vars(&crate::blocks::all_block_infos());
+        let vars = collect_all_config_vars(&blocks_with_settings());
         DeclaredKeys {
             sensitive: vars
                 .iter()
@@ -721,6 +726,69 @@ fn declared_key_sets() -> &'static DeclaredKeys {
             all: vars.into_iter().map(|v| v.key).collect(),
         }
     })
+}
+
+/// The settings of the blocks a start runs: what it takes from its environment
+/// and which secrets it makes ([`crate::platform_state::variables::seed_and_load`]).
+///
+/// Not [`is_declared_key`], which speaks for every block of the build: what a
+/// database holds for a block this start does not run is still known, and
+/// masked.
+pub struct StartSettings {
+    keys: std::collections::HashSet<String>,
+    /// The `auto_generate` settings, each with the name of its block.
+    generated: Vec<(String, ConfigVar)>,
+    accounts: bool,
+}
+
+impl StartSettings {
+    /// Of a start with every block of the build, and accounts.
+    pub fn of_every_block() -> Self {
+        let infos = blocks_with_settings();
+        Self::new(collect_all_config_vars(&infos), &infos, true)
+    }
+
+    /// Of a start that runs only `names`, without accounts
+    /// ([`ImpresspressBuilder::only_blocks`](crate::builder::ImpresspressBuilder::only_blocks)):
+    /// theirs and the shared ones, but none that is about accounts.
+    pub fn of_named_blocks(names: &[&str]) -> Self {
+        let mut infos = blocks_with_settings();
+        infos.retain(|info| names.contains(&info.name.as_str()));
+        let of_accounts = crate::blocks::auth::config::auth_config_vars();
+        let vars = shared_config_vars()
+            .into_iter()
+            .filter(|var| of_accounts.iter().all(|of| of.key != var.key))
+            .chain(infos.iter().flat_map(|info| info.config_keys.clone()))
+            .collect();
+        Self::new(vars, &infos, false)
+    }
+
+    fn new(vars: Vec<ConfigVar>, infos: &[wafer_run::BlockInfo], accounts: bool) -> Self {
+        let generated = infos.iter().flat_map(|info| {
+            let generated = info.config_keys.iter().filter(|var| var.auto_generate);
+            generated.map(|var| (info.name.clone(), var.clone()))
+        });
+        Self {
+            keys: vars.into_iter().map(|var| var.key).collect(),
+            generated: generated.collect(),
+            accounts,
+        }
+    }
+
+    /// Whether one of these settings is `key`.
+    pub fn declares(&self, key: &str) -> bool {
+        self.keys.contains(key)
+    }
+
+    pub(crate) fn generated(&self) -> &[(String, ConfigVar)] {
+        &self.generated
+    }
+
+    /// Whether the start has accounts, and with them a token secret and a
+    /// first administrator.
+    pub(crate) fn has_accounts(&self) -> bool {
+        self.accounts
+    }
 }
 
 /// Whether any block or the shared set declares `key`.

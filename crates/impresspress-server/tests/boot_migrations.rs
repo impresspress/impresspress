@@ -234,6 +234,7 @@ async fn boot_block(
             ))?;
             Ok(())
         }),
+        only_blocks: None,
     };
     let logged = CapturedEvents::install();
     let result = start_native(

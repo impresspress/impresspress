@@ -97,6 +97,8 @@ crate::impresspress_feature_block! {
             "wafer-run/database".into(),
             // The limits and the site's name and logo are read through it.
             "wafer-run/config".into(),
+            // The styles and scripts of its public pages.
+            "impresspress/system".into(),
         ])
         .collections(vec![CollectionSchema::new(service::TABLE)])
         .category(wafer_run::BlockCategory::Feature)

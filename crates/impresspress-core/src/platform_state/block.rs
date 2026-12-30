@@ -145,7 +145,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        blocks::{admin::ADMIN_BLOCK_ID, contact::ContactBlock, router::ROUTER_BLOCK_ID},
+        blocks::{
+            admin::ADMIN_BLOCK_ID, contact::ContactBlock, router::ROUTER_BLOCK_ID,
+            system::SystemBlock,
+        },
         builder::{boot, BootHooks, GrantSource, InitPolicy, SeedError},
         config_vars::{shared_config_vars, APP_NAME_KEY},
         platform_state::request_logs::NewRequestLog,
@@ -217,9 +220,11 @@ mod tests {
             Arc::new(wafer_core::service_blocks::config::EnvConfigService::new()),
         )
         .expect("register the config block");
-        let blocks: [(&str, Arc<dyn Block>); 3] = [
+        let blocks: [(&str, Arc<dyn Block>); 4] = [
             (PlatformTables::BLOCK_NAME, Arc::new(PlatformTables::new())),
             (ContactBlock::BLOCK_NAME, Arc::new(ContactBlock::new())),
+            // The styles of the contact pages.
+            (SystemBlock::BLOCK_NAME, Arc::new(SystemBlock::new())),
             (ROUTER_BLOCK_ID, Arc::new(RouterProbe)),
         ];
         for (name, block) in blocks {

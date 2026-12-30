@@ -97,7 +97,7 @@ impl RouteAccess {
     /// The two enums are the same three-tier ladder; this is the single place
     /// they are mapped so the declared level can be enforced by the same
     /// `check_access` path as the prefix tier.
-    fn from_auth_level(level: AuthLevel) -> RouteAccess {
+    pub(crate) fn from_auth_level(level: AuthLevel) -> RouteAccess {
         match level {
             AuthLevel::Public => RouteAccess::Public,
             AuthLevel::Authenticated => RouteAccess::Authenticated,
@@ -357,6 +357,98 @@ pub const ROUTES: &[Route] = &[
     // not by this route's tier.
     Route::new("/b/signal/", RouteAccess::Public, "impresspress/signal"),
 ];
+
+/// The addresses the pipeline answers itself, ahead of the routing table: the
+/// two API descriptions, the WebMCP manifest and its script.
+pub const OWN_ANSWERS: &[&str] = &[
+    "/openapi.json",
+    "/.well-known/agent.json",
+    "/b/webmcp/manifest.json",
+    crate::ui::assets::WEBMCP_JS_STABLE_PATH,
+];
+
+/// What a runtime of named blocks
+/// ([`ImpresspressBuilder::only_blocks`](crate::builder::ImpresspressBuilder::only_blocks))
+/// answers for.
+#[derive(Debug, Clone, Copy)]
+pub struct NamedBlocks {
+    blocks: &'static [&'static str],
+    own_answers: &'static [&'static str],
+}
+
+impl NamedBlocks {
+    /// `blocks` by name, and those of [`OWN_ANSWERS`] that answer.
+    pub(crate) const fn new(
+        blocks: &'static [&'static str],
+        own_answers: &'static [&'static str],
+    ) -> Self {
+        Self {
+            blocks,
+            own_answers,
+        }
+    }
+
+    /// Whether the runtime was told to run `block`.
+    pub(crate) fn names(&self, block: &str) -> bool {
+        self.blocks.contains(&block)
+    }
+
+    /// The names, as they were given.
+    pub(crate) fn blocks(&self) -> &'static [&'static str] {
+        self.blocks
+    }
+}
+
+/// Nobody could switch a block on again, so a stored switch does not count: a
+/// named block is on.
+impl FeatureConfig for NamedBlocks {
+    fn is_block_enabled(&self, _: &str) -> bool {
+        true
+    }
+
+    fn has_block(&self, full_name: &str) -> bool {
+        self.names(full_name)
+    }
+}
+
+/// Which addresses a runtime has. Every answer asks here: a route before it is
+/// dispatched ([`route_to`]), the pipeline's own answers, and what the API
+/// descriptions name (`pipeline::published_access`).
+#[derive(Debug, Clone, Copy)]
+pub enum Served<'a> {
+    /// Every route, each behind its own level: a runtime with accounts.
+    Everything,
+    /// The public routes of the named blocks. Nobody can sign in, so whatever
+    /// asks for an identity does not exist.
+    OnlyPublic(&'a NamedBlocks),
+}
+
+impl Served<'_> {
+    /// Whether a route to `block` that asks for `access` exists here. `block`
+    /// is the name the route is gated under ([`feature_gate_name`]).
+    pub(crate) fn has_route(&self, block: &str, access: RouteAccess) -> bool {
+        match self {
+            Self::Everything => true,
+            Self::OnlyPublic(named) => access == RouteAccess::Public && named.names(block),
+        }
+    }
+
+    /// Whether `path`, one of [`OWN_ANSWERS`], is answered here.
+    pub(crate) fn has_own_answer(&self, path: &str) -> bool {
+        match self {
+            Self::Everything => true,
+            Self::OnlyPublic(named) => named.own_answers.contains(&path),
+        }
+    }
+
+    /// The answer at an address that does not exist here.
+    async fn not_found(&self, ctx: &dyn Context, msg: &Message) -> OutputStream {
+        match self {
+            Self::Everything => crate::ui::not_found_response(ctx, msg).await,
+            Self::OnlyPublic(_) => crate::ui::no_page_response(msg),
+        }
+    }
+}
 
 /// The routing table as JSON config in the `router@v1` shape
 /// (`{ "routes": [{ "path", "block", "methods"? }] }`, as `wafer-run/router`
@@ -661,16 +753,23 @@ pub const META_DISABLED_BLOCKS: &str = "routing.disabled_blocks";
 ///
 /// Derived by testing each registered block rather than read off a
 /// `BlockSettings`, because the router holds `Arc<dyn FeatureConfig>` and the
-/// trait's only method is the predicate. That is one in-memory map lookup per
-/// registered block — and on any ordinary deployment the answer is `[]`.
+/// trait has only predicates. That is one in-memory map lookup per
+/// registered block — and on any ordinary deployment the answer is `[]`. A
+/// runtime of named blocks adds those of [`ROUTES`] that it was not told to
+/// have.
 fn disabled_blocks_json<B: std::borrow::Borrow<BlockInfo>>(
     features: &dyn FeatureConfig,
     block_infos: &[B],
 ) -> String {
+    let absent = ROUTES
+        .iter()
+        .map(|route| route.block)
+        .filter(|gate| !features.has_block(gate));
     let disabled: Vec<&str> = wafer_block::declarations(block_infos)
         .into_iter()
         .map(|b| feature_gate_name(&b.name))
         .filter(|gate| !crate::features::is_enabled(features, block_infos, gate))
+        .chain(absent)
         .collect();
     serde_json::to_string(&disabled).unwrap_or_else(|_| "[]".to_string())
 }
@@ -809,13 +908,36 @@ fn route_prefix_matches(prefix: &str, path: &str) -> bool {
     path == prefix || path.starts_with(prefix) || prefix.strip_suffix('/') == Some(path)
 }
 
-/// Route a message to the appropriate impresspress block based on request path.
+/// [`route_to`] in a runtime that has every route.
+pub async fn route_to_block<B: std::borrow::Borrow<BlockInfo>>(
+    ctx: &dyn Context,
+    msg: Message,
+    input: InputStream,
+    features: &dyn FeatureConfig,
+    block_infos: &[B],
+    extra_routes: &[ExtraRoute],
+) -> OutputStream {
+    route_to(
+        Served::Everything,
+        ctx,
+        msg,
+        input,
+        features,
+        block_infos,
+        extra_routes,
+    )
+    .await
+}
+
+/// Route a message to the appropriate impresspress block based on request path,
+/// among the routes `served` has.
 ///
 /// Checks the feature gate and the access tier, then dispatches via
 /// `ctx.call_block` — every impresspress block is registered in the Wafer
 /// registry at boot (`blocks::register_application_blocks`,
 /// `register_auth`).
-pub async fn route_to_block<B: std::borrow::Borrow<BlockInfo>>(
+pub async fn route_to<B: std::borrow::Borrow<BlockInfo>>(
+    served: Served<'_>,
     ctx: &dyn Context,
     mut msg: Message,
     input: InputStream,
@@ -836,7 +958,10 @@ pub async fn route_to_block<B: std::borrow::Borrow<BlockInfo>>(
     // config var so the decision is explicit and works identically on native
     // and Cloudflare (no filesystem probe, which is meaningless on Workers and
     // CWD-relative on native).
-    if path == "/" {
+    //
+    // Both answers belong to a runtime with accounts. In one of named blocks
+    // `/` is an address like any other.
+    if path == "/" && matches!(served, Served::Everything) {
         // Read through the config client, not the context snapshot. That
         // snapshot is frozen at boot, so an admin who set this key kept
         // getting the old routing until the process restarted — and on
@@ -887,6 +1012,9 @@ pub async fn route_to_block<B: std::borrow::Borrow<BlockInfo>>(
         let access = route
             .access
             .max(declared_access(block_infos, route.block, &msg));
+        if !served.has_route(route.block, access) {
+            return served.not_found(ctx, &msg).await;
+        }
         if let Some(denied) = check_access(ctx, access, None, &msg).await {
             return denied;
         }
@@ -911,21 +1039,18 @@ pub async fn route_to_block<B: std::borrow::Borrow<BlockInfo>>(
 
         // Access gate, refined by the target block's own declarations exactly
         // as the built-in loop above does — see `extra_route_access`.
-        if let Some(denied) = check_access(
-            ctx,
-            extra_route_access(block_infos, route, &msg),
-            route.sign_in_page(),
-            &msg,
-        )
-        .await
-        {
+        let access = extra_route_access(block_infos, route, &msg);
+        if !served.has_route(&route.block_name, access) {
+            return served.not_found(ctx, &msg).await;
+        }
+        if let Some(denied) = check_access(ctx, access, route.sign_in_page(), &msg).await {
             return denied;
         }
 
         return ctx.call_block(&route.block_name, msg, input).await;
     }
 
-    crate::ui::not_found_response(ctx, &msg).await
+    served.not_found(ctx, &msg).await
 }
 
 /// Build a root redirect response. Extracted for unit testability.
@@ -1302,6 +1427,54 @@ mod tests {
             assert_eq!(parts.status, 404, "{body}");
             assert_eq!(body.contains(r#"data-nav="portal""#), in_shell, "{body}");
             assert_eq!(body.contains("Go home"), !in_shell, "{body}");
+        }
+    }
+
+    /// A runtime of named blocks has no route to another one, public or not.
+    /// Its build refuses such a route and registers no such block, so this is
+    /// asked of the router itself.
+    #[cfg(feature = "block-contact")]
+    #[tokio::test]
+    async fn a_public_route_to_a_block_that_is_not_named_does_not_exist() {
+        use wafer_run::Block as _;
+
+        const CONTACT: &str = "impresspress/contact";
+        let contact = crate::blocks::contact::ContactBlock::new();
+        let infos = vec![contact.info()];
+        let mut ctx = crate::test_support::TestContext::with_admin()
+            .await
+            .fixture();
+        ctx.register_block(CONTACT, std::sync::Arc::new(contact));
+        let extra = [ExtraRoute::new(
+            "/write-to-us",
+            CONTACT,
+            RouteAccess::Public,
+        )];
+
+        for (names, status) in [
+            (&[CONTACT] as &'static [&'static str], 200),
+            (&["impresspress/system"], 404),
+        ] {
+            let named = NamedBlocks::new(names, OWN_ANSWERS);
+            for address in ["/b/contact/form.js", "/write-to-us"] {
+                let answer = route_to(
+                    Served::OnlyPublic(&named),
+                    &ctx,
+                    crate::test_support::anon_msg("retrieve", address),
+                    InputStream::empty(),
+                    &AllEnabled,
+                    &infos,
+                    &extra,
+                )
+                .await;
+                let answer = wafer_block::http_codec::collect_http_response(answer).await;
+                let body = String::from_utf8_lossy(&answer.body);
+                let no_page = body.contains("There is no page at this address.");
+                assert_eq!(no_page, status == 404, "{address} of {names:?}: {body}");
+                if address.starts_with("/b/") {
+                    assert_eq!(answer.status, status, "{address} of {names:?}: {body}");
+                }
+            }
         }
     }
 
