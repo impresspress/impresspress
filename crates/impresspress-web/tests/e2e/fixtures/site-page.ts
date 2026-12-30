@@ -61,7 +61,7 @@ export async function isFitForAPhone(page: Page) {
         'main button, main a, main summary, main input:not([type=checkbox])',
       ),
     ]
-      .filter((it) => it.getBoundingClientRect().height < 44)
+      .filter((it) => it.checkVisibility() && it.getBoundingClientRect().height < 44)
       .map(has);
     const zoomed = [...document.querySelectorAll('main input')]
       .filter(

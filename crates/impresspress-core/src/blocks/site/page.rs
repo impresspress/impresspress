@@ -35,6 +35,8 @@ const STYLES: &str = concat!(
 const ASSETS: &[(&str, &str, &str)] = &[
     ("site.js", JS, include_str!("assets/site.js")),
     ("secrets.js", JS, include_str!("assets/secrets.js")),
+    ("pages.js", JS, include_str!("assets/pages.js")),
+    ("words.js", JS, include_str!("assets/words.js")),
     ("incoming.js", JS, include_str!("assets/incoming.js")),
     ("changes.js", JS, include_str!("assets/changes.js")),
     ("site.css", CSS, STYLES),
@@ -177,7 +179,7 @@ fn document(sandboxes: &str) -> Markup {
             (list_of_files("removed", "Removed"))
             form novalidate {
                 div data-replaces {
-                    p {
+                    p data-start {
                         "These pages did not start from what is online now. Publishing \
                          replaces the whole site."
                     }
@@ -187,14 +189,16 @@ fn document(sandboxes: &str) -> Markup {
                     }
                 }
                 button type="submit" { "Publish" }
+                progress data-progress hidden aria-label="Files that were sent" {}
             }
+            button type="button" data-do="open" data-newer hidden { "Show the newer pages" }
             button .quiet type="button" data-do="drop" { "Do not publish them" }
         }))
         (state("cannot", "These pages cannot go online", html! {
             (says())
             p data-from {}
             p data-why {}
-            ul data-refused {}
+            (list_of_files("refused", "What to put right"))
             p data-next {}
             button type="button" data-do="drop" { "Go to my site" }
         }))
@@ -272,8 +276,8 @@ fn new_pages() -> Markup {
     html! { p .says role="status" data-pages hidden {} }
 }
 
-/// Files that a new version changes, with how many they are. `kind` is their
-/// name in the answer of `POST /b/site/api/check`.
+/// What the site says about new pages, with how many it is. `kind` is the name
+/// of these in the answer of `POST /b/site/api/check`.
 fn list_of_files(kind: &str, label: &str) -> Markup {
     html! {
         details data-list=(kind) {

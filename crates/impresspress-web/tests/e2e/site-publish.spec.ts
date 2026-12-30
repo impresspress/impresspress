@@ -35,6 +35,7 @@ declare global {
   }
 }
 
+const WAITING = 'Waiting for the pages from the tab where you built your site.';
 const status = (page: Page) => page.getByRole('status');
 const pagesOf = (text: string): HandedOver[] => [
   { path: 'index.html', text: `<!doctype html><title>${text}</title><h1>${text}</h1>` },
@@ -176,7 +177,7 @@ test('pages that somebody was faster than are not published', async ({ page, sit
   await button(tab, 'Publish').click();
   await expect(heading(tab)).toHaveText('These pages cannot go online');
   await expect(
-    tab.getByText(/^Somebody published version 2 on .* They were not published/),
+    tab.getByText(/^Version 2 has been online since .* Publishing them now would undo it\.$/),
   ).toBeVisible();
   await expect(button(tab, 'Publish')).toHaveCount(0);
   await isFitForAPhone(tab);
@@ -202,8 +203,10 @@ test('a tab that is loaded again gets the pages again', async ({ page, site, san
   await tab.reload();
   await expect(heading(tab)).toHaveText('Your site');
   await expect(tab.getByText('Nothing is online yet.')).toBeVisible();
-  await expect(status(tab).last()).toContainText('The sandbox did not answer.');
-  await expect(status(tab).last()).toContainText('open the sandbox again');
+  await expect(status(tab).last()).toContainText(
+    'The tab where you built your site did not answer.',
+  );
+  await expect(status(tab).last()).toContainText('open it again and start from there');
   await isFitForAPhone(tab);
 });
 
@@ -212,18 +215,20 @@ test('a sandbox that is not on the list hands nothing over', async ({ page, site
   await openSandbox(page, site, sandbox, null, pagesOf('First'));
   await page.context().clock.install();
   const tab = await putOnline(page);
-  await expect(status(tab).last()).toHaveText('Waiting for the pages from the sandbox.');
+  await expect(status(tab).last()).toHaveText(WAITING);
   await isFitForAPhone(tab);
   // It does not wait to be asked, either.
   await page.evaluate(() => window.sandbox.send());
   await tab.clock.runFor(61_000);
-  await expect(status(tab).last()).toContainText('The sandbox did not answer.');
+  await expect(status(tab).last()).toContainText(
+    'The tab where you built your site did not answer.',
+  );
   await expect(heading(tab)).toHaveText('Your site');
   expect(await heard(page)).toEqual([]);
 
   // Somebody who comes back from the sandbox's tab is waited for again.
   await tab.evaluate(() => window.dispatchEvent(new Event('focus')));
-  await expect(status(tab).last()).toHaveText('Waiting for the pages from the sandbox.');
+  await expect(status(tab).last()).toHaveText(WAITING);
 });
 
 test('a connection that breaks costs no page', async ({ page, site, sandbox }) => {
@@ -325,6 +330,109 @@ test('undo brings back what its owner said yes to', async ({ page, site, sandbox
   expect(await online(tab, site)).toBe('First');
 });
 
+test('what goes online is what was looked at, and more can follow', async ({
+  page,
+  site,
+  sandbox,
+}) => {
+  await siteFor(page, site, sandbox);
+  await openSandbox(page, site, sandbox, null, pagesOf('First'));
+  const tab = await putOnline(page);
+  await expect(heading(tab)).toHaveText('New pages for your site');
+  const received = (await heard(page)).filter((it) => it.type.endsWith(':received'));
+  expect(received).toHaveLength(1);
+
+  // Newer pages come while the owner reads.
+  await send(page, null, pagesOf('Second'));
+  await expect(status(tab)).toContainText('Newer pages came');
+  await expect(button(tab, 'Publish')).toBeDisabled();
+  await isFitForAPhone(tab);
+  await button(tab, 'Show the newer pages').click();
+  await expect(button(tab, 'Show the newer pages')).toBeHidden();
+  await publish(tab, 1);
+  expect(await online(tab, site)).toBe('Second');
+
+  // The answer does not arrive, and the sandbox cannot know of version 2.
+  await send(page, 1, pagesOf('Third'));
+  await expect(heading(tab)).toHaveText('New pages for your site');
+  const versions = '**/b/site/api/versions';
+  await tab.route(versions, async (route) => {
+    await route.fetch();
+    await route.abort();
+  });
+  await button(tab, 'Publish').click();
+  await expect(status(tab)).toContainText('may already be online');
+  await tab.unroute(versions);
+  await send(page, 1, pagesOf('Fourth'));
+  await button(tab, 'Show the newer pages').click();
+  await expect(status(tab)).toHaveText('Published. This is version 2.');
+  await expect(tab.getByRole('checkbox')).toHaveCount(0);
+  await publish(tab, 3);
+  expect(await online(tab, site)).toBe('Fourth');
+  expect((await heard(page)).at(-1)?.version).toBe(3);
+});
+
+test('pages that were undone come back corrected', async ({ page, site, sandbox }) => {
+  await siteFor(page, site, sandbox);
+  await openSandbox(page, site, sandbox, null, pagesOf('First'));
+  const tab = await putOnline(page);
+  await publish(tab, 1);
+  for (const [base, text] of [
+    [1, 'Second'],
+    [2, 'Third'],
+  ] as const) {
+    await send(page, base, pagesOf(text));
+    await publish(tab, base + 1);
+  }
+
+  // Each undo is told to the sandbox, so its next pages can start from there.
+  for (const back of [2, 1]) {
+    await button(tab, 'Undo').click();
+    await button(tab, 'Put it back online').click();
+    await expect(status(tab)).toHaveText(new RegExp(`^Version ${back} of .* is back online`));
+  }
+  const versions = (await heard(page)).flatMap((it) => it.version ?? []);
+  expect(versions).toEqual([1, 2, 3, 4, 5]);
+  await send(page, 5, pagesOf('Corrected'));
+  await expect(tab.getByRole('checkbox')).toHaveCount(0);
+  await publish(tab, 6);
+
+  // Pages that were on their way when it was undone need a word.
+  await button(tab, 'Undo').click();
+  await button(tab, 'Put it back online').click();
+  await expect(status(tab)).toHaveText(/ is back online\.$/);
+  await send(page, 6, pagesOf('Corrected again'));
+  await expect(
+    tab.getByText(/^Version 6 was undone on .*, after these pages were started\./),
+  ).toBeVisible();
+  await expect(button(tab, 'Publish')).toBeDisabled();
+  await isFitForAPhone(tab);
+  await tab.getByLabel('Replace the whole site').check();
+  await publish(tab, 8);
+  expect(await online(tab, site)).toBe('Corrected again');
+});
+
+test('a site that hangs is said to, and the way out is safe', async ({ page, site, sandbox }) => {
+  await siteFor(page, site, sandbox);
+  await openSandbox(page, site, sandbox, null, pagesOf('First'));
+  await page.context().clock.install();
+  const tab = await putOnline(page);
+  await expect(heading(tab)).toHaveText('New pages for your site');
+  const versions = '**/b/site/api/versions';
+  await tab.route(versions, async (route) => {
+    if (route.request().method() === 'GET') return route.continue();
+    await route.fetch();
+  });
+  await button(tab, 'Publish').click();
+  await expect(status(tab)).toHaveText('Publishing…');
+  await tab.clock.runFor(31_000);
+  await expect(status(tab)).toContainText('This takes unusually long.');
+  await isFitForAPhone(tab);
+  await tab.reload();
+  await expect(status(tab)).toHaveText('Nothing changed: these pages are already online.');
+  expect(await online(tab, site)).toBe('First');
+});
+
 test('pages that break a rule are not sent, and the page says which', async ({
   page,
   site,
@@ -338,4 +446,14 @@ test('pages that break a rule are not sent, and the page says which', async ({
   await expect(tab.getByRole('listitem')).toContainText('game.js');
   await expect(button(tab, 'Publish')).toHaveCount(0);
   await isFitForAPhone(tab);
+
+  // Many of them are closed, and the way on stays in sight.
+  const many = Array.from({ length: 98 }, (_, n) => ({ path: `${n}.js`, text: 'play()' }));
+  await send(page, null, [...pagesOf('First'), ...many]);
+  await expect(tab.getByText('What to put right (98)')).toBeVisible();
+  await expect(tab.getByText('97.js')).toBeHidden();
+  await expect(button(tab, 'Go to my site')).toBeInViewport();
+  await isFitForAPhone(tab);
+  await tab.getByText('What to put right (98)').click();
+  await expect(tab.getByText('97.js')).toBeVisible();
 });

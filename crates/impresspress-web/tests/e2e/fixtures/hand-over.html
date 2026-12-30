@@ -8,9 +8,11 @@
     <button>Put it online</button>
     <script type="module">
       // A sandbox as the page of a site's owner knows one: it opens the site in
-      // a tab of its own, and answers that tab with its pages each time it asks.
+      // a tab of its own, and answers that tab with its pages when it asks. It
+      // answers each round of asking once, however often it is asked in one.
       const site = new URLSearchParams(location.search).get('site');
       const heard = [];
+      const answered = new Set();
       let tab;
       let pages;
 
@@ -31,7 +33,7 @@
             })),
           };
         },
-        send: () => tab.postMessage(pages, new URL(site).origin),
+        send: (round = null) => tab.postMessage({ ...pages, round }, new URL(site).origin),
       };
 
       document.querySelector('button').addEventListener('click', () => {
@@ -40,7 +42,9 @@
       window.addEventListener('message', ({ source, origin, data }) => {
         if (source !== tab || origin !== new URL(site).origin) return;
         if (data.type === 'impresspress-site:ready') {
-          if (pages) window.sandbox.send();
+          if (!pages || answered.has(data.round)) return;
+          answered.add(data.round);
+          window.sandbox.send(data.round);
         } else {
           heard.push(data);
         }

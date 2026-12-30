@@ -612,6 +612,8 @@ async fn the_page_loads_nothing_from_elsewhere_and_is_not_kept() {
         "site.js",
         "secrets.js",
         "incoming.js",
+        "pages.js",
+        "words.js",
         "changes.js",
         "site.css",
     ] {

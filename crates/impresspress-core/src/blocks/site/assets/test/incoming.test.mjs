@@ -8,6 +8,7 @@ const SANDBOX = 'https://sandbox.impresspress.org';
 const FILES = {
   type: 'impresspress-site:files',
   protocol: 1,
+  round: null,
   base: null,
   files: [{ path: 'index.html', bytes: new ArrayBuffer(3) }],
 };
@@ -76,6 +77,8 @@ test('what is not a set of files is ignored', (t) => {
     'files',
     { ...FILES, type: 'impresspress-site:ready' },
     { ...FILES, protocol: 2 },
+    { ...FILES, round: undefined },
+    { ...FILES, round: '7' },
     { ...FILES, base: undefined },
     { ...FILES, base: '3' },
     { ...FILES, base: -1 },
@@ -93,7 +96,9 @@ test('it asks until it is answered and then stops', (t) => {
   const other = 'http://localhost:8788';
   const tab = open(t, [SANDBOX, other]);
   tab.ask();
-  const ready = { type: 'impresspress-site:ready', protocol: 1 };
+  const { round } = tab.said[0][1];
+  assert.ok(Number.isSafeInteger(round));
+  const ready = { type: 'impresspress-site:ready', protocol: 1, round };
   const once = [
     [SANDBOX, ready],
     [other, ready],
@@ -103,7 +108,7 @@ test('it asks until it is answered and then stops', (t) => {
   assert.deepEqual(tab.said, [...once, ...once, ...once]);
 
   tab.said.length = 0;
-  tab.hear({});
+  tab.hear({ data: { ...FILES, round } });
   assert.deepEqual(tab.taken, [{ from: SANDBOX, base: null, files: FILES.files }]);
   const received = { type: 'impresspress-site:received', protocol: 1 };
   assert.deepEqual(tab.said, [[SANDBOX, received]]);
@@ -127,7 +132,7 @@ test('silence is said after a minute', (t) => {
   assert.deepEqual([tab.said.length, tab.silences()], [60, 1]);
 
   // An answer that comes after all is taken, and it can ask again.
-  tab.hear({});
+  tab.hear({ data: { ...FILES, round: tab.said[0][1].round } });
   assert.equal(tab.taken.length, 1);
   tab.ask();
   assert.equal(tab.said.length, 62);
@@ -140,4 +145,38 @@ test('without a tab to ask the silence is known at once', (t) => {
   assert.equal(tab.silences(), 1);
   pass(t, 100);
   assert.equal(tab.silences(), 1);
+});
+
+test('one answer is taken for a round, however many come', (t) => {
+  const tab = open(t);
+  tab.ask();
+  pass(t, 59);
+  const { round } = tab.said[0][1];
+  assert.ok(tab.said.every(([, it]) => it.round === round));
+  // The other tab slept, and answers each time that it was asked.
+  tab.said.length = 0;
+  for (let n = 0; n < 60; n += 1) tab.hear({ data: { ...FILES, round } });
+  assert.deepEqual([tab.taken.length, tab.said.length], [1, 1]);
+
+  // Another round is asked for, and a late answer to the first is none to it.
+  tab.ask();
+  const next = tab.said.at(-1)[1].round;
+  assert.notEqual(next, round);
+  tab.hear({ data: { ...FILES, round } });
+  assert.equal(tab.taken.length, 1);
+  tab.hear({ data: { ...FILES, round: next } });
+  assert.equal(tab.taken.length, 2);
+
+  // What the sandbox sends of its own accord is always taken.
+  tab.hear({});
+  tab.hear({});
+  assert.equal(tab.taken.length, 4);
+});
+
+test('pages that come of their own accord end the asking', (t) => {
+  const tab = open(t);
+  tab.ask();
+  tab.hear({});
+  pass(t, 100);
+  assert.deepEqual([tab.said.length, tab.silences()], [2, 0]);
 });

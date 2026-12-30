@@ -99,6 +99,9 @@ button[aria-disabled='true'] {
   color: var(--surface-1);
   cursor: not-allowed;
 }
+[hidden] {
+  display: none;
+}
 :focus-visible {
   outline: 3px solid var(--navy-900);
   outline-offset: 2px;
@@ -121,6 +124,12 @@ button[aria-disabled='true'] {
 }
 .says:empty + p {
   margin-top: 1.25rem;
+}
+progress {
+  display: block;
+  width: 100%;
+  margin: 0.75rem 0 0;
+  accent-color: var(--navy-900);
 }
 details {
   margin: 0 0 1rem;
