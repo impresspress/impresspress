@@ -198,6 +198,10 @@ fn every_seed_llms_txt_is_the_preamble_then_the_guide_as_the_manifest_declares()
     let first_step = at("1. Open `/`");
     assert!(at("## How to start") < at("A shop or blocks made here cannot go online yet"));
     assert!(at("ask whether they want one all the same, before you begin") < first_step);
+    // And whoever needs no shop hears where a site can go online.
+    let pages = "Only pages, pictures and a contact form? Build them at \
+                 https://impresspress.org/build: such a site can go online.";
+    assert!(at(pages) < first_step);
 
     for (path, text) in seed_files("manifest.json") {
         let manifest: seed::SeedManifest =

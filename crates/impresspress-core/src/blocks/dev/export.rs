@@ -1368,6 +1368,24 @@ mod tests {
         );
     }
 
+    /// Who serves the folder reads there, and not from a customer, that it is
+    /// no shop.
+    #[test]
+    fn the_readme_says_that_nothing_a_visitor_sends_arrives() {
+        let readme = README_TEMPLATE
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let at = |part: &str| {
+            readme
+                .find(part)
+                .unwrap_or_else(|| panic!("{part}: {readme}"))
+        };
+        let said = at("An order or a message stays there and never reaches you.");
+        assert!(at("## Serve it") < said && said < at("## What is in here"));
+        at("not for a shop that takes orders");
+    }
+
     /// A byte order mark only where a charset-less host needs one.
     #[test]
     fn a_root_text_file_gets_a_byte_order_mark_only_when_it_is_non_ascii_utf8() {

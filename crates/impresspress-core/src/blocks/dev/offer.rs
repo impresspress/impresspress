@@ -63,7 +63,8 @@ const NOT_THE_SITES: &str =
 
 /// What refuses a backend block's source there, and says where one is made.
 const NO_BLOCKS: &str = "Backend blocks are not made here. For a shop or backend blocks, use \
-                         https://build-bootstrap.impresspress.org. They cannot go online yet.";
+                         https://build-bootstrap.impresspress.org. Made there, they cannot go \
+                         online yet.";
 
 /// The tool that says where a site can go online ([`super::places`]). It is
 /// about a site of pages, so a sandbox that offers everything has none.

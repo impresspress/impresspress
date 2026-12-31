@@ -147,6 +147,8 @@ test('dev_export is a page-local tool whose result carries the manifest both way
   const devExport = tools.get('dev_export');
   assert.ok(devExport, 'dev.js registers dev_export itself — it is not in tools.json');
   assert.equal(devExport.inputSchema.type, 'object');
+  // An assistant must not take the download for a shop that is online.
+  assert.match(devExport.description, /no order or message reaches the owner/);
 
   const result = await devExport.execute({});
   assert.ok(!result.isError, JSON.stringify(result));

@@ -44,8 +44,9 @@ A write of anything else, or of more, is refused, and nothing is written.
 - **Video, sound, a map.** None is kept, and no player from elsewhere can be
   part of a page. Link to it where it is.
 - **Backend blocks or a shop.** They are made at
-  https://build-bootstrap.impresspress.org, and cannot go online yet. Tell your
-  user, and ask whether they want one all the same, before you open it.
+  https://build-bootstrap.impresspress.org.
+  Made there, they cannot go online yet. Tell your user, and ask whether they
+  want one all the same, before you open it.
 
 ## What a page may load
 

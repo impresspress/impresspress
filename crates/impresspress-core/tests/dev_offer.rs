@@ -28,10 +28,11 @@ use impresspress_core::{
             offer::SITE,
             repo, scaffold, seed,
             test_support::{
-                dev_get, dev_post, dev_status, hello_info, seed_file, FakeControl, MapFetch,
+                dev_get, dev_post, dev_status, fake_shared, hello_info, seed_file, FakeControl,
+                MapFetch,
             },
             tools::SELECTIONS,
-            Offer, BLOCK_NAME, ROUTES,
+            DevBlock, Offer, BLOCK_NAME, ROUTES,
         },
     },
     endpoint_match::action_for_method,
@@ -40,7 +41,7 @@ use impresspress_core::{
 };
 use serde_json::{json, Value};
 use wafer_block::http_codec::{collect_http_response, HttpResponseParts};
-use wafer_run::{context::Context as _, AuthLevel, HttpMethod};
+use wafer_run::{context::Context as _, AuthLevel, Block as _, HttpMethod};
 
 // ---------------------------------------------------------------------------
 // What a sandbox of pages says
@@ -61,7 +62,8 @@ const OUTSIDE_THE_SITE: &str =
 
 /// What refuses the source of a backend block.
 const NO_BLOCKS: &str = "Backend blocks are not made here. For a shop or backend blocks, use \
-                         https://build-bootstrap.impresspress.org. They cannot go online yet.";
+                         https://build-bootstrap.impresspress.org. Made there, they cannot go \
+                         online yet.";
 
 /// What refuses the 101st file, however many are there and come at once.
 const AT_MOST_100_FILES: &str =
@@ -1267,7 +1269,7 @@ async fn the_reference_of_a_pages_sandbox_is_about_pages() {
         "shows at `/` at once",
         "`expected_sha256`",
         // Said before a shop is begun.
-        "cannot go online yet",
+        "Made there, they cannot go online yet",
     ] {
         assert!(guide.contains(said), "{said}");
     }
@@ -1278,6 +1280,25 @@ async fn the_reference_of_a_pages_sandbox_is_about_pages() {
 
     let everything = reference(Offer::Everything).await;
     assert_eq!(everything["markdown"], scaffold::reference_markdown());
+}
+
+/// The address of the download says of a shop's what the download's own
+/// read-me says.
+#[test]
+fn the_export_address_says_that_nothing_a_visitor_sends_arrives() {
+    let dev = DevBlock::new(fake_shared(FakeControl::new(), Offer::Everything)).info();
+    let export = dev
+        .endpoints
+        .iter()
+        .find(|e| e.path == "/b/dev/api/export")
+        .expect("the export's address");
+    assert!(
+        export
+            .description
+            .contains("no order or message reaches the owner"),
+        "{}",
+        export.description
+    );
 }
 
 /// The guide sends a page to addresses outside the site: those of the contact

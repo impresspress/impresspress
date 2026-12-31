@@ -177,6 +177,9 @@ fn the_instructions_begin_with_where_the_site_can_go() {
         "call `site_places`",
         "Never ask for the key",
         "A shop or backend blocks made in the browser cannot go online yet",
+        // One that is needed all the same has a way, and it is not this one.
+        "The whole ImpressPress program on a server can run a shop, but one made in the browser \
+         does not move there.",
         "ask whether they want one all the same, before you open",
     ] {
         assert!(at(part) < start, "{part}");

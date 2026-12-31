@@ -2773,7 +2773,8 @@ the catalog (products with their groups, types, templates and versions; offers w
 and variables; checkout presets), roles and permissions, non-sensitive settings, and the user \
 accounts with their password hashes and role grants. Because of those hashes, do not publish or \
 share the bundle where you would not share a password database. \
-Serve the unzipped folder over http to view it. Returns what the bundle contains; use \
+Serve the unzipped folder over http to view it: each visitor runs a copy of their own, and no order \
+or message reaches the owner. Returns what the bundle contains; use \
 dev_export_manifest to see that without downloading.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     outputSchema: {

@@ -29,7 +29,9 @@ built.
 
 A shop or blocks made here cannot go online yet: each visitor would get a copy
 in their own browser, and no order or message reaches your user. Tell your user,
-and ask whether they want one all the same, before you begin.
+and ask whether they want one all the same, before you begin. Only pages,
+pictures and a contact form? Build them at https://impresspress.org/build: such
+a site can go online.
 
 1. Open `/` in the browser and wait for the welcome page. The first load
    installs the service worker and loads the page again by itself.

@@ -19,10 +19,11 @@ impresspress.org/build leads here.
 
 A shop or backend blocks made in the browser cannot go online yet, neither at a
 web host nor on a server of your user's own: each visitor would get a copy in
-their own browser, and no order or message reaches your user. Tell your user,
-and ask whether they want one all the same, before you open
-https://build-bootstrap.impresspress.org, where they are made. It has its own
-/llms.txt.
+their own browser, and no order or message reaches your user. The whole
+ImpressPress program on a server can run a shop, but one made in the browser
+does not move there. Tell your user, and ask whether they want one all the same,
+before you open https://build-bootstrap.impresspress.org, where they are made.
+It has its own /llms.txt.
 
 - Before you promise a place, call `site_places`: it says what works where for
   this site, what is needed, and the steps.
