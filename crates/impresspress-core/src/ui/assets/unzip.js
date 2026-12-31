@@ -216,7 +216,7 @@ function nameOf(bytes, flags) {
 }
 
 /** What a Mac or Windows adds to a folder. */
-const ADDED = /^__MACOSX\/|(^|\/)(\.DS_Store|\._[^/]*|Thumbs\.db|desktop\.ini)$/;
+const ADDED = /^__MACOSX\/|(^|\/)(\.DS_Store|\._[^/]*|Thumbs\.db|desktop\.ini)$/i;
 
 /**
  * The files among `entries`, without what computers add. When all of them are

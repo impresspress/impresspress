@@ -197,6 +197,7 @@ fn document(sandboxes: &str) -> Markup {
             (new_pages_to_see())
             (where_they_lead())
             form novalidate {
+                p #no-start hidden {}
                 div data-replaces {
                     p data-start {
                         "These pages did not start from what is online now. Publishing \
@@ -207,7 +208,7 @@ fn document(sandboxes: &str) -> Markup {
                         span { "Replace the whole site" }
                     }
                 }
-                button type="submit" { "Publish" }
+                button type="submit" aria-describedby="no-start" { "Publish" }
                 progress data-progress hidden aria-label="Files that were sent" {}
             }
             button type="button" data-do="open" data-newer hidden { "Show the newer pages" }
