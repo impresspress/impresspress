@@ -2687,6 +2687,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "uuid",
  "wafer-block",
  "wafer-block-crypto",
  "wafer-block-http-listener",

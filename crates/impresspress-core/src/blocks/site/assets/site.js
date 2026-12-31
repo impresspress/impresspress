@@ -110,11 +110,14 @@ export async function start(window) {
   let linkWaits = false;
   // The state that is shown.
   let state = '';
+  // Whether this browser was signed in when the site last said so, `null` while
+  // that is not known.
+  let wasSignedIn = null;
   // What the site said about what is online, in the state `open`.
   let online = null;
   // When the owner came to the messages, by the site's clock.
   let cameToMessages = '';
-  // The last request that says which messages were shown, until it was waited for.
+  // The requests that say which messages were shown, until they were waited for.
   let marking = null;
   // What to say when a change waits long for an answer, and the timer for it.
   let takesLong = '';
@@ -133,9 +136,9 @@ export async function start(window) {
     show,
     showSite,
     open,
-    enter,
+    enterAgain,
     signedOut,
-    marks: (sent) => (marking = sent),
+    marks: (sent) => (marking = Promise.all([marking, sent])),
     state: () => state,
     isSending: () => isSending,
   };
@@ -150,6 +153,9 @@ export async function start(window) {
     linkWaits = isSending;
     if (!isSending) return open();
   });
+  // The way in can be found in another tab, on a phone too.
+  document.addEventListener('visibilitychange', goOn);
+  window.addEventListener('focus', goOn);
   if (window.isSecureContext) pages.expect();
   await open();
 
@@ -340,9 +346,26 @@ export async function start(window) {
     const { status, says } = await ask('GET', 'state');
     if (status === null) return;
     if (status !== 200) return show('failed');
+    wasSignedIn = says.signed_in;
     if (says.signed_in) return showSite();
     if (says.key_set) return enter();
     show('waiting');
+  }
+
+  /**
+   * Go on from a state without a way in, once another tab made the key or
+   * signed in. Until then what is on the page stays, also what is typed there.
+   * Whoever was signed in already is there on purpose, to get a new key.
+   */
+  async function goOn() {
+    const hasNoKey = ['waiting', 'lostLink'].includes(state);
+    if (!hasNoKey && !['enter', 'lost'].includes(state)) return;
+    if (isSending || document.visibilityState !== 'visible') return;
+    const { status, says } = await ask('GET', 'state');
+    if (status !== 200) return;
+    const isNew = says.signed_in && wasSignedIn === false;
+    wasSignedIn = says.signed_in;
+    if (isNew || (hasNoKey && says.key_set)) return open();
   }
 
   /** Show a key only when the site says that one can be made with this code. */
@@ -395,6 +418,12 @@ export async function start(window) {
     });
   }
 
+  /** Ask for the key, now that this browser is signed out. */
+  function enterAgain() {
+    wasSignedIn = false;
+    enter();
+  }
+
   /** The way back in: `name` says whether the key is lost or the first link. */
   async function lost(name) {
     const mine = (turn += 1);
@@ -404,6 +433,10 @@ export async function start(window) {
     show(name);
     find('#link').value = `${location.origin}${HERE}#${fresh}`;
     find('#value').value = value;
+    // A link that was refused leads here without a word about that.
+    wasSignedIn = null;
+    const { status, says } = await ask('GET', 'state');
+    if (status === 200) wasSignedIn = says.signed_in;
   }
 
   /** Wait for `marking`, but not for long. */
@@ -426,7 +459,7 @@ export async function start(window) {
     }
     const { status, says } = await ask('GET', 'versions');
     if (status === null) return;
-    if (status === 401) return enter();
+    if (status === 401) return enterAgain();
     if (status !== 200) return show('failed');
     pages.recognise(says.live);
     // The messages of a zip come right after its pages.
@@ -446,7 +479,7 @@ export async function start(window) {
   function signedOut() {
     zip.forget();
     news = SIGNED_OUT;
-    enter();
+    enterAgain();
   }
 
   /** Ask whether the version `undo_to` shall come back, and bring it back. */
@@ -536,7 +569,7 @@ export async function start(window) {
       if (status !== 204) return say(problem(status));
       zip.forget();
       news = 'You are signed out.';
-      enter();
+      enterAgain();
     });
   }
 }

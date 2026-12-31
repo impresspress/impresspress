@@ -47,10 +47,28 @@ pages and the contact form, and no accounts, admin pages or shop.
   recognised, so give the site a folder of its own.
 - It listens on `127.0.0.1:8090`. `--port` changes the port, `IMPRESSPRESS_LISTEN` the
   whole address. `--address https://...` is what people open it at, for the link.
+- An https server in front of it on the same computer is trusted to say who a visitor
+  is, in `X-Forwarded-For`, so each visitor has a limit of their own at the contact form.
+  `IMPRESSPRESS_TRUSTED_PROXIES` names other ones, and trusts nobody when it is there and
+  empty. A site that listens outside this computer trusts none unless that setting names
+  it.
+- That https server has to write the visitor's address into `X-Forwarded-For` itself, and
+  pass on the name people opened. Caddy does both without being told. nginx needs two
+  lines beside its `proxy_pass`:
+
+  ```
+  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  proxy_set_header Host $host;
+  ```
+
+  Without the first line all visitors share one limit, or a visitor who sends that header
+  chooses the address that counts.
 - `--new-key` prints a link that makes a new key, when the key is lost. The old key works
   until then. A link that was not used ends with the next start.
 - Without a terminal, as in a service, the link is not printed. It is then in the file
   `data/impresspress.db.link-to-the-key.txt`, until the program stops.
+- With PostgreSQL, one program keeps the site of a database. When the connection was gone
+  and another program took the site over meanwhile, the first one says so and stops.
 - No `.env` is read. The log has warnings and errors only, unless `RUST_LOG` says
   otherwise.
 
@@ -5422,19 +5440,6 @@ the same way, followed by "Rename or delete that product, then restore this
 one." A client that matched on the old message text must match on the `409`
 status or the `AlreadyExists` code instead.
 
-## The release workflow has never produced a release
-
-Read this before you tag anything. No `v*` tag has ever existed in this
-repository or upstream, so the
-[Release workflow](../../actions/workflows/release.yml) has never run on a tag
-and **no release has ever been published from it**. Its `publish` job has never
-executed. Nothing below the dry run is a description of something observed
-working end to end.
-
-The only runs this workflow has are the dry runs introduced with it. That is
-what the dry run is for: it is not optional pre-flight advice, it is the only
-way anyone has ever seen any of this workflow run.
-
 ## Pre-Release Checklist
 
 Before tagging a release, verify:
@@ -5483,8 +5488,9 @@ A dry run executes, for real:
    and uploaded as run artifacts, which GitHub keeps for 90 days. To try one:
    `gh run download <run-id> -n impresspress-linux-amd64`.
 4. **`start`** — each package on a machine of its kind, unpacked in an empty
-   folder and started, until its site answers on `/health`. The Intel program
-   for macOS runs with Rosetta there.
+   folder and started twice: as the whole program, and with `impresspress site`
+   as a site in a new folder. Each has the pages that belong to it, and not those
+   of the other. The Intel program for macOS runs with Rosetta there.
 
 It does **not** run `publish`, so no draft, no GitHub Release and no tag is created.
 A skipped `publish` does not turn a red run green: a run's conclusion is
@@ -5517,8 +5523,7 @@ build is missing, it works for one day: a build starts from the run's
 git checkout main
 git pull
 
-# 2. Dry-run first (see above). Do not skip this — the publish path has never
-#    run, so a dry run is the only evidence that anything before it works.
+# 2. Dry-run first (see above).
 gh workflow run release.yml --ref main -f dry_run=true
 
 # 3. Tag the release. The tag MUST be `v` + the workspace version in
@@ -5529,17 +5534,18 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The [Release workflow](../../actions/workflows/release.yml) is intended to:
+The [Release workflow](../../actions/workflows/release.yml) does this:
 1. Check the tag against `Cargo.toml`'s workspace version, and that
    `docs/releases/<tag>.md` has text, and stop if either is wrong
 2. Build binaries for all 5 platforms (Linux amd64/arm64, macOS amd64/arm64, Windows amd64)
-3. Start each of them on a machine of its kind, and stop if one does not serve its site
+3. Start each of them on a machine of its kind, alone and with the word `site`, and stop
+   if one does not serve what it should
 4. Make a **draft** (`gh release create --draft --verify-tag`, so the tag must
    already exist — the command will not invent one) with the five packages and
    the text of `docs/releases/<tag>.md`. A draft has no public page: only people
    who can write to this repository see it, on the [Releases page](../../releases)
 
-Step 4 has never executed. If it fails, delete the draft it may have left, which
+If step 4 fails, delete the draft it may have left, which
 can lack some of the packages, and run it again:
 
 ```bash

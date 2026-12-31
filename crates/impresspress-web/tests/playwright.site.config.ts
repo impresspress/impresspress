@@ -3,10 +3,9 @@ import baseConfig from './playwright.config.ts';
 
 /**
  * A site that its owner publishes, at the size of a desk and of a phone. Each
- * test starts servers of its own (`fixtures/live-site.ts`), from the example
- * that has to be built first:
- *
- *   cargo build -p impresspress-server --features site --example live-site
+ * test starts sites of its own (`fixtures/live-site.ts`) with the program that
+ * `IMPRESSPRESS` names. The default is the one that `just build-debug` builds,
+ * `target/debug/impresspress`.
  */
 export default {
   ...baseConfig,

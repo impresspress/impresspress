@@ -136,6 +136,10 @@ button[aria-disabled='true'] {
 .says:empty + p {
   margin-top: 1.25rem;
 }
+/* What is typed as one word. */
+.typed {
+  white-space: nowrap;
+}
 progress {
   display: block;
   width: 100%;
@@ -152,6 +156,9 @@ summary {
   padding: 0.625rem 1rem;
   font-weight: 600;
   cursor: pointer;
+}
+details > div {
+  padding: 0 1rem;
 }
 details ul {
   margin: 0;

@@ -39,7 +39,7 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinHandle};
 
 #[cfg(unix)]
 use crate::database::{give_mode, mode_of, set_mode};
@@ -47,6 +47,10 @@ use crate::{database::open_or_create, InfraConfig};
 
 /// How often the PostgreSQL holder pings its session.
 pub const HEARTBEAT: Duration = Duration::from_secs(5);
+
+/// How long the program that keeps a site waits for an answer about its lock.
+/// After that it takes the session for broken.
+pub const PATIENCE: Duration = Duration::from_secs(10);
 
 /// The SQLite lock file for the database at `db_path`: `<db_path>.migrate.lock`.
 pub fn sqlite_lock_path(db_path: &str) -> PathBuf {
@@ -67,7 +71,7 @@ enum Held {
     #[cfg(feature = "postgres")]
     Postgres {
         session: std::sync::Arc<tokio::sync::Mutex<postgres::Session>>,
-        heartbeat: tokio::task::JoinHandle<()>,
+        heartbeat: JoinHandle<()>,
     },
 }
 
@@ -199,41 +203,52 @@ async fn acquire_postgres(_url: Option<&str>) -> Result<MigrationLock> {
 }
 
 /// Be the one program that keeps the site in the PostgreSQL database at `url`,
-/// until this process ends: `false` when another one does.
+/// until this process ends: `None` when another one does.
 ///
 /// It is held like the migration lock, by a session of its own under another
-/// key. When that session breaks, a new one takes the lock again, so until then
-/// another program can have it.
+/// key. When that session breaks or is silent, a new one takes the lock again,
+/// however long the database is away. The task that is returned ends when
+/// another program was faster: then this one has to stop.
 #[cfg(feature = "postgres")]
-pub async fn hold_postgres_site(url: Option<&str>) -> Result<bool> {
+pub async fn hold_postgres_site(url: Option<&str>) -> Result<Option<JoinHandle<()>>> {
     let url = url.context("IMPRESSPRESS_DB_URL is not set")?.to_string();
-    let Some(mut session) = postgres::Session::of_the_site(&url).await? else {
-        return Ok(false);
-    };
-    tokio::spawn(async move {
+    let name = postgres::site_application_name();
+    let mut session = postgres::Session::of_the_site(&url, &name).await?;
+    if session.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(tokio::spawn(async move {
         loop {
             tokio::time::sleep(HEARTBEAT).await;
-            if session.ping().await.is_err() {
-                if let Ok(Some(again)) = postgres::Session::of_the_site(&url).await {
-                    session = again;
+            if let Some(session) = &mut session {
+                if let Ok(Ok(())) = tokio::time::timeout(PATIENCE, session.ping()).await {
+                    continue;
                 }
             }
+            // Its connection is closed before there is a new one.
+            session = None;
+            let again = postgres::Session::of_the_site(&url, &name);
+            match tokio::time::timeout(PATIENCE, again).await {
+                Ok(Ok(Some(again))) => session = Some(again),
+                Ok(Ok(None)) => return,
+                Ok(Err(e)) => tracing::debug!(error = %e, "the site's lock is not back yet"),
+                Err(_) => tracing::debug!("the database does not answer about the site's lock"),
+            }
         }
-    });
-    Ok(true)
+    })))
 }
 
 /// Without the `postgres` feature there is no such database.
 #[cfg(not(feature = "postgres"))]
-pub async fn hold_postgres_site(_url: Option<&str>) -> Result<bool> {
-    acquire_postgres(None).await.map(|_| false)
+pub async fn hold_postgres_site(_url: Option<&str>) -> Result<Option<JoinHandle<()>>> {
+    acquire_postgres(None).await.map(|_| None)
 }
 
 /// The PostgreSQL lock: a session-level advisory lock on a connection of its
 /// own.
 #[cfg(feature = "postgres")]
 pub mod postgres {
-    use std::{str::FromStr, sync::Arc};
+    use std::{str::FromStr, sync::Arc, time::Duration};
 
     use anyhow::{Context, Result};
     use sqlx::{
@@ -253,10 +268,17 @@ pub mod postgres {
     /// it in `pg_stat_activity` (and a test can end it).
     pub const APPLICATION_NAME: &str = "impresspress-migration-lock";
 
-    /// The key of the program that keeps a site in the database, and the
-    /// `application_name` of its session.
+    /// The key of the program that keeps a site in the database, and what the
+    /// `application_name` of its sessions starts with.
     pub const SITE_KEY: i64 = i64::from_be_bytes(*b"impresss");
     pub const SITE_APPLICATION_NAME: &str = "impresspress-site-lock";
+
+    /// A name for the sessions of one program that no other program has, by
+    /// which it knows them again. PostgreSQL cuts a name after 63 bytes; this
+    /// one has 55.
+    pub(super) fn site_application_name() -> String {
+        format!("{SITE_APPLICATION_NAME}-{}", uuid::Uuid::new_v4().simple())
+    }
 
     /// A lock's own session, holding [`ADVISORY_KEY`] or [`SITE_KEY`].
     pub struct Session {
@@ -266,44 +288,79 @@ pub mod postgres {
     impl Session {
         /// Connect and wait until the session holds the lock.
         pub(super) async fn lock(url: &str) -> Result<Self> {
-            let (mut conn, held) = Self::try_lock(url, ADVISORY_KEY, APPLICATION_NAME)
-                .await
-                .context("try the migration lock")?;
-            if !held {
+            let mut session = Self::open(url, APPLICATION_NAME).await?;
+            let held = session.try_lock(ADVISORY_KEY).await;
+            if !held.context("try the migration lock")? {
                 tracing::info!(
                     "another process is applying migrations to this database; waiting for it"
                 );
                 sqlx::query("SELECT pg_advisory_lock($1)")
                     .bind(ADVISORY_KEY)
-                    .execute(&mut conn)
+                    .execute(&mut session.conn)
                     .await
                     .context("wait for the migration lock")?;
             }
             tracing::debug!("migration lock acquired");
-            Ok(Self { conn })
+            Ok(session)
         }
 
-        /// Connect and take [`SITE_KEY`], `None` when another session has it.
-        pub(super) async fn of_the_site(url: &str) -> Result<Option<Self>> {
-            let (conn, held) = Self::try_lock(url, SITE_KEY, SITE_APPLICATION_NAME)
-                .await
-                .context("try the site's lock")?;
-            Ok(held.then_some(Self { conn }))
+        /// Connect as `name` and take [`SITE_KEY`], `None` when another program
+        /// has it.
+        ///
+        /// The server can keep a session of this program, and the lock with it,
+        /// after the program lost it, or never heard that it got the lock. The
+        /// name tells it from another program's, and it is ended here.
+        pub(super) async fn of_the_site(url: &str, name: &str) -> Result<Option<Self>> {
+            let mut session = Self::open(url, name).await?;
+            loop {
+                let held = session.try_lock(SITE_KEY).await;
+                if held.context("try the site's lock")? {
+                    return Ok(Some(session));
+                }
+                let is_own = session.end_own_holder(SITE_KEY, name).await;
+                if is_own.context("ask who has the site's lock")? == Some(false) {
+                    return Ok(None);
+                }
+                // It is free now, or in a moment.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
 
-        /// A session called `name`, and whether it holds the lock `key`.
-        async fn try_lock(url: &str, key: i64, name: &str) -> Result<(PgConnection, bool)> {
-            let mut conn = PgConnectOptions::from_str(url)
+        /// Whether the session that holds the lock `key` is called `name`; it is
+        /// then told to end. `None` when nobody holds the lock any more.
+        async fn end_own_holder(&mut self, key: i64, name: &str) -> Result<Option<bool>> {
+            // PostgreSQL shows a key as its two halves, and `objsubid` 1 says so.
+            Ok(sqlx::query_scalar(
+                "SELECT CASE WHEN a.application_name = $2 \
+                 THEN pg_terminate_backend(a.pid) IS NOT NULL ELSE false END \
+                 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+                 WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 \
+                 AND (l.classid::bigint << 32 | l.objid::bigint) = $1 \
+                 AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            )
+            .bind(key)
+            .bind(name)
+            .fetch_optional(&mut self.conn)
+            .await?)
+        }
+
+        /// A new session called `name`.
+        async fn open(url: &str, name: &str) -> Result<Self> {
+            let conn = PgConnectOptions::from_str(url)
                 .context("parse IMPRESSPRESS_DB_URL")?
                 .application_name(name)
                 .connect()
                 .await
                 .context("open the lock's PostgreSQL session")?;
-            let held = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            Ok(Self { conn })
+        }
+
+        /// Whether the session holds the lock `key` now.
+        async fn try_lock(&mut self, key: i64) -> Result<bool> {
+            Ok(sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
                 .bind(key)
-                .fetch_one(&mut conn)
-                .await?;
-            Ok((conn, held))
+                .fetch_one(&mut self.conn)
+                .await?)
         }
 
         pub(super) async fn ping(&mut self) -> Result<()> {

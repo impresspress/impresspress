@@ -14,7 +14,7 @@ use std::{
     ffi::OsString,
     fs::{File, TryLockError},
     io::{self, ErrorKind, IsTerminal, Write},
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -33,8 +33,9 @@ use impresspress_core::{
     site_address::SiteOrigin,
 };
 use impresspress_native::{
-    collect_app_env_vars, env_value, make_database_service, migration_lock::hold_postgres_site,
-    open_or_create, serve_until_shutdown, InfraConfig, LISTEN_VAR,
+    collect_app_env_vars, env_text, env_value, make_database_service,
+    migration_lock::hold_postgres_site, open_or_create, serve_until_shutdown, InfraConfig,
+    LISTEN_VAR, TRUSTED_PROXIES_VAR,
 };
 use impresspress_password::pepper::PasswordPeppers;
 use tokio::net::TcpSocket;
@@ -48,6 +49,13 @@ use crate::{
 /// Where a site listens unless [`LISTEN_VAR`] says otherwise: on this computer
 /// alone. Others reach it through an https server in front of it.
 const LISTEN: &str = "127.0.0.1:8090";
+
+/// The proxies that a site trusts to say who their visitor is, unless
+/// [`TRUSTED_PROXIES_VAR`] is there, while only this computer reaches it: the
+/// https server in front of it. Without that, all visitors would come from one
+/// address and share each limit that is per visitor. An empty setting names
+/// nobody, so nobody is trusted.
+const PROXIES_HERE: &str = "127.0.0.0/8,::1";
 
 /// What is logged unless `RUST_LOG` says otherwise. The site gives its answers
 /// to no page of another origin, and that is how it should be: the CORS block
@@ -104,7 +112,11 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         infra.listen = LISTEN.to_string();
     }
     if let Some(port) = options.port {
-        infra.override_port(port).context("apply --port")?;
+        let replaced = infra.override_port(port);
+        replaced.map_err(|_| no_address(&infra.listen))?;
+    }
+    if env_text(TRUSTED_PROXIES_VAR)?.is_none() && is_only_here(&infra.listen) {
+        infra.listener.trusted_proxies = Some(PROXIES_HERE.to_string());
     }
     log_infrastructure(&infra);
     let is_given = address.is_some();
@@ -140,9 +152,13 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         ),
         NoLock::Io(e) => anyhow!("The site cannot write beside {}: {e}", infra.db_path),
     })?;
-    if infra.db_type == Backend::Postgres && !hold_postgres_site(infra.db_url.as_deref()).await? {
-        bail!(IS_RUNNING);
-    }
+    let is_taken = match infra.db_type {
+        Backend::Sqlite => None,
+        Backend::Postgres => match hold_postgres_site(infra.db_url.as_deref()).await? {
+            None => bail!(IS_RUNNING),
+            held => held,
+        },
+    };
     let is_localhost = !is_given && address.as_str().starts_with("http://localhost");
     let _held = take_port(&infra.listen, is_localhost)
         .map_err(|e| port_refused(&e, &infra.listen, is_localhost, &options.typed))?;
@@ -204,13 +220,35 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         hooks,
     )
     .await?;
-    serve_until_shutdown(&wafer, || {
+    let served = serve_until_shutdown(&wafer, || {
         // The site is there for its visitors also when nobody reads this.
         let mut out = std::io::stdout().lock();
         let _ = out.write_all(says.as_bytes()).and_then(|()| out.flush());
-    })
-    .await
-    .context("await shutdown signal")
+    });
+    let taken = async {
+        match is_taken {
+            Some(is_taken) => is_taken.await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        served = served => served.context("await shutdown signal"),
+        _ = taken => {
+            wafer.shutdown().await;
+            bail!("Another program keeps this site now, so this one stops.")
+        }
+    }
+}
+
+/// Whether nobody but this computer reaches a site that listens on `listen`.
+fn is_only_here(listen: &str) -> bool {
+    let is_here = |address: SocketAddr| address.ip().is_loopback();
+    let addresses = listen.to_socket_addrs();
+    addresses.is_ok_and(|mut addresses| addresses.all(is_here))
+}
+
+fn no_address(listen: &str) -> anyhow::Error {
+    anyhow!("{LISTEN_VAR}={listen} has to be an address with a port, for example {LISTEN}")
 }
 
 /// The address that `--address` gave.
@@ -225,10 +263,7 @@ fn given_address(address: &str) -> anyhow::Result<SiteOrigin> {
 /// owner's page takes a key at.
 fn address_on_this_computer(infra: &InfraConfig, typed: &[OsString]) -> anyhow::Result<SiteOrigin> {
     let Some(address) = infra.address_to_open() else {
-        bail!(
-            "{LISTEN_VAR}={} has to be an address with a port, for example {LISTEN}",
-            infra.listen
-        );
+        return Err(no_address(&infra.listen));
     };
     SiteOrigin::parse(&address)
         .ok()
@@ -383,7 +418,12 @@ struct LinkFile(PathBuf);
 impl LinkFile {
     /// Without what a program that was killed left there.
     fn new(file: PathBuf) -> anyhow::Result<Self> {
-        remove(&file).with_context(|| format!("delete the file {}", file.display()))?;
+        remove(&file).with_context(|| {
+            format!(
+                "The site needs the name {} for a file of its own. Move away what is there",
+                file.display()
+            )
+        })?;
         Ok(Self(file))
     }
 }
@@ -458,7 +498,8 @@ impl Sentences<'_> {
         says.push_str(&how);
         if first {
             says.push_str(
-                "Then publish your pages there. Until then visitors see \"not found\".\n",
+                "Then publish your pages there. Until then visitors read \"This site has no pages \
+                 yet.\"\n",
             );
         }
         if first && !self.is_given {

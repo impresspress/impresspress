@@ -12,7 +12,10 @@ use std::{
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -292,6 +295,30 @@ impl Running {
         answer.status() == 204
     }
 
+    /// How the site answers a message from `visitor`, whom an https server that
+    /// reaches the site at `host` names in `X-Forwarded-For`.
+    async fn message(&self, host: &str, visitor: &str) -> u16 {
+        static NUMBER: AtomicU32 = AtomicU32::new(0);
+        // The same one twice is taken as one.
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        let message = json!({
+            "name": "Ann",
+            "email": "ann@example.com",
+            "message": format!("Order {number}"),
+        });
+        let address = format!("http://{host}:{}/b/contact/api/messages", self.port);
+        let answer = reqwest::Client::new()
+            .post(address)
+            .header("host", "bakery.example")
+            .header("origin", "https://bakery.example")
+            .header("x-forwarded-for", visitor)
+            .json(&message)
+            .send()
+            .await
+            .expect("an answer");
+        answer.status().as_u16()
+    }
+
     /// Press Ctrl+C: everything it printed.
     fn stop(mut self) -> String {
         let pid = Pid::from_child(&self.process);
@@ -451,7 +478,8 @@ async fn a_start_prints_the_sentences_and_nothing_else() {
                 "Your site runs at http://localhost:{port}\n\
                  It has no key yet. Open this link in a browser on this computer. It works \
                  once, and gives you the key:\n  http://localhost:{port}/b/site#{code}\n\
-                 Then publish your pages there. Until then visitors see \"not found\".\n\
+                 Then publish your pages there. Until then visitors read \"This site has no pages \
+                 yet.\"\n\
                  Does this computer have no screen, or do you want others to see the site? Stop the \
                  program and start it with --address and your https address first.\n\
                  Everything is kept in the folder {data}. To make a copy, stop the program and \
@@ -666,7 +694,8 @@ async fn a_start_that_fails_leaves_no_link() {
     let folder = Folder::new();
     std::fs::create_dir(folder.path("data")).expect("a folder");
     std::fs::write(folder.path("data/storage"), "a file").expect("a file");
-    folder.refused(&["site"], &[]);
+    let (_own, port) = own_port();
+    folder.refused(&["site", "--port", &port.to_string()], &[]);
     assert!(folder.path("data/impresspress.db").exists(), "it began");
     let link = folder.path("data/impresspress.db.link-to-the-key.txt");
     assert!(!link.exists());
@@ -773,6 +802,12 @@ async fn an_address_that_is_none_of_a_site_is_refused() {
 #[tokio::test]
 async fn an_address_in_the_network_needs_one_with_https() {
     let folder = Folder::new();
+    for args in [&["site"][..], &["site", "--port", "8411"]] {
+        let said = folder.refused(args, &[("IMPRESSPRESS_LISTEN", "8411")]);
+        let sentence = "IMPRESSPRESS_LISTEN=8411 has to be an address with a port, for example \
+                        127.0.0.1:8090\n";
+        assert_eq!(said, sentence);
+    }
     let env = [("IMPRESSPRESS_LISTEN", "192.168.1.5:8090")];
     let said = folder.refused(&["site"], &env);
     assert!(said.contains("--address https://bakery.example"), "{said}");
@@ -792,6 +827,101 @@ async fn port_replaces_only_the_port() {
     let site = folder.site(&[]).await;
     let everywhere = format!("http://127.0.0.2:{}/health", site.port);
     assert!(reqwest::get(&everywhere).await.is_err(), "only 127.0.0.1");
+}
+
+/// An https server on this computer is where every visitor seems to come from.
+#[tokio::test]
+async fn behind_a_proxy_on_this_computer_each_visitor_has_a_limit() {
+    for host in ["127.0.0.1", "[::1]"] {
+        let folder = Folder::new();
+        let listen = format!("{host}:8090");
+        let env = [("IMPRESSPRESS_LISTEN", listen.as_str())];
+        let args = ["--address", "https://bakery.example"];
+        let site = folder.site_with(&args, &env, Output::Terminal).await;
+        for _ in 0..3 {
+            assert_eq!(site.message(host, "203.0.113.1").await, 201, "{host}");
+        }
+        assert_eq!(site.message(host, "203.0.113.1").await, 429, "{host}");
+        // The proxy writes its visitor's address behind what they sent.
+        let chosen = "203.0.113.9, 203.0.113.1";
+        assert_eq!(site.message(host, chosen).await, 429, "{host}");
+        assert_eq!(site.message(host, "203.0.113.2").await, 201, "{host}");
+    }
+}
+
+/// Where visitors reach the site without a proxy, they write the header
+/// themselves. A setting that names proxies, or nobody, counts as it is.
+#[tokio::test]
+async fn a_visitor_cannot_choose_an_address_when_listening_outside() {
+    let outside = ("IMPRESSPRESS_LISTEN", "0.0.0.0:8090");
+    let others = ("IMPRESSPRESS_TRUSTED_PROXIES", "192.0.2.1");
+    let nobody = ("IMPRESSPRESS_TRUSTED_PROXIES", "");
+    for env in [outside, others, nobody] {
+        let folder = Folder::new();
+        let site = folder.site_with(&[], &[env], Output::Terminal).await;
+        for n in 1..=3 {
+            let visitor = format!("203.0.113.{n}");
+            assert_eq!(site.message("127.0.0.1", &visitor).await, 201, "{env:?}");
+        }
+        assert_eq!(site.message("127.0.0.1", "203.0.113.4").await, 429);
+    }
+}
+
+/// Two programs on the site of one database would give one number to two
+/// versions, so the one whose lock another program took stops.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a PostgreSQL server named by IMPRESSPRESS_TEST_POSTGRES_URL"]
+async fn a_site_that_another_program_took_over_stops() {
+    use impresspress_native::{
+        make_database_service,
+        migration_lock::{hold_postgres_site, postgres::SITE_APPLICATION_NAME},
+    };
+
+    let server = std::env::var("IMPRESSPRESS_TEST_POSTGRES_URL")
+        .expect("IMPRESSPRESS_TEST_POSTGRES_URL must name a PostgreSQL database");
+    let name = format!("site_command_{}", uuid::Uuid::new_v4().simple());
+    let (before, _) = server.rsplit_once('/').expect("a database");
+    let url = format!("{before}/{name}");
+    let database = make_database_service(Backend::Postgres, "", Some(&server))
+        .await
+        .expect("connect to PostgreSQL");
+    // Test-fixture setup: a database of its own.
+    let create = format!("CREATE DATABASE {name}");
+    let created = database.exec_raw(&create, &[]).await;
+    created.expect("create the database");
+
+    let folder = Folder::new();
+    let env = [
+        ("IMPRESSPRESS_DB_TYPE", "postgres"),
+        ("IMPRESSPRESS_DB_URL", url.as_str()),
+    ];
+    let mut site = folder.site_with(&[], &env, Output::Terminal).await;
+    // Test-fixture setup: end the session from outside, and be faster.
+    let end = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+               WHERE datname = $1 AND starts_with(application_name, $2)";
+    let whose = [json!(name), json!(SITE_APPLICATION_NAME)];
+    let sessions = database.query_raw(end, &whose).await;
+    assert_eq!(sessions.expect("end the session").len(), 1);
+    let start = Instant::now();
+    let other = loop {
+        let other = hold_postgres_site(Some(&url)).await;
+        if let Some(other) = other.expect("try the lock") {
+            break other;
+        }
+        assert!(start.elapsed() < SERVER_PATIENCE, "the site has it again");
+    };
+
+    let status = ended(&mut site.process).expect("it stops");
+    assert_eq!(status.code(), Some(1));
+    let errors = site.errors.lock().expect("the text").clone();
+    let sentence = "Another program keeps this site now, so this one stops.\n";
+    assert!(errors.ends_with(sentence), "{errors}");
+    other.abort();
+    let _ = other.await;
+    let drop = format!("DROP DATABASE {name} WITH (FORCE)");
+    let dropped = database.exec_raw(&drop, &[]).await;
+    dropped.expect("drop the database");
 }
 
 #[tokio::test]

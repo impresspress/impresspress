@@ -14,10 +14,6 @@ description = "The native impresspress server runtime: seeds platform state, bui
 # `site::command`, which starts one for somebody at a terminal.
 site = ["impresspress-core/block-site", "dep:rusqlite", "dep:wafer-sql-utils"]
 
-[[example]]
-name = "live-site"
-required-features = ["site"]
-
 [dependencies]
 anyhow = "1"
 impresspress-core = { path = "../impresspress-core", default-features = false }

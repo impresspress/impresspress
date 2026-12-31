@@ -1,14 +1,15 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomInt } from 'node:crypto';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-const SERVER = fileURLToPath(
-  new URL('../../../../../target/debug/examples/live-site', import.meta.url),
-);
+const PROGRAM = process.env.IMPRESSPRESS
+  ? resolve(process.env.IMPRESSPRESS)
+  : fileURLToPath(new URL('../../../../../target/debug/impresspress', import.meta.url));
 
 const DIGITS = '0123456789abcdefghjkmnpqrstvwxyz';
 
@@ -23,6 +24,15 @@ export function oneTimeCode() {
 export function networkAddress(): string | undefined {
   const all = Object.values(networkInterfaces()).flatMap((addresses) => addresses ?? []);
   return all.find((it) => it.family === 'IPv4' && !it.internal)?.address;
+}
+
+/** A port that nobody uses now. */
+async function freePort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((listens) => server.listen(0, '0.0.0.0', listens));
+  const { port } = server.address() as AddressInfo;
+  await new Promise((closed) => server.close(closed));
+  return port;
 }
 
 /** A site in a folder of its own, which can be stopped and started again. */
@@ -40,25 +50,38 @@ export class LiveSite {
    * Start the site, which takes the one-time code with this fingerprint. The
    * second time it is at the address it had. `settings` are for this start.
    */
-  async start(fingerprint: string, settings: Record<string, string> = {}) {
-    const server = spawn(SERVER, [`0.0.0.0:${this.port}`], {
+  start(fingerprint: string, settings: Record<string, string> = {}) {
+    return this.run([], { IMPRESSPRESS__SITE__CODE_FINGERPRINT: fingerprint, ...settings });
+  }
+
+  /** Start the site as its owner does, with these options: the link it gives. */
+  async startByHand(...options: string[]) {
+    await this.run(options, {});
+    // Its output is no terminal here, so the link is in a file.
+    const file = join(this.folder, 'data/impresspress.db.link-to-the-key.txt');
+    return readFileSync(file, 'utf8').trim();
+  }
+
+  private async run(options: string[], settings: Record<string, string>) {
+    this.port ||= await freePort();
+    const server = spawn(PROGRAM, ['site', ...options], {
       cwd: this.folder,
       env: {
         PATH: process.env.PATH,
-        IMPRESSPRESS__SITE__CODE_FINGERPRINT: fingerprint,
+        // For the test of an address in the network, too.
+        IMPRESSPRESS_LISTEN: `0.0.0.0:${this.port}`,
         ...settings,
       },
       stdio: ['ignore', 'pipe', 'inherit'],
     });
     this.server = server;
     const log: string[] = [];
-    this.port = await new Promise((resolve, reject) => {
+    await new Promise<void>((runs, reject) => {
       server.on('error', reject);
       server.on('exit', () => reject(new Error(`the site stopped:\n${log.join('\n')}`)));
       createInterface({ input: server.stdout }).on('line', (line) => {
         log.push(line);
-        const listens = /event="listening" addr=\S+:(\d+)/.exec(line);
-        if (listens) resolve(Number(listens[1]));
+        if (line === `Your site runs at ${this.address}`) runs();
       });
     });
   }
@@ -77,7 +100,7 @@ export class LiveSite {
     this.server = undefined;
     if (!server || server.exitCode !== null) return;
     server.removeAllListeners('exit');
-    const stopped = new Promise((resolve) => server.once('exit', resolve));
+    const stopped = new Promise((ended) => server.once('exit', ended));
     server.kill();
     await stopped;
   }

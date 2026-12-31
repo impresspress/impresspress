@@ -107,6 +107,7 @@ fn document(sandboxes: &str) -> Markup {
                  was set up."
             }
             (says())
+            (new_pages())
             button .quiet type="button" data-do="lostLink" { "I lost the link" }
         }))
         (state("make", "Save the key to your site", html! {
@@ -152,20 +153,19 @@ fn document(sandboxes: &str) -> Markup {
             button .quiet type="button" data-do="lost" { "I lost the key" }
         }))
         (state("lostLink", "Get a new link", html! {
-            p {
-                "You can make a new link if you can change the settings of the place where \
-                 your site runs."
-            }
-            (fresh_link("Open the link you saved. It gives you the key to your site."))
+            (start_again())
+            p { "Open the new link. It gives you the key to your site." }
+            (with_a_setting("Open the link you saved. It gives you the key to your site."))
             (says())
             button .quiet type="button" data-do="open" { "I found the link" }
         }))
         (state("lost", "Get a new key", html! {
+            (start_again())
             p {
-                "You can make a new key if you can change the settings of the place where \
-                 your site runs. Until you have done all three steps, nothing changes."
+                "Open the new link. You get a new key, and the old one stops working. Until \
+                 then nothing changes."
             }
-            (fresh_link(
+            (with_a_setting(
                 "Open the link you saved. You get a new key, and the old one stops working."
             ))
             (says())
@@ -458,8 +458,40 @@ fn saved() -> Markup {
     }
 }
 
-/// The three steps to a fresh link, of which the last is to open it.
-fn fresh_link(then: &str) -> Markup {
+/// How whoever started the site with `impresspress site` gets a fresh link.
+fn start_again() -> Markup {
+    html! {
+        p {
+            "Where your site runs, stop the program. Start it again as you did before, with "
+            code .typed { "--new-key" }
+            " at the end of the line. It prints a new link."
+        }
+        p {
+            "If it runs as a service, it prints the name of a file with the link. Take "
+            code .typed { "--new-key" }
+            " away again afterwards."
+        }
+    }
+}
+
+/// The three steps to a fresh link where nobody can type that, of which the
+/// last is to open the link.
+fn with_a_setting(then: &str) -> Markup {
+    html! {
+        details {
+            summary { "If you cannot do that" }
+            div {
+                p {
+                    "You can also make a link here, if you can change the settings of the \
+                     place where your site runs. It takes three steps."
+                }
+                (steps(then))
+            }
+        }
+    }
+}
+
+fn steps(then: &str) -> Markup {
     html! {
         ol {
             li {
