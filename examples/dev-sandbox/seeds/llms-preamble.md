@@ -27,6 +27,10 @@ built.
 
 ## How to start
 
+A shop or blocks made here cannot go online yet: each visitor would get a copy
+in their own browser, and no order or message reaches your user. Tell your user,
+and ask whether they want one all the same, before you begin.
+
 1. Open `/` in the browser and wait for the welcome page. The first load
    installs the service worker and loads the page again by itself.
 2. Open `/b/dev/enter`. It signs you in and lands on the workspace page,
@@ -46,16 +50,14 @@ built.
      `dev_remove_block`;
    - to go back: `dev_list_generations`, `dev_get_generation`,
      `dev_rollback`;
-   - to hand the site over: `dev_export_manifest`, `dev_export`;
+   - to download a copy: `dev_export_manifest`, `dev_export`;
    - and the `shop_*` family, for products and offers.
 
    `dev_read_reference` also returns this template's suggested task as
    `suggested_prompt`: read it first, it is what the page suggests to a
    person.
-4. Write the site under `site/`. Every write is published at once; the live
-   site is at `/`.
-5. When the site is done, `dev_export` downloads it as one zip that any
-   static host can serve.
+4. Write the site under `site/`. Every write shows at `/` at once.
+5. `dev_export` downloads the site as one zip, for a copy.
 
 This file describes the sandbox, not the site in it. A site you build may
 carry its own `site/llms.txt`; in this browser that file is then what

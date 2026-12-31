@@ -164,6 +164,17 @@ fn every_seed_llms_txt_is_the_preamble_then_the_guide_as_the_manifest_declares()
         );
     }
 
+    // Nobody is to build a shop for an opening day and hear it afterwards.
+    let words = preamble.split_whitespace().collect::<Vec<_>>().join(" ");
+    let at = |part: &str| {
+        words
+            .find(part)
+            .unwrap_or_else(|| panic!("{part}: {words}"))
+    };
+    let first_step = at("1. Open `/`");
+    assert!(at("## How to start") < at("A shop or blocks made here cannot go online yet"));
+    assert!(at("ask whether they want one all the same, before you begin") < first_step);
+
     for (path, text) in seed_files("manifest.json") {
         let manifest: seed::SeedManifest =
             serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));

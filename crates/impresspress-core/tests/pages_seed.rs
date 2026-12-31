@@ -176,7 +176,8 @@ fn the_instructions_begin_with_where_the_site_can_go() {
         "Say so before you begin",
         "call `site_places`",
         "Never ask for the key",
-        "Such a site does not go online this way yet",
+        "A shop or backend blocks made in the browser cannot go online yet",
+        "ask whether they want one all the same, before you open",
     ] {
         assert!(at(part) < start, "{part}");
     }

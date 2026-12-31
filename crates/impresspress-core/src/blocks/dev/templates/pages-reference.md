@@ -12,7 +12,9 @@ ask for the key to their site or for the link that makes it, and leave the tab
 of their site to them.
 
 Write the site's files under `site/`, with `dev_write_files` or
-`dev_write_file`. Every write is live at once.
+`dev_write_file`. Every write shows at `/` at once. Each file needs its
+`expected_sha256`: for one that exists the `sha256` that `dev_list_files` gives,
+and `null` for a new one.
 
 ## What is kept
 
@@ -41,9 +43,9 @@ A write of anything else, or of more, is refused, and nothing is written.
   `:focus-within`, `:target` and animations.
 - **Video, sound, a map.** None is kept, and no player from elsewhere can be
   part of a page. Link to it where it is.
-- **Backend blocks or a shop.** They are not made here. Use
-  https://build-bootstrap.impresspress.org. Such a site does not go online this
-  way yet: say so before you build it.
+- **Backend blocks or a shop.** They are made at
+  https://build-bootstrap.impresspress.org, and cannot go online yet. Tell your
+  user, and ask whether they want one all the same, before you open it.
 
 ## What a page may load
 

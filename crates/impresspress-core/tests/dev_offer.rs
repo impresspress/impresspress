@@ -61,8 +61,7 @@ const OUTSIDE_THE_SITE: &str =
 
 /// What refuses the source of a backend block.
 const NO_BLOCKS: &str = "Backend blocks are not made here. For a shop or backend blocks, use \
-                         https://build-bootstrap.impresspress.org. Such a site does not go online \
-                         this way yet.";
+                         https://build-bootstrap.impresspress.org. They cannot go online yet.";
 
 /// What refuses the 101st file, however many are there and come at once.
 const AT_MOST_100_FILES: &str =
@@ -1161,6 +1160,8 @@ async fn nothing_an_assistant_is_told_calls_the_workspace_a_sandbox() {
     let texts = descriptions.chain([scaffold::PAGES_REFERENCE, &preamble, &guide]);
     for text in texts {
         assert!(!seen(text).to_lowercase().contains("sandbox"), "{text}");
+        // Nobody but this browser sees the site: that is not live.
+        assert!(!text.contains("live at"), "{text}");
     }
 }
 
@@ -1262,7 +1263,11 @@ async fn the_reference_of_a_pages_sandbox_is_about_pages() {
         "shop",
         // Where everything a page shows has to come from.
         "from the site itself",
-        "live at once",
+        // Where a write is to be seen, and what it has to come with.
+        "shows at `/` at once",
+        "`expected_sha256`",
+        // Said before a shop is begun.
+        "cannot go online yet",
     ] {
         assert!(guide.contains(said), "{said}");
     }

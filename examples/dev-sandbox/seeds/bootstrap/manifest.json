@@ -35,8 +35,8 @@
     },
     "llms": {
       "path": "llms.txt",
-      "sha256": "9c427a0caa4e21bae25fa01b071c9e4bcfbc825e7d71a03de7416edaaf4e2e53",
-      "size": 12048
+      "sha256": "76c47e1dc734351c30cc23edecc848d7b0668da7f64822e6a3f24a9722b76d31",
+      "size": 12201
     }
   }
 }
