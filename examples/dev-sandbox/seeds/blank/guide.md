@@ -149,5 +149,5 @@ send and read JSON.
 3. Add pages and assets with further writes: `dev_write_files` for a
    scaffold of several pages (one generation for the whole batch),
    `dev_write_file` for one file (one generation each).
-4. Stock the shop with `shop_*`, then check the live site at `/`.
+4. Stock the shop with `shop_*`, then look at the site at `/`.
 5. `dev_export` when done.
