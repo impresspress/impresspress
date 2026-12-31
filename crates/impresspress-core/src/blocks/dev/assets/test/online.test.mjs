@@ -307,6 +307,20 @@ test('the site is not on this phone', () => {
   assert.deepEqual(site.opened, []);
 });
 
+test('an address that only the computer has is said on a phone while it is typed', () => {
+  for (const typed of ['localhost:8090', 'http://127.0.0.1:8090/b/site']) {
+    const tab = page(IPHONE, { maxTouchPoints: 5, coarse: true });
+    tab.paste(typed);
+    assert.match(said(tab), /^Only the computer where the program runs can open that address\./);
+    assert.equal(tab.find('address').getAttribute('aria-invalid'), 'true');
+    tab.paste('https://bakery.example');
+    assert.deepEqual([said(tab), tab.find('address').getAttribute('aria-invalid')], ['', null]);
+  }
+  const computer = page(LINUX);
+  computer.paste('localhost:8090');
+  assert.equal(said(computer), '');
+});
+
 test('the code is in no field, storage or request', async () => {
   for (const [pasted, address] of [
     [`http://localhost:8090/b/site#${CODE}`, 'http://localhost:8090'],
@@ -461,8 +475,26 @@ test('a page that is loaded again goes on', async () => {
   await again.says('published', BAKERY, { version: 1 });
 
   const later = page(LINUX, { kept });
-  assert.equal(said(later), 'Your site is online at bakery.example.');
+  assert.equal(
+    said(later),
+    'Your pages went online at bakery.example. What you changed since then is not there until ' +
+      'you put it online again.'
+  );
   assert.deepEqual(later.offered(), ['look', 'done']);
+  const twice = page(LINUX, { kept });
+  assert.equal(said(twice), said(later));
+});
+
+test('a page that is loaded again after a try says that only this computer opens it', async () => {
+  const kept = new Map();
+  const first = page(LINUX, { kept });
+  first.submit();
+  await first.says('published', 'http://localhost:8090');
+  assert.equal(
+    said(page(LINUX, { kept })),
+    'Your pages went online at localhost:8090. Only this computer can open that address. What ' +
+      'you changed since then is not there until you put it online again.'
+  );
 });
 
 test('a page that is loaded again offers the other address again', async () => {

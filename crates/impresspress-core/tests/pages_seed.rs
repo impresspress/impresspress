@@ -138,18 +138,99 @@ fn every_colour_of_the_pages_is_at_the_top_of_the_styles() {
     }
 }
 
-/// The limits stand in the guide in words.
+/// What an assistant reads before it is in: the beginning of `/llms.txt`.
+fn preamble() -> String {
+    fs::read_to_string(seed_dir().join("../llms-preamble.md")).expect("the preamble")
+}
+
+/// The limits stand in the instructions in words. The guide after them is also
+/// in the answer that has the rules, limits and all, and does not repeat them.
 #[test]
-fn the_guide_names_the_limits() {
-    let guide = fs::read_to_string(seed_dir().join("guide.md")).expect("the guide");
-    let guide = guide.split_whitespace().collect::<Vec<_>>().join(" ");
+fn the_instructions_name_the_limits_once() {
+    let words = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let instructions = words(preamble());
     let limits = format!(
         "up to {} files, {} KB each, {} MB in all",
         Limits::STANDARD.max_files,
         Limits::STANDARD.max_file_bytes / 1024,
         Limits::STANDARD.max_site_bytes / (1024 * 1024)
     );
-    assert!(guide.contains(&limits), "{limits}");
+    assert_eq!(instructions.matches(&limits).count(), 1, "{limits}");
+    let guide = words(fs::read_to_string(seed_dir().join("guide.md")).expect("the guide"));
+    assert!(!guide.contains(" KB"), "{guide}");
+}
+
+/// Somebody who has nowhere to put a site hears it before it is built. So the
+/// question comes before the steps, with what is left to the person.
+#[test]
+fn the_instructions_begin_with_where_the_site_can_go() {
+    let preamble = preamble().split_whitespace().collect::<Vec<_>>().join(" ");
+    let at = |part: &str| {
+        preamble
+            .find(part)
+            .unwrap_or_else(|| panic!("{part}: {preamble}"))
+    };
+    let start = at("## How to start");
+    for part in [
+        "Ask your user what they have",
+        "Say so before you begin",
+        "call `site_places`",
+        "Never ask for the key",
+        "Such a site does not go online this way yet",
+    ] {
+        assert!(at(part) < start, "{part}");
+    }
+}
+
+/// The table promises what there is: every place that [`PlaceId`] has, no
+/// other, and "Not yet" for whoever has none.
+///
+/// [`PlaceId`]: impresspress_core::blocks::dev::contracts::PlaceId
+#[cfg(feature = "block-dev")]
+#[test]
+fn the_table_names_only_places_that_exist() {
+    use std::collections::BTreeSet;
+
+    use impresspress_core::blocks::dev::{
+        contracts::{PlaceId, SiteFacts},
+        places::judge,
+    };
+
+    // How the cell of a place begins. A new place needs a row.
+    let begins = |place: PlaceId| match place {
+        PlaceId::OwnServer => "`impresspress site`",
+        PlaceId::Download => "Download",
+    };
+    let facts = SiteFacts {
+        files: 1,
+        bytes: 1,
+        largest_file: 1,
+        has_contact_form: true,
+        leads_to_contact_form: vec![],
+        near_a_limit: vec![],
+    };
+    let expected: BTreeSet<&str> = judge(facts)
+        .places
+        .into_iter()
+        .map(|place| begins(place.place))
+        .chain(["Not yet"])
+        .collect();
+
+    let preamble = preamble();
+    let rows: Vec<Vec<&str>> = preamble
+        .lines()
+        .filter(|line| line.starts_with('|'))
+        .map(|line| line.trim_matches('|').split('|').map(str::trim).collect())
+        .collect();
+    assert_eq!(rows[0], ["What they want", "Begin", "Goes online"]);
+    let rows = &rows[2..];
+    assert_eq!(rows.len(), expected.len(), "{rows:?}");
+    for begin in &expected {
+        assert!(rows.iter().any(|row| row[2].starts_with(begin)), "{begin}");
+    }
+    for row in rows {
+        assert_eq!(row[1], "impresspress.org/build");
+    }
 }
 
 /// What an agent reads before it is in names the tools it will find there:
@@ -167,8 +248,7 @@ fn the_instructions_for_an_agent_name_the_tools_of_a_sandbox_of_pages() {
         .filter(|name| Offer::Pages.offers_tool(name))
         .chain(Offer::Pages.page_tools().iter().copied())
         .collect();
-    let preamble =
-        fs::read_to_string(seed_dir().join("../llms-preamble.md")).expect("the preamble");
+    let preamble = preamble();
     let named: BTreeSet<&str> = preamble
         .split(|c: char| !(c.is_ascii_lowercase() || c == '_'))
         .filter(|word| {

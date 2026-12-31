@@ -1,55 +1,63 @@
-# ImpressPress sandbox
+# ImpressPress site builder
 
-> A website builder that runs entirely in the visitor's browser. It starts with
-> an example website of plain pages, which is there to be changed into the
-> visitor's own: by hand, with "Change this site" in the bar at the bottom of
-> the site, or by an AI that uses this browser, with the tools described below.
-> There is nothing to sign in with, and the site can be downloaded as a zip.
+> A website builder that runs in a browser: pages, pictures and a contact form.
+> It starts with an example site (`{template}`), to be changed into your user's
+> own, by hand or by an AI with the tools below. Nobody has to sign up.
 
-This sandbox starts with the `{template}` example.
+## First: where can the site go?
 
-## What this is
+Ask your user what they have, before you build anything: a computer that can
+stay on, web hosting, or neither. Then tell them which row is theirs.
 
-A small website and the program that serves it, both in one browser. Every
-visitor gets a site of their own. Nobody else can see it, and nothing you do
-here leaves that browser. The address itself serves only a page that starts
-the program, and this file.
+| What they want | Begin | Goes online |
+|---|---|---|
+| Pages, pictures, a contact form, on a server of their own | impresspress.org/build | `impresspress site` on that computer |
+| The same, with web hosting they already have | impresspress.org/build | Download; the contact form becomes an e-mail link or is left out |
+| The same, with neither | impresspress.org/build | Not yet: the site stays in the browser, and the download is their copy. Say so before you begin |
+
+impresspress.org/build leads here. For a shop or backend blocks, use
+https://build-bootstrap.impresspress.org. Such a site does not go online this
+way yet: say so before you build it.
+
+- Before you promise a place, call `site_places`: it says what works where for
+  this site, what is needed, and the steps.
+- Putting it online is up to your user. They type the address of their site,
+  press "Put it online" here and "Publish" there, or they press "Download".
+- A site on a computer of their own is seen by others only with a web address of
+  their own (a domain) and https.
+- Never ask for the key to their site or for the link that makes it, and leave
+  the tab of their site to them.
 
 ## You need a browser that runs JavaScript
 
-Fetching addresses is not enough. Until the program has started, every address
-here answers with the page that starts it, and the site exists only once that
-page's script has run. If you can only fetch documents and cannot use a real
-browser, say so to your user, and do not report a change you have not made.
-
-The site is stored in the browser it is opened in. To change the site your
-user is looking at, you have to work in your user's browser.
+Work in your user's own browser: a site is stored in the browser it is built in,
+and nobody sees it in another. If you can only fetch pages, say so, give your
+user the address impresspress.org/build, and report no change you have not made.
 
 ## How to start
 
-1. Open `/` and wait for the example site. The first visit takes a few
-   seconds, and the page loads again by itself.
-2. Open `/b/dev/enter`. It signs you in and leads to the workspace, `/b/dev`.
-   There is no form to fill in and no password to type.
+1. Open `/` and wait for the example site. The first visit takes a few seconds,
+   and the page loads again by itself.
+2. Open `/b/dev/enter`. It signs you in, with no password to type, and leads to
+   the workspace, `/b/dev`.
 3. Use the tools of that page. A browser with WebMCP
    (`navigator.modelContext` or `document.modelContext`) hands them to you.
    In any other, run them from the Tool console on the page: choose the tool
    in `#dev-console-tool`, put its arguments as JSON in `#dev-console-args`,
    press `#dev-console-run`, and read `#dev-console-result`. The tools are:
-   - to look: `dev_status`, `dev_read_reference`, `dev_list_files`,
-     `dev_read_file`;
-   - to change the site: `dev_write_file`, `dev_write_files`,
-     `dev_delete_file`;
-   - to go back: `dev_list_generations`, `dev_get_generation`,
-     `dev_rollback`;
-   - to read what visitors sent with the contact form: `site_read_messages`;
-   - to see where the site can go online: `site_places`;
-   - to hand the files over: `dev_export_manifest`, `dev_export`.
+   - look: `dev_status`, `dev_read_reference`, `dev_list_files`, `dev_read_file`;
+   - change: `dev_write_file`, `dev_write_files`, `dev_delete_file`;
+   - go back: `dev_list_generations`, `dev_get_generation`, `dev_rollback`;
+   - messages from the contact form: `site_read_messages`;
+   - where the site can go: `site_places`;
+   - download, contact form included: `dev_export_manifest`, `dev_export`.
 4. Call `dev_read_reference` before you write. It has the rules for a page and
    the two lines of HTML that put the contact form on one.
 5. Write under `site/`. Every write is live at `/` at once. Each file needs its
    `expected_sha256`: for one that exists the `sha256` that `dev_list_files`
    gives, and `null` for a new one.
 
-This file describes the sandbox and not the site in it. The rest of it is the
-guide that `dev_read_reference` returns as `site_markdown`.
+A site is made of pages, styles, pictures, fonts and PDF files: up to 100 files,
+512 KB each, 10 MB in all. No scripts of your own run in it.
+
+The rest is about the example site (`site_markdown` in `dev_read_reference`).

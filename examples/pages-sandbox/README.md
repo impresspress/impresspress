@@ -1,15 +1,18 @@
 # pages-sandbox
 
-A sandbox that opens on an example site of plain pages: a made-up bakery with a
-home page, an about page and a contact page. A visitor sends a message with its
-contact form and finds it back under **Messages**. They, or an AI agent in the
-same browser, change the pages into a site of their own.
+The site builder behind [impresspress.org/build](https://impresspress.org/build).
+It opens on an example site of plain pages: a made-up bakery with a home page, an
+about page and a contact page. A visitor sends a message with its contact form and
+finds it back under **Messages**. They, or an AI agent in the same browser, change
+the pages into a site of their own, and **Put it online** says where it can go.
 
 It runs in the visitor's browser, and every visitor gets a site of their own. It
 is the program of the [dev sandbox](../dev-sandbox/README.md) in a bundle that
 offers pages only (`[sandbox] offer = "pages"`).
 [`docs/dev-sandbox.md`](../../docs/dev-sandbox.md#a-sandbox-of-pages-only) says
-what such a sandbox keeps, shows and allows.
+what such a sandbox keeps, shows and allows. "Sandbox" is a word of the code, the
+settings and the addresses: what a visitor or their agent reads says "site
+builder" or "workspace".
 
 ## Build and serve
 
@@ -34,7 +37,7 @@ the script prints is where the bundle is.
 | `seeds/bakery/site/` | The site a new visitor starts with |
 | `seeds/bakery/guide.md` | About the site, for whoever changes it |
 | `seeds/bakery/sandbox.json` | The title of the boot page, and the words the workspace suggests for an agent |
-| `seeds/llms-preamble.md` | What `/llms.txt` opens with; the guide follows it |
+| `seeds/llms-preamble.md` | What `/llms.txt` opens with; the guide follows it. Its table of places is on impresspress.org too, word for word |
 | `boot-notice.html` | What the boot page says while the program loads |
 | `boot-about.html` | What the boot page says at its end: what this address is |
 

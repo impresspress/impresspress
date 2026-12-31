@@ -21,6 +21,7 @@ use base64ct::{Base64, Encoding as _};
 use impresspress_core::{
     blocks::{
         all_block_infos,
+        auth::config::{BOOTSTRAP_ADMIN_EMAIL_KEY, BOOTSTRAP_ADMIN_PASSWORD_KEY},
         dev::{
             activation, assets, blobs,
             control::{DynamicBlockSpec, DynamicRoute, RouteAccessKind},
@@ -35,7 +36,7 @@ use impresspress_core::{
     },
     endpoint_match::action_for_method,
     pages_site,
-    test_support::{admin_msg, output_json, TestContext},
+    test_support::{admin_msg, output_html, output_json, TestContext},
 };
 use serde_json::{json, Value};
 use wafer_block::http_codec::{collect_http_response, HttpResponseParts};
@@ -49,21 +50,39 @@ use wafer_run::{context::Context as _, AuthLevel, HttpMethod};
 fn not_kept(path: &str) -> String {
     format!(
         "A site of pages is made of pages, styles, pictures, fonts and PDF files. {path} is not \
-         one of those."
+         one of those. `dev_read_reference` says what is kept, and what to do instead."
     )
 }
 
 /// What refuses a file that is not the site's.
-const OUTSIDE_THE_SITE: &str = "This sandbox keeps a site's own files, under `site/`. Backend \
-                                blocks are not offered here.";
+const OUTSIDE_THE_SITE: &str =
+    "Every file of the site is in the folder `site/`. Give its name with it, such as \
+     `site/index.html`.";
+
+/// What refuses the source of a backend block.
+const NO_BLOCKS: &str = "Backend blocks are not made here. For a shop or backend blocks, use \
+                         https://build-bootstrap.impresspress.org. Such a site does not go online \
+                         this way yet.";
 
 /// What refuses the 101st file, however many are there and come at once.
-const AT_MOST_100_FILES: &str = "A site holds at most 100 files.";
+const AT_MOST_100_FILES: &str =
+    "A site holds at most 100 files. Leave out or delete those it does not need.";
 
 /// What refuses a change, of one file or of several, after which the site
 /// would hold `bytes`.
 fn site_too_large(bytes: u64) -> String {
-    format!("With this change the site would hold {bytes} bytes. The limit is 10 MB.")
+    format!(
+        "With this change the site would hold {bytes} bytes. The limit is 10 MB. Make its pictures \
+         smaller, or leave out files it does not need."
+    )
+}
+
+/// What refuses a file of more than 512 KB.
+fn file_too_large(path: &str) -> String {
+    format!(
+        "{path} is too large: a file can have at most 512 KB. Make it smaller first, such as a \
+         picture with fewer pixels."
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -348,13 +367,22 @@ const NOT_KEPT: [&str; 8] = [
     "site/index.html.js",
 ];
 
-/// Files that are not the site's: a backend block's source, also under a name
-/// no block can have, and what someone writes who leaves the `site/` out.
-const NOT_THE_SITES: [&str; 4] = [
-    "blocks/hello/src/lib.rs",
-    "blocks/x/src/lib.rs",
-    "index.html",
-    "images/hut.png",
+/// Files that are not the site's, and what refuses them: a backend block's
+/// source, also under a name no block can have, and what someone writes who
+/// leaves the `site/` out.
+const NOT_THE_SITES: [(&str, &str); 11] = [
+    ("blocks/hello/src/lib.rs", NO_BLOCKS),
+    ("blocks/x/src/lib.rs", NO_BLOCKS),
+    ("blocks/hello", NO_BLOCKS),
+    ("index.html", OUTSIDE_THE_SITE),
+    ("images/hut.png", OUTSIDE_THE_SITE),
+    ("/index.html", OUTSIDE_THE_SITE),
+    ("./index.html", OUTSIDE_THE_SITE),
+    ("", OUTSIDE_THE_SITE),
+    // A folder, and no file in it.
+    ("site/", OUTSIDE_THE_SITE),
+    ("site/images/", OUTSIDE_THE_SITE),
+    ("blocks/", NO_BLOCKS),
 ];
 
 #[tokio::test]
@@ -380,10 +408,10 @@ async fn pages_keeps_pages_styles_pictures_fonts_and_pdfs() {
         assert_eq!(refused.status, 400, "{path}: {}", body(&refused));
         assert_eq!(message(&refused), not_kept(path));
     }
-    for path in NOT_THE_SITES {
+    for (path, sentence) in NOT_THE_SITES {
         let refused = write(&ctx, path, "x").await;
         assert_eq!(refused.status, 400, "{path}: {}", body(&refused));
-        assert_eq!(message(&refused), OUTSIDE_THE_SITE, "{path}");
+        assert_eq!(message(&refused), sentence, "{path}");
     }
 
     let held: BTreeSet<String> = files(&ctx).await.into_keys().collect();
@@ -395,7 +423,7 @@ async fn a_batch_with_one_file_that_is_not_kept_writes_nothing() {
     let ctx = sandbox(Offer::Pages).await;
     for (path, sentence) in [
         ("site/app.js", not_kept("site/app.js")),
-        ("blocks/hello/src/lib.rs", OUTSIDE_THE_SITE.to_string()),
+        ("blocks/hello/src/lib.rs", NO_BLOCKS.to_string()),
         ("index.html", OUTSIDE_THE_SITE.to_string()),
     ] {
         let refused = write_batch(
@@ -568,8 +596,20 @@ async fn pages_stops_at_100_files_and_at_10_mib() {
     let ctx = sandbox(Offer::Pages).await;
     let refused = write(&ctx, "site/large.txt", &too_large).await;
     assert_eq!(refused.status, 413, "{}", body(&refused));
+    assert_eq!(message(&refused), file_too_large("site/large.txt"));
     let refused = write_batch(&ctx, vec![new_file("site/large.txt", &too_large)]).await;
     assert_eq!(refused.status, 413, "{}", body(&refused));
+    assert_eq!(message(&refused), file_too_large("site/large.txt"));
+    // What is only just too large is measured once it is decoded.
+    let picture = json!({
+        "path": "site/large.png",
+        "content": Base64::encode_string(too_large.as_bytes()),
+        "encoding": "base64",
+        "expected_sha256": null,
+    });
+    let refused = post(&ctx, "/b/dev/api/files/write", picture).await;
+    assert_eq!(refused.status, 413, "{}", body(&refused));
+    assert_eq!(message(&refused), file_too_large("site/large.png"));
 }
 
 #[tokio::test]
@@ -999,6 +1039,164 @@ async fn page(offer: Offer) -> String {
     .await
     .expect("write what the seed says");
     String::from_utf8(get(&ctx, "/b/dev").await.body).expect("text")
+}
+
+/// `html` as somebody sees it: without tags and styles, and without addresses
+/// and the names of tools, which stay what they are.
+fn seen(html: &str) -> String {
+    [
+        r"(?s)<(script|style)\b.*?</(script|style)>",
+        "<[^>]*>",
+        r"https?://\S+",
+        r"/b/\S*",
+    ]
+    .iter()
+    .fold(html.to_string(), |text, pattern| {
+        regex::Regex::new(pattern)
+            .expect("a pattern")
+            .replace_all(&text, " ")
+            .into_owned()
+    })
+}
+
+/// Whoever builds a site of pages is on a page where they build their site.
+/// What that is called in the code and in addresses is nothing to them.
+#[tokio::test]
+async fn nothing_a_person_reads_says_sandbox_or_dev() {
+    const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/pages-sandbox/");
+    let example = |file: &str| {
+        std::fs::read_to_string(format!("{EXAMPLE}{file}"))
+            .unwrap_or_else(|e| panic!("{file}: {e}"))
+    };
+    let told: Value = serde_json::from_str(&example("seeds/bakery/sandbox.json")).expect("JSON");
+
+    let mut ctx = with_a_form().await;
+    let mut texts = vec![("the workspace".to_string(), page(Offer::Pages).await)];
+    for path in ["/b/dev/online", "/b/dev/messages", "/b/dev/enter"] {
+        texts.push((
+            path.to_string(),
+            output_html(dev_get(&ctx, path).await).await,
+        ));
+    }
+    for (key, value) in [
+        (BOOTSTRAP_ADMIN_EMAIL_KEY, "owner@example.com"),
+        (BOOTSTRAP_ADMIN_PASSWORD_KEY, "a-password"),
+    ] {
+        ctx.set_config(key, value);
+    }
+    let entry = output_html(dev_get(&ctx, "/b/dev/enter").await).await;
+    // What its script says when that password opens nothing any more.
+    let refused = entry
+        .split_once("data-refused=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(sentence, _)| sentence.to_string())
+        .expect("the sentence is on the page");
+    texts.push(("the refused password".into(), refused));
+    texts.push(("the entry that signs in".into(), entry));
+    let zip: BTreeMap<_, _> = archive(get(&ctx, "/b/dev/api/export").await.body)
+        .into_iter()
+        .collect();
+    let readme = String::from_utf8(zip["README.txt"].clone()).expect("text");
+    texts.push(("README.txt".into(), readme));
+    for file in ["boot-about.html", "boot-notice.html"] {
+        texts.push((file.to_string(), example(file)));
+    }
+    for key in ["title", "suggested_prompt"] {
+        texts.push((key.to_string(), told[key].as_str().expect(key).to_string()));
+    }
+    // The words that the scripts of these pages write are in their code.
+    let bar = assets::bar_js();
+    let markup = bar
+        .split_once("root.innerHTML = `")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .expect("the bar's markup")
+        .0;
+    texts.push(("the bar".into(), markup.to_string()));
+    let named = regex::Regex::new(r"(?i)sandbox|\bdev\b").expect("a pattern");
+    for (what, text) in texts {
+        let text = seen(&text);
+        assert!(!text.trim().is_empty(), "{what}");
+        assert!(!named.is_match(&text), "{what}: {text}");
+    }
+
+    let online = ["online.js", "address.js", "handover.js"].map(|script| {
+        let (source, _) = assets::online_script(&format!("/b/dev/static/{script}")).expect(script);
+        source
+    });
+    for script in online.into_iter().chain([assets::messages_js()]) {
+        let words = without_comments(script).to_lowercase();
+        assert!(!words.contains("sandbox"), "{words}");
+    }
+}
+
+/// The lines of `script` that are not comments.
+fn without_comments(script: &str) -> String {
+    script
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !["//", "/*", "*"]
+                .iter()
+                .any(|start| line.starts_with(start))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// An assistant repeats the words it reads. Those of the fields of a request
+/// or an answer are for every offer.
+#[tokio::test]
+async fn nothing_an_assistant_is_told_calls_the_workspace_a_sandbox() {
+    let doc = tools(Offer::Pages).await;
+    let descriptions = [&doc["tools"], &doc["page_tools"]]
+        .into_iter()
+        .flat_map(|list| list.as_array().expect("a list"))
+        .map(|tool| tool["description"].as_str().expect("description"));
+    let seeds = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/pages-sandbox/seeds/"
+    );
+    let [preamble, guide] = ["llms-preamble.md", "bakery/guide.md"]
+        .map(|file| std::fs::read_to_string(format!("{seeds}{file}")).expect(file));
+    let texts = descriptions.chain([scaffold::PAGES_REFERENCE, &preamble, &guide]);
+    for text in texts {
+        assert!(!seen(text).to_lowercase().contains("sandbox"), "{text}");
+    }
+}
+
+/// Whoever is refused something reads what helps, in the same answer.
+#[tokio::test]
+async fn every_refusal_names_a_way_on() {
+    let ctx = sandbox(Offer::Pages).await;
+    fill_to_the_byte(&ctx).await;
+    let mut refusals = Vec::new();
+    for path in NOT_KEPT
+        .into_iter()
+        .chain(NOT_THE_SITES.map(|(path, _)| path))
+        .chain(["site/one-more.txt"])
+    {
+        refusals.push(write(&ctx, path, "x").await);
+    }
+    refusals.push(write(&ctx, "site/large.txt", &"x".repeat(LARGEST_FILE + 1)).await);
+    let ctx = sandbox(Offer::Pages).await;
+    write_small_files(&ctx, 100).await;
+    refusals.push(write(&ctx, "site/one-more.txt", "x").await);
+
+    const WAYS: [&str; 6] = [
+        "`dev_read_reference` says",
+        "Give its name with it",
+        "https://build-bootstrap.impresspress.org",
+        "Leave out or delete",
+        "Make its pictures smaller",
+        "Make it smaller first",
+    ];
+    let offered: BTreeSet<String> = PAGES_TOOLS.map(str::to_string).into();
+    for refused in refusals {
+        assert!([400, 413].contains(&refused.status), "{}", body(&refused));
+        let said = message(&refused);
+        assert!(WAYS.iter().any(|way| said.contains(way)), "{said}");
+        assert!(tool_names_in(&said).is_subset(&offered), "{said}");
+    }
 }
 
 // ---------------------------------------------------------------------------

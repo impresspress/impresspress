@@ -152,14 +152,14 @@ use super::{
     },
     generation::GenerationSummary,
     no_store, no_store_db_error_internal, no_store_error, no_store_error_status,
-    offer::{self, Limits, Offer},
+    offer::{Limits, Offer},
     paths::{self, WorkspaceArea},
     repo::generations::GenerationCause,
     room::{self, NoRoom},
     workspace::{self, FileEntry, Workspace},
     DevShared,
 };
-use crate::{blocks::crud, pages_site, stored_content};
+use crate::{blocks::crud, stored_content};
 
 /// What helps when the content of a file is damaged or gone: follows
 /// [`stored_content::lost`]'s sentence, which names the file. Writing it stores its
@@ -272,10 +272,13 @@ pub async fn handle_write(
     // bound is a *lower* bound on the decoded length, so this only ever
     // refuses what the exact check below would refuse anyway.
     if min_decoded_len(request.encoding, &request.content) > limits.max_file_bytes {
-        return too_large(&format!(
-            "the {} body decodes to more than the {}-byte file limit",
-            encoding_label(request.encoding),
-            limits.max_file_bytes
+        return too_large(&offer.file_too_large(
+            &request.path,
+            format!(
+                "the {} body decodes to more than the {}-byte file limit",
+                encoding_label(request.encoding),
+                limits.max_file_bytes
+            ),
         ));
     }
     let bytes = match decode_content(request.encoding, &request.content) {
@@ -283,10 +286,13 @@ pub async fn handle_write(
         Err(detail) => return no_store_error(ErrorCode::InvalidArgument, &detail),
     };
     if bytes.len() > limits.max_file_bytes {
-        return too_large(&format!(
-            "file is {} bytes; the limit is {} bytes",
-            bytes.len(),
-            limits.max_file_bytes
+        return too_large(&offer.file_too_large(
+            &request.path,
+            format!(
+                "file is {} bytes; the limit is {} bytes",
+                bytes.len(),
+                limits.max_file_bytes
+            ),
         ));
     }
     if let Err(refusal) =
@@ -441,10 +447,13 @@ pub async fn handle_write_batch(
         // Before decoding, for the reason `handle_write` gives: a hostile
         // body must not be allocated a second time.
         if min_decoded_len(file.encoding, &file.content) > max_file_bytes {
-            return too_large(&format!(
-                "{:?}: the {} body decodes to more than the {max_file_bytes}-byte file limit",
-                file.path,
-                encoding_label(file.encoding),
+            return too_large(&offer.file_too_large(
+                &file.path,
+                format!(
+                    "{:?}: the {} body decodes to more than the {max_file_bytes}-byte file limit",
+                    file.path,
+                    encoding_label(file.encoding),
+                ),
             ));
         }
         let bytes = match decode_content(file.encoding, &file.content) {
@@ -457,10 +466,13 @@ pub async fn handle_write_batch(
             }
         };
         if bytes.len() > max_file_bytes {
-            return too_large(&format!(
-                "{:?} is {} bytes; the limit is {max_file_bytes} bytes",
-                file.path,
-                bytes.len(),
+            return too_large(&offer.file_too_large(
+                &file.path,
+                format!(
+                    "{:?} is {} bytes; the limit is {max_file_bytes} bytes",
+                    file.path,
+                    bytes.len(),
+                ),
             ));
         }
         decoded.push(DecodedWrite {
@@ -1022,9 +1034,7 @@ impl QuotaError {
         let limits = offer.limits();
         match self {
             Self::TooManyFiles => too_large(&offer.too_many_files()),
-            Self::SiteTooLarge { would_be } => {
-                too_large(&pages_site::too_large(&offer::SITE, would_be))
-            }
+            Self::SiteTooLarge { would_be } => too_large(&offer.site_too_large(would_be)),
             Self::TooManyBlocks => no_store_error(
                 ErrorCode::AlreadyExists,
                 &format!(

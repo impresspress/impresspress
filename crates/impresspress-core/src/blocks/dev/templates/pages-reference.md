@@ -1,8 +1,18 @@
 # Writing a site of pages
 
-This sandbox keeps a site's own files: pages, styles, pictures, fonts and
-documents, which is what can go online. Write them under `site/`, with
-`dev_write_files` or `dev_write_file`. Every write is live at once.
+## Before you write
+
+Ask your user what they have to put the site online: a computer that can stay
+on, web hosting, or neither. With neither it stays in this browser for now: say
+so before you begin. Before you promise a place, call `site_places`: it says
+what works where for this site, what is needed, and the steps.
+
+Your user puts it online, with "Put it online" in the bar below the site. Never
+ask for the key to their site or for the link that makes it, and leave the tab
+of their site to them.
+
+Write the site's files under `site/`, with `dev_write_files` or
+`dev_write_file`. Every write is live at once.
 
 ## What is kept
 
@@ -20,26 +30,26 @@ documents, which is what can go online. Write them under `site/`, with
 - Up to the last 20 versions of the site are kept as well, for `dev_rollback`.
   The oldest go first when a change needs their room.
 
-A write of anything else, or of more, is refused with a sentence that says why,
-and nothing is written. `dev_status` has these limits as numbers.
+A write of anything else, or of more, is refused, and nothing is written.
 
-## What is not offered here
+## What is not kept, and what to do instead
 
 - **Scripts.** A page may hold one script only: the one of the contact form,
   below. There are no scripts of your own, neither as a file nor inside a page,
-  and no `onclick` or other attribute that runs one. Much of what a script is
-  used for works without: `<details>` opens and closes, a link to `#hours`
-  jumps, and a stylesheet moves and changes things with `:hover`,
+  and no `onclick`. Much works without: `<details>` opens and closes, a link to
+  `#hours` jumps, and a stylesheet moves and changes things with `:hover`,
   `:focus-within`, `:target` and animations.
-- **Backend blocks.** Nothing you write here runs on a server.
-- **A shop.** There are no products, prices or payments.
+- **Video, sound, a map.** None is kept, and no player from elsewhere can be
+  part of a page. Link to it where it is.
+- **Backend blocks or a shop.** They are not made here. Use
+  https://build-bootstrap.impresspress.org. Such a site does not go online this
+  way yet: say so before you build it.
 
 ## What a page may load
 
 Pictures, styles and fonts have to come from the site itself. Write them under
 `site/` and use them from there, not from a font service, a picture service or
-any other address. A map or a video player from elsewhere cannot be part of a
-page either: link to it. A link that a visitor clicks may lead anywhere.
+any other address. A link that a visitor clicks may lead anywhere.
 
 Link from one file to another by where they are from each other:
 `css/style.css` and `about.html` in `site/index.html`, `../css/style.css` in
@@ -58,8 +68,7 @@ are:
 ```
 
 Its fields are fixed: a name, an e-mail address and a message. A form of your
-own would have nowhere to send to. Where the script does not run, the link
-leads to a page with the same form.
+own would have nowhere to send to.
 
 The form takes the font and the text colour of the page around it. For more
 than that, a stylesheet reaches its parts by name: `form`, `label`, `field`,
@@ -72,16 +81,8 @@ impresspress-contact-form::part(button) {
 }
 ```
 
-The form needs ImpressPress behind the site. At an ordinary web host it does not
-work, so ask early where the site will go.
-
-## Where the site can go online
-
-Call `site_places` before you promise anything. It counts what the site is made
-of and says for each place whether it fits, what works there and what is needed.
-It cannot know what your user has: ask whether they have web hosting, or a
-computer that can stay on. Your user finds the same places, with the steps,
-under "Put it online" in the bar at the bottom of the site.
+On a server of your user's own it works. At a web host it does not: there the
+download has an e-mail link in its place, or nothing, as your user chooses.
 
 ## Opening hours for search engines
 

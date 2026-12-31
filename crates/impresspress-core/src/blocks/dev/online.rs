@@ -197,15 +197,16 @@ fn body(site: &SiteFacts, places: &[PlaceFit], addresses: &Addresses) -> Markup 
             section .dev-place {
                 h2 { (place.name) }
                 @if place.place == PlaceId::OwnServer {
+                    p {
+                        "Does your site run already, on this computer or at an address that \
+                         starts with https://? "
+                        a href="#online-step-3" { "Go to step 3" }
+                    }
                     div #online-phone hidden {
                         p { strong { "You need a computer that runs your site." } }
                         ul {
                             li {
-                                "Does it run already, at an address that starts with https://? \
-                                 Go on with step 3 below."
-                            }
-                            li {
-                                "Not yet? On the computer, open " (build_page(addresses)) ", \
+                                "On the computer, open " (build_page(addresses)) ", \
                                  press \"Put it online\" and follow steps 1 and 2. The site you \
                                  see there is an example, not yours."
                             }
@@ -306,7 +307,7 @@ fn own_server(site: &SiteFacts, addresses: &Addresses) -> Markup {
                  in your password manager, and give it to nobody, not to an assistant either."
             }
         }
-        h3 { "3. Bring your site there" }
+        h3 #online-step-3 { "3. Bring your site there" }
         // Hidden by the script on a phone.
         p #online-brought {
             "Did you make your site on another device, such as your phone? Then this browser does \
@@ -349,7 +350,9 @@ fn hand_over() -> Markup {
                 autocomplete="off" autocapitalize="none" spellcheck="false"
                 aria-describedby="online-says online-which";
             p #online-which .form-hint {
-                "The program printed it, after \"Your site runs at\"."
+                "The program printed it, after \"Your site runs at\". Does the program run on \
+                 another device? Then the address has to start with https://. Without that, take \
+                 the zip along."
             }
             p {
                 (Action::primary("Put it online", ActionTarget::Submit { form: None })

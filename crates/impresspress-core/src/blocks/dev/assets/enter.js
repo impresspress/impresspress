@@ -52,10 +52,7 @@
         if (error.refused && error.status === 401) {
           // The seeded password no longer opens the account: someone changed
           // it in this instance, which is theirs to do.
-          giveUp(
-            'One-click entry is off for this sandbox: the admin password was changed here. ' +
-              'Sign in with the current password instead.'
-          );
+          giveUp(root.getAttribute('data-refused'));
           return;
         }
         // Everything else, in `apiPost`'s own words — the same sentence the

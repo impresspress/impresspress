@@ -662,6 +662,25 @@ async fn the_page_says_from_which_sandboxes_it_takes_pages() {
     }
 }
 
+/// The owner built the site on a page with an address, and that is what it is to
+/// them, in every state of this page.
+#[tokio::test]
+async fn nothing_the_owner_reads_says_sandbox_or_dev() {
+    let site = Site::waiting_for(1).await;
+    let mut browser = Browser::at(BAKERY);
+    let page = browser.ask(&site, "GET", "/b/site", &Value::Null).await;
+    let page = text(&page);
+    let words: String = page
+        .split('<')
+        .filter_map(|part| part.split_once('>'))
+        .map(|(_, words)| words.to_lowercase() + " ")
+        .collect();
+    assert!(words.contains("your site"), "{words}");
+    assert!(!words.contains("sandbox"), "{words}");
+    let mut each = words.split(|c: char| !c.is_alphanumeric());
+    assert!(!each.any(|word| word == "dev"), "{words}");
+}
+
 /// The two states that `site.js` shows to whoever has no link or no key.
 #[tokio::test]
 async fn the_lost_key_names_the_option() {

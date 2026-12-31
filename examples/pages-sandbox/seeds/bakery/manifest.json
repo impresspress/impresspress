@@ -42,16 +42,16 @@
   "data": null,
   "sandbox": {
     "template": "bakery",
-    "suggested_prompt": "This is an example site for a bakery. Make it mine: ask me for the name of my business, what I offer and my opening hours. Then change the words, the colours and the opening hours. Keep the contact form.",
+    "suggested_prompt": "This is an example site for a bakery. Make it mine: first ask me for the name of my business, what I offer and my opening hours, and what I have to put the site online: a computer that can stay on, web hosting, or neither. Then change the words, the colours and the opening hours. Keep the contact form.",
     "guide": {
       "path": "guide.md",
-      "sha256": "b0d334ace4d90b00aeb8654e28c8ae98a45053e1c95cc3886371cedcada7f88d",
-      "size": 1519
+      "sha256": "9325aa55d881377d6b56f2db5884ae7ad5c4894dbf499ad3757451c99f77c2dc",
+      "size": 771
     },
     "llms": {
       "path": "llms.txt",
-      "sha256": "57314c626f11b53ac0784fa8087ea9980c32f888cc03f1f87064ebaf7c407c8e",
-      "size": 4308
+      "sha256": "d42807a92eea5dc18584be27129e0b80aa9c0e06c4c04ea4e594ff8d64932e84",
+      "size": 4219
     }
   }
 }

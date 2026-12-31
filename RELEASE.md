@@ -19,6 +19,20 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Building a site of pages: the texts begin with where the site can go
+
+**What changes.** Only texts, and only in a bundle with `offer = "pages"`:
+
+- `/llms.txt` and the guide that `dev_read_reference` returns begin with what to ask
+  first: a computer that can stay on, web hosting, or neither. With neither there is no
+  place to go online yet, and an assistant says so before it builds.
+- The place is called a site builder, and the page with the tools a workspace. Addresses,
+  settings and the names of tools are the same as before.
+- A write that is refused says what to do instead. Whoever compares these sentences word
+  for word finds others.
+
+**Who has to act.** Nobody.
+
 ### "Put it online": hand a site over to a server of your own
 
 **What changes.** Where a site of pages is built in the browser, `/b/dev/online` hands it

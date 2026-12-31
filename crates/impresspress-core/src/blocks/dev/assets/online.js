@@ -18,7 +18,14 @@ const ONLY_THE_ADDRESS =
   'open the link in a tab of its own.';
 const OTHER_WAY = 'Or take the zip, as it says below.';
 
+const NOT_ON_THIS_DEVICE =
+  'Only the computer where the program runs can open that address. Type one that starts with ' +
+  'https://, or download your site here and take the zip to that computer.';
+
 const hostOf = (address) => new URL(address).host;
+
+const hereAlone = (address) =>
+  isOnThisComputer(address) ? ' Only this computer can open that address.' : '';
 
 /** What is said while the site at `address` gets the pages, by the state of that. */
 const SAYS = {
@@ -44,9 +51,11 @@ const SAYS = {
     'The pages have arrived. Look at them there and press Publish. If your site says that it ' +
     'waits for its owner, open the link the program printed, save your key, and go back to that ' +
     'tab.',
-  published: (address) =>
-    `Your site is online at ${hostOf(address)}.` +
-    (isOnThisComputer(address) ? ' Only this computer can open that address.' : ''),
+  published: (address) => `Your site is online at ${hostOf(address)}.${hereAlone(address)}`,
+  // Nothing here knows whether the pages were changed since.
+  'published before': (address) =>
+    `Your pages went online at ${hostOf(address)}.${hereAlone(address)} What you changed since ` +
+    'then is not there until you put it online again.',
 };
 
 /** In the tab's own storage from the press on: `{address, state, detail}`. */
@@ -167,7 +176,7 @@ export function start(window) {
     if (state === 'elsewhere') elsewhere = detail.address;
     look.href = `${address}/`;
     say(SAYS[state](address, detail), {
-      shown: { elsewhere: [use], published: [look, done] }[state],
+      shown: { elsewhere: [use], published: [look, done], 'published before': [look, done] }[state],
     });
   }
 
@@ -181,8 +190,11 @@ export function start(window) {
       field.value = address ? `${address}/` : kept;
     }
     nameTheHost();
+    const { address } = siteAddress(field.value, location.origin);
     if (hadMore) say(ONLY_THE_ADDRESS);
-    else if (field.getAttribute('aria-invalid')) say('');
+    else if (system === 'phone' && address && isOnThisComputer(address)) {
+      say(NOT_ON_THIS_DEVICE, { wrong: true });
+    } else if (field.getAttribute('aria-invalid')) say('');
   });
 
   form.addEventListener('submit', (event) => {
@@ -211,6 +223,7 @@ export function start(window) {
   if (kept) {
     const handedOver = handOverTo(kept.address);
     if (kept.state === 'waiting') handedOver.wait();
+    else if (kept.state === 'published') show(kept.address, 'published before');
     else show(kept.address, kept.state, kept.detail);
   }
   nameTheHost();

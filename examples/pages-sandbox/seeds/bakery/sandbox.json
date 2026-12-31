@@ -1,5 +1,5 @@
 {
   "template": "bakery",
-  "title": "ImpressPress sandbox",
-  "suggested_prompt": "This is an example site for a bakery. Make it mine: ask me for the name of my business, what I offer and my opening hours. Then change the words, the colours and the opening hours. Keep the contact form."
+  "title": "ImpressPress site builder",
+  "suggested_prompt": "This is an example site for a bakery. Make it mine: first ask me for the name of my business, what I offer and my opening hours, and what I have to put the site online: a computer that can stay on, web hosting, or neither. Then change the words, the colours and the opening hours. Keep the contact form."
 }
