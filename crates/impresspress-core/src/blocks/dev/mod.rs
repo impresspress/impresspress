@@ -512,7 +512,8 @@ pub const ROUTES: &[EndpointRoute<Route>] = &[
             "Where backend blocks can be written, a runnable static bundle: the site \
              runtime's shell (the deployment's export shell: no workspace compiled in), the \
              site files, every compiled block and its source, and a data snapshot — \
-             servable from any static host and re-importable as a seed. Where only a \
+             re-importable as a seed. A static host serves it: each visitor runs a copy of \
+             their own, and no order or message reaches the owner. Where only a \
              site's pages are kept, those files at their own paths, a README.txt, and an \
              impresspress-site.json for a site that opens the zip.",
         ),

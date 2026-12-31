@@ -15,9 +15,15 @@ stay on, web hosting, or neither. Then tell them which row is theirs.
 | The same, with web hosting they already have | impresspress.org/build | Download; the contact form becomes an e-mail link or is left out |
 | The same, with neither | impresspress.org/build | Not yet: the site stays in the browser, and the download is their copy. Say so before you begin |
 
-impresspress.org/build leads here. For a shop or backend blocks, use
-https://build-bootstrap.impresspress.org. Such a site does not go online this
-way yet: say so before you build it.
+impresspress.org/build leads here.
+
+A shop or backend blocks made in the browser cannot go online yet, neither at a
+web host nor on a server of your user's own: each visitor would get a copy in
+their own browser, and no order or message reaches your user. The whole
+ImpressPress program on a server can run a shop, but one made in the browser
+does not move there. Tell your user, and ask whether they want one all the same,
+before you open https://build-bootstrap.impresspress.org, where they are made.
+It has its own /llms.txt.
 
 - Before you promise a place, call `site_places`: it says what works where for
   this site, what is needed, and the steps.
@@ -51,11 +57,10 @@ user the address impresspress.org/build, and report no change you have not made.
    - messages from the contact form: `site_read_messages`;
    - where the site can go: `site_places`;
    - download, contact form included: `dev_export_manifest`, `dev_export`.
-4. Call `dev_read_reference` before you write. It has the rules for a page and
-   the two lines of HTML that put the contact form on one.
-5. Write under `site/`. Every write is live at `/` at once. Each file needs its
-   `expected_sha256`: for one that exists the `sha256` that `dev_list_files`
-   gives, and `null` for a new one.
+4. Call `dev_read_reference` before you write. It has the rules for a page,
+   what a write needs (`expected_sha256`), and the two lines of HTML that put
+   the contact form on a page.
+5. Write under `site/`. Every write shows at `/` at once.
 
 A site is made of pages, styles, pictures, fonts and PDF files: up to 100 files,
 512 KB each, 10 MB in all. No scripts of your own run in it.

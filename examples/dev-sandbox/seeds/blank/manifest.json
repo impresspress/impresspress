@@ -17,16 +17,16 @@
   "data": null,
   "sandbox": {
     "template": "blank",
-    "suggested_prompt": "Build me a small online shop for handmade ceramics. Create a home page at site/index.html that lists products from /b/products/catalog and lets a visitor open one, using the storefront widget from /b/products/storefront.js, and include <script src=\"/b/webmcp/webmcp.js\" defer></script> in its <head> so a visitor's agent can use the shop's tools. Then create three products with shop_create_product, give each a published offer with shop_create_offer and shop_publish_offer, and set their status to active with shop_update_product. If your browser has no WebMCP, run these tools from the Tool console on the workspace page (/b/dev). Show me the live site when you are done.",
+    "suggested_prompt": "Build me a small online shop for handmade ceramics. First tell me that it cannot go online yet, and ask whether I want it all the same. Create a home page at site/index.html that lists products from /b/products/catalog and lets a visitor open one, using the storefront widget from /b/products/storefront.js, and include <script src=\"/b/webmcp/webmcp.js\" defer></script> in its <head> so a visitor's agent can use the shop's tools. Then create three products with shop_create_product, give each a published offer with shop_create_offer and shop_publish_offer, and set their status to active with shop_update_product. If your browser has no WebMCP, run these tools from the Tool console on the workspace page (/b/dev). Show me the site when you are done.",
     "guide": {
       "path": "guide.md",
-      "sha256": "9fe68f4bc95f46fe90d412774aaa2421ef71e2ec0c5a184d56d1d55d60660d6d",
-      "size": 6952
+      "sha256": "dfff3bbfed720640fb28e4b6370a00582b666fd57d9e7949c4582adaedf36b67",
+      "size": 6949
     },
     "llms": {
       "path": "llms.txt",
-      "sha256": "1aafd6be27a567240e6261c9a8fc62d660cd8545b93ca4230fa4048289cd2e53",
-      "size": 9894
+      "sha256": "dfbefb2f3c4afe130ef1eac24e2fea5cf4d94bc847bb73b00d627af0af8fae7b",
+      "size": 10158
     }
   }
 }

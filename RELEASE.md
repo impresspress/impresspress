@@ -21,7 +21,7 @@ what it did happens on every native boot.
 
 ### Building a site of pages: the texts begin with where the site can go
 
-**What changes.** Only texts, and only in a bundle with `offer = "pages"`:
+**What changes.** Only texts, and all but the last in a bundle with `offer = "pages"`:
 
 - `/llms.txt` and the guide that `dev_read_reference` returns begin with what to ask
   first: a computer that can stay on, web hosting, or neither. With neither there is no
@@ -30,6 +30,8 @@ what it did happens on every native boot.
   settings and the names of tools are the same as before.
 - A write that is refused says what to do instead. Whoever compares these sentences word
   for word finds others.
+- A shop or backend blocks made in the browser cannot go online yet. `/llms.txt` says so
+  before anything is built, in the example sandboxes of either kind.
 
 **Who has to act.** Nobody.
 

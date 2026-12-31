@@ -396,7 +396,9 @@ honest error instead of pretending to take payment.
 ## Export
 
 The Export button — or the `dev_export` tool — downloads a zip you can
-serve from any ordinary static file host. (`dev_export_manifest` answers the
+serve from any ordinary static file host. Each visitor then runs a copy of
+their own in their browser: an order or a message stays there and never
+reaches you, so a shop cannot go online this way. (`dev_export_manifest` answers the
 same question without downloading anything: every file the bundle would
 carry, with its size, and how many rows of each data table.) The zip holds:
 

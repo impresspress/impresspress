@@ -63,8 +63,8 @@ const NOT_THE_SITES: &str =
 
 /// What refuses a backend block's source there, and says where one is made.
 const NO_BLOCKS: &str = "Backend blocks are not made here. For a shop or backend blocks, use \
-                         https://build-bootstrap.impresspress.org. Such a site does not go online \
-                         this way yet.";
+                         https://build-bootstrap.impresspress.org. Made there, they cannot go \
+                         online yet.";
 
 /// The tool that says where a site can go online ([`super::places`]). It is
 /// about a site of pages, so a sandbox that offers everything has none.
@@ -109,8 +109,8 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
         "dev_write_file",
         Some(
             "Write a file of the site under `site/`: a page, a stylesheet, a picture, a font or \
-             a document (`dev_read_reference` lists what is kept). The change is live at once, \
-             as a new generation. `expected_sha256` is required: the file's current hash to \
+             a document (`dev_read_reference` lists what is kept). The change shows at `/` at \
+             once, as a new generation. `expected_sha256` is required: the file's current hash to \
              replace it (the site starts with files such as `site/index.html`; \
              `dev_list_files` lists every hash), `null` to create it. When what is stored is \
              full, the oldest generations go to make room; `dropped_generations` in the answer \
@@ -120,8 +120,8 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
     (
         "dev_write_files",
         Some(
-            "Write several files of the site as ONE change, live at once as one new generation. \
-             Every `expected_sha256` is checked before anything is written; any mismatch \
+            "Write several files of the site as ONE change, which shows at `/` at once as one new \
+             generation. Every `expected_sha256` is checked before anything is written; any mismatch \
              refuses the whole batch and lists every conflict. Each entry needs its own \
              `expected_sha256`: the current hash for a file that exists (the site starts with \
              `site/index.html`), `null` for a new one. Use it for several pages at \
@@ -134,7 +134,7 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
         Some(
             "Delete a file of the site. Requires the file's current SHA-256 as \
              `expected_sha256`; a mismatch is refused so you never delete over an edit you have \
-             not seen. The change is live at once, as a new generation.",
+             not seen. The change shows at `/` at once, as a new generation.",
         ),
     ),
     (

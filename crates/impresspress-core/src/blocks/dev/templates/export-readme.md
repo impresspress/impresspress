@@ -26,6 +26,11 @@ worker only on a secure page, so the same folder served at
 `http://192.168.1.20:8000/` on your network shows a page saying so and
 nothing else; put it behind https to share it.
 
+Everybody who opens it runs a copy of their own, in their own browser. An
+order or a message stays there and never reaches you. So this folder is good
+as a copy, for trying the site out and for showing its pages, and not for a
+shop that takes orders.
+
 ## What is in here
 
     index.html loader.js sw.js asset-manifest.json *.js *.wasm snippets/ vendor/
