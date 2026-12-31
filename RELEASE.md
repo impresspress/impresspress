@@ -40,6 +40,8 @@ pages and the contact form, and no accounts, admin pages or shop.
   until then. A link that was not used ends with the next start.
 - Without a terminal, as in a service, the link is not printed. It is then in the file
   `data/impresspress.db.link-to-the-key.txt`, until the program stops.
+- With PostgreSQL, one program keeps the site of a database. When the connection was gone
+  and another program took the site over meanwhile, the first one says so and stops.
 - No `.env` is read. The log has warnings and errors only, unless `RUST_LOG` says
   otherwise.
 

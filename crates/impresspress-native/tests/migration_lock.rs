@@ -272,6 +272,25 @@ async fn the_postgres_lock_is_held_by_its_session() {
     second.release().await.expect("release");
 }
 
+/// The tests that take the site's lock, of which a database has one.
+#[cfg(feature = "postgres")]
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Take the site's lock once the server lets go of it, which it does a moment
+/// after a session ends.
+#[cfg(feature = "postgres")]
+async fn take_the_site(url: &str) -> tokio::task::JoinHandle<()> {
+    use impresspress_native::migration_lock::{hold_postgres_site, HEARTBEAT};
+
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(held) = hold_postgres_site(Some(url)).await.expect("try the lock") {
+            return held;
+        }
+        assert!(start.elapsed() < HEARTBEAT, "another one keeps it");
+    }
+}
+
 /// One program keeps the site of a database, and takes the lock again when its
 /// session breaks.
 #[cfg(feature = "postgres")]
@@ -284,21 +303,90 @@ async fn one_program_keeps_the_site_of_a_postgres_database() {
 
     let url = std::env::var("IMPRESSPRESS_TEST_POSTGRES_URL")
         .expect("IMPRESSPRESS_TEST_POSTGRES_URL must name a PostgreSQL database");
-    let url = Some(url.as_str());
-    assert!(hold_postgres_site(url).await.expect("the first"));
-    assert!(!hold_postgres_site(url).await.expect("the second"));
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let hold = async |who: &str| hold_postgres_site(Some(&url)).await.expect(who);
+    let first = take_the_site(&url).await;
+    assert!(hold("the second").await.is_none());
 
-    // Test-fixture setup: end the session from outside.
     let postgres = wafer_sql_utils::Backend::Postgres;
-    let db = impresspress_native::make_database_service(postgres, "", url)
+    let db = impresspress_native::make_database_service(postgres, "", Some(&url))
         .await
         .expect("connect to PostgreSQL");
-    db.query_raw(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1",
-        &[serde_json::json!(SITE_APPLICATION_NAME)],
-    )
-    .await
-    .expect("end the session");
+    // Test-fixture setup: end the session from outside.
+    let end_the_session = async || {
+        db.query_raw(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1",
+            &[serde_json::json!(SITE_APPLICATION_NAME)],
+        )
+        .await
+        .expect("end the session");
+    };
+    end_the_session().await;
     tokio::time::sleep(HEARTBEAT * 2).await;
-    assert!(!hold_postgres_site(url).await.expect("the second, later"));
+    assert!(hold("the second, later").await.is_none());
+    assert!(!first.is_finished(), "the first has it again");
+
+    // The second is faster than the first, which hears of it.
+    end_the_session().await;
+    let second = take_the_site(&url).await;
+    let heard = tokio::time::timeout(HEARTBEAT * 2, first).await;
+    heard.expect("the first stops").expect("join");
+    assert!(!second.is_finished());
+    second.abort();
+}
+
+/// A connection can break without the server noticing. The lock is then still
+/// this program's own, and no reason to stop.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a PostgreSQL server named by IMPRESSPRESS_TEST_POSTGRES_URL"]
+async fn a_program_does_not_take_its_own_broken_session_for_another() {
+    use impresspress_native::migration_lock::{hold_postgres_site, HEARTBEAT};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let url = std::env::var("IMPRESSPRESS_TEST_POSTGRES_URL")
+        .expect("IMPRESSPRESS_TEST_POSTGRES_URL must name a PostgreSQL database");
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let (before, rest) = url.rsplit_once('@').expect("a user");
+    let (server, database) = rest.split_once('/').expect("a database");
+
+    // Between the two: the first connection ends for the program alone.
+    let between = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+    let here = between.local_addr().expect("its address");
+    let (cut, is_cut) = tokio::sync::oneshot::channel::<()>();
+    let (server, mut is_cut) = (server.to_string(), Some(is_cut));
+    let (parked, broken) = tokio::sync::oneshot::channel();
+    let mut parked = Some(parked);
+    let connections = tokio::spawn(async move {
+        while let Ok((mut program, _)) = between.accept().await {
+            let mut server = TcpStream::connect(&server).await.expect("the server");
+            let (is_cut, parked) = (is_cut.take(), parked.take());
+            tokio::spawn(async move {
+                let copies = tokio::io::copy_bidirectional(&mut program, &mut server);
+                match (is_cut, parked) {
+                    (Some(is_cut), Some(parked)) => {
+                        tokio::select! { _ = copies => {}, _ = is_cut => {} }
+                        drop(program);
+                        let _ = parked.send(server);
+                    }
+                    _ => drop(copies.await),
+                }
+            });
+        }
+    });
+
+    let url = format!("{before}@{here}/{database}");
+    let site = take_the_site(&url).await;
+    cut.send(()).expect("cut the connection");
+    let still_there = broken.await.expect("the server's end of it");
+    tokio::time::sleep(HEARTBEAT * 3).await;
+    assert!(!site.is_finished(), "the lock is its own");
+
+    // Now the server notices, and the program has the lock again.
+    drop(still_there);
+    tokio::time::sleep(HEARTBEAT * 2).await;
+    assert!(!site.is_finished());
+    assert!(hold_postgres_site(Some(&url)).await.expect("try").is_none());
+    site.abort();
+    connections.abort();
 }

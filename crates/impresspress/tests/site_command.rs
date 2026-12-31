@@ -478,7 +478,8 @@ async fn a_start_prints_the_sentences_and_nothing_else() {
                 "Your site runs at http://localhost:{port}\n\
                  It has no key yet. Open this link in a browser on this computer. It works \
                  once, and gives you the key:\n  http://localhost:{port}/b/site#{code}\n\
-                 Then publish your pages there. Until then visitors see \"not found\".\n\
+                 Then publish your pages there. Until then visitors read \"This site has no pages \
+                 yet.\"\n\
                  Does this computer have no screen, or do you want others to see the site? Stop the \
                  program and start it with --address and your https address first.\n\
                  Everything is kept in the folder {data}. To make a copy, stop the program and \
@@ -801,6 +802,12 @@ async fn an_address_that_is_none_of_a_site_is_refused() {
 #[tokio::test]
 async fn an_address_in_the_network_needs_one_with_https() {
     let folder = Folder::new();
+    for args in [&["site"][..], &["site", "--port", "8411"]] {
+        let said = folder.refused(args, &[("IMPRESSPRESS_LISTEN", "8411")]);
+        let sentence = "IMPRESSPRESS_LISTEN=8411 has to be an address with a port, for example \
+                        127.0.0.1:8090\n";
+        assert_eq!(said, sentence);
+    }
     let env = [("IMPRESSPRESS_LISTEN", "192.168.1.5:8090")];
     let said = folder.refused(&["site"], &env);
     assert!(said.contains("--address https://bakery.example"), "{said}");
