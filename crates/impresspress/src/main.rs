@@ -6,6 +6,8 @@
 //! handlers based on (mode × target). Mode is auto-detected from the
 //! presence of a `Cargo.toml` walking up from the cwd; target defaults
 //! follow the crate-types in that Cargo.toml when in embed mode.
+//! `impresspress site` looks at no project: it starts a site of pages in a
+//! folder (`impresspress_server::site::command`).
 
 use std::process::ExitCode;
 
@@ -16,6 +18,8 @@ use impresspress::cli::{
     helpers::cloudflare::password_hasher::PasswordHasherMode,
     mode::{default_target, detect_mode, Mode, ModeContext},
 };
+#[cfg(feature = "site")]
+use impresspress_server::site::command;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -40,8 +44,11 @@ async fn run() -> anyhow::Result<()> {
         Cli::parse()
     };
 
-    let cwd = std::env::current_dir()?;
-    let ctx = ModeContext::scan(&cwd)?;
+    // Every command but `site` is about the project in the current folder.
+    let project = || -> anyhow::Result<ModeContext> {
+        let cwd = std::env::current_dir()?;
+        ModeContext::scan(&cwd)
+    };
 
     // Flow functions take `repo_root` (= `ctx.cwd`) explicitly, and
     // `impresspress_server::run` plumbs it into `load_dotenv` directly. We no
@@ -50,7 +57,19 @@ async fn run() -> anyhow::Result<()> {
     // with anything else holding a cwd-relative path).
 
     match cli.command {
+        #[cfg(feature = "site")]
+        Command::Site(args) => {
+            command::run(command::Options {
+                folder: args.folder,
+                port: args.port,
+                address: args.address,
+                new_key: args.new_key,
+                typed: std::env::args_os().collect(),
+            })
+            .await
+        }
         Command::Build { target, release } => {
+            let ctx = project()?;
             let target = default_target(&ctx, target)?;
             dispatch_build(&ctx, target, release).await
         }
@@ -59,6 +78,7 @@ async fn run() -> anyhow::Result<()> {
             release,
             port,
         } => {
+            let ctx = project()?;
             let target = default_target(&ctx, target)?;
             dispatch_serve(&ctx, target, release, port).await
         }
@@ -68,6 +88,7 @@ async fn run() -> anyhow::Result<()> {
             password_hasher,
             action,
         } => {
+            let ctx = project()?;
             let target = default_target(&ctx, target)?;
             match action {
                 Some(DeployAction::Secret) => dispatch_deploy_secret(&ctx, target).await,

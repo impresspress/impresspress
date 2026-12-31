@@ -82,8 +82,10 @@ const DIVERGENT: &[(&str, &[&str], &str)] = &[
         &["impresspress-core"],
         "A site of pages that its owner publishes. A program that is such a \
          site registers the block itself, in the place of `wafer-run/web`; \
-         `impresspress-server` turns the feature on with its own `site`. The \
-         other programs have no use for it, so none of them can turn it on.",
+         `impresspress-server` turns the feature on with its own `site`, and \
+         the `impresspress` binary asks for that one, for its command \
+         `impresspress site`. The two wasm targets have no use for it, so \
+         neither can turn it on.",
     ),
     (
         "block-fastembed",

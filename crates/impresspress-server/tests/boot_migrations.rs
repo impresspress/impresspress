@@ -234,7 +234,7 @@ async fn boot_block(
             ))?;
             Ok(())
         }),
-        only_blocks: None,
+        ..AppHooks::none()
     };
     let logged = CapturedEvents::install();
     let result = start_native(

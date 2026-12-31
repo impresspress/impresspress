@@ -198,6 +198,37 @@ async fn acquire_postgres(_url: Option<&str>) -> Result<MigrationLock> {
     ))
 }
 
+/// Be the one program that keeps the site in the PostgreSQL database at `url`,
+/// until this process ends: `false` when another one does.
+///
+/// It is held like the migration lock, by a session of its own under another
+/// key. When that session breaks, a new one takes the lock again, so until then
+/// another program can have it.
+#[cfg(feature = "postgres")]
+pub async fn hold_postgres_site(url: Option<&str>) -> Result<bool> {
+    let url = url.context("IMPRESSPRESS_DB_URL is not set")?.to_string();
+    let Some(mut session) = postgres::Session::of_the_site(&url).await? else {
+        return Ok(false);
+    };
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(HEARTBEAT).await;
+            if session.ping().await.is_err() {
+                if let Ok(Some(again)) = postgres::Session::of_the_site(&url).await {
+                    session = again;
+                }
+            }
+        }
+    });
+    Ok(true)
+}
+
+/// Without the `postgres` feature there is no such database.
+#[cfg(not(feature = "postgres"))]
+pub async fn hold_postgres_site(_url: Option<&str>) -> Result<bool> {
+    acquire_postgres(None).await.map(|_| false)
+}
+
 /// The PostgreSQL lock: a session-level advisory lock on a connection of its
 /// own.
 #[cfg(feature = "postgres")]
@@ -222,7 +253,12 @@ pub mod postgres {
     /// it in `pg_stat_activity` (and a test can end it).
     pub const APPLICATION_NAME: &str = "impresspress-migration-lock";
 
-    /// The lock's own session, holding [`ADVISORY_KEY`].
+    /// The key of the program that keeps a site in the database, and the
+    /// `application_name` of its session.
+    pub const SITE_KEY: i64 = i64::from_be_bytes(*b"impresss");
+    pub const SITE_APPLICATION_NAME: &str = "impresspress-site-lock";
+
+    /// A lock's own session, holding [`ADVISORY_KEY`] or [`SITE_KEY`].
     pub struct Session {
         conn: PgConnection,
     }
@@ -230,15 +266,7 @@ pub mod postgres {
     impl Session {
         /// Connect and wait until the session holds the lock.
         pub(super) async fn lock(url: &str) -> Result<Self> {
-            let mut conn = PgConnectOptions::from_str(url)
-                .context("parse IMPRESSPRESS_DB_URL for the migration lock")?
-                .application_name(APPLICATION_NAME)
-                .connect()
-                .await
-                .context("open the migration lock's PostgreSQL session")?;
-            let held: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-                .bind(ADVISORY_KEY)
-                .fetch_one(&mut conn)
+            let (mut conn, held) = Self::try_lock(url, ADVISORY_KEY, APPLICATION_NAME)
                 .await
                 .context("try the migration lock")?;
             if !held {
@@ -253,6 +281,33 @@ pub mod postgres {
             }
             tracing::debug!("migration lock acquired");
             Ok(Self { conn })
+        }
+
+        /// Connect and take [`SITE_KEY`], `None` when another session has it.
+        pub(super) async fn of_the_site(url: &str) -> Result<Option<Self>> {
+            let (conn, held) = Self::try_lock(url, SITE_KEY, SITE_APPLICATION_NAME)
+                .await
+                .context("try the site's lock")?;
+            Ok(held.then_some(Self { conn }))
+        }
+
+        /// A session called `name`, and whether it holds the lock `key`.
+        async fn try_lock(url: &str, key: i64, name: &str) -> Result<(PgConnection, bool)> {
+            let mut conn = PgConnectOptions::from_str(url)
+                .context("parse IMPRESSPRESS_DB_URL")?
+                .application_name(name)
+                .connect()
+                .await
+                .context("open the lock's PostgreSQL session")?;
+            let held = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+                .bind(key)
+                .fetch_one(&mut conn)
+                .await?;
+            Ok((conn, held))
+        }
+
+        pub(super) async fn ping(&mut self) -> Result<()> {
+            Ok(self.conn.ping().await?)
         }
 
         /// Unlock and close the session.
@@ -272,7 +327,7 @@ pub mod postgres {
     pub(super) async fn beat(session: Arc<Mutex<Session>>, lost: watch::Sender<bool>) {
         loop {
             tokio::time::sleep(HEARTBEAT).await;
-            if let Err(e) = session.lock().await.conn.ping().await {
+            if let Err(e) = session.lock().await.ping().await {
                 tracing::error!(error = %e, "the migration lock's PostgreSQL session failed");
                 lost.send_replace(true);
                 return;

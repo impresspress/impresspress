@@ -19,6 +19,34 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### `impresspress site`: a site of your own on your computer
+
+**What changes.** `impresspress site` starts an empty site of pages in the current
+folder. It prints the site's address and a link that works once: whoever opens it gets
+the key to the site, and changes the site with it at `/b/site`. Such a site has its
+pages and the contact form, and no accounts, admin pages or shop.
+
+- Everything is kept in `data/` in that folder, or in the one that `--folder` names.
+  A folder whose `data/` another ImpressPress uses is refused, and so is a second start
+  while the site runs. An ImpressPress whose `.env` puts its database elsewhere is not
+  recognised, so give the site a folder of its own.
+- It listens on `127.0.0.1:8090`. `--port` changes the port, `IMPRESSPRESS_LISTEN` the
+  whole address. `--address https://...` is what people open it at, for the link.
+- `--new-key` prints a link that makes a new key, when the key is lost. The old key works
+  until then. A link that was not used ends with the next start.
+- Without a terminal, as in a service, the link is not printed. It is then in the file
+  `data/impresspress.db.link-to-the-key.txt`, until the program stops.
+- No `.env` is read. The log has warnings and errors only, unless `RUST_LOG` says
+  otherwise.
+
+`impresspress` without the word `site` is what it was.
+
+Rust: `impresspress_server::AppHooks` has a new field, `decided_settings`. The feature
+`site` of `impresspress`, on by default, brings the command.
+
+**Who has to act.** Nobody, unless a Rust program names every field of `AppHooks`: add
+`..AppHooks::none()`.
+
 ### Downloading a site of pages: a choice for its contact form
 
 **What changes.** Where a site of pages is built in the browser, the download

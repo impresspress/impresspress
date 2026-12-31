@@ -67,7 +67,7 @@ async fn boot(infra: &InfraConfig, token: Option<&str>) {
     let hooks = AppHooks {
         register_blocks: Box::new(Ok),
         register_post_build: Box::new(|_, _| Ok(())),
-        only_blocks: None,
+        ..AppHooks::none()
     };
     let mut wafer = build_native_runtime(infra, database, &app_env, Default::default(), hooks)
         .await

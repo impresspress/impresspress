@@ -5,7 +5,7 @@
 //! the `otel` feature and auto-activates when
 //! `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
 
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal, Write};
 
 #[cfg(feature = "otel")]
 use anyhow::Context;
@@ -17,10 +17,20 @@ use tracing_subscriber::{
 
 use crate::env_value;
 
+/// [`init_tracing_with_default`], with `info` and above unless `RUST_LOG` says
+/// otherwise.
+///
+/// # Errors
+///
+/// As there.
+pub fn init_tracing(log_format: &str) -> Result<()> {
+    init_tracing_with_default(log_format, "info")
+}
+
 /// Install a `tracing` subscriber for the running process. `RUST_LOG` says
-/// what is logged; unset, or when it cannot be parsed, that is `info` and
-/// above. The lines go to standard output, in colour only where that is a
-/// terminal and `NO_COLOR` is not set.
+/// what is logged; unset, or when it cannot be parsed, `default_filter` does,
+/// which is written the same way. The lines go to standard output, in colour
+/// only where that is a terminal and `NO_COLOR` is not set.
 ///
 /// # Errors
 ///
@@ -29,10 +39,10 @@ use crate::env_value;
 /// has installed its own; if a variable read here is not text
 /// ([`env_value`]); or if the optional OTLP exporter (enabled via the `otel`
 /// feature + `OTEL_EXPORTER_OTLP_ENDPOINT`) fails to construct.
-pub fn init_tracing(log_format: &str) -> Result<()> {
+pub fn init_tracing_with_default(log_format: &str, default_filter: &str) -> Result<()> {
     let filter = env_value(EnvFilter::DEFAULT_ENV)?
         .and_then(|directives| EnvFilter::try_new(directives).ok())
-        .unwrap_or_else(|| EnvFilter::new("info"));
+        .unwrap_or_else(|| EnvFilter::new(default_filter));
 
     #[cfg(feature = "otel")]
     {
@@ -49,8 +59,25 @@ pub fn init_tracing(log_format: &str) -> Result<()> {
     Ok(())
 }
 
-/// The layer that writes the log to standard output, and says on standard
-/// error when it cannot.
+/// Standard output, for the log. A line that cannot be written there is lost,
+/// and standard error says so. When nobody reads that either, the server goes
+/// on; the layer itself would say it with `eprintln!`, which panics then.
+struct LogOutput;
+
+impl Write for LogOutput {
+    fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        if let Err(e) = io::stdout().write_all(line) {
+            let _ = writeln!(io::stderr(), "Unable to write an event to the log: {e}");
+        }
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stdout().flush()
+    }
+}
+
+/// The layer that writes the log to [`LogOutput`].
 fn stdout_layer<S>(log_format: &str) -> Box<dyn Layer<S> + Send + Sync>
 where
     S: Subscriber + for<'span> LookupSpan<'span>,
@@ -58,6 +85,7 @@ where
     let mut layer = fmt::layer()
         .with_target(true)
         .with_thread_ids(false)
+        .with_writer(|| LogOutput)
         .log_internal_errors(true);
     // Only ever switched off here: the layer itself starts without colours
     // when `NO_COLOR` is set, and `with_ansi(true)` would override that.

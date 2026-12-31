@@ -23,7 +23,7 @@ pub struct Start {
 /// `IMPRESSPRESS_LISTEN`: the caller says where to listen. Pages that lie in
 /// the folder are not served, because a site has the ones its owner publishes.
 pub async fn start(start: Start) -> anyhow::Result<()> {
-    start_logging()?;
+    start_logging("info")?;
     let mut infra = InfraConfig::from_env(&start.folder)
         .context("read the IMPRESSPRESS_* infrastructure config")?;
     infra.listen = start.listen;
