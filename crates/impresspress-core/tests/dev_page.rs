@@ -275,7 +275,7 @@ async fn the_page_about_going_online_is_a_plain_page() {
     assert_plain(&html);
     for said in [
         "<h1>Put it online</h1>",
-        "<script src=\"/b/dev/static/online.js\" defer>",
+        "<script type=\"module\" src=\"/b/dev/static/online.js\">",
         "href=\"/b/dev/enter?to=download\"",
     ] {
         assert!(html.contains(said), "{said}: {html}");

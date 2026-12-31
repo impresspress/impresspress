@@ -784,7 +784,7 @@ async fn everything_serves_and_keeps_what_it_did() {
 /// are one set, whatever it offers.
 #[tokio::test]
 async fn a_sandbox_declares_the_endpoints_that_answer_and_no_other() {
-    for (offer, not_served) in [(Offer::Everything, 8), (Offer::Pages, 5)] {
+    for (offer, not_served) in [(Offer::Everything, 11), (Offer::Pages, 5)] {
         let ctx = sandbox(offer).await;
         let declared: Vec<(&str, String)> = ctx
             .registered_blocks()
@@ -1500,6 +1500,9 @@ async fn the_whole_program_offers_no_places() {
     for path in [
         "/b/dev/online",
         "/b/dev/static/online.js",
+        "/b/dev/static/address.js",
+        "/b/dev/static/handover.js",
+        "/b/dev/static/unzip.js",
         "/b/dev/api/places",
     ] {
         let answer = get(&everything, path).await;
@@ -1548,6 +1551,63 @@ async fn the_page_is_isolated_only_where_blocks_compile() {
             "{offer:?}"
         );
         assert_eq!(header(&page, "Cache-Control"), Some("no-store"));
+    }
+}
+
+/// The page that hands a site over stays connected to the tab it opens, and so
+/// does the one that a visitor without a session is led through.
+#[tokio::test]
+async fn the_page_that_opens_a_site_keeps_its_tab() {
+    let ctx = sandbox(Offer::Pages).await;
+    for path in ["/b/dev/online", "/b/dev/enter"] {
+        let page = get(&ctx, path).await;
+        assert_eq!(page.status, 200, "{path}");
+        for name in ["Cross-Origin-Opener-Policy", "Cross-Origin-Embedder-Policy"] {
+            assert_eq!(header(&page, name), None, "{path}");
+        }
+    }
+}
+
+/// A module whose import is a 404 does not run at all.
+#[tokio::test]
+async fn every_module_of_the_page_about_going_online_is_served() {
+    let ctx = sandbox(Offer::Pages).await;
+    let mut to_look_at = vec!["online.js".to_string()];
+    let mut served = Vec::new();
+    let imports = regex::Regex::new(r"(?m)^import .* from '\./(.*)';$").expect("a pattern");
+    while let Some(name) = to_look_at.pop() {
+        if served.contains(&name) {
+            continue;
+        }
+        let script = get(&ctx, &format!("/b/dev/static/{name}")).await;
+        assert_eq!(script.status, 200, "{name}");
+        assert_eq!(
+            header(&script, "Content-Type"),
+            Some("application/javascript; charset=utf-8"),
+            "{name}"
+        );
+        let text = String::from_utf8(script.body).expect("text");
+        to_look_at.extend(
+            imports
+                .captures_iter(&text)
+                .map(|found| found[1].to_string()),
+        );
+        served.push(name);
+    }
+    served.sort();
+    assert_eq!(
+        served,
+        ["address.js", "handover.js", "online.js", "unzip.js"]
+    );
+}
+
+/// Where a site is, only a person says: no tool takes an address or hands a
+/// site over.
+#[tokio::test]
+async fn no_tool_hands_a_site_over() {
+    let doc = tools(Offer::Pages).await.to_string().to_lowercase();
+    for absent in ["handover", "hand_over", "site_address", "window.open"] {
+        assert!(!doc.contains(absent), "{absent}: {doc}");
     }
 }
 

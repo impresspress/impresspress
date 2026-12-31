@@ -19,6 +19,26 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### "Put it online": hand a site over to a server of your own
+
+**What changes.** Where a site of pages is built in the browser, `/b/dev/online` hands it
+over to a site that runs with `impresspress site`: type the address of that site and press
+"Put it online". The site opens in a new tab and gets the pages there. Its owner types the
+key, looks at the pages and presses "Publish". The key can also be made after the pages
+came, and either tab can be loaded again on the way. The downloaded zip is the other way:
+for pages from another device, a browser that is too old, or one that opens no tab.
+
+- The files go to exactly the address that was typed. When the site answers from another
+  one, such as `https://www.bakery.example`, that is named, and a press uses it. Once the
+  page was loaded again, it asks whether that site is yours.
+- An address needs `https://`, except on the same computer. When the whole link of the
+  program is pasted, only the address stays.
+- No tool for assistants hands a site over. `site_places` says what its user does.
+- `/b/site` says "New pages from the page where you build your site" when they come from
+  the address that is built in, and names any other.
+
+**Who has to act.** Nobody.
+
 ### "Put it online": where a site of pages can go
 
 **What changes.** Where a site of pages is built in the browser, the bar and the
@@ -61,10 +81,15 @@ pages and the contact form, and no accounts, admin pages or shop.
   proxy_set_header Host $host;
   ```
 
-  Without the first line all visitors share one limit, or a visitor who sends that header
-  chooses the address that counts.
+  With a port in the address people open, such as `:8443`, write `$http_host` in the place
+  of `$host`. Without the first line all visitors share one limit, or a visitor who sends
+  that header chooses the address that counts.
 - `--new-key` prints a link that makes a new key, when the key is lost. The old key works
   until then. A link that was not used ends with the next start.
+- Started as root on a site that belongs to another user, such as the one of a service, it
+  names the command for that user, with the names of the settings to bring along, and
+  changes nothing. A new site that root starts in somebody else's folder says so. When root
+  made the files of a site, its user hears the command that gives them back.
 - Without a terminal, as in a service, the link is not printed. It is then in the file
   `data/impresspress.db.link-to-the-key.txt`, until the program stops.
 - With PostgreSQL, one program keeps the site of a database. When the connection was gone

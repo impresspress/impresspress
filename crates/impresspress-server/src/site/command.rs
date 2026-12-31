@@ -42,6 +42,7 @@ use tokio::net::TcpSocket;
 use wafer_core::interfaces::database::service::DatabaseService;
 use wafer_sql_utils::{introspect::build_list_tables, Backend};
 
+use super::user;
 use crate::{
     log_infrastructure, start_logging, start_native, AppHooks, IMPRESSPRESS_LISTENER_FLOW,
 };
@@ -64,10 +65,10 @@ const LOG: &str = "warn,wafer_block_cors=error";
 
 /// What is behind the name of the database in that of the file beside it that
 /// is locked while the site runs.
-const LOCK_FILE: &str = "site.lock";
+pub(super) const LOCK_FILE: &str = "site.lock";
 
 /// The same of the file for the link, when there is no terminal to show it on.
-const LINK_FILE: &str = "link-to-the-key.txt";
+pub(super) const LINK_FILE: &str = "link-to-the-key.txt";
 
 /// What the command was given.
 pub struct Options {
@@ -126,6 +127,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     };
 
     // Before anything is written: the folder may be somebody else's.
+    let started_as_root = user::check(&folder, &infra, &options.typed)?;
     let tables = tables_of(&infra).await?;
     let has = |table: &str| tables.iter().any(|name| name == table);
     let is_in_folder =
@@ -194,6 +196,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         typed: &options.typed,
         link_file: (!shown).then_some(&link_file.0),
         data: data_folder(&folder, &infra),
+        started_as_root,
     }
     .about(&key);
 
@@ -311,7 +314,7 @@ fn tables_in_file(file: &Path) -> anyhow::Result<Vec<String>> {
 
 /// The file beside the database in the file `db_path` whose name is the
 /// database's own and `what`.
-fn beside(db_path: &str, what: &str) -> PathBuf {
+pub(super) fn beside(db_path: &str, what: &str) -> PathBuf {
     PathBuf::from(format!("{db_path}.{what}"))
 }
 
@@ -340,7 +343,7 @@ fn lock(path: &Path) -> Result<File, NoLock> {
 
 /// A folder that whoever starts the program can write to: the folder that a
 /// service starts in often is not one.
-fn a_folder_to_try() -> String {
+pub(super) fn a_folder_to_try() -> String {
     let home = std::env::home_dir().unwrap_or_default();
     home.join("my-site").display().to_string()
 }
@@ -468,6 +471,8 @@ struct Sentences<'a> {
     /// Where the link is, when it is not to be printed.
     link_file: Option<&'a PathBuf>,
     data: Option<PathBuf>,
+    /// What root hears that starts a new site in somebody else's folder.
+    started_as_root: Option<String>,
 }
 
 impl Sentences<'_> {
@@ -515,6 +520,10 @@ impl Sentences<'_> {
                 data.display()
             ));
         }
+        if let Some(sentences) = &self.started_as_root {
+            says.push_str(sentences);
+            says.push('\n');
+        }
         says.push_str("To stop, press Ctrl+C.\n");
         says
     }
@@ -541,7 +550,7 @@ impl Sentences<'_> {
 
 /// The command as it was `typed`, with `option` in the place of what it said
 /// about that before.
-fn command(typed: &[OsString], option: &str, value: Option<&str>) -> String {
+pub(super) fn command(typed: &[OsString], option: &str, value: Option<&str>) -> String {
     command_on(cfg!(windows), typed, option, value)
 }
 
@@ -581,7 +590,7 @@ fn program(name: &str) -> String {
 }
 
 /// `word` as it has to be typed.
-fn quoted(windows: bool, word: &str) -> String {
+pub(super) fn quoted(windows: bool, word: &str) -> String {
     let is_plain =
         |c: char| c.is_alphanumeric() || "-_./:=@%+,".contains(c) || (windows && c == '\\');
     if !word.is_empty() && word.chars().all(is_plain) {

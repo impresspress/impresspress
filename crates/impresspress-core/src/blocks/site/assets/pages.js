@@ -82,11 +82,6 @@ function areSame(some, others) {
   return inOrder(some) === inOrder(others);
 }
 
-/** Where the pages came from: the sandbox at `from`, or a zip with this name. */
-function origin({ from, zip }) {
-  return from ? `New pages from ${from}` : `Pages from the zip ${isolated(zip)}`;
-}
-
 function published(number) {
   return `Published. This is version ${number}.`;
 }
@@ -122,10 +117,14 @@ function folderToEmpty(paths) {
 export function newPages(page) {
   const { window, find } = page;
   const { document } = window;
-  const addresses = document
-    .getElementById('sandboxes')
-    .dataset.addresses.split(/\s+/)
-    .filter(Boolean);
+  const { addresses: listed, builtIn } = document.getElementById('sandboxes').dataset;
+  const addresses = listed.split(/\s+/).filter(Boolean);
+
+  /** Where the pages came from: the sandbox at `from`, or a zip with this name. */
+  function origin({ from, zip }) {
+    if (!from) return `Pages from the zip ${isolated(zip)}`;
+    return `New pages from ${from === builtIn ? 'the page where you build your site' : from}`;
+  }
 
   // How many sets of pages came.
   let arrivals = 0;

@@ -12,7 +12,7 @@ description = "The native impresspress server runtime: seeds platform state, bui
 [features]
 # A server that is a site of pages its owner publishes: `site::hooks()`, and
 # `site::command`, which starts one for somebody at a terminal.
-site = ["impresspress-core/block-site", "dep:rusqlite", "dep:wafer-sql-utils"]
+site = ["impresspress-core/block-site", "dep:rusqlite", "dep:rustix", "dep:wafer-sql-utils"]
 
 [dependencies]
 anyhow = "1"
@@ -36,6 +36,10 @@ wafer-sql-utils = { workspace = true, optional = true }
 tracing = { workspace = true }
 # `select!` between the boot and the migration lock's loss.
 tokio = { workspace = true, features = ["macros", "net"] }
+
+# `site::user` asks which user it is, and what that one can write.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"], optional = true }
 
 [lints]
 workspace = true

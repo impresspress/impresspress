@@ -288,16 +288,62 @@ async fn every_page_is_looked_into() {
 async fn whoever_comes_from_another_device_is_told_to_take_their_zip() {
     let ctx = site(&[("contact.html", FORM)]).await;
     let page = text(&page(&ctx).await);
-    let on_the_phone = "download it here, choose \"Keep the contact form\" and take the zip along.";
-    assert!(page.contains(on_the_phone), "{page}");
-    let step = "3. Bring your site thereDid you bring a zip from another device? Take that one; \
-                this browser does not have your site.";
+    for on_the_phone in [
+        "Does it run already, at an address that starts with https://? Go on with step 3 below.",
+        "Not yet? On the computer, open impresspress.org/build, press \"Put it online\" and follow \
+         steps 1 and 2. The site you see there is an example, not yours.",
+        "Can only that computer open it? Download your site here, choose \"Keep the contact form\" \
+         and take the zip along.",
+    ] {
+        assert!(page.contains(on_the_phone), "{on_the_phone}: {page}");
+    }
+    let step = "3. Bring your site thereDid you make your site on another device, such as your \
+                phone? Then this browser does not have it. Take the zip that you brought, as it \
+                says below.The address of your site";
     assert!(page.contains(step), "{page}");
-    let next = places(&ctx).await["places"][0]["next"].to_string();
+    let next = places(&ctx).await["places"][0]["next"]
+        .as_str()
+        .expect("a text")
+        .to_string();
     assert!(
-        next.contains("its browser does not have this site: they download it here first with"),
+        next.contains(
+            "its browser does not have this site: they download it here first with \"Keep the \
+             contact form\", and press \"Open a zip\" at their site."
+        ),
         "{next}"
     );
+}
+
+/// Every press on the way is the person's, and so are the key and the address.
+#[tokio::test]
+async fn an_assistant_hears_what_its_user_does_themselves() {
+    let ctx = site(&[("index.html", "hi")]).await;
+    let next = places(&ctx).await["places"][1]["next"].to_string();
+    for said in [
+        "press \\\"Put it online\\\"",
+        "there they type the key, look at the pages and press \\\"Publish\\\"",
+        "your user's alone: do not ask for them. The address and each press are theirs too.",
+    ] {
+        assert!(next.contains(said), "{said}: {next}");
+    }
+}
+
+/// The first way is the button, and the zip the one after it. The field has no
+/// name, so without the script nothing that is typed there goes anywhere.
+#[tokio::test]
+async fn the_site_is_handed_over_and_the_zip_is_another_way() {
+    let ctx = site(&[("index.html", "hi")]).await;
+    let html = page(&ctx).await;
+    let at = |part: &str| html.find(part).unwrap_or_else(|| panic!("{part}: {html}"));
+    assert!(at("id=\"online-bring\"") < at("Another way: with a zip"));
+    let form = &html[at("<form id=\"online-hand-over\"")..at("</form>")];
+    assert!(form.contains("value=\"http://localhost:8090\""), "{form}");
+    for absent in [" name=", " action="] {
+        assert!(!form.contains(absent), "{form}");
+    }
+
+    let nothing_yet = page(&sandbox().await).await;
+    assert!(!nothing_yet.contains("online-hand-over"), "{nothing_yet}");
 }
 
 #[tokio::test]
@@ -308,7 +354,7 @@ async fn the_links_of_the_page_come_from_the_settings() {
         "curl -L https://github.com/impresspress/impresspress/releases/latest/download/\
          impresspress-linux-amd64.tar.gz | tar xz\n./impresspress site<",
         "href=\"https://impresspress.org/docs/cli/\"",
-        "open impresspress.org/build and press",
+        "open impresspress.org/build, press",
     ] {
         assert!(html.contains(link), "{link}: {html}");
     }
@@ -318,7 +364,7 @@ async fn the_links_of_the_page_come_from_the_settings() {
     for link in [
         "curl -L https://example.com/program/impresspress-linux-amd64.tar.gz |",
         "href=\"https://example.org/docs/quickstart/\"",
-        "open example.org/build and press",
+        "open example.org/build, press",
     ] {
         assert!(html.contains(link), "{link}: {html}");
     }

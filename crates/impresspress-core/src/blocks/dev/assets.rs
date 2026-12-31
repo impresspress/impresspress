@@ -30,7 +30,7 @@
 
 use std::sync::{LazyLock, OnceLock};
 
-use super::Offer;
+use super::{online, Offer};
 
 /// The workspace page's script, authored as a TAIL: no IIFE, no
 /// `'use strict'`, exactly like `ui/assets/webmcp.js`. It is only ever served
@@ -82,9 +82,27 @@ const BAR_JS: &str = include_str!("assets/bar.js");
 /// classic script, served as it is.
 const MESSAGES_JS: &str = include_str!("assets/messages.js");
 
-/// The script of the page about going online ([`super::online`]): a classic
-/// script, served as it is.
-const ONLINE_JS: &str = include_str!("assets/online.js");
+/// The script of the page about going online ([`super::online`]): a module,
+/// served as it is, like the ones it imports.
+pub(super) const ONLINE_JS: &str = include_str!("assets/online.js");
+
+/// [`ONLINE_JS`] and the modules it imports, by the address of each. The one
+/// that reads a zip is the site block's too.
+const ONLINE_SCRIPTS: [(&str, &str); 4] = [
+    (online::SCRIPT_PATH, ONLINE_JS),
+    (
+        online::ADDRESS_SCRIPT_PATH,
+        include_str!("assets/address.js"),
+    ),
+    (
+        online::HANDOVER_SCRIPT_PATH,
+        include_str!("assets/handover.js"),
+    ),
+    (
+        online::UNZIP_SCRIPT_PATH,
+        include_str!("../../ui/assets/unzip.js"),
+    ),
+];
 
 /// A composed `dev.js` with its content hash.
 struct Script {
@@ -184,13 +202,11 @@ pub fn messages_js_hash() -> &'static str {
     HASH.get_or_init(|| crate::ui::assets::short_hash(messages_js().as_bytes()))
 }
 
-/// The [`super::online::SCRIPT_PATH`] script.
-pub fn online_js() -> &'static str {
-    ONLINE_JS
-}
-
-/// Short content hash of [`online_js`], for `page.rs::asset`'s `ETag`.
-pub fn online_js_hash() -> &'static str {
-    static HASH: OnceLock<String> = OnceLock::new();
-    HASH.get_or_init(|| crate::ui::assets::short_hash(online_js().as_bytes()))
+/// The script of the page about going online at `path`, with its content hash.
+pub fn online_script(path: &str) -> Option<(&'static str, &'static str)> {
+    static HASHES: LazyLock<[String; 4]> = LazyLock::new(|| {
+        ONLINE_SCRIPTS.map(|(_, source)| crate::ui::assets::short_hash(source.as_bytes()))
+    });
+    let at = ONLINE_SCRIPTS.iter().position(|(its, _)| *its == path)?;
+    Some((ONLINE_SCRIPTS[at].1, HASHES[at].as_str()))
 }

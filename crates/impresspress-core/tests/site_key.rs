@@ -654,6 +654,8 @@ async fn the_page_says_from_which_sandboxes_it_takes_pages() {
         let page = browser.ask(&site, "GET", "/b/site", &Value::Null).await;
         let says = format!("data-addresses=\"{addresses}\"");
         assert!(text(&page).contains(&says), "{settings:?}");
+        // The one that is named in words, whatever the setting says.
+        assert!(text(&page).contains("data-built-in=\"https://sandbox.impresspress.org\""));
         // It stays connected to the tab that opened it.
         let isolates = headers(&page, "Cross-Origin-Opener-Policy");
         assert_eq!(isolates, Vec::<&str>::new());
@@ -679,6 +681,8 @@ async fn the_lost_key_names_the_option() {
         );
         assert!(!first.contains(CODE_FINGERPRINT_KEY), "{first}");
         assert!(otherwise.contains(CODE_FINGERPRINT_KEY), "{otherwise}");
+        // Whoever is signed in still needs no key to go back.
+        assert!(state.contains("data-do=\"open\">I found the "), "{state}");
     }
 }
 

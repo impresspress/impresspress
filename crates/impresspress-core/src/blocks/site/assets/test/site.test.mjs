@@ -80,7 +80,7 @@ const BUTTONS = {
   waiting: ['lostLink'],
   refused: ['open', 'lost'],
   enter: ['lost'],
-  lost: ['enter'],
+  lost: ['open'],
   lostLink: ['open'],
   open: ['undo', 'messages', 'download', 'zip', 'replace', 'leave'],
   download: ['open'],
@@ -196,7 +196,7 @@ function open({
       createElement: (name) => new StubElement(name),
       getElementById: (id) => {
         if (id === 'page') return page;
-        if (id === 'sandboxes') return { dataset: { addresses } };
+        if (id === 'sandboxes') return { dataset: { addresses, builtIn: SANDBOX } };
         return { content: { cloneNode: () => new StubState(id.replace('state-', '')) } };
       },
     },
@@ -1061,7 +1061,7 @@ test('nothing is sent before the key', async () => {
   assert.equal(isWaiting(tab), 'Waiting for the pages from the tab where you built your site.');
   await tab.hand(handOver(null, 'one'));
   assert.deepEqual(names(tab), ['GET state']);
-  assert.match(isWaiting(tab), /^New pages from https:\/\/sandbox\.impresspress\.org are here/);
+  assert.match(isWaiting(tab), /^New pages from the page where you build your site are here/);
 
   await submit(tab);
   assert.equal(tab.state(), 'changes');
@@ -1078,10 +1078,27 @@ test('pages that wait for a key are said', async () => {
   assert.equal(tab.state(), 'waiting');
   assert.equal(
     isWaiting(tab),
-    'New pages from https://sandbox.impresspress.org are here. Leave this tab open while you ' +
+    'New pages from the page where you build your site are here. Leave this tab open while you ' +
       'open that link in another one. Once you have the key, come back: you see here what changes.',
   );
   assert.deepEqual(names(tab), ['GET state']);
+});
+
+test('an address that the owner set is named, and the one that is built in is not', async () => {
+  const own = 'https://build.example';
+  for (const [from, named] of [
+    [SANDBOX, 'the page where you build your site'],
+    [own, own],
+  ]) {
+    const tab = open({
+      answers: { 'GET state': SIGNED_OUT },
+      opener: { postMessage() {} },
+      addresses: `${SANDBOX} ${own}`,
+    });
+    await start(tab.window);
+    await tab.hand(handOver(null, 'one'), from);
+    assert.ok(isWaiting(tab).startsWith(`New pages from ${named} are here.`), isWaiting(tab));
+  }
 });
 
 test('a key made in another tab lets the first go on', async () => {
@@ -1160,17 +1177,34 @@ test('whoever is signed in and wants a new key can copy what it takes', async ()
       assert.equal(tab.state(), 'lost');
       assert.equal(tab.find('#link'), link, 'what is copied stays');
     }
-    await tab.press('enter');
-    await tab.fire('focus');
-    assert.equal(tab.state(), 'enter', 'nor is a key that is typed taken away');
 
     // That session ends, and there is a new one.
     tab.answers['GET state'] = SIGNED_OUT;
     await tab.fire('focus');
-    assert.equal(tab.state(), 'enter');
+    assert.equal(tab.state(), 'lost');
     tab.answers['GET state'] = SIGNED_IN;
     await tab.fire('focus');
     assert.equal(tab.state(), 'open');
+  }
+});
+
+test('whoever found the key is asked for it only when signed out', async () => {
+  for (const [now, state] of [
+    [SIGNED_IN, 'open'],
+    [SIGNED_OUT, 'enter'],
+  ]) {
+    const tab = open({
+      hash: `#${OTHER_CODE}`,
+      answers: {
+        'POST code': [401, { error: 'wrong' }],
+        'GET state': now,
+        'GET versions': NOTHING_ONLINE,
+      },
+    });
+    await start(tab.window);
+    await tab.press('lost');
+    await tab.press('open');
+    assert.equal(tab.state(), state);
   }
 });
 
@@ -1259,7 +1293,7 @@ test('new pages are shown, published, and gone from the tab', async () => {
   assert.equal(tab.state(), 'open');
   await tab.hand(handOver(3, 'one', 'new'));
   assert.equal(tab.state(), 'changes');
-  assert.match(tab.find('[data-from]').textContent, /^New pages from https:\/\/sandbox/);
+  assert.match(tab.find('[data-from]').textContent, /^New pages from the page where you build your site$/);
   assert.deepEqual(texts(tab, '[data-list=changed]'), ['1.html']);
   assert.equal(count(tab, 'removed'), 1);
   assert.equal(tab.find('[data-list=added]').isGone, true);
@@ -2593,7 +2627,7 @@ test('pages from the sandbox wait while a zip is looked at', async () => {
       assert.equal(tab.state(), 'bring', 'the messages belong to the zip');
       await tab.press('leaveOut');
       assert.equal(tab.state(), 'changes');
-      assert.match(tab.find('[data-from]').textContent, /^New pages from https:/);
+      assert.match(tab.find('[data-from]').textContent, /^New pages from the page where you build your site/);
       assert.equal(tab.kept.size, 1);
       assert.deepEqual(at.live.files, await named(isPublished ? 'two' : 'one'));
       await tab.press('drop');
@@ -2764,7 +2798,7 @@ test('pages that come while a zip is chosen are announced there', async () => {
   await tab.press('zip');
   await tab.hand(handOver(3, 'two'));
   assert.equal(tab.state(), 'zip');
-  assert.match(isWaiting(tab), /^New pages from https:/);
+  assert.match(isWaiting(tab), /^New pages from the page where you build your site/);
   await tab.press('open');
   assert.equal(tab.state(), 'changes');
 });

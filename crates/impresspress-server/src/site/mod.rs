@@ -6,6 +6,7 @@ use impresspress_core::{blocks::site, routing::OwnAnswer};
 use crate::AppHooks;
 
 pub mod command;
+mod user;
 
 /// The blocks such a server runs: the site, the contact form of its pages, and
 /// the one that has the form's styles and `/health`.

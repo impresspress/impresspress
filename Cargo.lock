@@ -2728,6 +2728,7 @@ dependencies = [
  "impresspress-password",
  "reqwest",
  "rusqlite",
+ "rustix",
  "serde_json",
  "tempfile",
  "tokio",

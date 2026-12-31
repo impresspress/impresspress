@@ -5,13 +5,17 @@
 # word `site` a site of pages that has no accounts, no admin pages and no shop,
 # and without it the whole program, which has no page of a site's owner.
 #
+# Where `sudo` asks for no password, as on GitHub's machines, it also fails
+# unless root and the user a site belongs to are kept out of each other's way.
+#
 # It is for the program itself. The tests in `crates/` build theirs with the
 # features that other tests need.
+# shellcheck disable=SC2024 # What root says goes to a file of ours.
 set -euo pipefail
 
 [ $# = 1 ] || { echo "usage: check-site-command.sh PROGRAM" >&2; exit 2; }
 program=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
-work=$(mktemp -d)
+work=$(cd "$(mktemp -d)" && pwd -P)
 pid=
 failed=0
 
@@ -31,7 +35,7 @@ status() { curl -s -o /dev/null -w '%{http_code}' --max-time 20 "http://127.0.0.
 answers() {
     for _ in $(seq 1 240); do
         [ "$(status /health)" = 200 ] && return
-        kill -0 "$pid" 2>/dev/null || break
+        ps -p "$pid" >/dev/null || break
         sleep 0.5
     done
     echo "$1: the program does not answer. It said:"
@@ -69,6 +73,103 @@ pid=$!
 answers "impresspress"
 expect "impresspress" 200 /b/auth/login
 expect "impresspress" 404 /b/site
+
+stop
+
+# run_as_root ARGUMENT...: the program, which `stop_root` stops.
+run_as_root() {
+    # shellcheck disable=SC2016 # The shell of root puts these in.
+    sudo -n IMPRESSPRESS_LOG_FORMAT=text sh -c 'echo $$ >"$0"; exec "$@"' "$work/root" "$program" "$@" >"$work/log" 2>&1 &
+    pid=$!
+}
+stop_root() {
+    [ -s "$work/root" ] || return 0
+    if ps -p "$pid" >/dev/null; then sudo -n kill "$(cat "$work/root")" || true; fi
+    wait "$pid" 2>/dev/null || true
+    pid=
+    rm -f "$work/root"
+}
+
+# Whether the program that was just started ends by itself, and with an error.
+refuses() {
+    for _ in $(seq 1 120); do
+        if ! ps -p "$pid" >/dev/null; then
+            if wait "$pid"; then return 1; else return 0; fi
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+# says WHAT TEXT: whether the program said so.
+says() {
+    grep -qF -- "$2" "$work/log" && return
+    echo "$1: it does not say: $2"
+    cat "$work/log"
+    failed=1
+}
+
+root_and_the_owner() {
+    local me before give_back
+    trap 'stop_root; stop; sudo -n rm -rf "$work"' EXIT
+    me=$(id -un)
+    echo "=== root starts the site of $me"
+    before=$(ls -lnR "$work/site"; cksum "$work/site/data/impresspress.db")
+    port=$(free_port)
+    run_as_root site --folder "$work/site" --port "$port"
+    refuses || { echo "root: the program starts the site of $me"; failed=1; }
+    stop_root
+    says root "This site belongs to the user $me"
+    says root "sudo --preserve-env=IMPRESSPRESS_LOG_FORMAT -u $me $program site --folder $work/site"
+    if [ "$before" != "$(ls -lnR "$work/site"; cksum "$work/site/data/impresspress.db")" ]; then
+        echo "root: the program changed the site of $me"
+        failed=1
+    fi
+
+    echo "=== root starts a new site in a folder of $me"
+    mkdir "$work/new"
+    port=$(free_port)
+    run_as_root site --folder "$work/new" --port "$port"
+    answers "impresspress site, as root"
+    says root "You started this as root, and the folder $work/new belongs to the user $me."
+    stop_root
+
+    echo "=== $me starts the site that root made"
+    "$program" site --folder "$work/new" --port "$port" >"$work/log" 2>&1 &
+    pid=$!
+    refuses || { echo "$me: the program starts the site of root"; failed=1; }
+    stop
+    give_back="sudo chown -R $me: $work/new/data"
+    says "$me" "$give_back"
+    $give_back
+    "$program" site --folder "$work/new" --port "$port" >"$work/log" 2>&1 &
+    pid=$!
+    answers "the site that root gave back"
+    expect "the site that root gave back" 200 /b/site
+    stop
+
+    echo "=== $me starts a site where a folder data/ of root is no site"
+    sudo -n mkdir -p "$work/theirs/data/postgres"
+    "$program" site --folder "$work/theirs" --port "$port" >"$work/log" 2>&1 &
+    pid=$!
+    refuses || { echo "$me: the program starts a site in a folder of root"; failed=1; }
+    stop
+    says "$me" "$work/theirs/data belongs to the user root, and $me cannot write there. Choose another folder: $program site --port $port --folder "
+    if grep -q -e chown -e "This site" "$work/log"; then
+        echo "$me: the program takes the folder of root for a site"
+        cat "$work/log"
+        failed=1
+    fi
+}
+
+if [ "$(id -u)" != 0 ] && sudo -n true 2>/dev/null; then
+    root_and_the_owner
+elif [ -n "${GITHUB_ACTIONS:-}" ]; then
+    echo "sudo asks for a password here, so nothing checks the program as root"
+    failed=1
+else
+    echo "SKIPPED: the program as root. It needs a user for whom sudo asks for no password."
+fi
 
 [ "$failed" = 0 ] && echo "the program is a site with the word \`site\`, and is itself without it"
 exit "$failed"
