@@ -109,7 +109,7 @@ fn replace_form(html: &str, instead: impl Fn(&str) -> String) -> String {
             }
         } else if tag.opens(ELEMENT) {
             form = Some(tag);
-        } else if tag.opens("script") && tag.src.as_deref().is_some_and(is_form_script) {
+        } else if tag.opens("script") && tag.src.is_some_and(is_form_script) {
             // Nothing in a script is a tag but its end.
             if let Some(end) = tags.next() {
                 replace(tag.start, end.end, "");

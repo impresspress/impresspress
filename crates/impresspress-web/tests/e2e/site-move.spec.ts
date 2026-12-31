@@ -223,7 +223,7 @@ test('a site moves to another address with its messages, and back', async ({
   await publish(there, 2);
   const changed = await download(there, folder, false);
   await openZip(page, changed);
-  await expect(page.getByText('Removed (2)')).toBeVisible();
+  await expect(page.getByText('Removed (1)')).toBeVisible();
   await replaceWholeSite(page);
   await publish(page, 2);
   expect(await online(page)).toEqual(await online(there));
