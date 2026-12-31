@@ -33,8 +33,9 @@ use impresspress_core::{
     site_address::SiteOrigin,
 };
 use impresspress_native::{
-    collect_app_env_vars, env_value, make_database_service, migration_lock::hold_postgres_site,
-    open_or_create, serve_until_shutdown, InfraConfig, LISTEN_VAR,
+    collect_app_env_vars, env_text, env_value, make_database_service,
+    migration_lock::hold_postgres_site, open_or_create, serve_until_shutdown, InfraConfig,
+    LISTEN_VAR, TRUSTED_PROXIES_VAR,
 };
 use impresspress_password::pepper::PasswordPeppers;
 use tokio::net::TcpSocket;
@@ -50,9 +51,10 @@ use crate::{
 const LISTEN: &str = "127.0.0.1:8090";
 
 /// The proxies that a site trusts to say who their visitor is, unless
-/// `IMPRESSPRESS_TRUSTED_PROXIES` says otherwise, while only this computer
-/// reaches it: the https server in front of it. Without that, all visitors
-/// would come from one address and share each limit that is per visitor.
+/// [`TRUSTED_PROXIES_VAR`] is there, while only this computer reaches it: the
+/// https server in front of it. Without that, all visitors would come from one
+/// address and share each limit that is per visitor. An empty setting names
+/// nobody, so nobody is trusted.
 const PROXIES_HERE: &str = "127.0.0.0/8,::1";
 
 /// What is logged unless `RUST_LOG` says otherwise. The site gives its answers
@@ -113,7 +115,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         let replaced = infra.override_port(port);
         replaced.map_err(|_| no_address(&infra.listen))?;
     }
-    if infra.listener.trusted_proxies.is_none() && is_only_here(&infra.listen) {
+    if env_text(TRUSTED_PROXIES_VAR)?.is_none() && is_only_here(&infra.listen) {
         infra.listener.trusted_proxies = Some(PROXIES_HERE.to_string());
     }
     log_infrastructure(&infra);

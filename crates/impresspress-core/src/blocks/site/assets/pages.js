@@ -326,7 +326,7 @@ export function newPages(page) {
     const asked = { files: entries(mine.files) };
     const { status, says: check } = await page.ask('POST', 'check', asked);
     if (status === null) return;
-    if (status === 401) return page.enter();
+    if (status === 401) return page.enterAgain();
     if (status !== 200) return page.show('failed');
     if (held !== mine || check.live !== (live?.number ?? 0)) return page.showSite();
 

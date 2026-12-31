@@ -34,8 +34,20 @@ pages and the contact form, and no accounts, admin pages or shop.
   whole address. `--address https://...` is what people open it at, for the link.
 - An https server in front of it on the same computer is trusted to say who a visitor
   is, in `X-Forwarded-For`, so each visitor has a limit of their own at the contact form.
-  `IMPRESSPRESS_TRUSTED_PROXIES` names other ones. A site that listens outside this
-  computer trusts none unless that setting names it.
+  `IMPRESSPRESS_TRUSTED_PROXIES` names other ones, and trusts nobody when it is there and
+  empty. A site that listens outside this computer trusts none unless that setting names
+  it.
+- That https server has to write the visitor's address into `X-Forwarded-For` itself, and
+  pass on the name people opened. Caddy does both without being told. nginx needs two
+  lines beside its `proxy_pass`:
+
+  ```
+  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  proxy_set_header Host $host;
+  ```
+
+  Without the first line all visitors share one limit, or a visitor who sends that header
+  chooses the address that counts.
 - `--new-key` prints a link that makes a new key, when the key is lost. The old key works
   until then. A link that was not used ends with the next start.
 - Without a terminal, as in a service, the link is not printed. It is then in the file

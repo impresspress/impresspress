@@ -673,6 +673,10 @@ async fn the_lost_key_names_the_option() {
         let (state, _) = state.split_once("</template>").expect(name);
         let (first, otherwise) = state.split_once("<details>").expect(name);
         assert!(first.contains("--new-key</code>"), "{first}");
+        assert!(
+            first.contains("the name of a file with the link"),
+            "{first}"
+        );
         assert!(!first.contains(CODE_FINGERPRINT_KEY), "{first}");
         assert!(otherwise.contains(CODE_FINGERPRINT_KEY), "{otherwise}");
     }

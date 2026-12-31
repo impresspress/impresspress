@@ -553,8 +553,9 @@ jobs:
   # impresspress-native is built alongside impresspress-core because it holds
   # the only non-test postgres-gated Rust (`make_postgres_database_service`),
   # which nothing else in CI compiles. Neither crate, nor impresspress-server
-  # (the native-boot step), has a build.rs, so this job needs no `build-wasm`
-  # artifact and does not depend on that job.
+  # (the native-boot step), has a build.rs, so these need no `build-wasm`
+  # artifact. The last step does, for the program itself, and is left out when
+  # `build-wasm` did not succeed, which `ci-ok` reports by itself.
   test-postgres:
     name: Tests (postgres feature)
     runs-on: ubuntu-latest
@@ -675,6 +676,23 @@ jobs:
         env:
           IMPRESSPRESS_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/impresspress_migration_replay
         run: cargo test --locked -p impresspress-native --features impresspress-core/postgres,impresspress-native/postgres --test sql_explorer_canary -- --ignored --nocapture
+
+      # The program's build.rs `include_bytes!`s the impresspress-web wasm.
+      - name: Download impresspress-web pkg/
+        if: inputs.build-wasm-result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: impresspress-web-pkg
+          path: crates/impresspress-web/pkg
+
+      # `impresspress site` keeps the site of a PostgreSQL database alone, and
+      # stops when another program took that over: the program itself, with a
+      # database of its own.
+      - name: A site that another program took over stops
+        if: inputs.build-wasm-result == 'success'
+        env:
+          IMPRESSPRESS_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/impresspress_migration_replay
+        run: cargo test --locked -p impresspress --features postgres --test site_command -- --ignored --nocapture
 
   cloudflare:
     name: Cloudflare wasm32 check

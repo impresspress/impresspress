@@ -850,12 +850,13 @@ async fn behind_a_proxy_on_this_computer_each_visitor_has_a_limit() {
 }
 
 /// Where visitors reach the site without a proxy, they write the header
-/// themselves. A setting that names proxies counts as it is.
+/// themselves. A setting that names proxies, or nobody, counts as it is.
 #[tokio::test]
 async fn a_visitor_cannot_choose_an_address_when_listening_outside() {
     let outside = ("IMPRESSPRESS_LISTEN", "0.0.0.0:8090");
     let others = ("IMPRESSPRESS_TRUSTED_PROXIES", "192.0.2.1");
-    for env in [outside, others] {
+    let nobody = ("IMPRESSPRESS_TRUSTED_PROXIES", "");
+    for env in [outside, others, nobody] {
         let folder = Folder::new();
         let site = folder.site_with(&[], &[env], Output::Terminal).await;
         for n in 1..=3 {
@@ -864,6 +865,63 @@ async fn a_visitor_cannot_choose_an_address_when_listening_outside() {
         }
         assert_eq!(site.message("127.0.0.1", "203.0.113.4").await, 429);
     }
+}
+
+/// Two programs on the site of one database would give one number to two
+/// versions, so the one whose lock another program took stops.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a PostgreSQL server named by IMPRESSPRESS_TEST_POSTGRES_URL"]
+async fn a_site_that_another_program_took_over_stops() {
+    use impresspress_native::{
+        make_database_service,
+        migration_lock::{hold_postgres_site, postgres::SITE_APPLICATION_NAME},
+    };
+
+    let server = std::env::var("IMPRESSPRESS_TEST_POSTGRES_URL")
+        .expect("IMPRESSPRESS_TEST_POSTGRES_URL must name a PostgreSQL database");
+    let name = format!("site_command_{}", uuid::Uuid::new_v4().simple());
+    let (before, _) = server.rsplit_once('/').expect("a database");
+    let url = format!("{before}/{name}");
+    let database = make_database_service(Backend::Postgres, "", Some(&server))
+        .await
+        .expect("connect to PostgreSQL");
+    // Test-fixture setup: a database of its own.
+    let create = format!("CREATE DATABASE {name}");
+    let created = database.exec_raw(&create, &[]).await;
+    created.expect("create the database");
+
+    let folder = Folder::new();
+    let env = [
+        ("IMPRESSPRESS_DB_TYPE", "postgres"),
+        ("IMPRESSPRESS_DB_URL", url.as_str()),
+    ];
+    let mut site = folder.site_with(&[], &env, Output::Terminal).await;
+    // Test-fixture setup: end the session from outside, and be faster.
+    let end = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+               WHERE datname = $1 AND starts_with(application_name, $2)";
+    let whose = [json!(name), json!(SITE_APPLICATION_NAME)];
+    let sessions = database.query_raw(end, &whose).await;
+    assert_eq!(sessions.expect("end the session").len(), 1);
+    let start = Instant::now();
+    let other = loop {
+        let other = hold_postgres_site(Some(&url)).await;
+        if let Some(other) = other.expect("try the lock") {
+            break other;
+        }
+        assert!(start.elapsed() < SERVER_PATIENCE, "the site has it again");
+    };
+
+    let status = ended(&mut site.process).expect("it stops");
+    assert_eq!(status.code(), Some(1));
+    let errors = site.errors.lock().expect("the text").clone();
+    let sentence = "Another program keeps this site now, so this one stops.\n";
+    assert!(errors.ends_with(sentence), "{errors}");
+    other.abort();
+    let _ = other.await;
+    let drop = format!("DROP DATABASE {name} WITH (FORCE)");
+    let dropped = database.exec_raw(&drop, &[]).await;
+    dropped.expect("drop the database");
 }
 
 #[tokio::test]

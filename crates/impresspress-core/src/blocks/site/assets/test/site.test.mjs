@@ -1143,6 +1143,96 @@ test('whoever looks for a way in goes on once another tab has it', async () => {
   }
 });
 
+test('whoever is signed in and wants a new key can copy what it takes', async () => {
+  const wrong = { 'POST code': [401, { error: 'wrong' }] };
+  for (const first of [SIGNED_IN, undefined]) {
+    const tab = open({
+      hash: `#${OTHER_CODE}`,
+      answers: { ...wrong, 'GET state': first, 'GET versions': NOTHING_ONLINE },
+    });
+    await start(tab.window);
+    assert.equal(tab.state(), 'refused');
+    await tab.press('lost');
+    const link = tab.find('#link');
+    tab.answers['GET state'] = SIGNED_IN;
+    for (const event of ['focus', 'visibilitychange']) {
+      await tab.fire(event);
+      assert.equal(tab.state(), 'lost');
+      assert.equal(tab.find('#link'), link, 'what is copied stays');
+    }
+    await tab.press('enter');
+    await tab.fire('focus');
+    assert.equal(tab.state(), 'enter', 'nor is a key that is typed taken away');
+
+    // That session ends, and there is a new one.
+    tab.answers['GET state'] = SIGNED_OUT;
+    await tab.fire('focus');
+    assert.equal(tab.state(), 'enter');
+    tab.answers['GET state'] = SIGNED_IN;
+    await tab.fire('focus');
+    assert.equal(tab.state(), 'open');
+  }
+});
+
+test('the first look at the page finds a sign-in in another tab', async () => {
+  for (const [hash, state] of [
+    [`#${OTHER_CODE}`, 'lost'],
+    ['', 'enter'],
+  ]) {
+    const tab = open({
+      hash,
+      answers: {
+        'POST code': [401, { error: 'wrong' }],
+        'GET state': SIGNED_OUT,
+        'GET versions': NOTHING_ONLINE,
+      },
+    });
+    await start(tab.window);
+    if (hash) await tab.press('lost');
+    assert.equal(tab.state(), state);
+    tab.answers['GET state'] = SIGNED_IN;
+    await tab.fire('focus');
+    assert.equal(tab.state(), 'open');
+  }
+});
+
+test('what the site said long ago does not make a session new', async () => {
+  const tab = open({
+    answers: { 'POST code': [401, { error: 'wrong' }], 'GET state': SIGNED_OUT },
+  });
+  await start(tab.window);
+  await tab.bring(`#${OTHER_CODE}`);
+  tab.answers['GET state'] = undefined;
+  await tab.press('lost');
+  tab.answers['GET state'] = SIGNED_IN;
+  await tab.fire('focus');
+  assert.equal(tab.state(), 'lost');
+});
+
+test('whoever was signed out goes on after a sign-in elsewhere', async () => {
+  for (const [method, status] of [
+    ['DELETE session', 204],
+    ['POST undo', 401],
+    ['GET versions', 401],
+  ]) {
+    const undo = { live: { number: 2, files: [], published_at: DATE } };
+    undo.undo_to = { number: 1, published_at: OLD };
+    const tab = open({ answers: { 'GET state': SIGNED_IN, 'GET versions': [200, undo] } });
+    if (method === 'GET versions') tab.answers[method] = [status];
+    await start(tab.window);
+    tab.answers[method] = [status];
+    if (method === 'DELETE session') await tab.press('leave');
+    if (method === 'POST undo') {
+      await tab.press('undo');
+      await submit(tab);
+    }
+    assert.equal(tab.state(), 'enter', method);
+    tab.answers['GET versions'] = [200, undo];
+    await tab.fire('focus');
+    assert.equal(tab.state(), 'open', method);
+  }
+});
+
 test('looking for a key does not take the page from a sign-in', async () => {
   const session = later();
   const tab = open({

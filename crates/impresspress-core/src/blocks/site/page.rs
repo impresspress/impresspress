@@ -466,6 +466,11 @@ fn start_again() -> Markup {
             code .typed { "--new-key" }
             " at the end of the line. It prints a new link."
         }
+        p {
+            "If it runs as a service, it prints the name of a file with the link. Take "
+            code .typed { "--new-key" }
+            " away again afterwards."
+        }
     }
 }
 

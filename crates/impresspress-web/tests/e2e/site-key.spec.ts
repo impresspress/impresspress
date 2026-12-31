@@ -254,10 +254,10 @@ test('a lost key: the program started again with --new-key', async ({ page, site
   const size = page.viewportSize();
   for (let width = 320; width <= 420; width += 10) {
     await page.setViewportSize({ width, height: 640 });
-    const lines = await page.getByText('--new-key', { exact: true }).evaluate((it) => {
-      return it.getClientRects().length;
+    const lines = await page.getByText('--new-key', { exact: true }).evaluateAll((all) => {
+      return all.map((it) => it.getClientRects().length);
     });
-    expect(lines, `at ${width} px`).toBe(1);
+    expect(lines, `at ${width} px`).toEqual([1, 1]);
   }
   if (size) await page.setViewportSize(size);
 
