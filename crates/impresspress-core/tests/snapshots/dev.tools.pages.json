@@ -2558,7 +2558,7 @@
                 "type": "integer"
               },
               "has_contact_form": {
-                "description": "Whether a page has the contact form. The form needs ImpressPress behind\nthe site; a download asks your user what to have in its place.",
+                "description": "Whether a page has the contact form so that a download can replace it:\nit asks your user what to have in its place. The form needs ImpressPress\nbehind the site.",
                 "type": "boolean"
               },
               "largest_file": {
@@ -2568,7 +2568,7 @@
                 "type": "integer"
               },
               "leads_to_contact_form": {
-                "description": "The pages with a link to the contact form that a download leaves as it\nis. Where there is no ImpressPress it leads nowhere, so there the pages\nhave to be changed first.",
+                "description": "The pages where a download leaves the contact form or a link to it as it\nis. Where there is no ImpressPress that leads nowhere, so there the\npages have to be changed first.",
                 "items": {
                   "type": "string"
                 },

@@ -353,6 +353,18 @@ test('put it online shows the places', async ({ page, context, isMobile }) => {
       return scrollWidth - clientWidth;
     });
   expect(await sticksOut()).toBe(0);
+  // What goes past a card is cut off, so the page is no wider for it.
+  const pastTheirCard = () =>
+    page.locator('.dev-place').locator('.btn:visible, pre:visible').evaluateAll((parts) =>
+      parts
+        .filter((part) => {
+          const card = part.closest('.dev-place')!.getBoundingClientRect();
+          const { left, right } = part.getBoundingClientRect();
+          return left < card.left || right > card.right || part.scrollWidth > part.clientWidth;
+        })
+        .map((part) => part.textContent),
+    );
+  expect(await pastTheirCard()).toEqual([]);
   const download = page.getByRole('link', { name: 'Download', exact: true });
   const [words, behind] = await download.evaluate((link) => {
     const { color, backgroundColor } = getComputedStyle(link);
@@ -361,6 +373,7 @@ test('put it online shows the places', async ({ page, context, isMobile }) => {
   expect(words).not.toBe(behind);
   const larger = await page.addStyleTag({ content: 'html { font-size: 200% !important }' });
   expect(await sticksOut()).toBe(0);
+  expect(await pastTheirCard()).toEqual([]);
   // There is room left for words, not a column of letters.
   expect((await page.locator('pre:visible').first().boundingBox())!.width).toBeGreaterThan(130);
   await larger.evaluate((style: Element) => style.remove());

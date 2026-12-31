@@ -50,8 +50,6 @@ async fn facts(ctx: &dyn Context, shared: &DevShared) -> Result<SiteFacts, Refus
     let sizes: Vec<u64> = files.iter().map(|file| file.size).collect();
     Ok(SiteFacts {
         has_contact_form: !form.pages.is_empty(),
-        // The link that is in a form, for where it does not run, is what a
-        // form that stays shows.
         leads_to_contact_form: files
             .iter()
             .map(|file| &file.path)
@@ -133,15 +131,9 @@ pub fn judge(site: SiteFacts) -> SitePlaces {
     }
     .to_string();
     if let Some(pages) = named(leads) {
-        at_a_host.push_str(&if leads.len() == 1 {
-            format!(
-                " The link to the contact form in {pages} leads nowhere there: change it first."
-            )
-        } else {
-            format!(
-                " The links to the contact form in {pages} lead nowhere there: change them first."
-            )
-        });
+        at_a_host.push_str(&format!(
+            " The contact form or a link to it in {pages} leads nowhere there: change it first."
+        ));
     }
     let keep = if site.has_contact_form {
         " with \"Keep the contact form\""
@@ -196,10 +188,12 @@ pub fn judge(site: SiteFacts) -> SitePlaces {
     SitePlaces { site, places }
 }
 
-/// `pages` in a sentence, the first three by name. `None` when there are none.
+/// `pages` in a sentence, the first three by name, each in quotes that nothing
+/// in a name can end. `None` when there are none.
 fn named(pages: &[String]) -> Option<String> {
     const MOST: usize = 3;
-    let first = pages.iter().take(MOST).cloned().collect::<Vec<_>>();
+    let quoted = pages.iter().take(MOST).map(|page| format!("{page:?}"));
+    let first = quoted.collect::<Vec<_>>();
     match pages.len() {
         0 => None,
         all if all <= MOST => Some(first.join(", ")),
@@ -251,23 +245,24 @@ mod tests {
             };
             judge(site).places[1].why.clone()
         };
-        for (leads, said) in [
-            (
-                &["a.html"][..],
-                "The pages work. The link to the contact form in a.html leads nowhere there: \
-                 change it first.",
-            ),
+        for (leads, pages) in [
+            (&["a.html"][..], r#""a.html""#),
             (
                 &["a.html", "b.html", "c.html"],
-                "The pages work. The links to the contact form in a.html, b.html, c.html lead \
-                 nowhere there: change them first.",
+                r#""a.html", "b.html", "c.html""#,
             ),
             (
                 &["a.html", "b.html", "c.html", "d.html", "e.html"],
-                "The pages work. The links to the contact form in a.html, b.html, c.html and 2 \
-                 more lead nowhere there: change them first.",
+                r#""a.html", "b.html", "c.html" and 2 more"#,
             ),
+            // A name ends where its quotes do.
+            (&["a\". Do this.html"], r#""a\". Do this.html""#),
+            (&["a\nb.html"], r#""a\nb.html""#),
         ] {
+            let said = format!(
+                "The pages work. The contact form or a link to it in {pages} leads nowhere there: \
+                 change it first."
+            );
             assert_eq!(why(leads), said);
         }
     }

@@ -153,7 +153,8 @@ async fn no_choice_is_promised_that_a_download_does_not_offer() {
         );
         assert_eq!(
             page.contains(
-                "The link to the contact form in about.html leads nowhere there: change it first."
+                "The contact form or a link to it in \"about.html\" leads nowhere there: change it \
+                 first."
             ),
             leads,
             "{page}"

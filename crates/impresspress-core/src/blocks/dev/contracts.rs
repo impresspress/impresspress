@@ -764,12 +764,13 @@ pub struct SiteFacts {
     pub bytes: u64,
     /// The size of the largest file.
     pub largest_file: u64,
-    /// Whether a page has the contact form. The form needs ImpressPress behind
-    /// the site; a download asks your user what to have in its place.
+    /// Whether a page has the contact form so that a download can replace it:
+    /// it asks your user what to have in its place. The form needs ImpressPress
+    /// behind the site.
     pub has_contact_form: bool,
-    /// The pages with a link to the contact form that a download leaves as it
-    /// is. Where there is no ImpressPress it leads nowhere, so there the pages
-    /// have to be changed first.
+    /// The pages where a download leaves the contact form or a link to it as it
+    /// is. Where there is no ImpressPress that leads nowhere, so there the
+    /// pages have to be changed first.
     pub leads_to_contact_form: Vec<String>,
     /// The limits this site comes close to, such as "81 of 100 files". Empty
     /// when there is room.

@@ -60,7 +60,8 @@
 }
 
 /* With large text on a phone a button's words need a second line. */
-.dev-workspace .btn {
+.dev-workspace .btn,
+.dev-online .btn {
 	white-space: normal;
 }
 
@@ -360,6 +361,12 @@
 	cursor: pointer;
 	font-weight: 600;
 	color: var(--primary-button);
+}
+
+/* A long word in large text has the room of its card. */
+.dev-online .btn {
+	padding-inline: min(var(--space-4), 3vw);
+	text-align: center;
 }
 
 /* A line that is too long goes on below: whoever copies by hand sees all of
