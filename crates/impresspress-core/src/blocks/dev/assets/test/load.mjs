@@ -22,7 +22,9 @@ function load(name) {
   return urls.get(name);
 }
 
-export const { isOnThisComputer, siteAddress, withoutSecrets } = await import(load('address.js'));
+export const { hostToRead, isOnThisComputer, siteAddress, withoutSecrets } = await import(
+  load('address.js')
+);
 export const { handOver } = await import(load('handover.js'));
 export const { start } = await import(load('online.js'));
 

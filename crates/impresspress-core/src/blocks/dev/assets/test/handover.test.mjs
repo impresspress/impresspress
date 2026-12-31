@@ -30,7 +30,9 @@ function page(t, { files = async () => pages(), opens = true } = {}) {
     };
   };
   const tab = site();
+  const opener = site();
   const window = {
+    opener,
     location: { origin: 'https://build.example' },
     open(address, name) {
       log.push(`open ${address} ${name}`);
@@ -57,7 +59,7 @@ function page(t, { files = async () => pages(), opens = true } = {}) {
     hear({ source, origin, data });
     await settle();
   };
-  return { handing, tab, site, log, states, says };
+  return { handing, tab, opener, site, log, states, says };
 }
 
 const rounds = ({ sent }) => sent.map(([, message]) => message.round);
@@ -134,7 +136,7 @@ test('a site that answers from another address is named', async (t) => {
   assert.deepEqual(states, ['waiting'], 'only the tab that was opened here');
   await says(ready(7), { origin: WWW });
   await says(ready(7), { origin: WWW });
-  assert.deepEqual(states, ['waiting', ['elsewhere', { address: WWW }]]);
+  assert.deepEqual(states, ['waiting', ['elsewhere', { address: WWW, isOurs: true }]]);
   assert.deepEqual(tab.sent, [], 'and it gets nothing without a press');
   // One that no press could take is not offered.
   t.mock.timers.reset();
@@ -142,6 +144,18 @@ test('a site that answers from another address is named', async (t) => {
   other.handing.open();
   await other.says(ready(7), { origin: 'http://bakery.example' });
   assert.deepEqual(other.states, ['waiting']);
+});
+
+test('a page that was loaded again offers another address, and does not say whose it is', async (t) => {
+  const { handing, tab, opener, site, states, says } = page(t);
+  handing.wait();
+  await says(ready(7), { origin: WWW, source: opener });
+  await says(ready(7), { origin: 'http://bakery.example' });
+  assert.deepEqual(states, ['waiting'], 'not the page that opened this one, nor one without https');
+  await says(ready(7), { origin: WWW });
+  await says(ready(8), { origin: 'https://another.example', source: site() });
+  assert.deepEqual(states, ['waiting', ['elsewhere', { address: WWW, isOurs: false }]]);
+  assert.deepEqual(tab.sent, [], 'and it gets nothing without a press');
 });
 
 test('a reloaded page still answers and answers a round once', async (t) => {

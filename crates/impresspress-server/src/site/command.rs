@@ -42,6 +42,7 @@ use tokio::net::TcpSocket;
 use wafer_core::interfaces::database::service::DatabaseService;
 use wafer_sql_utils::{introspect::build_list_tables, Backend};
 
+use super::user;
 use crate::{
     log_infrastructure, start_logging, start_native, AppHooks, IMPRESSPRESS_LISTENER_FLOW,
 };
@@ -64,7 +65,7 @@ const LOG: &str = "warn,wafer_block_cors=error";
 
 /// What is behind the name of the database in that of the file beside it that
 /// is locked while the site runs.
-const LOCK_FILE: &str = "site.lock";
+pub(super) const LOCK_FILE: &str = "site.lock";
 
 /// The same of the file for the link, when there is no terminal to show it on.
 const LINK_FILE: &str = "link-to-the-key.txt";
@@ -126,16 +127,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     };
 
     // Before anything is written: the folder may be somebody else's.
-    if infra.db_type == Backend::Sqlite {
-        if let Some(user) = user_to_be(Path::new(&infra.db_path))? {
-            bail!(
-                "This site belongs to the user {user}, who could not open what root writes \
-                 there. Start it as that user: sudo -u {} {}",
-                quoted(false, &user),
-                as_typed(&options.typed)
-            );
-        }
-    }
+    let started_as_root = user::check(&folder, &infra, &options.typed)?;
     let tables = tables_of(&infra).await?;
     let has = |table: &str| tables.iter().any(|name| name == table);
     let is_in_folder =
@@ -204,6 +196,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         typed: &options.typed,
         link_file: (!shown).then_some(&link_file.0),
         data: data_folder(&folder, &infra),
+        started_as_root,
     }
     .about(&key);
 
@@ -288,47 +281,6 @@ fn address_on_this_computer(infra: &InfraConfig, typed: &[OsString]) -> anyhow::
         })
 }
 
-/// Who has to start the site with this database when root does: the user it
-/// belongs to, as `sudo` takes one.
-#[cfg(unix)]
-fn user_to_be(database: &Path) -> anyhow::Result<Option<String>> {
-    use std::os::unix::fs::MetadataExt;
-
-    let owner = match std::fs::metadata(database) {
-        Ok(file) => file.uid(),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("look at {}", database.display())),
-    };
-    let users = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-    Ok(other_user(
-        rustix::process::geteuid().as_raw(),
-        owner,
-        &users,
-    ))
-}
-
-/// Elsewhere there is no root.
-#[cfg(not(unix))]
-fn user_to_be(_database: &Path) -> anyhow::Result<Option<String>> {
-    Ok(None)
-}
-
-/// The name of `owner` among `users`, the lines of `/etc/passwd`, or its number,
-/// when root is somebody else.
-#[cfg(unix)]
-fn other_user(me: u32, owner: u32, users: &str) -> Option<String> {
-    const ROOT: u32 = 0;
-    if me != ROOT || owner == ROOT {
-        return None;
-    }
-    let name = users.lines().find_map(|line| {
-        let mut parts = line.split(':');
-        let name = parts.next()?;
-        (parts.nth(1)?.parse() == Ok(owner)).then_some(name)
-    });
-    Some(name.map_or_else(|| format!("#{owner}"), str::to_string))
-}
-
 /// The names of the tables that are there, read without changing anything.
 async fn tables_of(infra: &InfraConfig) -> anyhow::Result<Vec<String>> {
     match infra.db_type {
@@ -362,7 +314,7 @@ fn tables_in_file(file: &Path) -> anyhow::Result<Vec<String>> {
 
 /// The file beside the database in the file `db_path` whose name is the
 /// database's own and `what`.
-fn beside(db_path: &str, what: &str) -> PathBuf {
+pub(super) fn beside(db_path: &str, what: &str) -> PathBuf {
     PathBuf::from(format!("{db_path}.{what}"))
 }
 
@@ -519,6 +471,8 @@ struct Sentences<'a> {
     /// Where the link is, when it is not to be printed.
     link_file: Option<&'a PathBuf>,
     data: Option<PathBuf>,
+    /// What root hears that starts a new site in somebody else's folder.
+    started_as_root: Option<String>,
 }
 
 impl Sentences<'_> {
@@ -565,6 +519,10 @@ impl Sentences<'_> {
                  that folder.\n",
                 data.display()
             ));
+        }
+        if let Some(sentences) = &self.started_as_root {
+            says.push_str(sentences);
+            says.push('\n');
         }
         says.push_str("To stop, press Ctrl+C.\n");
         says
@@ -618,14 +576,6 @@ fn command_on(windows: bool, typed: &[OsString], option: &str, value: Option<&st
     command.join(" ")
 }
 
-/// The command as it was `typed`.
-fn as_typed(typed: &[OsString]) -> String {
-    let words = typed
-        .iter()
-        .map(|word| quoted(false, &word.to_string_lossy()));
-    words.collect::<Vec<_>>().join(" ")
-}
-
 /// PowerShell starts `.\impresspress.exe` by its whole path, which nobody
 /// typed.
 fn program(name: &str) -> String {
@@ -640,7 +590,7 @@ fn program(name: &str) -> String {
 }
 
 /// `word` as it has to be typed.
-fn quoted(windows: bool, word: &str) -> String {
+pub(super) fn quoted(windows: bool, word: &str) -> String {
     let is_plain =
         |c: char| c.is_alphanumeric() || "-_./:=@%+,".contains(c) || (windows && c == '\\');
     if !word.is_empty() && word.chars().all(is_plain) {
@@ -699,23 +649,6 @@ mod tests {
         let plain = [OsString::from("C:\\bin\\impresspress.exe")];
         let now = command_on(true, &plain, "--new-key", None);
         assert_eq!(now, "C:\\bin\\impresspress.exe --new-key");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn root_is_sent_to_the_user_whose_site_it_is() {
-        const USERS: &str = "root:x:0:0:root:/root:/bin/bash\n\
-                             site:x:998:997::/srv/site:/usr/sbin/nologin\n";
-        for (me, owner, user) in [
-            (0, 998, Some("site")),
-            (0, 1234, Some("#1234")),
-            (0, 0, None),
-            (998, 998, None),
-            (1000, 998, None),
-        ] {
-            assert_eq!(other_user(me, owner, USERS).as_deref(), user);
-        }
-        assert_eq!(quoted(false, "#1234"), "'#1234'");
     }
 
     #[test]

@@ -288,9 +288,15 @@ async fn every_page_is_looked_into() {
 async fn whoever_comes_from_another_device_is_told_to_take_their_zip() {
     let ctx = site(&[("contact.html", FORM)]).await;
     let page = text(&page(&ctx).await);
-    let on_the_phone = "When only that computer can open it, download your site here, choose \
-                        \"Keep the contact form\" and take the zip along.";
-    assert!(page.contains(on_the_phone), "{page}");
+    for on_the_phone in [
+        "Does it run already, at an address that starts with https://? Go on with step 3 below.",
+        "Not yet? On the computer, open impresspress.org/build, press \"Put it online\" and follow \
+         steps 1 and 2. The site you see there is an example, not yours.",
+        "Can only that computer open it? Download your site here, choose \"Keep the contact form\" \
+         and take the zip along.",
+    ] {
+        assert!(page.contains(on_the_phone), "{on_the_phone}: {page}");
+    }
     let step = "3. Bring your site thereDid you make your site on another device, such as your \
                 phone? Then this browser does not have it. Take the zip that you brought, as it \
                 says below.The address of your site";
@@ -348,7 +354,7 @@ async fn the_links_of_the_page_come_from_the_settings() {
         "curl -L https://github.com/impresspress/impresspress/releases/latest/download/\
          impresspress-linux-amd64.tar.gz | tar xz\n./impresspress site<",
         "href=\"https://impresspress.org/docs/cli/\"",
-        "open impresspress.org/build and press",
+        "open impresspress.org/build, press",
     ] {
         assert!(html.contains(link), "{link}: {html}");
     }
@@ -358,7 +364,7 @@ async fn the_links_of_the_page_come_from_the_settings() {
     for link in [
         "curl -L https://example.com/program/impresspress-linux-amd64.tar.gz |",
         "href=\"https://example.org/docs/quickstart/\"",
-        "open example.org/build and press",
+        "open example.org/build, press",
     ] {
         assert!(html.contains(link), "{link}: {html}");
     }

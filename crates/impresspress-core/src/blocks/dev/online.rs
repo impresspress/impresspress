@@ -197,17 +197,26 @@ fn body(site: &SiteFacts, places: &[PlaceFit], addresses: &Addresses) -> Markup 
             section .dev-place {
                 h2 { (place.name) }
                 @if place.place == PlaceId::OwnServer {
-                    p #online-phone hidden {
-                        strong { "You need a computer that runs your site." }
-                        " On it, open " (build_page(addresses)) " and press \"Put it online\" \
-                         there to find the steps. Another site is there as an example: yours \
-                         is only in this browser. When your site runs at an address that starts \
-                         with https://, bring it there from here, with step 3. When only that \
-                         computer can open it, download your site here"
-                        @if site.has_contact_form {
-                            ", choose \"Keep the contact form\""
+                    div #online-phone hidden {
+                        p { strong { "You need a computer that runs your site." } }
+                        ul {
+                            li {
+                                "Does it run already, at an address that starts with https://? \
+                                 Go on with step 3 below."
+                            }
+                            li {
+                                "Not yet? On the computer, open " (build_page(addresses)) ", \
+                                 press \"Put it online\" and follow steps 1 and 2. The site you \
+                                 see there is an example, not yours."
+                            }
+                            li {
+                                "Can only that computer open it? Download your site here"
+                                @if site.has_contact_form {
+                                    ", choose \"Keep the contact form\""
+                                }
+                                " and take the zip along."
+                            }
                         }
-                        " and take the zip along."
                     }
                 }
                 p { (place.why) }
@@ -298,7 +307,8 @@ fn own_server(site: &SiteFacts, addresses: &Addresses) -> Markup {
             }
         }
         h3 { "3. Bring your site there" }
-        p {
+        // Hidden by the script on a phone.
+        p #online-brought {
             "Did you make your site on another device, such as your phone? Then this browser does \
              not have it. Take the zip that you brought, as it says below."
         }
@@ -444,6 +454,7 @@ mod tests {
         let html = body(&places.site, &places.places, &addresses).into_string();
         for id in [
             "online-phone",
+            "online-brought",
             "online-steps",
             "online-system",
             "online-others",

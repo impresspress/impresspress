@@ -13,11 +13,20 @@ const IN_A_NETWORK =
 const WITH_A_NAME =
   'The address of a site has no @ in it. Type it as you open it in your browser, for example ' +
   'https://bakery.example.';
+const NOT_WHOLE =
+  'An address starts with https://, with the colon and both slashes, and only once. Type it like ' +
+  'https://bakery.example.';
 const THIS_PAGE =
   'This is the page where you build your site. Type the address of your own site.';
 
 /** The names a computer has for itself, which need no https. */
 const THIS_COMPUTER = ['localhost', '127.0.0.1', '[::1]'];
+
+/** What a program listens on that everybody may reach. No browser opens it. */
+const ANY_COMPUTER = ['0.0.0.0', '[::]'];
+
+/** An https:// that lost a part, or that stands there twice. */
+const SLIP = /^https?([;,.]?\/|:\/\/https?[:;,.]?\/)/i;
 
 /** Whether only this computer can open `address`. */
 export function isOnThisComputer(address) {
@@ -32,12 +41,20 @@ const OF_A_NETWORK = [
   /^[^.[]+$/,
 ];
 
-/** A key of a site, or the code that makes one. */
-const SECRET = /(code|site)_[0-9a-z]{16,}/gi;
+/**
+ * A key of a site, or the code that makes one, also with spaces in it. Or the
+ * end of one: so many letters and digits, and no name of a host goes on there.
+ */
+const SECRET = /(code|site)_[0-9a-z\s]{16,}|[0-9a-z]{24,}(?![0-9a-z.:-])/gi;
+
+const cut = (text) => text.replace(/[#?].*$/s, '').replace(SECRET, '');
 
 /** `typed` without anything that is no part of an address and can be a secret. */
 export function withoutSecrets(typed) {
-  return typed.replace(/[#?].*$/s, '').replace(SECRET, '');
+  // A secret can be written with `%5F` for its `_`, and `%23` for the `#`.
+  const plain = typed.replace(/%[2-7][0-9a-f]/gi, decodeURIComponent);
+  const kept = cut(plain);
+  return kept === plain ? typed : kept;
 }
 
 /**
@@ -51,8 +68,12 @@ export function siteAddress(typed, here) {
   const hasScheme = isHttps || /^http:/i.test(text);
   // A browser takes a space into a name, as %20, and a word alone is one of a
   // network only when more says that it is an address.
-  const isNone = /\s/.test(text) || (!hasScheme && (/:\/\//.test(text) || !/[.:]/.test(text)));
-  if (isNone && !THIS_COMPUTER.includes(text)) return { problem: NO_ADDRESS };
+  if (SLIP.test(text)) return { problem: NOT_WHOLE };
+  const [name] = text.replace(/^https?:\/*/i, '').split('/');
+  const isWord = !/[.:]/.test(name) && !THIS_COMPUTER.includes(name.toLowerCase());
+  if (/\s/.test(name) || (!hasScheme && (/:\/\//.test(text) || isWord))) {
+    return { problem: NO_ADDRESS };
+  }
   let url;
   try {
     url = new URL(hasScheme ? text : `https://${text}`);
@@ -60,12 +81,28 @@ export function siteAddress(typed, here) {
     return { problem: NO_ADDRESS };
   }
   if (url.username || url.password) return { problem: WITH_A_NAME };
+  if (ANY_COMPUTER.includes(url.hostname)) url.hostname = 'localhost';
   if (THIS_COMPUTER.includes(url.hostname)) {
-    if (!hasScheme) url = new URL(`http://${text}`);
+    // Not `url.protocol`, which would lose the port 443.
+    if (!hasScheme) url = new URL(`http://${url.hostname}${text.match(/:\d+(?=\/|$)/) ?? ''}`);
   } else if (!isHttps) {
     if (OF_A_NETWORK.some((it) => it.test(url.hostname))) return { problem: IN_A_NETWORK };
     if (hasScheme) return { problem: NOT_HTTPS };
   }
   if (url.origin === here) return { problem: THIS_PAGE };
   return { address: url.origin };
+}
+
+/**
+ * The host of `address` for a person to read, who typed `typed`. One with
+ * letters such as an umlaut has a second name, in plain letters, and that is
+ * where the browser goes. Letters of another alphabet can look like ours, so
+ * the typed name never stands there alone.
+ */
+export function hostToRead(address, typed) {
+  const { host } = new URL(address);
+  const [name] = typed.trim().replace(/^https?:\/*/i, '').split('/');
+  const isInOtherLetters = /^[\p{L}\p{M}\p{N}.:-]+$/u.test(name) && /[^\x00-\x7f]/.test(name);
+  // The marks keep letters that run from right to left to themselves.
+  return isInOtherLetters ? `\u2068${name}\u2069 (${host})` : host;
 }

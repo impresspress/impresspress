@@ -29,7 +29,8 @@ came, and either tab can be loaded again on the way. The downloaded zip is the o
 for pages from another device, a browser that is too old, or one that opens no tab.
 
 - The files go to exactly the address that was typed. When the site answers from another
-  one, such as `https://www.bakery.example`, that is named, and a press uses it.
+  one, such as `https://www.bakery.example`, that is named, and a press uses it. Once the
+  page was loaded again, it asks whether that site is yours.
 - An address needs `https://`, except on the same computer. When the whole link of the
   program is pasted, only the address stays.
 - No tool for assistants hands a site over. `site_places` says what its user does.
@@ -81,12 +82,14 @@ pages and the contact form, and no accounts, admin pages or shop.
   ```
 
   With a port in the address people open, such as `:8443`, write `$http_host` in the place
-  of `$host`. Without the first line all visitors share one limit, or a visitor who sends that header
-  chooses the address that counts.
+  of `$host`. Without the first line all visitors share one limit, or a visitor who sends
+  that header chooses the address that counts.
 - `--new-key` prints a link that makes a new key, when the key is lost. The old key works
   until then. A link that was not used ends with the next start.
 - Started as root on a site that belongs to another user, such as the one of a service, it
-  names the user to start it as, and changes nothing.
+  names the command for that user, with the names of the settings to bring along, and
+  changes nothing. A new site that root starts in somebody else's folder says so. When root
+  made the files of a site, its user hears the command that gives them back.
 - Without a terminal, as in a service, the link is not printed. It is then in the file
   `data/impresspress.db.link-to-the-key.txt`, until the program stops.
 - With PostgreSQL, one program keeps the site of a database. When the connection was gone

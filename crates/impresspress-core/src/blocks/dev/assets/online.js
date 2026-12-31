@@ -5,7 +5,7 @@
 // The key of that site, and the link that makes it, are typed there. When one is
 // pasted here all the same, it is gone from the field before anything reads it.
 
-import { isOnThisComputer, siteAddress, withoutSecrets } from './address.js';
+import { hostToRead, isOnThisComputer, siteAddress, withoutSecrets } from './address.js';
 import { handOver } from './handover.js';
 import { readZip } from './unzip.js';
 
@@ -33,7 +33,10 @@ const SAYS = {
   silent: (address) =>
     `No answer from ${hostOf(address)} yet. Does the program still run, and is the address ` +
     'right? Look at the tab that opened, and then press again.',
-  elsewhere: (_address, { address }) => `Your site answers at ${address}.`,
+  elsewhere: (_address, { address, isOurs }) =>
+    isOurs
+      ? `Your site answers at ${address}.`
+      : `A site at ${address} asks for the pages. Is that yours? Use the address only if it is.`,
   unread: () =>
     'Your site could not be read here, so nothing was handed over. Load this page again, and ' +
     'then press again.',
@@ -46,7 +49,7 @@ const SAYS = {
     (isOnThisComputer(address) ? ' Only this computer can open that address.' : ''),
 };
 
-/** In the tab's own storage from the press on: `{address, state}`. */
+/** In the tab's own storage from the press on: `{address, state, detail}`. */
 const HAND_OVER = 'impresspress-dev:hand-over';
 
 /** The zip is this site's own, and it kept its limits when it was written. */
@@ -88,6 +91,7 @@ export function start(window) {
   const system = systemOf(navigator);
   if (system === 'phone') {
     find('online-phone').hidden = false;
+    find('online-brought').hidden = true;
     find('online-steps').open = false;
   } else if (system) {
     const others = find('online-others');
@@ -130,7 +134,7 @@ export function start(window) {
 
   function nameTheHost() {
     const { address } = siteAddress(field.value, location.origin);
-    button.textContent = address ? `Put it online at ${hostOf(address)}` : 'Put it online';
+    button.textContent = address ? `Put it online at ${hostToRead(address, field.value)}` : 'Put it online';
   }
 
   function say(text, { wrong = false, shown = [] } = {}) {
@@ -157,8 +161,8 @@ export function start(window) {
 
   function show(address, state, detail) {
     // The others are over once this page is loaded again.
-    if (['waiting', 'arrived', 'published'].includes(state)) {
-      sessionStorage.setItem(HAND_OVER, JSON.stringify({ address, state }));
+    if (['waiting', 'elsewhere', 'arrived', 'published'].includes(state)) {
+      sessionStorage.setItem(HAND_OVER, JSON.stringify({ address, state, detail }));
     }
     if (state === 'elsewhere') elsewhere = detail.address;
     look.href = `${address}/`;
@@ -202,7 +206,7 @@ export function start(window) {
   if (kept) {
     const handedOver = handOverTo(kept.address);
     if (kept.state === 'waiting') handedOver.wait();
-    else show(kept.address, kept.state);
+    else show(kept.address, kept.state, kept.detail);
   }
   nameTheHost();
 }

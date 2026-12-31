@@ -37,9 +37,9 @@ tracing = { workspace = true }
 # `select!` between the boot and the migration lock's loss.
 tokio = { workspace = true, features = ["macros", "net"] }
 
-# `site::command` asks as which user it runs.
+# `site::user` asks which user it is, and what that one can write.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"], optional = true }
+rustix = { version = "1", features = ["fs", "process"], optional = true }
 
 [lints]
 workspace = true

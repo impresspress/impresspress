@@ -89,6 +89,7 @@ function page(
   const shown = [];
   const elements = {
     'online-phone': { hidden: true },
+    'online-brought': { hidden: false },
     'online-steps': { open: true },
     'online-others': others,
     // An element that is put somewhere leaves the place where it was.
@@ -298,8 +299,9 @@ test('the button names the host', () => {
 });
 
 test('the site is not on this phone', () => {
-  const { find, submit, site } = page(IPHONE, { maxTouchPoints: 5, coarse: true });
+  const { elements, find, submit, site } = page(IPHONE, { maxTouchPoints: 5, coarse: true });
   assert.equal(find('address').value, '');
+  assert.equal(elements['online-brought'].hidden, true);
   assert.equal(find('bring').textContent, 'Put it online');
   submit();
   assert.deepEqual(site.opened, []);
@@ -368,6 +370,7 @@ test('each state says what happened and offers what helps', async () => {
   assert.equal(tab.find('look').href, `${BAKERY}/`);
   tab.find('done').fire('click');
   assert.deepEqual([said(tab), tab.offered(), tab.kept.size], ['', [], 0]);
+  assert.ok(tab.find('bring').isFocused, 'its own button is gone');
   await tab.says('ready', BAKERY, { round: 2 });
   assert.deepEqual(tab.site.got, [], 'it is over');
 
@@ -388,6 +391,7 @@ test('a site that moved on is used after a press', async () => {
   assert.equal(said(tab), 'Your site answers at https://www.bakery.example.');
   assert.deepEqual([tab.offered(), tab.site.got], [['use'], []]);
   tab.find('use').fire('click');
+  assert.ok(tab.find('bring').isFocused, 'its own button is gone');
   assert.equal(tab.find('address').value, WWW);
   assert.equal(tab.find('bring').textContent, 'Put it online at www.bakery.example');
   assert.deepEqual(tab.site.opened, [`${BAKERY}/b/site`, `${WWW}/b/site`]);
@@ -413,6 +417,38 @@ test('a page that is loaded again goes on', async () => {
   const later = page(LINUX, { kept });
   assert.equal(said(later), 'Your site is online at bakery.example.');
   assert.deepEqual(later.offered(), ['look', 'done']);
+});
+
+test('a page that is loaded again offers the other address again', async () => {
+  const kept = new Map();
+  const first = page(LINUX, { kept });
+  first.paste(BAKERY);
+  first.submit();
+  // Before the site answered, and nobody knows any more which tab was opened.
+  const again = page(LINUX, { kept, zip: zipOf() });
+  await again.says('ready', WWW, { round: 1 });
+  const asks = `A site at ${WWW} asks for the pages. Is that yours? Use the address only if it is.`;
+  assert.deepEqual([said(again), again.offered()], [asks, ['use']]);
+  // And after it.
+  const later = page(LINUX, { kept, zip: zipOf() });
+  assert.deepEqual([said(later), later.offered()], [asks, ['use']]);
+  assert.equal(later.find('address').value, BAKERY);
+  assert.deepEqual([again.site.got, later.site.opened, later.requests], [[], [], []]);
+  later.find('use').fire('click');
+  assert.deepEqual(later.site.opened, [`${WWW}/b/site`]);
+  await later.says('ready', WWW, { round: 2 });
+  assert.deepEqual(later.site.got.map(([address]) => address), [WWW]);
+});
+
+test('a page that is loaded again says when no site asks', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const kept = new Map();
+  const first = page(LINUX, { kept });
+  first.paste(BAKERY);
+  first.submit();
+  const again = page(LINUX, { kept });
+  t.mock.timers.tick(20_000);
+  assert.match(said(again), /^No answer from bakery\.example yet\./);
 });
 
 test('files that cannot be read are said', async () => {

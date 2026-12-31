@@ -25,7 +25,9 @@ const TAB = 'impresspress-site';
  * - `blocked`: the browser opened no tab.
  * - `waiting`: the tab is open, and nothing has arrived there yet.
  * - `silent`: nobody asked for a while.
- * - `elsewhere` with `{address}`: the tab is at another site, which asks.
+ * - `elsewhere` with `{address, isOurs}`: a site at another address asks. `isOurs`
+ *   says that it is in the tab that `open` opened. After this page was loaded
+ *   again nobody can tell that: it can be any page that this tab opened.
  * - `unread`: the files could not be read, so nothing was handed over.
  * - `arrived`: the site has them.
  * - `published`: they are online.
@@ -90,8 +92,11 @@ export function handOver({ window, address, files, onState }) {
     if (origin !== address) {
       const isUsable = siteAddress(origin, window.location.origin).address === origin;
       const isLookedFor = ['waiting', 'silent'].includes(state);
-      if (isAsked && source === tab && isUsable && isLookedFor) {
-        say('elsewhere', { address: origin });
+      const isOurs = source === tab;
+      // The page that opened this one is none that was opened here.
+      const isPossible = tab ? isOurs : source !== window.opener;
+      if (isAsked && isPossible && isUsable && isLookedFor) {
+        say('elsewhere', { address: origin, isOurs });
       }
     } else if (isAsked) {
       if (!answered.has(data.round)) return answer(source, data.round);
