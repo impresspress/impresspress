@@ -35,7 +35,8 @@ async function run(fetch, { cookie = '' } = {}) {
     'data-session-probe': '/b/dev/api/status',
     'data-email': 'owner@example.com',
     'data-password': 'seeded',
-    'data-workspace': '/b/dev'
+    'data-workspace': '/b/dev',
+    'data-refused': 'This password was changed.'
   };
   const elements = {
     'dev-enter': { getAttribute: (name) => attributes[name] },
@@ -115,13 +116,13 @@ test('a kept session the app no longer accepts is replaced by signing in', async
   assert.deepEqual(page.replaced, ['/b/dev']);
 });
 
-test('a refused password says one-click entry is off and offers the login page', async () => {
+test('a refused password is said in the words of the page, and the login page offered', async () => {
   // No kept cookie, so the only request is the sign-in.
   const page = await run(async () =>
     json(401, { error: 'Unauthenticated', message: 'Invalid email or password' })
   );
 
-  assert.match(page.status, /^One-click entry is off for this sandbox: the admin password was changed/);
+  assert.equal(page.status, 'This password was changed.');
   assert.equal(page.fallbackHidden, false);
   assert.deepEqual(page.replaced, []);
   assert.equal(page.cookie, '');
@@ -240,6 +241,6 @@ test('no probe answer but 200 counts as signed in', async () => {
 
     assert.deepEqual(requests(page), BOTH, `probe ${status}`);
     assert.deepEqual(page.replaced, [], `a probe answering ${status} must not open the workspace`);
-    assert.match(page.status, /^One-click entry is off/, `probe ${status}`);
+    assert.equal(page.status, 'This password was changed.', `probe ${status}`);
   }
 });

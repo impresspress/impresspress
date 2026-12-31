@@ -375,7 +375,7 @@ export function newPages(page) {
       const more = find('[data-more]');
       more.textContent =
         `This zip also holds ${many(mine.messages, 'message', 'messages')}. After this you are ` +
-        'asked about them.';
+        `asked about ${mine.messages === 1 ? 'it' : 'them'}.`;
       more.hidden = false;
     }
     if (check.added.length + check.changed.length + check.removed.length > 0) {

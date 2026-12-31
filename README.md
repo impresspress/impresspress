@@ -85,6 +85,8 @@ other suites.
 
 ## Try it without installing anything
 
+[impresspress.org/build](https://impresspress.org/build) builds a website of pages, pictures and a contact form in your browser, by hand or with an AI agent that uses the same browser. "Put it online" there shows where the site can go: to a computer of your own that runs `impresspress site`, or as a download to a web host you have. See [`examples/pages-sandbox`](examples/pages-sandbox/README.md).
+
 `dev.impresspress.org` is a browser-local sandbox where a WebMCP-capable AI agent builds a site, writes backend blocks and stocks a shop entirely in your browser tab — nothing is installed, and nothing is deployed behind it. See [`docs/dev-sandbox.md`](docs/dev-sandbox.md).
 
 ## WebMCP

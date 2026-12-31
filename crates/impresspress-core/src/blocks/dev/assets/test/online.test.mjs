@@ -461,8 +461,26 @@ test('a page that is loaded again goes on', async () => {
   await again.says('published', BAKERY, { version: 1 });
 
   const later = page(LINUX, { kept });
-  assert.equal(said(later), 'Your site is online at bakery.example.');
+  assert.equal(
+    said(later),
+    'Your pages went online at bakery.example. What you changed since then is not there until ' +
+      'you put it online again.'
+  );
   assert.deepEqual(later.offered(), ['look', 'done']);
+  const twice = page(LINUX, { kept });
+  assert.equal(said(twice), said(later));
+});
+
+test('a page that is loaded again after a try says that only this computer opens it', async () => {
+  const kept = new Map();
+  const first = page(LINUX, { kept });
+  first.submit();
+  await first.says('published', 'http://localhost:8090');
+  assert.equal(
+    said(page(LINUX, { kept })),
+    'Your pages went online at localhost:8090. Only this computer can open that address. What ' +
+      'you changed since then is not there until you put it online again.'
+  );
 });
 
 test('a page that is loaded again offers the other address again', async () => {

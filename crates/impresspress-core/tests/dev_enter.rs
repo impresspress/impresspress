@@ -299,7 +299,7 @@ async fn without_a_password_the_login_page_still_leads_to_the_place_asked_for() 
     let mut ctx = sandbox_offering(Offer::Pages).await;
     ctx.set_config(BOOTSTRAP_ADMIN_PASSWORD_KEY, "");
     let html = entry(&ctx, Some("messages")).await;
-    assert!(html.contains("One-click entry is off"), "{html}");
+    assert!(html.contains("no password is set up for it"), "{html}");
     assert!(
         html.contains("href=\"/b/auth/login?redirect=/b/dev/messages\""),
         "{html}"

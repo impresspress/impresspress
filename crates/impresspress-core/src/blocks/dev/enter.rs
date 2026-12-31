@@ -134,6 +134,37 @@ impl Place {
     }
 }
 
+/// What the page says beside where it leads. Who builds a site of pages was
+/// never told of an account.
+struct Says {
+    signing_in: &'static str,
+    /// When the configured password opens nothing any more.
+    refused: &'static str,
+    /// When none is configured.
+    no_password: &'static str,
+}
+
+impl Says {
+    const fn in_a_sandbox_that_offers(offer: Offer) -> Self {
+        match offer {
+            Offer::Everything => Self {
+                signing_in: "Signing in as this sandbox's admin…",
+                refused: "One-click entry is off for this sandbox: the admin password was changed \
+                          here. Sign in with the current password instead.",
+                no_password: "One-click entry is off for this sandbox: it has no bootstrap admin \
+                              password configured. Sign in with your own account instead.",
+            },
+            Offer::Pages => Self {
+                signing_in: "This takes a moment. There is nothing to type.",
+                refused: "This does not open by itself any more, because its password was changed \
+                          in this browser. Sign in with the new password.",
+                no_password: "This does not open by itself, because no password is set up for it. \
+                              Sign in with your own account.",
+            },
+        }
+    }
+}
+
 /// The entry page for whoever opens `path` without a session, in a sandbox that
 /// offers `offer`.
 ///
@@ -239,6 +270,7 @@ pub async fn handle(ctx: &dyn Context, offer: Offer, msg: &Message) -> OutputStr
                     .as_ref()
                     .map(|(email, password)| (email.as_str(), password.as_str())),
                 place,
+                Says::in_a_sandbox_that_offers(offer),
             ),
         ),
     );
@@ -255,7 +287,7 @@ pub async fn handle(ctx: &dyn Context, offer: Offer, msg: &Message) -> OutputStr
 /// no script: there is nothing to try.
 ///
 /// The ids are the contract with `assets/enter.js` and the end-to-end test.
-fn body(credentials: Option<(&str, &str)>, place: Place) -> Markup {
+fn body(credentials: Option<(&str, &str)>, place: Place, says: Says) -> Markup {
     let login_page = place.login_page();
     html! {
         div .auth-form {
@@ -266,8 +298,9 @@ fn body(credentials: Option<(&str, &str)>, place: Place) -> Markup {
                     data-session-probe=(SESSION_PROBE)
                     data-email=(email)
                     data-password=(password)
-                    data-workspace=(place.address()) {
-                    p #dev-enter-status .auth-form__subtitle { "Signing in as this sandbox's admin…" }
+                    data-workspace=(place.address())
+                    data-refused=(says.refused) {
+                    p #dev-enter-status .auth-form__subtitle { (says.signing_in) }
                     p #dev-enter-fallback hidden {
                         (Action::primary("Sign in", ActionTarget::Link(&login_page)).id("dev-enter-login").render())
                     }
@@ -281,10 +314,7 @@ fn body(credentials: Option<(&str, &str)>, place: Place) -> Markup {
                 script { (PreEscaped(ENTER_JS)) }
             } @else {
                 div #dev-enter {
-                    p #dev-enter-status .auth-form__subtitle {
-                        "One-click entry is off for this sandbox: it has no bootstrap admin \
-                         password configured. Sign in with your own account instead."
-                    }
+                    p #dev-enter-status .auth-form__subtitle { (says.no_password) }
                     p #dev-enter-fallback {
                         (Action::primary("Sign in", ActionTarget::Link(&login_page)).id("dev-enter-login").render())
                     }
@@ -305,6 +335,7 @@ mod tests {
         let html = body(
             Some(("someone@example.com", "a-password")),
             Place::Workspace,
+            Says::in_a_sandbox_that_offers(Offer::Everything),
         )
         .into_string();
         for id in ["dev-enter", "dev-enter-status", "dev-enter-fallback"] {
@@ -317,6 +348,7 @@ mod tests {
             "data-email",
             "data-password",
             "data-workspace",
+            "data-refused",
         ] {
             assert!(ENTER_JS.contains(&format!("'{attribute}'")), "{attribute}");
             assert!(html.contains(&format!("{attribute}=\"")), "{attribute}");
@@ -342,7 +374,12 @@ mod tests {
     fn the_script_uses_the_login_endpoint_and_the_login_pages_cookie() {
         assert!(ENTER_JS.contains("apiPost(root.getAttribute('data-login')"));
         // The helpers it calls are on the page, ahead of it.
-        let html = body(Some(("a@b.c", "pw")), Place::Workspace).into_string();
+        let html = body(
+            Some(("a@b.c", "pw")),
+            Place::Workspace,
+            Says::in_a_sandbox_that_offers(Offer::Everything),
+        )
+        .into_string();
         let helpers = html
             .find("async function apiPost(path,body){")
             .expect("the page emits the shared auth helpers");
@@ -377,6 +414,7 @@ mod tests {
         let html = body(
             Some(("a@b.c", r#"p"><script>alert(1)</script>"#)),
             Place::Workspace,
+            Says::in_a_sandbox_that_offers(Offer::Everything),
         )
         .into_string();
         assert!(!html.contains("<script>alert(1)"), "{html}");
@@ -387,7 +425,12 @@ mod tests {
     /// credential attributes, and the fallback visible from the start.
     #[test]
     fn without_credentials_the_page_is_the_fallback_alone() {
-        let html = body(None, Place::Workspace).into_string();
+        let html = body(
+            None,
+            Place::Workspace,
+            Says::in_a_sandbox_that_offers(Offer::Everything),
+        )
+        .into_string();
         assert!(!html.contains("<script"), "{html}");
         assert!(!html.contains("data-password"), "{html}");
         assert!(html.contains(r#"<p id="dev-enter-fallback">"#), "{html}");

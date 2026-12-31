@@ -2808,7 +2808,7 @@ test('the messages of a zip are asked about after its pages', async () => {
   const messages = written(201);
   await choose(tab, zipOf(['two'], { address: HERE, version: 3, messages }));
   assert.equal(tab.find('[data-more]').hidden, false);
-  assert.match(tab.find('[data-more]').textContent, /^This zip also holds 201 messages\./);
+  assert.match(tab.find('[data-more]').textContent, /^This zip also holds 201 messages\. After this you are asked about them\.$/);
   await submit(tab);
   assert.equal(tab.state(), 'bring');
   assert.equal(says(tab), 'Published. This is version 4.');
@@ -2831,6 +2831,12 @@ test('the messages of a zip are asked about after its pages', async () => {
   await tab.press('leaveOut');
   assert.equal(tab.state(), 'open');
   assert.equal(at.messages.size, 201);
+
+  await choose(tab, zipOf(['three'], { address: HERE, version: 4, messages: written(1) }));
+  assert.equal(
+    tab.find('[data-more]').textContent,
+    'This zip also holds 1 message. After this you are asked about it.'
+  );
 });
 
 test('the messages can come in without the pages', async () => {
