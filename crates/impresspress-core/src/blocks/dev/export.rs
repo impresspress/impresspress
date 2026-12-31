@@ -31,9 +31,14 @@
 //! their own paths ([`assemble_pages`]):
 //!
 //! ```text
-//!     README.txt                    how to look at them
+//!     README.txt                    how to look at them and put them online
+//!     impresspress-site.json        what this zip is, for a site that opens it
 //!     index.html css/style.css …    the site's files
 //! ```
+//!
+//! The contact form does not work on ordinary hosting. So a person who
+//! downloads such a site chooses what its pages have in the place of the form
+//! ([`handle_export_with_choice`]).
 //!
 //! # One list, two answers
 //!
@@ -113,23 +118,31 @@
 //! the site's file byte for byte: the importer verifies its hash, and the
 //! exported runtime serves it with `charset=utf-8`.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
-use wafer_run::{context::Context, ErrorCode, OutputStream, WaferError};
+use wafer_run::{context::Context, ErrorCode, InputStream, OutputStream, WaferError};
 
 use super::{
     artifacts, blobs,
-    contracts::{ExportFile, ExportManifest},
+    contracts::{ExportFile, ExportForm, ExportManifest, ExportRequest, ExportedForm},
     control::{ShellListing, SHELL_MANIFEST},
     data_snapshot,
-    files::LOST_REMEDY,
+    files::{read_body, LOST_REMEDY},
     generation::{self, GenerationManifest},
-    no_store, no_store_db_error_internal, no_store_error, no_store_error_status, repo, scaffold,
+    no_store, no_store_db_error_internal, no_store_error, no_store_error_status, repo, retention,
+    scaffold,
     seed::{self, SeedBlock, SeedManifest},
     workspace::{self, FileEntry},
     DevShared,
 };
-use crate::{config_vars::APP_NAME_KEY, http::err_internal, stored_content, zip::ZipWriter};
+use crate::{
+    config_vars::APP_NAME_KEY,
+    http::err_internal,
+    site_form::{self, FormChoice, NotAMailAddress},
+    site_zip::{self, About, ABOUT_PATH, READ_ME},
+    stored_content,
+    zip::ZipWriter,
+};
 
 /// The shell's boot page, the one shell file this export edits: its title
 /// becomes the exported site's ([`index_with_title`]).
@@ -156,10 +169,9 @@ const README_TEMPLATE: &str = include_str!("templates/export-readme.md");
 /// Where the README lands in the archive.
 const README_PATH: &str = "README.md";
 
-/// The read-me of a download of a site's pages, and where it lands. Plain
-/// text, for whoever opens the folder on any computer.
+/// The read-me of a download of a site's pages ([`READ_ME`]). Plain text, for
+/// whoever opens the folder on any computer.
 const PAGES_README: &str = include_str!("templates/pages-readme.txt");
-const PAGES_README_PATH: &str = "README.txt";
 
 /// UTF-8's byte order mark: U+FEFF, encoded.
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
@@ -241,10 +253,81 @@ struct Assembled {
 
 /// `GET /b/dev/api/export` — the zip.
 pub async fn handle_export(ctx: &dyn Context, shared: &DevShared) -> OutputStream {
-    let assembled = match assemble(ctx, shared).await {
-        Ok(assembled) => assembled,
-        Err(refusal) => return refusal.into_response(),
+    match assemble(ctx, shared).await {
+        Ok(assembled) => zipped(assembled),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// `POST /b/dev/api/export` — the zip of a site of pages, with what the person
+/// chose in the place of the contact form.
+///
+/// The choice comes in a body, because an e-mail address belongs in no address
+/// of a page.
+pub async fn handle_export_with_choice(
+    ctx: &dyn Context,
+    shared: &DevShared,
+    input: InputStream,
+) -> OutputStream {
+    let request: ExportRequest = match read_body(input).await {
+        Ok(request) => request,
+        Err(refusal) => return refusal,
     };
+    let choice = match request.form {
+        ExportedForm::Keep => FormChoice::Keep,
+        ExportedForm::LeaveOut => FormChoice::LeaveOut,
+        ExportedForm::Mail => match request.mail.unwrap_or_default().parse() {
+            Ok(address) => FormChoice::Mail(address),
+            Err(refused @ NotAMailAddress) => {
+                return no_store_error(ErrorCode::InvalidArgument, &refused.to_string())
+            }
+        },
+    };
+    let assembled = match Live::hold(ctx, shared).await {
+        Ok(live) => assemble_pages(ctx, live.manifest, &choice).await,
+        Err(refusal) => Err(refusal),
+    };
+    match assembled {
+        Ok(assembled) => zipped(assembled),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// `GET /b/dev/api/export/form` — where the contact form is in the site.
+pub async fn handle_form(ctx: &dyn Context, shared: &DevShared) -> OutputStream {
+    match find_form(ctx, shared).await {
+        Ok(form) => no_store().json(&form),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+async fn find_form(ctx: &dyn Context, shared: &DevShared) -> Result<ExportForm, Refusal> {
+    let live = Live::hold(ctx, shared).await?;
+    let mut form = ExportForm {
+        pages: Vec::new(),
+        look_at: Vec::new(),
+    };
+    for file in live.manifest.site.files.iter().filter(|f| is_page(&f.path)) {
+        let bytes = site_content(ctx, file).await?;
+        let (has_form, still_mentions) = match std::str::from_utf8(&bytes) {
+            Ok(html) => (
+                site_form::has_form(html),
+                site_form::apply(html, &FormChoice::LeaveOut).still_mentions,
+            ),
+            Err(_) => (false, site_form::mentions(&bytes)),
+        };
+        if has_form {
+            form.pages.push(file.path.clone());
+        }
+        if still_mentions {
+            form.look_at.push(file.path.clone());
+        }
+    }
+    Ok(form)
+}
+
+/// The archive as the answer.
+fn zipped(assembled: Assembled) -> OutputStream {
     let short = short_id(&assembled.generation_id);
     let bytes = match archive(assembled) {
         Ok(bytes) => bytes,
@@ -294,38 +377,88 @@ pub async fn manifest_preview(
     Ok(preview(&assembled))
 }
 
+/// What is live, held until every file of it is read: it may stop being the
+/// live one meanwhile, and its content must not go for the room a change
+/// needs.
+struct Live<'a> {
+    row: repo::generations::GenerationRow,
+    manifest: GenerationManifest,
+    _held: retention::Held<'a>,
+}
+
+impl<'a> Live<'a> {
+    async fn hold(ctx: &dyn Context, shared: &'a DevShared) -> Result<Self, Refusal> {
+        let _serialized = shared.workspace_manifest.lock().await;
+        let live = generation::active(ctx).await.map_err(Refusal::Internal)?;
+        let (row, manifest) = live.ok_or(Refusal::NothingPublished)?;
+        let _held = shared.reading.hold(&row.id);
+        Ok(Self {
+            row,
+            manifest,
+            _held,
+        })
+    }
+}
+
+/// Whether the file at `path` is a page, and so can have the contact form.
+fn is_page(path: &str) -> bool {
+    let extension = Path::new(path).extension().and_then(|e| e.to_str());
+    extension.is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+}
+
 /// The archive of a site that is pages and nothing else: every file of the
-/// generation that is live, at its own path and byte for byte, and a read-me.
+/// generation that is live, at its own path and, but for the contact form
+/// (`choice`), byte for byte; a read-me; and what the zip says about itself.
 ///
 /// The read-me is ours, and the folder is not: a site that has something of
-/// that name keeps it, and ours is left out. The names are compared without
-/// regard to case, as Windows and macOS compare them when the folder is
-/// unpacked, and a directory of that name counts too.
+/// that name keeps it, and ours is left out ([`site_zip::has_a_read_me`]).
 async fn assemble_pages(
     ctx: &dyn Context,
     manifest: GenerationManifest,
+    choice: &FormChoice,
 ) -> Result<Assembled, Refusal> {
-    let files = &manifest.site.files;
-    let has_a_read_me = files.iter().any(|file| {
-        file.path
-            .split('/')
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case(PAGES_README_PATH))
-    });
+    // No site of pages can be given a file of that name. One that a sandbox
+    // came with would only stand in the way of what the zip says.
+    let mut files = manifest.site.files;
+    files.retain(|file| file.path != ABOUT_PATH);
 
-    let mut entries = Vec::with_capacity(files.len() + 1);
-    if !has_a_read_me {
-        entries.push(Entry {
-            path: PAGES_README_PATH.to_string(),
-            bytes: PAGES_README.as_bytes().to_vec(),
-        });
-    }
-    for file in files {
-        entries.push(Entry {
+    let mut pages = Vec::with_capacity(files.len());
+    let mut has_form = false;
+    for file in &files {
+        let mut bytes = site_content(ctx, file).await?;
+        if is_page(&file.path) {
+            if let Ok(html) = std::str::from_utf8(&bytes) {
+                has_form |= site_form::has_form(html);
+                bytes = site_form::apply(html, choice).html.into_bytes();
+            }
+        }
+        pages.push(Entry {
             path: file.path.clone(),
-            bytes: site_content(ctx, file).await?,
+            bytes,
         });
     }
+
+    let about = About {
+        format: 1,
+        pages: "",
+        readme: !site_zip::has_a_read_me(files.iter().map(|file| file.path.as_str())),
+        address: None,
+        version: None,
+        published_at: None,
+    };
+    let mut entries = Vec::with_capacity(pages.len() + 2);
+    if about.readme {
+        entries.push(Entry {
+            path: READ_ME.to_string(),
+            bytes: pages_readme(has_form.then_some(choice)).into_bytes(),
+        });
+    }
+    entries.push(Entry {
+        path: ABOUT_PATH.to_string(),
+        bytes: serde_json::to_vec_pretty(&about)
+            .map_err(|e| Refusal::Internal(encoding_error(ABOUT_PATH, e)))?,
+    });
+    entries.extend(pages);
     Ok(Assembled {
         site_files: files.len() as u32,
         generation_id: manifest.generation_id,
@@ -336,27 +469,33 @@ async fn assemble_pages(
     })
 }
 
+/// The read-me of a site of pages, and what became of its contact form if it
+/// had one.
+fn pages_readme(form: Option<&FormChoice>) -> String {
+    let form = match form {
+        None => return PAGES_README.to_string(),
+        Some(FormChoice::Mail(_)) => "The contact form was replaced by a link for e-mail.",
+        Some(FormChoice::LeaveOut) => "The contact form was left out.",
+        Some(FormChoice::Keep) => "The contact form works only with ImpressPress behind the site.",
+    };
+    format!("{PAGES_README}\n{form}\n")
+}
+
 /// Every entry of the archive, in the order it is written, with its bytes.
 async fn assemble(ctx: &dyn Context, shared: &DevShared) -> Result<Assembled, Refusal> {
     // The export is a snapshot of what is LIVE, not of the workspace: a block
     // whose source has been edited since it was compiled exports the compiled
     // one, because that is what the exported folder will run. The workspace
     // supplies only the sources that go alongside it.
-    //
-    // Held until every file is read: it may stop being the live one meanwhile,
-    // and its content must not go for the room a change needs.
-    let (row, manifest, _held) = {
-        let _serialized = shared.workspace_manifest.lock().await;
-        let live = generation::active(ctx).await.map_err(Refusal::Internal)?;
-        let Some((row, manifest)) = live else {
-            return Err(Refusal::NothingPublished);
-        };
-        let held = shared.reading.hold(&row.id);
-        (row, manifest, held)
-    };
+    let live = Live::hold(ctx, shared).await?;
     if !shared.workspace.offer.compiles() {
-        return assemble_pages(ctx, manifest).await;
+        return assemble_pages(ctx, live.manifest, &FormChoice::Keep).await;
     }
+    let Live {
+        row,
+        manifest,
+        _held,
+    } = live;
 
     // The export shell's listing: one small read, and the rules the EXPORTED
     // worker applies, which the check below needs. A deployment that carries

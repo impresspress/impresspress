@@ -784,7 +784,7 @@ async fn everything_serves_and_keeps_what_it_did() {
 /// are one set, whatever it offers.
 #[tokio::test]
 async fn a_sandbox_declares_the_endpoints_that_answer_and_no_other() {
-    for (offer, not_served) in [(Offer::Everything, 3), (Offer::Pages, 5)] {
+    for (offer, not_served) in [(Offer::Everything, 5), (Offer::Pages, 5)] {
         let ctx = sandbox(offer).await;
         let declared: Vec<(&str, String)> = ctx
             .registered_blocks()
@@ -1102,8 +1102,18 @@ Your site's pages
 
 These are the files of your site as they were when you downloaded them. Open index.html in a browser to look at them.
 
-The contact form needs ImpressPress behind the site. In this folder it shows a link instead. It works again once the site is online with ImpressPress.
+To put it online at a web host: open the host's file manager or an FTP program, and upload everything in this folder into the folder for your website. It is often called public_html, htdocs or www. Leave out README.txt and impresspress-site.json; they are for you.
 ";
+
+/// What a downloaded site of pages says about itself, with a read-me of ours
+/// or without.
+fn about(readme: bool) -> Vec<u8> {
+    format!(
+        "{{\n  \"format\": 1,\n  \"pages\": \"\",\n  \"readme\": {readme},\n  \"address\": \
+         null,\n  \"version\": null,\n  \"published_at\": null\n}}"
+    )
+    .into_bytes()
+}
 
 #[tokio::test]
 async fn a_pages_download_is_the_sites_own_files() {
@@ -1149,6 +1159,7 @@ async fn a_pages_download_is_the_sites_own_files() {
         ("README.txt", README.as_bytes()),
         ("css/style.css", b"h1{}"),
         ("images/hut.png", &[0x89, b'P', b'N', b'G', 0xff]),
+        ("impresspress-site.json", &about(true)),
         ("index.html", b"<h1>hi</h1>"),
     ]
     .map(|(name, content)| (name.to_string(), content.to_vec()))
@@ -1191,7 +1202,14 @@ async fn a_read_me_of_the_sites_own_is_the_one_that_is_downloaded() {
         let written = write(&ctx, &format!("site/{own}"), "mine").await;
         assert_eq!(written.status, 200, "{own}: {}", body(&written));
         let files = archive(get(&ctx, "/b/dev/api/export").await.body);
-        assert_eq!(files, [(own.to_string(), b"mine".to_vec())]);
+        let expected = [
+            ("impresspress-site.json", about(false)),
+            (own, b"mine".to_vec()),
+        ];
+        assert_eq!(
+            files,
+            expected.map(|(name, content)| (name.to_string(), content))
+        );
     }
     // One further down is another file.
     let ctx = sandbox(Offer::Pages).await;
@@ -1203,8 +1221,210 @@ async fn a_read_me_of_the_sites_own_is_the_one_that_is_downloaded() {
         .collect();
     assert_eq!(
         names,
-        BTreeSet::from(["README.txt".to_string(), "notes/README.txt".to_string()])
+        BTreeSet::from(
+            ["README.txt", "impresspress-site.json", "notes/README.txt"].map(str::to_string)
+        )
     );
+}
+
+/// The pages of a site with the contact form on one of them.
+const FORM: &str = "<impresspress-contact-form><a href=\"/b/contact/form\">Write to \
+                    us</a></impresspress-contact-form>";
+const FORM_SCRIPT: &str = "<script src=\"/b/contact/form.js\" defer></script>";
+
+fn site_with_a_form() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "contact.html",
+            format!("<h1>\u{e9}</h1>\r\n{FORM}\n{FORM_SCRIPT}\n"),
+        ),
+        (
+            "index.html",
+            "<a href=\"contact.html\">Contact</a>".to_string(),
+        ),
+        ("notes.txt", FORM.to_string()),
+    ]
+}
+
+async fn with_a_form() -> TestContext {
+    let ctx = sandbox(Offer::Pages).await;
+    let files = site_with_a_form();
+    let files = files
+        .iter()
+        .map(|(path, content)| new_file(&format!("site/{path}"), content));
+    let written = write_batch(&ctx, files.collect()).await;
+    assert_eq!(written.status, 200, "{}", body(&written));
+    ctx
+}
+
+#[tokio::test]
+async fn the_download_has_the_choice_for_the_form() {
+    const MAIL: &str = "<a href=\"mailto:hello@bakery.example\">Write to us: \
+                        hello@bakery.example</a>";
+    let ctx = with_a_form().await;
+    for (choice, form, script, said) in [
+        (
+            json!({"form": "keep"}),
+            FORM,
+            FORM_SCRIPT,
+            "The contact form works only with ImpressPress behind the site.",
+        ),
+        (
+            json!({"form": "leave_out"}),
+            "",
+            "",
+            "The contact form was left out.",
+        ),
+        (
+            json!({"form": "mail", "mail": " hello@bakery.example "}),
+            MAIL,
+            "",
+            "The contact form was replaced by a link for e-mail.",
+        ),
+    ] {
+        let download = post(&ctx, "/b/dev/api/export", choice.clone()).await;
+        assert_eq!(download.status, 200, "{choice}: {}", body(&download));
+        assert_eq!(header(&download, "Content-Type"), Some("application/zip"));
+        assert_eq!(header(&download, "Cache-Control"), Some("no-store"));
+
+        let mut expected = vec![
+            ("README.txt", format!("{README}\n{said}\n").into_bytes()),
+            ("impresspress-site.json", about(true)),
+        ];
+        // The other files stay, also one that only looks like a page.
+        expected.extend(site_with_a_form().into_iter().map(|(path, content)| {
+            let changed = match path {
+                "contact.html" => content.replace(FORM, form).replace(FORM_SCRIPT, script),
+                _ => content,
+            };
+            (path, changed.into_bytes())
+        }));
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(name, content)| (name.to_string(), content))
+            .collect();
+        assert_eq!(archive(download.body), expected, "{choice}");
+    }
+
+    // Nothing is chosen for somebody who chose nothing.
+    let kept = archive(get(&ctx, "/b/dev/api/export").await.body);
+    let chosen = post(&ctx, "/b/dev/api/export", json!({"form": "keep"})).await;
+    assert_eq!(kept, archive(chosen.body));
+    for wrong in [json!({}), json!({"form": "other"})] {
+        let refused = post(&ctx, "/b/dev/api/export", wrong).await;
+        assert_eq!(refused.status, 400, "{}", body(&refused));
+    }
+    // No address, and one that would be more than an address.
+    for mail in [json!(null), json!("hello"), json!("a@b.c?bcc=x")] {
+        let wrong = json!({"form": "mail", "mail": mail});
+        let refused = post(&ctx, "/b/dev/api/export", wrong).await;
+        assert_eq!(refused.status, 400, "{}", body(&refused));
+        assert_eq!(
+            body(&refused),
+            json!({"error": "InvalidArgument", "message": "This is not an e-mail address."})
+        );
+    }
+}
+
+/// The site it came from is not online, so the zip claims no version. A site
+/// that opens it asks before it replaces anything.
+#[tokio::test]
+async fn a_download_says_what_it_is() {
+    let files = archive(get(&with_a_form().await, "/b/dev/api/export").await.body);
+    let (_, content) = files
+        .iter()
+        .find(|(name, _)| name == "impresspress-site.json")
+        .expect("it is there");
+    assert_eq!(
+        serde_json::from_slice::<Value>(content).expect("JSON"),
+        json!({
+            "format": 1, "pages": "", "readme": true, "address": null, "version": null,
+            "published_at": null,
+        })
+    );
+}
+
+/// No site that is online holds a file of that name. A sandbox can have come
+/// with one, and what the zip says about itself is ours.
+#[tokio::test]
+async fn a_file_of_the_sites_own_name_is_handled_as_the_live_sites_download_does() {
+    let ctx = sandbox(Offer::Pages).await;
+    let site: [(&str, &[u8]); 2] = [
+        ("impresspress-site.json", b"{\"format\":7}"),
+        ("README.txt", b"mine"),
+    ];
+    came_with(&ctx, &site).await;
+    let files = archive(get(&ctx, "/b/dev/api/export").await.body);
+    let expected = [
+        ("impresspress-site.json", about(false)),
+        ("README.txt", b"mine".to_vec()),
+    ];
+    assert_eq!(
+        files,
+        expected.map(|(name, content)| (name.to_string(), content))
+    );
+}
+
+#[tokio::test]
+async fn the_pages_with_the_form_are_named() {
+    let ctx = sandbox(Offer::Pages).await;
+    let link = "<a href=\"/b/contact/form\">Write to us</a>";
+    let site = [
+        (
+            "site/about.HTM",
+            format!("{link}{FORM}{FORM_SCRIPT}").into_bytes(),
+        ),
+        (
+            "site/contact.html",
+            format!("{FORM}{FORM_SCRIPT}").into_bytes(),
+        ),
+        ("site/index.html", b"<h1>hi</h1>".to_vec()),
+        // Not UTF-8, so it is left as it is.
+        ("site/old.html", [link.as_bytes(), b"\xe9"].concat()),
+        ("site/text.txt", FORM.as_bytes().to_vec()),
+    ]
+    .map(|(path, bytes)| {
+        json!({
+            "path": path,
+            "content": Base64::encode_string(&bytes),
+            "encoding": "base64",
+            "expected_sha256": null,
+        })
+    });
+    let nothing = get(&ctx, "/b/dev/api/export/form").await;
+    assert_eq!(nothing.status, 400, "{}", body(&nothing));
+    let written = write_batch(&ctx, site.to_vec()).await;
+    assert_eq!(written.status, 200, "{}", body(&written));
+
+    let form = get(&ctx, "/b/dev/api/export/form").await;
+    assert_eq!(
+        body(&form),
+        json!({
+            "pages": ["about.HTM", "contact.html"],
+            "look_at": ["about.HTM", "old.html"],
+        })
+    );
+    let left_out = post(&ctx, "/b/dev/api/export", json!({"form": "leave_out"})).await;
+    let files: BTreeMap<_, _> = archive(left_out.body).into_iter().collect();
+    assert_eq!(files["about.HTM"], link.as_bytes());
+    assert_eq!(files["old.html"], [link.as_bytes(), b"\xe9"].concat());
+}
+
+/// A download that runs has the contact form's program with it. Its zip and
+/// its tools are pinned in `dev_export.rs` and `dev_tools_manifest.rs`.
+#[tokio::test]
+async fn the_whole_program_has_no_choice() {
+    let ctx = sandbox(Offer::Everything).await;
+    let unknown = get(&ctx, "/b/dev/api/no-such-endpoint").await;
+    for answer in [
+        get(&ctx, "/b/dev/api/export/form").await,
+        post(&ctx, "/b/dev/api/export", json!({"form": "leave_out"})).await,
+    ] {
+        assert_eq!(answer.status, 404);
+        assert_eq!(body(&answer), body(&unknown));
+    }
+    let page = page(Offer::Everything).await;
+    assert!(!page.contains("dev-form-choice"), "{page}");
 }
 
 // ---------------------------------------------------------------------------

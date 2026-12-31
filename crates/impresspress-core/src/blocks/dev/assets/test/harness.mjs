@@ -82,6 +82,9 @@ const PAGE_TOOLS = [{ name: 'dev_compile_block' }, { name: 'dev_export' }];
  *   what `/b/dev/api/export` answers with. The body is opaque to the page —
  *   it only ever calls `.blob()` on it — so a short string stands in for the
  *   archive.
+ * @param {{pages: string[], look_at: string[]}|(() => object)} [options.exportForm]
+ *   what `/b/dev/api/export/form` answers with — an `ExportForm`
+ *   (`contracts.rs`). Only a sandbox of pages asks.
  * @param {{status: number, body: object}|null} [options.exportRefusal]  when
  *   set, BOTH export endpoints answer with this instead — a refusal that is
  *   about the site rather than about either request (`export.rs`'s `Refusal`
@@ -184,13 +187,15 @@ export function instantiate({
   toolsFailure = null,
   endpoint = () => undefined,
   statusGate = null,
-  // Only a sandbox of pages has the notice of an ended session.
-  absent = ['dev-signed-out'],
+  // Only a sandbox of pages has the notice of an ended session, and the
+  // question about the contact form in a download.
+  absent = ['dev-signed-out', 'dev-form-choice'],
   hash = '',
   exportManifest = null,
   exportZip = { status: 200, body: 'PK\u0003\u0004zip' },
   exportGate = null,
   exportRefusal = null,
+  exportForm = { pages: [], look_at: [] },
   // The human's answers to Delete's confirm dialog and New file's `prompt()`.
   // Throwing by default: a test that reaches a dialog it did not answer is
   // testing something it did not mean to.
@@ -277,6 +282,11 @@ export function instantiate({
         ownText = String(value);
         this.children.length = 0;
       },
+      checked: false,
+      focused: false,
+      focus() {
+        this.focused = true;
+      },
       listeners: {},
       addEventListener(type, listener) {
         this.listeners[type] = listener;
@@ -310,7 +320,8 @@ export function instantiate({
     'dev-editor-text': { disabled: true },
     'dev-save': { disabled: true },
     'dev-compile': { disabled: true },
-    'dev-export': { disabled: true }
+    'dev-export': { disabled: true },
+    'dev-form-choice': { hidden: true }
   };
 
   // Memoised by id, unlike `createElement`: the tail looks an element up once
@@ -470,6 +481,9 @@ export function instantiate({
       if (exportRefusal !== null && url.startsWith('/b/dev/api/export')) {
         return answer(exportRefusal.body, exportRefusal.status);
       }
+      if (url === '/b/dev/api/export/form') {
+        return answer(typeof exportForm === 'function' ? exportForm() : exportForm);
+      }
       if (url === '/b/dev/api/export/manifest') {
         // `null` is the 400 the endpoint answers on an instance that has
         // published nothing — the one refusal `exportSite` can meet before it
@@ -589,6 +603,7 @@ return {
   renderBlockChoices,
   compileBlock,
   exportSite,
+  downloadSite,
   updateExportButton,
   get exportInFlight() { return exportInFlight },
   get statusInFlight() { return statusInFlight },

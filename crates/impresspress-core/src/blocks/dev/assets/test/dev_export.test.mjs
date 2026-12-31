@@ -409,3 +409,201 @@ test('the Export button is enabled once something has been published', async () 
   assert.equal(button.disabled, false);
   assert.equal(button.title, '');
 });
+
+// ---- the contact form in a download ----------------------------------------
+//
+// Only the page of a sandbox of pages has the question (`page.rs`'s
+// `form_choice`).
+
+const LIVE = {
+  runtime_generation: 0,
+  blocks: [],
+  active_generation: { id: 'gen_1', cause: 'site_write', status: 'active' }
+};
+const WITH_A_FORM = { pages: ['contact.html'], look_at: [] };
+const NOT_AN_ADDRESS = 'This is not an e-mail address.';
+
+const pagesPage = async (options = {}) => {
+  const page = instantiate({
+    absent: ['dev-progress-steps', 'dev-compile', 'dev-compile-block', 'dev-compiler-version'],
+    compiler: null,
+    exportManifest: MANIFEST,
+    status: LIVE,
+    toolsManifest: { page_tools: [{ name: 'dev_export' }] },
+    ...options
+  });
+  await settle();
+  await settle();
+  const said = () => page.elements.get('dev-download-status').textContent;
+  /** The archives that were asked for: `null` is one of the site as it is. */
+  const asked = () =>
+    page.fetchCalls
+      .filter(([url]) => String(url) === '/b/dev/api/export')
+      .map(([, init]) => (init.method === 'POST' ? JSON.parse(init.body) : null));
+  return { ...page, said, asked };
+};
+
+test('without a form it downloads at once', async () => {
+  const { handle, elements, downloads, said, asked } = await pagesPage();
+  assert.equal(elements.get('dev-form-choice').hidden, true);
+  await handle.downloadSite();
+  assert.deepEqual(asked(), [null]);
+  assert.equal(downloads.length, 1);
+  assert.equal(said(), 'The download has started.');
+});
+
+test('with a form it waits for a choice', async () => {
+  const { handle, elements, downloads, said, asked } = await pagesPage({ exportForm: WITH_A_FORM });
+  assert.equal(elements.get('dev-form-choice').hidden, false, 'asked before the button is pressed');
+  await handle.downloadSite();
+  assert.deepEqual(asked(), []);
+  assert.deepEqual(downloads, []);
+  assert.equal(said(), 'Choose what the download has in place of the contact form.');
+
+  for (const [id, request] of [
+    ['dev-form-keep', { form: 'keep' }],
+    ['dev-form-leave-out', { form: 'leave_out' }],
+    ['dev-form-mail', { form: 'mail', mail: 'hello@bakery.example' }]
+  ]) {
+    for (const other of ['dev-form-keep', 'dev-form-leave-out', 'dev-form-mail']) {
+      elements.get(other).checked = other === id;
+    }
+    elements.get('dev-form-address').value = 'hello@bakery.example';
+    // What was said goes with the choice it was about.
+    elements.get('dev-form-choice').listeners.input();
+    assert.equal(said(), '');
+    await handle.downloadSite();
+    assert.deepEqual(asked().at(-1), request);
+    assert.equal(said(), 'The download has started.');
+  }
+  assert.equal(downloads.length, 3);
+});
+
+test('the key that sends a form downloads, and sends no form', async () => {
+  const { elements, downloads } = await pagesPage();
+  const { submit } = elements.get('dev-download-form').listeners;
+  let prevented = 0;
+  const event = { preventDefault: () => (prevented += 1) };
+  submit(event);
+  await settle();
+  await settle();
+  elements.get('dev-export').disabled = true;
+  submit(event);
+  await settle();
+  await settle();
+  assert.equal(prevented, 2);
+  assert.equal(downloads.length, 1, 'not while the button cannot be pressed');
+});
+
+test('a wrong address is said beside the field', async () => {
+  const { handle, elements, downloads, said } = await pagesPage({
+    exportForm: WITH_A_FORM,
+    exportZip: {
+      status: 400,
+      body: JSON.stringify({ error: 'InvalidArgument', message: NOT_AN_ADDRESS })
+    }
+  });
+  const field = elements.get('dev-form-address');
+  const beside = elements.get('dev-form-address-error');
+  elements.get('dev-form-mail').checked = true;
+  field.value = 'hello@';
+  await handle.downloadSite();
+  assert.equal(beside.textContent, NOT_AN_ADDRESS);
+  assert.equal(field.getAttribute('aria-invalid'), 'true');
+  assert.equal(field.focused, true);
+  assert.equal(said(), '');
+  assert.deepEqual(downloads, []);
+
+  elements.get('dev-form-choice').listeners.input();
+  assert.equal(beside.textContent, '');
+  assert.equal(field.getAttribute('aria-invalid'), 'false');
+});
+
+test('pages that still speak of the form are named after the download', async () => {
+  for (const [form, id, words] of [
+    [{ pages: ['a.html'], look_at: ['b.html'] }, 'dev-form-leave-out',
+      ' Look at b.html: it may still speak of the form.'],
+    [{ pages: ['a.html'], look_at: ['a.html', 'b.html'] }, 'dev-form-leave-out',
+      ' Look at a.html, b.html: they may still speak of the form.'],
+    [{ pages: ['a.html'], look_at: ['b.html'] }, 'dev-form-keep', ''],
+    [{ pages: [], look_at: ['b.html'] }, 'dev-form-keep',
+      ' Look at b.html: it may lead to the contact form, which works only with ImpressPress ' +
+        'behind the site.']
+  ]) {
+    const { handle, elements, said } = await pagesPage({ exportForm: form });
+    elements.get(id).checked = true;
+    await handle.downloadSite();
+    assert.equal(said(), 'The download has started.' + words);
+  }
+});
+
+test('a page that got the form a moment ago is asked about', async () => {
+  let form = { pages: [], look_at: [] };
+  const { handle, elements, downloads, said, push } = await pagesPage({ exportForm: () => form });
+  form = WITH_A_FORM;
+  await handle.downloadSite();
+  assert.equal(elements.get('dev-form-choice').hidden, false);
+  assert.match(said(), /^Choose/);
+  assert.deepEqual(downloads, []);
+
+  // And one that lost it is not, as soon as the change is live.
+  form = { pages: [], look_at: [] };
+  push({ type: 'dev-generation', id: 'gen_2', cause: 'site_write', changed_paths: [] });
+  await settle();
+  await settle();
+  assert.equal(elements.get('dev-form-choice').hidden, true);
+});
+
+test('a download that does not work says why and can be tried again', async () => {
+  const lost = 'this site cannot be exported: index.html is damaged. Write it again.';
+  for (const [refusal, words] of [
+    [{ status: 500, body: { error: 'DataLoss', message: lost } }, lost],
+    [{ status: 401, body: { error: 'Unauthenticated', message: 'authentication required' } },
+      'you are signed out.'],
+    [{ status: 502, body: 'bad gateway' }, 'something went wrong. Try again.']
+  ]) {
+    const { handle, elements, said } = await pagesPage({ exportRefusal: refusal });
+    await handle.downloadSite();
+    assert.equal(said(), 'The download did not work: ' + words);
+    assert.equal(elements.get('dev-export').disabled, false);
+  }
+});
+
+test('the tool keeps the form and says so', async () => {
+  const { tools, downloads, asked } = await pagesPage({
+    hasModelContext: true,
+    exportForm: WITH_A_FORM
+  });
+  const result = await tools.get('dev_export').execute({});
+  assert.ok(!result.isError, JSON.stringify(result));
+  assert.deepEqual(asked(), [null]);
+  assert.equal(downloads.length, 1);
+  const report = {
+    ...MANIFEST,
+    contact_form:
+      'The contact form is in it, and works only on a server with ImpressPress. For other ' +
+      'hosting your user downloads it on the workspace page, where they choose what replaces it.'
+  };
+  assert.deepEqual(result.structuredContent, report);
+  assert.deepEqual(JSON.parse(result.content[0].text), report);
+});
+
+test('a tool call during a download with a choice gets a download of its own', async () => {
+  let release;
+  const exportGate = new Promise((resolve) => (release = resolve));
+  const { handle, elements, tools, downloads, asked } = await pagesPage({
+    hasModelContext: true,
+    exportForm: WITH_A_FORM,
+    exportGate
+  });
+  elements.get('dev-form-leave-out').checked = true;
+  const mine = handle.downloadSite();
+  await settle();
+  const tool = tools.get('dev_export').execute({});
+  await settle();
+  assert.deepEqual(asked(), [{ form: 'leave_out' }]);
+  release();
+  await Promise.all([mine, tool]);
+  assert.deepEqual(asked(), [{ form: 'leave_out' }, null]);
+  assert.equal(downloads.length, 2);
+});

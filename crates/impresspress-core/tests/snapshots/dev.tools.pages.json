@@ -1,7 +1,7 @@
 {
   "page_tools": [
     {
-      "description": "Download the site's files as they are now, as a zip: every file at its own path, and a `README.txt` that says how to look at them. Returns what the download contains; use `dev_export_manifest` to see that without downloading.",
+      "description": "Download the site's files as they are now, as a zip: every file at its own path, a `README.txt` that says how to look at them and put them online, and an `impresspress-site.json` for a site that opens the zip. A contact form stays in it. Returns what the download contains; use `dev_export_manifest` to see that without downloading.",
       "name": "dev_export"
     }
   ],

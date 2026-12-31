@@ -19,6 +19,23 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### Downloading a site of pages: a choice for its contact form
+
+**What changes.** Where a site of pages is built in the browser, the download
+asks what the pages have in the place of the contact form, which needs
+ImpressPress: a link for e-mail, nothing, or the form itself for a server with
+ImpressPress. A site without the form is downloaded at once. README.txt says how
+to put the pages on a web host. The zip has a new file, `impresspress-site.json`,
+by which the owner's page of a site knows what it opens.
+
+`POST /b/dev/api/export` takes the choice:
+`{"form":"keep"|"leave_out"|"mail","mail":"..."}`. `GET /b/dev/api/export` and the
+tool `dev_export` keep the form, and the tool's result says so.
+`GET /b/dev/api/export/form` names the pages that have it. Both new addresses are
+there only in a bundle with `offer = "pages"`.
+
+**Who has to act.** Nobody.
+
 ### Contact form: messages can be taken in
 
 **What changes.** `POST /b/contact/api/messages/import` takes in messages that

@@ -87,9 +87,19 @@ var api = {
 async function json(response) {
   var text = await response.text();
   if (!response.ok) {
-    throw new Error('HTTP ' + response.status + ': ' + text);
+    throw refused('', response.status, text);
   }
   return JSON.parse(text);
+}
+
+// The error of a request that was refused with `status` and `text`, which is
+// what the log gets. `status` and `refusal`, the parsed answer if there is
+// one, are for whoever tells a person about it.
+function refused(prefix, status, text) {
+  var error = new Error(prefix + 'HTTP ' + status + ': ' + text);
+  error.status = status;
+  error.refusal = parsedRefusal(text);
+  return error;
 }
 
 // ---- the log --------------------------------------------------------------
@@ -254,6 +264,9 @@ function noteLiveGeneration(activeId) {
   if (activeId !== lastActiveGeneration) {
     log('live generation: ' + (activeId || 'none'));
     lastActiveGeneration = activeId;
+    if (formChoice && activeId) {
+      findForm().catch(logError);
+    }
   }
   // One of the two facts the Export button's state is decided from — the
   // other is whether an export is already running. `updateExportButton` is
@@ -1350,7 +1363,10 @@ async function damagedFile(entry, response) {
 // says the tools are gone; it does not say the click that provoked it did
 // nothing. Both are worth saying, and the human asked for one of them.
 async function refusalBody(response) {
-  var text = await response.text();
+  return parsedRefusal(await response.text());
+}
+
+function parsedRefusal(text) {
   try {
     var body = JSON.parse(text);
     return body && typeof body === 'object' ? body : null;
@@ -2502,6 +2518,10 @@ var exportButton = document.getElementById('dev-export');
 // only one of them is a button).
 var exportInFlight = null;
 
+// What the running export was asked for: two exports are the same only when
+// they have the same thing in the place of the contact form.
+var requestInFlight = null;
+
 // Whether Export can be pressed, and why not when it cannot.
 //
 // TWO facts, arriving from different places and in no fixed order — is
@@ -2554,16 +2574,28 @@ var OBJECT_URL_TTL_MS = 60000;
 // A plain function rather than an `async` one so the promise a second caller
 // gets is IDENTICAL to the first's; an `async` wrapper would adopt it into a
 // new one and the no-op would be observable only by counting requests.
-function exportSite() {
+//
+// `request` is what a person chose for the contact form (`chosenForm`), and
+// nothing for an export as the site is. An export with another choice waits
+// for the running one.
+function exportSite(request) {
+  var asked = JSON.stringify(request || null);
   if (exportInFlight) {
-    return exportInFlight;
+    if (asked === requestInFlight) {
+      return exportInFlight;
+    }
+    var then = function () {
+      return exportSite(request);
+    };
+    return exportInFlight.then(then, then);
   }
   // Assigned before anything awaits — `runExport()` returns its promise
   // synchronously — so two calls in the same turn cannot both get past the
   // check above. Released on EVERY exit, including the failures: a refused
   // export that left the button disabled would take the feature away for the
   // life of the page, which is a worse outcome than the refusal itself.
-  exportInFlight = runExport().finally(function () {
+  requestInFlight = asked;
+  exportInFlight = runExport(request).finally(function () {
     exportInFlight = null;
     updateExportButton();
   });
@@ -2578,11 +2610,13 @@ function exportSite() {
 // what it just downloaded — how many files, how big, how many product rows —
 // without a second call. It is a summary of the very entry list the archive
 // is built from (`blocks/dev/export.rs`), so the two cannot disagree.
-async function runExport() {
+async function runExport(request) {
   var manifest = await json(await api.get('/b/dev/api/export/manifest'));
-  var response = await api.get('/b/dev/api/export');
+  var response = await (request
+    ? api.post('/b/dev/api/export', request)
+    : api.get('/b/dev/api/export'));
   if (!response.ok) {
-    throw new Error('export failed: HTTP ' + response.status + ': ' + (await response.text()));
+    throw refused('export failed: ', response.status, await response.text());
   }
   var blob = await response.blob();
   var url = URL.createObjectURL(blob);
@@ -2610,6 +2644,110 @@ async function runExport() {
   return manifest;
 }
 
+// ---- the contact form in a download ---------------------------------------
+
+// Only a sandbox of pages has the question (`page.rs`'s `form_choice`): the
+// form does not work on ordinary hosting, and where the site goes only the
+// person knows.
+var formChoice = document.getElementById('dev-form-choice');
+var formMail = document.getElementById('dev-form-mail');
+var formAddress = document.getElementById('dev-form-address');
+var formAddressError = document.getElementById('dev-form-address-error');
+var formLeaveOut = document.getElementById('dev-form-leave-out');
+var formKeep = document.getElementById('dev-form-keep');
+var downloadForm = document.getElementById('dev-download-form');
+var downloadStatus = document.getElementById('dev-download-status');
+
+var CHOOSE = 'Choose what the download has in place of the contact form.';
+var FORM_IS_KEPT =
+  'The contact form is in it, and works only on a server with ImpressPress. For other hosting \
+your user downloads it on the workspace page, where they choose what replaces it.';
+
+// Where the form is in the site (`ExportForm`). Shows the question when a page
+// has it.
+async function findForm() {
+  var form = await json(await api.get('/b/dev/api/export/form'));
+  formChoice.hidden = form.pages.length === 0;
+  return form;
+}
+
+// The body of the export that was chosen, or `null` while nothing is.
+function chosenForm() {
+  if (formMail.checked) {
+    return { form: 'mail', mail: formAddress.value };
+  }
+  if (formLeaveOut.checked) {
+    return { form: 'leave_out' };
+  }
+  return formKeep.checked ? { form: 'keep' } : null;
+}
+
+function sayOfAddress(words) {
+  formAddressError.textContent = words;
+  formAddress.setAttribute('aria-invalid', String(words !== ''));
+}
+
+// What to look at in the pages, once the download is on its way.
+function lookAt(form, request) {
+  if (!form.look_at.length || (request && request.form === 'keep')) {
+    return '';
+  }
+  var pages = form.look_at.join(', ');
+  var one = form.look_at.length === 1;
+  if (request) {
+    return ' Look at ' + pages + ': ' + (one ? 'it' : 'they') + ' may still speak of the form.';
+  }
+  return (
+    ' Look at ' + pages + ': ' + (one ? 'it' : 'they') +
+    ' may lead to the contact form, which works only with ImpressPress behind the site.'
+  );
+}
+
+// The person's download. It says beside the button how it went.
+async function downloadSite() {
+  sayOfAddress('');
+  downloadStatus.textContent = 'Preparing the download…';
+  try {
+    // Asked again: a page can have got the form a moment ago.
+    var form = await findForm();
+    var request = form.pages.length ? chosenForm() : null;
+    if (form.pages.length && !request) {
+      downloadStatus.textContent = CHOOSE;
+      return;
+    }
+    await exportSite(request);
+    downloadStatus.textContent = 'The download has started.' + lookAt(form, request);
+  } catch (error) {
+    logError(error);
+    if (error.refusal && error.refusal.error === 'InvalidArgument') {
+      downloadStatus.textContent = '';
+      sayOfAddress(error.refusal.message);
+      formAddress.focus();
+      return;
+    }
+    downloadStatus.textContent =
+      'The download did not work: ' +
+      (error.status === 401
+        ? 'you are signed out.'
+        : refusalMessage(error.refusal, 'something went wrong. Try again.'));
+  }
+}
+
+if (formChoice) {
+  // The key of a phone's keyboard that sends a form.
+  downloadForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    if (!exportButton.disabled) {
+      downloadSite();
+    }
+  });
+  // What was said is about the choice before this one.
+  formChoice.addEventListener('input', function () {
+    sayOfAddress('');
+    downloadStatus.textContent = '';
+  });
+}
+
 function registerExportTool(words) {
   return registerPageTool({
     name: 'dev_export',
@@ -2632,16 +2770,21 @@ dev_export_manifest to see that without downloading.',
         shell_files: { type: 'integer' },
         site_files: { type: 'integer' },
         blocks: { type: 'integer' },
-        tables: { type: 'object' }
+        tables: { type: 'object' },
+        contact_form: { type: 'string' }
       },
       required: ['generation_id', 'files', 'total_bytes']
     },
     execute: async function () {
       try {
-        var manifest = await exportSite();
+        var form = formChoice ? await findForm() : null;
+        var report = await exportSite();
+        if (form && form.pages.length) {
+          report = Object.assign({}, report, { contact_form: FORM_IS_KEPT });
+        }
         return {
-          content: [{ type: 'text', text: JSON.stringify(manifest) }],
-          structuredContent: manifest
+          content: [{ type: 'text', text: JSON.stringify(report) }],
+          structuredContent: report
         };
       } catch (error) {
         // Everything here is a failure of the machinery — nothing published
@@ -2705,7 +2848,7 @@ var DEV_ACTIONS = {
     return compileSelected();
   },
   'dev-export': function () {
-    return exportSite();
+    return formChoice ? downloadSite() : exportSite();
   },
   'dev-refresh-tools': function () {
     log('refreshing site tools');

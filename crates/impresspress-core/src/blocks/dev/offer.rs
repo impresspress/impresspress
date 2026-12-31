@@ -150,9 +150,11 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
     (
         "dev_export",
         Some(
-            "Download the site's files as they are now, as a zip: every file at its own path, \
-             and a `README.txt` that says how to look at them. Returns what the download \
-             contains; use `dev_export_manifest` to see that without downloading.",
+            "Download the site's files as they are now, as a zip: every file at its own path, a \
+             `README.txt` that says how to look at them and put them online, and an \
+             `impresspress-site.json` for a site that opens the zip. A contact form stays in \
+             it. Returns what the download contains; use `dev_export_manifest` to see that \
+             without downloading.",
         ),
     ),
     ("site_read_messages", None),
@@ -274,6 +276,8 @@ impl Offer {
             | Route::ApiBlockRemove
             | Route::ApiGuest => self.compiles(),
             Route::BarScript | Route::Messages | Route::MessagesScript => self.frames_site(),
+            // A download that runs has the form's program with it.
+            Route::ApiExportForm | Route::ApiExportWithChoice => !self.compiles(),
             Route::Page
             | Route::Enter
             | Route::PageScript

@@ -703,3 +703,38 @@ pub struct ExportManifest {
     /// site's pages, which has no data snapshot.
     pub tables: std::collections::BTreeMap<String, usize>,
 }
+
+/// What a download has in the place of the contact form.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportedForm {
+    /// The form itself, which works only on a server with ImpressPress.
+    Keep,
+    /// Nothing.
+    LeaveOut,
+    /// A link that begins an e-mail to the address in `mail`.
+    Mail,
+}
+
+/// Body of `POST /b/dev/api/export`.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExportRequest {
+    /// What the pages have in the place of the contact form.
+    pub form: ExportedForm,
+    /// The e-mail address that `mail` needs. Every visitor of the site sees
+    /// it. Not used with another choice.
+    pub mail: Option<String>,
+}
+
+/// Response of `GET /b/dev/api/export/form`: where the contact form is in the
+/// site as it is now.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExportForm {
+    /// The pages that show the form. Empty when there is nothing to choose.
+    pub pages: Vec<String>,
+    /// The pages that still speak of the form when it is replaced or left out,
+    /// for example with a link of their own to it.
+    pub look_at: Vec<String>,
+}
