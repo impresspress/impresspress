@@ -1,6 +1,7 @@
 #![cfg(feature = "block-site")]
-//! The messages of the contact form, for the owner of a site: read with the
-//! site's session, and taken in from another site.
+//! The messages of the contact form, for the owner of a site: read and deleted
+//! with the site's session, counted while they are new, and taken in from
+//! another site.
 
 use std::slice::from_ref;
 
@@ -13,6 +14,7 @@ mod site_over_http;
 use site_over_http::*;
 
 const MESSAGES: &str = "/b/site/api/messages";
+const SEEN: &str = "/b/site/api/seen";
 const FORM: &str = "/b/contact/api/messages";
 
 /// Something no visitor of a tame site would write.
@@ -44,6 +46,35 @@ impl Browser {
         assert_eq!(answer.status, 200, "{}", text(&answer));
         assert_eq!(headers(&answer, "Cache-Control"), ["no-store"]);
         json(&answer)
+    }
+
+    /// How many messages are new, as the page "Your site" is told.
+    async fn new_messages(&mut self, site: &Site) -> i64 {
+        let answer = self
+            .ask(site, "GET", "/b/site/api/versions", &Value::Null)
+            .await;
+        assert_eq!(answer.status, 200, "{}", text(&answer));
+        json(&answer)["new_messages"].as_i64().expect("a number")
+    }
+
+    /// Say that these messages were on the page.
+    async fn has_seen(&mut self, site: &Site, messages: &[&Value]) {
+        let ids: Vec<_> = messages.iter().map(|it| &it["id"]).collect();
+        let answer = self.ask(site, "POST", SEEN, &json!({ "ids": ids })).await;
+        assert_eq!(answer.status, 204, "{}", text(&answer));
+        assert_eq!(headers(&answer, "Cache-Control"), ["no-store"]);
+    }
+
+    /// Delete `message`: whether it was there, and how many are left.
+    async fn deletes(&mut self, site: &Site, message: &Value) -> (bool, i64) {
+        let id = message["id"].as_str().expect("an id");
+        let address = format!("{MESSAGES}/{id}");
+        let answer = self.ask(site, "DELETE", &address, &Value::Null).await;
+        assert_eq!(answer.status, 200, "{}", text(&answer));
+        assert_eq!(headers(&answer, "Cache-Control"), ["no-store"]);
+        let answer = json(&answer);
+        let deleted = answer["deleted"].as_bool().expect("yes or no");
+        (deleted, answer["total"].as_i64().expect("a number"))
     }
 
     async fn take_in(&mut self, site: &Site, messages: &[Value]) -> HttpResponseParts {
@@ -106,8 +137,8 @@ async fn count(site: &Site) -> usize {
 #[tokio::test]
 async fn the_owner_reads_the_messages_with_the_sites_session() {
     let (site, mut owner) = Site::with_key_1().await;
-    let none = json!({ "messages": [], "total": 0 });
-    assert_eq!(owner.read(&site, "").await, none);
+    let none = owner.read(&site, "").await;
+    assert_eq!((&none["messages"], &none["total"]), (&json!([]), &json!(0)));
 
     for text in ["first", HOSTILE] {
         assert_eq!(write(&site, text).await, 201);
@@ -118,7 +149,9 @@ async fn the_owner_reads_the_messages_with_the_sites_session() {
     let mut newest = list["messages"][0].clone();
     let newest = newest.as_object_mut().expect("a message");
     assert!(newest.remove("id").is_some() && newest.remove("created_at").is_some());
-    let written = json!({ "name": "Ann", "email": "ann@example.test", "message": HOSTILE });
+    let written = json!({
+        "name": "Ann", "email": "ann@example.test", "message": HOSTILE, "seen_at": null,
+    });
     assert_eq!(Value::Object(newest.clone()), written);
 
     let answer = owner.ask(&site, "GET", MESSAGES, &Value::Null).await;
@@ -194,9 +227,206 @@ async fn reading_changes_nothing() {
     assert_eq!(write(&site, "hello").await, 201);
     let before = site.rows(service::TABLE).await;
     let list = owner.read(&site, "").await;
-    assert_eq!(owner.read(&site, "").await, list);
+    assert_eq!(owner.read(&site, "").await["messages"], list["messages"]);
+    assert_eq!(owner.new_messages(&site).await, 1);
     let after = site.rows(service::TABLE).await;
     assert_eq!(before[0].data, after[0].data);
+}
+
+/// What is asked for after the last message of a page follows it, whatever was
+/// deleted or came in since, also among messages of the same moment.
+#[tokio::test]
+async fn the_next_page_begins_after_the_last_message_that_is_here() {
+    let (site, mut owner) = Site::with_key_1().await;
+    let mut sent = messages(6);
+    for one in &mut sent[1..5] {
+        one["created_at"] = json!("2026-05-01T09:30:00.25Z");
+    }
+    sent[5]["created_at"] = json!("2026-05-01T09:30:00Z");
+    assert_eq!(owner.takes_in(&site, &sent).await, (6, 0));
+    let all = owner.read(&site, "").await["messages"].clone();
+    let all = all.as_array().expect("messages");
+    let after = |last: &Value| {
+        let part = |name: &str| last[name].as_str().expect("a text").replace('+', "%2B");
+        format!("before={}&before_id={}", part("created_at"), part("id"))
+    };
+    for (n, last) in all.iter().enumerate() {
+        let page = owner.read(&site, &format!("limit=2&{}", after(last))).await;
+        let rest = &all[n + 1..];
+        assert_eq!(page["messages"], json!(rest[..rest.len().min(2)]));
+        assert_eq!(page["total"], 6, "of all pages");
+    }
+
+    // The last one here, and one before it, are deleted; another comes in.
+    owner.deletes(&site, &all[0]).await;
+    owner.deletes(&site, &all[2]).await;
+    assert_eq!(write(&site, "just now").await, 201);
+    let page = owner.read(&site, &after(&all[2])).await;
+    assert_eq!(page["messages"], json!(all[3..]));
+    assert_eq!(page["total"], 5);
+}
+
+// ---------------------------------------------------------------------------
+// Deleting
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_deleted_message_is_gone_and_the_others_stay() {
+    let (site, mut owner) = Site::with_key_1().await;
+    for text in ["first", "second", "third"] {
+        assert_eq!(write(&site, text).await, 201);
+    }
+    let list = owner.read(&site, "").await;
+    let second = &list["messages"][1];
+    assert_eq!(owner.deletes(&site, second).await, (true, 2));
+    assert_eq!(texts(&owner.read(&site, "").await), ["third", "first"]);
+    let rows = site.rows(service::TABLE).await;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.data["message"] != "second"));
+    // Another tab, or the same one after an answer that got lost.
+    assert_eq!(owner.deletes(&site, second).await, (false, 2));
+    assert_eq!(count(&site).await, 2);
+    assert_eq!(owner.new_messages(&site).await, 2);
+}
+
+/// It can be sent again, and a zip that holds it brings it back.
+#[tokio::test]
+async fn a_deleted_message_can_come_again() {
+    let (site, mut owner) = Site::with_key_1().await;
+    assert_eq!(write(&site, "hello").await, 201);
+    let kept = owner.read(&site, "").await["messages"][0].clone();
+    owner.deletes(&site, &kept).await;
+    assert_eq!(owner.takes_in(&site, from_ref(&kept)).await, (1, 0));
+    assert_eq!(owner.new_messages(&site).await, 0);
+    let back = owner.read(&site, "").await["messages"][0].clone();
+    owner.deletes(&site, &back).await;
+    assert_eq!(write(&site, "hello").await, 201);
+    assert_eq!(owner.new_messages(&site).await, 1);
+}
+
+#[tokio::test]
+async fn only_the_owner_on_the_sites_page_deletes_and_marks() {
+    let (site, mut owner) = Site::with_key_1().await;
+    assert_eq!(write(&site, "hello").await, 201);
+    let list = owner.read(&site, "").await;
+    let message = &list["messages"][0];
+    let id = message["id"].as_str().expect("an id");
+    let address = format!("{MESSAGES}/{id}");
+    let shown = json!({ "ids": [id] });
+    let mut stranger = Browser::at(BAKERY);
+    let mut elsewhere = owner.clone();
+    elsewhere.origin = "https://elsewhere.example".into();
+    for (method, address, body) in [
+        ("DELETE", address.as_str(), &Value::Null),
+        ("POST", SEEN, &shown),
+    ] {
+        let answer = stranger.ask(&site, method, address, body).await;
+        refuses(&answer, 401, "signed_out");
+        let mut from_there = elsewhere.headers();
+        from_there.retain(|(name, _)| *name != "Sec-Fetch-Site" && *name != "Host");
+        from_there.push(("Sec-Fetch-Site", "cross-site"));
+        from_there.push(("Host", "bakery.example"));
+        let answer = send(&site, method, address, &from_there, body).await;
+        refuses(&answer, 403, "from_elsewhere");
+    }
+    // The contact form's own addresses are not there on a site.
+    for (method, address) in [
+        ("DELETE", format!("{FORM}/{id}")),
+        ("POST", format!("{FORM}/seen")),
+        ("GET", format!("{FORM}/new")),
+    ] {
+        let answer = owner.ask(&site, method, &address, &shown).await;
+        assert_eq!(answer.status, 404, "{method} {address}: {}", text(&answer));
+    }
+    assert_eq!(count(&site).await, 1);
+    assert_eq!(owner.new_messages(&site).await, 1);
+}
+
+// ---------------------------------------------------------------------------
+// New ones
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_message_is_new_until_the_list_has_shown_it() {
+    let (site, mut owner) = Site::with_key_1().await;
+    assert_eq!(owner.new_messages(&site).await, 0);
+    for text in ["first", "second", "third"] {
+        assert_eq!(write(&site, text).await, 201);
+    }
+    assert_eq!(owner.new_messages(&site).await, 3);
+    let list = owner.read(&site, "").await;
+    assert_eq!(owner.new_messages(&site).await, 3, "reading marks nothing");
+    // The page has shown one of them. The one sent before it stays new too: it
+    // can be further down, or have come in only now.
+    let [_, second, first] = [0, 1, 2].map(|n| &list["messages"][n]);
+    owner.has_seen(&site, &[second]).await;
+    assert_eq!(owner.new_messages(&site).await, 2);
+    owner.has_seen(&site, &[first]).await;
+    assert_eq!(owner.new_messages(&site).await, 1);
+
+    // The page that has the list open still knows which were new: they were
+    // seen after it was read.
+    let later = owner.read(&site, "").await;
+    assert_eq!(texts(&later), ["third", "second", "first"]);
+    let seen = |n: usize| later["messages"][n]["seen_at"].as_str();
+    assert_eq!(seen(0), None);
+    let read_at = list["listed_at"].as_str().expect("a time");
+    assert!(seen(1).expect("seen") >= read_at && seen(2) >= seen(1));
+
+    // Another tab says the same later: they keep their time. One that is not
+    // there any more is no error.
+    let gone = json!({ "id": "gone" });
+    owner.has_seen(&site, &[first, second, &gone]).await;
+    assert_eq!(owner.read(&site, "").await["messages"], later["messages"]);
+
+    let mut other_device = Browser::at(BAKERY);
+    let body = json!({ "key": key(1) });
+    let answer = other_device
+        .ask(&site, "POST", "/b/site/api/session", &body)
+        .await;
+    assert_eq!(answer.status, 204);
+    assert_eq!(other_device.new_messages(&site).await, 1);
+}
+
+#[tokio::test]
+async fn messages_of_another_site_are_never_new() {
+    let (site, mut owner) = Site::with_key_1().await;
+    assert_eq!(write(&site, "from the form").await, 201);
+    let mut sent = messages(3);
+    // One that is dated later than all that is here.
+    sent[0]["created_at"] = json!((Utc::now() + Duration::minutes(2)).to_rfc3339());
+    // What the other site says about it does not count.
+    sent[1]["seen_at"] = Value::Null;
+    assert_eq!(owner.takes_in(&site, &sent).await, (3, 0));
+    assert_eq!(owner.new_messages(&site).await, 1);
+    let list = owner.read(&site, "").await;
+    let new = list["messages"].as_array().expect("messages").iter();
+    let new: Vec<_> = new.filter(|it| it["seen_at"].is_null()).collect();
+    assert_eq!(new.len(), 1);
+    assert_eq!(new[0]["message"], "from the form");
+}
+
+#[tokio::test]
+async fn a_list_of_ids_that_is_none_marks_nothing() {
+    let (site, mut owner) = Site::with_key_1().await;
+    assert_eq!(write(&site, "hello").await, 201);
+    let list = owner.read(&site, "").await;
+    let id = &list["messages"][0]["id"];
+    for body in [
+        json!({}),
+        json!({ "ids": [] }),
+        json!({ "ids": id }),
+        json!({ "ids": [id, 1] }),
+        json!({ "ids": vec![id; 101] }),
+        json!([id]),
+        json!(HOSTILE),
+    ] {
+        let answer = owner.ask(&site, "POST", SEEN, &body).await;
+        refuses(&answer, 400, "not_understood");
+    }
+    assert_eq!(owner.new_messages(&site).await, 1);
+    owner.has_seen(&site, &[&list["messages"][0]; 100]).await;
+    assert_eq!(owner.new_messages(&site).await, 0);
 }
 
 // ---------------------------------------------------------------------------

@@ -95,7 +95,7 @@ function load(name) {
 export const { describe, start, takeCode } = await import(load('site.js'));
 export const { fingerprint, make } = await import(load('secrets.js'));
 export const { takeFiles } = await import(load('incoming.js'));
-export const { letterTo, messagesFrom, showMessages } = await import(load('messages.js'));
+export const { letterTo, messagesBefore, showMessages } = await import(load('messages.js'));
 export const { dateOf, isolated, visible } = await import(load('words.js'));
 export const { listOf, sendMissing } = await import(load('changes.js'));
 export const { addressOf, fileNames, kindOf, textOf } = await import(load('markup.js'));

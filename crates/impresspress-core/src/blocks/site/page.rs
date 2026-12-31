@@ -271,7 +271,8 @@ fn document(sandboxes: &str) -> Markup {
             p data-held {}
             p {
                 "They are what visitors wrote with the contact form, each with its date. A \
-                 message that is here already does not come in twice."
+                 message that is here already does not come in twice. One that you deleted \
+                 here comes back."
             }
             form novalidate {
                 button type="submit" { "Add them to this site's messages" }
@@ -292,10 +293,10 @@ fn document(sandboxes: &str) -> Markup {
         }))
         (state("messages", "Your messages", html! {
             (new_pages())
+            (says_all_along())
             p data-count {}
             button .quiet type="button" data-do="open" { "Back to your site" }
             ul .messages data-messages {}
-            (says())
             button type="button" data-older { "Show older messages" }
             button .quiet type="button" data-do="messages" { "Look for new messages" }
         }))

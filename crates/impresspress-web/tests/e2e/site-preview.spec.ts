@@ -742,6 +742,8 @@ test('a large site stays usable', async ({ page, site, sandbox }) => {
     ...more,
   ]);
   const tab = await putOnline(page);
+  // These are a lot of files for a machine that is busy with other things.
+  await expect(heading(tab)).toHaveText('New pages for your site', { timeout: 20_000 });
   await isShown(tab);
   await expect(frame(tab).getByRole('heading', { level: 1 })).toHaveText('All');
   await expect(tab.locator('[data-seen-note]')).toBeHidden();

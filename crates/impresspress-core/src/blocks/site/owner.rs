@@ -39,6 +39,8 @@ pub(super) enum Route {
     Undo,
     Messages,
     TakeMessagesIn,
+    MarkMessagesSeen,
+    DeleteMessage,
     Download,
 }
 
@@ -68,8 +70,10 @@ pub(super) const ROUTES: &[Row] = &[
         .summary("Set the key, with a one-time code or with the current key"),
     open(HttpMethod::Post, "/b/site/api/session", Route::SignIn).summary("Sign in with the key"),
     open(HttpMethod::Delete, "/b/site/api/session", Route::SignOut).summary("Sign out"),
-    session(HttpMethod::Get, "/b/site/api/versions", Route::Versions)
-        .summary("The version that is online, the one Undo brings back, and the limits"),
+    session(HttpMethod::Get, "/b/site/api/versions", Route::Versions).summary(
+        "The version that is online, the one Undo brings back, the limits, and how many \
+             messages are new",
+    ),
     session(HttpMethod::Post, "/b/site/api/check", Route::Check)
         .summary("What publishing a list of files would change, and which files to send"),
     // `PUT`: the router has one word for the two.
@@ -102,6 +106,18 @@ pub(super) const ROUTES: &[Row] = &[
         Route::TakeMessagesIn,
     )
     .summary("Take in messages of another site, 1 to 100 at a time"),
+    session(
+        HttpMethod::Post,
+        "/b/site/api/seen",
+        Route::MarkMessagesSeen,
+    )
+    .summary("Mark the messages that the page has shown as seen, 1 to 100 at a time"),
+    session(
+        HttpMethod::Delete,
+        "/b/site/api/messages/{id}",
+        Route::DeleteMessage,
+    )
+    .summary("Delete a message for good"),
     // `POST`, though it changes nothing: so no other page can ask for it.
     session(HttpMethod::Post, "/b/site/download", Route::Download)
         .summary("The site that is online as a zip, with its messages when they are asked for"),
@@ -148,7 +164,7 @@ async fn handle(
         Route::SignOut => sessions::end(ctx, msg)
             .await
             .map(|()| no_content(&sessions::no_cookie(msg))),
-        Route::Versions => publish::online(ctx).await,
+        Route::Versions => publish::online(ctx, msg).await,
         Route::Check => publish::check(ctx, msg, input).await,
         Route::PutFile => publish::put_file(ctx, shared, msg, input).await,
         Route::GetFile => publish::get_file(ctx, msg).await,
@@ -156,6 +172,8 @@ async fn handle(
         Route::Undo => publish::undo(ctx, shared, msg, input).await,
         Route::Messages => Ok(messages::list(ctx, msg).await),
         Route::TakeMessagesIn => messages::take_in(ctx, msg, input).await,
+        Route::MarkMessagesSeen => messages::mark_seen(ctx, msg, input).await,
+        Route::DeleteMessage => messages::delete(ctx, msg).await,
         Route::Download => download::download(ctx, msg, input).await,
     };
     answer.unwrap_or_else(failed)
