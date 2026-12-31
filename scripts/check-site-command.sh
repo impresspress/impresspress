@@ -87,7 +87,7 @@ stop_root() {
     if ps -p "$pid" >/dev/null; then sudo -n kill "$(cat "$work/root")" || true; fi
     wait "$pid" 2>/dev/null || true
     pid=
-    rm "$work/root"
+    rm -f "$work/root"
 }
 
 # Whether the program that was just started ends by itself, and with an error.
@@ -147,6 +147,19 @@ root_and_the_owner() {
     answers "the site that root gave back"
     expect "the site that root gave back" 200 /b/site
     stop
+
+    echo "=== $me starts a site where a folder data/ of root is no site"
+    sudo -n mkdir -p "$work/theirs/data/postgres"
+    "$program" site --folder "$work/theirs" --port "$port" >"$work/log" 2>&1 &
+    pid=$!
+    refuses || { echo "$me: the program starts a site in a folder of root"; failed=1; }
+    stop
+    says "$me" "$work/theirs/data belongs to the user root, and $me cannot write there. Choose another folder: $program site --port $port --folder "
+    if grep -q -e chown -e "This site" "$work/log"; then
+        echo "$me: the program takes the folder of root for a site"
+        cat "$work/log"
+        failed=1
+    fi
 }
 
 if [ "$(id -u)" != 0 ] && sudo -n true 2>/dev/null; then

@@ -34,7 +34,9 @@ mod unix {
     use wafer_sql_utils::Backend;
 
     use super::*;
-    use crate::site::command::{beside, quoted, LOCK_FILE};
+    use crate::site::command::{
+        a_folder_to_try, beside, command as command_with, quoted, LINK_FILE, LOCK_FILE,
+    };
 
     const ROOT: u32 = 0;
 
@@ -47,46 +49,52 @@ mod unix {
         infra: &InfraConfig,
         typed: &[OsString],
     ) -> anyhow::Result<Option<String>> {
-        let me = rustix::process::geteuid().as_raw();
-        let command = |user| {
-            as_user(
-                &for_sudo(user, name_of(user)),
-                &settings(names_here()),
-                typed,
-            )
-        };
-        if me != ROOT {
-            let paths = not_mine(folder, infra, me);
-            let Some((path, owner)) = paths.first() else {
-                return Ok(None);
-            };
-            let owner = *owner;
-            let i = for_sudo(me, name_of(me));
-            if owner != ROOT {
-                bail!(
-                    "This site belongs to the user {}, and {i} cannot write there. Start it as \
-                     that user: {}",
-                    for_sudo(owner, name_of(owner)),
-                    command(owner)
-                );
-            }
-            bail!(
-                "{} belongs to root, so {i} cannot use it. It is so when root started this site \
-                 before. Give it to {i}: {}",
-                path.display(),
-                give_back(&paths, &folder.join("data"), &for_chown(me, name_of(me)))
-            );
-        }
         if infra.db_type != Backend::Sqlite {
             return Ok(None);
         }
         let database = Path::new(&infra.db_path);
+        let me = rustix::process::geteuid().as_raw();
+        let command = |user| as_user(&for_sudo(user), &settings(names_here()), typed);
+        if me != ROOT {
+            let not_mine = |path: &Path| {
+                let owner = owner_of(path).ok()??;
+                let is_refused = access(path, Access::WRITE_OK) == Err(Errno::ACCESS);
+                (owner != me && is_refused).then_some(owner)
+            };
+            let i = for_sudo(me);
+            match way_out(&made_by_the_site(folder, infra), not_mine) {
+                None => return Ok(None),
+                Some(WayOut::StartAs(owner)) => bail!(
+                    "This site belongs to the user {}, and {i} cannot write there. Start it as \
+                     that user: {}",
+                    for_sudo(owner),
+                    command(owner)
+                ),
+                Some(WayOut::Take(paths)) => bail!(
+                    "This site has files of root, so {i} cannot use it. It is so when root \
+                     started it before. Give them to {i}: {}",
+                    give(&paths, &for_chown(me))
+                ),
+                Some(WayOut::Elsewhere(path, owner)) => bail!(
+                    "{} belongs to the user {}, and {i} cannot write there. Choose another {}",
+                    path.display(),
+                    for_sudo(owner),
+                    match path.starts_with(folder.join("data")) {
+                        true => format!(
+                            "folder: {}",
+                            command_with(typed, "--folder", Some(&a_folder_to_try()))
+                        ),
+                        false => "place for it in your settings.".to_string(),
+                    }
+                ),
+            }
+        }
         if let Some(owner) = owner_of(database)? {
             if owner != ROOT {
                 bail!(
                     "This site belongs to the user {}, who could not open what root writes \
                      there. Start it as that user: {}",
-                    for_sudo(owner, name_of(owner)),
+                    for_sudo(owner),
                     command(owner)
                 );
             }
@@ -94,43 +102,85 @@ mod unix {
         }
         let above = database.ancestors().skip(1);
         let mut above = above.filter_map(|it| Some((it, owner_of(it).ok()??)));
-        Ok(above
-            .next()
-            .filter(|(_, owner)| *owner != ROOT)
-            .map(|(it, owner)| {
-                format!(
-                    "You started this as root, and the folder {} belongs to the user {user}. Is a \
-                     service to run this site as {user}? Then stop it, and start it as that user: {}",
-                    it.display(),
-                    command(owner),
-                    user = for_sudo(owner, name_of(owner)),
-                )
-            }))
+        let somebody = above.next().filter(|(_, owner)| *owner != ROOT);
+        Ok(somebody.map(|(it, owner)| {
+            format!(
+                "You started this as root, and the folder {} belongs to the user {user}. Is a \
+                 service to run this site as {user}? Then stop it, and start it as that user: {}",
+                it.display(),
+                command(owner),
+                user = for_sudo(owner),
+            )
+        }))
     }
 
-    /// What the site has made that the user `me` cannot write, because it is
-    /// another user's, and whose each is.
-    fn not_mine(folder: &Path, infra: &InfraConfig, me: u32) -> Vec<(PathBuf, u32)> {
-        let data = folder.join("data");
-        let mut paths = Vec::new();
-        if infra.db_type == Backend::Sqlite {
-            paths.push(PathBuf::from(&infra.db_path));
-            paths.push(beside(&infra.db_path, LOCK_FILE));
-            paths.push(sqlite_lock_path(&infra.db_path));
+    /// What a site makes, whether it is there or not: the database and the file
+    /// that is locked first.
+    fn made_by_the_site(folder: &Path, infra: &InfraConfig) -> Vec<PathBuf> {
+        let database = &infra.db_path;
+        let mut made = vec![
+            PathBuf::from(database),
+            beside(database, LOCK_FILE),
+            beside(database, LINK_FILE),
+            sqlite_lock_path(database),
+            PathBuf::from(format!("{database}-wal")),
+            PathBuf::from(format!("{database}-shm")),
+        ];
+        // One that the settings name can be a folder with more in it.
+        let storage = folder.join("data").join("storage");
+        if infra.storage_type == "local" && Path::new(&infra.storage_root) == storage {
+            made.push(storage);
         }
-        let storage = PathBuf::from(&infra.storage_root);
-        if infra.storage_type == "local" && storage.starts_with(&data) {
-            paths.push(storage);
+        made
+    }
+
+    /// What somebody can do who cannot use the site.
+    #[derive(Debug, PartialEq)]
+    enum WayOut {
+        /// It is this user's.
+        StartAs(u32),
+        /// Root made these, or all that is in them.
+        Take(Vec<PathBuf>),
+        /// This is another user's, and not the site's alone.
+        Elsewhere(PathBuf, u32),
+    }
+
+    /// The way out for whoever starts the site that has `made` these, or none
+    /// when nothing is in the way. `not_mine` names the owner of what is another
+    /// user's and cannot be written.
+    fn way_out(made: &[PathBuf], not_mine: impl Fn(&Path) -> Option<u32>) -> Option<WayOut> {
+        let folder = made[0].parent()?;
+        let theirs = |path: &Path| not_mine(path).map(|owner| (path.to_path_buf(), owner));
+        let in_the_way: Vec<_> = std::iter::once(folder)
+            .chain(made.iter().map(PathBuf::as_path))
+            .filter_map(theirs)
+            .collect();
+        let (path, owner) = in_the_way.first()?.clone();
+        let (database, lock) = (&made[0], &made[1]);
+        if !database.exists() && !lock.exists() {
+            return Some(WayOut::Elsewhere(path, owner));
         }
-        if paths.iter().any(|path| path.starts_with(&data)) {
-            paths.insert(0, data);
+        let of_site = not_mine(database).or_else(|| not_mine(lock));
+        if let Some(owner) = of_site.filter(|owner| *owner != ROOT) {
+            return Some(WayOut::StartAs(owner));
         }
-        let not_mine = paths.into_iter().filter_map(|path| {
-            let owner = owner_of(&path).ok()??;
-            let is_refused = access(&path, Access::WRITE_OK) == Err(Errno::ACCESS);
-            (owner != me && is_refused).then_some((path, owner))
-        });
-        not_mine.collect()
+        if let Some((path, owner)) = in_the_way.iter().find(|(_, owner)| *owner != ROOT) {
+            return Some(WayOut::Elsewhere(path.clone(), *owner));
+        }
+        let holds_no_more = std::fs::read_dir(folder)
+            .is_ok_and(|mut all| all.all(|it| it.is_ok_and(|it| made.contains(&it.path()))));
+        let mut paths: Vec<_> = in_the_way.into_iter().map(|(path, _)| path).collect();
+        if holds_no_more {
+            // The database can be elsewhere than the storage.
+            paths.retain(|path| !path.starts_with(folder));
+            paths.insert(0, folder.to_path_buf());
+            return Some(WayOut::Take(paths));
+        }
+        // Without its folder, the files alone are no use: SQLite writes beside them.
+        Some(match path == folder {
+            true => WayOut::Elsewhere(path, owner),
+            false => WayOut::Take(paths),
+        })
     }
 
     fn owner_of(path: &Path) -> anyhow::Result<Option<u32>> {
@@ -141,17 +191,17 @@ mod unix {
         }
     }
 
-    /// The command that gives `paths` to `owner`: the whole of the site's `data`,
-    /// and of any other place only those files, because more can be there.
-    fn give_back(paths: &[(PathBuf, u32)], data: &Path, owner: &str) -> String {
-        let shown = |path: &Path| quoted(false, &path.to_string_lossy());
-        if paths.iter().any(|(path, _)| path.starts_with(data)) {
-            // The folder that a link stands for, with what is in it.
-            let data = data.canonicalize().unwrap_or_else(|_| data.into());
-            return format!("sudo chown -R {owner} {}", shown(&data));
-        }
-        let paths: Vec<_> = paths.iter().map(|(path, _)| shown(path)).collect();
-        format!("sudo chown {owner} {}", paths.join(" "))
+    /// The command that gives `paths` to `owner`, with what is in them.
+    fn give(paths: &[PathBuf], owner: &str) -> String {
+        // `chown -R` stops at a link.
+        let real = |path: &PathBuf| path.canonicalize().unwrap_or_else(|_| path.clone());
+        let mut words = vec!["sudo chown -R".to_string(), quoted(false, owner)];
+        words.extend(
+            paths
+                .iter()
+                .map(|path| quoted(false, &real(path).to_string_lossy())),
+        );
+        words.join(" ")
     }
 
     fn names_here() -> impl Iterator<Item = OsString> {
@@ -194,13 +244,13 @@ mod unix {
     }
 
     /// `user` as `sudo` takes one.
-    fn for_sudo(user: u32, name: Option<String>) -> String {
-        name.unwrap_or_else(|| format!("#{user}"))
+    fn for_sudo(user: u32) -> String {
+        name_of(user).unwrap_or_else(|| format!("#{user}"))
     }
 
     /// `user` as `chown` takes one: with the user's own group, if that is known.
-    fn for_chown(user: u32, name: Option<String>) -> String {
-        name.map_or_else(|| user.to_string(), |name| format!("{name}:"))
+    fn for_chown(user: u32) -> String {
+        name_of(user).map_or_else(|| user.to_string(), |name| format!("{name}:"))
     }
 
     #[cfg(test)]
@@ -209,16 +259,11 @@ mod unix {
 
         #[test]
         fn a_user_is_named_as_the_commands_take_one() {
-            let site = || Some("site".to_string());
-            assert_eq!(
-                [for_sudo(998, site()), for_chown(998, site())],
-                ["site", "site:"]
-            );
-            assert_eq!(
-                [for_sudo(1234, None), for_chown(1234, None)],
-                ["#1234", "1234"]
-            );
-            assert_eq!(name_of(ROOT).as_deref(), Some("root"));
+            assert_eq!([for_sudo(ROOT), for_chown(ROOT)], ["root", "root:"]);
+            // Nobody has this number.
+            let nobody = u32::MAX - 7;
+            assert_eq!(for_sudo(nobody), format!("#{nobody}"));
+            assert_eq!(for_chown(nobody), nobody.to_string());
         }
 
         #[test]
@@ -244,20 +289,92 @@ mod unix {
         }
 
         #[test]
-        fn only_the_folder_of_the_site_is_given_back_whole() {
-            let data = Path::new("/no such/data");
-            let whole = "sudo chown -R site: '/no such/data'";
-            for (paths, command) in [
-                (&["/no such/data", "/no such/data/a.db"][..], whole),
-                (&["/no such/data/a.db"], whole),
-                (
-                    &["/var/a.db", "/var/a.db.site.lock"],
-                    "sudo chown site: /var/a.db /var/a.db.site.lock",
-                ),
-            ] {
-                let paths: Vec<_> = paths.iter().map(|it| (it.into(), ROOT)).collect();
-                assert_eq!(give_back(&paths, data, "site:"), command);
+        fn the_command_that_gives_quotes_both() {
+            let paths = ["/no such/a.db", "/no/b"].map(PathBuf::from);
+            assert_eq!(
+                give(&paths, "DOMAIN\\ann:"),
+                "sudo chown -R 'DOMAIN\\ann:' '/no such/a.db' /no/b"
+            );
+        }
+
+        /// The way out when `there` is in a folder, and the paths of `theirs`
+        /// are of these users. The folder itself is the empty path.
+        fn way(there: &[&str], theirs: &[(&str, u32)]) -> Option<WayOut> {
+            let place = tempfile::tempdir().expect("a folder");
+            let folder = place.path().join("site");
+            std::fs::create_dir(&folder).expect("a folder");
+            let at = |path: &str| match path {
+                "" => folder.clone(),
+                "elsewhere" => place.path().join(path),
+                _ => folder.join(path),
+            };
+            for path in there {
+                std::fs::write(at(path), "").expect("a file");
             }
+            let made = ["a.db", "a.db.site.lock", "a.db-wal", "storage", "elsewhere"].map(at);
+            let not_mine = |path: &Path| {
+                let mut theirs = theirs.iter();
+                theirs.find_map(|(it, owner)| (at(it) == path).then_some(*owner))
+            };
+            let from_place = |path: PathBuf| {
+                let short = path.strip_prefix(&folder);
+                let short = short.or_else(|_| path.strip_prefix(place.path()));
+                short.expect("in the place").to_path_buf()
+            };
+            way_out(&made, not_mine).map(|way| match way {
+                WayOut::StartAs(owner) => WayOut::StartAs(owner),
+                WayOut::Take(paths) => WayOut::Take(paths.into_iter().map(from_place).collect()),
+                WayOut::Elsewhere(path, owner) => WayOut::Elsewhere(from_place(path), owner),
+            })
+        }
+
+        #[test]
+        fn a_storage_folder_of_the_settings_is_not_the_sites_alone() {
+            let folder = Path::new("/srv/site");
+            let mut infra = InfraConfig::from_env(folder).expect("settings");
+            let own = folder.join("data/storage");
+            for (storage, is_made) in [(own, true), ("/srv".into(), false)] {
+                infra.storage_root = storage.to_string_lossy().into_owned();
+                let made = made_by_the_site(folder, &infra);
+                assert_eq!(made.contains(&storage), is_made);
+            }
+        }
+
+        #[test]
+        fn a_folder_without_a_site_is_nobodys_site() {
+            for owner in [ROOT, 999] {
+                let elsewhere = Some(WayOut::Elsewhere("".into(), owner));
+                assert_eq!(way(&["postgres"], &[("", owner)]), elsewhere);
+                assert_eq!(way(&[], &[("", owner)]), elsewhere);
+            }
+            assert_eq!(way(&[], &[]), None);
+        }
+
+        #[test]
+        fn a_site_of_another_user_is_started_by_that_one() {
+            let theirs = [("", 999), ("a.db", 999)];
+            assert_eq!(way(&["a.db"], &theirs), Some(WayOut::StartAs(999)));
+        }
+
+        #[test]
+        fn root_gives_back_what_is_of_the_site_alone() {
+            let take = |paths: &[&str]| {
+                let paths = paths.iter().map(PathBuf::from).collect();
+                Some(WayOut::Take(paths))
+            };
+            let site = ["a.db", "a.db.site.lock", "storage"];
+            let of_root = [("", ROOT), ("a.db", ROOT), ("storage", ROOT)];
+            assert_eq!(way(&site, &of_root), take(&[""]));
+            let apart = [("", ROOT), ("a.db", ROOT), ("elsewhere", ROOT)];
+            assert_eq!(way(&site, &apart), take(&["", "elsewhere"]));
+            // Something else is there, and the folder is no problem.
+            let and_more = ["a.db", "a.db.site.lock", "storage", "postgres"];
+            assert_eq!(way(&and_more, &of_root[1..]), take(&["a.db", "storage"]));
+            // The folder is one, and not the site's to give.
+            let elsewhere = |owner| Some(WayOut::Elsewhere("".into(), owner));
+            assert_eq!(way(&and_more, &of_root), elsewhere(ROOT));
+            let of_two = [("", 999), ("a.db", ROOT)];
+            assert_eq!(way(&site, &of_two), elsewhere(999));
         }
     }
 }

@@ -68,7 +68,7 @@ const LOG: &str = "warn,wafer_block_cors=error";
 pub(super) const LOCK_FILE: &str = "site.lock";
 
 /// The same of the file for the link, when there is no terminal to show it on.
-const LINK_FILE: &str = "link-to-the-key.txt";
+pub(super) const LINK_FILE: &str = "link-to-the-key.txt";
 
 /// What the command was given.
 pub struct Options {
@@ -343,7 +343,7 @@ fn lock(path: &Path) -> Result<File, NoLock> {
 
 /// A folder that whoever starts the program can write to: the folder that a
 /// service starts in often is not one.
-fn a_folder_to_try() -> String {
+pub(super) fn a_folder_to_try() -> String {
     let home = std::env::home_dir().unwrap_or_default();
     home.join("my-site").display().to_string()
 }
@@ -550,7 +550,7 @@ impl Sentences<'_> {
 
 /// The command as it was `typed`, with `option` in the place of what it said
 /// about that before.
-fn command(typed: &[OsString], option: &str, value: Option<&str>) -> String {
+pub(super) fn command(typed: &[OsString], option: &str, value: Option<&str>) -> String {
     command_on(cfg!(windows), typed, option, value)
 }
 

@@ -174,7 +174,12 @@ export function start(window) {
   field.addEventListener('input', () => {
     const kept = withoutSecrets(field.value);
     const hadMore = kept !== field.value;
-    if (hadMore) field.value = siteAddress(kept, location.origin).address ?? kept;
+    if (hadMore) {
+      const { address } = siteAddress(kept, location.origin);
+      // The rest of a code that is typed by hand goes behind the slash, and not
+      // into the name of the host.
+      field.value = address ? `${address}/` : kept;
+    }
     nameTheHost();
     if (hadMore) say(ONLY_THE_ADDRESS);
     else if (field.getAttribute('aria-invalid')) say('');

@@ -325,6 +325,52 @@ test('the code is in no field, storage or request', async () => {
   }
 });
 
+/** What the field and the button say after each letter that is typed into it. */
+function typeInto(tab, text, from = '') {
+  tab.paste(from);
+  for (const letter of text) tab.paste(tab.find('address').value + letter);
+  return [tab.find('address').value, tab.find('bring').textContent];
+}
+
+test('an address is what was typed, letter by letter', () => {
+  for (const [typed, host] of [
+    ['https://restaurantzumgoldenenhirsch.de', 'restaurantzumgoldenenhirsch.de'],
+    ['donaudampfschifffahrtsgesellschaft.example', 'donaudampfschifffahrtsgesellschaft.example'],
+    ['https://website-of-my-bakery-in-the-old-town.example', 'website-of-my-bakery-in-the-old-town.example'],
+    ['https://site-restaurantzumgoldenenhirsch.example/', 'site-restaurantzumgoldenenhirsch.example'],
+    ['codeacademyforchildrenandteenagers.example', 'codeacademyforchildrenandteenagers.example'],
+    ['https://site_restaurantzumgoldenenhirsch.example', 'site_restaurantzumgoldenenhirsch.example'],
+    ['https://my_code_backstubeamaltenmarktplatz.example', 'my_code_backstubeamaltenmarktplatz.example'],
+    ['https://0123456789abcdef0123456789abcdef.example:8443', '0123456789abcdef0123456789abcdef.example:8443'],
+    ['http://localhost:8090/b/site', 'localhost:8090'],
+    ['https://bakery.example/site_map_of_everything/a%20b%5Fc', 'bakery.example'],
+    ['https://bakery.example/?page=home&code=abc', 'bakery.example'],
+    ['https://bakery.example/about#opening-hours', 'bakery.example'],
+    ['bäckerei-am-alten-markt.example', '\u2068bäckerei-am-alten-markt.example\u2069 (xn--bckerei-am-alten-markt-04b.example)'],
+  ]) {
+    const all = [typed, `Put it online at ${host}`];
+    const tab = page(LINUX);
+    assert.deepEqual(typeInto(tab, typed), all);
+    // And when a letter in the middle is wrong at first, or one too many.
+    for (let at = 0; at < typed.length; at += 1) {
+      const [before, after] = [typed.slice(0, at), typed.slice(at + 1)];
+      for (const wrong of ['', 'x', '#', '?', '_']) {
+        tab.paste(before + wrong + after);
+        assert.equal(tab.find('address').value, before + wrong + after);
+      }
+    }
+  }
+});
+
+test('a code that is typed by hand never becomes a part of the address', () => {
+  for (const address of [BAKERY, 'http://localhost:8090']) {
+    const [field, button] = typeInto(page(LINUX), `${address}/b/site#${CODE}`);
+    assert.equal(new URL(field).origin, address);
+    assert.equal(button, `Put it online at ${new URL(address).host}`);
+    assert.ok(!field.includes('code_'));
+  }
+});
+
 test('an address that cannot be is said at the field, and nothing opens', () => {
   const tab = page(LINUX);
   tab.paste('http://bakery.example');

@@ -142,7 +142,7 @@ test('a pasted link leaves only the address, and nothing goes past the card', as
   const field = page.getByLabel('The address of your site');
   const { code } = oneTimeCode();
   await field.fill(`https://a-long-name-for-a-bakery.example.com:8443/b/site#${code}`);
-  await expect(field).toHaveValue('https://a-long-name-for-a-bakery.example.com:8443');
+  await expect(field).toHaveValue('https://a-long-name-for-a-bakery.example.com:8443/');
   await expect(says(page)).toContainText('Only the address stays here.');
 
   await page.setViewportSize({ width: 320, height: 640 });
