@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import AxeBuilder from '@axe-core/playwright';
 import { test as base, expect, type Page } from '@playwright/test';
 import { handOverServer, type HandedOver } from './hand-over';
@@ -35,12 +38,18 @@ export async function saveKey(page: Page, label = 'The key') {
 export async function makeKey(page: Page, site: LiveSite, settings?: Record<string, string>) {
   const { code, fingerprint } = oneTimeCode();
   await site.start(fingerprint, settings);
-  await page.goto(`${site.address}/b/site#${code}`);
+  const key = await openLink(page, `${site.address}/b/site#${code}`);
+  return { code, fingerprint, key };
+}
+
+/** Open the link with the code, and save the key that it gives. */
+export async function openLink(page: Page, link: string) {
+  await page.goto(link);
   await expect(heading(page)).toHaveText('Save the key to your site');
   const key = await saveKey(page);
   await button(page, 'Open my site').click();
   await expect(heading(page)).toHaveText('Your site');
-  return { code, fingerprint, key };
+  return key;
 }
 
 export async function signIn(page: Page, key: string) {
@@ -154,4 +163,72 @@ export async function publish(tab: Page, number: number) {
   await button(tab, 'Publish').click();
   await expect(status(tab)).toHaveText(`Published. This is version ${number}.`);
   await expect(heading(tab)).toHaveText('Your site');
+}
+
+// ---------------------------------------------------------------------------
+// A site that is taken along
+// ---------------------------------------------------------------------------
+
+/** A second site, and a folder for zips. */
+export const testWithTwoSites = test.extend<{ other: LiveSite; folder: string }>({
+  other: async ({}, use) => {
+    const site = new LiveSite();
+    await use(site);
+    await site.remove();
+  },
+  folder: async ({}, use) => {
+    const folder = mkdtempSync(join(tmpdir(), 'site-move-'));
+    await use(folder);
+    rmSync(folder, { recursive: true, force: true });
+  },
+});
+
+/** Choose the zip at `path`, from the page "Your site". */
+export async function openZip(page: Page, path: string) {
+  await button(page, 'Open a zip').click();
+  await expect(heading(page)).toHaveText('Open a zip');
+  await page.getByLabel('The zip').setInputFiles(path);
+}
+
+/** Download the site into `folder`. The page ends at "Your site". */
+export async function download(page: Page, folder: string, withMessages: boolean) {
+  await button(page, 'Download the site').click();
+  await expect(heading(page)).toHaveText('Download your site');
+  const tick = page.getByLabel('With its messages');
+  await expect(tick).not.toBeChecked();
+  if (withMessages) await tick.check();
+  const saved = page.waitForEvent('download');
+  await button(page, 'Download the site').click();
+  const zip = await saved;
+  await expect(status(page)).toContainText('The zip is ready');
+  expect(zip.suggestedFilename()).toMatch(
+    withMessages ? /^localhost-[\d-]{10}-with-messages\.zip$/ : /^localhost-[\d-]{10}\.zip$/,
+  );
+  const path = join(folder, `${Date.now()}-${zip.suggestedFilename()}`);
+  await zip.saveAs(path);
+  return path;
+}
+
+/** Until the page is there: "Your site" has a button "Download the site" too. */
+export async function back(page: Page) {
+  await button(page, 'Back to your site').click();
+  await expect(heading(page)).toHaveText('Your site');
+}
+
+/** Say yes to pages that did not start from what is online. */
+export async function replaceWholeSite(page: Page) {
+  await expect(button(page, 'Publish')).toBeDisabled();
+  await page.getByLabel('Replace the whole site').check();
+}
+
+/** Send a message with the contact form of the example, as a visitor. */
+export async function write(page: Page, site: LiveSite, message: string) {
+  await page.goto(`${site.address}/contact.html`);
+  await page.getByLabel('Your name').fill('Ada Baker');
+  await page.getByLabel('Your e-mail address').fill('ada@example.com');
+  await page.getByLabel('Your message').fill(message);
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await expect(page.locator('impresspress-contact-form').getByRole('status')).toContainText(
+    'Thank you. Your message was sent.',
+  );
 }

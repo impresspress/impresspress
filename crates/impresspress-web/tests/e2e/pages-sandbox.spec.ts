@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { test, expect, type Page, type TestInfo } from '@playwright/test';
 import { bootServiceWorker, publishedPageTools, runFromConsole } from './fixtures/dev-sandbox';
+import { enter, goToPutOnline, run } from './fixtures/pages-workspace';
 import { execute, structured, waitForTool } from './fixtures/webmcp-helpers';
 
 /**
@@ -44,20 +45,6 @@ function exampleFiles(): string[] {
   return readdirSync(site, { recursive: true, withFileTypes: true })
     .filter((entry) => entry.isFile())
     .map((entry) => `${entry.parentPath}/${entry.name}`.slice(site.length + 1));
-}
-
-/** Go to the workspace the way the bar's link does, and wait for its tools. */
-async function enter(page: Page) {
-  await page.goto('/b/dev/enter', { waitUntil: 'commit' });
-  await page.waitForURL((url) => url.pathname === '/b/dev', { timeout: 60_000 });
-  await expect(page.locator('#dev-console-run')).toBeEnabled({ timeout: 60_000 });
-}
-
-/** Run a tool in the Tool console that has to succeed. */
-async function run(page: Page, tool: string, args: Record<string, unknown>) {
-  const { isError, result } = await runFromConsole(page, tool, args);
-  expect(isError, JSON.stringify(result)).toBe(false);
-  return result;
 }
 
 /** Press the button of the download, and give the text of every file in the zip. */
@@ -316,9 +303,7 @@ test('put it online shows the places', async ({ page, context, isMobile }) => {
   test.setTimeout(180_000);
   await page.setViewportSize({ width: 320, height: 640 });
   await bootServiceWorker(page);
-  await page.goto('/');
-  await page.getByRole('link', { name: 'Put it online', exact: true }).click();
-  await page.waitForURL((url) => url.pathname === '/b/dev/online', { timeout: 60_000 });
+  await goToPutOnline(page);
 
   await expect(page.getByText(/^Your site has \d+ files, .* and a contact form\.$/)).toBeVisible();
   // The example has the form, and only one of the places has it too.

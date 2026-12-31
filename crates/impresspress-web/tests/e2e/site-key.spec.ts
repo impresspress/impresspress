@@ -262,7 +262,7 @@ test('a lost key: the program started again with --new-key', async ({ page, site
   if (size) await page.setViewportSize(size);
 
   await site.stop();
-  const link = await site.startByHand('--new-key');
+  const link = await site.startByHand(['--new-key']);
   const second = await page.context().newPage();
   await second.goto(link);
   const key = await saveKey(second);

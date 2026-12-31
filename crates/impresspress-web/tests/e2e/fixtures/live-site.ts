@@ -54,9 +54,9 @@ export class LiveSite {
     return this.run([], { IMPRESSPRESS__SITE__CODE_FINGERPRINT: fingerprint, ...settings });
   }
 
-  /** Start the site as its owner does, with these options: the link it gives. */
-  async startByHand(...options: string[]) {
-    await this.run(options, {});
+  /** Start the site as its owner does, with these `options`: the link it gives. */
+  async startByHand(options: string[] = [], settings: Record<string, string> = {}) {
+    await this.run(options, settings);
     // Its output is no terminal here, so the link is in a file.
     const file = join(this.folder, 'data/impresspress.db.link-to-the-key.txt');
     return readFileSync(file, 'utf8').trim();
