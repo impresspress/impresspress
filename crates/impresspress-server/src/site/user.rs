@@ -62,18 +62,10 @@ mod unix {
                 None => Ok(None),
             };
         }
-        let command = |user| as_user(&named(user), &settings(names_here()), typed);
         let database = Path::new(&infra.db_path);
-        let lock = beside(&infra.db_path, LOCK_FILE);
-        if let Some(lock_owner) = owner_of(&lock)? {
-            let owners = [owner_of(database)?, Some(lock_owner)];
-            if let Some(owner) = owners.into_iter().flatten().find(|owner| *owner != ROOT) {
-                bail!(
-                    "This site belongs to the user {}, who could not open what root writes \
-                     there. Start it as that user: {}",
-                    named(owner),
-                    command(owner)
-                );
+        for path in [database, &beside(&infra.db_path, LOCK_FILE)] {
+            if let Some(owner) = owner_of(path)?.filter(|owner| *owner != ROOT) {
+                bail!(start_as(owner, path, typed));
             }
         }
         if database.try_exists()? {
@@ -87,7 +79,7 @@ mod unix {
                 "You started this as root, and the folder {} belongs to the user {user}. Is a \
                  service to run this site as {user}? Then stop it, and start it as that user: {}",
                 it.display(),
-                command(owner),
+                as_user(&named(owner), &settings(names_here()), typed),
                 user = named(owner),
             )
         }))
@@ -106,18 +98,24 @@ mod unix {
         // Every site makes it before its database, and nothing else does.
         let lock = beside(&infra.db_path, LOCK_FILE);
         let is_site = lock.exists();
-        let mut paths = vec![database.parent()?.to_path_buf(), database, lock];
+        let folder_of_it = database.parent()?.to_path_buf();
+        let mut paths = vec![database, lock, folder_of_it];
         paths.push(sqlite_lock_path(&infra.db_path));
+        // A program that was killed leaves them.
+        paths.extend(["-wal", "-shm"].map(|end| format!("{}{end}", infra.db_path).into()));
         if infra.storage_type == "local" {
             paths.push(PathBuf::from(&infra.storage_root));
         }
-        let (path, owner) = paths
+        let mut theirs = paths
             .iter()
-            .find_map(|path| Some((path, not_mine(path)?)))?;
-        let give = match is_site {
-            true => format!("Give the files of this site to {me}, or choose"),
-            false => "Choose".to_string(),
-        };
+            .filter_map(|path| Some((path, not_mine(path)?)))
+            .collect::<Vec<_>>();
+        // What is root's may be a mistake, and another user's is not.
+        theirs.sort_by_key(|(_, owner)| *owner == ROOT);
+        let (path, owner) = *theirs.first()?;
+        if owner != ROOT && paths[..2].contains(path) {
+            return Some(start_as(owner, path, typed));
+        }
         let other = match path.starts_with(folder.join("data")) {
             true => format!(
                 "folder: {}",
@@ -125,11 +123,28 @@ mod unix {
             ),
             false => "place in your settings.".to_string(),
         };
-        Some(format!(
-            "{} belongs to the user {}, and {me} cannot write there. {give} another {other}",
+        let path = path.display();
+        Some(match is_site && owner == ROOT {
+            true => format!(
+                "Files of this site belong to root, such as {path}, and {me} cannot write them. \
+                 Give all files of the site to {me}, or choose another {other}"
+            ),
+            false => format!(
+                "{path} belongs to the user {}, and {me} cannot write there. Choose another {other}",
+                named(owner)
+            ),
+        })
+    }
+
+    /// The sentence for somebody else than `owner`, whose site or whose whole
+    /// program has the file `path`.
+    fn start_as(owner: u32, path: &Path, typed: &[OsString]) -> String {
+        let owner = named(owner);
+        format!(
+            "{} belongs to the user {owner}. Start the site as that user: {}",
             path.display(),
-            named(owner)
-        ))
+            as_user(&owner, &settings(names_here()), typed)
+        )
     }
 
     fn owner_of(path: &Path) -> anyhow::Result<Option<u32>> {
@@ -219,8 +234,8 @@ mod unix {
         }
 
         /// What ann hears about a folder with these files in `data/`, of which
-        /// `theirs` is root's.
-        fn hears(files: &[&str], theirs: &str) -> Option<String> {
+        /// `theirs` belong to these users. `DATA` is short for the folder.
+        fn hears(files: &[&str], theirs: &[(&str, u32)]) -> String {
             let place = tempfile::tempdir().expect("a folder");
             let data = place.path().join("data");
             std::fs::create_dir(&data).expect("a folder");
@@ -230,36 +245,60 @@ mod unix {
             let mut infra = InfraConfig::from_env(place.path()).expect("settings");
             infra.db_path = data.join("a.db").to_string_lossy().into_owned();
             infra.storage_root = data.join("storage").to_string_lossy().into_owned();
-            let theirs = data.join(theirs);
+            let not_mine = |path: &Path| {
+                let mut theirs = theirs.iter();
+                theirs.find_map(|(it, owner)| (data.join(it) == path).then_some(*owner))
+            };
             let typed = ["impresspress", "site"].map(OsString::from);
-            let not_mine = |path: &Path| (path == theirs).then_some(ROOT);
-            let said = refusal(place.path(), &infra, &typed, "ann", not_mine)?;
-            let (path, rest) = said.split_once(' ').expect("a sentence");
-            assert_eq!(Path::new(path), theirs);
-            Some(rest.to_string())
+            refusal(place.path(), &infra, &typed, "ann", not_mine)
+                .unwrap_or_default()
+                .replace(&*data.to_string_lossy(), "DATA")
+        }
+
+        const SITE: &[&str] = &["a.db", "a.db.site.lock", "storage"];
+        /// Nobody has this number, so it has no name.
+        const SERVICE: u32 = u32::MAX - 7;
+
+        #[test]
+        fn files_of_root_are_given_to_who_starts_the_site() {
+            for path in ["a.db", "a.db.site.lock", "a.db-wal", "a.db-shm", "storage"] {
+                let said = hears(SITE, &[(path, ROOT)]);
+                let sentence = format!(
+                    "Files of this site belong to root, such as DATA/{path}, and ann cannot write \
+                     them. Give all files of the site to ann, or choose another folder: \
+                     impresspress site --folder "
+                );
+                assert!(said.starts_with(&sentence), "{said}");
+            }
+            assert_eq!(hears(SITE, &[("postgres", ROOT)]), "");
         }
 
         #[test]
-        fn who_cannot_write_a_site_hears_whose_it_is_and_what_to_do() {
-            let site = ["a.db", "a.db.site.lock", "storage"];
-            let sentence = "belongs to the user root, and ann cannot write there. Give the files \
-                            of this site to ann, or choose another folder: impresspress site \
-                            --folder ";
-            for theirs in ["", "a.db", "a.db.site.lock", "storage"] {
-                let said = hears(&site, theirs).expect("a sentence");
-                assert!(said.starts_with(sentence), "{theirs}: {said}");
-            }
-            assert_eq!(hears(&site, "postgres"), None);
+        fn a_site_of_another_user_is_not_given_away() {
+            let all = [("", SERVICE), ("a.db", SERVICE), ("a.db-wal", ROOT)];
+            let said = hears(SITE, &all);
+            let start = format!(
+                "DATA/a.db belongs to the user #{SERVICE}. Start the site as that user: sudo "
+            );
+            assert!(said.starts_with(&start), "{said}");
+            // Root has started it before, and the folder says whose it is.
+            let said = hears(SITE, &[("a.db", ROOT), ("", SERVICE)]);
+            assert!(!said.contains("Give"), "{said}");
         }
 
         #[test]
         fn what_is_no_site_is_not_called_one() {
-            let sentence = "belongs to the user root, and ann cannot write there. Choose another \
-                            folder: impresspress site --folder ";
             // The whole program has the same database, and no such lock file.
-            for (files, theirs) in [(&["a.db", "storage"][..], "a.db"), (&["postgres"], "")] {
-                let said = hears(files, theirs).expect("a sentence");
-                assert!(said.starts_with(sentence), "{said}");
+            for (files, path, shown) in [
+                (&["a.db", "storage"][..], "a.db", "DATA/a.db"),
+                (&["postgres"], "", "DATA"),
+            ] {
+                let said = hears(files, &[(path, ROOT)]);
+                let sentence = format!(
+                    "{shown} belongs to the user root, and ann cannot write there. Choose \
+                     another folder: impresspress site --folder "
+                );
+                assert!(said.starts_with(&sentence), "{said}");
             }
         }
     }
