@@ -141,16 +141,30 @@ test('a site moves to another address with its messages, and back', async ({
   await makeKey(page, site);
   await expect(button(page, 'Download the site')).toHaveCount(0);
 
-  // What the sandbox of the bakery gives for a download, as it is.
+  // What the page where the bakery is built gives for a download, as it is.
   const readMe = { name: 'README.txt', content: readFileSync(SANDBOX_READ_ME) };
-  const first = zipIn(folder, 'my-site.zip', [readMe, ...filesIn(BAKERY)]);
+  const about = {
+    name: 'impresspress-site.json',
+    content: JSON.stringify({
+      format: 1,
+      pages: '',
+      readme: true,
+      address: null,
+      version: null,
+      published_at: null,
+    }),
+  };
+  const first = zipIn(folder, 'my-site.zip', [readMe, about, ...filesIn(BAKERY)]);
   await button(page, 'Open a zip').click();
   await isFitForAPhone(page);
   await shoot(page, testInfo, 'zip');
   await back(page);
   await openZip(page, first);
   await expect(page.getByText('Pages from the zip \u2068my-site.zip\u2069')).toBeVisible();
-  await expect(page.getByRole('listitem').filter({ hasText: 'README.txt' })).toBeVisible();
+  await expect(page.getByRole('listitem').filter({ hasText: 'index.html' })).toBeVisible();
+  for (const ours of ['README.txt', 'impresspress-site.json']) {
+    await expect(page.getByRole('listitem').filter({ hasText: ours })).toHaveCount(0);
+  }
   await shoot(page, testInfo, 'zip-changes');
   await publish(page, 1);
   await isFitForAPhone(page);
@@ -209,7 +223,7 @@ test('a site moves to another address with its messages, and back', async ({
   await publish(there, 2);
   const changed = await download(there, folder, false);
   await openZip(page, changed);
-  await expect(page.getByText('Removed (2)')).toBeVisible();
+  await expect(page.getByText('Removed (1)')).toBeVisible();
   await replaceWholeSite(page);
   await publish(page, 2);
   expect(await online(page)).toEqual(await online(there));

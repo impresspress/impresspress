@@ -870,7 +870,9 @@ async fn collect_if_unpublished(ctx: &dyn Context, shared: &Arc<DevShared>, area
 // ---------------------------------------------------------------------------
 
 /// Deserialize a request body, refusing a malformed one with a `no-store` 400.
-async fn read_body<T: serde::de::DeserializeOwned>(input: InputStream) -> Result<T, OutputStream> {
+pub(super) async fn read_body<T: serde::de::DeserializeOwned>(
+    input: InputStream,
+) -> Result<T, OutputStream> {
     crud::read_json_body_or(input, |detail| {
         no_store_error(
             ErrorCode::InvalidArgument,

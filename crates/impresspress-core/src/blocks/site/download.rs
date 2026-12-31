@@ -5,7 +5,7 @@
 //! |---|---|---|
 //! | the pages | at their own paths | in the folder `site/` |
 //! | [`READ_ME`] | unless the site has one | always |
-//! | [`ABOUT`] | always | always |
+//! | [`ABOUT_PATH`] | always | always |
 //! | [`MESSAGES`] | no | yes |
 //!
 //! Messages are personal, and whoever uploads a folder to a web host uploads
@@ -22,28 +22,16 @@ use super::{
     owner::{json_body, refused},
     store, versions,
 };
-use crate::{http::ResponseBuilder, site_address, zip::ZipWriter};
+use crate::{
+    http::ResponseBuilder,
+    site_address,
+    site_zip::{self, About, ABOUT_PATH, READ_ME},
+    zip::ZipWriter,
+};
 
-const READ_ME: &str = "README.txt";
-/// No site can hold a file with this ending, nor with that of [`MESSAGES`].
-const ABOUT: &str = "impresspress-site.json";
+/// No site can hold a file with this ending.
 const MESSAGES: &str = "messages.json";
 const PAGES_BESIDE_MESSAGES: &str = "site/";
-
-/// What [`ABOUT`] says.
-#[derive(Serialize)]
-struct About {
-    /// The form of the zip.
-    format: u32,
-    /// The folder of the pages, with a `/` at its end, or empty.
-    pages: &'static str,
-    /// Whether [`READ_ME`] is ours, and so no file of the site.
-    readme: bool,
-    /// Where the site is, when that is known.
-    address: Option<String>,
-    version: i64,
-    published_at: String,
-}
 
 #[derive(Serialize)]
 struct Messages {
@@ -75,18 +63,14 @@ pub(super) async fn download(
         false => None,
     };
     let folder = messages.as_ref().map_or("", |_| PAGES_BESIDE_MESSAGES);
-    // As Windows and a Mac tell names apart when the zip is unpacked.
-    let has_a_read_me = live.files.iter().any(|file| {
-        let top = file.path.split('/').next();
-        top.is_some_and(|name| name.eq_ignore_ascii_case(READ_ME))
-    });
+    let has_a_read_me = site_zip::has_a_read_me(live.files.iter().map(|file| file.path.as_str()));
     let about = About {
         format: 1,
         pages: folder,
         readme: messages.is_some() || !has_a_read_me,
         address: site_address::described_at(ctx, msg).await?,
-        version: live.number,
-        published_at: live.published_at,
+        version: Some(live.number),
+        published_at: Some(live.published_at),
     };
 
     let mut zip = ZipWriter::new();
@@ -94,7 +78,7 @@ pub(super) async fn download(
         zip.add(READ_ME, read_me(messages.is_some()).as_bytes())
             .map_err(not_packed)?;
     }
-    zip.add(ABOUT, &as_json(&about)?).map_err(not_packed)?;
+    zip.add(ABOUT_PATH, &as_json(&about)?).map_err(not_packed)?;
     if let Some(messages) = messages {
         zip.add(MESSAGES, &as_json(&Messages { messages })?)
             .map_err(not_packed)?;

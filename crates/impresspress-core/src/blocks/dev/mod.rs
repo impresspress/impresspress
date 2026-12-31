@@ -251,6 +251,11 @@ pub enum Route {
     ApiExportManifest,
     /// `GET /b/dev/api/export`
     ApiExport,
+    /// `GET /b/dev/api/export/form` — where the contact form is
+    /// ([`export::handle_form`]).
+    ApiExportForm,
+    /// `POST /b/dev/api/export` — the zip, with a choice about the form.
+    ApiExportWithChoice,
 }
 
 /// The block's HTTP surface: what `handle()` dispatches on and what the
@@ -475,8 +480,27 @@ pub const ROUTES: &[EndpointRoute<Route>] = &[
              runtime's shell (the deployment's export shell: no workspace compiled in), the \
              site files, every compiled block and its source, and a data snapshot — \
              servable from any static host and re-importable as a seed. Where only a \
-             site's pages are kept, those files at their own paths and a README.txt.",
+             site's pages are kept, those files at their own paths, a README.txt, and an \
+             impresspress-site.json for a site that opens the zip.",
         ),
+    EndpointRoute::admin(
+        HttpMethod::Get,
+        "/b/dev/api/export/form",
+        Route::ApiExportForm,
+    )
+    .summary("Where the contact form is in the site")
+    .output(response_schema_of::<contracts::ExportForm>),
+    EndpointRoute::admin(
+        HttpMethod::Post,
+        "/b/dev/api/export",
+        Route::ApiExportWithChoice,
+    )
+    .summary("Download the site with a choice about its contact form")
+    .description(
+        "The zip that `GET /b/dev/api/export` gives, with what the body says in the place of \
+         the contact form: the form does not work on ordinary hosting.",
+    )
+    .input(request_schema_of::<contracts::ExportRequest>),
 ];
 
 /// A response builder pre-seeded with `Cache-Control: no-store`.
@@ -969,6 +993,10 @@ impl Block for DevBlock {
             Route::ApiToolsJson => tools::handle(ctx, shared).await,
             Route::ApiExportManifest => export::handle_manifest(ctx, shared).await,
             Route::ApiExport => export::handle_export(ctx, shared).await,
+            Route::ApiExportForm => export::handle_form(ctx, shared).await,
+            Route::ApiExportWithChoice => {
+                export::handle_export_with_choice(ctx, shared, input).await
+            }
         }
     }
 

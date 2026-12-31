@@ -414,7 +414,7 @@ fn pages_body(seed: Option<&SeedInfo>) -> Markup {
             "You were signed out because this page was open for a while. What you typed is still \
              here. "
             a href=(super::ENTER_PATH) target="_blank" { "Open the workspace in a new tab" }
-            ", then come back to this one and press Save. After that, reload this page."
+            ", then come back to this one and try again. After that, reload this page."
         }
         div .dev-workspace {
             (Card::titled("How this works", html! {
@@ -472,11 +472,20 @@ fn pages_body(seed: Option<&SeedInfo>) -> Markup {
             (preview_pane("Your site"))
             (Card::titled("Download", html! {
                 p { "A zip file with your site's pages, styles and pictures as they are now." }
-                // Disabled until `dev.js` knows that there is a site.
-                (Action::secondary("Download the site", ActionTarget::Delegated("dev-export"))
-                    .id("dev-export")
-                    .disabled(true)
-                    .render())
+                // A form, so that the key of a phone's keyboard that sends one
+                // downloads too. `dev.js` keeps it from being sent.
+                form #dev-download-form novalidate {
+                    (form_choice())
+                    // Disabled until `dev.js` knows that there is a site.
+                    (Action::secondary("Download the site", ActionTarget::Delegated("dev-export"))
+                        .id("dev-export")
+                        .disabled(true)
+                        .render())
+                }
+                p #dev-download-status role="status" {}
+                p {
+                    "Keep the zip as it is if you want to open it on your own server later."
+                }
             }).id(DOWNLOAD_PANE_ID).render())
             (Card::titled("Log", html! {
                 p {
@@ -491,6 +500,49 @@ fn pages_body(seed: Option<&SeedInfo>) -> Markup {
         // through its script. A plain page has neither.
         (confirm_dialog())
         script src=(ui::assets::chrome_js_url()) defer {}
+    }
+}
+
+/// The question what a download has in the place of the contact form. `dev.js`
+/// shows it when a page has the form. Nothing is chosen beforehand, because
+/// nobody but the person knows where the site goes.
+fn form_choice() -> Markup {
+    let option = |id: &str, label: &str, about: Option<&str>| {
+        html! {
+            label .form-radio for=(id) {
+                input id=(id) type="radio" name="dev-form" aria-describedby=[about];
+                (label)
+            }
+        }
+    };
+    html! {
+        fieldset #dev-form-choice .dev-form-choice aria-describedby="dev-form-about" hidden {
+            legend { "Your contact form" }
+            p #dev-form-about {
+                "The contact form needs ImpressPress and will not work on ordinary hosting. What \
+                 should the download have in its place?"
+            }
+            div {
+                (option("dev-form-mail", "A link for e-mail", None))
+                // Shown with the option above.
+                div .dev-form-address {
+                    label .form-label for="dev-form-address" { "Your e-mail address" }
+                    // `type="email"` would rewrite a domain with an umlaut.
+                    input #dev-form-address .form-input type="text" inputmode="email"
+                        autocomplete="email" autocapitalize="none" spellcheck="false"
+                        aria-describedby="dev-form-address-error dev-form-address-hint";
+                    span #dev-form-address-error .form-error role="alert" {}
+                    span #dev-form-address-hint .form-hint {
+                        "Visitors see this address, and so can programs that collect addresses."
+                    }
+                }
+            }
+            div { (option("dev-form-leave-out", "No contact form", None)) }
+            div {
+                (option("dev-form-keep", "Keep the contact form", Some("dev-form-keep-hint")))
+                span #dev-form-keep-hint .form-hint { "For a server of your own with ImpressPress." }
+            }
+        }
     }
 }
 
@@ -692,7 +744,20 @@ mod tests {
         ];
         let pages = [
             ("dev-log-pane", vec!["dev-log"]),
-            (DOWNLOAD_PANE_ID, vec!["dev-export"]),
+            (
+                DOWNLOAD_PANE_ID,
+                vec![
+                    "dev-export",
+                    "dev-download-form",
+                    "dev-download-status",
+                    "dev-form-choice",
+                    "dev-form-mail",
+                    "dev-form-address",
+                    "dev-form-address-error",
+                    "dev-form-leave-out",
+                    "dev-form-keep",
+                ],
+            ),
         ];
         for (offer, own, others) in [
             (Offer::Everything, &everything, &pages),
