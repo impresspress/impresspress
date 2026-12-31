@@ -43,14 +43,16 @@ pub enum RefusedAddress {
 impl FromStr for MailAddress {
     type Err = RefusedAddress;
 
-    /// Spaces around it are not part of it: a phone's keyboard adds one.
+    /// Spaces around it are not part of it: a phone's keyboard adds one. Nor
+    /// are characters that nobody sees, which come along with a copied text.
     fn from_str(typed: &str) -> Result<Self, RefusedAddress> {
-        let address = typed.trim();
+        let address = typed.trim_matches(|c: char| c.is_whitespace() || is_unseen(c));
         validate_email(address).map_err(|_| RefusedAddress::NotAnAddress)?;
         let (_, domain) = address
             .split_once('@')
             .ok_or(RefusedAddress::NotAnAddress)?;
         if address.contains(['"', '<', '>', '\\', ',', ';', ':'])
+            || address.contains(is_unseen)
             || domain.split('.').any(str::is_empty)
         {
             return Err(RefusedAddress::NotAnAddress);
@@ -60,6 +62,18 @@ impl FromStr for MailAddress {
         }
         Ok(Self(address.to_string()))
     }
+}
+
+/// Whether `c` has no width or only sets the direction of a text.
+fn is_unseen(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+    )
 }
 
 /// A page after [`apply`].
@@ -292,6 +306,8 @@ impl<'a> Iterator for Tags<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::RangeInclusive;
+
     use super::*;
 
     /// The contact page of the example, with the two lines of the guide.
@@ -492,5 +508,42 @@ mod tests {
         let longest = format!("{}@b.example", "a".repeat(254 - "@b.example".len()));
         assert!(longest.parse::<MailAddress>().is_ok());
         assert!(format!("a{longest}").parse::<MailAddress>().is_err());
+    }
+
+    const UNSEEN: [RangeInclusive<char>; 5] = [
+        '\u{ad}'..='\u{ad}',
+        '\u{200b}'..='\u{200f}',
+        '\u{202a}'..='\u{202e}',
+        '\u{2060}'..='\u{2069}',
+        '\u{feff}'..='\u{feff}',
+    ];
+
+    /// They come along when an address is copied from a page or a document.
+    #[test]
+    fn what_nobody_sees_around_an_address_is_not_part_of_it() {
+        let address = MailAddress("hello@bakery.example".into());
+        for unseen in UNSEEN.into_iter().flatten() {
+            for typed in [
+                format!("hello@bakery.example{unseen}"),
+                format!("{unseen}hello@bakery.example"),
+                format!(" {unseen} hello@bakery.example {unseen}\n"),
+            ] {
+                assert_eq!(typed.parse().as_ref(), Ok(&address), "{typed:?}");
+            }
+        }
+    }
+
+    /// The link would look right and lead to another address.
+    #[test]
+    fn what_nobody_sees_inside_an_address_is_refused() {
+        for unseen in UNSEEN.into_iter().flatten() {
+            for typed in [
+                format!("hel{unseen}lo@bakery.example"),
+                format!("hello@bak{unseen}ery.example"),
+            ] {
+                let refused = Err(RefusedAddress::NotAnAddress);
+                assert_eq!(typed.parse::<MailAddress>(), refused, "{typed:?}");
+            }
+        }
     }
 }
