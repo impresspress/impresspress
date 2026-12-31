@@ -114,7 +114,7 @@ export async function start(window) {
   let online = null;
   // When the owner came to the messages, by the site's clock.
   let cameToMessages = '';
-  // The last request that says which messages were shown, until it was waited for.
+  // The requests that say which messages were shown, until they were waited for.
   let marking = null;
   // What to say when a change waits long for an answer, and the timer for it.
   let takesLong = '';
@@ -135,7 +135,7 @@ export async function start(window) {
     open,
     enter,
     signedOut,
-    marks: (sent) => (marking = sent),
+    marks: (sent) => (marking = Promise.all([marking, sent])),
     state: () => state,
     isSending: () => isSending,
   };
@@ -150,6 +150,9 @@ export async function start(window) {
     linkWaits = isSending;
     if (!isSending) return open();
   });
+  // The way in can be found in another tab, on a phone too.
+  document.addEventListener('visibilitychange', goOn);
+  window.addEventListener('focus', goOn);
   if (window.isSecureContext) pages.expect();
   await open();
 
@@ -343,6 +346,18 @@ export async function start(window) {
     if (says.signed_in) return showSite();
     if (says.key_set) return enter();
     show('waiting');
+  }
+
+  /**
+   * Go on from a state without a way in, once another tab made the key or
+   * signed in. Until then what is on the page stays, also what is typed there.
+   */
+  async function goOn() {
+    const hasNoKey = ['waiting', 'lostLink'].includes(state);
+    if (!hasNoKey && !['enter', 'lost'].includes(state)) return;
+    if (isSending || document.visibilityState !== 'visible') return;
+    const { status, says } = await ask('GET', 'state');
+    if (status === 200 && (says.signed_in || (hasNoKey && says.key_set))) return open();
   }
 
   /** Show a key only when the site says that one can be made with this code. */

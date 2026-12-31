@@ -19,7 +19,10 @@ use impresspress_core::{
     test_support::SERVER_PATIENCE,
 };
 use impresspress_server::{
-    site::{self, Start},
+    site::{
+        self,
+        command::{self, Options},
+    },
     AppHooks,
 };
 use serde_json::{json, Value};
@@ -397,7 +400,7 @@ async fn the_description_is_the_sites_own() {
 /// The env var naming the folder of the site that the child process serves.
 const FOLDER_VAR: &str = "IMPRESSPRESS_TEST_SERVE_SITE";
 
-/// `site::start` in a process of its own, because it makes the process's log:
+/// `command::run` in a process of its own, because it makes the process's log:
 /// the test runs this test binary again as the server ([`serve_a_site`]).
 #[tokio::test]
 async fn a_site_starts_in_a_folder_of_its_own() {
@@ -407,14 +410,21 @@ async fn a_site_starts_in_a_folder_of_its_own() {
     // Pages that are not the site's: it has the ones its owner publishes.
     std::fs::create_dir(folder.path().join("public")).expect("a folder of pages");
     std::fs::write(folder.path().join("public/index.html"), "a page").expect("a page");
+    // Nobody else is given the port while the socket is there, and the server can
+    // listen on it, as the socket does not.
+    let own = tokio::net::TcpSocket::new_v4().expect("a socket");
+    own.set_reuseaddr(true).expect("share the port");
+    own.bind(([127, 0, 0, 1], 0).into()).expect("bind a port");
+    let port = own.local_addr().expect("its address").port();
     let mut server =
         tokio::process::Command::new(std::env::current_exe().expect("this test binary"))
             .args(["serve_a_site", "--exact", "--ignored", "--nocapture"])
             .env_clear()
             .env(FOLDER_VAR, folder.path())
             .env(APP_NAME_KEY, "The Bakery")
-            // `Start::listen` says where, and not this.
-            .env("IMPRESSPRESS_LISTEN", "127.0.0.2:0")
+            .env("IMPRESSPRESS_LISTEN", format!("127.0.0.1:{port}"))
+            // With each step of the start, and the line that it listens.
+            .env("RUST_LOG", "info")
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -434,7 +444,7 @@ async fn a_site_starts_in_a_folder_of_its_own() {
     })
     .await
     .expect("the server did not listen");
-    assert!(address.starts_with("127.0.0.1:"), "{address}");
+    assert_eq!(address, format!("127.0.0.1:{port}"));
     let of_pages: Vec<_> = logged
         .iter()
         .filter(|line| line.contains("the project"))
@@ -467,10 +477,12 @@ async fn serve_a_site() {
     let Some(folder) = std::env::var_os(FOLDER_VAR) else {
         return;
     };
-    let listen = "127.0.0.1:0".to_string();
-    site::start(Start {
+    command::run(Options {
         folder: folder.into(),
-        listen,
+        port: None,
+        address: None,
+        new_key: false,
+        typed: vec!["impresspress".into(), "site".into()],
     })
     .await
     .expect("serve the site");

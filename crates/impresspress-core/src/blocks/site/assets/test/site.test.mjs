@@ -115,8 +115,8 @@ class StubState {
   }
   querySelector(selector) {
     if (selector === '#address' && !['make', 'enter', 'replace'].includes(this.name)) return null;
-    if (selector === '[data-pages]' && !['enter', 'open', 'messages', 'zip'].includes(this.name))
-      return null;
+    const forPages = ['waiting', 'enter', 'open', 'messages', 'zip'];
+    if (selector === '[data-pages]' && !forPages.includes(this.name)) return null;
     const [, what] = /^\[data-do=(\w+)\]$/.exec(selector) ?? [];
     if (what) return this.buttons.find((it) => it.name === what);
     if (selector === '[data-newer]') return this.buttons.find((it) => it.name === 'open');
@@ -148,6 +148,9 @@ function open({
   const shown = [];
   const sent = [];
   const listeners = new Map();
+  const listen = (type, listener) => {
+    listeners.set(type, [...(listeners.get(type) ?? []), listener]);
+  };
   const page = {
     replaceChildren(state) {
       shown.push(state);
@@ -189,7 +192,7 @@ function open({
     },
     document: {
       visibilityState: 'visible',
-      addEventListener: (type, listener) => listeners.set(type, listener),
+      addEventListener: listen,
       createElement: (name) => new StubElement(name),
       getElementById: (id) => {
         if (id === 'page') return page;
@@ -197,7 +200,7 @@ function open({
         return { content: { cloneNode: () => new StubState(id.replace('state-', '')) } };
       },
     },
-    addEventListener: (type, listener) => listeners.set(type, listener),
+    addEventListener: listen,
     async fetch(address, { method, body }) {
       const name = `${method} ${address.replace(/^\/b\/site\/(api\/)?/, '')}`;
       log.push(name);
@@ -219,9 +222,11 @@ function open({
   };
   const state = () => shown.at(-1).name;
   const find = (selector) => page.querySelector(selector);
+  /** Fire an event of the window or the document, and wait for what it leads to. */
+  const fire = (type, event) => Promise.all(listeners.get(type).map((it) => it(event)));
   const bring = (newHash) => {
     location.hash = newHash;
-    return listeners.get('hashchange')();
+    return fire('hashchange');
   };
   /** Press the button that does `what`, as a browser does: not a disabled one. */
   const press = (what) => {
@@ -231,8 +236,7 @@ function open({
   };
   /** What the sandbox hands over, and what the page does with it. */
   const hand = (data, origin = SANDBOX) =>
-    listeners.get('message')({ source: window.opener, origin, data });
-  const fire = (type) => listeners.get(type)();
+    fire('message', { source: window.opener, origin, data });
   return {
     window,
     log,
@@ -814,6 +818,33 @@ test('what was shown and is not heard of holds nothing up for long', async (t) =
   assert.equal(ended.state(), 'open');
 });
 
+test('every request that says what was shown is waited for', async () => {
+  const first = later();
+  const tab = await reading(first.answer);
+  tab.answers['POST seen'] = [204];
+  await tab.press('messages');
+  assert.equal(names(tab).filter((it) => it === 'POST seen').length, 2);
+  const back = tab.press('open');
+  await settle();
+  assert.equal(tab.state(), 'messages', 'the first is still on its way');
+  first.come([204]);
+  await back;
+  assert.equal(tab.state(), 'open');
+});
+
+test('a request that never ends is waited for once', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const tab = await reading(new Promise(() => {}));
+  const back = tab.press('open');
+  await settle();
+  t.mock.timers.tick(3100);
+  await back;
+  assert.equal(tab.state(), 'open');
+  await tab.press('replace');
+  await tab.press('open');
+  assert.equal(tab.state(), 'open', 'without a clock that goes on');
+});
+
 test('messages that do not come leave the page as it is, and say why', async () => {
   for (const [nothing, why] of [
     [undefined, /did not answer/],
@@ -898,7 +929,14 @@ const named = async (...contents) =>
  * A site that works, as `publish.rs` has it, and the sandbox that opened a tab
  * at it. `live` is the content of the pages that are online.
  */
-async function site({ live = null, number = 3, signedIn = true, undo_to = null, ...more } = {}) {
+async function site({
+  live = null,
+  number = 3,
+  hasKey = true,
+  signedIn = hasKey,
+  undo_to = null,
+  ...more
+} = {}) {
   const stored = new Set();
   // What the site holds, by its fingerprint.
   const contents = new Map();
@@ -910,6 +948,7 @@ async function site({ live = null, number = 3, signedIn = true, undo_to = null, 
   await keepContents(live ?? []);
   const at = {
     said: [],
+    hasKey,
     signedIn,
     undo_to,
     live: live && { number, published_at: DATE, back_to: number - 1, files: await named(...live) },
@@ -927,7 +966,7 @@ async function site({ live = null, number = 3, signedIn = true, undo_to = null, 
   const same = (files) => JSON.stringify(files) === JSON.stringify(at.live?.files);
   const outdated = () => [409, { error: 'outdated', live: at.live }];
   const answers = {
-    'GET state': () => [200, { key_set: true, signed_in: at.signedIn }],
+    'GET state': () => [200, { key_set: at.hasKey, signed_in: at.signedIn }],
     'POST session': () => {
       at.signedIn = true;
       return [204];
@@ -1029,6 +1068,100 @@ test('nothing is sent before the key', async () => {
   assert.ok(!names(tab).some((name) => name.startsWith('PUT')), 'nor before Publish');
   await submit(tab);
   assert.equal(at.live.number, 1);
+});
+
+test('pages that wait for a key are said', async () => {
+  const { tab } = await site({ hasKey: false });
+  assert.equal(tab.state(), 'waiting');
+  assert.equal(isWaiting(tab), 'Waiting for the pages from the tab where you built your site.');
+  await tab.hand(handOver(null, 'one'));
+  assert.equal(tab.state(), 'waiting');
+  assert.equal(
+    isWaiting(tab),
+    'New pages from https://sandbox.impresspress.org are here. Leave this tab open while you ' +
+      'open that link in another one. Once you have the key, come back: you see here what changes.',
+  );
+  assert.deepEqual(names(tab), ['GET state']);
+});
+
+test('a key made in another tab lets the first go on', async () => {
+  for (const event of ['focus', 'visibilitychange']) {
+    const { tab, at } = await site({ hasKey: false });
+    await tab.hand(handOver(null, 'one'));
+    await tab.fire(event);
+    assert.equal(tab.log.filter((it) => it === 'show waiting').length, 1, 'nothing moved');
+    tab.window.document.visibilityState = 'hidden';
+    at.hasKey = true;
+    at.signedIn = true;
+    await tab.fire(event);
+    assert.equal(tab.state(), 'waiting', 'nobody looks');
+    tab.window.document.visibilityState = 'visible';
+    await tab.fire(event);
+    assert.equal(tab.state(), 'changes');
+    await submit(tab);
+    assert.equal(at.live.number, 1);
+  }
+});
+
+test('a key made in another browser is asked for, and the pages are still there', async () => {
+  const { tab, at } = await site({ hasKey: false });
+  await tab.hand(handOver(null, 'one'));
+  at.hasKey = true;
+  await tab.fire('focus');
+  assert.equal(tab.state(), 'enter');
+  assert.match(isWaiting(tab), /are here\. Open your site to see what changes\.$/);
+  const { log } = tab;
+  const before = log.length;
+  await tab.fire('focus');
+  assert.deepEqual(log.slice(before), ['GET state'], 'what is typed stays');
+  await submit(tab);
+  assert.equal(tab.state(), 'changes');
+});
+
+test('whoever looks for a way in goes on once another tab has it', async () => {
+  for (const [first, press, state] of [
+    [NO_KEY, 'lostLink', 'lostLink'],
+    [SIGNED_OUT, 'lost', 'lost'],
+    [SIGNED_OUT, null, 'enter'],
+  ]) {
+    const tab = open({ answers: { 'GET state': first, 'GET versions': NOTHING_ONLINE } });
+    await start(tab.window);
+    if (press) await tab.press(press);
+    for (const nothingNew of [first, undefined, [500, {}]]) {
+      tab.answers['GET state'] = nothingNew;
+      const link = tab.find('#link');
+      await tab.fire('focus');
+      assert.equal(tab.state(), state);
+      assert.equal(tab.find('#link'), link, 'the link that is copied stays');
+    }
+    tab.answers['GET state'] = SIGNED_IN;
+    await tab.fire('focus');
+    assert.equal(tab.state(), 'open');
+    const asked = names(tab).length;
+    await tab.fire('focus');
+    assert.equal(names(tab).length, asked, 'there is nothing to wait for');
+  }
+});
+
+test('looking for a key does not take the page from a sign-in', async () => {
+  const session = later();
+  const tab = open({
+    answers: { 'GET state': SIGNED_OUT, 'POST session': session.answer },
+  });
+  await start(tab.window);
+  const state = later();
+  tab.answers['GET state'] = state.answer;
+  const looks = tab.fire('focus');
+  const sent = submit(tab);
+  state.come(SIGNED_IN);
+  await looks;
+  assert.equal(tab.state(), 'enter');
+  const asked = names(tab).length;
+  await tab.fire('focus');
+  assert.equal(names(tab).length, asked, 'nor while it is on its way');
+  session.come([401, { error: 'wrong' }]);
+  await sent;
+  assert.equal(says(tab), 'That is not the key of this site.');
 });
 
 test('new pages are shown, published, and gone from the tab', async () => {

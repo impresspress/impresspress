@@ -1879,22 +1879,26 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # The page of a site's owner, on servers that the spec starts and stops. It
-  # builds the example itself.
-  # Without a Rust cache, because one more entry of `main` costs the others
-  # more room than this one build costs time.
+  # The page of a site's owner, on sites that the spec starts and stops with the
+  # program itself: `impresspress site`, as `e2e-build` built it.
   e2e-site:
     name: E2E site of an owner (native server)
+    needs: e2e-build
     # Pinned for the reason `e2e-smoke` gives.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
-        run: rustup toolchain install
+      - name: Download impresspress binary
+        uses: actions/download-artifact@v4
+        with:
+          name: impresspress-bin
+          path: out/bin
 
-      - name: Build the server
-        run: cargo build --locked -p impresspress-server --features site --example live-site
+      - name: Name the program for the spec
+        run: |
+          chmod +x "$GITHUB_WORKSPACE/out/bin/impresspress"
+          echo "IMPRESSPRESS=$GITHUB_WORKSPACE/out/bin/impresspress" >> "$GITHUB_ENV"
 
       - name: Setup Node
         uses: actions/setup-node@v4

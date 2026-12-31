@@ -12,7 +12,10 @@ use std::{
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -290,6 +293,30 @@ impl Running {
         let body = json!({ "key": key }).to_string().into_bytes();
         let answer = self.send("POST", "/b/site/api/session", "", body).await;
         answer.status() == 204
+    }
+
+    /// How the site answers a message from `visitor`, whom an https server that
+    /// reaches the site at `host` names in `X-Forwarded-For`.
+    async fn message(&self, host: &str, visitor: &str) -> u16 {
+        static NUMBER: AtomicU32 = AtomicU32::new(0);
+        // The same one twice is taken as one.
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        let message = json!({
+            "name": "Ann",
+            "email": "ann@example.com",
+            "message": format!("Order {number}"),
+        });
+        let address = format!("http://{host}:{}/b/contact/api/messages", self.port);
+        let answer = reqwest::Client::new()
+            .post(address)
+            .header("host", "bakery.example")
+            .header("origin", "https://bakery.example")
+            .header("x-forwarded-for", visitor)
+            .json(&message)
+            .send()
+            .await
+            .expect("an answer");
+        answer.status().as_u16()
     }
 
     /// Press Ctrl+C: everything it printed.
@@ -666,7 +693,8 @@ async fn a_start_that_fails_leaves_no_link() {
     let folder = Folder::new();
     std::fs::create_dir(folder.path("data")).expect("a folder");
     std::fs::write(folder.path("data/storage"), "a file").expect("a file");
-    folder.refused(&["site"], &[]);
+    let (_own, port) = own_port();
+    folder.refused(&["site", "--port", &port.to_string()], &[]);
     assert!(folder.path("data/impresspress.db").exists(), "it began");
     let link = folder.path("data/impresspress.db.link-to-the-key.txt");
     assert!(!link.exists());
@@ -792,6 +820,43 @@ async fn port_replaces_only_the_port() {
     let site = folder.site(&[]).await;
     let everywhere = format!("http://127.0.0.2:{}/health", site.port);
     assert!(reqwest::get(&everywhere).await.is_err(), "only 127.0.0.1");
+}
+
+/// An https server on this computer is where every visitor seems to come from.
+#[tokio::test]
+async fn behind_a_proxy_on_this_computer_each_visitor_has_a_limit() {
+    for host in ["127.0.0.1", "[::1]"] {
+        let folder = Folder::new();
+        let listen = format!("{host}:8090");
+        let env = [("IMPRESSPRESS_LISTEN", listen.as_str())];
+        let args = ["--address", "https://bakery.example"];
+        let site = folder.site_with(&args, &env, Output::Terminal).await;
+        for _ in 0..3 {
+            assert_eq!(site.message(host, "203.0.113.1").await, 201, "{host}");
+        }
+        assert_eq!(site.message(host, "203.0.113.1").await, 429, "{host}");
+        // The proxy writes its visitor's address behind what they sent.
+        let chosen = "203.0.113.9, 203.0.113.1";
+        assert_eq!(site.message(host, chosen).await, 429, "{host}");
+        assert_eq!(site.message(host, "203.0.113.2").await, 201, "{host}");
+    }
+}
+
+/// Where visitors reach the site without a proxy, they write the header
+/// themselves. A setting that names proxies counts as it is.
+#[tokio::test]
+async fn a_visitor_cannot_choose_an_address_when_listening_outside() {
+    let outside = ("IMPRESSPRESS_LISTEN", "0.0.0.0:8090");
+    let others = ("IMPRESSPRESS_TRUSTED_PROXIES", "192.0.2.1");
+    for env in [outside, others] {
+        let folder = Folder::new();
+        let site = folder.site_with(&[], &[env], Output::Terminal).await;
+        for n in 1..=3 {
+            let visitor = format!("203.0.113.{n}");
+            assert_eq!(site.message("127.0.0.1", &visitor).await, 201, "{env:?}");
+        }
+        assert_eq!(site.message("127.0.0.1", "203.0.113.4").await, 429);
+    }
 }
 
 #[tokio::test]

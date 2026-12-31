@@ -14,7 +14,7 @@ use std::{
     ffi::OsString,
     fs::{File, TryLockError},
     io::{self, ErrorKind, IsTerminal, Write},
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -48,6 +48,12 @@ use crate::{
 /// Where a site listens unless [`LISTEN_VAR`] says otherwise: on this computer
 /// alone. Others reach it through an https server in front of it.
 const LISTEN: &str = "127.0.0.1:8090";
+
+/// The proxies that a site trusts to say who their visitor is, unless
+/// `IMPRESSPRESS_TRUSTED_PROXIES` says otherwise, while only this computer
+/// reaches it: the https server in front of it. Without that, all visitors
+/// would come from one address and share each limit that is per visitor.
+const PROXIES_HERE: &str = "127.0.0.0/8,::1";
 
 /// What is logged unless `RUST_LOG` says otherwise. The site gives its answers
 /// to no page of another origin, and that is how it should be: the CORS block
@@ -105,6 +111,9 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     }
     if let Some(port) = options.port {
         infra.override_port(port).context("apply --port")?;
+    }
+    if infra.listener.trusted_proxies.is_none() && is_only_here(&infra.listen) {
+        infra.listener.trusted_proxies = Some(PROXIES_HERE.to_string());
     }
     log_infrastructure(&infra);
     let is_given = address.is_some();
@@ -211,6 +220,13 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     })
     .await
     .context("await shutdown signal")
+}
+
+/// Whether nobody but this computer reaches a site that listens on `listen`.
+fn is_only_here(listen: &str) -> bool {
+    let is_here = |address: SocketAddr| address.ip().is_loopback();
+    let addresses = listen.to_socket_addrs();
+    addresses.is_ok_and(|mut addresses| addresses.all(is_here))
 }
 
 /// The address that `--address` gave.
