@@ -2,6 +2,7 @@
 //! `/b/dev/online`, which say the same.
 #![cfg(feature = "block-dev")]
 
+use base64ct::{Base64, Encoding};
 use impresspress_core::{
     blocks::dev::{
         blobs,
@@ -79,29 +80,91 @@ fn order(places: &Value) -> Vec<(&str, &str)> {
 
 #[tokio::test]
 async fn with_a_form_the_own_server_comes_first() {
-    let link = "<a href=\"/b/contact/form\">Write to us</a>";
-    for page in [FORM, link] {
-        let ctx = site(&[("contact.html", page), ("index.html", "hi")]).await;
+    let ctx = site(&[("contact.html", FORM), ("index.html", "hi")]).await;
+    let places = places(&ctx).await;
+    assert_eq!(
+        order(&places),
+        [("own_server", "yes"), ("download", "with_a_loss")]
+    );
+    assert_eq!(
+        places["site"],
+        json!({
+            "files": 2,
+            "bytes": FORM.len() + 2,
+            "largest_file": FORM.len(),
+            "has_contact_form": true,
+            "leads_to_contact_form": [],
+            "near_a_limit": [],
+        })
+    );
+    assert_eq!(
+        places["places"][1]["why"],
+        "The pages work. The contact form does not: choose an e-mail link in its place, or leave \
+         it out."
+    );
+}
+
+/// What a download asks and what the page and the tool say it asks is one
+/// answer. A link to the form is no form to replace, and neither is a form in a
+/// page that a download leaves as it is.
+#[tokio::test]
+async fn no_choice_is_promised_that_a_download_does_not_offer() {
+    const LINK: &str = "<a href=\"/b/contact/form\">Write to us</a>";
+    for (content, has_form, leads) in [
+        (FORM.as_bytes().to_vec(), true, false),
+        (format!("{FORM}{LINK}").into(), true, true),
+        (LINK.into(), false, true),
+        ([LINK.as_bytes(), b"\xe9"].concat(), false, true),
+        ([FORM.as_bytes(), b"\xe9"].concat(), false, true),
+        (b"<impresspress-contact-form>".to_vec(), false, true),
+        (b"hi \xe9".to_vec(), false, false),
+    ] {
+        let said = String::from_utf8_lossy(&content).into_owned();
+        let ctx = sandbox().await;
+        let file = json!({
+            "path": "site/about.html",
+            "content": Base64::encode_string(&content),
+            "encoding": "base64",
+            "expected_sha256": null,
+        });
+        let written = dev_post(
+            &ctx,
+            "/b/dev/api/files/write-batch",
+            json!({ "files": [file] }),
+        );
+        assert_eq!(collect_http_response(written.await).await.status, 200);
+
+        let form = output_json(dev_get(&ctx, "/b/dev/api/export/form").await).await;
+        assert_eq!(form["pages"] == json!(["about.html"]), has_form, "{said}");
+
         let places = places(&ctx).await;
+        assert_eq!(places["site"]["has_contact_form"], has_form, "{said}");
+        let expected = if leads {
+            json!(["about.html"])
+        } else {
+            json!([])
+        };
+        assert_eq!(places["site"]["leads_to_contact_form"], expected, "{said}");
+        let page = text(&page(&ctx).await);
         assert_eq!(
-            order(&places),
-            [("own_server", "yes"), ("download", "with_a_loss")]
+            page.contains("\"Keep the contact form\""),
+            has_form,
+            "{page}"
         );
         assert_eq!(
-            places["site"],
-            json!({
-                "files": 2,
-                "bytes": page.len() + 2,
-                "largest_file": page.len(),
-                "has_contact_form": true,
-                "near_a_limit": [],
-            })
+            page.contains(
+                "The link to the contact form in about.html leads nowhere there: change it first."
+            ),
+            leads,
+            "{page}"
         );
-        assert_eq!(
-            places["places"][1]["why"],
-            "The pages work. The contact form does not: choose an e-mail link in its place, or \
-             leave it out."
-        );
+        if has_form || leads {
+            assert_eq!(
+                order(&places),
+                [("own_server", "yes"), ("download", "with_a_loss")],
+                "{said}"
+            );
+        }
     }
 }
 
@@ -205,6 +268,37 @@ async fn a_damaged_page_is_named_and_nothing_is_promised() {
     assert!(!said.contains("Everything works"), "{said}");
 }
 
+/// Also when a page before it has the form, which would be answer enough.
+#[tokio::test]
+async fn every_page_is_looked_into() {
+    let ctx = site(&[("a.html", FORM), ("b.html", "hi")]).await;
+    blobs::delete(&ctx, &blobs::sha256_hex(b"hi"))
+        .await
+        .expect("delete the content");
+    let answer = collect_http_response(dev_get(&ctx, "/b/dev/api/places").await).await;
+    assert_eq!(answer.status, 500);
+    let said = String::from_utf8(answer.body).expect("text");
+    assert!(said.contains("the content of site/b.html"), "{said}");
+}
+
+/// The browser on the computer has a site too, the example. Who comes with a
+/// zip must not publish that one.
+#[tokio::test]
+async fn whoever_comes_from_another_device_is_told_to_take_their_zip() {
+    let ctx = site(&[("contact.html", FORM)]).await;
+    let page = text(&page(&ctx).await);
+    let on_the_phone = "download it here, choose \"Keep the contact form\" and take the zip along.";
+    assert!(page.contains(on_the_phone), "{page}");
+    let step = "3. Bring your site thereDid you bring a zip from another device? Take that one; \
+                this browser does not have your site.";
+    assert!(page.contains(step), "{page}");
+    let next = places(&ctx).await["places"][0]["next"].to_string();
+    assert!(
+        next.contains("its browser does not have this site: they download it here first with"),
+        "{next}"
+    );
+}
+
 #[tokio::test]
 async fn the_links_of_the_page_come_from_the_settings() {
     let mut ctx = site(&[("index.html", "hi")]).await;
@@ -227,4 +321,12 @@ async fn the_links_of_the_page_come_from_the_settings() {
     ] {
         assert!(html.contains(link), "{link}: {html}");
     }
+
+    // What is no clean address gets into neither a link nor a line to paste.
+    ctx.set_config(PROGRAM_URL_KEY, "https://example.com/a;id");
+    ctx.set_config(WEBSITE_URL_KEY, "javascript:alert(1)");
+    let html = page(&ctx).await;
+    assert!(!html.contains(";id"), "{html}");
+    assert!(!html.contains("javascript:"), "{html}");
+    assert!(html.contains("href=\"https://impresspress.org/docs/cli/\""));
 }

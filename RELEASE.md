@@ -28,13 +28,11 @@ steps to start `impresspress site` there, or a web host, with the download. For 
 says what works and what is needed. An assistant gets the same answer from the new tool
 `site_places` (`GET /b/dev/api/places`).
 
-All of it is there only in a bundle with `offer = "pages"`. Such a bundle has two new
-settings: `IMPRESSPRESS__DEV__PROGRAM_URL` is where the packages of the program are, by
-default those of the latest release, and `IMPRESSPRESS__DEV__WEBSITE_URL` is the website
-with the instructions, by default `https://impresspress.org`.
+All of it is there only in a bundle with `offer = "pages"`. The page leads to the packages
+of the latest release and to the instructions on `https://impresspress.org`.
 
-**Who has to act.** Whoever deploys such a bundle: the packages have to be of a release
-that has `impresspress site`.
+**Who has to act.** Whoever deploys such a bundle, before they do: the latest release has
+to have `impresspress site`, and the website its instructions.
 
 ### Downloading a site of pages: a choice for its contact form
 

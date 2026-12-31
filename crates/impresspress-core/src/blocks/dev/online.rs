@@ -58,11 +58,24 @@ pub fn config_vars() -> Vec<ConfigVar> {
     ]
 }
 
-/// The setting `key`, or `unset` where it is empty; without a `/` at its end.
-async fn address(ctx: &dyn Context, key: &str, unset: &str) -> Result<String, WaferError> {
+/// The setting `key`, or `default` where it is no address for a page like this
+/// one; without a `/` at its end.
+async fn address(ctx: &dyn Context, key: &str, default: &str) -> Result<String, WaferError> {
     let set = config::get_default(ctx, key, "").await?;
-    let address = if set.is_empty() { unset } else { &set };
-    Ok(address.trim_end_matches('/').to_string())
+    Ok(clean(&set).unwrap_or_else(|| default.to_string()))
+}
+
+/// `value` as an address that can stand in a link, and in a line that somebody
+/// pastes into a terminal: `https://`, or `http://localhost`, and then only
+/// characters that mean nothing else in either.
+fn clean(value: &str) -> Option<String> {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "-._~/:".contains(c);
+    let url = url::Url::parse(value)
+        .ok()
+        .filter(|_| value.chars().all(is_plain))?;
+    let is_allowed =
+        url.scheme() == "https" || (url.scheme() == "http" && url.host_str() == Some("localhost"));
+    is_allowed.then(|| url.as_str().trim_end_matches('/').to_string())
 }
 
 /// What the page says besides the places.
@@ -109,12 +122,14 @@ const SYSTEMS: [System; 5] = [
     System {
         package: "linux-amd64",
         name: "Linux",
-        first: "Open a terminal, paste these lines and press Enter.",
+        first: "Open a terminal, paste these lines and press Enter. They are for an Intel or AMD \
+                processor. For a Raspberry Pi, take the lines for an ARM processor.",
     },
     System {
         package: "linux-arm64",
         name: "Linux with an ARM processor",
-        first: "Open a terminal, paste these lines and press Enter.",
+        first: "Open a terminal, paste these lines and press Enter. The system has to be a 64-bit \
+                one.",
     },
 ];
 
@@ -175,9 +190,13 @@ fn body(site: &SiteFacts, places: &[PlaceFit], addresses: &Addresses) -> Markup 
                 @if place.place == PlaceId::OwnServer {
                     p #online-phone hidden {
                         strong { "You need a computer for this one." }
-                        " Your site is only in this browser, so download it here and take the \
-                         zip along. On the computer, open " (build_page(addresses)) " and press \
-                         \"Put it online\" there to find these steps."
+                        " Your site is only in this browser, so download it here"
+                        @if site.has_contact_form {
+                            ", choose \"Keep the contact form\""
+                        }
+                        " and take the zip along. On the computer, open "
+                        (build_page(addresses)) " and press \"Put it online\" there to find \
+                         these steps. Another site is there as an example: yours is the zip."
                     }
                 }
                 p { (place.why) }
@@ -225,7 +244,7 @@ fn download_pane() -> String {
 
 /// The address that opens a browser workspace on another device, to be typed.
 fn build_page(Addresses { website, .. }: &Addresses) -> String {
-    let host = website.trim_start_matches("https://");
+    let host = website.split_once("://").map_or("", |(_, host)| host);
     format!("{host}/build")
 }
 
@@ -268,7 +287,8 @@ fn own_server(site: &SiteFacts, addresses: &Addresses) -> Markup {
             }
             h3 { "3. Bring your site there" }
             p {
-                "Download it here"
+                "Did you bring a zip from another device? Take that one; this browser does not \
+                 have your site. Otherwise download it here"
                 @if site.has_contact_form {
                     ", and choose \"Keep the contact form\" when it asks"
                 }
@@ -294,6 +314,7 @@ fn lines(system: &System, program: &str) -> Markup {
             p {
                 (Action::secondary("Copy the lines", ActionTarget::Delegated("online-copy"))
                     .data("copies", &id)
+                    .spoken(&format!("for {}", system.name))
                     .render())
                 span role="status" {}
             }
@@ -314,6 +335,7 @@ mod tests {
                 bytes: 400 * 1024,
                 largest_file: 0,
                 has_contact_form,
+                leads_to_contact_form: Vec::new(),
                 near_a_limit: Vec::new(),
             })
         };
@@ -359,6 +381,7 @@ mod tests {
             bytes: 1,
             largest_file: 1,
             has_contact_form: false,
+            leads_to_contact_form: Vec::new(),
             near_a_limit: Vec::new(),
         });
         let html = body(&places.site, &places.places, &addresses).into_string();
@@ -371,10 +394,54 @@ mod tests {
             assert!(script.contains(&format!("'{id}'")), "{id}");
             assert!(html.contains(&format!("id=\"{id}\"")), "{id}");
         }
-        for system in ["darwin-arm64", "windows-amd64", "linux-amd64"] {
+        for system in [
+            "darwin-arm64",
+            "windows-amd64",
+            "linux-amd64",
+            "linux-arm64",
+        ] {
             assert!(script.contains(&format!("'{system}'")), "{system}");
             assert!(html.contains(&format!("data-system=\"{system}\"")));
         }
         assert!(html.contains("data-action=\"online-copy\""), "{html}");
+    }
+
+    #[test]
+    fn only_a_clean_address_gets_into_the_page() {
+        for (value, address) in [
+            ("https://example.com", "https://example.com"),
+            (
+                "https://example.com/a/b-1.2/",
+                "https://example.com/a/b-1.2",
+            ),
+            ("http://localhost:8080/x", "http://localhost:8080/x"),
+        ] {
+            assert_eq!(clean(value).as_deref(), Some(address));
+        }
+        for value in [
+            "",
+            "example.com",
+            "/program",
+            "http://example.com",
+            "http://localhost.example.com",
+            "ftp://example.com",
+            "javascript:alert(1)",
+            "https://user@example.com",
+            "https://example.com/a?b",
+            "https://example.com/a#b",
+            "https://example.com/a b",
+            "https://example.com/a\nb",
+            "https://example.com/$(id)",
+            "https://example.com/a;id",
+            "https://example.com/a|id",
+            "https://example.com/a&id",
+            "https://example.com/`id`",
+            "https://example.com/'",
+            "https://example.com/\"",
+            "https://example.com\\a",
+            "https://user:word",
+        ] {
+            assert_eq!(clean(value), None, "{value}");
+        }
     }
 }

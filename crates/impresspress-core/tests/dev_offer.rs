@@ -1391,8 +1391,9 @@ async fn the_pages_with_the_form_are_named() {
             format!("{FORM}{FORM_SCRIPT}").into_bytes(),
         ),
         ("site/index.html", b"<h1>hi</h1>".to_vec()),
-        // Not UTF-8, so it is left as it is.
+        // Not UTF-8, so they are left as they are.
         ("site/old.html", [link.as_bytes(), b"\xe9"].concat()),
+        ("site/older.html", [FORM.as_bytes(), b"\xe9"].concat()),
         ("site/text.txt", FORM.as_bytes().to_vec()),
     ]
     .map(|(path, bytes)| {
@@ -1413,7 +1414,7 @@ async fn the_pages_with_the_form_are_named() {
         body(&form),
         json!({
             "pages": ["about.HTM", "contact.html"],
-            "stays": [],
+            "stays": ["older.html"],
             "look_at": ["about.HTM", "old.html"],
         })
     );
@@ -1421,6 +1422,12 @@ async fn the_pages_with_the_form_are_named() {
     let files: BTreeMap<_, _> = archive(left_out.body).into_iter().collect();
     assert_eq!(files["about.HTM"], link.as_bytes());
     assert_eq!(files["old.html"], [link.as_bytes(), b"\xe9"].concat());
+    assert_eq!(files["older.html"], [FORM.as_bytes(), b"\xe9"].concat());
+    let readme = String::from_utf8(files["README.txt"].clone()).expect("text");
+    assert!(
+        readme.contains("The contact form is still in older.html, because its end is missing"),
+        "{readme}"
+    );
 }
 
 /// A form whose end is missing cannot be replaced, and nobody is told it was.
@@ -1433,7 +1440,7 @@ async fn a_form_that_stays_is_named() {
     let form = get(&ctx, "/b/dev/api/export/form").await;
     assert_eq!(
         body(&form),
-        json!({"pages": ["contact.html", "open.html"], "stays": ["open.html"], "look_at": []})
+        json!({"pages": ["contact.html"], "stays": ["open.html"], "look_at": []})
     );
 
     let readme_of = |zip: Vec<u8>| -> String {
@@ -1442,7 +1449,7 @@ async fn a_form_that_stays_is_named() {
         String::from_utf8(files["README.txt"].clone()).expect("text")
     };
     let stays = "The contact form is still in open.html, because its end is missing \
-                 there.\n\nThe contact form works only with ImpressPress behind the site.\n";
+                 there or the page is not saved as UTF-8.\n\nThe contact form works only with ImpressPress behind the site.\n";
     let left_out = post(&ctx, "/b/dev/api/export", json!({"form": "leave_out"})).await;
     assert_eq!(
         readme_of(left_out.body),

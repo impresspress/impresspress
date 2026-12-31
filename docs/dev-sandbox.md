@@ -149,10 +149,8 @@ own.
 - **It has a page about going online**, `/b/dev/online`: what the site is made of,
   the places that fit it with the best one first, what each needs, and the steps to
   start `impresspress site` on a computer of one's own. An agent reads the same
-  answer with `site_places` (`GET /b/dev/api/places`). Two settings say where the
-  page's links lead: `IMPRESSPRESS__DEV__PROGRAM_URL`, the folder with the packages
-  of the program, and `IMPRESSPRESS__DEV__WEBSITE_URL`, the website with the
-  instructions.
+  answer with `site_places` (`GET /b/dev/api/places`). The page leads to the packages
+  of the latest release and to the instructions on `https://impresspress.org`.
 - **It holds the site to the policy for a site of pages.** So far the sandbox
   is the one place that applies it. Every answer of the site carries it as a
   second `Content-Security-Policy` beside the general one, and a browser

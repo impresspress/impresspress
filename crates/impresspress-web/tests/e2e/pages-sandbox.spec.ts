@@ -337,7 +337,7 @@ test('put it online shows the places', async ({ page, context, isMobile }) => {
     await expect(page.locator('pre:visible')).toHaveCount(1);
     await expect(page.locator('pre:visible')).toContainText('.\\impresspress.exe site');
     await context.grantPermissions(['clipboard-read', 'clipboard-write']);
-    const copy = page.getByRole('button', { name: 'Copy the lines' });
+    const copy = page.getByRole('button', { name: 'Copy the lines for Windows', exact: true });
     await copy.click();
     await expect(page.getByText('Copied.')).toBeVisible();
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(

@@ -44,7 +44,8 @@ page either: link to it. A link that a visitor clicks may lead anywhere.
 Link from one file to another by where they are from each other:
 `css/style.css` and `about.html` in `site/index.html`, `../css/style.css` in
 `site/news/index.html`. The downloaded folder then works too when somebody
-opens it from a disk.
+opens it from a disk. Write the whole name of the file, `about.html` and not
+`/about`: many web hosts do not answer the short form.
 
 ## The contact form
 

@@ -732,10 +732,11 @@ pub struct ExportRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExportForm {
-    /// The pages that show the form. Empty when there is nothing to choose.
+    /// The pages where the form can be replaced or left out. Empty when there
+    /// is nothing to choose.
     pub pages: Vec<String>,
     /// The pages where the form cannot be replaced or left out, because its end
-    /// is missing.
+    /// is missing or the page is not UTF-8.
     pub stays: Vec<String>,
     /// The other pages that still speak of the form when it is replaced or left
     /// out, for example with a link of their own to it.
@@ -763,9 +764,13 @@ pub struct SiteFacts {
     pub bytes: u64,
     /// The size of the largest file.
     pub largest_file: u64,
-    /// Whether a page has the contact form or leads to it. The form needs
-    /// ImpressPress behind the site.
+    /// Whether a page has the contact form. The form needs ImpressPress behind
+    /// the site; a download asks your user what to have in its place.
     pub has_contact_form: bool,
+    /// The pages with a link to the contact form that a download leaves as it
+    /// is. Where there is no ImpressPress it leads nowhere, so there the pages
+    /// have to be changed first.
+    pub leads_to_contact_form: Vec<String>,
     /// The limits this site comes close to, such as "81 of 100 files". Empty
     /// when there is room.
     pub near_a_limit: Vec<String>,

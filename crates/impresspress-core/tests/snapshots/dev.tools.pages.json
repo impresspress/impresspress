@@ -2558,7 +2558,7 @@
                 "type": "integer"
               },
               "has_contact_form": {
-                "description": "Whether a page has the contact form or leads to it. The form needs\nImpressPress behind the site.",
+                "description": "Whether a page has the contact form. The form needs ImpressPress behind\nthe site; a download asks your user what to have in its place.",
                 "type": "boolean"
               },
               "largest_file": {
@@ -2566,6 +2566,13 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "leads_to_contact_form": {
+                "description": "The pages with a link to the contact form that a download leaves as it\nis. Where there is no ImpressPress it leads nowhere, so there the pages\nhave to be changed first.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "near_a_limit": {
                 "description": "The limits this site comes close to, such as \"81 of 100 files\". Empty\nwhen there is room.",
@@ -2580,6 +2587,7 @@
               "bytes",
               "largest_file",
               "has_contact_form",
+              "leads_to_contact_form",
               "near_a_limit"
             ],
             "type": "object"

@@ -303,31 +303,29 @@ pub async fn handle_form(ctx: &dyn Context, shared: &DevShared) -> OutputStream 
 
 async fn find_form(ctx: &dyn Context, shared: &DevShared) -> Result<ExportForm, Refusal> {
     let live = Live::hold(ctx, shared).await?;
+    form_in(ctx, &live.manifest).await
+}
+
+/// Where the contact form is in a site. Every page is read for it.
+pub(super) async fn form_in(
+    ctx: &dyn Context,
+    manifest: &GenerationManifest,
+) -> Result<ExportForm, Refusal> {
     let mut form = ExportForm {
         pages: Vec::new(),
         stays: Vec::new(),
         look_at: Vec::new(),
     };
-    for file in live.manifest.site.files.iter().filter(|f| is_page(&f.path)) {
-        let bytes = site_content(ctx, file).await?;
-        let (has_form, stays, still_mentions) = match std::str::from_utf8(&bytes) {
-            Ok(html) => {
-                let left = site_form::apply(html, &FormChoice::LeaveOut);
-                (
-                    site_form::has_form(html),
-                    left.still_has_form,
-                    left.still_mentions,
-                )
+    for file in manifest.site.files.iter().filter(|f| is_page(&f.path)) {
+        let found = site_form::look(&site_content(ctx, file).await?);
+        for (is_there, pages) in [
+            (found.can_be_replaced, &mut form.pages),
+            (found.stays, &mut form.stays),
+            (found.leads_there, &mut form.look_at),
+        ] {
+            if is_there {
+                pages.push(file.path.clone());
             }
-            Err(_) => (false, false, site_form::mentions(&bytes)),
-        };
-        if has_form {
-            form.pages.push(file.path.clone());
-        }
-        if stays {
-            form.stays.push(file.path.clone());
-        } else if still_mentions {
-            form.look_at.push(file.path.clone());
         }
     }
     Ok(form)
@@ -408,7 +406,7 @@ impl<'a> Live<'a> {
 }
 
 /// Whether the file at `path` is a page, and so can have the contact form.
-pub(super) fn is_page(path: &str) -> bool {
+fn is_page(path: &str) -> bool {
     let extension = Path::new(path).extension().and_then(|e| e.to_str());
     extension.is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
 }
@@ -435,14 +433,13 @@ async fn assemble_pages(
     for file in &files {
         let mut bytes = site_content(ctx, file).await?;
         if is_page(&file.path) {
+            let found = site_form::look(&bytes);
+            if found.stays || (found.can_be_replaced && *choice == FormChoice::Keep) {
+                form_in.push(file.path.as_str());
+            }
+            replaced |= found.can_be_replaced;
             if let Ok(html) = std::str::from_utf8(&bytes) {
-                let changed = site_form::apply(html, choice);
-                if changed.still_has_form {
-                    form_in.push(file.path.as_str());
-                } else {
-                    replaced |= site_form::has_form(html);
-                }
-                bytes = changed.html.into_bytes();
+                bytes = site_form::apply(html, choice).html.into_bytes();
             }
         }
         pages.push(Entry {
@@ -496,7 +493,8 @@ fn pages_readme(choice: &FormChoice, replaced: bool, form_in: &[&str]) -> String
     if !form_in.is_empty() {
         if *choice != FormChoice::Keep {
             readme.push_str(&format!(
-                "\nThe contact form is still in {}, because its end is missing there.\n",
+                "\nThe contact form is still in {}, because its end is missing \
+                 there or the page is not saved as UTF-8.\n",
                 form_in.join(", ")
             ));
         }
@@ -1180,7 +1178,7 @@ fn content_lost(what: &str, remedy: &str, error: WaferError) -> Refusal {
 /// window, and [`assemble`] holds it against a change that needs room
 /// ([`super::room`]). So content that is not there is lost like content that is
 /// damaged, and trying again does not help.
-pub(super) async fn site_content(ctx: &dyn Context, file: &FileEntry) -> Result<Vec<u8>, Refusal> {
+async fn site_content(ctx: &dyn Context, file: &FileEntry) -> Result<Vec<u8>, Refusal> {
     blobs::get(ctx, &file.sha256).await.map_err(|e| {
         let path = format!("{}{}", workspace::SITE_PREFIX, file.path);
         content_lost(&path, LOST_REMEDY, e)

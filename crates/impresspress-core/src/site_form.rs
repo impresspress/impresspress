@@ -7,6 +7,8 @@
 
 use std::str::FromStr;
 
+use icu_properties::{props::DefaultIgnorableCodePoint, CodePointSetData};
+
 use crate::{pages_site::CONTACT_FORM_SCRIPT, util::validate_email};
 
 /// The element of the form. Its content is the link that is there until the
@@ -46,13 +48,13 @@ impl FromStr for MailAddress {
     /// Spaces around it are not part of it: a phone's keyboard adds one. Nor
     /// are characters that nobody sees, which come along with a copied text.
     fn from_str(typed: &str) -> Result<Self, RefusedAddress> {
-        let address = typed.trim_matches(|c: char| c.is_whitespace() || is_unseen(c));
+        let address = typed.trim_matches(|c: char| c.is_whitespace() || is_invisible(c));
         validate_email(address).map_err(|_| RefusedAddress::NotAnAddress)?;
         let (_, domain) = address
             .split_once('@')
             .ok_or(RefusedAddress::NotAnAddress)?;
         if address.contains(['"', '<', '>', '\\', ',', ';', ':'])
-            || address.contains(is_unseen)
+            || address.contains(is_invisible)
             || domain.split('.').any(str::is_empty)
         {
             return Err(RefusedAddress::NotAnAddress);
@@ -64,16 +66,11 @@ impl FromStr for MailAddress {
     }
 }
 
-/// Whether `c` has no width or only sets the direction of a text.
-fn is_unseen(c: char) -> bool {
-    matches!(
-        c,
-        '\u{ad}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{feff}'
-    )
+/// Whether `c` is a character that shows as nothing, such as a zero-width space
+/// or a mark for the direction of a text: Unicode's
+/// `Default_Ignorable_Code_Point`.
+fn is_invisible(c: char) -> bool {
+    CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(c)
 }
 
 /// A page after [`apply`].
@@ -92,8 +89,40 @@ pub fn has_form(html: &str) -> bool {
     Tags::of(html).any(|tag| tag.opens(ELEMENT))
 }
 
+/// What a page has of the form when it goes where the form does not work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InPage {
+    /// It shows a form that [`apply`] can replace.
+    pub can_be_replaced: bool,
+    /// It shows a form that [`apply`] leaves: the end of it is missing, or the
+    /// page is not UTF-8.
+    pub stays: bool,
+    /// It names an address of the form outside of that, such as with a link of
+    /// its own.
+    pub leads_there: bool,
+}
+
+/// What `page` has of the form.
+pub fn look(page: &[u8]) -> InPage {
+    let Ok(html) = std::str::from_utf8(page) else {
+        let stays = has_form(&String::from_utf8_lossy(page));
+        return InPage {
+            can_be_replaced: false,
+            stays,
+            leads_there: !stays && mentions(page),
+        };
+    };
+    let forms = |html| Tags::of(html).filter(|tag| tag.opens(ELEMENT)).count();
+    let without = apply(html, &FormChoice::LeaveOut);
+    InPage {
+        can_be_replaced: forms(&without.html) < forms(html),
+        stays: without.still_has_form,
+        leads_there: !without.still_has_form && without.still_mentions,
+    }
+}
+
 /// Whether `text`, a page in any encoding, names an address of the form.
-pub fn mentions(text: &[u8]) -> bool {
+fn mentions(text: &[u8]) -> bool {
     text.windows(ADDRESSES.len())
         .enumerate()
         .any(|(at, part)| part == ADDRESSES && (at == 0 || !text[at - 1].is_ascii_alphanumeric()))
@@ -510,23 +539,33 @@ mod tests {
         assert!(format!("a{longest}").parse::<MailAddress>().is_err());
     }
 
-    const UNSEEN: [RangeInclusive<char>; 5] = [
+    const INVISIBLE: [RangeInclusive<char>; 9] = [
         '\u{ad}'..='\u{ad}',
+        '\u{34f}'..='\u{34f}',
+        '\u{61c}'..='\u{61c}',
+        '\u{180e}'..='\u{180e}',
         '\u{200b}'..='\u{200f}',
         '\u{202a}'..='\u{202e}',
-        '\u{2060}'..='\u{2069}',
+        '\u{2060}'..='\u{206f}',
+        '\u{fe00}'..='\u{fe0f}',
         '\u{feff}'..='\u{feff}',
     ];
+
+    /// What people copy, and the tags, of which there are many.
+    fn invisible() -> impl Iterator<Item = char> {
+        let tags = '\u{e0000}'..='\u{e007f}';
+        INVISIBLE.into_iter().flatten().chain(tags)
+    }
 
     /// They come along when an address is copied from a page or a document.
     #[test]
     fn what_nobody_sees_around_an_address_is_not_part_of_it() {
         let address = MailAddress("hello@bakery.example".into());
-        for unseen in UNSEEN.into_iter().flatten() {
+        for invisible in invisible() {
             for typed in [
-                format!("hello@bakery.example{unseen}"),
-                format!("{unseen}hello@bakery.example"),
-                format!(" {unseen} hello@bakery.example {unseen}\n"),
+                format!("hello@bakery.example{invisible}"),
+                format!("{invisible}hello@bakery.example"),
+                format!(" {invisible} hello@bakery.example {invisible}\n"),
             ] {
                 assert_eq!(typed.parse().as_ref(), Ok(&address), "{typed:?}");
             }
@@ -536,14 +575,61 @@ mod tests {
     /// The link would look right and lead to another address.
     #[test]
     fn what_nobody_sees_inside_an_address_is_refused() {
-        for unseen in UNSEEN.into_iter().flatten() {
+        for invisible in invisible() {
             for typed in [
-                format!("hel{unseen}lo@bakery.example"),
-                format!("hello@bak{unseen}ery.example"),
+                format!("hel{invisible}lo@bakery.example"),
+                format!("hello@bak{invisible}ery.example"),
             ] {
                 let refused = Err(RefusedAddress::NotAnAddress);
                 assert_eq!(typed.parse::<MailAddress>(), refused, "{typed:?}");
             }
+        }
+    }
+
+    /// Only a page whose form goes with a choice asks for one. The others are
+    /// named, because they have to be changed.
+    #[test]
+    fn a_page_shows_a_form_that_can_be_replaced_or_stays_or_only_leads_there() {
+        const LINK: &str = "<a href=\"/b/contact/form\">Write to us</a>";
+        let replaced = InPage {
+            can_be_replaced: true,
+            ..InPage::default()
+        };
+        let stays = InPage {
+            stays: true,
+            ..InPage::default()
+        };
+        let leads_there = InPage {
+            leads_there: true,
+            ..InPage::default()
+        };
+        let not_utf8 = |html: &str| [html.as_bytes(), b"\xe9"].concat();
+        let open = format!("<{ELEMENT}>{LINK}");
+        for (page, found) in [
+            (b"<h1>hi</h1>".to_vec(), InPage::default()),
+            (not_utf8("<h1>hi</h1>"), InPage::default()),
+            (CONTACT.into(), replaced),
+            (LINK.into(), leads_there),
+            (not_utf8(LINK), leads_there),
+            (open.clone().into(), stays),
+            (not_utf8(FORM), stays),
+            (
+                format!("{FORM}{LINK}").into(),
+                InPage {
+                    leads_there: true,
+                    ..replaced
+                },
+            ),
+            (
+                format!("{FORM}{open}").into(),
+                InPage {
+                    stays: true,
+                    ..replaced
+                },
+            ),
+        ] {
+            let html = String::from_utf8_lossy(&page);
+            assert_eq!(look(&page), found, "{html}");
         }
     }
 }

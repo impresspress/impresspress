@@ -27,7 +27,10 @@ const ANDROID_TABLET = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (K
 
 // The document as `online.rs` writes it, before the script has run. `copy` is
 // what the browser does with a text for its clipboard, if it has one.
-function page(userAgent, { maxTouchPoints = 0, copy = async () => {}, steps = true } = {}) {
+function page(
+  userAgent,
+  { maxTouchPoints = 0, coarse = false, platform, copy = async () => {}, steps = true } = {}
+) {
   const others = {
     open: true,
     summary: { textContent: 'Choose your system' },
@@ -56,7 +59,16 @@ function page(userAgent, { maxTouchPoints = 0, copy = async () => {}, steps = tr
   const listeners = [];
   const selected = [];
   const world = vm.createContext({
-    navigator: { userAgent, maxTouchPoints, ...(copy && { clipboard: { writeText: copy } }) },
+    navigator: {
+      userAgent,
+      maxTouchPoints,
+      ...(platform && { userAgentData: { platform } }),
+      ...(copy && { clipboard: { writeText: copy } }),
+    },
+    matchMedia: (query) => {
+      assert.equal(query, '(pointer: coarse)');
+      return { matches: coarse };
+    },
     getSelection: () => ({ selectAllChildren: (element) => selected.push(element) }),
     document: {
       getElementById: (id) => (steps ? elements[id] : null),
@@ -64,8 +76,8 @@ function page(userAgent, { maxTouchPoints = 0, copy = async () => {}, steps = tr
     },
   });
   vm.runInContext(source, world);
+  const status = { textContent: '' };
   const press = async () => {
-    const status = { textContent: '' };
     const button = { dataset: { copies: 'online-linux-amd64' }, nextElementSibling: status };
     assert.deepEqual(listeners.map((it) => it.type), ['click']);
     await listeners[0].listener({
@@ -73,7 +85,7 @@ function page(userAgent, { maxTouchPoints = 0, copy = async () => {}, steps = tr
     });
     return status.textContent;
   };
-  return { elements, others, shown, selected, listeners, press };
+  return { elements, others, shown, selected, listeners, press, status };
 }
 
 test('the lines are for the system of this browser', () => {
@@ -81,6 +93,8 @@ test('the lines are for the system of this browser', () => {
     [MAC, 'darwin-arm64'],
     [WINDOWS, 'windows-amd64'],
     [LINUX, 'linux-amd64'],
+    [LINUX.replace('x86_64', 'aarch64'), 'linux-arm64'],
+    [LINUX.replace('x86_64', 'armv7l'), 'linux-arm64'],
   ]) {
     const { shown, others, elements } = page(userAgent);
     assert.deepEqual(shown, [system]);
@@ -92,7 +106,10 @@ test('the lines are for the system of this browser', () => {
     assert.equal(elements['online-steps'].open, true);
   }
   // Windows with a screen to touch is still a computer.
-  assert.deepEqual(page(WINDOWS, { maxTouchPoints: 10 }).shown, ['windows-amd64']);
+  assert.deepEqual(page(WINDOWS, { maxTouchPoints: 10, coarse: true }).shown, ['windows-amd64']);
+  assert.deepEqual(page(LINUX, { maxTouchPoints: 10 }).shown, ['linux-amd64']);
+  // Without one it is no tablet, whatever it is pointed at with.
+  assert.deepEqual(page(LINUX, { coarse: true }).shown, ['linux-amd64']);
 });
 
 test('where the system cannot be told, all are there to choose from', () => {
@@ -103,19 +120,28 @@ test('where the system cannot be told, all are there to choose from', () => {
   assert.equal(elements['online-phone'].hidden, true);
 });
 
-function needsAComputer(userAgent, maxTouchPoints) {
-  const { shown, elements } = page(userAgent, { maxTouchPoints });
+function needsAComputer(userAgent, device) {
+  const { shown, elements } = page(userAgent, device);
   assert.equal(elements['online-phone'].hidden, false);
   assert.equal(elements['online-steps'].open, false);
   assert.deepEqual(shown, []);
 }
 
 test('a phone is told it needs a computer', () => {
-  for (const userAgent of [IPHONE, ANDROID, ANDROID_TABLET]) needsAComputer(userAgent, 5);
+  // The last is a phone that names no system.
+  const other = 'Mozilla/5.0 (Mobile; rv:140.0) Gecko/140.0 Firefox/140.0';
+  for (const userAgent of [IPHONE, ANDROID, ANDROID_TABLET, other]) {
+    needsAComputer(userAgent, { maxTouchPoints: 5, coarse: true });
+  }
 });
 
 test('an iPad that says it is a Mac is a tablet', () => {
-  needsAComputer(MAC, 5);
+  needsAComputer(MAC, { maxTouchPoints: 5 });
+});
+
+test('an Android tablet that says it is Linux is a tablet', () => {
+  needsAComputer(LINUX, { maxTouchPoints: 5, coarse: true });
+  needsAComputer(LINUX, { platform: 'Android' });
 });
 
 test('the lines can be copied', async () => {
@@ -124,6 +150,17 @@ test('the lines can be copied', async () => {
   assert.equal(await press(), 'Copied.');
   assert.deepEqual(copied, ['mkdir my-site\ncd my-site']);
   assert.deepEqual(selected, []);
+});
+
+test('what was said about the last copy goes when the button is pressed again', async () => {
+  let done;
+  const waits = () => new Promise((resolve) => (done = resolve));
+  const { press, status } = page(LINUX, { copy: waits });
+  status.textContent = 'Copied.';
+  const pressed = press();
+  assert.equal(status.textContent, '');
+  done();
+  assert.equal(await pressed, 'Copied.');
 });
 
 test('where the browser does not copy, the lines are selected and it says so', async () => {

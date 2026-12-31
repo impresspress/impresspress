@@ -9,16 +9,30 @@
 
   const find = (id) => document.getElementById(id);
 
+  // Whether a finger is what this device is used with first. A laptop with a
+  // screen to touch has its touchpad for that.
+  const isForFingers = (maxTouchPoints) =>
+    maxTouchPoints > 0 && matchMedia('(pointer: coarse)').matches;
+
   // The package for a browser's system, 'phone' for a device the program does
   // not run on, or nothing where it cannot be told. An iPad says it is a Mac,
-  // and no Mac has a screen to touch. No browser tells an Apple chip from an
-  // Intel processor.
-  const systemOf = ({ userAgent, maxTouchPoints }) => {
+  // and no Mac has a screen to touch; an Android tablet that asks for the pages
+  // of a computer says it is Linux. No browser tells an Apple chip from an
+  // Intel processor, and not every one names an ARM processor.
+  const systemOf = ({ userAgent, userAgentData, maxTouchPoints }) => {
     const mac = userAgent.includes('Macintosh');
-    if (/Android|iPhone|iPad|Mobi/.test(userAgent) || (mac && maxTouchPoints > 1)) return 'phone';
+    if (
+      userAgentData?.platform === 'Android' ||
+      /Android|iPhone|iPad|Mobi/.test(userAgent) ||
+      (mac && maxTouchPoints > 1)
+    ) {
+      return 'phone';
+    }
     if (mac) return 'darwin-arm64';
     if (userAgent.includes('Windows')) return 'windows-amd64';
-    return userAgent.includes('Linux') ? 'linux-amd64' : null;
+    if (!userAgent.includes('Linux')) return null;
+    if (/aarch64|arm/.test(userAgent)) return 'linux-arm64';
+    return isForFingers(maxTouchPoints) ? 'phone' : 'linux-amd64';
   };
 
   // A page that could not say where the site can go has none of this.
