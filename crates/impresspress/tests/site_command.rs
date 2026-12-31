@@ -87,6 +87,11 @@ impl Folder {
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stderr(Stdio::piped());
+        // Only a run that measures coverage has it. Without it the program would
+        // write its measurements to its folder, or an error to what it says.
+        if let Some(file) = std::env::var_os("LLVM_PROFILE_FILE") {
+            program.env("LLVM_PROFILE_FILE", file);
+        }
         program
     }
 
