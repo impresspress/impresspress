@@ -327,11 +327,11 @@ test('put it online shows the places', async ({ page, context, isMobile }) => {
     'At a web host you have',
   ]);
   const firstStep = page.getByRole('heading', { name: '1. Start the program' });
-  await expect(page.getByText('You need a computer for this one.')).toBeVisible({
+  await expect(page.getByText('You need a computer that runs your site.')).toBeVisible({
     visible: isMobile,
   });
   await expect(firstStep).toBeVisible({ visible: !isMobile });
-  if (isMobile) await page.getByText('The steps', { exact: true }).click();
+  if (isMobile) await page.getByText('Steps 1 and 2: on the computer where your site runs').click();
   else {
     // The browser of this project says it runs on Windows.
     await expect(page.locator('pre:visible')).toHaveCount(1);
@@ -346,6 +346,12 @@ test('put it online shows the places', async ({ page, context, isMobile }) => {
     await page.getByText('Another system').click();
   }
   await expect(firstStep).toBeVisible();
+  // The last step is where the site is, on a phone too. The zip is the other way.
+  await expect(page.getByRole('heading', { name: '3. Bring your site there' })).toBeVisible();
+  await expect(page.getByLabel('The address of your site')).toHaveValue(
+    isMobile ? '' : 'http://localhost:8090',
+  );
+  await page.getByText('Another way: with a zip').click();
 
   const sticksOut = () =>
     page.evaluate(() => {
@@ -377,7 +383,7 @@ test('put it online shows the places', async ({ page, context, isMobile }) => {
   // There is room left for words, not a column of letters.
   expect((await page.locator('pre:visible').first().boundingBox())!.width).toBeGreaterThan(130);
   await larger.evaluate((style: Element) => style.remove());
-  const controls = page.locator('main').locator('.btn:visible, summary:visible');
+  const controls = page.locator('main').locator('.btn:visible, input:visible, summary:visible');
   for (const control of await controls.all()) {
     // A mouse needs less than a finger.
     expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(isMobile ? 44 : 24);

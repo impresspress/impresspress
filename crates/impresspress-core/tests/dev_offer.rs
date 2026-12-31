@@ -1574,6 +1574,7 @@ async fn every_module_of_the_page_about_going_online_is_served() {
     let ctx = sandbox(Offer::Pages).await;
     let mut to_look_at = vec!["online.js".to_string()];
     let mut served = Vec::new();
+    let imports = regex::Regex::new(r"(?m)^import .* from '\./(.*)';$").expect("a pattern");
     while let Some(name) = to_look_at.pop() {
         if served.contains(&name) {
             continue;
@@ -1586,7 +1587,6 @@ async fn every_module_of_the_page_about_going_online_is_served() {
             "{name}"
         );
         let text = String::from_utf8(script.body).expect("text");
-        let imports = regex::Regex::new(r"(?m)^import .* from '\./(.*)';$").expect("a pattern");
         to_look_at.extend(
             imports
                 .captures_iter(&text)

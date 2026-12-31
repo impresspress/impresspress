@@ -8,7 +8,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { pack } from '../../../../ui/assets/test/pack.mjs';
-import { settle, start } from './load.mjs';
+import { start } from './load.mjs';
 
 const SYSTEMS = ['darwin-arm64', 'darwin-amd64', 'windows-amd64', 'linux-amd64', 'linux-arm64'];
 
@@ -164,12 +164,10 @@ function page(
     find('address').fire('input');
   };
   const submit = () => find('hand-over').fire('submit');
-  /** What the site in the tab says, at `origin`. */
+  /** What the site in the tab says, at `origin`, until the page has answered. */
   const says = async (what, origin, more = {}) => {
     const data = { type: `impresspress-site:${what}`, protocol: 1, ...more };
-    for (const hear of [...hears]) hear({ source: site, origin, data });
-    // A zip is unpacked in many small steps.
-    for (let n = 0; n < 50; n += 1) await settle();
+    await Promise.all([...hears].map((hear) => hear({ source: site, origin, data })));
   };
   /** What of the buttons below the state is there. */
   const offered = () => ['look', 'use', 'done'].filter((it) => !find(it).hidden);

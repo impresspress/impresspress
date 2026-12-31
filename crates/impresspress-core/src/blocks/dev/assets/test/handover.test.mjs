@@ -23,7 +23,11 @@ function page(t, { files = async () => pages(), opens = true } = {}) {
   let hear;
   const site = () => {
     const sent = [];
-    return { sent, focus() {}, postMessage: (message, address) => sent.push([address, message]) };
+    return {
+      sent,
+      focus: () => log.push('focus'),
+      postMessage: (message, address) => sent.push([address, message]),
+    };
   };
   const tab = site();
   const window = {
@@ -59,10 +63,10 @@ function page(t, { files = async () => pages(), opens = true } = {}) {
 const rounds = ({ sent }) => sent.map(([, message]) => message.round);
 const text = ([, { files }]) => new TextDecoder().decode(files[0].bytes);
 
-test('the tab opens before anything is awaited', (t) => {
+test('the tab opens and comes to the front before anything is awaited', (t) => {
   const { handing, log, states } = page(t);
   handing.open();
-  assert.deepEqual(log, [`open ${SITE}/b/site impresspress-site`, 'read']);
+  assert.deepEqual(log, [`open ${SITE}/b/site impresspress-site`, 'focus', 'read']);
   assert.deepEqual(states, ['waiting']);
 });
 
@@ -211,7 +215,9 @@ test('an old browser is told before a tab opens', (t) => {
 
 test('nothing more is handed over after it was stopped', async (t) => {
   let come;
-  const { handing, tab, states, says } = page(t, { files: () => new Promise((it) => (come = it)) });
+  const { handing, tab, log, states, says } = page(t, {
+    files: () => new Promise((it) => (come = it)),
+  });
   handing.open();
   await says(ready(7));
   handing.stop();
@@ -220,4 +226,5 @@ test('nothing more is handed over after it was stopped', async (t) => {
   await says(ready(8));
   t.mock.timers.tick(20_000);
   assert.deepEqual([tab.sent, [...new Set(states)]], [[], ['waiting']]);
+  assert.equal(log.filter((it) => it === 'read').length, 1, 'and nothing is read for it');
 });
