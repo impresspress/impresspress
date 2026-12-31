@@ -15,7 +15,8 @@ mod pages;
 pub mod service;
 
 use service::{
-    ImportRequest, Imported, ListQuery, MessageList, MessageRequest, NotImported, Refusal,
+    Deleted, ImportRequest, Imported, ListQuery, MessageList, MessageRequest, NewMessages,
+    NotImported, Refusal, SeenRequest,
 };
 use wafer_run::{
     context::Context, BlockInfo, CollectionSchema, HttpMethod, InputStream, InstanceMode, Message,
@@ -43,6 +44,9 @@ enum Route {
     Post,
     List,
     Import,
+    CountNew,
+    MarkSeen,
+    Delete,
 }
 
 /// The block's HTTP surface: what `handle()` dispatches on and what
@@ -79,7 +83,33 @@ const ROUTES: &[EndpointRoute<Route>] = &[
         .input(request_schema_of::<ImportRequest>)
         .output(response_schema_of::<Imported>)
         .tags(&["contact"]),
+    EndpointRoute::admin(HttpMethod::Get, NEW, Route::CountNew)
+        .summary("How many messages are new: sent with the form, and not marked as seen")
+        .output(response_schema_of::<NewMessages>)
+        .tags(&["contact"]),
+    EndpointRoute::admin(HttpMethod::Post, SEEN, Route::MarkSeen)
+        .summary("Mark the messages that were shown as seen, 1 to 100 at a time")
+        .input(request_schema_of::<SeenRequest>)
+        .tags(&["contact"]),
+    EndpointRoute::admin(
+        HttpMethod::Delete,
+        "/b/contact/api/messages/{id}",
+        Route::Delete,
+    )
+    .summary("Delete a message for good")
+    .path_params(message_path_schema)
+    .description("200 also when it is not there any more")
+    .output(response_schema_of::<Deleted>)
+    .tags(&["contact"]),
 ];
+
+fn message_path_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["id"],
+        "properties": { "id": { "type": "string", "description": "The id of the message" } }
+    })
+}
 
 /// The answer to a message that was taken.
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -96,6 +126,10 @@ struct WrongFields {
 
 /// Where messages of another site are taken in.
 pub const IMPORT: &str = "/b/contact/api/messages/import";
+/// Where the new messages are counted.
+pub const NEW: &str = "/b/contact/api/messages/new";
+/// Where they are marked as seen.
+pub const SEEN: &str = "/b/contact/api/messages/seen";
 
 crate::impresspress_feature_block! {
     /// The contact form and its messages (`impresspress/contact`).
@@ -121,7 +155,7 @@ crate::impresspress_feature_block! {
         .category(wafer_run::BlockCategory::Feature)
         .description(
             "A ready-made contact form for any page: name, e-mail address and message. \
-             Messages are kept for the administrator to read. A visitor can send 3 an hour, \
+             Messages are kept for the administrator to read and delete. A visitor can send 3 an hour, \
              a site takes 100.",
         )
         .endpoints(endpoint_match::declare(ROUTES))
@@ -143,6 +177,15 @@ crate::impresspress_feature_block! {
                 Err(e) => crud::db_error_internal(e, "contact: the messages were not read"),
             },
             Route::Import => import(ctx, &msg, input).await,
+            Route::CountNew => match service::count_new(ctx).await {
+                Ok(new) => ok_json(&new),
+                Err(e) => crud::db_error_internal(e, "contact: the new messages were not counted"),
+            },
+            Route::MarkSeen => mark_seen(ctx, &msg, input).await,
+            Route::Delete => match service::delete(ctx, msg.var("id")).await {
+                Ok(deleted) => ok_json(&deleted),
+                Err(e) => crud::db_error_internal(e, "contact: the message was not deleted"),
+            },
         }
     },
     lifecycle: |_this, ctx, event| {
@@ -224,6 +267,26 @@ async fn import(ctx: &dyn Context, msg: &Message, input: InputStream) -> OutputS
         }
         Ok(Err(NotImported::Wrong(wrong))) => ResponseBuilder::new().status(400).json(&wrong),
         Err(e) => crud::db_error_internal(e, "contact: the messages were not all stored"),
+    }
+}
+
+/// `POST /b/contact/api/messages/seen`.
+async fn mark_seen(ctx: &dyn Context, msg: &Message, input: InputStream) -> OutputStream {
+    if !is_media_type(msg.header("content-type"), "application/json") {
+        return err_unsupported_media_type("Content-Type must be application/json");
+    }
+    let body = match input.collect_to_bytes().await {
+        Ok(body) => body,
+        Err(e) => return OutputStream::error(e),
+    };
+    let marked = match serde_json::from_slice::<SeenRequest>(&body) {
+        Ok(seen) => service::mark_seen(ctx, &seen).await,
+        Err(_) => Ok(false),
+    };
+    match marked {
+        Ok(true) => ResponseBuilder::new().status(204).empty(),
+        Ok(false) => err_bad_request("`ids` must be a list of 1 to 100 ids of messages"),
+        Err(e) => crud::db_error_internal(e, "contact: the messages were not marked as seen"),
     }
 }
 

@@ -1726,6 +1726,8 @@ export interface paths {
         get: {
             parameters: {
                 query?: {
+                    before?: string;
+                    before_id?: string;
                     limit?: number;
                     offset?: number;
                 };
@@ -1742,6 +1744,11 @@ export interface paths {
                     };
                     content: {
                         "application/json": {
+                            /**
+                             * @description When this was read (RFC 3339). A message with a later `seen_at` was new
+                             *     then.
+                             */
+                            listed_at: string;
                             /** @description The messages, newest first. */
                             messages: {
                                 /** @description When the message was sent (RFC 3339). */
@@ -1754,6 +1761,11 @@ export interface paths {
                                 message: string;
                                 /** @description The visitor's name. */
                                 name: string;
+                                /**
+                                 * @description When it was marked as seen (RFC 3339), and `null` while it is new. Empty
+                                 *     for one that never was new, such as one of another site.
+                                 */
+                                seen_at: string | null;
                             }[];
                             /**
                              * Format: int64
@@ -1808,6 +1820,55 @@ export interface paths {
             };
         };
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/b/contact/api/messages/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete a message for good
+         * @description 200 also when it is not there any more
+         */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description Whether the message was there until now. */
+                            deleted: boolean;
+                            /**
+                             * Format: int64
+                             * @description How many messages there are after it.
+                             */
+                            total: number;
+                        };
+                    };
+                };
+            };
+        };
         options?: never;
         head?: never;
         patch?: never;
@@ -1873,6 +1934,89 @@ export interface paths {
                             stored: number;
                         };
                     };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/b/contact/api/messages/new": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** How many messages are new: sent with the form, and not marked as seen */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /**
+                             * Format: int64
+                             * @description Those that came in with the form and were not marked as seen.
+                             */
+                            new: number;
+                        };
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/b/contact/api/messages/seen": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mark the messages that were shown as seen, 1 to 100 at a time */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        /** @description Their ids. All others stay as they are. */
+                        ids: string[];
+                    };
+                };
+            };
+            responses: {
+                /** @description Successful response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
                 };
             };
         };

@@ -1,3 +1,4 @@
+DELETE /b/site/api/messages/{id}
 DELETE /b/site/api/session
 GET /
 GET /**
@@ -19,6 +20,7 @@ POST /b/site/api/check
 POST /b/site/api/code
 POST /b/site/api/key
 POST /b/site/api/messages
+POST /b/site/api/seen
 POST /b/site/api/session
 POST /b/site/api/undo
 POST /b/site/api/versions

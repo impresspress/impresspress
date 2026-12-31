@@ -2,7 +2,16 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Locator, Page, TestInfo } from '@playwright/test';
-import { button, expect, heading, isFitForAPhone, makeKey, test } from './fixtures/owner-page';
+import {
+  button,
+  expect,
+  heading,
+  isFitForAPhone,
+  makeKey,
+  signIn,
+  status,
+  test,
+} from './fixtures/owner-page';
 
 /**
  * The messages of the contact form on the page of a site's owner
@@ -82,6 +91,30 @@ const messages = (count: number, more: Partial<Message> = {}): Message[] =>
     ...more,
   }));
 
+/** Send `texts` with the site's contact form, as a visitor whose name is Ada. */
+async function write(page: Page, ...texts: string[]) {
+  const statuses = await page.evaluate(async (texts) => {
+    const statuses = [];
+    for (const message of texts) {
+      const answer = await fetch('/b/contact/api/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          name: 'Ada',
+          email: 'ada@example.com',
+          message,
+        }),
+      });
+      statuses.push(answer.status);
+    }
+    return statuses;
+  }, texts);
+  expect(statuses).toEqual(texts.map(() => 201));
+}
+
 const LONG = /This message is long/;
 
 const items = (page: Page) => page.getByRole('listitem');
@@ -99,7 +132,7 @@ test('a message from the contact page is read with the key', async ({
   await shoot(page, testInfo, 'site');
   await isFitForAPhone(page);
   await open(page);
-  await expect(page.getByText('No messages yet.')).toBeVisible();
+  await expect(page.getByText('There are no messages.')).toBeVisible();
   await expect(items(page)).toHaveCount(0);
   await expect(button(page, 'Show older messages')).toHaveCount(0);
   await isFitForAPhone(page);
@@ -327,6 +360,203 @@ test('the older messages come 50 at a time, and none is lost or doubled', async 
   await expect(page.getByRole('status')).toBeEmpty();
   await expect(items(page)).toHaveCount(50);
   await expect(older).toBeVisible();
+});
+
+const toDelete = (item: Locator) => item.getByRole('button', { name: /^Delete the message from/ });
+const question = (page: Page) => page.getByRole('group', { name: /^Delete the message from/ });
+const yes = (page: Page) => button(page, 'Delete the message');
+
+test('a message is deleted after a question, and the list goes on there', async ({
+  page,
+  site,
+}, testInfo) => {
+  await makeKey(page, site);
+  await takeIn(page, messages(3));
+  await open(page);
+  const middle = items(page).nth(1);
+  const press = toDelete(middle);
+  await press.scrollIntoViewIfNeeded();
+  const before = (await press.boundingBox())!;
+  // Two presses at the same place, by mistake.
+  await press.dblclick();
+  await expect(question(page)).toContainText(
+    'Delete the message from \u2068Visitor 2\u2069? This cannot be undone.',
+  );
+  await expect(question(page)).toBeFocused();
+  const after = (await yes(page).boundingBox())!;
+  expect(after.y).toBeGreaterThanOrEqual(before.y + before.height);
+  await isFitForAPhone(page);
+  await shoot(page, testInfo, 'delete-question');
+  await button(page, 'Keep the message').click();
+  await expect(question(page)).toHaveCount(0);
+  await expect(toDelete(middle)).toBeFocused();
+  await expect(items(page)).toHaveCount(3);
+
+  await toDelete(middle).click();
+  await yes(page).click();
+  await expect(status(page)).toHaveText('Deleted: the message from \u2068Visitor 2\u2069.');
+  await expect(items(page).getByRole('heading')).toHaveText(['Visitor 3', 'Visitor 1']);
+  await expect(items(page).nth(1)).toBeFocused();
+  await expect(status(page)).toBeInViewport();
+  // What says it does not hide where one is.
+  const says = (await status(page).boundingBox())!;
+  const next = (await items(page).nth(1).boundingBox())!;
+  expect(next.y).toBeGreaterThanOrEqual(says.y + says.height - 1);
+  await expect(page.getByText('2 messages, the newest first.')).toBeVisible();
+  await isFitForAPhone(page);
+  await shoot(page, testInfo, 'deleted');
+
+  for (const name of ['Visitor 3', 'Visitor 1']) {
+    await toDelete(items(page).filter({ hasText: name })).click();
+    await yes(page).click();
+    await expect(status(page)).toContainText(name);
+  }
+  await expect(page.getByText('There are no messages.')).toBeVisible();
+  await expect(heading(page)).toBeFocused();
+  await shoot(page, testInfo, 'deleted-all');
+  await button(page, 'Look for new messages').click();
+  await expect(status(page)).toBeEmpty();
+  await expect(items(page)).toHaveCount(0);
+});
+
+test('an answer that is lost leaves the message there, and asking again is safe', async ({
+  page,
+  site,
+}, testInfo) => {
+  await makeKey(page, site);
+  await takeIn(page, messages(2));
+  await open(page);
+  let asked = 0;
+  let answer = () => {};
+  const held = new Promise<void>((resolve) => (answer = resolve));
+  await page.route('**/b/site/api/messages/*', async (route) => {
+    asked += 1;
+    await held;
+    // The site deletes it, and nobody hears it.
+    await route.fetch();
+    await route.abort();
+  });
+  await toDelete(items(page).first()).click();
+  await yes(page).dblclick();
+  await expect(status(page)).toHaveText('One moment…');
+  // Until the answer is there nothing else can be pressed.
+  await expect(page.locator('main button:enabled')).toHaveCount(0);
+  answer();
+  await expect(status(page)).toContainText('the message may already be deleted.');
+  await expect(items(page)).toHaveCount(2);
+  await expect(question(page)).toBeFocused();
+  expect(asked).toBe(1);
+  await isFitForAPhone(page);
+  await shoot(page, testInfo, 'delete-no-answer');
+  await page.unroute('**/b/site/api/messages/*');
+  await yes(page).click();
+  await expect(status(page)).toContainText('Deleted: ');
+  await expect(items(page)).toHaveCount(1);
+  await button(page, 'Look for new messages').click();
+  await expect(page.getByText('1 message.')).toBeVisible();
+
+  await toDelete(items(page).first()).click();
+  await page.context().clearCookies();
+  await yes(page).click();
+  await expect(heading(page)).toHaveText('Open your site');
+  await expect(status(page)).toContainText('You were signed out.');
+});
+
+test('two tabs that delete show every message that is left, once', async ({ page, site }) => {
+  await makeKey(page, site);
+  await takeIn(page, messages(60));
+  await open(page);
+  const other = await page.context().newPage();
+  await other.goto(`${site.address}/b/site`);
+  await open(other);
+  // The last one that the first tab shows, and two before it.
+  for (const name of ['Visitor 11', 'Visitor 12', 'Visitor 60']) {
+    const item = items(other).filter({
+      has: other.getByRole('heading', { name, exact: true }),
+    });
+    await toDelete(item).click();
+    await yes(other).click();
+    await expect(status(other)).toContainText(name);
+  }
+  await button(page, 'Show older messages').click();
+  await expect(items(page)).toHaveCount(60);
+  await expect(page.getByText('57 messages, the newest first.')).toBeVisible();
+  const names = await items(page).getByRole('heading').allInnerTexts();
+  expect(names).toEqual(messages(60).map((it) => it.name));
+  // It is gone already, which is what was wanted.
+  await toDelete(items(page).first()).click();
+  await yes(page).click();
+  await expect(status(page)).toContainText('Deleted: ');
+});
+
+test('the site says how many messages are new, until the list has shown them', async ({
+  page,
+  site,
+  browser,
+}, testInfo) => {
+  const { key } = await makeKey(page, site);
+  await takeIn(page, messages(1));
+  await write(page, 'A cake for twelve, please.', 'And bread.');
+  await page.reload();
+  await button(page, 'Read your messages (2 new)').waitFor();
+  await isFitForAPhone(page);
+  await shoot(page, testInfo, 'site-new');
+
+  const seen = page.waitForResponse('**/b/site/api/seen');
+  await button(page, 'Read your messages (2 new)').click();
+  expect((await seen).status()).toBe(204);
+  const marked = items(page).filter({
+    has: page.getByText('New', { exact: true }),
+  });
+  await expect(marked).toHaveCount(2);
+  await expect(items(page)).toHaveCount(3);
+  await isFitForAPhone(page);
+  await shoot(page, testInfo, 'new');
+
+  // One comes in while the list is open: it is new on another device too.
+  await write(page, 'And butter.');
+  const phone = await (await browser.newContext()).newPage();
+  await phone.goto(`${site.address}/b/site`);
+  await signIn(phone, key);
+  await expect(button(phone, 'Read your messages (1 new)')).toBeVisible();
+  await phone.context().close();
+  let pass = () => {};
+  const held = new Promise<void>((resolve) => (pass = resolve));
+  await page.route('**/b/site/api/seen', async (route) => {
+    await held;
+    await route.continue();
+  });
+  await button(page, 'Look for new messages').click();
+  await expect(items(page)).toHaveCount(4);
+  await expect(marked).toHaveCount(3);
+  // Back before the site knows what was shown: it is waited for.
+  await button(page, 'Back to your site').click();
+  await expect(status(page)).toHaveText('One moment…');
+  pass();
+  await expect(page.getByRole('button', { name: /^Read your messages/ })).toHaveText(
+    'Read your messages',
+  );
+  await open(page);
+  await expect(items(page)).toHaveCount(4);
+  await expect(marked).toHaveCount(0);
+});
+
+test('everything of a message is there with large letters', async ({ page, site }, testInfo) => {
+  await makeKey(page, site);
+  await write(page, 'A cake for twelve, please.');
+  await takeIn(page, messages(1, { name: 'N'.repeat(100) }));
+  await page.reload();
+  await page.addStyleTag({ content: 'html { font-size: 200%; }' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await shoot(page, testInfo, 'large-site');
+  await button(page, 'Read your messages (1 new)').click();
+  await toDelete(items(page).last()).click();
+  const widest = await page.evaluate(() => document.documentElement.scrollWidth);
+  expect(widest).toBeLessThanOrEqual(390);
+  await shoot(page, testInfo, 'large-question');
+  await yes(page).click();
+  await expect(status(page)).toContainText('Deleted: ');
+  await shoot(page, testInfo, 'large-deleted');
 });
 
 test('somebody who was signed out in between is asked for the key', async ({
