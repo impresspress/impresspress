@@ -68,7 +68,7 @@ const LOG: &str = "warn,wafer_block_cors=error";
 pub(super) const LOCK_FILE: &str = "site.lock";
 
 /// The same of the file for the link, when there is no terminal to show it on.
-pub(super) const LINK_FILE: &str = "link-to-the-key.txt";
+const LINK_FILE: &str = "link-to-the-key.txt";
 
 /// What the command was given.
 pub struct Options {
