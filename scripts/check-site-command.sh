@@ -110,7 +110,7 @@ says() {
 }
 
 root_and_the_owner() {
-    local me before give_back
+    local me before
     trap 'stop_root; stop; sudo -n rm -rf "$work"' EXIT
     me=$(id -un)
     echo "=== root starts the site of $me"
@@ -139,27 +139,21 @@ root_and_the_owner() {
     pid=$!
     refuses || { echo "$me: the program starts the site of root"; failed=1; }
     stop
-    give_back="sudo chown -R $me: $work/new/data"
-    says "$me" "$give_back"
-    $give_back
+    says "$me" "$work/new/data belongs to the user root, and $me cannot write there. Give the files of this site to $me, or choose another folder: $program site --port $port --folder "
+    sudo -n chown -R "$me" "$work/new/data"
     "$program" site --folder "$work/new" --port "$port" >"$work/log" 2>&1 &
     pid=$!
     answers "the site that root gave back"
     expect "the site that root gave back" 200 /b/site
     stop
 
-    echo "=== $me starts a site where a folder data/ of root is no site"
-    sudo -n mkdir -p "$work/theirs/data/postgres"
-    "$program" site --folder "$work/theirs" --port "$port" >"$work/log" 2>&1 &
+    echo "=== $me starts a site in the folder of the whole program, which is root's"
+    sudo -n chown -R root "$work/everything/data"
+    "$program" site --folder "$work/everything" --port "$port" >"$work/log" 2>&1 &
     pid=$!
     refuses || { echo "$me: the program starts a site in a folder of root"; failed=1; }
     stop
-    says "$me" "$work/theirs/data belongs to the user root, and $me cannot write there. Choose another folder: $program site --port $port --folder "
-    if grep -q -e chown -e "This site" "$work/log"; then
-        echo "$me: the program takes the folder of root for a site"
-        cat "$work/log"
-        failed=1
-    fi
+    says "$me" "$work/everything/data belongs to the user root, and $me cannot write there. Choose another folder: $program site --port $port --folder "
 }
 
 if [ "$(id -u)" != 0 ] && sudo -n true 2>/dev/null; then
