@@ -86,6 +86,30 @@ fn every_seed_prompt_names_only_tools_the_page_has() {
     }
 }
 
+/// The suggested task is a shop. Whoever hands it to an assistant hears before
+/// it is built that it stays in this browser, and the welcome page promises
+/// nothing else.
+#[test]
+fn no_seed_promises_that_a_shop_goes_online() {
+    for (path, text) in seed_files("sandbox.json") {
+        let sandbox: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        let prompt = sandbox["suggested_prompt"].as_str().expect("a prompt");
+        let asks = "First tell me that it cannot go online yet, and ask whether I want it all \
+                    the same.";
+        let builds = prompt.find("site/index.html").expect("the first page");
+        assert!(
+            prompt.find(asks).is_some_and(|at| at < builds),
+            "{}: {prompt}",
+            path.display()
+        );
+    }
+    for (path, page) in seed_files("site/index.html") {
+        for promise in ["static host", "goes live"] {
+            assert!(!page.contains(promise), "{}: {promise}", path.display());
+        }
+    }
+}
+
 #[test]
 fn every_seed_guide_names_only_tools_the_page_has() {
     let published = published();
