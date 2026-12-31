@@ -307,6 +307,20 @@ test('the site is not on this phone', () => {
   assert.deepEqual(site.opened, []);
 });
 
+test('an address that only the computer has is said on a phone while it is typed', () => {
+  for (const typed of ['localhost:8090', 'http://127.0.0.1:8090/b/site']) {
+    const tab = page(IPHONE, { maxTouchPoints: 5, coarse: true });
+    tab.paste(typed);
+    assert.match(said(tab), /^Only the computer where the program runs can open that address\./);
+    assert.equal(tab.find('address').getAttribute('aria-invalid'), 'true');
+    tab.paste('https://bakery.example');
+    assert.deepEqual([said(tab), tab.find('address').getAttribute('aria-invalid')], ['', null]);
+  }
+  const computer = page(LINUX);
+  computer.paste('localhost:8090');
+  assert.equal(said(computer), '');
+});
+
 test('the code is in no field, storage or request', async () => {
   for (const [pasted, address] of [
     [`http://localhost:8090/b/site#${CODE}`, 'http://localhost:8090'],

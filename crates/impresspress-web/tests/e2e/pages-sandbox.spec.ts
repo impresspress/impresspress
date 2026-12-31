@@ -460,7 +460,16 @@ test('a phone does not zoom into a field', async ({ page, hasTouch }) => {
   await enter(page);
   for (const path of ['/b/dev', '/b/contact/form', '/contact.html']) {
     await page.goto(path);
-    const fields = page.locator(':is(input, select, textarea):visible:not([tabindex="-1"])');
+    if (path === '/b/dev') {
+      // The question about the contact form comes later than the page, and its
+      // field for an address after this answer.
+      await page.getByLabel('A link for e-mail').check();
+      await expect(page.locator('#dev-form-address')).toBeVisible();
+    }
+    // Nobody types into a radio button or a checkbox.
+    const fields = page.locator(
+      ':is(input:not([type="radio"], [type="checkbox"]), select, textarea):visible:not([tabindex="-1"])',
+    );
     await expect(fields.first()).toBeVisible();
     for (const field of await fields.all()) {
       const size = await field.evaluate((element) => parseFloat(getComputedStyle(element).fontSize));

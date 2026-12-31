@@ -198,7 +198,9 @@ fn body(site: &SiteFacts, places: &[PlaceFit], addresses: &Addresses) -> Markup 
                 h2 { (place.name) }
                 @if place.place == PlaceId::OwnServer {
                     p {
-                        "Does your site run already? " a href="#online-step-3" { "Go to step 3" }
+                        "Does your site run already, on this computer or at an address that \
+                         starts with https://? "
+                        a href="#online-step-3" { "Go to step 3" }
                     }
                     div #online-phone hidden {
                         p { strong { "You need a computer that runs your site." } }
@@ -348,7 +350,9 @@ fn hand_over() -> Markup {
                 autocomplete="off" autocapitalize="none" spellcheck="false"
                 aria-describedby="online-says online-which";
             p #online-which .form-hint {
-                "The program printed it, after \"Your site runs at\"."
+                "The program printed it, after \"Your site runs at\". Does the program run on \
+                 another device? Then the address has to start with https://. Without that, take \
+                 the zip along."
             }
             p {
                 (Action::primary("Put it online", ActionTarget::Submit { form: None })

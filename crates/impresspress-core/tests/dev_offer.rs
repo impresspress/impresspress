@@ -370,12 +370,19 @@ const NOT_KEPT: [&str; 8] = [
 /// Files that are not the site's, and what refuses them: a backend block's
 /// source, also under a name no block can have, and what someone writes who
 /// leaves the `site/` out.
-const NOT_THE_SITES: [(&str, &str); 5] = [
+const NOT_THE_SITES: [(&str, &str); 11] = [
     ("blocks/hello/src/lib.rs", NO_BLOCKS),
     ("blocks/x/src/lib.rs", NO_BLOCKS),
     ("blocks/hello", NO_BLOCKS),
     ("index.html", OUTSIDE_THE_SITE),
     ("images/hut.png", OUTSIDE_THE_SITE),
+    ("/index.html", OUTSIDE_THE_SITE),
+    ("./index.html", OUTSIDE_THE_SITE),
+    ("", OUTSIDE_THE_SITE),
+    // A folder, and no file in it.
+    ("site/", OUTSIDE_THE_SITE),
+    ("site/images/", OUTSIDE_THE_SITE),
+    ("blocks/", NO_BLOCKS),
 ];
 
 #[tokio::test]

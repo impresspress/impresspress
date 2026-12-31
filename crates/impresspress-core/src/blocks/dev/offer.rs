@@ -14,8 +14,8 @@
 #[cfg(feature = "block-dev")]
 use super::Route;
 use super::{
-    paths::{self, PathError, WorkspaceArea},
-    workspace::BLOCKS_PREFIX,
+    paths::{self, WorkspaceArea},
+    workspace::{BLOCKS_PREFIX, SITE_PREFIX},
 };
 use crate::pages_site;
 
@@ -237,13 +237,14 @@ impl Offer {
     /// it: [`paths::validate_path`], which speaks of blocks only where there
     /// are any.
     pub fn area(self, path: &str) -> Result<WorkspaceArea, String> {
-        paths::validate_path(path).map_err(|refused| match (self, &refused) {
-            (Self::Pages, PathError::BadBlockName(_)) => NO_BLOCKS.to_string(),
-            (Self::Pages, PathError::OutsideWorkspace) if path.starts_with(BLOCKS_PREFIX) => {
-                NO_BLOCKS.to_string()
+        paths::validate_path(path).map_err(|refused| {
+            // In the site, only what is wrong with the name helps.
+            let names_a_file_of_the_site = path.starts_with(SITE_PREFIX) && !path.ends_with('/');
+            match self {
+                Self::Pages if path.starts_with(BLOCKS_PREFIX) => NO_BLOCKS.to_string(),
+                Self::Pages if !names_a_file_of_the_site => NOT_THE_SITES.to_string(),
+                _ => refused.to_string(),
             }
-            (Self::Pages, PathError::OutsideWorkspace) => NOT_THE_SITES.to_string(),
-            _ => refused.to_string(),
         })
     }
 

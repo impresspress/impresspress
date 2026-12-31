@@ -18,6 +18,10 @@ const ONLY_THE_ADDRESS =
   'open the link in a tab of its own.';
 const OTHER_WAY = 'Or take the zip, as it says below.';
 
+const NOT_ON_THIS_DEVICE =
+  'Only the computer where the program runs can open that address. Type one that starts with ' +
+  'https://, or download your site here and take the zip to that computer.';
+
 const hostOf = (address) => new URL(address).host;
 
 const hereAlone = (address) =>
@@ -186,8 +190,11 @@ export function start(window) {
       field.value = address ? `${address}/` : kept;
     }
     nameTheHost();
+    const { address } = siteAddress(field.value, location.origin);
     if (hadMore) say(ONLY_THE_ADDRESS);
-    else if (field.getAttribute('aria-invalid')) say('');
+    else if (system === 'phone' && address && isOnThisComputer(address)) {
+      say(NOT_ON_THIS_DEVICE, { wrong: true });
+    } else if (field.getAttribute('aria-invalid')) say('');
   });
 
   form.addEventListener('submit', (event) => {
