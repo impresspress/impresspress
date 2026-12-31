@@ -602,7 +602,9 @@ const DB_URL_VAR: &str = "IMPRESSPRESS_DB_URL";
 const STORAGE_TYPE_VAR: &str = "IMPRESSPRESS_STORAGE_TYPE";
 const STORAGE_ROOT_VAR: &str = "IMPRESSPRESS_STORAGE_ROOT";
 const MODEL_CACHE_DIR_VAR: &str = "IMPRESSPRESS_MODEL_CACHE_DIR";
-pub(crate) const TRUSTED_PROXIES_VAR: &str = "IMPRESSPRESS_TRUSTED_PROXIES";
+/// The process environment variable that names the proxies whose
+/// `X-Forwarded-For` is believed.
+pub const TRUSTED_PROXIES_VAR: &str = "IMPRESSPRESS_TRUSTED_PROXIES";
 const HEADER_READ_TIMEOUT_VAR: &str = "IMPRESSPRESS_HEADER_READ_TIMEOUT_SECS";
 const BODY_READ_TIMEOUT_VAR: &str = "IMPRESSPRESS_BODY_READ_TIMEOUT_SECS";
 const MAX_CONNECTIONS_VAR: &str = "IMPRESSPRESS_MAX_CONNECTIONS";
@@ -754,13 +756,17 @@ impl InfraConfig {
 }
 
 /// The path that `path`, the value of one of the three path settings, stands
-/// for: a relative one starts at `project_root`.
+/// for: a relative one starts at `project_root`. It has the system's own
+/// separators, because people are shown it, and `/` is a separator on Windows
+/// too.
 ///
 /// These paths are text. In a folder whose own path is not, none of the three
 /// can be relative, so the error names them all.
 fn project_path(project_root: &Path, path: &str) -> Result<String> {
     project_root
         .join(path)
+        .components()
+        .collect::<PathBuf>()
         .into_os_string()
         .into_string()
         .map_err(|_| {
@@ -863,11 +869,15 @@ mod infra_config_tests {
         );
         assert_eq!(
             paths(&[
-                (DB_PATH_VAR, "site.db"),
+                (DB_PATH_VAR, "kept//site.db"),
                 (STORAGE_ROOT_VAR, "/mnt/files"),
                 (MODEL_CACHE_DIR_VAR, "../models"),
             ]),
-            ["/srv/site/site.db", "/mnt/files", "/srv/site/../models"]
+            [
+                "/srv/site/kept/site.db",
+                "/mnt/files",
+                "/srv/site/../models"
+            ]
         );
     }
 

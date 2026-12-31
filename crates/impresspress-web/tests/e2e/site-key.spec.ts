@@ -1,3 +1,4 @@
+import type { Page } from '@playwright/test';
 import { networkAddress, oneTimeCode } from './fixtures/live-site';
 import {
   button,
@@ -5,15 +6,25 @@ import {
   heading,
   isFitForAPhone,
   makeKey,
+  openSandbox,
+  publish,
+  putOnline,
   saveKey,
   signIn,
   test,
+  testWithSandbox,
 } from './fixtures/owner-page';
 
 /**
  * The page of a site's owner, `/b/site`: from the link that made the site to
  * its key, and from the key to the site (`playwright.site.config.ts`).
  */
+
+/**
+ * What a tab hears when somebody comes back to it. Playwright holds every tab
+ * for one that is looked at, so none hears it by itself.
+ */
+const seen = (tab: Page) => tab.evaluate(() => void window.dispatchEvent(new Event('focus')));
 
 test('the link makes the key, and leaves nothing of the code', async ({ page, site }) => {
   const asked: string[] = [];
@@ -210,6 +221,7 @@ test('a lost key: a fresh link, a setting and a new start', async ({ page, site 
   await button(page, 'Sign out').click();
   await button(page, 'I lost the key').click();
   await expect(heading(page)).toHaveText('Get a new key');
+  await page.getByText('If you cannot do that').click();
   await isFitForAPhone(page);
   const link = await page.getByLabel('The link').inputValue();
   const value = await page.getByLabel('The value').inputValue();
@@ -231,6 +243,69 @@ test('a lost key: a fresh link, a setting and a new start', async ({ page, site 
   await expect(heading(page)).toHaveText('Your site');
 });
 
+test('a lost key: the program started again with --new-key', async ({ page, site }) => {
+  const { key: lost } = await makeKey(page, site);
+  await button(page, 'Sign out').click();
+  await button(page, 'I lost the key').click();
+  await expect(page.getByText('with --new-key at the end of the line')).toBeVisible();
+  await expect(page.getByLabel('The link')).toBeHidden();
+  await isFitForAPhone(page);
+  // In two lines it reads as two words, and is typed as two.
+  const size = page.viewportSize();
+  for (let width = 320; width <= 420; width += 10) {
+    await page.setViewportSize({ width, height: 640 });
+    const lines = await page.getByText('--new-key', { exact: true }).evaluateAll((all) => {
+      return all.map((it) => it.getClientRects().length);
+    });
+    expect(lines, `at ${width} px`).toEqual([1, 1]);
+  }
+  if (size) await page.setViewportSize(size);
+
+  await site.stop();
+  const link = await site.startByHand('--new-key');
+  const second = await page.context().newPage();
+  await second.goto(link);
+  const key = await saveKey(second);
+  await button(second, 'Open my site').click();
+  await expect(heading(second)).toHaveText('Your site');
+  // The first tab goes on by itself.
+  await page.bringToFront();
+  await seen(page);
+  await expect(heading(page)).toHaveText('Your site');
+  await button(page, 'Sign out').click();
+  await signIn(page, lost);
+  await expect(page.getByRole('status')).toHaveText('That is not the key of this site.');
+  await signIn(page, key);
+  await expect(heading(page)).toHaveText('Your site');
+});
+
+testWithSandbox('a key made in another tab lets the first go on', async ({
+  page,
+  site,
+  sandbox,
+}) => {
+  const { code, fingerprint } = oneTimeCode();
+  await site.start(fingerprint, { IMPRESSPRESS__SITE__SANDBOX_ADDRESSES: sandbox });
+  const files = [{ path: 'index.html', text: '<!doctype html><title>Bakery</title>Bread' }];
+  await openSandbox(page, site, sandbox, null, files);
+  const tab = await putOnline(page);
+  await expect(heading(tab)).toHaveText('Your site is not set up yet');
+  await expect(tab.getByText(`New pages from ${sandbox} are here.`)).toBeVisible();
+  await isFitForAPhone(tab);
+
+  const second = await page.context().newPage();
+  await second.goto(`${site.address}/b/site#${code}`);
+  await saveKey(second);
+  await button(second, 'Open my site').click();
+  await expect(heading(second)).toHaveText('Your site');
+
+  await tab.bringToFront();
+  await seen(tab);
+  await expect(heading(tab)).toHaveText('New pages for your site');
+  await isFitForAPhone(tab);
+  await publish(tab, 1);
+});
+
 test('without its owner and without an answer the page says what to do', async ({ page, site }) => {
   const { code, fingerprint } = oneTimeCode();
   await site.start(fingerprint);
@@ -240,6 +315,8 @@ test('without its owner and without an answer the page says what to do', async (
 
   await button(page, 'I lost the link').click();
   await expect(heading(page)).toHaveText('Get a new link');
+  await isFitForAPhone(page);
+  await page.getByText('If you cannot do that').click();
   await expect(page.getByLabel('The link')).toHaveValue(/#code_/);
   await isFitForAPhone(page);
   await button(page, 'I found the link').click();

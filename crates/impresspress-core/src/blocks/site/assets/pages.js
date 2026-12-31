@@ -29,6 +29,10 @@ const SILENCE =
   'that does not help, or that tab is closed, open it again and start from there.';
 const NEWER =
   'Newer pages came from the tab where you built your site. Look at them before you publish.';
+const SEE_THEM = 'Open your site to see what changes.';
+const KEY_FIRST =
+  'Leave this tab open while you open that link in another one. Once you have the key, come ' +
+  'back: you see here what changes.';
 const AFTER_THE_ZIP =
   'New pages came from the tab where you built your site. You see them after these.';
 const NO_START_PAGE =
@@ -181,11 +185,11 @@ export function newPages(page) {
   function showNote() {
     const note = find('[data-pages]');
     if (!note) return;
-    note.textContent = held
-      ? `${origin(held)} are here. Open your site to see what changes.`
-      : expected;
+    note.textContent = held ? `${origin(held)} are here. ${howToSee()}` : expected;
     note.hidden = !note.textContent;
   }
+
+  const howToSee = () => (page.state() === 'waiting' ? KEY_FIRST : SEE_THEM);
 
   /** Keep the pages that came, and show them unless the owner is busy. */
   async function receive({ from, base, files }) {
@@ -204,7 +208,7 @@ export function newPages(page) {
     }
     held = isLikeThese(shown?.mine) ? shown.mine : came;
     // These have a place for the note, and the owner goes on from there.
-    if (['enter', 'messages', 'zip'].includes(page.state())) return showNote();
+    if (['waiting', 'enter', 'messages', 'zip'].includes(page.state())) return showNote();
     if (page.isSending()) return;
     if (page.state() === 'changes') return offerNewer();
     // Anywhere else the owner is busy, and sees them afterwards.
@@ -322,7 +326,7 @@ export function newPages(page) {
     const asked = { files: entries(mine.files) };
     const { status, says: check } = await page.ask('POST', 'check', asked);
     if (status === null) return;
-    if (status === 401) return page.enter();
+    if (status === 401) return page.enterAgain();
     if (status !== 200) return page.show('failed');
     if (held !== mine || check.live !== (live?.number ?? 0)) return page.showSite();
 

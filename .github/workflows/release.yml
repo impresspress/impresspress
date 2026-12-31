@@ -1,14 +1,9 @@
 name: Release
 
-# This workflow has NEVER produced a release. No `v*` tag has ever existed on
-# this fork or upstream, so it has never run on a tag and the `publish` job
-# below has never executed — every line here is untested-by-history rather than
-# proven-by-baseline. The `workflow_dispatch` `dry_run` input exists for
-# exactly that reason: it runs every job this workflow has except
-# `gh release create`, so the version guard, the wasm build, all five
-# cross-compile targets and the start of each program can be exercised on a
-# branch before a tag is ever pushed. Those dry runs are the only runs this
-# workflow has.
+# The `workflow_dispatch` `dry_run` input runs every job this workflow has except
+# `publish`, so the version guard, the wasm build, all five cross-compile targets
+# and the start of each program can be exercised on a branch before a tag is
+# pushed.
 #
 # A run on a tag ends with a DRAFT, which has no public page. Publishing it is
 # a step by hand. See `RELEASE.md`.
@@ -208,8 +203,9 @@ jobs:
           path: ${{ env.ASSET }}
 
   # Every package, used the way somebody who downloads it uses it: unpacked in
-  # an empty folder on a machine of its kind, and started. That a program was
-  # built, or prints its version, does not say that it serves a site.
+  # an empty folder on a machine of its kind, and started: as the whole program,
+  # and with the word `site` as a site of its owner. That a program was built, or
+  # prints its version, does not say that it serves either.
   start:
     name: Start (${{ matrix.packages }})
     needs: build
@@ -231,12 +227,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
+      # Before the packages, because it empties the folder they come to.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+
       - uses: actions/download-artifact@v4
         with:
           pattern: ${{ matrix.packages }}
           merge-multiple: true
 
-      - name: Unpack, start and ask for /health (Linux, macOS)
+      - name: Unpack, start as the whole program and as a site (Linux, macOS)
         if: runner.os != 'Windows'
         run: |
           for package in "$PWD"/*.tar.gz; do
@@ -249,21 +250,47 @@ jobs:
             test -s data/impresspress.db
             kill $!
             wait $!
+            # In new folders, because that start put accounts into this one.
+            "$GITHUB_WORKSPACE/scripts/check-site-command.sh" ./impresspress
           done
 
       # `powershell` is the one that comes with Windows; `pwsh` is not.
-      - name: Unpack, start and ask for /health (Windows)
+      # The same as `check-site-command.sh` checks.
+      - name: Unpack, start as the whole program and as a site (Windows)
         if: runner.os == 'Windows'
         shell: powershell
         run: |
           $package = Resolve-Path impresspress-windows-amd64.zip
           Set-Location (New-Item -ItemType Directory "$env:RUNNER_TEMP\site")
           Expand-Archive $package -DestinationPath .
+          function Test-Program($address, $answers) {
+            curl.exe --no-progress-meter --fail --retry 60 --retry-delay 1 --retry-connrefused "$address/health"
+            if ($LASTEXITCODE -ne 0) { throw "$address does not answer" }
+            foreach ($path in $answers.Keys) {
+              $status = curl.exe --silent --output NUL --write-out "%{http_code}" "$address$path"
+              if ($status -ne $answers[$path]) { throw "$address$path answers $status and not $($answers[$path])" }
+            }
+          }
+
           $program = Start-Process .\impresspress.exe -NoNewWindow -PassThru
-          curl.exe --no-progress-meter --fail --retry 60 --retry-delay 1 --retry-connrefused http://localhost:8090/health
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Test-Program http://localhost:8090 @{ "/b/auth/login" = 200; "/b/site" = 404 }
           if (-not (Test-Path data\impresspress.db)) { throw "data\impresspress.db is missing" }
           Stop-Process $program
+
+          # In a new folder, because that start put accounts into this one, and at
+          # a port of its own, because that program may not have ended yet.
+          New-Item -ItemType Directory my-site | Out-Null
+          $site = Start-Process .\impresspress.exe -ArgumentList "site", "--folder", "my-site", "--port", "8091" -NoNewWindow -PassThru -RedirectStandardOutput said.txt
+          Test-Program http://localhost:8091 @{
+            "/b/site" = 200; "/" = 404; "/b/admin" = 404; "/b/auth/login" = 404
+            "/b/auth/bootstrap" = 404; "/b/products" = 404; "/b/dev" = 404
+          }
+          if (-not (Test-Path my-site\data\impresspress.db)) { throw "my-site\data\impresspress.db is missing" }
+          Stop-Process $site
+          # The name of the file with the link, not the link itself.
+          $said = Get-Content -Raw said.txt
+          $said
+          if (-not $said.Contains("\my-site\data\impresspress.db.link-to-the-key.txt")) { throw "it does not name the file with the link" }
 
   # The only job a dry run skips. Everything above it — the guard, the wasm,
   # all five targets, their packaging and their start — runs identically either

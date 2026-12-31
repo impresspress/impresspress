@@ -3,6 +3,7 @@
 
 use impresspress_core::{
     blocks::site::{
+        config::CODE_FINGERPRINT_KEY,
         store,
         versions::{self, FileEntry},
         SiteShared,
@@ -656,6 +657,28 @@ async fn the_page_says_from_which_sandboxes_it_takes_pages() {
         // It stays connected to the tab that opened it.
         let isolates = headers(&page, "Cross-Origin-Opener-Policy");
         assert_eq!(isolates, Vec::<&str>::new());
+    }
+}
+
+/// The two states that `site.js` shows to whoever has no link or no key.
+#[tokio::test]
+async fn the_lost_key_names_the_option() {
+    let site = Site::waiting_for(1).await;
+    let mut browser = Browser::at(BAKERY);
+    let page = browser.ask(&site, "GET", "/b/site", &Value::Null).await;
+    let page = text(&page);
+    for name in ["lost", "lostLink"] {
+        let start = format!("<template id=\"state-{name}\">");
+        let (_, state) = page.split_once(&start).expect(name);
+        let (state, _) = state.split_once("</template>").expect(name);
+        let (first, otherwise) = state.split_once("<details>").expect(name);
+        assert!(first.contains("--new-key</code>"), "{first}");
+        assert!(
+            first.contains("the name of a file with the link"),
+            "{first}"
+        );
+        assert!(!first.contains(CODE_FINGERPRINT_KEY), "{first}");
+        assert!(otherwise.contains(CODE_FINGERPRINT_KEY), "{otherwise}");
     }
 }
 

@@ -453,6 +453,8 @@ test('an answer that is lost leaves the message there, and asking again is safe'
   await expect(status(page)).toContainText('Deleted: ');
   await expect(items(page)).toHaveCount(1);
   await button(page, 'Look for new messages').click();
+  // The list is another one now, though it says the same.
+  await expect(status(page)).toBeEmpty();
   await expect(page.getByText('1 message.')).toBeVisible();
 
   await toDelete(items(page).first()).click();
