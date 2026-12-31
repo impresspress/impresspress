@@ -27,6 +27,11 @@ const SANDBOX_READ_ME = fileURLToPath(
   new URL('../../../impresspress-core/src/blocks/dev/templates/pages-readme.txt', import.meta.url),
 );
 
+const PICTURE = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+  'base64',
+);
+
 type Entry = { name: string; content?: string | Buffer };
 
 /** A second site, and a folder for zips. */
@@ -257,6 +262,36 @@ test('a zip of this site starts from its version', async ({ page, site, folder }
   expect(await text()).toBe('two');
 });
 
+test('pages without a start page say so', async ({ page, site, folder }, testInfo) => {
+  await makeKey(page, site);
+  const start = { name: 'my/index.html', content: '<!doctype html><img src="../photo.png">' };
+  const photo = { name: 'photo.png', content: PICTURE };
+  const said = page.getByText(/^These pages have no start page \(index\.html\)/);
+  await openZip(page, zipIn(folder, 'a.zip', [start, photo]));
+  await expect(said).toContainText('move everything out of that folder, next to the other files');
+  // Whoever goes to the button with the keyboard hears it there.
+  await expect(button(page, 'Publish')).toHaveAccessibleDescription(
+    /^These pages have no start page .* pack them all again\.$/,
+  );
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 664 });
+    await isFitForAPhone(page);
+    await shoot(page, testInfo, `no-start-page-${width}`);
+  }
+  await publish(page, 1);
+  expect(await page.evaluate(async () => (await fetch('/')).status)).toBe(404);
+
+  // Who does what it says gets a site that shows its picture.
+  await openZip(page, zipIn(folder, 'b.zip', [{ ...start, name: 'index.html' }, photo]));
+  await expect(button(page, 'Publish')).toBeVisible();
+  await expect(said).toBeHidden();
+  await expect(button(page, 'Publish')).toHaveAccessibleDescription('');
+  await replaceWholeSite(page);
+  await publish(page, 2);
+  await page.goto(`${site.address}/`);
+  await expect(page.locator('img')).toHaveJSProperty('naturalWidth', 1);
+});
+
 /** Make the text of the page twice as large, on the smallest screen. */
 async function withLargeText(page: Page) {
   await page.setViewportSize({ width: 320, height: 568 });
@@ -375,10 +410,6 @@ test('links to a file with an accent work, whichever way they are written', asyn
   folder,
 }) => {
   await makeKey(page, site);
-  const picture = Buffer.from(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
-    'base64',
-  );
   // A Mac stores the accent as a letter of its own, also in what it writes.
   const names = ['caf\u00e9', 'cafe\u0301'];
   const links = names.map((it) => `<a href="${it}.html">${it}</a><img src="${it}.png" />`);
@@ -390,7 +421,7 @@ test('links to a file with an accent work, whichever way they are written', asyn
         content: `<!doctype html><meta charset="utf-8">${links}`,
       },
       { name: 'site/cafe\u0301.html', content: '<h1>Coffee</h1>' },
-      { name: 'site/cafe\u0301.png', content: picture },
+      { name: 'site/cafe\u0301.png', content: PICTURE },
       { name: '__MACOSX/site/._index.html', content: 'x' },
     ]),
   );

@@ -2346,6 +2346,94 @@ test('a zip that is not opened says why, and another can be chosen', async (t) =
   assert.equal(tab.state(), 'open', 'and everything else works');
 });
 
+/** What the page says of a start page, when it says something. */
+const saysOfStart = (tab) => {
+  const { hidden, textContent } = tab.find('#no-start');
+  return hidden === false ? textContent : null;
+};
+const NO_START =
+  'These pages have no start page (index.html), so the address of your site will show nothing.';
+
+test('pages without a start page say so, and can go online', async () => {
+  const packAt = (folder) =>
+    `${NO_START} There is one in the folder ${folder}, but it has to be outside of any folder: ` +
+    'move everything out of that folder, next to the other files, and pack them all again.';
+  for (const [paths, said] of [
+    [['index.html', 'a/index.html'], null],
+    // The site looks for this name alone, as it is written here.
+    [['index.htm', 'home.html'], NO_START],
+    [['Index.html', 'a.html'], `${NO_START} \u2068Index.html\u2069 has to be written index.html.`],
+    [['photo.png'], NO_START],
+    [['my/index.html', 'my/en/index.html', 'photo.png'], packAt('\u2068my\u2069')],
+    [['en/index.html', 'styles.css', 'images/a.png'], packAt('\u2068en\u2069')],
+    [['a/my/index.html', 'a/my/b.html'], packAt('\u2068a/my\u2069')],
+    [['a/my/index.html', 'a/photo.png'], packAt('\u2068a/my\u2069')],
+    // Moved there, the pages are still in a folder with something beside it.
+    [['a/my/index.html', 'photo.png'], NO_START],
+    [['a/b/my/index.html', 'a/b/photo.png'], NO_START],
+    // Something would take the place of another.
+    [['my/index.html', 'my/photo.png', 'Photo.png'], NO_START],
+    [['my/index.html', 'my/images/a.png', 'images/b.png'], NO_START],
+    [['my/index.html', 'my/my/a.png', 'photo.png'], NO_START],
+    [['\u202em/index.html', 'photo.png'], packAt('\u2068\ufffdm\u2069')],
+    // These are pages beside a folder, and not a folder around the pages.
+    [['home.html', 'en/index.html'], NO_START],
+    [['en/index.html', 'de/index.html'], NO_START],
+    [['my/index.html', 'my-other/a.html'], NO_START],
+  ]) {
+    const { tab, at } = await siteForZips();
+    const entries = paths.map((name) => ({ name, content: name }));
+    await choose(tab, new File([pack(entries)], 'a.zip'));
+    assert.equal(tab.state(), 'changes');
+    assert.equal(saysOfStart(tab), said, paths.join());
+    assert.equal(publishButton(tab).disabled, false);
+    await submit(tab);
+    assert.equal(at.live.number, 1);
+  }
+});
+
+test('pages of the sandbox without a start page say so without a word of packing', async () => {
+  const { tab } = await site();
+  const files = (...paths) => paths.map((path) => ({ path, bytes: bytes(path) }));
+  await tab.hand({ ...handOver(null), files: files('my/index.html', 'photo.png') });
+  assert.equal(saysOfStart(tab), NO_START);
+  await tab.press('drop');
+  await tab.hand({ ...handOver(null), files: files('INDEX.HTML') });
+  assert.equal(
+    saysOfStart(tab),
+    `${NO_START} \u2068INDEX.HTML\u2069 has to be written index.html.`,
+  );
+  await tab.press('drop');
+  await tab.hand({ ...handOver(null), files: files('index.html') });
+  assert.equal(saysOfStart(tab), null);
+});
+
+test('the same pages do not come twice while a zip is looked at', async () => {
+  const { tab } = await siteForZips({ live: ['one'] });
+  await choose(tab, zipOf(['two'], { address: HERE, version: 3 }));
+  await tab.hand(handOver(3, 'three'));
+  assert.match(says(tab), /^New pages came /);
+  tab.answers['POST versions'] = [500, {}];
+  await submit(tab);
+  const why = says(tab);
+  assert.doesNotMatch(why, /^New pages came /);
+  await tab.hand(handOver(3, 'three'));
+  assert.equal(says(tab), why);
+  await tab.hand(handOver(3, 'four'));
+  assert.match(says(tab), /^New pages came /);
+});
+
+test('a new sentence that stays in sight is read from its start', async () => {
+  const { tab } = await siteForZips({ live: ['one'] });
+  await choose(tab, zipOf(['two'], { address: HERE, version: 3 }));
+  const place = tab.find('#says');
+  place.dataset.stays = 'yes';
+  place.scrollTop = 50;
+  await tab.hand(handOver(3, 'three'));
+  assert.match(says(tab), /^New pages came /);
+  assert.equal(place.scrollTop, 0);
+});
+
 test('pages that come while a zip is chosen are announced there', async () => {
   const { tab } = await siteForZips({ live: ['one'] });
   await tab.press('zip');

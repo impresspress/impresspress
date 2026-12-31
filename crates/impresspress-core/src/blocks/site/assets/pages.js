@@ -9,6 +9,7 @@
 import { listOf, sendMissing } from './changes.js';
 import { takeFiles, tell } from './incoming.js';
 import { showLeads } from './leads.js';
+import { fileNames, isPage } from './markup.js';
 import { showPages } from './preview.js';
 import {
   CHANGED_MEANWHILE,
@@ -30,6 +31,8 @@ const NEWER =
   'Newer pages came from the tab where you built your site. Look at them before you publish.';
 const AFTER_THE_ZIP =
   'New pages came from the tab where you built your site. You see them after these.';
+const NO_START_PAGE =
+  'These pages have no start page (index.html), so the address of your site will show nothing.';
 const ALREADY_ONLINE = 'Nothing changed: these pages are already online.';
 const TAKES_LONG =
   'This takes unusually long. You can go on waiting, or load this page again. That is safe: ' +
@@ -82,6 +85,30 @@ function origin({ from, zip }) {
 
 function published(number) {
   return `Published. This is version ${number}.`;
+}
+
+/**
+ * The folder with all pages of a zip in it, a start page too, when the zip has a
+ * start page once what is in the folder lies beside it. Other files that lie
+ * there, which the pages can show, are then still found. `null` when nothing is
+ * like that, or something would take the place of another: a computer replaces a
+ * whole folder with one of the same name.
+ */
+function folderToEmpty(paths) {
+  const pages = paths.filter(isPage);
+  const folder = pages
+    .filter((path) => path.endsWith('/index.html'))
+    .map((path) => path.slice(0, -'index.html'.length))
+    .find((it) => pages.every((path) => path.startsWith(it)));
+  // It has to lie at the top, or in the one folder around everything.
+  const lies = /^([^/]+\/)?[^/]+\/$/.exec(folder ?? '');
+  if (!lies) return null;
+  const place = lies[1] ?? '';
+  if (!paths.every((path) => path.startsWith(place))) return null;
+  const first = (path, start) => path.slice(start.length).split('/')[0].toLowerCase();
+  const there = new Set(paths.map((path) => first(path, place)));
+  const isTaken = paths.some((it) => it.startsWith(folder) && there.has(first(it, folder)));
+  return isTaken ? null : folder.slice(0, -1);
 }
 
 /**
@@ -351,6 +378,7 @@ export function newPages(page) {
     if (check.added.length + check.changed.length + check.removed.length > 0) {
       find('[data-lost]').remove();
     }
+    sayStart(mine);
     const button = find('form button[type=submit]');
     const newer = find('[data-newer]');
     const tick = find('#replaces');
@@ -378,6 +406,23 @@ export function newPages(page) {
     const missing = new Set(check.missing);
     page.whenSent(() => publish(mine, live, missing), mine.from ? TAKES_LONG : ZIP_TAKES_LONG);
     look(mine, live, check);
+  }
+
+  /** Say so when no file of `mine` is what the address of the site shows. */
+  function sayStart(mine) {
+    const paths = mine.files.map(({ path }) => path);
+    const [start] = fileNames(new URL('/', window.location.origin));
+    if (paths.includes(start)) return;
+    const place = find('#no-start');
+    place.textContent = NO_START_PAGE;
+    place.hidden = false;
+    const written = paths.find((path) => path.toLowerCase() === start);
+    if (written) place.textContent += ` ${isolated(written)} has to be written ${start}.`;
+    const folder = mine.from ? null : folderToEmpty(paths);
+    if (!folder) return;
+    place.textContent +=
+      ` There is one in the folder ${isolated(folder)}, but it has to be outside of any folder: ` +
+      'move everything out of that folder, next to the other files, and pack them all again.';
   }
 
   /** Show what the pages `mine`, which are the ones on the page, look like and lead to. */
