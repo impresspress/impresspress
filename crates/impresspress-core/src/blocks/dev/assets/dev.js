@@ -2693,10 +2693,12 @@ function lookAt(form, request) {
     return '';
   }
   var stays = form.stays.length
-    ? ' The contact form is still in ' + form.stays.join(', ') + ', because its end is missing there.'
+    ? ' The contact form is still in ' + form.stays.join(', ') + ', because its end is missing there or the page is not saved as UTF-8.'
     : '';
   if (!form.look_at.length) {
-    return stays;
+    return stays && !request
+      ? stays + ' It works only with ImpressPress behind the site.'
+      : stays;
   }
   var pages = form.look_at.join(', ');
   var one = form.look_at.length === 1;
@@ -2706,7 +2708,7 @@ function lookAt(form, request) {
     );
   }
   return (
-    ' Look at ' + pages + ': ' + (one ? 'it' : 'they') +
+    stays + ' Look at ' + pages + ': ' + (one ? 'it' : 'they') +
     ' may lead to the contact form, which works only with ImpressPress behind the site.'
   );
 }
@@ -2792,8 +2794,9 @@ dev_export_manifest to see that without downloading.',
       try {
         var form = formChoice ? await findForm() : null;
         var report = await exportSite();
-        if (form && form.pages.length) {
-          report = Object.assign({}, report, { contact_form: FORM_IS_KEPT });
+        var ofForm = form && (form.pages.length ? FORM_IS_KEPT : lookAt(form, null).trim());
+        if (ofForm) {
+          report = Object.assign({}, report, { contact_form: ofForm });
         }
         return {
           content: [{ type: 'text', text: JSON.stringify(report) }],

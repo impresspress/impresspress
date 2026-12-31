@@ -90,6 +90,7 @@ pub struct Action<'a> {
     autofocus: bool,
     title: Option<&'a str>,
     keyshortcuts: Option<&'a str>,
+    spoken: Option<&'a str>,
     data: Vec<(&'static str, &'a str)>,
 }
 
@@ -107,6 +108,7 @@ impl<'a> Action<'a> {
             autofocus: false,
             title: None,
             keyshortcuts: None,
+            spoken: None,
             data: Vec::new(),
         }
     }
@@ -221,6 +223,13 @@ impl<'a> Action<'a> {
         self
     }
 
+    /// Words after the label for screen readers only, where buttons with one
+    /// label stand under different headings.
+    pub fn spoken(mut self, words: &'a str) -> Self {
+        self.spoken = Some(words);
+        self
+    }
+
     pub(super) fn emphasis(&self) -> Emphasis {
         self.emphasis
     }
@@ -235,6 +244,7 @@ impl<'a> Action<'a> {
         let content = html! {
             @if let Some(icon) = self.icon { (icon) }
             (self.label)
+            @if let Some(words) = self.spoken { span .sr-only { " " (words) } }
             @if new_tab { span .sr-only { " (opens in a new tab)" } }
         };
         let (id, hidden, title, keys) = (self.id, self.hidden, self.title, self.keyshortcuts);
@@ -489,6 +499,18 @@ mod tests {
         assert_eq!(
             s,
             r#"<button data-product-status="a&quot;b" data-marker="" class="btn btn--secondary" title="Save draft (Ctrl+S)" aria-keyshortcuts="Control+S Meta+S" type="button" data-action="save">Save draft</button>"#
+        );
+    }
+
+    #[test]
+    fn spoken_words_follow_the_label_unseen() {
+        let html = Action::secondary("Copy", ActionTarget::Delegated("copy"))
+            .spoken("for Linux")
+            .render()
+            .into_string();
+        assert!(
+            html.contains(r#">Copy<span class="sr-only"> for Linux</span></button>"#),
+            "{html}"
         );
     }
 

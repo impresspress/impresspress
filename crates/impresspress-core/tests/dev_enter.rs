@@ -233,10 +233,10 @@ async fn entry(ctx: &TestContext, to: Option<&str>) -> String {
     output_html(ctx.request(msg).await).await
 }
 
-/// The links of the bar over a draft site lead through this page to three
+/// The links of the bar over a draft site lead through this page to four
 /// places. Anything else in `to` is not an address to go to.
 #[tokio::test]
-async fn to_names_one_of_two_places_and_nothing_else() {
+async fn to_names_one_of_three_places_and_nothing_else() {
     const WORKSPACE: (&str, &str, &str) = (
         "Opening your workspace",
         "/b/dev",
@@ -246,6 +246,11 @@ async fn to_names_one_of_two_places_and_nothing_else() {
         "Opening the messages",
         "/b/dev/messages",
         "/b/auth/login?redirect=/b/dev/messages",
+    );
+    let online = (
+        "Opening &quot;Put it online&quot;",
+        "/b/dev/online",
+        "/b/auth/login?redirect=/b/dev/online",
     );
     let download = (
         "Opening the download",
@@ -257,6 +262,7 @@ async fn to_names_one_of_two_places_and_nothing_else() {
     let pages = sandbox_offering(Offer::Pages).await;
     for (to, (heading, place, sign_in)) in [
         (Some("messages"), messages),
+        (Some("online"), online),
         (Some("download"), download),
         (None, WORKSPACE),
         (Some(""), WORKSPACE),
@@ -278,10 +284,10 @@ async fn to_names_one_of_two_places_and_nothing_else() {
         assert!(!html.contains("/b/admin"), "{to:?}: {html}");
     }
 
-    // A sandbox that offers everything has neither place.
+    // A sandbox that offers everything has none of them.
     let everything = sandbox().await;
     let plain = entry(&everything, None).await;
-    for to in ["messages", "download"] {
+    for to in ["messages", "online", "download"] {
         assert_eq!(entry(&everything, Some(to)).await, plain, "{to}");
     }
 }
@@ -304,7 +310,7 @@ async fn without_a_password_the_login_page_still_leads_to_the_place_asked_for() 
 /// signed in again on the way, and asked for no password. An API caller is
 /// told so, and a sandbox that offers everything has the login page.
 #[tokio::test]
-async fn without_a_session_the_pages_of_a_pages_sandbox_lead_through_the_entry_page() {
+async fn a_reload_without_a_session_comes_back_to_the_same_page() {
     let open = |path: &str| {
         let mut msg = anon_msg("retrieve", path);
         msg.set_meta("http.header.accept", "text/html");
@@ -322,6 +328,11 @@ async fn without_a_session_the_pages_of_a_pages_sandbox_lead_through_the_entry_p
             "/b/dev/messages",
             "/b/dev/enter?to=messages",
             "/b/auth/login?redirect=%2Fb%2Fdev%2Fmessages",
+        ),
+        (
+            "/b/dev/online",
+            "/b/dev/enter?to=online",
+            "/b/auth/login?redirect=%2Fb%2Fdev%2Fonline",
         ),
     ] {
         for (ctx, target) in [(&pages, entry_page), (&everything, login_page)] {

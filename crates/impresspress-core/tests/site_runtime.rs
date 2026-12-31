@@ -434,9 +434,11 @@ async fn no_workspace_path_answers() {
         "/b/dev/enter",
         "/b/dev/static/bar.js",
         "/b/dev/messages",
+        "/b/dev/online",
         "/b/dev/api/status",
         "/b/dev/api/files",
         "/b/dev/api/export",
+        "/b/dev/api/places",
     ] {
         let as_admin = ctx.dispatch_resolved(admin_msg("retrieve", path)).await;
         assert_eq!(output_http_status(as_admin).await, 404, "admin {path}");

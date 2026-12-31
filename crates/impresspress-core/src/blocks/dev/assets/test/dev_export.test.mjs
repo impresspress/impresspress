@@ -527,14 +527,23 @@ test('pages that still speak of the form are named after the download', async ()
       ' Look at a.html, b.html: they may still speak of the form.'],
     [{ pages: ['a.html', 'b.html'], stays: ['a.html', 'b.html'], look_at: ['c.html'] },
       'dev-form-leave-out',
-      ' The contact form is still in a.html, b.html, because its end is missing there. ' +
-        'Look at c.html: it may still speak of the form.'],
+      ' The contact form is still in a.html, b.html, because its end is missing there or the ' +
+        'page is not saved as UTF-8. Look at c.html: it may still speak of the form.'],
     [{ pages: ['a.html'], stays: ['a.html'], look_at: [] }, 'dev-form-mail',
-      ' The contact form is still in a.html, because its end is missing there.'],
+      ' The contact form is still in a.html, because its end is missing there or the page ' +
+        'is not saved as UTF-8.'],
     [{ pages: ['a.html'], stays: ['a.html'], look_at: ['b.html'] }, 'dev-form-keep', ''],
     [{ pages: [], stays: [], look_at: ['b.html'] }, 'dev-form-keep',
       ' Look at b.html: it may lead to the contact form, which works only with ImpressPress ' +
-        'behind the site.']
+        'behind the site.'],
+    // Nothing to choose, and still something to say.
+    [{ pages: [], stays: ['a.html'], look_at: [] }, 'dev-form-keep',
+      ' The contact form is still in a.html, because its end is missing there or the page ' +
+        'is not saved as UTF-8. It works only with ImpressPress behind the site.'],
+    [{ pages: [], stays: ['a.html'], look_at: ['b.html'] }, 'dev-form-keep',
+      ' The contact form is still in a.html, because its end is missing there or the page ' +
+        'is not saved as UTF-8. Look at b.html: it may lead to the contact form, which works ' +
+        'only with ImpressPress behind the site.']
   ]) {
     const { handle, elements, said } = await pagesPage({ exportForm: form });
     elements.get(id).checked = true;
@@ -592,6 +601,19 @@ test('the tool keeps the form and says so', async () => {
   };
   assert.deepEqual(result.structuredContent, report);
   assert.deepEqual(JSON.parse(result.content[0].text), report);
+});
+
+test('the tool promises no choice where there is none', async () => {
+  const { tools } = await pagesPage({
+    hasModelContext: true,
+    exportForm: { pages: [], stays: ['a.html'], look_at: [] }
+  });
+  const { structuredContent } = await tools.get('dev_export').execute({});
+  assert.equal(
+    structuredContent.contact_form,
+    'The contact form is still in a.html, because its end is missing there or the page is not ' +
+      'saved as UTF-8. It works only with ImpressPress behind the site.'
+  );
 });
 
 test('a tool call during a download with a choice gets a download of its own', async () => {

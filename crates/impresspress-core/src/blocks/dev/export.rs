@@ -303,31 +303,29 @@ pub async fn handle_form(ctx: &dyn Context, shared: &DevShared) -> OutputStream 
 
 async fn find_form(ctx: &dyn Context, shared: &DevShared) -> Result<ExportForm, Refusal> {
     let live = Live::hold(ctx, shared).await?;
+    form_in(ctx, &live.manifest).await
+}
+
+/// Where the contact form is in a site. Every page is read for it.
+pub(super) async fn form_in(
+    ctx: &dyn Context,
+    manifest: &GenerationManifest,
+) -> Result<ExportForm, Refusal> {
     let mut form = ExportForm {
         pages: Vec::new(),
         stays: Vec::new(),
         look_at: Vec::new(),
     };
-    for file in live.manifest.site.files.iter().filter(|f| is_page(&f.path)) {
-        let bytes = site_content(ctx, file).await?;
-        let (has_form, stays, still_mentions) = match std::str::from_utf8(&bytes) {
-            Ok(html) => {
-                let left = site_form::apply(html, &FormChoice::LeaveOut);
-                (
-                    site_form::has_form(html),
-                    left.still_has_form,
-                    left.still_mentions,
-                )
+    for file in manifest.site.files.iter().filter(|f| is_page(&f.path)) {
+        let found = site_form::look(&site_content(ctx, file).await?);
+        for (is_there, pages) in [
+            (found.can_be_replaced, &mut form.pages),
+            (found.stays, &mut form.stays),
+            (found.leads_there, &mut form.look_at),
+        ] {
+            if is_there {
+                pages.push(file.path.clone());
             }
-            Err(_) => (false, false, site_form::mentions(&bytes)),
-        };
-        if has_form {
-            form.pages.push(file.path.clone());
-        }
-        if stays {
-            form.stays.push(file.path.clone());
-        } else if still_mentions {
-            form.look_at.push(file.path.clone());
         }
     }
     Ok(form)
@@ -387,14 +385,14 @@ pub async fn manifest_preview(
 /// What is live, held until every file of it is read: it may stop being the
 /// live one meanwhile, and its content must not go for the room a change
 /// needs.
-struct Live<'a> {
+pub(super) struct Live<'a> {
     row: repo::generations::GenerationRow,
-    manifest: GenerationManifest,
+    pub(super) manifest: GenerationManifest,
     _held: retention::Held<'a>,
 }
 
 impl<'a> Live<'a> {
-    async fn hold(ctx: &dyn Context, shared: &'a DevShared) -> Result<Self, Refusal> {
+    pub(super) async fn hold(ctx: &dyn Context, shared: &'a DevShared) -> Result<Self, Refusal> {
         let _serialized = shared.workspace_manifest.lock().await;
         let live = generation::active(ctx).await.map_err(Refusal::Internal)?;
         let (row, manifest) = live.ok_or(Refusal::NothingPublished)?;
@@ -435,14 +433,13 @@ async fn assemble_pages(
     for file in &files {
         let mut bytes = site_content(ctx, file).await?;
         if is_page(&file.path) {
+            let found = site_form::look(&bytes);
+            if found.stays || (found.can_be_replaced && *choice == FormChoice::Keep) {
+                form_in.push(file.path.as_str());
+            }
+            replaced |= found.can_be_replaced;
             if let Ok(html) = std::str::from_utf8(&bytes) {
-                let changed = site_form::apply(html, choice);
-                if changed.still_has_form {
-                    form_in.push(file.path.as_str());
-                } else {
-                    replaced |= site_form::has_form(html);
-                }
-                bytes = changed.html.into_bytes();
+                bytes = site_form::apply(html, choice).html.into_bytes();
             }
         }
         pages.push(Entry {
@@ -496,7 +493,8 @@ fn pages_readme(choice: &FormChoice, replaced: bool, form_in: &[&str]) -> String
     if !form_in.is_empty() {
         if *choice != FormChoice::Keep {
             readme.push_str(&format!(
-                "\nThe contact form is still in {}, because its end is missing there.\n",
+                "\nThe contact form is still in {}, because its end is missing \
+                 there or the page is not saved as UTF-8.\n",
                 form_in.join(", ")
             ));
         }
@@ -1094,7 +1092,7 @@ const WORKSPACE_CHANGED: &str = "the workspace changed while the export was bein
 /// data), a deployment the agent cannot export from until it is rebuilt (its
 /// export shell is missing or broken), and everything the storage or ledger
 /// refused, which is already a [`WaferError`].
-enum Refusal {
+pub(super) enum Refusal {
     /// Nothing has been published, so there is no site to export.
     NothingPublished,
     /// The data snapshot serializes to more than [`seed::MAX_DATA_BYTES`],
@@ -1246,7 +1244,7 @@ async fn source_gone(
 
 impl Refusal {
     /// The refusal as an already-sealed response.
-    fn into_response(self) -> OutputStream {
+    pub(super) fn into_response(self) -> OutputStream {
         match self {
             // `FailedPrecondition` names the condition exactly — nothing has
             // been published here yet — while the status is 400 rather than

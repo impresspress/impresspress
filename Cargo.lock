@@ -2604,6 +2604,7 @@ dependencies = [
  "futures",
  "getrandom 0.2.17",
  "icu_normalizer",
+ "icu_properties",
  "impresspress-bundle",
  "impresspress-core",
  "js-sys",

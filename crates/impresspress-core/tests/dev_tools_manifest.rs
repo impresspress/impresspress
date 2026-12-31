@@ -6,8 +6,10 @@
 //! build without that feature compiles.
 #![cfg(feature = "block-dev")]
 
+use std::collections::BTreeSet;
+
 use impresspress_core::{
-    blocks::dev::{test_support::FakeControl, Offer},
+    blocks::dev::{test_support::FakeControl, tools::SELECTIONS, Offer},
     test_support::{admin_msg, discovery_json_as, output_json, TestContext},
 };
 use wafer_run::context::Context;
@@ -56,9 +58,11 @@ async fn tools_json_publishes_every_selection_with_zero_refusals() {
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
     names.sort();
-    let mut expected: Vec<String> = impresspress_core::blocks::dev::tools::SELECTIONS
+    let mut expected: Vec<String> = SELECTIONS
         .iter()
         .map(|s| s.3.to_string())
+        // It is about a site of pages (`dev_offer.rs`).
+        .filter(|name| name != "site_places")
         .collect();
     expected.sort();
     assert_eq!(
@@ -110,26 +114,34 @@ async fn the_messages_tool_is_offered_under_both_offers() {
 /// serve time would only make it one fewer tool on the page.
 #[tokio::test]
 async fn no_selection_names_a_server_only_endpoint() {
-    let ctx = TestContext::with_products()
-        .await
-        .with_contact_added()
-        .await
-        .with_dev_added(FakeControl::new())
-        .await;
-    let blocks = ctx.registered_blocks();
-    for (block, method, path, tool, _) in impresspress_core::blocks::dev::tools::SELECTIONS {
-        let endpoint = blocks
-            .iter()
-            .filter(|b| b.name == *block)
-            .flat_map(|b| b.endpoints.iter())
-            .find(|ep| ep.method == *method && ep.path == *path)
-            .unwrap_or_else(|| panic!("{tool}: no {method:?} {path} declared by {block}"));
-        assert!(
-            !endpoint.server_only,
-            "{tool} selects {method:?} {path}, which is server_only: the browser runtime that \
-             serves tools.json refuses every call to it"
-        );
+    let mut checked = BTreeSet::new();
+    for offer in Offer::ALL {
+        let ctx = TestContext::with_products()
+            .await
+            .with_contact_added()
+            .await
+            .with_dev_added_offering(FakeControl::new(), offer)
+            .await;
+        let blocks = ctx.registered_blocks();
+        for (block, method, path, tool, _) in SELECTIONS {
+            if !offer.offers_tool(tool) {
+                continue;
+            }
+            checked.insert(*tool);
+            let endpoint = blocks
+                .iter()
+                .filter(|b| b.name == *block)
+                .flat_map(|b| b.endpoints.iter())
+                .find(|ep| ep.method == *method && ep.path == *path)
+                .unwrap_or_else(|| panic!("{tool}: no {method:?} {path} declared by {block}"));
+            assert!(
+                !endpoint.server_only,
+                "{tool} selects {method:?} {path}, which is server_only: the browser runtime \
+                 that serves tools.json refuses every call to it"
+            );
+        }
     }
+    assert_eq!(checked.len(), SELECTIONS.len());
 }
 
 /// `shop_create_offer` merges two sources into one flat `inputSchema`: the

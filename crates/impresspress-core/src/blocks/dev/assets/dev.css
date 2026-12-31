@@ -1,7 +1,7 @@
 /* dev.css — the `/b/dev` workspace layout.
  *
- * Served only on this page and, in a sandbox of pages, on the one with the
- * site's messages, so it is scoped to `.dev-*` and adds no rule that could
+ * Served only on this page and, in a sandbox of pages, on the ones with the
+ * site's messages and about going online, so it is scoped to `.dev-*` and adds no rule that could
  * reach another page's markup. Every
  * colour, radius and space is a custom property from the shared
  * `ui/styles/tokens.css` bundle the page already links — the workspace is
@@ -60,7 +60,8 @@
 }
 
 /* With large text on a phone a button's words need a second line. */
-.dev-workspace .btn {
+.dev-workspace .btn,
+.dev-online .btn {
 	white-space: normal;
 }
 
@@ -327,6 +328,58 @@
 /* The lines are the ones that were written. */
 .dev-message__text {
 	white-space: pre-wrap;
+}
+
+/* ---- put it online ------------------------------------------------------ */
+
+/* The distances to the sides are at most a part of the window: with large
+   letters in a narrow one, the room is for the words. */
+.dev-place {
+	min-width: 0;
+	margin: 0 0 var(--space-6);
+	padding: var(--space-4) min(var(--space-4), 3vw);
+	border: 1px solid var(--border-color);
+	border-radius: var(--radius-md);
+}
+
+.dev-online ul {
+	margin-left: min(var(--space-6), 6vw);
+}
+
+.dev-system {
+	margin-bottom: var(--space-6);
+}
+
+.dev-place h2 {
+	margin-top: 0;
+}
+
+.dev-online summary {
+	min-height: var(--target-min);
+	padding: var(--space-3) 0;
+	line-height: 1.4;
+	cursor: pointer;
+	font-weight: 600;
+	color: var(--primary-button);
+}
+
+/* A long word in large text has the room of its card. */
+.dev-online .btn {
+	padding-inline: min(var(--space-4), 3vw);
+	text-align: center;
+}
+
+/* A line that is too long goes on below: whoever copies by hand sees all of
+   it, and nothing scrolls to the side. */
+.dev-online pre {
+	padding: var(--space-4) min(var(--space-4), 3vw);
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.dev-online [role='status'] {
+	margin-left: var(--space-2);
+	font-size: var(--text-sm);
 }
 
 /* ---- files ------------------------------------------------------------- */

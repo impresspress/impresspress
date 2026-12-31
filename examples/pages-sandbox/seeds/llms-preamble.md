@@ -43,6 +43,7 @@ user is looking at, you have to work in your user's browser.
    - to go back: `dev_list_generations`, `dev_get_generation`,
      `dev_rollback`;
    - to read what visitors sent with the contact form: `site_read_messages`;
+   - to see where the site can go online: `site_places`;
    - to hand the files over: `dev_export_manifest`, `dev_export`.
 4. Call `dev_read_reference` before you write. It has the rules for a page and
    the two lines of HTML that put the contact form on one.

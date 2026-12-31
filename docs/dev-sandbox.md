@@ -127,8 +127,8 @@ own.
   served. Nothing compiles, so no answer carries the cross-origin isolation
   headers ([Browser requirements](#browser-requirements)).
 - **It shows** the site at `/`, with a bar along the lower edge of every page:
-  `Only in this browser`, and three links: `Change this site` to the workspace,
-  `Messages`, and `Download` to the workspace's download. A click on the words
+  `Only in this browser`, and four links: `Change this site` to the workspace,
+  `Messages`, `Put it online`, and `Download` to the workspace's download. A click on the words
   folds the bar to them, for a page that has something of its own there, and it
   stays folded for this visit. The bar is not part of the site. A script draws
   it, and the runtime puts the tag for that script after the last byte of a
@@ -141,11 +141,16 @@ own.
   back to the site: how it works, the Tool console, the files with their editor,
   the site as it is now, the download, and a log. It is no page of the
   administration and shows no password. After its session has ended, opening the
-  workspace or the messages again signs in again through `/b/dev/enter`. A page
+  workspace, the messages or `Put it online` again signs in again through `/b/dev/enter`. A page
   that was open says so, and keeps what was typed in the editor.
 - **It has a page with the site's messages**, `/b/dev/messages`: the newest 100
   that were sent with the contact form in this browser. An agent reads the same
   list with `site_read_messages`.
+- **It has a page about going online**, `/b/dev/online`: what the site is made of,
+  the places that fit it with the best one first, what each needs, and the steps to
+  start `impresspress site` on a computer of one's own. An agent reads the same
+  answer with `site_places` (`GET /b/dev/api/places`). The page leads to the packages
+  of the latest release and to the instructions on `https://impresspress.org`.
 - **It holds the site to the policy for a site of pages.** So far the sandbox
   is the one place that applies it. Every answer of the site carries it as a
   second `Content-Security-Policy` beside the general one, and a browser
@@ -164,7 +169,7 @@ own.
   `/sw.js` too, the script of its service worker: Firefox holds every answer a
   worker makes to the policy with that address as well. In a page the script
   does not run.
-- **It offers** eleven `dev_*` tools, `site_read_messages` and `dev_export`.
+- **It offers** eleven `dev_*` tools, `site_places`, `site_read_messages` and `dev_export`.
   `dev_create_block`, `dev_compile_block`, `dev_remove_block` and the `shop_*`
   tools are not among them. `dev_read_reference` returns a guide to writing pages in place of the
   one to writing a block, and `dev_status` gives the offer and its limits.

@@ -112,7 +112,8 @@ use impresspress_core::test_support::source_scan::{
 ///
 /// These are the modules that own a key: `config_vars.rs` for the shared
 /// vars and the deploy-time infrastructure keys, and for a block the module
-/// holding its `ConfigVar`s (`blocks/<block>/config.rs` or its `mod.rs`) or,
+/// holding its `ConfigVar`s (`blocks/<block>/config.rs` or its `mod.rs`, for the
+/// dev block the page they belong to, `blocks/dev/online.rs`) or,
 /// for a key that is a record rather than a setting, the block module that
 /// writes it (`blocks/dev/seed.rs`, `platform_state/variables.rs`). The rest
 /// are not a block's module, each for a stated reason:
@@ -130,6 +131,7 @@ const DECLARES_A_CONFIG_KEY: &[&str] = &[
     "blocks/auth/config.rs",
     "blocks/auth/mod.rs",
     "blocks/auth_ui/mod.rs",
+    "blocks/dev/online.rs",
     "blocks/dev/seed.rs",
     "blocks/email.rs",
     "blocks/files/cloud.rs",
