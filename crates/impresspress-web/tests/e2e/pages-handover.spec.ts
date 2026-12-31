@@ -1,4 +1,3 @@
-import { bootServiceWorker, runFromConsole } from './fixtures/dev-sandbox';
 import { oneTimeCode, type LiveSite } from './fixtures/live-site';
 import {
   button,
@@ -9,8 +8,19 @@ import {
   signIn,
   siteFor,
   test,
+  write,
 } from './fixtures/owner-page';
-import type { BrowserContext, Page } from '@playwright/test';
+import {
+  addressOfSite,
+  ARRIVED,
+  enter,
+  handOver,
+  isOnline,
+  openPutOnline,
+  run,
+  says,
+} from './fixtures/pages-workspace';
+import type { BrowserContext } from '@playwright/test';
 
 /**
  * A site goes from the browser it was made in to a server of somebody's own:
@@ -18,25 +28,6 @@ import type { BrowserContext, Page } from '@playwright/test';
  * (`playwright.pages.config.ts`), and the program itself, which each test starts
  * for its site (`fixtures/live-site.ts`).
  */
-
-const ARRIVED = /^The pages have arrived\. Look at them there and press Publish\./;
-
-const says = (page: Page) => page.locator('#online-says');
-
-/** The sandbox with the example site, at "Put it online". */
-async function openPutOnline(page: Page) {
-  await bootServiceWorker(page);
-  await page.goto('/b/dev/enter?to=online', { waitUntil: 'commit' });
-  await page.waitForURL((url) => url.pathname === '/b/dev/online', { timeout: 60_000 });
-}
-
-/** Type where the site is, and press the button that names it. */
-async function putOnline(page: Page, site: LiveSite) {
-  await page.getByLabel('The address of your site').fill(site.address);
-  const tab = page.waitForEvent('popup');
-  await button(page, `Put it online at localhost:${site.port}`).click();
-  return tab;
-}
 
 /** What a visitor gets at `path`. */
 async function visit(context: BrowserContext, site: LiveSite, path: string) {
@@ -51,14 +42,12 @@ test('a site goes online with two presses', async ({ page, context, site, baseUR
   await owner.close();
 
   await openPutOnline(page);
-  const tab = await putOnline(page, site);
+  const tab = await handOver(page, site);
   await expect(heading(tab)).toHaveText('New pages for your site');
   await expect(says(page)).toHaveText(ARRIVED);
   await expect(tab.getByRole('checkbox')).toHaveCount(0);
   await publish(tab, 1);
-  await expect(says(page)).toHaveText(
-    `Your site is online at localhost:${site.port}. Only this computer can open that address.`,
-  );
+  await expect(says(page)).toHaveText(isOnline(site));
   const [look] = await Promise.all([
     page.waitForEvent('popup'),
     page.getByRole('link', { name: 'Look at your site' }).click(),
@@ -67,28 +56,20 @@ test('a site goes online with two presses', async ({ page, context, site, baseUR
   await expect(heading(look)).toHaveText('Marigold Lane Bakery');
 
   // The page as it was made, without the bar of the browser it was made in.
-  await page.goto('/b/dev/enter', { waitUntil: 'commit' });
-  await page.waitForURL((url) => url.pathname === '/b/dev', { timeout: 60_000 });
-  const { result } = await runFromConsole(page, 'dev_read_file', { path: 'site/index.html' });
+  await enter(page);
+  const { content } = await run(page, 'dev_read_file', { path: 'site/index.html' });
   const online = await visit(context, site, '/');
-  expect(online).toBe(result.content);
+  expect(online).toBe(content);
   expect(online).not.toContain('bar.js');
 
-  await look.goto(`${site.address}/contact.html`);
-  await look.getByLabel('Your name').fill('Ada');
-  await look.getByLabel('Your e-mail address').fill('ada@example.com');
-  await look.getByLabel('Your message').fill('A cake for twelve, please.');
-  await look.getByRole('button', { name: 'Send message' }).click();
-  await expect(look.locator('impresspress-contact-form').getByRole('status')).toContainText(
-    'Thank you.',
-  );
+  await write(look, site, 'A cake for twelve, please.');
 });
 
 test('the key can be made after the pages came', async ({ page, context, site, baseURL }) => {
   const { code, fingerprint } = oneTimeCode();
   await site.start(fingerprint, { IMPRESSPRESS__SITE__SANDBOX_ADDRESSES: baseURL! });
   await openPutOnline(page);
-  const tab = await putOnline(page, site);
+  const tab = await handOver(page, site);
   await expect(heading(tab)).toHaveText('Your site is not set up yet');
   await expect(tab.getByText('Leave this tab open')).toBeVisible();
   await expect(says(page)).toContainText('open the link the program printed');
@@ -117,7 +98,7 @@ test('a reload of the page behind does not lose the hand-over', async ({
   await owner.close();
 
   await openPutOnline(page);
-  const tab = await putOnline(page, site);
+  const tab = await handOver(page, site);
   await expect(tab.getByText('are here.')).toBeVisible();
   // Its session has ended as well, so it is led through the entry page.
   await context.clearCookies({ domain: new URL(baseURL!).hostname });
@@ -139,7 +120,7 @@ test('a pasted link leaves only the address, and nothing goes past the card', as
   await openPutOnline(page);
   const asked: string[] = [];
   page.on('request', (request) => asked.push(request.url() + (request.postData() ?? '')));
-  const field = page.getByLabel('The address of your site');
+  const field = addressOfSite(page);
   const { code } = oneTimeCode();
   await field.fill(`https://a-long-name-for-a-bakery.example.com:8443/b/site#${code}`);
   await expect(field).toHaveValue('https://a-long-name-for-a-bakery.example.com:8443/');
@@ -161,7 +142,7 @@ test('a pasted link leaves only the address, and nothing goes past the card', as
   await expect(field).toBeFocused();
 
   // Nobody is at this address.
-  await putOnline(page, Object.assign(site, { port: 9 }));
+  await handOver(page, Object.assign(site, { port: 9 }));
   await expect(says(page)).toContainText('No answer from localhost:9 yet.', { timeout: 30_000 });
   const kept = await page.evaluate(() => JSON.stringify([sessionStorage, localStorage]));
   expect([kept, ...asked].join()).not.toContain('code_');

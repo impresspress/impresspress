@@ -67,6 +67,17 @@ npm ci && npx playwright install chromium webkit
 TEST_PORT=8080 npm run e2e:pages
 ```
 
+The whole way of a site, from this bundle to a server of its owner, has a test
+of its own. It starts the server itself, with the program that `just
+build-debug` made:
+
+```sh
+npx playwright install chromium firefox
+TEST_PORT=8080 npm run e2e:own-server
+```
+
+One of its tests lets the browser workspace sleep for two minutes.
+
 ## Deploy
 
 Its address is `sandbox.impresspress.org`, a Cloudflare Worker that serves the
