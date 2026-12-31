@@ -33,6 +33,7 @@ of the latest release and to the instructions on `https://impresspress.org`.
 
 **Who has to act.** Whoever deploys such a bundle, before they do: the latest release has
 to have `impresspress site`, and the website its instructions.
+
 ### `impresspress site`: a site of your own on your computer
 
 **What changes.** `impresspress site` starts an empty site of pages in the current
