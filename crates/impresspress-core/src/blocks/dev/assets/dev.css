@@ -367,6 +367,7 @@
 .dev-online .btn {
 	padding-inline: min(var(--space-4), 3vw);
 	text-align: center;
+	overflow-wrap: anywhere;
 }
 
 /* A line that is too long goes on below: whoever copies by hand sees all of
@@ -377,9 +378,21 @@
 	overflow-wrap: anywhere;
 }
 
-.dev-online [role='status'] {
+.dev-system [role='status'] {
 	margin-left: var(--space-2);
 	font-size: var(--text-sm);
+}
+
+/* What became of the hand-over, and what there is to press then. */
+#online-says {
+	font-weight: 600;
+	overflow-wrap: anywhere;
+}
+
+.dev-online__next {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--space-3);
 }
 
 /* ---- files ------------------------------------------------------------- */

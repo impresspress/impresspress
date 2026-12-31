@@ -159,11 +159,14 @@ pub fn judge(site: SiteFacts) -> SitePlaces {
              problem",
         ]),
         next: format!(
-            "Your user opens {} on that computer and follows the steps: start the ImpressPress \
-             program, save the key it leads to, and open the downloaded zip there. If that is \
-             not the computer they are on now, its browser does not have this site: they \
-             download it here first{keep}, and take the zip along. The key and the link that \
-             makes it are your user's alone: do not ask for them.",
+            "Your user follows the steps on {}: start the ImpressPress program on that computer, \
+             save the key it leads to, type the address of the site here and press \"Put it \
+             online\". Their site opens in a tab: there they type the key, look at the pages and \
+             press \"Publish\". When only that computer can open the address (http://localhost) \
+             and it is not the one they are on now, its browser does not have this site: they \
+             download it here first{keep}, and press \"Open a zip\" at their site. The key and \
+             the link that makes it are your user's alone: do not ask for them. The address and \
+             each press are theirs too.",
             online::PATH
         ),
     };

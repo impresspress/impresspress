@@ -22,7 +22,7 @@ const MOST_FILE_KB: u32 = 8_192;
 pub const MOST_FILE_BYTES: usize = MOST_FILE_KB as usize * 1024;
 
 /// Where a site takes pages from when [`SANDBOX_ADDRESSES_KEY`] is empty.
-const SANDBOX: &str = "https://sandbox.impresspress.org";
+pub(super) const SANDBOX: &str = "https://sandbox.impresspress.org";
 
 /// The settings the block declares.
 pub fn config_vars() -> Vec<ConfigVar> {

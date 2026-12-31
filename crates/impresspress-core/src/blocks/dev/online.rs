@@ -4,12 +4,13 @@
 //! For whoever has the site made, who may never have put one online. What it
 //! says about the site and the places is [`places`]'s answer, which an
 //! assistant reads too. The rest is how to start `impresspress site` on a
-//! computer of their own (`impresspress-server`'s `site::command`) and to open
-//! the downloaded zip there.
+//! computer of their own (`impresspress-server`'s `site::command`) and to hand
+//! the site over to it, or to open the downloaded zip there.
 //!
-//! Everything is in the document. `assets/online.js` only knows which system
-//! this browser runs on: it puts the lines for that one first, and says on a
-//! phone that a computer is needed.
+//! `assets/online.js` knows which system this browser runs on: it puts the lines
+//! for that one first, and says on a phone that a computer is needed. And it
+//! hands the site over, with `assets/handover.js`, once somebody presses the
+//! button. Nothing else can: no endpoint and no tool takes the address of a site.
 
 use maud::{html, Markup};
 use wafer_core::clients::config;
@@ -28,6 +29,11 @@ pub const PATH: &str = "/b/dev/online";
 /// Where its script is.
 pub const SCRIPT_PATH: &str = "/b/dev/static/online.js";
 
+/// Where the modules are that the script imports, beside it.
+pub const ADDRESS_SCRIPT_PATH: &str = "/b/dev/static/address.js";
+pub const HANDOVER_SCRIPT_PATH: &str = "/b/dev/static/handover.js";
+pub const UNZIP_SCRIPT_PATH: &str = "/b/dev/static/unzip.js";
+
 /// Where the packages of the released program are.
 pub const PROGRAM_URL_KEY: &str = "IMPRESSPRESS__DEV__PROGRAM_URL";
 const PROGRAM_URL: &str = "https://github.com/impresspress/impresspress/releases/latest/download";
@@ -35,6 +41,9 @@ const PROGRAM_URL: &str = "https://github.com/impresspress/impresspress/releases
 /// The website with the instructions.
 pub const WEBSITE_URL_KEY: &str = "IMPRESSPRESS__DEV__WEBSITE_URL";
 const WEBSITE_URL: &str = "https://impresspress.org";
+
+/// Where a site is that somebody started with the lines on this page.
+const FIRST_ADDRESS: &str = "http://localhost:8090";
 
 /// The settings of the page.
 pub fn config_vars() -> Vec<ConfigVar> {
@@ -167,7 +176,7 @@ pub async fn handle(ctx: &dyn Context, shared: &DevShared, msg: &Message) -> Out
     };
     let body = html! {
         div .public-page__content .dev-online { (body) }
-        script src=(SCRIPT_PATH) defer {}
+        script type="module" src=(SCRIPT_PATH) {}
     };
     page::plain(ctx, msg, "Put it online", body).await
 }
@@ -189,14 +198,16 @@ fn body(site: &SiteFacts, places: &[PlaceFit], addresses: &Addresses) -> Markup 
                 h2 { (place.name) }
                 @if place.place == PlaceId::OwnServer {
                     p #online-phone hidden {
-                        strong { "You need a computer for this one." }
-                        " Your site is only in this browser, so download it here"
+                        strong { "You need a computer that runs your site." }
+                        " On it, open " (build_page(addresses)) " and press \"Put it online\" \
+                         there to find the steps. Another site is there as an example: yours \
+                         is only in this browser. When your site runs at an address that starts \
+                         with https://, bring it there from here, with step 3. When only that \
+                         computer can open it, download your site here"
                         @if site.has_contact_form {
                             ", choose \"Keep the contact form\""
                         }
-                        " and take the zip along. On the computer, open "
-                        (build_page(addresses)) " and press \"Put it online\" there to find \
-                         these steps. Another site is there as an example: yours is the zip."
+                        " and take the zip along."
                     }
                 }
                 p { (place.why) }
@@ -257,7 +268,7 @@ fn own_server(site: &SiteFacts, addresses: &Addresses) -> Markup {
     html! {
         // Closed by the script on a phone, which cannot start the program.
         details #online-steps open {
-            summary { "The steps" }
+            summary { "Steps 1 and 2: on the computer where your site runs" }
             p {
                 "To try it out, follow these steps on this computer. For others to see it, set up \
                  your web address first, and make your key there: "
@@ -285,10 +296,18 @@ fn own_server(site: &SiteFacts, addresses: &Addresses) -> Markup {
                  open that address. The key opens your site when you want to change it: keep it \
                  in your password manager, and give it to nobody, not to an assistant either."
             }
-            h3 { "3. Bring your site there" }
+        }
+        h3 { "3. Bring your site there" }
+        p {
+            "Did you make your site on another device, such as your phone? Then this browser does \
+             not have it. Take the zip that you brought, as it says below."
+        }
+        @if site.files > 0 { (hand_over()) }
+        details {
+            summary { "Another way: with a zip" }
             p {
-                "Did you bring a zip from another device? Take that one; this browser does not \
-                 have your site. Otherwise download it here"
+                "Take this way when the first one does not work, or when you brought a zip from \
+                 another device. Without one, download your site here"
                 @if site.has_contact_form {
                     ", and choose \"Keep the contact form\" when it asks"
                 }
@@ -298,6 +317,44 @@ fn own_server(site: &SiteFacts, addresses: &Addresses) -> Markup {
             p {
                 (Action::secondary("Download your site", ActionTarget::Link(&download_pane()))
                     .render())
+            }
+        }
+    }
+}
+
+/// Where the address of the site is typed, and what became of the press. The
+/// field has no name and the form no address: without the script nothing that
+/// is typed here goes anywhere.
+fn hand_over() -> Markup {
+    let hidden = |label, id, target| {
+        Action::secondary(label, target)
+            .id(id)
+            .hidden(true)
+            .render()
+    };
+    html! {
+        form #online-hand-over novalidate {
+            label .form-label for="online-address" { "The address of your site" }
+            input #online-address .form-input type="text" value=(FIRST_ADDRESS) inputmode="url"
+                autocomplete="off" autocapitalize="none" spellcheck="false"
+                aria-describedby="online-says online-which";
+            p #online-which .form-hint {
+                "The program printed it, after \"Your site runs at\"."
+            }
+            p {
+                (Action::primary("Put it online", ActionTarget::Submit { form: None })
+                    .id("online-bring")
+                    .render())
+            }
+            p {
+                "A new tab opens. Type your key only there, look at the pages, and press \
+                 \"Publish\"."
+            }
+            p #online-says role="status" {}
+            div .dev-online__next {
+                (hidden("Look at your site", "online-look", ActionTarget::NewTab("/")))
+                (hidden("Use this address", "online-use", ActionTarget::Delegated("online-use")))
+                (hidden("Done", "online-done", ActionTarget::Delegated("online-done")))
             }
         }
     }
@@ -371,7 +428,7 @@ mod tests {
     /// The script names systems and elements that only this module writes.
     #[test]
     fn what_the_script_looks_for_is_in_the_page() {
-        let script = assets::online_js();
+        let script = assets::ONLINE_JS;
         let addresses = Addresses {
             program: PROGRAM_URL.into(),
             website: WEBSITE_URL.into(),
@@ -390,6 +447,13 @@ mod tests {
             "online-steps",
             "online-system",
             "online-others",
+            "online-hand-over",
+            "online-address",
+            "online-bring",
+            "online-says",
+            "online-look",
+            "online-use",
+            "online-done",
         ] {
             assert!(script.contains(&format!("'{id}'")), "{id}");
             assert!(html.contains(&format!("id=\"{id}\"")), "{id}");

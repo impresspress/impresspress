@@ -658,13 +658,16 @@ pub fn handle_messages_script(msg: &Message) -> OutputStream {
     )
 }
 
-/// Serve [`super::online::SCRIPT_PATH`].
+/// Serve [`super::online::SCRIPT_PATH`] and the modules it imports.
 pub fn handle_online_script(msg: &Message) -> OutputStream {
+    let Some((source, hash)) = assets::online_script(msg.path()) else {
+        return super::no_store_error(wafer_run::ErrorCode::NotFound, "endpoint not found");
+    };
     asset(
         msg,
-        assets::online_js().as_bytes(),
+        source.as_bytes(),
         "application/javascript; charset=utf-8",
-        assets::online_js_hash(),
+        hash,
     )
 }
 

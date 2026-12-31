@@ -224,7 +224,7 @@ pub enum Route {
     MessagesScript,
     /// `GET /b/dev/online` — where the site can go online, and how.
     Online,
-    /// `GET /b/dev/static/online.js`
+    /// `GET /b/dev/static/online.js`, and the modules it imports.
     OnlineScript,
     /// `GET /b/dev/api/status`
     ApiStatus,
@@ -343,6 +343,24 @@ pub const ROUTES: &[EndpointRoute<Route>] = &[
         .summary("Where the site can go online, and how, as a page"),
     EndpointRoute::admin(HttpMethod::Get, online::SCRIPT_PATH, Route::OnlineScript)
         .summary("The script of the page about going online"),
+    EndpointRoute::admin(
+        HttpMethod::Get,
+        online::ADDRESS_SCRIPT_PATH,
+        Route::OnlineScript,
+    )
+    .summary("What that page takes as the address of a site"),
+    EndpointRoute::admin(
+        HttpMethod::Get,
+        online::HANDOVER_SCRIPT_PATH,
+        Route::OnlineScript,
+    )
+    .summary("How that page hands the site over"),
+    EndpointRoute::admin(
+        HttpMethod::Get,
+        online::UNZIP_SCRIPT_PATH,
+        Route::OnlineScript,
+    )
+    .summary("How that page reads the site's files"),
     EndpointRoute::admin(HttpMethod::Get, "/b/dev/api/status", Route::ApiStatus)
         .summary("Sandbox status")
         .output(response_schema_of::<contracts::StatusResponse>),

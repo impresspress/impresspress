@@ -1866,6 +1866,8 @@ jobs:
         working-directory: crates/impresspress-web
         env:
           TEST_PORT: 8083
+          # The site that the pages are handed over to.
+          IMPRESSPRESS: ${{ github.workspace }}/out/bin/impresspress
         run: |
           set -o pipefail
           npm run e2e:pages 2>&1 | tee /tmp/pages-sandbox-e2e.log

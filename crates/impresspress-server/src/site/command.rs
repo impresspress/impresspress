@@ -126,6 +126,16 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     };
 
     // Before anything is written: the folder may be somebody else's.
+    if infra.db_type == Backend::Sqlite {
+        if let Some(user) = user_to_be(Path::new(&infra.db_path))? {
+            bail!(
+                "This site belongs to the user {user}, who could not open what root writes \
+                 there. Start it as that user: sudo -u {} {}",
+                quoted(false, &user),
+                as_typed(&options.typed)
+            );
+        }
+    }
     let tables = tables_of(&infra).await?;
     let has = |table: &str| tables.iter().any(|name| name == table);
     let is_in_folder =
@@ -276,6 +286,47 @@ fn address_on_this_computer(infra: &InfraConfig, typed: &[OsString]) -> anyhow::
                 command(typed, "--address", Some("https://bakery.example"))
             )
         })
+}
+
+/// Who has to start the site with this database when root does: the user it
+/// belongs to, as `sudo` takes one.
+#[cfg(unix)]
+fn user_to_be(database: &Path) -> anyhow::Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let owner = match std::fs::metadata(database) {
+        Ok(file) => file.uid(),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("look at {}", database.display())),
+    };
+    let users = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    Ok(other_user(
+        rustix::process::geteuid().as_raw(),
+        owner,
+        &users,
+    ))
+}
+
+/// Elsewhere there is no root.
+#[cfg(not(unix))]
+fn user_to_be(_database: &Path) -> anyhow::Result<Option<String>> {
+    Ok(None)
+}
+
+/// The name of `owner` among `users`, the lines of `/etc/passwd`, or its number,
+/// when root is somebody else.
+#[cfg(unix)]
+fn other_user(me: u32, owner: u32, users: &str) -> Option<String> {
+    const ROOT: u32 = 0;
+    if me != ROOT || owner == ROOT {
+        return None;
+    }
+    let name = users.lines().find_map(|line| {
+        let mut parts = line.split(':');
+        let name = parts.next()?;
+        (parts.nth(1)?.parse() == Ok(owner)).then_some(name)
+    });
+    Some(name.map_or_else(|| format!("#{owner}"), str::to_string))
 }
 
 /// The names of the tables that are there, read without changing anything.
@@ -567,6 +618,14 @@ fn command_on(windows: bool, typed: &[OsString], option: &str, value: Option<&st
     command.join(" ")
 }
 
+/// The command as it was `typed`.
+fn as_typed(typed: &[OsString]) -> String {
+    let words = typed
+        .iter()
+        .map(|word| quoted(false, &word.to_string_lossy()));
+    words.collect::<Vec<_>>().join(" ")
+}
+
 /// PowerShell starts `.\impresspress.exe` by its whole path, which nobody
 /// typed.
 fn program(name: &str) -> String {
@@ -640,6 +699,23 @@ mod tests {
         let plain = [OsString::from("C:\\bin\\impresspress.exe")];
         let now = command_on(true, &plain, "--new-key", None);
         assert_eq!(now, "C:\\bin\\impresspress.exe --new-key");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_is_sent_to_the_user_whose_site_it_is() {
+        const USERS: &str = "root:x:0:0:root:/root:/bin/bash\n\
+                             site:x:998:997::/srv/site:/usr/sbin/nologin\n";
+        for (me, owner, user) in [
+            (0, 998, Some("site")),
+            (0, 1234, Some("#1234")),
+            (0, 0, None),
+            (998, 998, None),
+            (1000, 998, None),
+        ] {
+            assert_eq!(other_user(me, owner, USERS).as_deref(), user);
+        }
+        assert_eq!(quoted(false, "#1234"), "'#1234'");
     }
 
     #[test]

@@ -281,15 +281,19 @@ jobs:
           # a port of its own, because that program may not have ended yet.
           New-Item -ItemType Directory my-site | Out-Null
           $site = Start-Process .\impresspress.exe -ArgumentList "site", "--folder", "my-site", "--port", "8091" -NoNewWindow -PassThru -RedirectStandardOutput said.txt
-          Test-Program http://localhost:8091 @{
-            "/b/site" = 200; "/" = 404; "/b/admin" = 404; "/b/auth/login" = 404
-            "/b/auth/bootstrap" = 404; "/b/products" = 404; "/b/dev" = 404
+          try {
+            Test-Program http://localhost:8091 @{
+              "/b/site" = 200; "/" = 404; "/b/admin" = 404; "/b/auth/login" = 404
+              "/b/auth/bootstrap" = 404; "/b/products" = 404; "/b/dev" = 404
+            }
+            if (-not (Test-Path my-site\data\impresspress.db)) { throw "my-site\data\impresspress.db is missing" }
+          } finally {
+            # What it said, above all when it does not answer. It may have ended
+            # by itself then. The name of the file with the link, not the link.
+            Stop-Process $site -ErrorAction SilentlyContinue
+            $said = Get-Content -Raw said.txt
+            $said
           }
-          if (-not (Test-Path my-site\data\impresspress.db)) { throw "my-site\data\impresspress.db is missing" }
-          Stop-Process $site
-          # The name of the file with the link, not the link itself.
-          $said = Get-Content -Raw said.txt
-          $said
           if (-not $said.Contains("\my-site\data\impresspress.db.link-to-the-key.txt")) { throw "it does not name the file with the link" }
 
   # The only job a dry run skips. Everything above it — the guard, the wasm,

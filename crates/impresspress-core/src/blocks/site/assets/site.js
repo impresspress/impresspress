@@ -86,7 +86,6 @@ export async function start(window) {
   /** What a button with this `data-do` does. */
   const actions = {
     open,
-    enter,
     lost: () => lost('lost'),
     lostLink: () => lost('lostLink'),
     replace,

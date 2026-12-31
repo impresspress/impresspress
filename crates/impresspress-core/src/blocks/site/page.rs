@@ -90,10 +90,11 @@ pub(super) async fn page(ctx: &dyn Context) -> Result<OutputStream, WaferError> 
         ))
 }
 
-/// `sandboxes` are the addresses that the script takes pages from.
+/// `sandboxes` are the addresses that the script takes pages from. The one that
+/// is built in needs no address when it is named.
 fn document(sandboxes: &str) -> Markup {
     let states = html! {
-        template #sandboxes data-addresses=(sandboxes) {}
+        template #sandboxes data-addresses=(sandboxes) data-built-in=(config::SANDBOX) {}
         (state("insecure", "This page needs a protected connection", html! {
             p {
                 "The key must not travel over an unprotected connection. Open this page \
@@ -169,7 +170,7 @@ fn document(sandboxes: &str) -> Markup {
                 "Open the link you saved. You get a new key, and the old one stops working."
             ))
             (says())
-            button .quiet type="button" data-do="enter" { "I found the key" }
+            button .quiet type="button" data-do="open" { "I found the key" }
         }))
         (state("open", "Your site", html! {
             (says())
