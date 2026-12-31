@@ -141,7 +141,10 @@ test('a zip that was unpacked and packed again opens too', async () => {
   for (const [entries, paths] of [
     // The pages alone, from a folder, with what computers add.
     [
-      ['site/index.html', 'site/a/b.html', '.DS_Store', 'desktop.ini', '._site'],
+      [
+        ...['site/index.html', 'site/a/b.html', '.DS_Store', '._site'],
+        ...['desktop.ini', 'Desktop.ini', 'site/DESKTOP.INI', 'thumbs.db', 'Thumbs.db'],
+      ],
       ['index.html', 'a/b.html'],
     ],
     // One folder is not the site when there is something beside it.

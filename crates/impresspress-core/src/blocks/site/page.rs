@@ -197,6 +197,7 @@ fn document(sandboxes: &str) -> Markup {
             (new_pages_to_see())
             (where_they_lead())
             form novalidate {
+                p data-no-start hidden {}
                 div data-replaces {
                     p data-start {
                         "These pages did not start from what is online now. Publishing \

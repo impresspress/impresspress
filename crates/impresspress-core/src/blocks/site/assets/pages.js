@@ -9,6 +9,7 @@
 import { listOf, sendMissing } from './changes.js';
 import { takeFiles, tell } from './incoming.js';
 import { showLeads } from './leads.js';
+import { fileNames, isPage } from './markup.js';
 import { showPages } from './preview.js';
 import {
   CHANGED_MEANWHILE,
@@ -30,6 +31,8 @@ const NEWER =
   'Newer pages came from the tab where you built your site. Look at them before you publish.';
 const AFTER_THE_ZIP =
   'New pages came from the tab where you built your site. You see them after these.';
+const NO_START_PAGE =
+  'These pages have no start page (index.html), so the address of your site will show nothing.';
 const ALREADY_ONLINE = 'Nothing changed: these pages are already online.';
 const TAKES_LONG =
   'This takes unusually long. You can go on waiting, or load this page again. That is safe: ' +
@@ -351,6 +354,7 @@ export function newPages(page) {
     if (check.added.length + check.changed.length + check.removed.length > 0) {
       find('[data-lost]').remove();
     }
+    sayStart(mine);
     const button = find('form button[type=submit]');
     const newer = find('[data-newer]');
     const tick = find('#replaces');
@@ -378,6 +382,26 @@ export function newPages(page) {
     const missing = new Set(check.missing);
     page.whenSent(() => publish(mine, live, missing), mine.from ? TAKES_LONG : ZIP_TAKES_LONG);
     look(mine, live, check);
+  }
+
+  /** Say so when no file of `mine` is what the address of the site shows. */
+  function sayStart(mine) {
+    const paths = mine.files.map(({ path }) => path);
+    const starts = fileNames(new URL('/', window.location.origin));
+    if (starts.some((name) => paths.includes(name))) return;
+    const place = find('[data-no-start]');
+    place.textContent = NO_START_PAGE;
+    place.hidden = false;
+    // All pages of a zip can be in a folder that was packed with something beside it.
+    const pages = paths.filter(isPage);
+    const folder = pages
+      .filter((path) => path.endsWith('/index.html'))
+      .map((path) => path.slice(0, -'index.html'.length))
+      .find((it) => pages.every((path) => path.startsWith(it)));
+    if (mine.from || !folder) return;
+    place.textContent +=
+      ` There is one in the folder ${isolated(folder.slice(0, -1))}: pack what is in that ` +
+      'folder, and not the folder itself.';
   }
 
   /** Show what the pages `mine`, which are the ones on the page, look like and lead to. */

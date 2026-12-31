@@ -257,6 +257,28 @@ test('a zip of this site starts from its version', async ({ page, site, folder }
   expect(await text()).toBe('two');
 });
 
+test('pages without a start page say so', async ({ page, site, folder }, testInfo) => {
+  await makeKey(page, site);
+  const zip = zipIn(folder, 'a.zip', [
+    { name: 'my/index.html', content: 'one' },
+    { name: 'photo.png', content: 'two' },
+  ]);
+  const said = page.getByText(/^These pages have no start page \(index\.html\)/);
+  await openZip(page, zip);
+  await expect(said).toContainText('pack what is in that folder, and not the folder itself.');
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 664 });
+    await isFitForAPhone(page);
+    await shoot(page, testInfo, `no-start-page-${width}`);
+  }
+  await publish(page, 1);
+  expect(await page.evaluate(async () => (await fetch('/')).status)).toBe(404);
+
+  await openZip(page, zipIn(folder, 'b.zip', [{ name: 'index.html', content: 'one' }]));
+  await expect(button(page, 'Publish')).toBeVisible();
+  await expect(said).toBeHidden();
+});
+
 /** Make the text of the page twice as large, on the smallest screen. */
 async function withLargeText(page: Page) {
   await page.setViewportSize({ width: 320, height: 568 });
