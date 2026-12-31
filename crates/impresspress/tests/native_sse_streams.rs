@@ -191,7 +191,7 @@ async fn serve(backend: Gated) -> Server {
             Ok(builder.llm_service(BACKEND, Arc::new(backend)))
         }),
         register_post_build: Box::new(|_, _| Ok(())),
-        only_blocks: None,
+        ..AppHooks::none()
     };
     let logged = CapturedEvents::install();
     let wafer = start_native(

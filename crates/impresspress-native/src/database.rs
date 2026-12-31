@@ -124,7 +124,7 @@ fn prepare_database_file(path: &Path) -> Result<()> {
 
 /// Open the file `path` for writing, and create it when it is not there: on
 /// Unix with mode `0600`.
-pub(crate) fn open_or_create(path: &Path) -> std::io::Result<std::fs::File> {
+pub fn open_or_create(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     // Not `create_new`: the path can be a link to a file that is not there yet.
     options.create(true).truncate(false).write(true);

@@ -29,7 +29,7 @@ use impresspress_core::{
     crypto::JwtSecret,
 };
 use impresspress_native::{
-    collect_app_env_vars, env_text, env_value, init_tracing, load_dotenv,
+    collect_app_env_vars, env_text, env_value, init_tracing_with_default, load_dotenv,
     migration_lock::MigrationLock, register_http_listener, register_observability_hooks,
     serve_until_shutdown, InfraConfig,
 };
@@ -69,6 +69,11 @@ pub struct AppHooks {
     /// the settings of these blocks and the shared ones. What an earlier start
     /// with every block stored for the others stays as it is.
     pub only_blocks: Option<&'static [&'static str]>,
+    /// Settings that this start decides itself, by key. Each is stored in the
+    /// place of what the database holds before the settings are read, also an
+    /// empty one, which the environment cannot say. A value that the
+    /// environment has for the same key still counts more.
+    pub decided_settings: Vec<(&'static str, String)>,
 }
 
 impl AppHooks {
@@ -78,6 +83,7 @@ impl AppHooks {
             register_blocks: Box::new(Ok),
             register_post_build: Box::new(|_, _| Ok(())),
             only_blocks: None,
+            decided_settings: Vec::new(),
         }
     }
 }
@@ -119,7 +125,7 @@ pub mod site;
 /// be loaded (see [`load_dotenv`]): a malformed line would otherwise drop
 /// every setting on and after it. The same goes for a setting it cannot read
 /// (see [`env_value`]), and for a process that already has a `tracing`
-/// subscriber (see [`init_tracing`]).
+/// subscriber (see [`init_tracing_with_default`]).
 ///
 /// The last line that a start logs is the address to open
 /// ([`InfraConfig::address_to_open`]), unless its port is 0.
@@ -165,7 +171,7 @@ pub async fn run_with_overlays(
         load_dotenv(repo_root).context("refusing to start: the env file cannot be loaded")?;
 
     // 2. Initialize tracing / logging
-    start_logging()?;
+    start_logging("info")?;
 
     // 3. Read infrastructure config from IMPRESSPRESS_* env vars
     let mut infra = InfraConfig::from_env(repo_root)
@@ -198,10 +204,12 @@ pub async fn run_with_overlays(
     serve(infra, listener_flow, hooks, pages).await
 }
 
-/// Set up the process's log, as `IMPRESSPRESS_LOG_FORMAT` says.
-fn start_logging() -> anyhow::Result<()> {
+/// Set up the process's log, as `IMPRESSPRESS_LOG_FORMAT` says, with
+/// `default_filter` where `RUST_LOG` is not set.
+fn start_logging(default_filter: &str) -> anyhow::Result<()> {
     let log_format = env_value("IMPRESSPRESS_LOG_FORMAT")?.unwrap_or_else(|| "text".into());
-    init_tracing(&log_format).context("initialize tracing subscriber")?;
+    init_tracing_with_default(&log_format, default_filter)
+        .context("initialize tracing subscriber")?;
     tracing::info!("impresspress starting (Rust/WAFER runtime)");
     Ok(())
 }
@@ -474,6 +482,12 @@ async fn build_with_pages(
     )
     .await
     .map_err(|e| anyhow!("apply the admin migrations: {e}"))?;
+
+    for (key, value) in &hooks.decided_settings {
+        impresspress_core::platform_state::variables::set(&database, key, value, "", "", None)
+            .await
+            .map_err(|e| anyhow!("store the setting {key}: {e}"))?;
+    }
 
     // Seed env/auto-gen/JWT variables + run the #222 block-settings hash-gate,
     // all through the shared `impresspress_core` seeders over the service.
