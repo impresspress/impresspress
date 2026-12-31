@@ -48,7 +48,7 @@ test('the page fills its panes and asks for nothing about a compiler', async () 
   );
   assert.deepEqual(
     fetchCalls.map(([url]) => String(url)).sort(),
-    ['/b/dev/api/files', '/b/dev/api/status', '/b/dev/api/tools.json']
+    ['/b/dev/api/export/form', '/b/dev/api/files', '/b/dev/api/status', '/b/dev/api/tools.json']
   );
   assert.doesNotMatch(elements.get('dev-log').textContent, /error|compiler/);
 });

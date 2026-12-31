@@ -3,7 +3,7 @@ import { readdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Page, type TestInfo } from '@playwright/test';
 import { bootServiceWorker, publishedPageTools, runFromConsole } from './fixtures/dev-sandbox';
 import { execute, structured, waitForTool } from './fixtures/webmcp-helpers';
 
@@ -57,6 +57,28 @@ async function run(page: Page, tool: string, args: Record<string, unknown>) {
   const { isError, result } = await runFromConsole(page, tool, args);
   expect(isError, JSON.stringify(result)).toBe(false);
   return result;
+}
+
+/** Press the button of the download, and give the text of every file in the zip. */
+async function downloadSite(page: Page, testInfo: TestInfo): Promise<Record<string, string>> {
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Download the site' }).click();
+  const zip = testInfo.outputPath('site.zip');
+  await (await download).saveAs(zip);
+  // Python's `zipfile`, as `dev-workspace.spec.ts` reads its export.
+  return JSON.parse(
+    execFileSync(
+      'python3',
+      [
+        '-c',
+        'import json, sys, zipfile\n' +
+          'z = zipfile.ZipFile(sys.argv[1])\n' +
+          'print(json.dumps({n: z.read(n).decode() for n in z.namelist()}))',
+        zip,
+      ],
+      { encoding: 'utf8' },
+    ),
+  );
 }
 
 /** What pages were not allowed to do, from here on: the part of the policy each time. */
@@ -212,26 +234,81 @@ test('nothing of the sandbox is in the site', async ({ page }, testInfo) => {
 
   await page.goto('/');
   await page.getByRole('link', { name: 'Download', exact: true }).click();
-  const download = page.waitForEvent('download');
-  await page.getByRole('button', { name: 'Download the site' }).click();
-  const zip = testInfo.outputPath('site.zip');
-  await (await download).saveAs(zip);
-  // Python's `zipfile`, as `dev-workspace.spec.ts` reads its export.
-  const files: Record<string, string> = JSON.parse(
-    execFileSync(
-      'python3',
-      [
-        '-c',
-        'import json, sys, zipfile\n' +
-          'z = zipfile.ZipFile(sys.argv[1])\n' +
-          'print(json.dumps({n: z.read(n).decode() for n in z.namelist()}))',
-        zip,
-      ],
-      { encoding: 'utf8' },
-    ),
+  await page.getByLabel('Keep the contact form').check();
+  const files = await downloadSite(page, testInfo);
+  expect(Object.keys(files).sort()).toEqual(
+    [...exampleFiles(), 'README.txt', 'impresspress-site.json'].sort(),
   );
-  expect(Object.keys(files).sort()).toEqual([...exampleFiles(), 'README.txt'].sort());
   expect(files['index.html']).toBe(content);
+  expect(files['contact.html']).toContain('</impresspress-contact-form>');
+});
+
+test('the download has a mail link in place of the form', async ({ page, hasTouch }, testInfo) => {
+  test.setTimeout(180_000);
+  await page.setViewportSize({ width: 320, height: 640 });
+  await bootServiceWorker(page);
+  await page.goto('/');
+  await page.getByRole('link', { name: 'Download', exact: true }).click();
+  await page.waitForURL((url) => url.pathname === '/b/dev', { timeout: 60_000 });
+
+  const pane = page.locator('#dev-download');
+  const status = pane.getByRole('status');
+  const button = pane.getByRole('button', { name: 'Download the site' });
+  await expect(pane.getByRole('group', { name: 'Your contact form' })).toBeVisible();
+  await expect(pane.getByRole('radio', { checked: true })).toHaveCount(0);
+  await expect(pane.getByLabel('Keep the contact form')).toHaveAccessibleDescription(
+    'For a server of your own with ImpressPress.',
+  );
+  await button.click();
+  await expect(status).toHaveText('Choose what the download has in place of the contact form.');
+  await expect(status).toBeInViewport();
+
+  const address = pane.getByLabel('Your e-mail address');
+  await expect(address).toBeHidden();
+  await pane.getByLabel('A link for e-mail').check();
+  await address.fill('hello@bakery');
+  await button.click();
+  await expect(pane.getByRole('alert')).toHaveText('This is not an e-mail address.');
+  await expect(address).toBeFocused();
+  for (const control of [button, address, ...(await pane.locator('label.form-radio').all())]) {
+    // A mouse needs less than a finger.
+    expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(hasTouch ? 44 : 24);
+  }
+  expect(
+    await page.evaluate(() => {
+      const { scrollWidth, clientWidth } = document.documentElement;
+      return scrollWidth - clientWidth;
+    }),
+  ).toBe(0);
+
+  await address.fill('hello@b\u00e4ckerei.example');
+  await expect(address).toHaveValue('hello@b\u00e4ckerei.example');
+  // Nothing is cut off with text twice as large.
+  const larger = await page.addStyleTag({ content: 'html { font-size: 200% !important }' });
+  expect(
+    await pane.getByRole('group').evaluate((group) => group.scrollWidth - group.clientWidth),
+  ).toBe(0);
+  await larger.evaluate((style: Element) => style.remove());
+
+  await address.fill('hello@bakery.example');
+  const files = await downloadSite(page, testInfo);
+  await expect(status).toHaveText('The download has started.');
+  await expect(button).toBeFocused();
+  const link =
+    '<a href="mailto:hello@bakery.example">Send us a message: hello@bakery.example</a>';
+  expect(files['contact.html']).toContain(link);
+  expect(files['contact.html']).not.toMatch(/impresspress-contact-form|form\.js/);
+  expect(files['README.txt']).toContain('The contact form was replaced by a link for e-mail.');
+
+  // What visitors of any web host then see.
+  await page.route('https://bakery.example/**', (route) =>
+    route.fulfill({ contentType: 'text/html', body: files['contact.html'] }),
+  );
+  await page.goto('https://bakery.example/contact.html');
+  await expect(page.getByRole('link', { name: 'Send us a message' })).toHaveAttribute(
+    'href',
+    'mailto:hello@bakery.example',
+  );
 });
 
 test('the tools are the tools of a site of pages', async ({ page }) => {
