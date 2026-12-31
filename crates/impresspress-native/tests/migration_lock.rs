@@ -271,3 +271,34 @@ async fn the_postgres_lock_is_held_by_its_session() {
         .expect("acquire");
     second.release().await.expect("release");
 }
+
+/// One program keeps the site of a database, and takes the lock again when its
+/// session breaks.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a PostgreSQL server named by IMPRESSPRESS_TEST_POSTGRES_URL"]
+async fn one_program_keeps_the_site_of_a_postgres_database() {
+    use impresspress_native::migration_lock::{
+        hold_postgres_site, postgres::SITE_APPLICATION_NAME, HEARTBEAT,
+    };
+
+    let url = std::env::var("IMPRESSPRESS_TEST_POSTGRES_URL")
+        .expect("IMPRESSPRESS_TEST_POSTGRES_URL must name a PostgreSQL database");
+    let url = Some(url.as_str());
+    assert!(hold_postgres_site(url).await.expect("the first"));
+    assert!(!hold_postgres_site(url).await.expect("the second"));
+
+    // Test-fixture setup: end the session from outside.
+    let postgres = wafer_sql_utils::Backend::Postgres;
+    let db = impresspress_native::make_database_service(postgres, "", url)
+        .await
+        .expect("connect to PostgreSQL");
+    db.query_raw(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1",
+        &[serde_json::json!(SITE_APPLICATION_NAME)],
+    )
+    .await
+    .expect("end the session");
+    tokio::time::sleep(HEARTBEAT * 2).await;
+    assert!(!hold_postgres_site(url).await.expect("the second, later"));
+}

@@ -27,14 +27,15 @@ the key to the site, and changes the site with it at `/b/site`. Such a site has 
 pages and the contact form, and no accounts, admin pages or shop.
 
 - Everything is kept in `data/` in that folder, or in the one that `--folder` names.
-  A folder that another ImpressPress uses is refused, and so is a second start while the
-  site runs.
+  A folder whose `data/` another ImpressPress uses is refused, and so is a second start
+  while the site runs. An ImpressPress whose `.env` puts its database elsewhere is not
+  recognised, so give the site a folder of its own.
 - It listens on `127.0.0.1:8090`. `--port` changes the port, `IMPRESSPRESS_LISTEN` the
   whole address. `--address https://...` is what people open it at, for the link.
 - `--new-key` prints a link that makes a new key, when the key is lost. The old key works
   until then. A link that was not used ends with the next start.
 - Without a terminal, as in a service, the link is not printed. It is then in the file
-  `data/link-to-the-key.txt`, until the program stops.
+  `data/impresspress.db.link-to-the-key.txt`, until the program stops.
 - No `.env` is read. The log has warnings and errors only, unless `RUST_LOG` says
   otherwise.
 

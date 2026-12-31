@@ -13,8 +13,8 @@
 use std::{
     ffi::OsString,
     fs::{File, TryLockError},
-    io::{ErrorKind, IsTerminal, Write},
-    net::TcpListener,
+    io::{self, ErrorKind, IsTerminal, Write},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -33,10 +33,11 @@ use impresspress_core::{
     site_address::SiteOrigin,
 };
 use impresspress_native::{
-    collect_app_env_vars, env_value, make_database_service, open_or_create, serve_until_shutdown,
-    InfraConfig, LISTEN_VAR,
+    collect_app_env_vars, env_value, make_database_service, migration_lock::hold_postgres_site,
+    open_or_create, serve_until_shutdown, InfraConfig, LISTEN_VAR,
 };
 use impresspress_password::pepper::PasswordPeppers;
+use tokio::net::TcpSocket;
 use wafer_core::interfaces::database::service::DatabaseService;
 use wafer_sql_utils::{introspect::build_list_tables, Backend};
 
@@ -53,10 +54,11 @@ const LISTEN: &str = "127.0.0.1:8090";
 /// warns about it at the start and at each such request.
 const LOG: &str = "warn,wafer_block_cors=error";
 
-/// Beside the database, and locked while a site runs on it.
+/// What is behind the name of the database in that of the file beside it that
+/// is locked while the site runs.
 const LOCK_FILE: &str = "site.lock";
 
-/// Beside the database: the link, when there is no terminal to show it on.
+/// The same of the file for the link, when there is no terminal to show it on.
 const LINK_FILE: &str = "link-to-the-key.txt";
 
 /// What the command was given.
@@ -114,16 +116,36 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     // Before anything is written: the folder may be somebody else's.
     let tables = tables_of(&infra).await?;
     let has = |table: &str| tables.iter().any(|name| name == table);
+    let is_in_folder =
+        infra.db_type == Backend::Sqlite && Path::new(&infra.db_path).starts_with(&folder);
     if has(users::TABLE) && !has(versions::TABLE) {
+        if is_in_folder {
+            bail!(
+                "This folder holds another ImpressPress, not a site. Start your site in a folder \
+                 of its own: {}",
+                command(&options.typed, "--folder", Some("my-site"))
+            );
+        }
         bail!(
-            "This folder holds another ImpressPress, not a site. Start your site in a folder of \
-             its own: {}",
-            command(&options.typed, "--folder", Some("my-site"))
+            "The database of your settings holds another ImpressPress, not a site. Give your \
+             site a database of its own."
         );
     }
-    let database_file = Path::new(&infra.db_path);
-    let _lock = lock(&database_file.with_file_name(LOCK_FILE))?;
-    check_port(&infra.listen, &options.typed)?;
+    let _lock = lock(&beside(&infra.db_path, LOCK_FILE)).map_err(|e| match e {
+        NoLock::IsRunning => anyhow!(IS_RUNNING),
+        NoLock::Io(e) if is_in_folder => anyhow!(
+            "The site cannot write to the folder {}: {e}. Choose another folder: {}",
+            folder.display(),
+            command(&options.typed, "--folder", Some(&a_folder_to_try()))
+        ),
+        NoLock::Io(e) => anyhow!("The site cannot write beside {}: {e}", infra.db_path),
+    })?;
+    if infra.db_type == Backend::Postgres && !hold_postgres_site(infra.db_url.as_deref()).await? {
+        bail!(IS_RUNNING);
+    }
+    let is_localhost = !is_given && address.as_str().starts_with("http://localhost");
+    let _held = take_port(&infra.listen, is_localhost)
+        .map_err(|e| port_refused(&e, &infra.listen, is_localhost, &options.typed))?;
 
     let database = make_database_service(infra.db_type, &infra.db_path, infra.db_url.as_deref())
         .await
@@ -143,19 +165,18 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         }
     };
 
-    let link_file = database_file.with_file_name(LINK_FILE);
-    remove(&link_file)?;
+    let link_file = LinkFile::new(beside(&infra.db_path, LINK_FILE))?;
     let shown = std::io::stdout().is_terminal();
     if let (Key::CanBeMade { code, .. }, false) = (&key, shown) {
-        open_or_create(&link_file)
+        open_or_create(&link_file.0)
             .and_then(|mut file| writeln!(file, "{}", link(&address, code)))
-            .with_context(|| format!("write the file {}", link_file.display()))?;
+            .with_context(|| format!("write the file {}", link_file.0.display()))?;
     }
     let says = Sentences {
         address: &address,
         is_given,
         typed: &options.typed,
-        link_file: (!shown).then_some(&link_file),
+        link_file: (!shown).then_some(&link_file.0),
         data: data_folder(&folder, &infra),
     }
     .about(&key);
@@ -183,17 +204,13 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         hooks,
     )
     .await?;
-    let served = serve_until_shutdown(&wafer, || {
+    serve_until_shutdown(&wafer, || {
         // The site is there for its visitors also when nobody reads this.
         let mut out = std::io::stdout().lock();
-        if let Err(e) = out.write_all(says.as_bytes()).and_then(|()| out.flush()) {
-            tracing::warn!(error = %e, "nobody reads what this program prints");
-        }
+        let _ = out.write_all(says.as_bytes()).and_then(|()| out.flush());
     })
-    .await;
-    // Whoever copies the folder now takes no link along.
-    remove(&link_file)?;
-    served.context("await shutdown signal")
+    .await
+    .context("await shutdown signal")
 }
 
 /// The address that `--address` gave.
@@ -201,7 +218,7 @@ fn given_address(address: &str) -> anyhow::Result<SiteOrigin> {
     SiteOrigin::parse(address)
         .ok()
         .filter(|address| address.is_https() || address.is_loopback())
-        .context("The address has to start with https://, for example https://bakery.example")
+        .context("The address has to look like https://bakery.example, with nothing after it.")
 }
 
 /// Where somebody on this computer opens the site, when that is an address the
@@ -257,52 +274,131 @@ fn tables_in_file(file: &Path) -> anyhow::Result<Vec<String>> {
     Ok(names.collect::<Result<_, _>>()?)
 }
 
-/// Make this process the only site on the folder until it ends, however it
-/// ends. Two of them could give one number to two versions.
-fn lock(path: &Path) -> anyhow::Result<File> {
-    let cannot = || format!("The site cannot write to the file {}", path.display());
+/// The file beside the database in the file `db_path` whose name is the
+/// database's own and `what`.
+fn beside(db_path: &str, what: &str) -> PathBuf {
+    PathBuf::from(format!("{db_path}.{what}"))
+}
+
+const IS_RUNNING: &str = "This site is running already. Stop that program first.";
+
+/// Why there is no [`lock`].
+enum NoLock {
+    IsRunning,
+    Io(io::Error),
+}
+
+/// Make this process the only site on the database until it ends, however it
+/// ends. Two of them could give one number to two versions, and the second
+/// would end the code of the first.
+fn lock(path: &Path) -> Result<File, NoLock> {
     if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder).with_context(cannot)?;
+        std::fs::create_dir_all(folder).map_err(NoLock::Io)?;
     }
-    let file = open_or_create(path).with_context(cannot)?;
+    let file = open_or_create(path).map_err(NoLock::Io)?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => {
-            bail!("This site is running already. Stop that program first.")
-        }
-        Err(TryLockError::Error(e)) => Err(e).with_context(cannot),
+        Err(TryLockError::WouldBlock) => Err(NoLock::IsRunning),
+        Err(TryLockError::Error(e)) => Err(NoLock::Io(e)),
     }
 }
 
-/// Say it in a sentence when the port cannot be opened. The listener opens it
-/// for good once everything else is ready.
-fn check_port(listen: &str, typed: &[OsString]) -> anyhow::Result<()> {
-    let Err(e) = TcpListener::bind(listen) else {
-        return Ok(());
+/// A folder that whoever starts the program can write to: the folder that a
+/// service starts in often is not one.
+fn a_folder_to_try() -> String {
+    let home = std::env::home_dir().unwrap_or_default();
+    home.join("my-site").display().to_string()
+}
+
+/// Whether the site can listen on `listen`; the listener opens it for good once
+/// everything else is ready.
+///
+/// `localhost` is two addresses, `127.0.0.1` and `::1`, and a browser tries
+/// both. When the link says `localhost` and the site listens on one of them,
+/// this takes the other: nobody can listen there while the socket is kept, and
+/// a browser that tries it is refused at once and goes on to the site.
+fn take_port(listen: &str, is_localhost: bool) -> io::Result<Option<TcpSocket>> {
+    let here = TcpListener::bind(listen)?.local_addr()?;
+    if !is_localhost {
+        return Ok(None);
+    }
+    let (other, socket) = match here.is_ipv4() {
+        true => (Ipv6Addr::LOCALHOST.into(), TcpSocket::new_v6()),
+        false => (Ipv4Addr::LOCALHOST.into(), TcpSocket::new_v4()),
     };
-    let port = listen.rsplit(':').next().unwrap_or_default();
-    let with_port = |port: u16| command(typed, "--port", Some(&port.to_string()));
-    match e.kind() {
-        ErrorKind::AddrInUse => {
-            let next = port.parse().ok().and_then(|port: u16| port.checked_add(1));
-            bail!(
-                "Another program uses port {port}. Choose another one: {}",
-                with_port(next.unwrap_or(8090))
-            )
-        }
-        ErrorKind::PermissionDenied => bail!(
-            "This computer does not let you use port {port}. Choose another one: {}",
-            with_port(8090)
-        ),
-        _ => Err(e).with_context(|| format!("The site cannot listen on {listen}")),
+    let other = SocketAddr::new(other, here.port());
+    let taken = socket.and_then(|socket| {
+        // As the listener does it: connections that ended a moment ago are in
+        // nobody's way. Elsewhere than on Unix it would share the address.
+        socket.set_reuseaddr(cfg!(unix))?;
+        socket.bind(other)?;
+        // And from here on nobody shares it.
+        socket.set_reuseaddr(false)?;
+        Ok(socket)
+    });
+    match taken {
+        // `[::]` can be the IPv4 addresses too, and then needs no help.
+        Ok(socket) => Ok(TcpListener::bind(listen).is_ok().then_some(socket)),
+        Err(e) if e.kind() == ErrorKind::AddrInUse => Err(e),
+        // This computer does not have that address.
+        Err(_) => Ok(None),
     }
 }
 
-fn remove(file: &Path) -> anyhow::Result<()> {
-    match std::fs::remove_file(file) {
-        Err(e) if e.kind() != ErrorKind::NotFound => {
-            Err(e).with_context(|| format!("delete the file {}", file.display()))
+/// The sentence for an error of [`take_port`].
+fn port_refused(
+    e: &io::Error,
+    listen: &str,
+    is_localhost: bool,
+    typed: &[OsString],
+) -> anyhow::Error {
+    let (host, port) = listen.rsplit_once(':').unwrap_or_default();
+    let (why, from) = match e.kind() {
+        ErrorKind::AddrInUse => (
+            format!("Another program uses port {port}."),
+            port.parse().unwrap_or(u16::MAX),
+        ),
+        ErrorKind::PermissionDenied => (
+            format!("This computer does not let you use port {port}."),
+            8090,
+        ),
+        _ => return anyhow!("The site cannot listen on {listen}: {e}"),
+    };
+    let is_free = |other: &u16| {
+        other.to_string() != port && take_port(&format!("{host}:{other}"), is_localhost).is_ok()
+    };
+    match (from..=u16::MAX).find(is_free) {
+        Some(free) => anyhow!(
+            "{why} Choose another one: {}",
+            command(typed, "--port", Some(&free.to_string()))
+        ),
+        None => anyhow!("{why} Choose another one."),
+    }
+}
+
+/// The file for the link. It goes with the start that made it, however that
+/// ends, so whoever copies the folder then takes no link along.
+struct LinkFile(PathBuf);
+
+impl LinkFile {
+    /// Without what a program that was killed left there.
+    fn new(file: PathBuf) -> anyhow::Result<Self> {
+        remove(&file).with_context(|| format!("delete the file {}", file.display()))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for LinkFile {
+    fn drop(&mut self) {
+        if let Err(e) = remove(&self.0) {
+            tracing::warn!(error = %e, file = %self.0.display(), "cannot delete the link");
         }
+    }
+}
+
+fn remove(file: &Path) -> io::Result<()> {
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
 }
@@ -360,10 +456,15 @@ impl Sentences<'_> {
             says.push_str("It has no key yet. ");
         }
         says.push_str(&how);
+        if first {
+            says.push_str(
+                "Then publish your pages there. Until then visitors see \"not found\".\n",
+            );
+        }
         if first && !self.is_given {
             says.push_str(
-                "Does this computer have no screen, or shall others see the site? Stop the \
-                 program and start it with --address and your https address first.\n",
+                "Does this computer have no screen, or do you want others to see the site? Stop \
+                 the program and start it with --address and your https address first.\n",
             );
         }
         if let (true, Some(data)) = (first, &self.data) {
@@ -400,8 +501,18 @@ impl Sentences<'_> {
 /// The command as it was `typed`, with `option` in the place of what it said
 /// about that before.
 fn command(typed: &[OsString], option: &str, value: Option<&str>) -> String {
+    command_on(cfg!(windows), typed, option, value)
+}
+
+fn command_on(windows: bool, typed: &[OsString], option: &str, value: Option<&str>) -> String {
+    let quoted = |word: &str| quoted(windows, word);
     let mut words = typed.iter().map(|word| word.to_string_lossy().into_owned());
-    let mut command = vec![quoted(&program(&words.next().unwrap_or_default()))];
+    let name = program(&words.next().unwrap_or_default());
+    let mut command = vec![quoted(&name)];
+    if windows && command[0] != name {
+        // To PowerShell a quoted name alone is a text and not a program.
+        command.insert(0, "&".to_string());
+    }
     while let Some(word) = words.next() {
         if word == option {
             // Its value is the next word.
@@ -411,7 +522,7 @@ fn command(typed: &[OsString], option: &str, value: Option<&str>) -> String {
         }
     }
     command.push(option.to_string());
-    command.extend(value.map(str::to_string));
+    command.extend(value.map(quoted));
     command.join(" ")
 }
 
@@ -429,12 +540,12 @@ fn program(name: &str) -> String {
 }
 
 /// `word` as it has to be typed.
-fn quoted(word: &str) -> String {
+fn quoted(windows: bool, word: &str) -> String {
     let is_plain =
-        |c: char| c.is_alphanumeric() || "-_./:=@%+,".contains(c) || (cfg!(windows) && c == '\\');
+        |c: char| c.is_alphanumeric() || "-_./:=@%+,".contains(c) || (windows && c == '\\');
     if !word.is_empty() && word.chars().all(is_plain) {
         word.to_string()
-    } else if cfg!(windows) {
+    } else if windows {
         format!("\"{word}\"")
     } else {
         format!("'{}'", word.replace('\'', r"'\''"))
@@ -473,6 +584,34 @@ mod tests {
             ),
         ] {
             assert_eq!(command(&typed(words), option, value), command_now);
+        }
+    }
+
+    #[test]
+    fn powershell_starts_a_program_whose_path_is_quoted() {
+        let typed = typed(&["C:\\My site\\impresspress.exe", "site"]);
+        for (windows, now) in [
+            (true, "& \"C:\\My site\\impresspress.exe\" site --new-key"),
+            (false, "'C:\\My site\\impresspress.exe' site --new-key"),
+        ] {
+            assert_eq!(command_on(windows, &typed, "--new-key", None), now);
+        }
+        let plain = [OsString::from("C:\\bin\\impresspress.exe")];
+        let now = command_on(true, &plain, "--new-key", None);
+        assert_eq!(now, "C:\\bin\\impresspress.exe --new-key");
+    }
+
+    #[test]
+    fn a_port_that_was_refused_is_not_suggested() {
+        for refused in [80, 8090] {
+            let listen = format!("127.0.0.1:{refused}");
+            let e = ErrorKind::PermissionDenied.into();
+            let said = port_refused(&e, &listen, true, &typed(&["x", "site"])).to_string();
+            let why = format!("This computer does not let you use port {refused}. Choose another");
+            let suggested = said.rsplit(' ').next().and_then(|port| port.parse().ok());
+            assert!(said.starts_with(&why), "{said}");
+            assert!(suggested.is_some_and(|port: u16| port >= 8090), "{said}");
+            assert_ne!(suggested, Some(refused), "{said}");
         }
     }
 

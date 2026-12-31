@@ -39,7 +39,7 @@ wafer-sql-utils = { workspace = true, optional = true }
 
 tracing = { workspace = true }
 # `select!` between the boot and the migration lock's loss.
-tokio = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "net"] }
 
 [lints]
 workspace = true

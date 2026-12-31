@@ -592,9 +592,10 @@ mod env_file_tests {
     }
 }
 
-/// The `IMPRESSPRESS_*` process environment variables [`InfraConfig`] reads.
-/// Names the address to listen on, `host:port`.
+/// The process environment variable that names the address to listen on,
+/// `host:port`.
 pub const LISTEN_VAR: &str = "IMPRESSPRESS_LISTEN";
+// The other `IMPRESSPRESS_*` variables that `InfraConfig` reads.
 const DB_TYPE_VAR: &str = "IMPRESSPRESS_DB_TYPE";
 const DB_PATH_VAR: &str = "IMPRESSPRESS_DB_PATH";
 const DB_URL_VAR: &str = "IMPRESSPRESS_DB_URL";

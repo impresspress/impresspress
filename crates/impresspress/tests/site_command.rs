@@ -451,7 +451,8 @@ async fn a_start_prints_the_sentences_and_nothing_else() {
                 "Your site runs at http://localhost:{port}\n\
                  It has no key yet. Open this link in a browser on this computer. It works \
                  once, and gives you the key:\n  http://localhost:{port}/b/site#{code}\n\
-                 Does this computer have no screen, or shall others see the site? Stop the \
+                 Then publish your pages there. Until then visitors see \"not found\".\n\
+                 Does this computer have no screen, or do you want others to see the site? Stop the \
                  program and start it with --address and your https address first.\n\
                  Everything is kept in the folder {data}. To make a copy, stop the program and \
                  copy that folder.\nTo stop, press Ctrl+C.\n"
@@ -512,7 +513,7 @@ async fn the_code_is_only_in_the_printed_link() {
 #[tokio::test]
 async fn without_a_terminal_the_link_is_in_a_file() {
     let folder = Folder::new();
-    let file = folder.path("data/link-to-the-key.txt");
+    let file = folder.path("data/impresspress.db.link-to-the-key.txt");
     let trace = [("RUST_LOG", "trace")];
     // What a program that was killed left there.
     std::fs::create_dir(folder.path("data")).expect("a folder");
@@ -535,12 +536,22 @@ async fn without_a_terminal_the_link_is_in_a_file() {
 }
 
 #[tokio::test]
-async fn a_site_whose_output_nobody_reads_goes_on() {
+async fn a_site_whose_output_and_errors_nobody_reads_goes_on() {
     let folder = Folder::new();
     let (own, port) = own_port();
-    let mut program = folder.program(&["site", "--port", &port.to_string()], &[]);
+    // With a log at every request.
+    let trace = [("RUST_LOG", "trace")];
+    let mut program = folder.program(&["site", "--port", &port.to_string()], &trace);
     let mut process = program.stdout(Stdio::piped()).spawn().expect("start it");
     drop(process.stdout.take());
+    drop(process.stderr.take());
+    let mut site = Running {
+        process,
+        printed: Arc::default(),
+        errors: Arc::default(),
+        port,
+        _own: own,
+    };
     let start = Instant::now();
     let health = format!("http://127.0.0.1:{port}/health");
     while reqwest::get(&health).await.is_err() {
@@ -548,16 +559,18 @@ async fn a_site_whose_output_nobody_reads_goes_on() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     // The link is written before the sentences are.
-    while !folder.path("data/link-to-the-key.txt").exists() {
+    while !folder
+        .path("data/impresspress.db.link-to-the-key.txt")
+        .exists()
+    {
         assert!(start.elapsed() < SERVER_PATIENCE, "no link");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let ended = process.try_wait().expect("ask for its status");
-    process.kill().expect("end it");
-    process.wait().expect("end it");
+    let answer = reqwest::get(&health).await.expect("it still answers");
+    assert_eq!(answer.status(), 200);
+    let ended = site.process.try_wait().expect("ask for its status");
     assert_eq!(ended, None);
-    drop(own);
 }
 
 #[tokio::test]
@@ -583,17 +596,94 @@ async fn a_taken_port_is_said_in_one_sentence() {
     let stored = folder.setting(CODE_FINGERPRINT_KEY).await;
     assert!(stored.as_ref().is_some_and(|row| row.len() == 64));
 
-    let other = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("another program");
-    let port = other.local_addr().expect("its address").port();
-    let next = port.checked_add(1).unwrap_or(8090);
-    let port = port.to_string();
-    let said = folder.refused(&["site", "--port", &port, "--new-key"], &[]);
+    let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("another program");
+    let (_own, free) = own_port();
+    let _also_taken = std::net::TcpListener::bind(("::1", free)).expect("another program");
+    for port in [taken.local_addr().expect("its address").port(), free] {
+        let said = folder.refused(&["site", "--port", &port.to_string(), "--new-key"], &[]);
+        let sentence = format!(
+            "Another program uses port {port}. Choose another one: ./impresspress site --new-key \
+             --port "
+        );
+        let other = said.trim_end().strip_prefix(&sentence);
+        let other: u16 = other.and_then(|it| it.parse().ok()).expect(&said);
+        assert!(other > port, "{said}");
+    }
+    assert_eq!(folder.setting(CODE_FINGERPRINT_KEY).await, stored);
+}
+
+/// The link says `localhost`, and a browser tries `::1` for it before
+/// `127.0.0.1`.
+#[tokio::test]
+async fn nobody_else_gets_the_requests_for_localhost() {
+    let folder = Folder::new();
+    let site = folder.site(&[]).await;
+    let other = std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], site.port));
+    let refused = tokio::net::TcpStream::connect(other).await;
+    let refused = refused.expect_err("a browser goes on to 127.0.0.1").kind();
+    assert_eq!(refused, std::io::ErrorKind::ConnectionRefused);
+    // The standard library's listener shares a port as far as that goes.
+    let taken = std::net::TcpListener::bind(other).expect_err("the site keeps it");
+    assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
+    // Also with the port in `localhost` itself.
+    let by_name = format!("http://localhost:{}/b/site", site.port);
+    let answer = reqwest::get(by_name).await.expect("an answer");
+    assert_eq!(answer.status(), 200);
+    site.stop();
+    std::net::TcpListener::bind(other).expect("the port is free again");
+
+    // The other way round, and where the listener has both already.
+    for (listen, other) in [("[::]:8090", "127.0.0.1"), ("0.0.0.0:8090", "::1")] {
+        let env = [("IMPRESSPRESS_LISTEN", listen)];
+        let site = folder.site_with(&[], &env, Output::Terminal).await;
+        assert!(site.printed().contains("  http://localhost:"), "{listen}");
+        std::net::TcpListener::bind((other, site.port)).expect_err(listen);
+        assert_eq!(site.get("/health").await.0, 200, "{listen}");
+    }
+}
+
+/// Two sites whose databases are in one folder.
+#[tokio::test]
+async fn each_database_has_a_lock_and_a_link_of_its_own() {
+    let folder = Folder::new();
+    let mut links = Vec::new();
+    let mut sites = Vec::new();
+    for name in ["a", "b"] {
+        let (database, storage) = (format!("data/{name}.db"), format!("data/{name}"));
+        let env = [
+            ("IMPRESSPRESS_DB_PATH", database.as_str()),
+            ("IMPRESSPRESS_STORAGE_ROOT", &storage),
+        ];
+        sites.push(folder.site_with(&[], &env, Output::Pipe).await);
+        let link = folder.path(&format!("{database}.link-to-the-key.txt"));
+        links.push(std::fs::read_to_string(link).expect("its link"));
+    }
+    assert_ne!(links[0], links[1]);
+}
+
+#[tokio::test]
+async fn a_start_that_fails_leaves_no_link() {
+    let folder = Folder::new();
+    std::fs::create_dir(folder.path("data")).expect("a folder");
+    std::fs::write(folder.path("data/storage"), "a file").expect("a file");
+    folder.refused(&["site"], &[]);
+    assert!(folder.path("data/impresspress.db").exists(), "it began");
+    let link = folder.path("data/impresspress.db.link-to-the-key.txt");
+    assert!(!link.exists());
+}
+
+#[test]
+fn a_folder_that_cannot_be_written_says_to_choose_another() {
+    let folder = Folder::new();
+    let closed = std::fs::Permissions::from_mode(0o500);
+    std::fs::set_permissions(folder.0.path(), closed).expect("close the folder");
+    let said = folder.refused(&["site"], &[("HOME", "/home/ana")]);
     let sentence = format!(
-        "Another program uses port {port}. Choose another one: ./impresspress site --new-key \
-         --port {next}\n"
+        "The site cannot write to the folder {}: Permission denied (os error 13). Choose another \
+         folder: ./impresspress site --folder /home/ana/my-site\n",
+        folder.0.path().display()
     );
     assert_eq!(said, sentence);
-    assert_eq!(folder.setting(CODE_FINGERPRINT_KEY).await, stored);
 }
 
 #[tokio::test]
@@ -609,7 +699,17 @@ async fn a_folder_with_accounts_is_refused_and_unchanged() {
          own: ./impresspress site --folder my-site\n"
     );
     assert!(database() == before, "the database is as it was");
-    assert!(!folder.path("data/site.lock").exists());
+    assert!(!folder.path("data/impresspress.db.site.lock").exists());
+
+    // Named by a setting, another folder would not help.
+    let elsewhere = Folder::new();
+    let named = folder.path("data/impresspress.db").display().to_string();
+    let env = [("IMPRESSPRESS_DB_PATH", named.as_str())];
+    assert_eq!(
+        elsewhere.refused(&["site"], &env),
+        "The database of your settings holds another ImpressPress, not a site. Give your site a \
+         database of its own.\n"
+    );
 
     // And that folder of its own is one.
     let site = folder.site(&["--folder", "my-site"]).await;
@@ -648,17 +748,18 @@ async fn a_site_survives_a_start_without_the_word_site() {
 }
 
 #[tokio::test]
-async fn an_address_without_https_is_refused() {
+async fn an_address_that_is_none_of_a_site_is_refused() {
     let folder = Folder::new();
     for address in [
         "http://bakery.example",
         "http://192.168.1.5:8090",
         "bakery.example",
         "https://bakery.example/shop",
+        "https://bakery.example/#shop",
     ] {
         let said = folder.refused(&["site", "--address", address], &[]);
-        let sentence = "The address has to start with https://, for example \
-                        https://bakery.example\n";
+        let sentence = "The address has to look like https://bakery.example, with nothing after \
+                        it.\n";
         assert_eq!(said, sentence, "{address}");
     }
     assert!(!folder.path("data").exists());
