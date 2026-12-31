@@ -420,7 +420,7 @@ const LIVE = {
   blocks: [],
   active_generation: { id: 'gen_1', cause: 'site_write', status: 'active' }
 };
-const WITH_A_FORM = { pages: ['contact.html'], look_at: [] };
+const WITH_A_FORM = { pages: ['contact.html'], stays: [], look_at: [] };
 const NOT_AN_ADDRESS = 'This is not an e-mail address.';
 
 const pagesPage = async (options = {}) => {
@@ -521,12 +521,18 @@ test('a wrong address is said beside the field', async () => {
 
 test('pages that still speak of the form are named after the download', async () => {
   for (const [form, id, words] of [
-    [{ pages: ['a.html'], look_at: ['b.html'] }, 'dev-form-leave-out',
+    [{ pages: ['a.html'], stays: [], look_at: ['b.html'] }, 'dev-form-leave-out',
       ' Look at b.html: it may still speak of the form.'],
-    [{ pages: ['a.html'], look_at: ['a.html', 'b.html'] }, 'dev-form-leave-out',
+    [{ pages: ['a.html'], stays: [], look_at: ['a.html', 'b.html'] }, 'dev-form-leave-out',
       ' Look at a.html, b.html: they may still speak of the form.'],
-    [{ pages: ['a.html'], look_at: ['b.html'] }, 'dev-form-keep', ''],
-    [{ pages: [], look_at: ['b.html'] }, 'dev-form-keep',
+    [{ pages: ['a.html', 'b.html'], stays: ['a.html', 'b.html'], look_at: ['c.html'] },
+      'dev-form-leave-out',
+      ' The contact form is still in a.html, b.html, because its end is missing there. ' +
+        'Look at c.html: it may still speak of the form.'],
+    [{ pages: ['a.html'], stays: ['a.html'], look_at: [] }, 'dev-form-mail',
+      ' The contact form is still in a.html, because its end is missing there.'],
+    [{ pages: ['a.html'], stays: ['a.html'], look_at: ['b.html'] }, 'dev-form-keep', ''],
+    [{ pages: [], stays: [], look_at: ['b.html'] }, 'dev-form-keep',
       ' Look at b.html: it may lead to the contact form, which works only with ImpressPress ' +
         'behind the site.']
   ]) {
@@ -538,7 +544,7 @@ test('pages that still speak of the form are named after the download', async ()
 });
 
 test('a page that got the form a moment ago is asked about', async () => {
-  let form = { pages: [], look_at: [] };
+  let form = { pages: [], stays: [], look_at: [] };
   const { handle, elements, downloads, said, push } = await pagesPage({ exportForm: () => form });
   form = WITH_A_FORM;
   await handle.downloadSite();
@@ -547,7 +553,7 @@ test('a page that got the form a moment ago is asked about', async () => {
   assert.deepEqual(downloads, []);
 
   // And one that lost it is not, as soon as the change is live.
-  form = { pages: [], look_at: [] };
+  form = { pages: [], stays: [], look_at: [] };
   push({ type: 'dev-generation', id: 'gen_2', cause: 'site_write', changed_paths: [] });
   await settle();
   await settle();
@@ -606,4 +612,15 @@ test('a tool call during a download with a choice gets a download of its own', a
   await Promise.all([mine, tool]);
   assert.deepEqual(asked(), [{ form: 'leave_out' }, null]);
   assert.equal(downloads.length, 2);
+});
+
+test('the button gets the focus back that it lost while it worked', async () => {
+  const { handle, elements, document } = await pagesPage();
+  const button = elements.get('dev-export');
+  document.activeElement = elements.get('dev-form-address');
+  await handle.downloadSite();
+  assert.equal(button.focused, false, 'it is somewhere else');
+  document.activeElement = document.body;
+  await handle.downloadSite();
+  assert.equal(button.focused, true);
 });

@@ -82,7 +82,7 @@ const PAGE_TOOLS = [{ name: 'dev_compile_block' }, { name: 'dev_export' }];
  *   what `/b/dev/api/export` answers with. The body is opaque to the page —
  *   it only ever calls `.blob()` on it — so a short string stands in for the
  *   archive.
- * @param {{pages: string[], look_at: string[]}|(() => object)} [options.exportForm]
+ * @param {{pages: string[], stays: string[], look_at: string[]}|(() => object)} [options.exportForm]
  *   what `/b/dev/api/export/form` answers with — an `ExportForm`
  *   (`contracts.rs`). Only a sandbox of pages asks.
  * @param {{status: number, body: object}|null} [options.exportRefusal]  when
@@ -195,7 +195,7 @@ export function instantiate({
   exportZip = { status: 200, body: 'PK\u0003\u0004zip' },
   exportGate = null,
   exportRefusal = null,
-  exportForm = { pages: [], look_at: [] },
+  exportForm = { pages: [], stays: [], look_at: [] },
   // The human's answers to Delete's confirm dialog and New file's `prompt()`.
   // Throwing by default: a test that reaches a dialog it did not answer is
   // testing something it did not mean to.
@@ -639,6 +639,7 @@ return {
   const push = (data) => serviceWorker.dispatchEvent(new MessageEvent('message', { data }));
   return {
     handle,
+    document: sandbox.document,
     fetchCalls,
     fireWindow,
     fireInterval,

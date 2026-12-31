@@ -2689,13 +2689,21 @@ function sayOfAddress(words) {
 
 // What to look at in the pages, once the download is on its way.
 function lookAt(form, request) {
-  if (!form.look_at.length || (request && request.form === 'keep')) {
+  if (request && request.form === 'keep') {
     return '';
+  }
+  var stays = form.stays.length
+    ? ' The contact form is still in ' + form.stays.join(', ') + ', because its end is missing there.'
+    : '';
+  if (!form.look_at.length) {
+    return stays;
   }
   var pages = form.look_at.join(', ');
   var one = form.look_at.length === 1;
   if (request) {
-    return ' Look at ' + pages + ': ' + (one ? 'it' : 'they') + ' may still speak of the form.';
+    return (
+      stays + ' Look at ' + pages + ': ' + (one ? 'it' : 'they') + ' may still speak of the form.'
+    );
   }
   return (
     ' Look at ' + pages + ': ' + (one ? 'it' : 'they') +
@@ -2730,6 +2738,11 @@ async function downloadSite() {
       (error.status === 401
         ? 'you are signed out.'
         : refusalMessage(error.refusal, 'something went wrong. Try again.'));
+  } finally {
+    // The button lost it while it could not be pressed.
+    if (document.activeElement === document.body) {
+      exportButton.focus();
+    }
   }
 }
 

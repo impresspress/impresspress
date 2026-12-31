@@ -30,21 +30,33 @@ pub enum FormChoice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MailAddress(String);
 
-/// What somebody typed is no [`MailAddress`].
+/// Why what somebody typed is no [`MailAddress`].
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("This is not an e-mail address.")]
-pub struct NotAMailAddress;
+pub enum RefusedAddress {
+    #[error("This is not an e-mail address.")]
+    NotAnAddress,
+    /// It has a character that means something else in a page or a `mailto:`.
+    #[error("This address cannot be used in a link. Check it, or use another one.")]
+    NotForALink,
+}
 
 impl FromStr for MailAddress {
-    type Err = NotAMailAddress;
+    type Err = RefusedAddress;
 
     /// Spaces around it are not part of it: a phone's keyboard adds one.
-    fn from_str(typed: &str) -> Result<Self, NotAMailAddress> {
+    fn from_str(typed: &str) -> Result<Self, RefusedAddress> {
         let address = typed.trim();
-        validate_email(address).map_err(|_| NotAMailAddress)?;
-        // The first five mean something in HTML, the others in a `mailto:`.
-        if address.contains(['"', '\'', '<', '>', '&', '?', '#', '%', '\\', ',', ';']) {
-            return Err(NotAMailAddress);
+        validate_email(address).map_err(|_| RefusedAddress::NotAnAddress)?;
+        let (_, domain) = address
+            .split_once('@')
+            .ok_or(RefusedAddress::NotAnAddress)?;
+        if address.contains(['"', '<', '>', '\\', ',', ';', ':'])
+            || domain.split('.').any(str::is_empty)
+        {
+            return Err(RefusedAddress::NotAnAddress);
+        }
+        if address.contains(['&', '?', '#', '%']) {
+            return Err(RefusedAddress::NotForALink);
         }
         Ok(Self(address.to_string()))
     }
@@ -54,8 +66,10 @@ impl FromStr for MailAddress {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Changed {
     pub html: String,
-    /// Whether something in it still names the form or an address of it, such
-    /// as a link of the page's own.
+    /// Whether the form is still there, because nothing says where it ends.
+    pub still_has_form: bool,
+    /// Whether something in it still names an address of the form, such as a
+    /// link of the page's own.
     pub still_mentions: bool,
 }
 
@@ -73,8 +87,8 @@ pub fn mentions(text: &[u8]) -> bool {
 
 /// The page `html` with what `choice` says in the place of the form.
 ///
-/// A form whose end is missing stays, because nothing says what else would go
-/// with it.
+/// A form whose end is missing stays, also when a whole one follows it, because
+/// nothing says what else would go with it.
 pub fn apply(html: &str, choice: &FormChoice) -> Changed {
     let changed = match choice {
         FormChoice::Keep => html.to_string(),
@@ -82,7 +96,8 @@ pub fn apply(html: &str, choice: &FormChoice) -> Changed {
         FormChoice::Mail(address) => replace_form(html, |inside| mail_link(inside, address)),
     };
     Changed {
-        still_mentions: mentions(changed.as_bytes()) || has_form(&changed),
+        still_has_form: has_form(&changed),
+        still_mentions: mentions(changed.as_bytes()),
         html: changed,
     }
 }
@@ -101,14 +116,14 @@ fn replace_form(html: &str, instead: impl Fn(&str) -> String) -> String {
     let mut tags = Tags::of(html);
     let mut form: Option<Tag> = None;
     while let Some(tag) = tags.next() {
-        if let Some(opened) = &form {
+        if tag.opens(ELEMENT) {
+            form = Some(tag);
+        } else if let Some(opened) = &form {
             if tag.closes(ELEMENT) {
                 let inside = &html[opened.end..tag.start];
                 replace(opened.start, tag.end, &instead(inside));
                 form = None;
             }
-        } else if tag.opens(ELEMENT) {
-            form = Some(tag);
         } else if tag.opens("script") && tag.src.is_some_and(is_form_script) {
             // Nothing in a script is a tag but its end.
             if let Some(end) = tags.next() {
@@ -293,6 +308,7 @@ mod tests {
     fn replaced(html: &str, choice: &FormChoice) -> String {
         let changed = apply(html, choice);
         assert!(!changed.still_mentions, "{}", changed.html);
+        assert!(!changed.still_has_form, "{}", changed.html);
         changed.html
     }
 
@@ -424,35 +440,55 @@ mod tests {
         let page = "<impresspress-contact-form><p>The rest of the page</p>";
         let changed = apply(page, &FormChoice::LeaveOut);
         assert_eq!(changed.html, page);
-        assert!(changed.still_mentions);
+        assert!(changed.still_has_form);
         assert!(has_form(page));
+    }
+
+    /// What is between it and a whole one is the page's.
+    #[test]
+    fn a_form_without_an_end_takes_nothing_with_it() {
+        for open in [
+            "<impresspress-contact-form>",
+            "<impresspress-contact-form />",
+        ] {
+            let page = format!("{open}<p>Open from 8 to 12</p>{FORM}{SCRIPT}<p>Bye</p>");
+            let changed = apply(&page, &FormChoice::LeaveOut);
+            assert_eq!(
+                changed.html,
+                format!("{open}<p>Open from 8 to 12</p><p>Bye</p>")
+            );
+            assert!(changed.still_has_form);
+        }
     }
 
     #[test]
     fn an_address_cannot_add_markup_or_a_subject() {
-        for refused in [
-            "a@b.c\"><script>",
-            "a@b.c?bcc=x",
-            "a@b.c&amp;bcc=x",
-            "a%0a@b.c",
-            "a@b.c#x",
-            "a'b@c.d",
-            "a,b@c.d",
-            "a;b@c.d",
-            "a@b.c\r\nx",
-            "a b@c.d",
-            "a@b@c.d",
-            "a@b",
-            "@b.c",
-            "ab.c",
-            "",
+        use RefusedAddress::{NotAnAddress, NotForALink};
+        for (typed, refused) in [
+            ("a@b.c\"><script>", NotAnAddress),
+            ("a<b@c.d", NotAnAddress),
+            ("a,b@c.d", NotAnAddress),
+            ("a;b@c.d", NotAnAddress),
+            ("a\\b@c.d", NotAnAddress),
+            ("mailto:a@b.c", NotAnAddress),
+            ("a@b.c\r\nx", NotAnAddress),
+            ("a b@c.d", NotAnAddress),
+            ("a@b@c.d", NotAnAddress),
+            ("a@b", NotAnAddress),
+            ("a@b..c", NotAnAddress),
+            ("a@.b", NotAnAddress),
+            ("hello@bakery.", NotAnAddress),
+            ("@b.c", NotAnAddress),
+            ("ab.c", NotAnAddress),
+            ("", NotAnAddress),
+            ("a@b.c?bcc=x", NotForALink),
+            ("a&b@c.d", NotForALink),
+            ("a%0a@b.c", NotForALink),
+            ("a@b.c#x", NotForALink),
         ] {
-            assert_eq!(
-                refused.parse::<MailAddress>(),
-                Err(NotAMailAddress),
-                "{refused}"
-            );
+            assert_eq!(typed.parse::<MailAddress>(), Err(refused), "{typed}");
         }
+        assert!("o'brien+shop@b.example".parse::<MailAddress>().is_ok());
         let longest = format!("{}@b.example", "a".repeat(254 - "@b.example".len()));
         assert!(longest.parse::<MailAddress>().is_ok());
         assert!(format!("a{longest}").parse::<MailAddress>().is_err());

@@ -734,7 +734,10 @@ pub struct ExportRequest {
 pub struct ExportForm {
     /// The pages that show the form. Empty when there is nothing to choose.
     pub pages: Vec<String>,
-    /// The pages that still speak of the form when it is replaced or left out,
-    /// for example with a link of their own to it.
+    /// The pages where the form cannot be replaced or left out, because its end
+    /// is missing.
+    pub stays: Vec<String>,
+    /// The other pages that still speak of the form when it is replaced or left
+    /// out, for example with a link of their own to it.
     pub look_at: Vec<String>,
 }

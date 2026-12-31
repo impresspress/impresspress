@@ -234,7 +234,7 @@ test('nothing of the sandbox is in the site', async ({ page }, testInfo) => {
 
   await page.goto('/');
   await page.getByRole('link', { name: 'Download', exact: true }).click();
-  await page.getByLabel('The contact form', { exact: true }).check();
+  await page.getByLabel('Keep the contact form').check();
   const files = await downloadSite(page, testInfo);
   expect(Object.keys(files).sort()).toEqual(
     [...exampleFiles(), 'README.txt', 'impresspress-site.json'].sort(),
@@ -256,6 +256,9 @@ test('the download has a mail link in place of the form', async ({ page, hasTouc
   const button = pane.getByRole('button', { name: 'Download the site' });
   await expect(pane.getByRole('group', { name: 'Your contact form' })).toBeVisible();
   await expect(pane.getByRole('radio', { checked: true })).toHaveCount(0);
+  await expect(pane.getByLabel('Keep the contact form')).toHaveAccessibleDescription(
+    'For a server of your own with ImpressPress.',
+  );
   await button.click();
   await expect(status).toHaveText('Choose what the download has in place of the contact form.');
   await expect(status).toBeInViewport();
@@ -278,9 +281,19 @@ test('the download has a mail link in place of the form', async ({ page, hasTouc
     }),
   ).toBe(0);
 
+  await address.fill('hello@b\u00e4ckerei.example');
+  await expect(address).toHaveValue('hello@b\u00e4ckerei.example');
+  // Nothing is cut off with text twice as large.
+  const larger = await page.addStyleTag({ content: 'html { font-size: 200% !important }' });
+  expect(
+    await pane.getByRole('group').evaluate((group) => group.scrollWidth - group.clientWidth),
+  ).toBe(0);
+  await larger.evaluate((style: Element) => style.remove());
+
   await address.fill('hello@bakery.example');
   const files = await downloadSite(page, testInfo);
   await expect(status).toHaveText('The download has started.');
+  await expect(button).toBeFocused();
   const link =
     '<a href="mailto:hello@bakery.example">Send us a message: hello@bakery.example</a>';
   expect(files['contact.html']).toContain(link);

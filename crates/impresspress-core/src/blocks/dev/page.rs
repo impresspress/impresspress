@@ -414,7 +414,7 @@ fn pages_body(seed: Option<&SeedInfo>) -> Markup {
             "You were signed out because this page was open for a while. What you typed is still \
              here. "
             a href=(super::ENTER_PATH) target="_blank" { "Open the workspace in a new tab" }
-            ", then come back to this one and press Save. After that, reload this page."
+            ", then come back to this one and try again. After that, reload this page."
         }
         div .dev-workspace {
             (Card::titled("How this works", html! {
@@ -507,10 +507,10 @@ fn pages_body(seed: Option<&SeedInfo>) -> Markup {
 /// shows it when a page has the form. Nothing is chosen beforehand, because
 /// nobody but the person knows where the site goes.
 fn form_choice() -> Markup {
-    let option = |id: &str, label: &str| {
+    let option = |id: &str, label: &str, about: Option<&str>| {
         html! {
             label .form-radio for=(id) {
-                input id=(id) type="radio" name="dev-form";
+                input id=(id) type="radio" name="dev-form" aria-describedby=[about];
                 (label)
             }
         }
@@ -523,11 +523,13 @@ fn form_choice() -> Markup {
                  should the download have in its place?"
             }
             div {
-                (option("dev-form-mail", "A link for e-mail"))
+                (option("dev-form-mail", "A link for e-mail", None))
                 // Shown with the option above.
                 div .dev-form-address {
                     label .form-label for="dev-form-address" { "Your e-mail address" }
-                    input #dev-form-address .form-input type="email" autocomplete="email"
+                    // `type="email"` would rewrite a domain with an umlaut.
+                    input #dev-form-address .form-input type="text" inputmode="email"
+                        autocomplete="email" autocapitalize="none" spellcheck="false"
                         aria-describedby="dev-form-address-error dev-form-address-hint";
                     span #dev-form-address-error .form-error role="alert" {}
                     span #dev-form-address-hint .form-hint {
@@ -535,10 +537,10 @@ fn form_choice() -> Markup {
                     }
                 }
             }
-            div { (option("dev-form-leave-out", "No contact form")) }
+            div { (option("dev-form-leave-out", "No contact form", None)) }
             div {
-                (option("dev-form-keep", "The contact form"))
-                span .form-hint { "For a server of your own with ImpressPress." }
+                (option("dev-form-keep", "Keep the contact form", Some("dev-form-keep-hint")))
+                span #dev-form-keep-hint .form-hint { "For a server of your own with ImpressPress." }
             }
         }
     }

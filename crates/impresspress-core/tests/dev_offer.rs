@@ -1315,13 +1315,19 @@ async fn the_download_has_the_choice_for_the_form() {
         assert_eq!(refused.status, 400, "{}", body(&refused));
     }
     // No address, and one that would be more than an address.
-    for mail in [json!(null), json!("hello"), json!("a@b.c?bcc=x")] {
+    const NONE: &str = "This is not an e-mail address.";
+    const NO_LINK: &str = "This address cannot be used in a link. Check it, or use another one.";
+    for (mail, message) in [
+        (json!(null), NONE),
+        (json!("hello"), NONE),
+        (json!("a@b.c?bcc=x"), NO_LINK),
+    ] {
         let wrong = json!({"form": "mail", "mail": mail});
         let refused = post(&ctx, "/b/dev/api/export", wrong).await;
         assert_eq!(refused.status, 400, "{}", body(&refused));
         assert_eq!(
             body(&refused),
-            json!({"error": "InvalidArgument", "message": "This is not an e-mail address."})
+            json!({"error": "InvalidArgument", "message": message})
         );
     }
 }
@@ -1401,6 +1407,7 @@ async fn the_pages_with_the_form_are_named() {
         body(&form),
         json!({
             "pages": ["about.HTM", "contact.html"],
+            "stays": [],
             "look_at": ["about.HTM", "old.html"],
         })
     );
@@ -1408,6 +1415,48 @@ async fn the_pages_with_the_form_are_named() {
     let files: BTreeMap<_, _> = archive(left_out.body).into_iter().collect();
     assert_eq!(files["about.HTM"], link.as_bytes());
     assert_eq!(files["old.html"], [link.as_bytes(), b"\xe9"].concat());
+}
+
+/// A form whose end is missing cannot be replaced, and nobody is told it was.
+#[tokio::test]
+async fn a_form_that_stays_is_named() {
+    let ctx = with_a_form().await;
+    let open = "<impresspress-contact-form><a href=\"/b/contact/form\">Write</a>";
+    let written = write_batch(&ctx, vec![new_file("site/open.html", open)]).await;
+    assert_eq!(written.status, 200, "{}", body(&written));
+    let form = get(&ctx, "/b/dev/api/export/form").await;
+    assert_eq!(
+        body(&form),
+        json!({"pages": ["contact.html", "open.html"], "stays": ["open.html"], "look_at": []})
+    );
+
+    let readme_of = |zip: Vec<u8>| -> String {
+        let files: BTreeMap<_, _> = archive(zip).into_iter().collect();
+        assert_eq!(files["open.html"], open.as_bytes());
+        String::from_utf8(files["README.txt"].clone()).expect("text")
+    };
+    let stays = "The contact form is still in open.html, because its end is missing \
+                 there.\n\nThe contact form works only with ImpressPress behind the site.\n";
+    let left_out = post(&ctx, "/b/dev/api/export", json!({"form": "leave_out"})).await;
+    assert_eq!(
+        readme_of(left_out.body),
+        format!("{README}\nThe contact form was left out.\n\n{stays}")
+    );
+
+    // With no other form, none was replaced.
+    let without = write_batch(
+        &ctx,
+        vec![json!({
+            "path": "site/contact.html",
+            "content": "<h1>hi</h1>",
+            "expected_sha256": blobs::sha256_hex(site_with_a_form()[0].1.as_bytes()),
+        })],
+    )
+    .await;
+    assert_eq!(without.status, 200, "{}", body(&without));
+    let mail = json!({"form": "mail", "mail": "a@b.example"});
+    let mail = post(&ctx, "/b/dev/api/export", mail).await;
+    assert_eq!(readme_of(mail.body), format!("{README}\n{stays}"));
 }
 
 /// A download that runs has the contact form's program with it. Its zip and

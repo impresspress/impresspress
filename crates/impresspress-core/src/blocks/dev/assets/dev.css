@@ -240,6 +240,7 @@
 /* What a download has in the place of the contact form. */
 .dev-form-choice {
 	min-width: 0;
+	overflow-wrap: anywhere;
 	max-width: 75ch;
 	margin: 0 0 var(--space-4);
 	padding: var(--space-4);

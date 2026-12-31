@@ -138,7 +138,7 @@ use super::{
 use crate::{
     config_vars::APP_NAME_KEY,
     http::err_internal,
-    site_form::{self, FormChoice, NotAMailAddress},
+    site_form::{self, FormChoice, MailAddress},
     site_zip::{self, About, ABOUT_PATH, READ_ME},
     stored_content,
     zip::ZipWriter,
@@ -276,9 +276,9 @@ pub async fn handle_export_with_choice(
     let choice = match request.form {
         ExportedForm::Keep => FormChoice::Keep,
         ExportedForm::LeaveOut => FormChoice::LeaveOut,
-        ExportedForm::Mail => match request.mail.unwrap_or_default().parse() {
+        ExportedForm::Mail => match request.mail.unwrap_or_default().parse::<MailAddress>() {
             Ok(address) => FormChoice::Mail(address),
-            Err(refused @ NotAMailAddress) => {
+            Err(refused) => {
                 return no_store_error(ErrorCode::InvalidArgument, &refused.to_string())
             }
         },
@@ -305,21 +305,28 @@ async fn find_form(ctx: &dyn Context, shared: &DevShared) -> Result<ExportForm, 
     let live = Live::hold(ctx, shared).await?;
     let mut form = ExportForm {
         pages: Vec::new(),
+        stays: Vec::new(),
         look_at: Vec::new(),
     };
     for file in live.manifest.site.files.iter().filter(|f| is_page(&f.path)) {
         let bytes = site_content(ctx, file).await?;
-        let (has_form, still_mentions) = match std::str::from_utf8(&bytes) {
-            Ok(html) => (
-                site_form::has_form(html),
-                site_form::apply(html, &FormChoice::LeaveOut).still_mentions,
-            ),
-            Err(_) => (false, site_form::mentions(&bytes)),
+        let (has_form, stays, still_mentions) = match std::str::from_utf8(&bytes) {
+            Ok(html) => {
+                let left = site_form::apply(html, &FormChoice::LeaveOut);
+                (
+                    site_form::has_form(html),
+                    left.still_has_form,
+                    left.still_mentions,
+                )
+            }
+            Err(_) => (false, false, site_form::mentions(&bytes)),
         };
         if has_form {
             form.pages.push(file.path.clone());
         }
-        if still_mentions {
+        if stays {
+            form.stays.push(file.path.clone());
+        } else if still_mentions {
             form.look_at.push(file.path.clone());
         }
     }
@@ -423,13 +430,19 @@ async fn assemble_pages(
     files.retain(|file| file.path != ABOUT_PATH);
 
     let mut pages = Vec::with_capacity(files.len());
-    let mut has_form = false;
+    let mut replaced = false;
+    let mut form_in = Vec::new();
     for file in &files {
         let mut bytes = site_content(ctx, file).await?;
         if is_page(&file.path) {
             if let Ok(html) = std::str::from_utf8(&bytes) {
-                has_form |= site_form::has_form(html);
-                bytes = site_form::apply(html, choice).html.into_bytes();
+                let changed = site_form::apply(html, choice);
+                if changed.still_has_form {
+                    form_in.push(file.path.as_str());
+                } else {
+                    replaced |= site_form::has_form(html);
+                }
+                bytes = changed.html.into_bytes();
             }
         }
         pages.push(Entry {
@@ -450,7 +463,7 @@ async fn assemble_pages(
     if about.readme {
         entries.push(Entry {
             path: READ_ME.to_string(),
-            bytes: pages_readme(has_form.then_some(choice)).into_bytes(),
+            bytes: pages_readme(choice, replaced, &form_in).into_bytes(),
         });
     }
     entries.push(Entry {
@@ -470,15 +483,26 @@ async fn assemble_pages(
 }
 
 /// The read-me of a site of pages, and what became of its contact form if it
-/// had one.
-fn pages_readme(form: Option<&FormChoice>) -> String {
-    let form = match form {
-        None => return PAGES_README.to_string(),
-        Some(FormChoice::Mail(_)) => "The contact form was replaced by a link for e-mail.",
-        Some(FormChoice::LeaveOut) => "The contact form was left out.",
-        Some(FormChoice::Keep) => "The contact form works only with ImpressPress behind the site.",
-    };
-    format!("{PAGES_README}\n{form}\n")
+/// had one: whether it was `replaced` in a page, and the pages that have it.
+fn pages_readme(choice: &FormChoice, replaced: bool, form_in: &[&str]) -> String {
+    let mut readme = PAGES_README.to_string();
+    if replaced {
+        readme.push_str(match choice {
+            FormChoice::Mail(_) => "\nThe contact form was replaced by a link for e-mail.\n",
+            FormChoice::LeaveOut => "\nThe contact form was left out.\n",
+            FormChoice::Keep => "",
+        });
+    }
+    if !form_in.is_empty() {
+        if *choice != FormChoice::Keep {
+            readme.push_str(&format!(
+                "\nThe contact form is still in {}, because its end is missing there.\n",
+                form_in.join(", ")
+            ));
+        }
+        readme.push_str("\nThe contact form works only with ImpressPress behind the site.\n");
+    }
+    readme
 }
 
 /// Every entry of the archive, in the order it is written, with its bytes.
