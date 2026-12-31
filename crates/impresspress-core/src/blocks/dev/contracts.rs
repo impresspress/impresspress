@@ -741,3 +741,72 @@ pub struct ExportForm {
     /// out, for example with a link of their own to it.
     pub look_at: Vec<String>,
 }
+
+/// Response of `GET /b/dev/api/places`: this site, and each place where it can
+/// go online.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SitePlaces {
+    /// What was counted about the site as it is now.
+    pub site: SiteFacts,
+    /// Every place there is, the one that fits this site best first.
+    pub places: Vec<PlaceFit>,
+}
+
+/// What was counted about the site as it is now.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SiteFacts {
+    /// How many files it has.
+    pub files: u64,
+    /// The size of all files together.
+    pub bytes: u64,
+    /// The size of the largest file.
+    pub largest_file: u64,
+    /// Whether a page has the contact form or leads to it. The form needs
+    /// ImpressPress behind the site.
+    pub has_contact_form: bool,
+    /// The limits this site comes close to, such as "81 of 100 files". Empty
+    /// when there is room.
+    pub near_a_limit: Vec<String>,
+}
+
+/// One place where the site can go online, in words you can give your user.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlaceFit {
+    /// Which place it is.
+    pub place: PlaceId,
+    /// What the page calls it.
+    pub name: String,
+    /// Whether this site works there.
+    pub fits: Fits,
+    /// What works there and what does not.
+    pub why: String,
+    /// What your user needs for it.
+    pub needs: Vec<String>,
+    /// How it goes on from here.
+    pub next: String,
+}
+
+/// A place where a site can go online.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceId {
+    /// A computer of the user's own that runs ImpressPress.
+    OwnServer,
+    /// The files, for any web host.
+    Download,
+}
+
+/// Whether a site works at a place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Fits {
+    /// All of it does.
+    Yes,
+    /// Something does not; `why` says what.
+    WithALoss,
+    /// It does not.
+    No,
+}

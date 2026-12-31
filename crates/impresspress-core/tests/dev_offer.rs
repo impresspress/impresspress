@@ -784,7 +784,7 @@ async fn everything_serves_and_keeps_what_it_did() {
 /// are one set, whatever it offers.
 #[tokio::test]
 async fn a_sandbox_declares_the_endpoints_that_answer_and_no_other() {
-    for (offer, not_served) in [(Offer::Everything, 5), (Offer::Pages, 5)] {
+    for (offer, not_served) in [(Offer::Everything, 8), (Offer::Pages, 5)] {
         let ctx = sandbox(offer).await;
         let declared: Vec<(&str, String)> = ctx
             .registered_blocks()
@@ -824,7 +824,7 @@ async fn a_sandbox_declares_the_endpoints_that_answer_and_no_other() {
 // ---------------------------------------------------------------------------
 
 /// What an agent is offered in a sandbox of pages, from `tools.json`.
-const PAGES_TOOLS: [&str; 12] = [
+const PAGES_TOOLS: [&str; 13] = [
     "dev_delete_file",
     "dev_export_manifest",
     "dev_get_generation",
@@ -836,6 +836,7 @@ const PAGES_TOOLS: [&str; 12] = [
     "dev_status",
     "dev_write_file",
     "dev_write_files",
+    "site_places",
     "site_read_messages",
 ];
 
@@ -866,7 +867,12 @@ fn names(list: &Value) -> Vec<&str> {
 #[tokio::test]
 async fn the_tools_follow_the_offer() {
     let everything = tools(Offer::Everything).await;
-    let mut selected: Vec<&str> = SELECTIONS.iter().map(|(.., name, _)| *name).collect();
+    // The places are about a site of pages.
+    let mut selected: Vec<&str> = SELECTIONS
+        .iter()
+        .map(|(.., name, _)| *name)
+        .filter(|name| *name != "site_places")
+        .collect();
     selected.sort_unstable();
     assert_eq!(names(&everything["tools"]), selected);
     // Those the page carries out itself. It has words of its own for them.
@@ -1474,6 +1480,35 @@ async fn the_whole_program_has_no_choice() {
     }
     let page = page(Offer::Everything).await;
     assert!(!page.contains("dev-form-choice"), "{page}");
+}
+
+/// Where a site goes online is about a site of pages. A sandbox of those has
+/// the page, its script and the answer for an agent; the whole program none of
+/// them, nor the tool or their settings.
+#[tokio::test]
+async fn the_whole_program_offers_no_places() {
+    let everything = sandbox(Offer::Everything).await;
+    let pages = sandbox(Offer::Pages).await;
+    let unknown = get(&everything, "/b/dev/api/no-such-endpoint").await;
+    for path in [
+        "/b/dev/online",
+        "/b/dev/static/online.js",
+        "/b/dev/api/places",
+    ] {
+        let answer = get(&everything, path).await;
+        assert_eq!(answer.status, 404, "{path}");
+        assert_eq!(body(&answer), body(&unknown), "{path}");
+        assert_eq!(get(&pages, path).await.status, 200, "{path}");
+    }
+    let doc = tools(Offer::Everything).await;
+    assert!(!doc.to_string().contains("site_places"), "{doc}");
+
+    let settings = |ctx: &TestContext| {
+        let blocks = ctx.registered_blocks();
+        let dev = blocks.iter().find(|block| block.name == BLOCK_NAME);
+        dev.expect("the block").config_keys.len()
+    };
+    assert_eq!((settings(&everything), settings(&pages)), (0, 2));
 }
 
 // ---------------------------------------------------------------------------

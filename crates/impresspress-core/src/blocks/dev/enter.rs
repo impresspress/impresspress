@@ -30,8 +30,8 @@
 //!
 //! # Where it leads
 //!
-//! To the workspace, or to one of the two places the bar over a site of pages
-//! has a link to ([`Place`]). `?to=` names the place and is no address, so
+//! To the workspace, or to one of the places the bar over a site of pages has a
+//! link to ([`Place`]). `?to=` names the place and is no address, so
 //! nobody can send a visitor anywhere else with it. Whoever opens one of these
 //! without a session comes here first ([`page_for`]).
 //!
@@ -59,7 +59,7 @@ use wafer_core::clients::config;
 use wafer_run::{context::Context, Message, OutputStream, WaferError};
 
 use super::{
-    messages, no_store, no_store_db_error_internal, page, Offer, ENTER_PATH, ROUTE_PREFIX,
+    messages, no_store, no_store_db_error_internal, online, page, Offer, ENTER_PATH, ROUTE_PREFIX,
 };
 use crate::{
     blocks::auth::{
@@ -90,15 +90,17 @@ const ENTER_JS: &str = include_str!("assets/enter.js");
 enum Place {
     Workspace,
     Messages,
+    Online,
     Download,
 }
 
 impl Place {
     /// The place `to` names in a sandbox that offers `offer`: the workspace,
-    /// unless it is one of the other two and the sandbox has that.
+    /// unless it is one of the others and the sandbox has that.
     fn named(to: &str, offer: Offer) -> Self {
         match to {
             "messages" if offer.frames_site() => Self::Messages,
+            "online" if offer.frames_site() => Self::Online,
             "download" if offer.frames_site() => Self::Download,
             _ => Self::Workspace,
         }
@@ -109,6 +111,7 @@ impl Place {
         match self {
             Self::Workspace => "Opening your workspace",
             Self::Messages => "Opening the messages",
+            Self::Online => "Opening \"Put it online\"",
             Self::Download => "Opening the download",
         }
     }
@@ -118,6 +121,7 @@ impl Place {
         match self {
             Self::Workspace => ROUTE_PREFIX.to_string(),
             Self::Messages => messages::PATH.to_string(),
+            Self::Online => online::PATH.to_string(),
             Self::Download => format!("{ROUTE_PREFIX}#{}", page::DOWNLOAD_PANE_ID),
         }
     }
@@ -144,6 +148,7 @@ pub fn page_for(path: &str, offer: Offer) -> Option<String> {
     match path {
         ROUTE_PREFIX => Some(ENTER_PATH.to_string()),
         messages::PATH => Some(format!("{ENTER_PATH}?to=messages")),
+        online::PATH => Some(format!("{ENTER_PATH}?to=online")),
         _ => None,
     }
 }

@@ -57,6 +57,11 @@ pub const SITE: pages_site::Limits = pages_site::Limits::STANDARD;
 const NOT_THE_SITES: &str =
     "This sandbox keeps a site's own files, under `site/`. Backend blocks are not offered here.";
 
+/// The tool that says where a site can go online ([`super::places`]). It is
+/// about a site of pages, so a sandbox that offers everything has none.
+#[cfg(feature = "block-dev")]
+pub(super) const SITE_PLACES: &str = "site_places";
+
 /// The tools a sandbox of pages offers, those of the workspace page itself
 /// ([`Offer::page_tools`]) included.
 ///
@@ -158,6 +163,7 @@ const PAGES_TOOLS: &[(&str, Option<&str>)] = &[
         ),
     ),
     ("site_read_messages", None),
+    (SITE_PLACES, None),
 ];
 
 impl Offer {
@@ -256,7 +262,8 @@ impl Offer {
     ///
     /// So is what the bar leads to: the workspace is a plain page for whoever
     /// has the site made ([`super::page`]), and there is one with the site's
-    /// messages ([`super::messages`]).
+    /// messages ([`super::messages`]) and one about where it can go online
+    /// ([`super::online`]).
     #[cfg(feature = "block-dev")]
     pub const fn frames_site(self) -> bool {
         matches!(self, Self::Pages)
@@ -275,7 +282,12 @@ impl Offer {
             | Route::ApiBlockCreate
             | Route::ApiBlockRemove
             | Route::ApiGuest => self.compiles(),
-            Route::BarScript | Route::Messages | Route::MessagesScript => self.frames_site(),
+            Route::BarScript
+            | Route::Messages
+            | Route::MessagesScript
+            | Route::Online
+            | Route::OnlineScript
+            | Route::ApiPlaces => self.frames_site(),
             // A download that runs has the form's program with it.
             Route::ApiExportForm | Route::ApiExportWithChoice => !self.compiles(),
             Route::Page
@@ -302,7 +314,7 @@ impl Offer {
     #[cfg(feature = "block-dev")]
     pub fn offers_tool(self, name: &str) -> bool {
         match self {
-            Self::Everything => true,
+            Self::Everything => name != SITE_PLACES,
             Self::Pages => PAGES_TOOLS.iter().any(|(tool, _)| *tool == name),
         }
     }

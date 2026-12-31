@@ -32,6 +32,7 @@ const TOOLS = [
   'dev_status',
   'dev_write_file',
   'dev_write_files',
+  'site_places',
   'site_read_messages',
 ];
 
@@ -309,6 +310,68 @@ test('the download has a mail link in place of the form', async ({ page, hasTouc
     'href',
     'mailto:hello@bakery.example',
   );
+});
+
+test('put it online shows the places', async ({ page, context, isMobile }) => {
+  test.setTimeout(180_000);
+  await page.setViewportSize({ width: 320, height: 640 });
+  await bootServiceWorker(page);
+  await page.goto('/');
+  await page.getByRole('link', { name: 'Put it online', exact: true }).click();
+  await page.waitForURL((url) => url.pathname === '/b/dev/online', { timeout: 60_000 });
+
+  await expect(page.getByText(/^Your site has \d+ files, .* and a contact form\.$/)).toBeVisible();
+  // The example has the form, and only one of the places has it too.
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText([
+    'On a server of your own',
+    'At a web host you have',
+  ]);
+  const firstStep = page.getByRole('heading', { name: '1. Start the program' });
+  await expect(page.getByText('You need a computer for this one.')).toBeVisible({
+    visible: isMobile,
+  });
+  await expect(firstStep).toBeVisible({ visible: !isMobile });
+  if (isMobile) await page.getByText('The steps', { exact: true }).click();
+  else {
+    // The browser of this project says it runs on Windows.
+    await expect(page.locator('pre:visible')).toHaveCount(1);
+    await expect(page.locator('pre:visible')).toContainText('.\\impresspress.exe site');
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    const copy = page.getByRole('button', { name: 'Copy the lines' });
+    await copy.click();
+    await expect(page.getByText('Copied.')).toBeVisible();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+      await page.locator('pre:visible').textContent(),
+    );
+    await page.getByText('Another system').click();
+  }
+  await expect(firstStep).toBeVisible();
+
+  const sticksOut = () =>
+    page.evaluate(() => {
+      const { scrollWidth, clientWidth } = document.documentElement;
+      return scrollWidth - clientWidth;
+    });
+  expect(await sticksOut()).toBe(0);
+  const larger = await page.addStyleTag({ content: 'html { font-size: 200% !important }' });
+  expect(await sticksOut()).toBe(0);
+  await larger.evaluate((style: Element) => style.remove());
+  const controls = page.locator('main').locator('.btn:visible, summary:visible');
+  for (const control of await controls.all()) {
+    // A mouse needs less than a finger.
+    expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(isMobile ? 44 : 24);
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+  expect(await sticksOut()).toBe(0);
+
+  // After the session has ended, loading it again leads back to it.
+  await context.clearCookies();
+  await page.reload({ waitUntil: 'commit' });
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Put it online', {
+    timeout: 60_000,
+  });
+  await page.getByRole('link', { name: 'Download', exact: true }).click();
+  await page.waitForURL((url) => url.hash === '#dev-download', { timeout: 60_000 });
 });
 
 test('the tools are the tools of a site of pages', async ({ page }) => {

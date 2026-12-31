@@ -19,6 +19,23 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### "Put it online": where a site of pages can go
+
+**What changes.** Where a site of pages is built in the browser, the bar and the
+workspace lead to a new page, `/b/dev/online`. It counts what the site is made of and
+names the places that fit it, the best one first: a server of one's own, with the
+steps to start `impresspress site` there, or a web host, with the download. For each it
+says what works and what is needed. An assistant gets the same answer from the new tool
+`site_places` (`GET /b/dev/api/places`).
+
+All of it is there only in a bundle with `offer = "pages"`. Such a bundle has two new
+settings: `IMPRESSPRESS__DEV__PROGRAM_URL` is where the packages of the program are, by
+default those of the latest release, and `IMPRESSPRESS__DEV__WEBSITE_URL` is the website
+with the instructions, by default `https://impresspress.org`.
+
+**Who has to act.** Whoever deploys such a bundle: the packages have to be of a release
+that has `impresspress site`.
+
 ### Downloading a site of pages: a choice for its contact form
 
 **What changes.** Where a site of pages is built in the browser, the download

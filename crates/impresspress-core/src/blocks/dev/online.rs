@@ -1,0 +1,380 @@
+//! `GET /b/dev/online` — "Put it online": where the site can go, what works
+//! there, what is needed, and the steps.
+//!
+//! For whoever has the site made, who may never have put one online. What it
+//! says about the site and the places is [`places`]'s answer, which an
+//! assistant reads too. The rest is how to start `impresspress site` on a
+//! computer of their own (`impresspress-server`'s `site::command`) and to open
+//! the downloaded zip there.
+//!
+//! Everything is in the document. `assets/online.js` only knows which system
+//! this browser runs on: it puts the lines for that one first, and says on a
+//! phone that a computer is needed.
+
+use maud::{html, Markup};
+use wafer_core::clients::config;
+use wafer_run::{context::Context, ConfigVar, InputType, Message, OutputStream, WaferError};
+
+use super::{
+    contracts::{PlaceFit, PlaceId, SiteFacts},
+    export::Refusal,
+    page, places, DevShared, ENTER_PATH,
+};
+use crate::ui::components::{Action, ActionTarget};
+
+/// Where the page is.
+pub const PATH: &str = "/b/dev/online";
+
+/// Where its script is.
+pub const SCRIPT_PATH: &str = "/b/dev/static/online.js";
+
+/// Where the packages of the released program are.
+pub const PROGRAM_URL_KEY: &str = "IMPRESSPRESS__DEV__PROGRAM_URL";
+const PROGRAM_URL: &str = "https://github.com/impresspress/impresspress/releases/latest/download";
+
+/// The website with the instructions.
+pub const WEBSITE_URL_KEY: &str = "IMPRESSPRESS__DEV__WEBSITE_URL";
+const WEBSITE_URL: &str = "https://impresspress.org";
+
+/// The settings of the page.
+pub fn config_vars() -> Vec<ConfigVar> {
+    vec![
+        ConfigVar::new(
+            PROGRAM_URL_KEY,
+            "Where the packages of the ImpressPress program are downloaded from.",
+            PROGRAM_URL,
+        )
+        .name("Program downloads")
+        .input_type(InputType::Url)
+        .optional(),
+        ConfigVar::new(
+            WEBSITE_URL_KEY,
+            "The website with the instructions for the ImpressPress program.",
+            WEBSITE_URL,
+        )
+        .name("Instructions")
+        .input_type(InputType::Url)
+        .optional(),
+    ]
+}
+
+/// The setting `key`, or `unset` where it is empty; without a `/` at its end.
+async fn address(ctx: &dyn Context, key: &str, unset: &str) -> Result<String, WaferError> {
+    let set = config::get_default(ctx, key, "").await?;
+    let address = if set.is_empty() { unset } else { &set };
+    Ok(address.trim_end_matches('/').to_string())
+}
+
+/// What the page says besides the places.
+struct Addresses {
+    program: String,
+    website: String,
+}
+
+impl Addresses {
+    async fn read(ctx: &dyn Context) -> Result<Self, WaferError> {
+        Ok(Self {
+            program: address(ctx, PROGRAM_URL_KEY, PROGRAM_URL).await?,
+            website: address(ctx, WEBSITE_URL_KEY, WEBSITE_URL).await?,
+        })
+    }
+}
+
+/// A system the program runs on, by the package for it.
+struct System {
+    package: &'static str,
+    name: &'static str,
+    /// Where the lines are typed, and what else to know.
+    first: &'static str,
+}
+
+const SYSTEMS: [System; 5] = [
+    System {
+        package: "darwin-arm64",
+        name: "Mac",
+        first: "Open the app Terminal, paste these lines and press Enter. They are for a Mac with \
+                an Apple chip. If \"About This Mac\" in the Apple menu says Intel, take the lines \
+                for that one.",
+    },
+    System {
+        package: "darwin-amd64",
+        name: "Mac with an Intel processor",
+        first: "Open the app Terminal, paste these lines and press Enter.",
+    },
+    System {
+        package: "windows-amd64",
+        name: "Windows",
+        first: "Open the app PowerShell, paste these lines and press Enter.",
+    },
+    System {
+        package: "linux-amd64",
+        name: "Linux",
+        first: "Open a terminal, paste these lines and press Enter.",
+    },
+    System {
+        package: "linux-arm64",
+        name: "Linux with an ARM processor",
+        first: "Open a terminal, paste these lines and press Enter.",
+    },
+];
+
+impl System {
+    /// What starts a site in a new folder.
+    fn lines(&self, program: &str) -> String {
+        let package = self.package;
+        let start = if package.starts_with("windows") {
+            format!(
+                "Invoke-WebRequest -UseBasicParsing {program}/impresspress-{package}.zip -OutFile \
+                 impresspress.zip\nExpand-Archive impresspress.zip -DestinationPath \
+                 .\n.\\impresspress.exe site"
+            )
+        } else {
+            format!("curl -L {program}/impresspress-{package}.tar.gz | tar xz\n./impresspress site")
+        };
+        format!("mkdir my-site\ncd my-site\n{start}")
+    }
+}
+
+/// Serve the page.
+pub async fn handle(ctx: &dyn Context, shared: &DevShared, msg: &Message) -> OutputStream {
+    let body = match places::places(ctx, shared).await {
+        Ok(places) => match Addresses::read(ctx).await {
+            Ok(addresses) => body(&places.site, &places.places, &addresses),
+            Err(e) => {
+                return super::no_store_db_error_internal(e, "online page: settings read failed")
+            }
+        },
+        Err(Refusal::ContentLost(lost)) => html! {
+            p { (places::cannot_be_read(&lost)) }
+            p { a href=(ENTER_PATH) { "Change this site" } }
+        },
+        Err(refusal) => return refusal.into_response(),
+    };
+    let body = html! {
+        div .public-page__content .dev-online { (body) }
+        script src=(SCRIPT_PATH) defer {}
+    };
+    page::plain(ctx, msg, "Put it online", body).await
+}
+
+fn body(site: &SiteFacts, places: &[PlaceFit], addresses: &Addresses) -> Markup {
+    html! {
+        p { (about(site)) }
+        @if site.files == 0 {
+            p { a href=(ENTER_PATH) { "Change this site" } " first, then come back here." }
+        }
+        @if !site.near_a_limit.is_empty() {
+            p {
+                "It is near a limit: " (site.near_a_limit.join(", ")) ". More than that cannot \
+                 be kept here."
+            }
+        }
+        @for place in places {
+            section .dev-place {
+                h2 { (place.name) }
+                @if place.place == PlaceId::OwnServer {
+                    p #online-phone hidden {
+                        strong { "You need a computer for this one." }
+                        " Your site is only in this browser, so download it here and take the \
+                         zip along. On the computer, open " (build_page(addresses)) " and press \
+                         \"Put it online\" there to find these steps."
+                    }
+                }
+                p { (place.why) }
+                p { "You need:" }
+                ul { @for need in &place.needs { li { (need) } } }
+                @match place.place {
+                    PlaceId::OwnServer => (own_server(site, addresses)),
+                    PlaceId::Download => {
+                        p { "README.txt in the download says how to upload it." }
+                        p {
+                            (Action::primary("Download", ActionTarget::Link(&download_pane()))
+                                .render())
+                        }
+                    }
+                }
+            }
+        }
+        p {
+            "Have neither? Then your site stays in this browser for now. "
+            a href=(download_pane()) { "Download it" } ", so that you have a copy."
+        }
+    }
+}
+
+/// What the site is made of, in a sentence.
+fn about(site: &SiteFacts) -> String {
+    let files = match site.files {
+        0 => return "Your site has no files yet.".to_string(),
+        1 => "1 file".to_string(),
+        files => format!("{files} files"),
+    };
+    let size = places::size(site.bytes);
+    if site.has_contact_form {
+        format!("Your site has {files}, {size}, and a contact form.")
+    } else {
+        format!("Your site has {files}, {size}.")
+    }
+}
+
+/// The pane with the download. Through the entry page, as the bar does it, so
+/// that it is found also after the session has ended.
+fn download_pane() -> String {
+    format!("{ENTER_PATH}?to=download")
+}
+
+/// The address that opens a browser workspace on another device, to be typed.
+fn build_page(Addresses { website, .. }: &Addresses) -> String {
+    let host = website.trim_start_matches("https://");
+    format!("{host}/build")
+}
+
+/// The steps to a site on a computer of one's own.
+fn own_server(site: &SiteFacts, addresses: &Addresses) -> Markup {
+    let Addresses { program, website } = addresses;
+    let new_tab = |path: &str, words: &str| {
+        html! { a href={ (website) (path) } target="_blank" rel="noopener" { (words) } }
+    };
+    html! {
+        // Closed by the script on a phone, which cannot start the program.
+        details #online-steps open {
+            summary { "The steps" }
+            p {
+                "To try it out, follow these steps on this computer. For others to see it, set up \
+                 your web address first, and make your key there: "
+                (new_tab("/docs/cli/", "how to run it on a server")) "."
+            }
+            h3 { "1. Start the program" }
+            // The lines for the system of this browser, once the script knows it.
+            div #online-system {}
+            details #online-others open {
+                summary { "Choose your system" }
+                @for system in &SYSTEMS { (lines(system, program)) }
+            }
+            p {
+                "Your site runs while that window is open. To start it again later, open the \
+                 window again, go to the folder with " code { "cd my-site" } " and type the last \
+                 line."
+            }
+            p {
+                "Does your computer warn you, or does the program not start? The "
+                (new_tab("/docs/quickstart/", "quick start")) " says what to do."
+            }
+            h3 { "2. Open the link it prints, and save the key it shows you" }
+            p {
+                "The link starts with " code { "http://localhost:8090" } ". Only this computer can \
+                 open that address. The key opens your site when you want to change it: keep it \
+                 in your password manager, and give it to nobody, not to an assistant either."
+            }
+            h3 { "3. Bring your site there" }
+            p {
+                "Download it here"
+                @if site.has_contact_form {
+                    ", and choose \"Keep the contact form\" when it asks"
+                }
+                ". Then press \"Open a zip\" at your site, choose the file, look at the pages and \
+                 press \"Publish\"."
+            }
+            p {
+                (Action::secondary("Download your site", ActionTarget::Link(&download_pane()))
+                    .render())
+            }
+        }
+    }
+}
+
+/// The lines for one system, with a button that copies them.
+fn lines(system: &System, program: &str) -> Markup {
+    let id = format!("online-{}", system.package);
+    html! {
+        div .dev-system data-system=(system.package) {
+            p { strong { (system.name) } }
+            p { (system.first) }
+            pre id=(id) { (system.lines(program)) }
+            p {
+                (Action::secondary("Copy the lines", ActionTarget::Delegated("online-copy"))
+                    .data("copies", &id)
+                    .render())
+                span role="status" {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocks::dev::assets;
+
+    #[test]
+    fn a_site_is_described_in_a_sentence() {
+        let site = |files, has_contact_form| {
+            about(&SiteFacts {
+                files,
+                bytes: 400 * 1024,
+                largest_file: 0,
+                has_contact_form,
+                near_a_limit: Vec::new(),
+            })
+        };
+        assert_eq!(site(0, false), "Your site has no files yet.");
+        assert_eq!(site(1, false), "Your site has 1 file, 0.4 MB.");
+        assert_eq!(
+            site(7, true),
+            "Your site has 7 files, 0.4 MB, and a contact form."
+        );
+    }
+
+    #[test]
+    fn the_lines_start_a_site_in_a_folder_of_its_own() {
+        let lines: Vec<String> = SYSTEMS
+            .iter()
+            .map(|system| system.lines("https://example.com/program"))
+            .collect();
+        assert_eq!(
+            lines[0],
+            "mkdir my-site\ncd my-site\ncurl -L \
+             https://example.com/program/impresspress-darwin-arm64.tar.gz | tar \
+             xz\n./impresspress site"
+        );
+        assert_eq!(
+            lines[2],
+            "mkdir my-site\ncd my-site\nInvoke-WebRequest -UseBasicParsing \
+             https://example.com/program/impresspress-windows-amd64.zip -OutFile \
+             impresspress.zip\nExpand-Archive impresspress.zip -DestinationPath \
+             .\n.\\impresspress.exe site"
+        );
+    }
+
+    /// The script names systems and elements that only this module writes.
+    #[test]
+    fn what_the_script_looks_for_is_in_the_page() {
+        let script = assets::online_js();
+        let addresses = Addresses {
+            program: PROGRAM_URL.into(),
+            website: WEBSITE_URL.into(),
+        };
+        let places = places::judge(SiteFacts {
+            files: 1,
+            bytes: 1,
+            largest_file: 1,
+            has_contact_form: false,
+            near_a_limit: Vec::new(),
+        });
+        let html = body(&places.site, &places.places, &addresses).into_string();
+        for id in [
+            "online-phone",
+            "online-steps",
+            "online-system",
+            "online-others",
+        ] {
+            assert!(script.contains(&format!("'{id}'")), "{id}");
+            assert!(html.contains(&format!("id=\"{id}\"")), "{id}");
+        }
+        for system in ["darwin-arm64", "windows-amd64", "linux-amd64"] {
+            assert!(script.contains(&format!("'{system}'")), "{system}");
+            assert!(html.contains(&format!("data-system=\"{system}\"")));
+        }
+        assert!(html.contains("data-action=\"online-copy\""), "{html}");
+    }
+}

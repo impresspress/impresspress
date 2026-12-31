@@ -71,6 +71,17 @@ impresspress-contact-form::part(button) {
 }
 ```
 
+The form needs ImpressPress behind the site. At an ordinary web host it does not
+work, so ask early where the site will go.
+
+## Where the site can go online
+
+Call `site_places` before you promise anything. It counts what the site is made
+of and says for each place whether it fits, what works there and what is needed.
+It cannot know what your user has: ask whether they have web hosting, or a
+computer that can stay on. Your user finds the same places, with the steps,
+under "Put it online" in the bar at the bottom of the site.
+
 ## Opening hours for search engines
 
 A page may state facts about a business as `application/ld+json`. That is data

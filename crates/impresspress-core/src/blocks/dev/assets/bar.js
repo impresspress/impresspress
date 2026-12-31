@@ -35,9 +35,8 @@
       display: flex;
       flex-wrap: wrap;
       align-items: baseline;
-      justify-content: space-between;
-      column-gap: 1.5em;
-      padding: 0 16px env(safe-area-inset-bottom);
+      column-gap: 1em;
+      padding: 0 10px env(safe-area-inset-bottom);
       background: #0a1122;
       box-shadow: 0 -1px #64748b;
       color: #fff;
@@ -48,7 +47,8 @@
     summary, a { margin: 0 -8px; padding: 0 8px; } /* for the ring around what has the focus */
     summary { padding-block: 6px; color: #cbd5e1; cursor: pointer; }
     .folded summary { padding-block: 12px; }
-    div { display: flex; flex-wrap: wrap; column-gap: 1.25em; }
+    div { display: contents; } /* so that a narrow window has a link beside the words */
+    details { margin-right: auto; }
     a { display: flex; align-items: center; min-height: 44px; color: inherit; font-weight: 600; }
     :focus-visible { outline: 2px solid; outline-offset: -3px; }
     @media ${LOW} { nav { position: static; } }
@@ -72,6 +72,7 @@
         <div>
           <a href="/b/dev/enter">Change this site</a>
           <a href="/b/dev/enter?to=messages">Messages</a>
+          <a href="/b/dev/enter?to=online">Put it online</a>
           <a href="/b/dev/enter?to=download">Download</a>
         </div>
       </nav>

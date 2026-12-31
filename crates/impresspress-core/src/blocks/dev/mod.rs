@@ -86,7 +86,11 @@ pub mod generations_api;
 #[cfg(feature = "block-dev")]
 pub mod messages;
 #[cfg(feature = "block-dev")]
+pub mod online;
+#[cfg(feature = "block-dev")]
 pub mod page;
+#[cfg(feature = "block-dev")]
+pub mod places;
 #[cfg(feature = "block-dev")]
 mod room;
 #[cfg(feature = "block-dev")]
@@ -161,8 +165,8 @@ pub const ENTER_PATH: &str = "/b/dev/enter";
 /// prefix matches, and `/b/dev/enter` also matches `/b/dev`. The two `Public`
 /// rows have to come first, or the `Admin` prefix would claim them: the page
 /// whose whole purpose is to sign a visitor in would demand a session, and so
-/// would the script that the pages of the site ask for. The messages page has a
-/// row for its own way back after a sign-in ([`workspace_route`]).
+/// would the script that the pages of the site ask for. The messages page and
+/// the one about going online have rows for their own way back after a sign-in ([`workspace_route`]).
 ///
 /// A build without `block-dev` has no such list, and registers none of them.
 #[cfg(feature = "block-dev")]
@@ -173,6 +177,7 @@ pub const WORKSPACE_ROUTES: &[(&str, crate::routing::RouteAccess)] = &[
         crate::routing::RouteAccess::Public,
     ),
     (messages::PATH, crate::routing::RouteAccess::Admin),
+    (online::PATH, crate::routing::RouteAccess::Admin),
     (ROUTE_PREFIX, crate::routing::RouteAccess::Admin),
 ];
 
@@ -217,6 +222,10 @@ pub enum Route {
     Messages,
     /// `GET /b/dev/static/messages.js`
     MessagesScript,
+    /// `GET /b/dev/online` — where the site can go online, and how.
+    Online,
+    /// `GET /b/dev/static/online.js`
+    OnlineScript,
     /// `GET /b/dev/api/status`
     ApiStatus,
     /// `GET /b/dev/api/files`
@@ -256,6 +265,8 @@ pub enum Route {
     ApiExportForm,
     /// `POST /b/dev/api/export` — the zip, with a choice about the form.
     ApiExportWithChoice,
+    /// `GET /b/dev/api/places` — the same as [`Self::Online`], for an agent.
+    ApiPlaces,
 }
 
 /// The block's HTTP surface: what `handle()` dispatches on and what the
@@ -328,6 +339,10 @@ pub const ROUTES: &[EndpointRoute<Route>] = &[
         Route::MessagesScript,
     )
     .summary("The messages page's script"),
+    EndpointRoute::admin(HttpMethod::Get, online::PATH, Route::Online)
+        .summary("Where the site can go online, and how, as a page"),
+    EndpointRoute::admin(HttpMethod::Get, online::SCRIPT_PATH, Route::OnlineScript)
+        .summary("The script of the page about going online"),
     EndpointRoute::admin(HttpMethod::Get, "/b/dev/api/status", Route::ApiStatus)
         .summary("Sandbox status")
         .output(response_schema_of::<contracts::StatusResponse>),
@@ -501,6 +516,9 @@ pub const ROUTES: &[EndpointRoute<Route>] = &[
          the contact form: the form does not work on ordinary hosting.",
     )
     .input(request_schema_of::<contracts::ExportRequest>),
+    EndpointRoute::admin(HttpMethod::Get, "/b/dev/api/places", Route::ApiPlaces)
+        .summary("Where the site can go online")
+        .output(response_schema_of::<contracts::SitePlaces>),
 ];
 
 /// A response builder pre-seeded with `Cache-Control: no-store`.
@@ -944,7 +962,13 @@ impl Block for DevBlock {
         let base = {
             let offer = self.shared.workspace.offer;
             let served = ROUTES.iter().filter(|row| offer.serves(row.handler));
+            // As the page that reads them.
+            let config_keys = match offer.serves(Route::Online) {
+                true => online::config_vars(),
+                false => Vec::new(),
+            };
             base.endpoints(endpoint_match::declare(served))
+                .config_keys(config_keys)
                 .admin_url(ROUTE_PREFIX)
         };
         base
@@ -974,6 +998,8 @@ impl Block for DevBlock {
             Route::BarScript => page::handle_bar_script(&msg),
             Route::Messages => messages::handle(ctx, &msg).await,
             Route::MessagesScript => page::handle_messages_script(&msg),
+            Route::Online => online::handle(ctx, shared, &msg).await,
+            Route::OnlineScript => page::handle_online_script(&msg),
             Route::ApiStatus => status::handle(ctx, shared).await,
             Route::ApiFilesList => files::handle_list(ctx, shared, &msg).await,
             Route::ApiFilesRead => files::handle_read(ctx, shared, input).await,
@@ -997,6 +1023,7 @@ impl Block for DevBlock {
             Route::ApiExportWithChoice => {
                 export::handle_export_with_choice(ctx, shared, input).await
             }
+            Route::ApiPlaces => places::handle(ctx, shared).await,
         }
     }
 
@@ -1261,6 +1288,7 @@ mod tests {
                 ENTER_PATH,
                 site_frame::BAR_SCRIPT_PATH,
                 messages::PATH,
+                online::PATH,
                 ROUTE_PREFIX
             ]
         );

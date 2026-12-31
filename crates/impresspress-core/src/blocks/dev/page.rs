@@ -177,7 +177,7 @@ fn body(seed: Option<&SeedInfo>, credentials: Option<(&str, &str)>) -> Markup {
             ))
             (files_pane())
             (editor_pane())
-            (preview_pane("Live site"))
+            (preview_pane(Card::titled("Live site", preview("Live site"))))
             (Card::titled("Progress", html! {
                 ol #dev-progress-steps {}
                 (log_box())
@@ -353,47 +353,47 @@ fn editor_pane() -> Markup {
     .render()
 }
 
-/// The site as it is now, in a frame, under `title`.
-fn preview_pane(title: &str) -> Markup {
-    Card::titled(
-        title,
-        html! {
-            // `sandbox` is NOT a prompt-injection boundary, and cannot
-            // be one while this frame carries `allow-same-origin` on
-            // same-origin content: the framed page can read and write
-            // the parent's WebMCP registries (`parent.navigator.modelContext`,
-            // `parent.document.modelContext`, including `registerTool`)
-            // and `parent.__impresspressWebmcp` (set by `webmcp.js`,
-            // which every SSR page — this one included — loads), and
-            // per the HTML spec a same-origin frame with both
-            // `allow-scripts` and `allow-same-origin` can drop its own
-            // `sandbox` attribute and re-navigate itself out of the
-            // sandbox altogether. `allow-same-origin` is unavoidable
-            // without a distinct preview origin: without it the framed
-            // site's own `/b/products/*` calls are cross-origin and
-            // CORS-blocked, and the storefront widget dies. What this
-            // attribute actually buys is narrower — no top-level
-            // navigation of the parent, no modals, no downloads, no
-            // pointer-lock/presentation — and needs none of the above
-            // reasoning to justify: any script on `/` already runs
-            // same-origin with the admin's session cookie regardless of
-            // this iframe. What the sandbox actually relies on: the
-            // framed content IS the admin's own site (design §2 — the
-            // `shop_*`/`dev_*` tools exist only on this trusted,
-            // browser-local instance) and every tool call is authorized
-            // server-side, not the browser tab it happens to render in.
-            // A distinct preview origin (or a credentialless frame,
-            // which would lose the service worker `webmcp.js` needs) is
-            // the real fix and is a tracked follow-up — this attribute
-            // does not provide isolation from the parent today.
-            iframe #dev-preview-frame
-                src="/"
-                sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-                title=(title) {}
-        },
-    )
-    .id("dev-preview")
-    .render()
+/// The pane with the [`preview`].
+fn preview_pane(card: Card) -> Markup {
+    card.id("dev-preview").render()
+}
+
+/// The site as it is now, in a frame called `title`.
+fn preview(title: &str) -> Markup {
+    html! {
+        // `sandbox` is NOT a prompt-injection boundary, and cannot
+        // be one while this frame carries `allow-same-origin` on
+        // same-origin content: the framed page can read and write
+        // the parent's WebMCP registries (`parent.navigator.modelContext`,
+        // `parent.document.modelContext`, including `registerTool`)
+        // and `parent.__impresspressWebmcp` (set by `webmcp.js`,
+        // which every SSR page — this one included — loads), and
+        // per the HTML spec a same-origin frame with both
+        // `allow-scripts` and `allow-same-origin` can drop its own
+        // `sandbox` attribute and re-navigate itself out of the
+        // sandbox altogether. `allow-same-origin` is unavoidable
+        // without a distinct preview origin: without it the framed
+        // site's own `/b/products/*` calls are cross-origin and
+        // CORS-blocked, and the storefront widget dies. What this
+        // attribute actually buys is narrower — no top-level
+        // navigation of the parent, no modals, no downloads, no
+        // pointer-lock/presentation — and needs none of the above
+        // reasoning to justify: any script on `/` already runs
+        // same-origin with the admin's session cookie regardless of
+        // this iframe. What the sandbox actually relies on: the
+        // framed content IS the admin's own site (design §2 — the
+        // `shop_*`/`dev_*` tools exist only on this trusted,
+        // browser-local instance) and every tool call is authorized
+        // server-side, not the browser tab it happens to render in.
+        // A distinct preview origin (or a credentialless frame,
+        // which would lose the service worker `webmcp.js` needs) is
+        // the real fix and is a tracked follow-up — this attribute
+        // does not provide isolation from the parent today.
+        iframe #dev-preview-frame
+            src="/"
+            sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+            title=(title) {}
+    }
 }
 
 /// The id of the pane with the download, in a sandbox of pages. The bar over
@@ -469,7 +469,9 @@ fn pages_body(seed: Option<&SeedInfo>) -> Markup {
             ))
             (files_pane())
             (editor_pane())
-            (preview_pane("Your site"))
+            (preview_pane(Card::titled("Your site", preview("Your site")).action(
+                Action::secondary("Put it online", ActionTarget::Link(super::online::PATH)),
+            )))
             (Card::titled("Download", html! {
                 p { "A zip file with your site's pages, styles and pictures as they are now." }
                 // A form, so that the key of a phone's keyboard that sends one
@@ -653,6 +655,16 @@ pub fn handle_messages_script(msg: &Message) -> OutputStream {
         assets::messages_js().as_bytes(),
         "application/javascript; charset=utf-8",
         assets::messages_js_hash(),
+    )
+}
+
+/// Serve [`super::online::SCRIPT_PATH`].
+pub fn handle_online_script(msg: &Message) -> OutputStream {
+    asset(
+        msg,
+        assets::online_js().as_bytes(),
+        "application/javascript; charset=utf-8",
+        assets::online_js_hash(),
     )
 }
 

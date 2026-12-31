@@ -387,14 +387,14 @@ pub async fn manifest_preview(
 /// What is live, held until every file of it is read: it may stop being the
 /// live one meanwhile, and its content must not go for the room a change
 /// needs.
-struct Live<'a> {
+pub(super) struct Live<'a> {
     row: repo::generations::GenerationRow,
-    manifest: GenerationManifest,
+    pub(super) manifest: GenerationManifest,
     _held: retention::Held<'a>,
 }
 
 impl<'a> Live<'a> {
-    async fn hold(ctx: &dyn Context, shared: &'a DevShared) -> Result<Self, Refusal> {
+    pub(super) async fn hold(ctx: &dyn Context, shared: &'a DevShared) -> Result<Self, Refusal> {
         let _serialized = shared.workspace_manifest.lock().await;
         let live = generation::active(ctx).await.map_err(Refusal::Internal)?;
         let (row, manifest) = live.ok_or(Refusal::NothingPublished)?;
@@ -408,7 +408,7 @@ impl<'a> Live<'a> {
 }
 
 /// Whether the file at `path` is a page, and so can have the contact form.
-fn is_page(path: &str) -> bool {
+pub(super) fn is_page(path: &str) -> bool {
     let extension = Path::new(path).extension().and_then(|e| e.to_str());
     extension.is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
 }
@@ -1094,7 +1094,7 @@ const WORKSPACE_CHANGED: &str = "the workspace changed while the export was bein
 /// data), a deployment the agent cannot export from until it is rebuilt (its
 /// export shell is missing or broken), and everything the storage or ledger
 /// refused, which is already a [`WaferError`].
-enum Refusal {
+pub(super) enum Refusal {
     /// Nothing has been published, so there is no site to export.
     NothingPublished,
     /// The data snapshot serializes to more than [`seed::MAX_DATA_BYTES`],
@@ -1180,7 +1180,7 @@ fn content_lost(what: &str, remedy: &str, error: WaferError) -> Refusal {
 /// window, and [`assemble`] holds it against a change that needs room
 /// ([`super::room`]). So content that is not there is lost like content that is
 /// damaged, and trying again does not help.
-async fn site_content(ctx: &dyn Context, file: &FileEntry) -> Result<Vec<u8>, Refusal> {
+pub(super) async fn site_content(ctx: &dyn Context, file: &FileEntry) -> Result<Vec<u8>, Refusal> {
     blobs::get(ctx, &file.sha256).await.map_err(|e| {
         let path = format!("{}{}", workspace::SITE_PREFIX, file.path);
         content_lost(&path, LOST_REMEDY, e)
@@ -1246,7 +1246,7 @@ async fn source_gone(
 
 impl Refusal {
     /// The refusal as an already-sealed response.
-    fn into_response(self) -> OutputStream {
+    pub(super) fn into_response(self) -> OutputStream {
         match self {
             // `FailedPrecondition` names the condition exactly — nothing has
             // been published here yet — while the status is 400 rather than

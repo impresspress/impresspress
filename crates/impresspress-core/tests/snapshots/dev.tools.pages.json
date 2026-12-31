@@ -2449,6 +2449,148 @@
         ],
         "type": "object"
       }
+    },
+    {
+      "description": "Facts about this site and each place it can go online. It does not know what your user has: ask whether they have web hosting, or a computer that can stay on. The first place fits this site best, and there are no others yet. Your user finds the same with the steps on the page /b/dev/online. This only reads: putting the site online is up to your user.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "invocation": {
+        "body_params": [],
+        "method": "get",
+        "path": "/b/dev/api/places",
+        "path_params": [],
+        "query_params": []
+      },
+      "name": "site_places",
+      "outputSchema": {
+        "additionalProperties": false,
+        "description": "Response of `GET /b/dev/api/places`: this site, and each place where it can\ngo online.",
+        "properties": {
+          "places": {
+            "description": "Every place there is, the one that fits this site best first.",
+            "items": {
+              "additionalProperties": false,
+              "description": "One place where the site can go online, in words you can give your user.",
+              "properties": {
+                "fits": {
+                  "description": "Whether this site works there.",
+                  "oneOf": [
+                    {
+                      "const": "yes",
+                      "description": "All of it does.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "with_a_loss",
+                      "description": "Something does not; `why` says what.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "no",
+                      "description": "It does not.",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "name": {
+                  "description": "What the page calls it.",
+                  "type": "string"
+                },
+                "needs": {
+                  "description": "What your user needs for it.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "next": {
+                  "description": "How it goes on from here.",
+                  "type": "string"
+                },
+                "place": {
+                  "description": "Which place it is.",
+                  "oneOf": [
+                    {
+                      "const": "own_server",
+                      "description": "A computer of the user's own that runs ImpressPress.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "download",
+                      "description": "The files, for any web host.",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "why": {
+                  "description": "What works there and what does not.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "place",
+                "name",
+                "fits",
+                "why",
+                "needs",
+                "next"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "site": {
+            "additionalProperties": false,
+            "description": "What was counted about the site as it is now.",
+            "properties": {
+              "bytes": {
+                "description": "The size of all files together.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "files": {
+                "description": "How many files it has.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "has_contact_form": {
+                "description": "Whether a page has the contact form or leads to it. The form needs\nImpressPress behind the site.",
+                "type": "boolean"
+              },
+              "largest_file": {
+                "description": "The size of the largest file.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "near_a_limit": {
+                "description": "The limits this site comes close to, such as \"81 of 100 files\". Empty\nwhen there is room.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "files",
+              "bytes",
+              "largest_file",
+              "has_contact_form",
+              "near_a_limit"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "site",
+          "places"
+        ],
+        "type": "object"
+      }
     }
   ]
 }

@@ -267,6 +267,25 @@ async fn the_messages_page_names_its_script_and_its_list() {
     assert!(script.contains("'/b/contact/api/messages?limit=100'"));
 }
 
+/// The page about going online is one of the plain pages, and the workspace
+/// leads to it from the pane with the site.
+#[tokio::test]
+async fn the_page_about_going_online_is_a_plain_page() {
+    let html = page_of_a_pages_sandbox("/b/dev/online").await;
+    assert_plain(&html);
+    for said in [
+        "<h1>Put it online</h1>",
+        "<script src=\"/b/dev/static/online.js\" defer>",
+        "href=\"/b/dev/enter?to=download\"",
+    ] {
+        assert!(html.contains(said), "{said}: {html}");
+    }
+    let workspace = page_of_a_pages_sandbox("/b/dev").await;
+    let (_, pane) = workspace.split_once(">Your site</h2>").expect("the pane");
+    let (head, _) = pane.split_once("<iframe").expect("the site");
+    assert!(head.contains("href=\"/b/dev/online\""), "{head}");
+}
+
 /// Neither address exists where no bar leads to it.
 #[tokio::test]
 async fn a_sandbox_that_offers_everything_has_no_messages_page() {
