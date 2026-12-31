@@ -58,13 +58,13 @@
 # Seeded (mixed): variables=26 (block-scoped 8), legal documents=300, users=500, roles=2, grants=3
 # Seeded (shared): variables=18 (block-scoped 0), legal documents=300, users=500, roles=2, grants=3; block-scoped rows deleted and forwarded as request config: IMPRESSPRESS__PRODUCTS__WEBHOOK_SECRET, WAFER_RUN_SHARED__AUTH__PASSWORD_MIN_LENGTH, WAFER_RUN_SHARED__AUTH__SESSION_LIFETIME_DAYS, WAFER_RUN__AUTH__ACCESS_TOKEN_LIFETIME_SECS
 
-## provision — 609 statements, 227 D1 calls, rows≈585
+## provision — 612 statements, 228 D1 calls, rows≈586
 api_keys                                         WRITE         1       0
 auth_sessions                                    WRITE         1       0
 iam_user_roles                                   WRITE         1       0
-impresspress__admin__applied_migrations          SEARCH       12      73
+impresspress__admin__applied_migrations          SEARCH       12      74
 impresspress__admin__applied_migrations          INTROSPECT   24      96
-impresspress__admin__applied_migrations          WRITE        85       0
+impresspress__admin__applied_migrations          WRITE        86       0
 impresspress__admin__audit_logs                  WRITE         2       0
 impresspress__admin__block_settings              SCAN          4      48
 impresspress__admin__block_settings              SEARCH       23      23
@@ -87,7 +87,7 @@ impresspress__admin__wrap_grants                 SCAN          2       0
 impresspress__admin__wrap_grants                 INTROSPECT    4      20
 impresspress__admin__wrap_grants                 EXISTS        2      56
 impresspress__admin__wrap_grants                 WRITE         4       0
-impresspress__contact__messages                  WRITE         3       0
+impresspress__contact__messages                  WRITE         5       0
 impresspress__files__buckets                     WRITE         4       0
 impresspress__files__cloud_access_logs           WRITE         2       0
 impresspress__files__cloud_quotas                WRITE         2       0

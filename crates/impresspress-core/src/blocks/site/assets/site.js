@@ -4,7 +4,7 @@
 // A key or a code is in this script and on the page, and in the body of the one
 // request that needs it. It is never in an address that is sent, nor stored.
 
-import { messagesFrom, showMessages } from './messages.js';
+import { messagesBefore, readLabel, showMessages } from './messages.js';
 import { newPages } from './pages.js';
 import { fingerprint, make } from './secrets.js';
 import {
@@ -109,6 +109,8 @@ export async function start(window) {
   let state = '';
   // What the site said about what is online, in the state `open`.
   let online = null;
+  // When the owner came to the messages, by the site's clock.
+  let cameToMessages = '';
   // What to say when a change waits long for an answer, and the timer for it.
   let takesLong = '';
   let patience;
@@ -275,7 +277,8 @@ export async function start(window) {
   }
 
   function enableButtons(isEnabled) {
-    for (const button of all('[data-do], [data-copies]')) button.disabled = !isEnabled;
+    const buttons = '[data-do], [data-copies], [data-older], [data-messages] button';
+    for (const button of all(buttons)) button.disabled = !isEnabled;
   }
 
   /** Do `send` when the form is sent, as [`change`] does it. */
@@ -408,6 +411,7 @@ export async function start(window) {
     show('open');
     online = says;
     find('[data-live]').textContent = describe(says.live);
+    find('[data-do=messages]').textContent = readLabel(says.new_messages);
     if (!says.live) {
       find('[data-look]').remove();
       find('[data-do=download]').remove();
@@ -464,11 +468,20 @@ export async function start(window) {
   async function messages() {
     const refused = (status) => (status === 401 ? signedOut() : say(problem(status)));
     say('One moment…');
-    const { status, says } = await ask('GET', messagesFrom(0));
+    const { status, says } = await ask('GET', messagesBefore());
     if (status === null) return;
     if (status !== 200) return refused(status);
+    // Looking for new ones is not coming again: what was new stays marked.
+    if (state !== 'messages') cameToMessages = says.listed_at;
     show('messages');
-    showMessages({ document, host: location.host, find, ask, say, refused, first: says });
+    showMessages({
+      ...parts,
+      document,
+      host: location.host,
+      refused,
+      since: cameToMessages,
+      first: says,
+    });
   }
 
   function replace() {

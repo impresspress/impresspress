@@ -9,6 +9,26 @@
         "parameters": [
           {
             "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "default": "",
+              "description": "Only what follows a message in the list: its `created_at`, and its id in\n`before_id`. Unlike an offset this leaves nothing out and repeats\nnothing when messages come in or are deleted meanwhile.",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before_id",
+            "required": false,
+            "schema": {
+              "default": "",
+              "description": "See `before`.",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
             "name": "limit",
             "required": false,
             "schema": {
@@ -40,6 +60,10 @@
                 "schema": {
                   "description": "A page of messages.",
                   "properties": {
+                    "listed_at": {
+                      "description": "When this was read (RFC 3339). A message with a later `seen_at` was new\nthen.",
+                      "type": "string"
+                    },
                     "messages": {
                       "description": "The messages, newest first.",
                       "items": {
@@ -64,6 +88,13 @@
                           "name": {
                             "description": "The visitor's name.",
                             "type": "string"
+                          },
+                          "seen_at": {
+                            "description": "When it was marked as seen (RFC 3339), and `null` while it is new. Empty\nfor one that never was new, such as one of another site.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
                           }
                         },
                         "required": [
@@ -71,7 +102,8 @@
                           "name",
                           "email",
                           "message",
-                          "created_at"
+                          "created_at",
+                          "seen_at"
                         ],
                         "type": "object"
                       },
@@ -85,7 +117,8 @@
                   },
                   "required": [
                     "messages",
-                    "total"
+                    "total",
+                    "listed_at"
                   ],
                   "title": "MessageList",
                   "type": "object"
@@ -269,6 +302,82 @@
           }
         ],
         "summary": "Take in messages that another site's contact form took",
+        "tags": [
+          "contact"
+        ]
+      }
+    },
+    "/b/contact/api/messages/new": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "How many messages are new.",
+                  "properties": {
+                    "new": {
+                      "description": "Those that came in with the form and were not marked as seen.",
+                      "format": "int64",
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "new"
+                  ],
+                  "title": "NewMessages",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "How many messages are new: sent with the form, and not marked as seen",
+        "tags": [
+          "contact"
+        ]
+      }
+    },
+    "/b/contact/api/messages/seen": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "Which messages somebody has seen.",
+                "properties": {
+                  "until": {
+                    "description": "The `created_at` of the newest one. Those sent before it count as seen\ntoo, and what came in after it stays new.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "until"
+                ],
+                "title": "SeenRequest",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Mark messages as seen, up to the newest one that was shown",
         "tags": [
           "contact"
         ]

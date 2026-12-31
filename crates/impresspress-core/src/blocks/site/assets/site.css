@@ -125,7 +125,7 @@ button[aria-disabled='true'] {
 }
 /* What is gone to with the keyboard is not below that. */
 .says.stays:not(:empty) ~ button,
-.says.stays:not(:empty) ~ * :is(button, input, select, summary, a, h2) {
+.says.stays:not(:empty) ~ * :is(button, input, select, summary, a, h2, li) {
   scroll-margin-top: 42vh;
 }
 .says:empty {
@@ -239,6 +239,15 @@ a {
 .messages li:focus {
   outline: none;
 }
+.messages .new {
+  width: fit-content;
+  margin-bottom: 0.25rem;
+  padding: 0 0.5rem;
+  border-radius: 0.25rem;
+  background: var(--navy-900);
+  color: var(--surface-1);
+  font-weight: 600;
+}
 .messages h2 {
   margin: 0;
   font-size: 1.125rem;
@@ -263,6 +272,21 @@ a {
 }
 .messages .long:focus-visible {
   outline-offset: -3px;
+}
+.messages button {
+  width: auto;
+}
+.question {
+  margin: 0.75rem 0 0;
+  padding: 0.75rem 1rem 1rem;
+  border: 1px solid var(--border-control);
+  border-radius: 0.5rem;
+}
+.question:focus {
+  outline: none;
+}
+.question p + p {
+  margin-top: 0.25rem;
 }
 @media (min-width: 40rem) {
   body {

@@ -170,7 +170,10 @@ async fn a_message_is_stored_and_listed_newest_first() {
     let newest = all["messages"][0].as_object().expect("a message");
     let mut names: Vec<&str> = newest.keys().map(String::as_str).collect();
     names.sort_unstable();
-    assert_eq!(names, ["created_at", "email", "id", "message", "name"]);
+    assert_eq!(
+        names,
+        ["created_at", "email", "id", "message", "name", "seen_at"]
+    );
     assert_eq!(newest["name"], "Ann");
     assert_eq!(newest["email"], "ann@example.test");
     chrono::DateTime::parse_from_rfc3339(newest["created_at"].as_str().expect("a time"))
@@ -949,6 +952,46 @@ async fn only_an_administrator_takes_messages_in() {
         let answer = Answer::of(ctx.dispatch_resolved_with_input(msg, input).await).await;
         assert_eq!(answer.status, status, "{}", answer.body);
         assert_eq!(stored(&ctx).await.len(), usize::from(status == 200));
+    }
+}
+
+#[tokio::test]
+async fn only_an_administrator_deletes_a_message_and_marks_them_as_seen() {
+    let ctx = TestContext::with_contact().await;
+    let block = ContactBlock::new();
+    assert_eq!(
+        send_json(&block, &ctx, "203.0.113.1", &about("Hello"))
+            .await
+            .status,
+        201
+    );
+    let row = stored(&ctx).await.remove(0);
+    let until = json!({ "until": row.data["created_at"] });
+    let one = format!("{MESSAGES}/{}", row.id);
+    let (seen, new) = (format!("{MESSAGES}/seen"), format!("{MESSAGES}/new"));
+    let ask = async |msg: Message| {
+        let mut msg = msg;
+        msg.set_meta("http.header.content-type", JSON);
+        let input = InputStream::from_bytes(until.to_string().into_bytes());
+        Answer::of(ctx.dispatch_resolved_with_input(msg, input).await).await
+    };
+    for (action, path) in [("retrieve", &new), ("create", &seen), ("delete", &one)] {
+        assert_eq!(ask(anon_msg(action, path)).await.status, 401, "{path}");
+        let user = auth_msg(action, path, "user_1");
+        assert_eq!(ask(user).await.status, 403, "{path}");
+    }
+    assert_eq!(
+        ask(admin_msg("retrieve", &new)).await.json(),
+        json!({ "new": 1 })
+    );
+    assert_eq!(ask(admin_msg("create", &seen)).await.status, 204);
+    assert_eq!(
+        ask(admin_msg("retrieve", &new)).await.json(),
+        json!({ "new": 0 })
+    );
+    for _ in 0..2 {
+        assert_eq!(ask(admin_msg("delete", &one)).await.status, 204);
+        assert_eq!(stored(&ctx).await.len(), 0);
     }
 }
 

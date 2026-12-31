@@ -1,8 +1,11 @@
 [
+  "DELETE /b/contact/api/messages/{id} admin",
   "GET /b/contact/api/messages admin",
+  "GET /b/contact/api/messages/new admin",
   "GET /b/contact/form public",
   "GET /b/contact/form.js public",
   "GET /b/contact/sent public",
   "POST /b/contact/api/messages public",
-  "POST /b/contact/api/messages/import admin"
+  "POST /b/contact/api/messages/import admin",
+  "POST /b/contact/api/messages/seen admin"
 ]

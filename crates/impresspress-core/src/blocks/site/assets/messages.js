@@ -4,7 +4,7 @@
 // never as markup, and stands in a <bdi>, so that one written from right to
 // left does not turn what is around it.
 
-import { dateOf } from './words.js';
+import { dateOf, isAnswer, isolated, problem } from './words.js';
 
 /** How many are shown at a time. */
 const PAGE = 50;
@@ -13,10 +13,33 @@ const NONE = 'No messages yet. When somebody sends one with your contact form, y
 
 const CAME_IN = 'New messages came in. Press "Look for new messages" to read them.';
 const LONG = 'This message is long. Scroll inside its box to read all of it.';
-const CHANGED = 'The list has changed. Press "Look for new messages" to read it again.';
+const NO_OLDER = 'There are no older messages any more.';
+const MAY_BE_GONE =
+  'The site did not answer, so the message may already be deleted. Press "Delete the message" ' +
+  'again: that is safe.';
+const DELETING_TAKES_LONG =
+  'This takes unusually long. You can go on waiting, or load this page again. That is safe: the ' +
+  'list shows whether the message is still there.';
 
-/** Where the site has `limit` messages after the first `offset`, newest first. */
-export const messagesFrom = (offset, limit = PAGE) => `messages?limit=${limit}&offset=${offset}`;
+/**
+ * Where the site has the messages that follow the message `last`, or the newest
+ * ones: one more than are shown, which says that there are older ones.
+ */
+export function messagesBefore(last) {
+  const query = new URLSearchParams({ limit: PAGE + 1 });
+  if (last) {
+    query.set('before', last.created_at);
+    query.set('before_id', last.id);
+  }
+  return `messages?${query}`;
+}
+
+/** What the button that leads to the messages says, when `count` are new. */
+export function readLabel(count) {
+  const label = 'Read your messages';
+  // The number and its word stay on one line.
+  return count > 0 ? `${label} (${count > 99 ? '99+' : count}\u00a0new)` : label;
+}
 
 /**
  * A letter to `address` about the site at `host`, and nothing more. `null` for
@@ -67,8 +90,46 @@ function followHeight(text, hint) {
   }).observe(text);
 }
 
-/** One message of the list. */
-export function shown(document, host, { name, email, message, created_at: sent }) {
+/**
+ * The button that deletes the message `id` of `name`. In its place comes a
+ * question first, and so the finger that pressed it is not on the button that
+ * says yes. That one calls `remove` with the question.
+ */
+function toDelete(document, { id, name }, remove) {
+  const button = (label, press) => {
+    const made = element(document, 'button', label);
+    made.type = 'button';
+    made.addEventListener('click', press);
+    return made;
+  };
+  const inPlaceOf = (old, next) => {
+    old.replaceWith(next);
+    // The page stays where the finger is.
+    next.focus({ preventScroll: true });
+  };
+  const whose = `Delete the message from ${isolated(name)}`;
+  const first = button('Delete', () => inPlaceOf(first, question));
+  first.className = 'quiet';
+  first.setAttribute('aria-label', whose);
+  const asks = element(document, 'p', `${whose}? This cannot be undone.`);
+  asks.id = `delete-${id}`;
+  const zip = 'If a zip that you made before holds it, adding its messages brings it back.';
+  const about = element(document, 'p', zip);
+  about.className = 'small';
+  const keep = button('Keep the message', () => inPlaceOf(question, first));
+  keep.className = 'quiet';
+  const yes = button('Delete the message', () => remove(question));
+  const question = element(document, 'div', asks, about, yes, keep);
+  question.className = 'question';
+  question.tabIndex = -1;
+  question.setAttribute('role', 'group');
+  question.setAttribute('aria-labelledby', asks.id);
+  return first;
+}
+
+/** One message of the list. `isNew` marks it, and `remove` deletes it. */
+function shown(document, host, sentIn, isNew, remove) {
+  const { name, email, message, created_at: sent } = sentIn;
   const address = letterTo(email, host);
   const from = element(document, address ? 'a' : 'span', element(document, 'bdi', email));
   if (address) from.href = address;
@@ -88,7 +149,13 @@ export function shown(document, host, { name, email, message, created_at: sent }
     element(document, 'p', time),
     hint,
     text,
+    toDelete(document, sentIn, (question) => remove(item, question)),
   );
+  if (isNew) {
+    const mark = element(document, 'p', 'New');
+    mark.className = 'new';
+    item.prepend(mark);
+  }
   // So that the first of the older ones can be gone to.
   item.tabIndex = -1;
   return item;
@@ -96,59 +163,74 @@ export function shown(document, host, { name, email, message, created_at: sent }
 
 /**
  * Fill the state `messages` with the `first` answer, and with older messages
- * when they are asked for. `ask` and `say` are the page's; `refused` says what
- * became of a request that brought no messages.
+ * when they are asked for. `refused` says what became of a request that brought
+ * no messages, and the other functions are the page's. A message is marked as
+ * new when the site has not marked it as seen, or has done so after the moment
+ * `since`, when the owner came to the list.
  */
-export function showMessages({ document, host, find, ask, say, refused, first }) {
+export function showMessages(page) {
+  const { document, host, find, ask, change, say, explain, refused, signedOut, since } = page;
   const list = find('[data-messages]');
   const older = find('[data-older]');
-  let count = 0;
+  let total;
+  // The last one here, also when it is deleted: the older ones follow it.
   let last;
 
-  /** Add `messages`, which follow the last one here. The first of them. */
-  function add(messages) {
-    const items = messages.map((it) => shown(document, host, it));
+  function count(now) {
+    total = now;
+    find('[data-count]').textContent = countOf(total);
+  }
+
+  /** Add the messages of an answer, which follow the last one here. The first of them. */
+  function add(answer) {
+    const messages = answer.messages.slice(0, PAGE);
+    const items = messages.map((it) => {
+      const isNew = it.seen_at === null || it.seen_at >= since;
+      return shown(document, host, it, isNew, (...of) => remove(it, ...of));
+    });
     list.append(...items);
-    count += messages.length;
-    last = messages.at(-1)?.id ?? last;
+    last = messages.at(-1);
+    count(answer.total);
+    if (answer.messages.length <= PAGE) older.remove();
+    // Up to the newest that is here, and no further: one that came in since is
+    // still new. When the site does not hear it, they all are the next time.
+    const newest = messages.find((it) => it.seen_at === null);
+    if (newest) ask('POST', 'seen', { until: newest.created_at });
     return items[0];
   }
 
-  /**
-   * The messages after the last one here, and how many there are in all. What
-   * came in meanwhile is above it and has pushed it down, so it is looked for
-   * from where it was. No `after`: it is not there any more.
-   */
-  async function afterLast() {
-    let from = count - 1;
-    let after;
-    for (;;) {
-      const answer = await ask('GET', messagesFrom(from, PAGE + 1));
-      if (answer.status !== 200) return answer;
-      const { messages, total } = answer.says;
-      const at = messages.findIndex((it) => it.id === last);
-      if (after || at >= 0) after = messages.slice(at + 1);
-      from += messages.length;
-      const isEnd = messages.length === 0 || from >= total;
-      if (after?.length || isEnd) return { status: 200, after, total, isEnd };
-    }
+  /** Delete the message, whose `item` has the `question` that was answered. */
+  function remove({ id, name }, item, question) {
+    return change(async () => {
+      const { status } = await ask('DELETE', `messages/${encodeURIComponent(id)}`);
+      if (status === 401) return signedOut();
+      if (status !== 204) {
+        explain(isAnswer(status) ? problem(status) : MAY_BE_GONE);
+        question.focus({ preventScroll: true });
+        return isAnswer(status);
+      }
+      const next = item.nextElementSibling ?? item.previousElementSibling ?? find('h1');
+      item.remove();
+      count(total - 1);
+      // What was done comes first: a name can be long.
+      explain(`Deleted: the message from ${isolated(name)}.`);
+      next.focus();
+    }, DELETING_TAKES_LONG);
   }
 
   older.addEventListener('click', async () => {
     older.disabled = true;
     say('One moment…');
-    const { status, after, total, isEnd } = await afterLast();
+    const { status, says } = await ask('GET', messagesBefore(last));
     if (status === null) return;
     older.disabled = false;
     if (status !== 200) return refused(status);
-    if (!after) return say(CHANGED);
-    find('[data-count]').textContent = countOf(total);
-    if (isEnd) older.remove();
-    say(total > first.total ? CAME_IN : '');
-    add(after)?.focus();
+    const known = total;
+    const next = add(says);
+    if (next) say(says.total > known ? CAME_IN : '');
+    else say(NO_OLDER);
+    (next ?? find('h1')).focus();
   });
 
-  add(first.messages);
-  find('[data-count]').textContent = countOf(first.total);
-  if (count >= first.total) older.remove();
+  add(page.first);
 }

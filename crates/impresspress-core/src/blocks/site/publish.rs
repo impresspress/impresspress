@@ -14,6 +14,7 @@ use wafer_run::{context::Context, ErrorCode, InputStream, Message, OutputStream,
 
 use super::{
     config::{self, is_sha256},
+    messages,
     owner::{json_body, refused},
     store,
     versions::{self, FileEntry, NotPublished, Version},
@@ -31,6 +32,8 @@ struct Online {
     /// What *Undo* brings back, as far as damage is known.
     undo_to: Option<Earlier>,
     limits: Limits,
+    /// How many messages the owner has not seen yet.
+    new_messages: i64,
 }
 
 #[derive(Serialize)]
@@ -53,7 +56,7 @@ impl From<Version> for Earlier {
 }
 
 /// `GET /b/site/api/versions`.
-pub(super) async fn online(ctx: &dyn Context) -> Result<OutputStream, WaferError> {
+pub(super) async fn online(ctx: &dyn Context, msg: &Message) -> Result<OutputStream, WaferError> {
     let live = versions::live(ctx).await?;
     let earlier = match &live {
         Some(live) => versions::earlier(ctx, live).await?,
@@ -64,6 +67,7 @@ pub(super) async fn online(ctx: &dyn Context) -> Result<OutputStream, WaferError
         live,
         undo_to,
         limits: config::limits(ctx).await?,
+        new_messages: messages::count_new(ctx, msg).await?,
     }))
 }
 

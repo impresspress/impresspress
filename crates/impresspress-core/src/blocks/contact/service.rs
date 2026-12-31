@@ -9,7 +9,7 @@ use chrono::{DateTime, Datelike, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wafer_block::{
-    db::{Filter, FilterOp, ListOptions, SortField},
+    db::{Filter, FilterOp, FilterTree, ListOptions, SortField},
     wire::database::InsertGuardedResponse,
 };
 use wafer_core::clients::database::{self as db, CapGuard, Record};
@@ -57,6 +57,9 @@ pub const PER_SITE: RateLimit = RateLimit {
 
 /// How long a stored message stands for the same one sent again.
 pub const DOUBLE_WINDOW_SECS: u64 = 86_400;
+
+/// The `seen_at` of a message that never was new.
+const NEVER_NEW: &str = "";
 
 /// How far the clock of a site whose messages are taken in may be ahead.
 const FAST_CLOCK: TimeDelta = TimeDelta::minutes(5);
@@ -284,7 +287,7 @@ pub async fn take(
 
     // Two clicks on Send can reach the store at the same moment, each before
     // the other's row is there to be found above.
-    store(ctx, typed, &content_hash, &now.to_rfc3339(), doubles)
+    store(ctx, typed, &content_hash, &now.to_rfc3339(), None, doubles)
         .await
         .map_err(failed)?;
     Ok(())
@@ -299,12 +302,13 @@ fn filter(field: &str, operator: FilterOp, value: &str) -> Filter {
 }
 
 /// Store a message that was sent at `created_at`, unless there is one that
-/// `doubles` finds. Whether it was stored.
+/// `doubles` finds. Whether it was stored. Without `seen_at` it is new.
 async fn store(
     ctx: &dyn Context,
     typed: &MessageRequest,
     content_hash: &str,
     created_at: &str,
+    seen_at: Option<&str>,
     doubles: Vec<Filter>,
 ) -> Result<bool, WaferError> {
     let row = json_map(json!({
@@ -312,6 +316,7 @@ async fn store(
         "email": typed.email.trim(),
         "message": typed.message.trim(),
         "content_hash": content_hash,
+        "seen_at": seen_at,
         "created_at": created_at,
         "updated_at": created_at,
     }));
@@ -430,7 +435,7 @@ pub async fn import(
             filter("content_hash", FilterOp::Equal, &content_hash),
             filter("created_at", FilterOp::Equal, created_at),
         ];
-        if store(ctx, typed, &content_hash, created_at, same).await? {
+        if store(ctx, typed, &content_hash, created_at, Some(NEVER_NEW), same).await? {
             imported.stored += 1;
         } else {
             imported.known += 1;
@@ -461,6 +466,14 @@ pub struct ListQuery {
     /// How many of the newest messages to leave out.
     #[serde(default)]
     pub offset: u32,
+    /// Only what follows a message in the list: its `created_at`, and its id in
+    /// `before_id`. Unlike an offset this leaves nothing out and repeats
+    /// nothing when messages come in or are deleted meanwhile.
+    #[serde(default)]
+    pub before: String,
+    /// See `before`.
+    #[serde(default)]
+    pub before_id: String,
 }
 
 fn default_limit() -> u32 {
@@ -478,7 +491,23 @@ impl ListQuery {
                 .unwrap_or(DEFAULT_LIMIT)
                 .clamp(1, MAX_LIMIT),
             offset: msg.query("offset").parse().unwrap_or_default(),
+            before: msg.query("before").to_string(),
+            before_id: msg.query("before_id").to_string(),
         }
+    }
+
+    /// The messages that follow the one it names, or all.
+    fn place(&self) -> Vec<FilterTree> {
+        if self.before.is_empty() {
+            return Vec::new();
+        }
+        let sent = |operator| FilterTree::Leaf(filter("created_at", operator, &self.before));
+        let id = filter("id", FilterOp::LessThan, &self.before_id);
+        vec![
+            // It says nothing more than the next one, but an index can serve it.
+            sent(FilterOp::LessEqual),
+            FilterTree::Any(vec![sent(FilterOp::LessThan), FilterTree::Leaf(id)]),
+        ]
     }
 }
 
@@ -495,6 +524,9 @@ pub struct MessageView {
     pub message: String,
     /// When the message was sent (RFC 3339).
     pub created_at: String,
+    /// When it was marked as seen (RFC 3339), and `null` while it is new. Empty
+    /// for one that never was new, such as one of another site.
+    pub seen_at: Option<String>,
 }
 
 impl MessageView {
@@ -505,6 +537,7 @@ impl MessageView {
             email: record.str_field("email").to_string(),
             message: record.str_field("message").to_string(),
             created_at: record.str_field("created_at").to_string(),
+            seen_at: record.data["seen_at"].as_str().map(String::from),
         }
     }
 }
@@ -516,10 +549,14 @@ pub struct MessageList {
     pub messages: Vec<MessageView>,
     /// How many messages there are on all pages.
     pub total: i64,
+    /// When this was read (RFC 3339). A message with a later `seen_at` was new
+    /// then.
+    pub listed_at: String,
 }
 
 /// The messages `query` asks for, newest first.
 pub async fn list(ctx: &dyn Context, query: &ListQuery) -> Result<MessageList, WaferError> {
+    let listed_at = Utc::now().to_rfc3339();
     let page = db::list(
         ctx,
         TABLE,
@@ -530,12 +567,66 @@ pub async fn list(ctx: &dyn Context, query: &ListQuery) -> Result<MessageList, W
             }],
             limit: Some(query.limit),
             offset: i64::from(query.offset),
+            filter_tree: Some(query.place()),
+            skip_count: true,
             ..Default::default()
         },
     )
     .await?;
     Ok(MessageList {
         messages: page.records.iter().map(MessageView::from_record).collect(),
-        total: page.total_count,
+        total: db::count(ctx, TABLE, &[]).await?,
+        listed_at,
     })
+}
+
+/// Delete the message `id`. One that is not there is no error: somebody else
+/// deleted it, or the same person, who did not get the answer.
+pub async fn delete(ctx: &dyn Context, id: &str) -> Result<(), WaferError> {
+    db::delete_by_filters(ctx, TABLE, vec![filter("id", FilterOp::Equal, id)]).await
+}
+
+// ---------------------------------------------------------------------------
+// New ones
+// ---------------------------------------------------------------------------
+
+/// How many messages are new.
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+pub struct NewMessages {
+    /// Those that came in with the form and were not marked as seen.
+    pub new: i64,
+}
+
+fn is_new() -> Filter {
+    Filter {
+        field: "seen_at".to_string(),
+        operator: FilterOp::IsNull,
+        value: Value::Null,
+    }
+}
+
+pub async fn count_new(ctx: &dyn Context) -> Result<NewMessages, WaferError> {
+    let new = db::count(ctx, TABLE, &[is_new()]).await?;
+    Ok(NewMessages { new })
+}
+
+/// Which messages somebody has seen.
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct SeenRequest {
+    /// The `created_at` of the newest one. Those sent before it count as seen
+    /// too, and what came in after it stays new.
+    pub until: String,
+}
+
+/// Mark the messages of `seen`. One that is marked already keeps its time.
+/// `false` when `until` is no time, or one that is still to come.
+pub async fn mark_seen(ctx: &dyn Context, seen: &SeenRequest) -> Result<bool, WaferError> {
+    let now = Utc::now();
+    let Some(until) = stored_time(&seen.until, now) else {
+        return Ok(false);
+    };
+    let shown = vec![is_new(), filter("created_at", FilterOp::LessEqual, &until)];
+    let mark = json_map(json!({ "seen_at": now.to_rfc3339() }));
+    db::update_by_filters(ctx, TABLE, shown, mark).await?;
+    Ok(true)
 }

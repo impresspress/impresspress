@@ -139,7 +139,7 @@ async fn a_site_is_published_changed_and_undone_over_http() {
     });
     assert_eq!(
         owner.online(&site).await,
-        json!({ "live": null, "undo_to": null, "limits": limits })
+        json!({ "live": null, "undo_to": null, "limits": limits, "new_messages": 0 })
     );
     let check = owner.check(&site, &list(FIRST)).await;
     assert_eq!(
@@ -185,7 +185,7 @@ async fn a_site_is_published_changed_and_undone_over_http() {
     let undo_to = json!({ "number": 1, "published_at": first["published_at"], "back_to": 0 });
     assert_eq!(
         owner.online(&site).await,
-        json!({ "live": second, "undo_to": undo_to, "limits": limits })
+        json!({ "live": second, "undo_to": undo_to, "limits": limits, "new_messages": 0 })
     );
 
     let undone = owner.undo(&site, 2, 1).await;
@@ -194,7 +194,7 @@ async fn a_site_is_published_changed_and_undone_over_http() {
     assert_eq!(page(&site, "/").await, (200, "first page".into()));
     assert_eq!(
         owner.online(&site).await,
-        json!({ "live": json(&undone), "undo_to": null, "limits": limits })
+        json!({ "live": json(&undone), "undo_to": null, "limits": limits, "new_messages": 0 })
     );
     refuses(&owner.undo(&site, 3, 1).await, 409, "nothing_to_undo");
 }

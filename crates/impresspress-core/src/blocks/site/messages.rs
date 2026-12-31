@@ -1,10 +1,9 @@
 //! The messages of the contact form, for the site's owner.
 //!
 //! They are the contact block's, and nobody else touches its table: this asks
-//! that block for two things, its list and to take messages in. Whoever gets
-//! here has a session ([`super::guard`]).
-
-use std::collections::HashSet;
+//! that block for its list and how many are new, and to take messages in, mark
+//! them as seen and delete one. Whoever gets here has a session
+//! ([`super::guard`]).
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -14,24 +13,26 @@ use wafer_run::{context::Context, ErrorCode, InputStream, Message, OutputStream,
 use super::owner::refused;
 use crate::{
     blocks::contact::{
-        service::{WrongMessages, MAX_LIMIT},
-        ContactBlock, IMPORT,
+        service::{NewMessages, WrongMessages, MAX_LIMIT},
+        ContactBlock, IMPORT, NEW, SEEN,
     },
     http::ResponseBuilder,
     pages_site::CONTACT_FORM_MESSAGES,
-    util::block_request,
+    util::{block_request, url_path_encode},
 };
 
 /// `GET /b/site/api/messages`: as the contact block lists them, with the same
-/// `limit` and `offset`.
+/// query.
 pub(super) async fn list(ctx: &dyn Context, msg: &Message) -> OutputStream {
-    ask_for(ctx, msg, msg.query("limit"), msg.query("offset")).await
+    let query = ["limit", "offset", "before", "before_id"].map(|name| (name, msg.query(name)));
+    ask_for(ctx, msg, &query).await
 }
 
-async fn ask_for(ctx: &dyn Context, msg: &Message, limit: &str, offset: &str) -> OutputStream {
+async fn ask_for(ctx: &dyn Context, msg: &Message, query: &[(&str, &str)]) -> OutputStream {
     let mut ask = block_request("retrieve", "GET", CONTACT_FORM_MESSAGES, msg);
-    ask.set_meta("req.query.limit", limit);
-    ask.set_meta("req.query.offset", offset);
+    for (name, value) in query {
+        ask.set_meta(format!("req.query.{name}"), *value);
+    }
     ctx.call_block(ContactBlock::BLOCK_NAME, ask, InputStream::empty())
         .await
 }
@@ -51,33 +52,27 @@ pub(super) struct Kept {
 #[derive(Deserialize)]
 struct Page {
     messages: Vec<Kept>,
-    total: usize,
 }
 
 /// Every message, newest first. `msg` is the owner's request.
 pub(super) async fn all(ctx: &dyn Context, msg: &Message) -> Result<Vec<Kept>, WaferError> {
-    let mut seen = HashSet::new();
-    let mut all = Vec::new();
-    let mut offset = 0;
+    let limit = MAX_LIMIT.to_string();
+    let mut all: Vec<Kept> = Vec::new();
     loop {
-        let limit = MAX_LIMIT.to_string();
-        let answer = ask_for(ctx, msg, &limit, &offset.to_string()).await;
+        let mut query = vec![("limit", limit.as_str())];
+        if let Some(last) = all.last() {
+            query.extend([("before", &*last.created_at), ("before_id", &*last.id)]);
+        }
+        let answer = ask_for(ctx, msg, &query).await;
         let answer = collect_http_response(answer).await;
         let page = match answer.status {
             200 => serde_json::from_slice::<Page>(&answer.body).ok(),
             _ => None,
         };
         // Neither the parser's error nor the body: both can hold a message.
-        let page = page.ok_or_else(|| {
-            let why = format!("the contact block listed no messages: {}", answer.status);
-            WaferError::new(ErrorCode::Internal, why)
-        })?;
-        offset += page.messages.len();
-        let is_last = page.messages.is_empty() || offset >= page.total;
-        // One that comes in meanwhile moves the others a place down, and the
-        // next page begins with some that were on this one.
-        let new = page.messages.into_iter();
-        all.extend(new.filter(|it| seen.insert(it.id.clone())));
+        let page = page.ok_or_else(|| unexpected(answer.status))?;
+        let is_last = page.messages.len() < MAX_LIMIT as usize;
+        all.extend(page.messages);
         if is_last {
             return Ok(all);
         }
@@ -107,18 +102,70 @@ pub(super) async fn take_in(
         },
         413 => refused(413, "too_large"),
         415 => refused(415, "not_json"),
-        status => {
-            return Err(WaferError::new(
-                ErrorCode::Internal,
-                format!("the contact block answered {status}"),
-            ))
-        }
+        status => return Err(unexpected(status)),
     })
+}
+
+/// How many messages are new.
+pub(super) async fn count_new(ctx: &dyn Context, msg: &Message) -> Result<i64, WaferError> {
+    let ask = block_request("retrieve", "GET", NEW, msg);
+    let answer = ctx
+        .call_block(ContactBlock::BLOCK_NAME, ask, InputStream::empty())
+        .await;
+    let answer = collect_http_response(answer).await;
+    match serde_json::from_slice::<NewMessages>(&answer.body) {
+        Ok(counted) if answer.status == 200 => Ok(counted.new),
+        _ => Err(unexpected(answer.status)),
+    }
+}
+
+/// `POST /b/site/api/seen`: the page has shown the messages up to the
+/// one that was sent at `until`.
+pub(super) async fn mark_seen(
+    ctx: &dyn Context,
+    msg: &Message,
+    input: InputStream,
+) -> Result<OutputStream, WaferError> {
+    let mut ask = block_request("create", "POST", SEEN, msg);
+    ask.set_meta("http.header.content-type", msg.header("content-type"));
+    let answer = ctx.call_block(ContactBlock::BLOCK_NAME, ask, input).await;
+    match collect_http_response(answer).await.status {
+        204 => Ok(ResponseBuilder::new().status(204).empty()),
+        400 => Ok(refused(400, "not_understood")),
+        415 => Ok(refused(415, "not_json")),
+        status => Err(unexpected(status)),
+    }
+}
+
+/// `DELETE /b/site/api/messages/{id}`: also when it is not there any more.
+pub(super) async fn delete(ctx: &dyn Context, msg: &Message) -> Result<OutputStream, WaferError> {
+    let id = url_path_encode(msg.var("id"));
+    let address = format!("{CONTACT_FORM_MESSAGES}/{id}");
+    let ask = block_request("delete", "DELETE", &address, msg);
+    let answer = ctx
+        .call_block(ContactBlock::BLOCK_NAME, ask, InputStream::empty())
+        .await;
+    match collect_http_response(answer).await.status {
+        204 => Ok(ResponseBuilder::new().status(204).empty()),
+        status => Err(unexpected(status)),
+    }
+}
+
+/// The contact block answered what it should not. Its answer goes nowhere: it
+/// can hold a message.
+fn unexpected(status: u16) -> WaferError {
+    WaferError::new(
+        ErrorCode::Internal,
+        format!("the contact block answered {status}"),
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
 
     use wafer_run::{Block, BlockInfo};
 
@@ -146,7 +193,7 @@ mod tests {
 
     /// The contact block of a site where a visitor writes after each page of the
     /// list.
-    struct Busy(ContactBlock);
+    struct Busy(ContactBlock, AtomicUsize);
 
     #[wafer_block::wafer_async_trait]
     impl Block for Busy {
@@ -160,9 +207,8 @@ mod tests {
             msg: Message,
             input: InputStream,
         ) -> OutputStream {
-            let offset: usize = msg.query("offset").parse().expect("a number");
             let page = collect_http_response(self.0.handle(ctx, msg, input).await).await;
-            let next = 500 + offset;
+            let next = self.1.fetch_add(1, Ordering::Relaxed);
             write(ctx, next..next + 1).await;
             ResponseBuilder::new().body(page.body, "application/json")
         }
@@ -175,7 +221,7 @@ mod tests {
         write(&ctx.clone().running_as(ContactBlock::BLOCK_NAME), 100..150).await;
         ctx.register_block(
             ContactBlock::BLOCK_NAME,
-            Arc::new(Busy(ContactBlock::new())),
+            Arc::new(Busy(ContactBlock::new(), AtomicUsize::new(500))),
         );
         let all = all(&ctx, &Message::new("http.request")).await;
         let all = all.map_err(|e| e.to_string());
