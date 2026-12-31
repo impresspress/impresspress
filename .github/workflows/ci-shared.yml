@@ -1950,6 +1950,90 @@ jobs:
           path: crates/impresspress-web/playwright-report/
           retention-days: 7
 
+  # A site on its whole way: made in the sandbox of pages, put online on a server
+  # of its owner, changed, and moved to another. The bundle is the one that
+  # `e2e-pages-sandbox` tests, and the server is the program itself.
+  e2e-own-server:
+    name: E2E from the browser to an own server
+    needs: [e2e-build, sandbox-runtime]
+    # Pinned for the reason `e2e-smoke` gives.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the workspace runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: impresspress-web-pkg-dev
+          path: crates/impresspress-web/pkg-dev
+
+      - name: Download impresspress binary
+        uses: actions/download-artifact@v4
+        with:
+          name: impresspress-bin
+          path: out/bin
+
+      # As `e2e-pages-sandbox` builds it.
+      - name: Build the pages-sandbox bundle
+        run: |
+          set -o pipefail
+          chmod +x out/bin/impresspress
+          DIST="$(IMPRESSPRESS=out/bin/impresspress examples/pages-sandbox/build.sh --pkg-dir crates/impresspress-web/pkg-dev | tail -1)"
+          echo "PAGES_DIST=$DIST" >> "$GITHUB_ENV"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # A key of its own: the other jobs' entries hold other browsers.
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-firefox-${{ runner.os }}-${{ hashFiles('crates/impresspress-web/package-lock.json') }}
+
+      - name: Install Playwright
+        working-directory: crates/impresspress-web
+        run: |
+          npm ci
+          npx playwright install chromium firefox --with-deps
+
+      - name: Serve the bundle in background (port 8084)
+        run: |
+          python3 -m http.server 8084 -d "$PAGES_DIST" &
+          echo $! > /tmp/own-server-http-pid
+          for _ in $(seq 1 30); do
+            if curl -sf http://localhost:8084/sw.js > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://localhost:8084/seed/manifest.json > /dev/null
+
+      - name: Run the e2e from the browser to an own server (port 8084)
+        working-directory: crates/impresspress-web
+        env:
+          TEST_PORT: 8084
+          IMPRESSPRESS: ${{ github.workspace }}/out/bin/impresspress
+        run: npm run e2e:own-server
+
+      - name: Stop server
+        if: always()
+        run: |
+          if [ -f /tmp/own-server-http-pid ]; then
+            kill "$(cat /tmp/own-server-http-pid)" 2>/dev/null || true
+          fi
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-own-server
+          path: crates/impresspress-web/playwright-report/
+          retention-days: 7
+
   e2e-dev-compile:
     name: E2E dev sandbox (Rubrc compiles a block in the browser)
     # The same wasm this repo's other browser jobs run against: the sandbox
@@ -2796,6 +2880,7 @@ jobs:
       - e2e-dev-compile
       - e2e-pages-sandbox
       - e2e-site
+      - e2e-own-server
       - e2e-visual
       - products-browser
       - product-examples

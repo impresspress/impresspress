@@ -1,19 +1,22 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Page, TestInfo } from '@playwright/test';
 import { pack } from '../../../impresspress-core/src/ui/assets/test/pack.mjs';
-import { LiveSite } from './fixtures/live-site';
 import {
+  back,
   button,
+  download,
   expect,
   heading,
   isFitForAPhone,
   makeKey,
+  openZip,
   publish,
+  replaceWholeSite,
   status,
-  test as base,
+  testWithTwoSites as test,
+  write,
 } from './fixtures/owner-page';
 
 /**
@@ -33,20 +36,6 @@ const PICTURE = Buffer.from(
 );
 
 type Entry = { name: string; content?: string | Buffer };
-
-/** A second site, and a folder for zips. */
-const test = base.extend<{ other: LiveSite; folder: string }>({
-  other: async ({}, use) => {
-    const site = new LiveSite();
-    await use(site);
-    await site.remove();
-  },
-  folder: async ({}, use) => {
-    const folder = mkdtempSync(join(tmpdir(), 'site-move-'));
-    await use(folder);
-    rmSync(folder, { recursive: true, force: true });
-  },
-});
 
 /** Where `SITE_SHOTS` says, a picture of the page, and a dark one. */
 async function shoot(page: Page, testInfo: TestInfo, name: string) {
@@ -72,52 +61,6 @@ function zipIn(folder: string, name: string, entries: Entry[]) {
   const path = join(folder, name);
   writeFileSync(path, pack(entries.map((it) => ({ ...it, isDeflated: true }))));
   return path;
-}
-
-/** Choose the zip at `path`, from the page "Your site". */
-async function openZip(page: Page, path: string) {
-  await button(page, 'Open a zip').click();
-  await expect(heading(page)).toHaveText('Open a zip');
-  await page.getByLabel('The zip').setInputFiles(path);
-}
-
-/** Download the site into `folder`. The page ends at "Your site". */
-async function download(page: Page, folder: string, withMessages: boolean) {
-  await button(page, 'Download the site').click();
-  await expect(heading(page)).toHaveText('Download your site');
-  const tick = page.getByLabel('With its messages');
-  await expect(tick).not.toBeChecked();
-  if (withMessages) await tick.check();
-  const saved = page.waitForEvent('download');
-  await button(page, 'Download the site').click();
-  const zip = await saved;
-  await expect(status(page)).toContainText('The zip is ready');
-  expect(zip.suggestedFilename()).toMatch(
-    withMessages ? /^localhost-[\d-]{10}-with-messages\.zip$/ : /^localhost-[\d-]{10}\.zip$/,
-  );
-  const path = join(folder, `${Date.now()}-${zip.suggestedFilename()}`);
-  await zip.saveAs(path);
-  return path;
-}
-
-/** Until the page is there: "Your site" has a button "Download the site" too. */
-async function back(page: Page) {
-  await button(page, 'Back to your site').click();
-  await expect(heading(page)).toHaveText('Your site');
-}
-
-async function replaceWholeSite(page: Page) {
-  await expect(button(page, 'Publish')).toBeDisabled();
-  await page.getByLabel('Replace the whole site').check();
-}
-
-async function write(page: Page, site: LiveSite, message: string) {
-  await page.goto(`${site.address}/contact`);
-  await page.getByLabel('Your name').fill('Ada Baker');
-  await page.getByLabel('Your e-mail address').fill('ada@example.com');
-  await page.getByLabel('Your message').fill(message);
-  await page.getByRole('button', { name: 'Send message' }).click();
-  await expect(page.getByText('Thank you. Your message was sent.')).toBeVisible();
 }
 
 /** The messages of the site that `page` is at, as its owner. */

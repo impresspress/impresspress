@@ -1,4 +1,3 @@
-import { bootServiceWorker, runFromConsole } from './fixtures/dev-sandbox';
 import { oneTimeCode, type LiveSite } from './fixtures/live-site';
 import {
   button,
@@ -10,7 +9,17 @@ import {
   siteFor,
   test,
 } from './fixtures/owner-page';
-import type { BrowserContext, Page } from '@playwright/test';
+import {
+  addressOfSite,
+  ARRIVED,
+  enter,
+  isOnline,
+  openPutOnline,
+  putOnline,
+  run,
+  says,
+} from './fixtures/pages-workspace';
+import type { BrowserContext } from '@playwright/test';
 
 /**
  * A site goes from the browser it was made in to a server of somebody's own:
@@ -18,25 +27,6 @@ import type { BrowserContext, Page } from '@playwright/test';
  * (`playwright.pages.config.ts`), and the program itself, which each test starts
  * for its site (`fixtures/live-site.ts`).
  */
-
-const ARRIVED = /^The pages have arrived\. Look at them there and press Publish\./;
-
-const says = (page: Page) => page.locator('#online-says');
-
-/** The sandbox with the example site, at "Put it online". */
-async function openPutOnline(page: Page) {
-  await bootServiceWorker(page);
-  await page.goto('/b/dev/enter?to=online', { waitUntil: 'commit' });
-  await page.waitForURL((url) => url.pathname === '/b/dev/online', { timeout: 60_000 });
-}
-
-/** Type where the site is, and press the button that names it. */
-async function putOnline(page: Page, site: LiveSite) {
-  await page.getByLabel('The address of your site').fill(site.address);
-  const tab = page.waitForEvent('popup');
-  await button(page, `Put it online at localhost:${site.port}`).click();
-  return tab;
-}
 
 /** What a visitor gets at `path`. */
 async function visit(context: BrowserContext, site: LiveSite, path: string) {
@@ -56,9 +46,7 @@ test('a site goes online with two presses', async ({ page, context, site, baseUR
   await expect(says(page)).toHaveText(ARRIVED);
   await expect(tab.getByRole('checkbox')).toHaveCount(0);
   await publish(tab, 1);
-  await expect(says(page)).toHaveText(
-    `Your site is online at localhost:${site.port}. Only this computer can open that address.`,
-  );
+  await expect(says(page)).toHaveText(isOnline(site));
   const [look] = await Promise.all([
     page.waitForEvent('popup'),
     page.getByRole('link', { name: 'Look at your site' }).click(),
@@ -67,11 +55,10 @@ test('a site goes online with two presses', async ({ page, context, site, baseUR
   await expect(heading(look)).toHaveText('Marigold Lane Bakery');
 
   // The page as it was made, without the bar of the browser it was made in.
-  await page.goto('/b/dev/enter', { waitUntil: 'commit' });
-  await page.waitForURL((url) => url.pathname === '/b/dev', { timeout: 60_000 });
-  const { result } = await runFromConsole(page, 'dev_read_file', { path: 'site/index.html' });
+  await enter(page);
+  const { content } = await run(page, 'dev_read_file', { path: 'site/index.html' });
   const online = await visit(context, site, '/');
-  expect(online).toBe(result.content);
+  expect(online).toBe(content);
   expect(online).not.toContain('bar.js');
 
   await look.goto(`${site.address}/contact.html`);
@@ -139,7 +126,7 @@ test('a pasted link leaves only the address, and nothing goes past the card', as
   await openPutOnline(page);
   const asked: string[] = [];
   page.on('request', (request) => asked.push(request.url() + (request.postData() ?? '')));
-  const field = page.getByLabel('The address of your site');
+  const field = addressOfSite(page);
   const { code } = oneTimeCode();
   await field.fill(`https://a-long-name-for-a-bakery.example.com:8443/b/site#${code}`);
   await expect(field).toHaveValue('https://a-long-name-for-a-bakery.example.com:8443/');

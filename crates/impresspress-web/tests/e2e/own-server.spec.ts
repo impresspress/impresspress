@@ -1,0 +1,207 @@
+import type { Page } from '@playwright/test';
+import { bootServiceWorker } from './fixtures/dev-sandbox';
+import type { LiveSite } from './fixtures/live-site';
+import {
+  button,
+  download,
+  expect,
+  heading,
+  openLink,
+  openZip,
+  publish,
+  replaceWholeSite,
+  siteFor,
+  status,
+  testWithTwoSites as test,
+  write,
+} from './fixtures/owner-page';
+import {
+  addressOfSite,
+  ARRIVED,
+  changeThisSite,
+  goToPutOnline,
+  isOnline,
+  openPutOnline,
+  pressPutOnline,
+  putOnline,
+  run,
+  says,
+} from './fixtures/pages-workspace';
+
+/**
+ * The whole way of a site in one piece, as a person walks it: from the example
+ * in the browser to a server of its owner, changed there, and on to a second
+ * server. The bundle of `examples/pages-sandbox/build.sh` is served on
+ * `TEST_PORT`, and each site is the program itself
+ * (`playwright.own-server.config.ts`).
+ *
+ * What each page says and does by itself is in the specs of that page:
+ * `pages-*.spec.ts` for the browser workspace, `site-*.spec.ts` for the site.
+ */
+
+const HOURS = 'Sunday: 8:00 to 13:00';
+
+/** Change the words `from` of the start page into `to`, as an assistant does. */
+async function rewrite(page: Page, from: string, to: string) {
+  const { content, sha256 } = await run(page, 'dev_read_file', { path: 'site/index.html' });
+  expect(content).toContain(from);
+  await run(page, 'dev_write_file', {
+    path: 'site/index.html',
+    content: content.replace(from, to),
+    expected_sha256: sha256,
+  });
+}
+
+/** What a visitor who opens the site reads on its start page. */
+async function reads(visitor: Page, site: LiveSite, text: string) {
+  await visitor.goto(`${site.address}/`);
+  await expect(visitor.locator('main')).toContainText(text);
+}
+
+/** The owner reads `message` in the list, and goes back to the site. */
+async function findsMessage(owner: Page, message: string) {
+  await button(owner, 'Read your messages').click();
+  await expect(heading(owner)).toHaveText('Your messages');
+  await expect(owner.getByText('1 message.')).toBeVisible();
+  await expect(owner.getByRole('listitem')).toContainText(message);
+  await button(owner, 'Back to your site').click();
+  await expect(heading(owner)).toHaveText('Your site');
+}
+
+test('from the example to a server of its own, and on to a second one', async ({
+  page,
+  site,
+  other,
+  folder,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(300_000);
+  const settings = { IMPRESSPRESS__SITE__SANDBOX_ADDRESSES: baseURL! };
+  const visitor = await (await browser.newContext()).newPage();
+  const message = 'A cake for twelve, please.';
+
+  await test.step('the example becomes a site of its own', async () => {
+    await bootServiceWorker(page);
+    await changeThisSite(page);
+    await rewrite(page, HOURS, 'Sunday: closed');
+    const { places } = await run(page, 'site_places', {});
+    expect(places.map(({ place }: { place: string }) => place)).toEqual(['own_server', 'download']);
+  });
+
+  const tab = await test.step('it goes online', async () => {
+    await goToPutOnline(page);
+    const link = await site.startByHand([], settings);
+    const owner = await page.context().newPage();
+    await openLink(owner, link);
+    await owner.close();
+    const tab = await putOnline(page, site);
+    await expect(says(page)).toHaveText(ARRIVED);
+    await publish(tab, 1);
+    await expect(says(page)).toHaveText(isOnline(site));
+    await reads(visitor, site, 'Sunday: closed');
+    return tab;
+  });
+
+  await test.step('a visitor writes, and the owner reads it', async () => {
+    await write(visitor, site, message);
+    await findsMessage(tab, message);
+  });
+
+  await test.step('a change goes online, to the same tab', async () => {
+    await changeThisSite(page);
+    await rewrite(page, 'Sunday: closed', 'Sunday: 9:00 to 12:00');
+    await goToPutOnline(page);
+    // It is still known where the site is.
+    await expect(addressOfSite(page)).toHaveValue(site.address);
+    await pressPutOnline(page, site);
+    await expect(heading(tab)).toHaveText('New pages for your site');
+    await expect(tab.getByText('Changed (1)')).toBeVisible();
+    await replaceWholeSite(tab);
+    await publish(tab, 2);
+    await expect(says(page)).toHaveText(isOnline(site));
+    await reads(visitor, site, 'Sunday: 9:00 to 12:00');
+  });
+
+  await test.step('the change is undone', async () => {
+    await button(tab, 'Undo').click();
+    await button(tab, 'Put it back online').click();
+    await expect(status(tab)).toHaveText(/^Version 1 of .* is back online\.$/);
+    await reads(visitor, site, 'Sunday: closed');
+  });
+
+  await test.step('it moves to a second server, with its message', async () => {
+    const zip = await download(tab, folder, true);
+    // Two sites on one computer share their cookies.
+    const there = await (await browser.newContext()).newPage();
+    await openLink(there, await other.startByHand());
+    await openZip(there, zip);
+    await button(there, 'Publish').click();
+    await expect(heading(there)).toHaveText('Messages from the zip');
+    await button(there, "Add them to this site's messages").click();
+    await expect(heading(there)).toHaveText('Your site');
+    await findsMessage(there, message);
+    await reads(visitor, other, 'Sunday: closed');
+  });
+});
+
+/**
+ * Hold everything in `page`, as a phone does with a tab that nobody looks at:
+ * no script runs, no timer ends, and messages wait. What this returns wakes it.
+ *
+ * An open dialog does that. The protocol's own state, `frozen`, is for a hidden
+ * tab, and Playwright keeps every tab visible.
+ */
+async function putToSleep(page: Page) {
+  const shown = page.waitForEvent('dialog');
+  const over = page.evaluate(() => window.alert('Asleep'));
+  const dialog = await shown;
+  return async () => {
+    await dialog.accept();
+    await over;
+  };
+}
+
+/** In a project of its own (`playwright.own-server.config.ts`). */
+test('the browser workspace sleeps for two minutes', async ({
+  page,
+  context,
+  site,
+  baseURL,
+}) => {
+  test.setTimeout(300_000);
+  const owner = await context.newPage();
+  await siteFor(owner, site, baseURL!);
+  await owner.close();
+  // The rounds that are answered, as the site's tab hears it.
+  await context.addInitScript(() => {
+    const rounds: unknown[] = [];
+    Object.assign(window, { rounds });
+    window.addEventListener('message', ({ data }) => {
+      if (data?.type === 'impresspress-site:files') rounds.push(data.round);
+    });
+  });
+  // The site's page comes only once the tab behind it is asleep.
+  let wake = async () => {};
+  await context.route(`${site.address}/b/site`, async (route) => {
+    wake = await putToSleep(page);
+    await route.continue();
+  });
+
+  await openPutOnline(page);
+  const tab = await putOnline(page, site);
+  const wakesAt = Date.now() + 120_000;
+  await expect(tab.getByText('did not answer. Go back to it once')).toBeVisible({
+    timeout: 90_000,
+  });
+  await tab.waitForTimeout(wakesAt - Date.now());
+
+  // Going back to it once is enough.
+  await wake();
+  await expect(says(page)).toHaveText(ARRIVED);
+  await publish(tab, 1);
+  await expect(says(page)).toHaveText(isOnline(site));
+  const rounds = await tab.evaluate(() => (window as unknown as { rounds: number[] }).rounds);
+  // Sixty questions of one round were waiting when it woke.
+  expect(rounds).toHaveLength(1);
+});
