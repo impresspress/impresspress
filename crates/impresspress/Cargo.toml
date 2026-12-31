@@ -40,8 +40,13 @@ default = [
     "block-products",
     "block-signal",
     "block-contact",
+    "site",
     "embed-assets",
 ]
+# `impresspress site`: a site of pages that its owner publishes, in the place
+# of everything else the program can be. It is one more command; a start
+# without it registers nothing of the site block.
+site = ["impresspress-server/site"]
 sqlite = ["impresspress-core/sqlite"]
 storage-local = ["impresspress-core/storage-local"]
 # Compile the static UI assets (CSS/JS/fonts/logos) into this binary. On by
@@ -168,6 +173,10 @@ impresspress-core = { path = "../impresspress-core", default-features = false, f
     "block-dev",
     "test-support",
 ] }
+
+# `tests/site_command.rs`: a terminal for the program, and Ctrl+C.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["process", "pty"] }
 
 [lints]
 workspace = true

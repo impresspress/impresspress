@@ -332,7 +332,7 @@ async fn a_flow_without_the_step_is_named_once() {
             wafer.add_flow_json(&flow.to_string())?;
             Ok(())
         }),
-        only_blocks: None,
+        ..AppHooks::none()
     };
     let folder = tempfile::tempdir().expect("tempdir");
     let site = Site::start_on(folder.path(), &[], FLOW, hooks).await;

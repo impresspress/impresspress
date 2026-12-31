@@ -5,6 +5,7 @@ use impresspress_core::{blocks::site, routing::OwnAnswer};
 
 use crate::AppHooks;
 
+pub mod command;
 mod start;
 pub use start::{start, Start};
 

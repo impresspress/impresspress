@@ -308,15 +308,16 @@ jobs:
       - name: Clippy (site-runtime)
         run: cargo clippy --locked -p impresspress-core --features site-runtime,test-support --all-targets -- -D warnings
 
-      # A site of pages that its owner publishes (`impresspress/site`) is in
-      # no program of this repository, so no step above compiles it.
+      # A site of pages that its owner publishes (`impresspress/site`), on its
+      # own. The clippy of the whole workspace has it beside every other block,
+      # because `impresspress` has the command `site`.
       - name: Clippy (block-site)
         run: |
           cargo clippy --locked -p impresspress-core --features block-site,test-support --all-targets -- -D warnings
           cargo clippy --locked -p impresspress-server --features site --all-targets -- -D warnings
 
-      # And it stays that way: the sandbox's editing is not in a live site,
-      # and the site block is not in the other programs.
+      # The sandbox's editing is neither in a live site nor in `impresspress`,
+      # which has the site block, and the other programs do not have that one.
       - name: Check which builds have the site block
         run: scripts/check-live-site-features.sh
 
@@ -381,8 +382,9 @@ jobs:
       # The site block, its tables and settings, and a server that is such a
       # site. `site_block.rs`, `site_key.rs`, `site_publish.rs`,
       # `site_messages.rs`, `site_download.rs`, `site_boot.rs` and
-      # `site_addresses.rs` are compiled out without the feature, which no other step turns on, so each runs by its name and has
-      # to pass at least one test. `site_addresses.rs` holds a server with every
+      # `site_addresses.rs` are compiled out without the feature, so each runs by
+      # its name, without the blocks that the step for the whole workspace adds,
+      # and has to pass at least one test. `site_addresses.rs` holds a server with every
       # block of the released program to the addresses in `site_addresses.txt`.
       - name: Run the site block's tests
         run: |
@@ -1206,6 +1208,11 @@ jobs:
       - name: Put impresspress on PATH
         run: echo "$GITHUB_WORKSPACE/out/bin" >> "$GITHUB_PATH"
 
+      # On this binary, because `cargo install` builds it without the features
+      # that the tests turn on.
+      - name: Check that the program is a site with `site`, and itself without it
+        run: scripts/check-site-command.sh out/bin/impresspress
+
       # Embed × web flow (Cargo.toml + impresspress.toml present): the unified
       # CLI runs wasm-pack, then `impresspress_bundle::bundle::run` to drop
       # sw.js / loader.js / index.html / hashed assets into pkg/. This produces
@@ -1873,7 +1880,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # The page of a site's owner, on servers that the spec starts and stops. It
-  # builds the example itself: no program that is released has the site block.
+  # builds the example itself.
   # Without a Rust cache, because one more entry of `main` costs the others
   # more room than this one build costs time.
   e2e-site:

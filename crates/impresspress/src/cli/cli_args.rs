@@ -1,5 +1,8 @@
 //! Clap definitions for the unified impresspress CLI.
 
+#[cfg(feature = "site")]
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand, ValueEnum};
 
 use super::helpers::cloudflare::password_hasher::PasswordHasherMode;
@@ -53,6 +56,12 @@ pub enum Command {
         #[arg(long)]
         port: Option<u16>,
     },
+    /// Start a site of your own on this computer.
+    ///
+    /// It starts empty, and prints its address and a link that makes the key
+    /// you change it with. Everything it keeps is in the folder `data`.
+    #[cfg(feature = "site")]
+    Site(SiteArgs),
     /// Build the app and deploy it to the target's hosting environment.
     /// (v1: only `--target cloudflare` is supported.)
     ///
@@ -89,6 +98,29 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<DeployAction>,
     },
+}
+
+/// The options of `impresspress site`.
+#[cfg(feature = "site")]
+#[derive(clap::Args, Debug)]
+pub struct SiteArgs {
+    /// The folder of the site, which is made when it is not there.
+    #[arg(long, default_value = ".")]
+    pub folder: PathBuf,
+
+    /// The port, in the place of 8090. It replaces the port of
+    /// `IMPRESSPRESS_LISTEN` and keeps its host.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    pub port: Option<u16>,
+
+    /// The address people open the site at, such as https://bakery.example,
+    /// for the link that is printed.
+    #[arg(long)]
+    pub address: Option<String>,
+
+    /// Print a link that makes a new key, when the key is lost.
+    #[arg(long)]
+    pub new_key: bool,
 }
 
 /// Subactions of `impresspress deploy`.

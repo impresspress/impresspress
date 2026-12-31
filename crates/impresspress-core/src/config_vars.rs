@@ -750,9 +750,9 @@ pub struct StartSettings {
 }
 
 impl StartSettings {
-    /// Of a start with every block of the build, and accounts.
+    /// Of a start with every block that the builder registers, and accounts.
     pub fn of_every_block() -> Self {
-        let infos = blocks_with_settings();
+        let infos = crate::blocks::all_block_infos();
         Self::new(collect_all_config_vars(&infos), &infos, true)
     }
 

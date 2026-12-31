@@ -10,8 +10,9 @@ description = "The native impresspress server runtime: seeds platform state, bui
 # `impresspress-core` and `impresspress-native`, and they unify here.
 
 [features]
-# A server that is a site of pages its owner publishes: `site::hooks()`.
-site = ["impresspress-core/block-site"]
+# A server that is a site of pages its owner publishes: `site::hooks()`, and
+# `site::command`, which starts one for somebody at a terminal.
+site = ["impresspress-core/block-site", "dep:rusqlite", "dep:wafer-sql-utils"]
 
 [[example]]
 name = "live-site"
@@ -31,9 +32,14 @@ wafer-core = { workspace = true }
 wafer-block = { workspace = true }
 async-trait = { workspace = true }
 
+# `site::command` looks into the database of a folder before it opens it as
+# its own.
+rusqlite = { workspace = true, optional = true }
+wafer-sql-utils = { workspace = true, optional = true }
+
 tracing = { workspace = true }
 # `select!` between the boot and the migration lock's loss.
-tokio = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "net"] }
 
 [lints]
 workspace = true

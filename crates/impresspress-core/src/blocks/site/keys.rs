@@ -35,6 +35,25 @@ const CODE: &str = "code_";
 const DIGITS: usize = 32;
 const BASE32: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
+/// A fresh one-time code. No `Debug`: it holds the secret itself.
+pub struct NewCode {
+    pub code: String,
+    /// What [`CODE_FINGERPRINT_KEY`] has to hold for the code to be good.
+    pub fingerprint: String,
+}
+
+/// Make a one-time code from the system's random source, for a program that
+/// starts a site and shows its owner the link.
+pub fn new_code() -> Result<NewCode, getrandom::Error> {
+    let mut random = [0u8; DIGITS];
+    getrandom::getrandom(&mut random)?;
+    // 32 digits, so each is as likely as any other.
+    let digits = random.map(|byte| char::from(BASE32[usize::from(byte) % BASE32.len()]));
+    let code: String = CODE.chars().chain(digits).collect();
+    let fingerprint = sha256_hex(code.as_bytes());
+    Ok(NewCode { code, fingerprint })
+}
+
 /// What lets somebody set a new key. No `Debug`: it holds the secret itself.
 pub enum Authority {
     /// The one-time code of the setting.
@@ -374,6 +393,19 @@ mod tests {
         let right = check_key(&counted, &key(1)).await;
         assert_eq!(right.expect("the database works"), Some(1));
         assert_eq!(keys(&ctx).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_code_makes_a_key_with_its_fingerprint_in_the_setting() {
+        let mut ctx = waiting_for_its_key().await;
+        let one = new_code().expect("random bytes");
+        let other = new_code().expect("random bytes");
+        assert_ne!(one.code, other.code);
+        ctx.set_config(CODE_FINGERPRINT_KEY, &one.fingerprint);
+        let set = set_key(&ctx, Authority::Code(other.code), &key(1)).await;
+        assert_eq!(set.expect("the database works"), Err(KeyRefusal::Wrong));
+        let set = set_key(&ctx, Authority::Code(one.code), &key(1)).await;
+        assert_eq!(set.expect("the database works"), Ok(1));
     }
 
     /// As somebody may type or paste it.
