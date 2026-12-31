@@ -5,6 +5,6 @@
 --
 -- Mirrored to 002_messages_seen.postgres.sql.
 ALTER TABLE impresspress__contact__messages ADD COLUMN seen_at TEXT DEFAULT '';
--- The new ones are counted, and marked up to the newest that was shown.
+-- The new ones are counted.
 CREATE INDEX IF NOT EXISTS impresspress__contact__messages_seen_at_idx
-    ON impresspress__contact__messages (seen_at, created_at);
+    ON impresspress__contact__messages (seen_at);

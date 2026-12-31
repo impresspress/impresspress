@@ -64,6 +64,12 @@ class StubElement {
   replaceWith(other) {
     if (other !== this) this.replacedBy = other;
   }
+  /** The buttons in this one, as they are now. */
+  get inside() {
+    const here = (this.children ?? []).filter((it) => it instanceof StubElement);
+    const now = here.map((it) => it.replacedBy ?? it);
+    return now.flatMap((it) => (it.name === 'button' ? [it] : it.inside));
+  }
   remove() {
     this.isGone = true;
   }
@@ -101,7 +107,11 @@ class StubState {
     });
   }
   querySelectorAll(selector) {
-    return selector.includes('[data-do]') ? this.buttons : [];
+    const inMessages = selector.includes('[data-messages] button')
+      ? this.querySelector('[data-messages]').inside
+      : [];
+    const older = selector.includes('[data-older]') ? [this.querySelector('[data-older]')] : [];
+    return selector.includes('[data-do]') ? [...this.buttons, ...older, ...inMessages] : [];
   }
   querySelector(selector) {
     if (selector === '#address' && !['make', 'enter', 'replace'].includes(this.name)) return null;
@@ -702,7 +712,7 @@ test('new messages stay marked until the owner leaves the list', async () => {
   assert.equal(isNew(), true);
   assert.deepEqual(tab.sent.at(-1), {
     name: 'POST seen',
-    body: { until: before },
+    body: { ids: ['1'] },
   });
   tab.answers[MESSAGES] = list(during, after);
   await tab.press('messages');
@@ -710,6 +720,98 @@ test('new messages stay marked until the owner leaves the list', async () => {
   await tab.press('open');
   await tab.press('messages');
   assert.equal(isNew(), false);
+});
+
+/** A site with two messages, one of them new, whose list is open. */
+async function reading(seen) {
+  const one = { name: 'Ann', email: 'ann@example.test', message: 'Hello', created_at: DATE };
+  const messages = [
+    { ...one, id: '2', seen_at: null },
+    { ...one, id: '1', seen_at: '' },
+  ];
+  const tab = open({
+    answers: {
+      'GET state': SIGNED_IN,
+      'GET versions': NOTHING_ONLINE,
+      'POST seen': seen,
+      [MESSAGES]: [200, { messages, total: 2, listed_at: DATE }],
+    },
+  });
+  await start(tab.window);
+  await tab.press('messages');
+  return tab;
+}
+
+test('nothing else can be pressed while a message is being deleted', async () => {
+  const tab = await reading([204]);
+  const { answer, come } = later();
+  tab.answers['DELETE messages/2'] = answer;
+  const buttons = () => tab.find('[data-messages]').inside;
+  buttons()[0].fire('click');
+  assert.equal(buttons().length, 3, 'yes, no, and the one of the other message');
+  const older = tab.find('[data-older]');
+  const deleting = buttons()[0].fire('click');
+  assert.deepEqual(
+    [...buttons(), older].map((it) => it.disabled),
+    [true, true, true, true],
+  );
+  come([500]);
+  await deleting;
+  assert.deepEqual(
+    [...buttons(), older].map((it) => it.disabled),
+    [false, false, false, false],
+  );
+});
+
+test('the site is asked how many are new once it knows what was shown', async () => {
+  const { answer, come } = later();
+  const tab = await reading(answer);
+  const back = tab.press('open');
+  await settle();
+  assert.equal(names(tab).at(-1), 'GET state');
+  assert.equal(says(tab), 'One moment…');
+  come([204]);
+  await back;
+  assert.equal(names(tab).at(-1), 'GET versions');
+  assert.equal(tab.state(), 'open');
+});
+
+test('what was shown and is not heard of holds nothing up for long', async (t) => {
+  const failed = await reading(undefined);
+  await failed.press('open');
+  assert.equal(failed.state(), 'open');
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const never = new Promise(() => {});
+  const slow = await reading(never);
+  const back = slow.press('open');
+  await settle();
+  t.mock.timers.tick(2900);
+  await settle();
+  assert.equal(slow.state(), 'messages');
+  t.mock.timers.tick(200);
+  await back;
+  assert.equal(slow.state(), 'open');
+
+  // Whoever goes elsewhere meanwhile stays there.
+  const moved = await reading(never);
+  const left = moved.press('open');
+  await settle();
+  await moved.press('messages');
+  const asked = names(moved).length;
+  t.mock.timers.tick(3100);
+  await left;
+  assert.equal(moved.state(), 'messages');
+  assert.equal(names(moved).length, asked);
+
+  // Neither does it hold up whoever signs in after the session has ended.
+  const ended = await reading(never);
+  ended.answers[MESSAGES] = [401, {}];
+  await ended.press('messages');
+  assert.equal(ended.state(), 'enter');
+  ended.answers['POST session'] = [204];
+  await ended.find('form').fire('submit');
+  assert.equal(ended.state(), 'open');
 });
 
 test('messages that do not come leave the page as it is, and say why', async () => {

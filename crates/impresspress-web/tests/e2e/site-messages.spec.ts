@@ -132,7 +132,7 @@ test('a message from the contact page is read with the key', async ({
   await shoot(page, testInfo, 'site');
   await isFitForAPhone(page);
   await open(page);
-  await expect(page.getByText('No messages yet.')).toBeVisible();
+  await expect(page.getByText('There are no messages.')).toBeVisible();
   await expect(items(page)).toHaveCount(0);
   await expect(button(page, 'Show older messages')).toHaveCount(0);
   await isFitForAPhone(page);
@@ -411,7 +411,7 @@ test('a message is deleted after a question, and the list goes on there', async 
     await yes(page).click();
     await expect(status(page)).toContainText(name);
   }
-  await expect(page.getByText('No messages yet.')).toBeVisible();
+  await expect(page.getByText('There are no messages.')).toBeVisible();
   await expect(heading(page)).toBeFocused();
   await shoot(page, testInfo, 'deleted-all');
   await button(page, 'Look for new messages').click();
@@ -520,11 +520,22 @@ test('the site says how many messages are new, until the list has shown them', a
   await signIn(phone, key);
   await expect(button(phone, 'Read your messages (1 new)')).toBeVisible();
   await phone.context().close();
+  let pass = () => {};
+  const held = new Promise<void>((resolve) => (pass = resolve));
+  await page.route('**/b/site/api/seen', async (route) => {
+    await held;
+    await route.continue();
+  });
   await button(page, 'Look for new messages').click();
   await expect(items(page)).toHaveCount(4);
   await expect(marked).toHaveCount(3);
+  // Back before the site knows what was shown: it is waited for.
   await button(page, 'Back to your site').click();
-  await expect(button(page, 'Read your messages')).toBeVisible();
+  await expect(status(page)).toHaveText('One moment…');
+  pass();
+  await expect(page.getByRole('button', { name: /^Read your messages/ })).toHaveText(
+    'Read your messages',
+  );
   await open(page);
   await expect(items(page)).toHaveCount(4);
   await expect(marked).toHaveCount(0);

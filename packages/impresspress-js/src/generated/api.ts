@@ -1825,6 +1825,55 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/b/contact/api/messages/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete a message for good
+         * @description 200 also when it is not there any more
+         */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description Whether the message was there until now. */
+                            deleted: boolean;
+                            /**
+                             * Format: int64
+                             * @description How many messages there are after it.
+                             */
+                            total: number;
+                        };
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/b/contact/api/messages/import": {
         parameters: {
             query?: never;
@@ -1945,7 +1994,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Mark messages as seen, up to the newest one that was shown */
+        /** Mark the messages that were shown as seen, 1 to 100 at a time */
         post: {
             parameters: {
                 query?: never;
@@ -1956,11 +2005,8 @@ export interface paths {
             requestBody: {
                 content: {
                     "application/json": {
-                        /**
-                         * @description The `created_at` of the newest one. Those sent before it count as seen
-                         *     too, and what came in after it stays new.
-                         */
-                        until: string;
+                        /** @description Their ids. All others stay as they are. */
+                        ids: string[];
                     };
                 };
             };

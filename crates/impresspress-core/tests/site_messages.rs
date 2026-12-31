@@ -57,21 +57,24 @@ impl Browser {
         json(&answer)["new_messages"].as_i64().expect("a number")
     }
 
-    /// Say that the messages sent up to `until` were on the page.
-    async fn has_seen(&mut self, site: &Site, until: &Value) {
-        let answer = self
-            .ask(site, "POST", SEEN, &json!({ "until": until }))
-            .await;
+    /// Say that these messages were on the page.
+    async fn has_seen(&mut self, site: &Site, messages: &[&Value]) {
+        let ids: Vec<_> = messages.iter().map(|it| &it["id"]).collect();
+        let answer = self.ask(site, "POST", SEEN, &json!({ "ids": ids })).await;
         assert_eq!(answer.status, 204, "{}", text(&answer));
         assert_eq!(headers(&answer, "Cache-Control"), ["no-store"]);
     }
 
-    async fn deletes(&mut self, site: &Site, message: &Value) {
+    /// Delete `message`: whether it was there, and how many are left.
+    async fn deletes(&mut self, site: &Site, message: &Value) -> (bool, i64) {
         let id = message["id"].as_str().expect("an id");
         let address = format!("{MESSAGES}/{id}");
         let answer = self.ask(site, "DELETE", &address, &Value::Null).await;
-        assert_eq!(answer.status, 204, "{}", text(&answer));
+        assert_eq!(answer.status, 200, "{}", text(&answer));
         assert_eq!(headers(&answer, "Cache-Control"), ["no-store"]);
+        let answer = json(&answer);
+        let deleted = answer["deleted"].as_bool().expect("yes or no");
+        (deleted, answer["total"].as_i64().expect("a number"))
     }
 
     async fn take_in(&mut self, site: &Site, messages: &[Value]) -> HttpResponseParts {
@@ -275,13 +278,13 @@ async fn a_deleted_message_is_gone_and_the_others_stay() {
     }
     let list = owner.read(&site, "").await;
     let second = &list["messages"][1];
-    owner.deletes(&site, second).await;
+    assert_eq!(owner.deletes(&site, second).await, (true, 2));
     assert_eq!(texts(&owner.read(&site, "").await), ["third", "first"]);
     let rows = site.rows(service::TABLE).await;
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|row| row.data["message"] != "second"));
     // Another tab, or the same one after an answer that got lost.
-    owner.deletes(&site, second).await;
+    assert_eq!(owner.deletes(&site, second).await, (false, 2));
     assert_eq!(count(&site).await, 2);
     assert_eq!(owner.new_messages(&site).await, 2);
 }
@@ -309,13 +312,13 @@ async fn only_the_owner_on_the_sites_page_deletes_and_marks() {
     let message = &list["messages"][0];
     let id = message["id"].as_str().expect("an id");
     let address = format!("{MESSAGES}/{id}");
-    let until = json!({ "until": message["created_at"] });
+    let shown = json!({ "ids": [id] });
     let mut stranger = Browser::at(BAKERY);
     let mut elsewhere = owner.clone();
     elsewhere.origin = "https://elsewhere.example".into();
     for (method, address, body) in [
         ("DELETE", address.as_str(), &Value::Null),
-        ("POST", SEEN, &until),
+        ("POST", SEEN, &shown),
     ] {
         let answer = stranger.ask(&site, method, address, body).await;
         refuses(&answer, 401, "signed_out");
@@ -332,7 +335,7 @@ async fn only_the_owner_on_the_sites_page_deletes_and_marks() {
         ("POST", format!("{FORM}/seen")),
         ("GET", format!("{FORM}/new")),
     ] {
-        let answer = owner.ask(&site, method, &address, &until).await;
+        let answer = owner.ask(&site, method, &address, &shown).await;
         assert_eq!(answer.status, 404, "{method} {address}: {}", text(&answer));
     }
     assert_eq!(count(&site).await, 1);
@@ -347,17 +350,18 @@ async fn only_the_owner_on_the_sites_page_deletes_and_marks() {
 async fn a_message_is_new_until_the_list_has_shown_it() {
     let (site, mut owner) = Site::with_key_1().await;
     assert_eq!(owner.new_messages(&site).await, 0);
-    for text in ["first", "second"] {
+    for text in ["first", "second", "third"] {
         assert_eq!(write(&site, text).await, 201);
     }
-    assert_eq!(owner.new_messages(&site).await, 2);
+    assert_eq!(owner.new_messages(&site).await, 3);
     let list = owner.read(&site, "").await;
-    assert_eq!(owner.new_messages(&site).await, 2, "reading marks nothing");
-    // One more comes in while the list is open, and is not on it.
-    assert_eq!(write(&site, "third").await, 201);
-    owner
-        .has_seen(&site, &list["messages"][0]["created_at"])
-        .await;
+    assert_eq!(owner.new_messages(&site).await, 3, "reading marks nothing");
+    // The page has shown one of them. The one sent before it stays new too: it
+    // can be further down, or have come in only now.
+    let [_, second, first] = [0, 1, 2].map(|n| &list["messages"][n]);
+    owner.has_seen(&site, &[second]).await;
+    assert_eq!(owner.new_messages(&site).await, 2);
+    owner.has_seen(&site, &[first]).await;
     assert_eq!(owner.new_messages(&site).await, 1);
 
     // The page that has the list open still knows which were new: they were
@@ -367,16 +371,12 @@ async fn a_message_is_new_until_the_list_has_shown_it() {
     let seen = |n: usize| later["messages"][n]["seen_at"].as_str();
     assert_eq!(seen(0), None);
     let read_at = list["listed_at"].as_str().expect("a time");
-    assert!(seen(1).expect("seen") >= read_at && seen(1) == seen(2));
+    assert!(seen(1).expect("seen") >= read_at && seen(2) >= seen(1));
 
-    // An older moment, from a tab that was open longer, takes nothing back, and
-    // the same one again moves nothing.
-    owner
-        .has_seen(&site, &list["messages"][1]["created_at"])
-        .await;
-    owner
-        .has_seen(&site, &list["messages"][0]["created_at"])
-        .await;
+    // Another tab says the same later: they keep their time. One that is not
+    // there any more is no error.
+    let gone = json!({ "id": "gone" });
+    owner.has_seen(&site, &[first, second, &gone]).await;
     assert_eq!(owner.read(&site, "").await["messages"], later["messages"]);
 
     let mut other_device = Browser::at(BAKERY);
@@ -407,20 +407,26 @@ async fn messages_of_another_site_are_never_new() {
 }
 
 #[tokio::test]
-async fn a_moment_that_is_none_marks_nothing() {
+async fn a_list_of_ids_that_is_none_marks_nothing() {
     let (site, mut owner) = Site::with_key_1().await;
     assert_eq!(write(&site, "hello").await, 201);
+    let list = owner.read(&site, "").await;
+    let id = &list["messages"][0]["id"];
     for body in [
         json!({}),
-        json!({ "until": "" }),
-        json!({ "until": HOSTILE }),
-        json!({ "until": "3026-05-01T09:30:00Z" }),
+        json!({ "ids": [] }),
+        json!({ "ids": id }),
+        json!({ "ids": [id, 1] }),
+        json!({ "ids": vec![id; 101] }),
+        json!([id]),
         json!(HOSTILE),
     ] {
         let answer = owner.ask(&site, "POST", SEEN, &body).await;
         refuses(&answer, 400, "not_understood");
     }
     assert_eq!(owner.new_messages(&site).await, 1);
+    owner.has_seen(&site, &[&list["messages"][0]; 100]).await;
+    assert_eq!(owner.new_messages(&site).await, 0);
 }
 
 // ---------------------------------------------------------------------------

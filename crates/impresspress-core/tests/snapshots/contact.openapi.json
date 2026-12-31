@@ -352,13 +352,18 @@
               "schema": {
                 "description": "Which messages somebody has seen.",
                 "properties": {
-                  "until": {
-                    "description": "The `created_at` of the newest one. Those sent before it count as seen\ntoo, and what came in after it stays new.",
-                    "type": "string"
+                  "ids": {
+                    "description": "Their ids. All others stay as they are.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 100,
+                    "minItems": 1,
+                    "type": "array"
                   }
                 },
                 "required": [
-                  "until"
+                  "ids"
                 ],
                 "title": "SeenRequest",
                 "type": "object"
@@ -377,7 +382,61 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Mark messages as seen, up to the newest one that was shown",
+        "summary": "Mark the messages that were shown as seen, 1 to 100 at a time",
+        "tags": [
+          "contact"
+        ]
+      }
+    },
+    "/b/contact/api/messages/{id}": {
+      "delete": {
+        "description": "200 also when it is not there any more",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "The id of the message",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "What became of a deletion.",
+                  "properties": {
+                    "deleted": {
+                      "description": "Whether the message was there until now.",
+                      "type": "boolean"
+                    },
+                    "total": {
+                      "description": "How many messages there are after it.",
+                      "format": "int64",
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "deleted",
+                    "total"
+                  ],
+                  "title": "Deleted",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a message for good",
         "tags": [
           "contact"
         ]

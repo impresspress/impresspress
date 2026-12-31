@@ -24,11 +24,12 @@ what it did happens on every native boot.
 **What changes.** Four things, for an administrator:
 
 - `DELETE /b/contact/api/messages/{id}` deletes a message for good. The answer is
-  204 also when it is not there any more.
+  200 also when it is not there any more: `deleted` says whether it still was, and
+  `total` how many messages are left.
 - `GET /b/contact/api/messages/new` says how many messages are new, as `new`: those
   sent with the form that nobody marked as seen.
-- `POST /b/contact/api/messages/seen` with `{"until":"..."}`, the `created_at` of
-  the newest message that was shown, marks it and those before it as seen.
+- `POST /b/contact/api/messages/seen` with `{"ids":["..."]}`, 1 to 100 ids of
+  messages that were shown, marks these as seen and no others.
 - `GET /b/contact/api/messages` also gives each message's `seen_at` (`null` while it
   is new) and the time of the list, `listed_at`. With `before` and `before_id`, the
   `created_at` and `id` of a message, it lists what follows that one, so nothing is

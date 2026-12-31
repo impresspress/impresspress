@@ -43,8 +43,9 @@ class Element {
   addEventListener(_type, listener) {
     this.press = listener;
   }
-  focus() {
+  focus(options) {
     this.isFocused = true;
+    this.focusedWith = options;
   }
   setAttribute(name, value) {
     this.attributes.set(name, value);
@@ -121,7 +122,10 @@ function list(messages, since = LISTED_AT) {
       if (site.status !== undefined) return { status: site.status, says: {} };
       if (method === 'GET') return { status: 200, says: answer(name) };
       if (method === 'DELETE') {
+        const before = site.messages.length;
         site.messages = site.messages.filter((it) => `messages/${it.id}` !== name);
+        const total = site.messages.length;
+        return { status: 200, says: { deleted: total < before, total } };
       }
       return { status: 204, says: {} };
     },
@@ -129,6 +133,7 @@ function list(messages, since = LISTED_AT) {
       assert.match(slow, /unusually long/);
       site.changes.push(await send());
     },
+    marks: (sent) => (site.marking = sent),
     say: (text) => (site.said = text),
     explain: (text) => (site.said = text),
     refused: (status) => site.refused.push(status),
@@ -214,7 +219,7 @@ test('an address that a mail program may read as two is no link', () => {
 
 test('an empty list says so', () => {
   const { count, older, items } = list([]);
-  assert.match(count(), /^No messages yet\./);
+  assert.match(count(), /^There are no messages\. When somebody sends one /);
   assert.equal(older.isGone, true);
   assert.deepEqual(items(), []);
 });
@@ -311,6 +316,8 @@ test('a message is deleted after a question that says whose it is', async () => 
   assert.equal(button(item, 'Delete'), undefined, 'the question takes its place');
   const question = item.all('div')[0];
   assert.equal(question.isFocused, true);
+  // The page stays where the finger is.
+  assert.deepEqual(question.focusedWith, { preventScroll: true });
   assert.match(
     question.text,
     /^Delete the message from \u2068name 2\u2069\? This cannot be undone\./,
@@ -338,7 +345,7 @@ test('after a deletion one is at the next message, or the one before, or the hea
   assert.equal(find('h1').isFocused, undefined);
   await remove(a);
   assert.equal(find('h1').isFocused, true);
-  assert.match(count(), /^No messages yet\./);
+  assert.match(count(), /^There are no messages\. When somebody sends one /);
   assert.equal(older.isGone, true);
 });
 
@@ -355,10 +362,37 @@ test('the list goes on where it was after a deletion, also of all that are here'
 
   const all = list(down(60, 1));
   while (all.items().length > 0) await all.remove(all.items()[0]);
-  assert.equal(all.count(), '10 messages, the newest first.');
+  assert.equal(all.count(), '10 more messages.');
   assert.equal(all.older.isGone, undefined);
   await all.older.press();
   assert.deepEqual(all.texts(), range(10, 1));
+  assert.equal(all.count(), '10 messages, the newest first.');
+  assert.equal(all.site.said, '');
+
+  const but = list(down(51, 1));
+  while (but.items().length > 0) await but.remove(but.items()[0]);
+  assert.equal(but.count(), '1 more message.');
+});
+
+test('how many there are is what the site says after a deletion', async () => {
+  // Deleted in another tab, which this one does not know, or knows already.
+  for (const isKnown of [false, true]) {
+    const { site, items, older, count, remove } = list(down(120, 1));
+    site.messages = site.messages.filter((it) => it.id !== '118');
+    if (isKnown) await older.press();
+    await remove(items()[2]);
+    assert.equal(count(), '119 messages, the newest first.');
+    assert.equal(site.said, 'Deleted: the message from \u2068name 118\u2069.');
+    await older.press();
+    assert.equal(count(), '119 messages, the newest first.');
+    assert.equal(site.said, '', 'none came in');
+  }
+  // One that did come in is said to be, also when another was deleted.
+  const { site, items, count, remove } = list(down(3, 1));
+  site.messages = down(4, 1);
+  await remove(items()[0]);
+  assert.equal(count(), '3 messages, the newest first.');
+  assert.match(site.said, /^Deleted: .*\. New messages came in\. /);
 });
 
 test('a deletion without an answer can be asked for again, and says so', async () => {
@@ -396,7 +430,7 @@ test('a deletion after the session has ended asks for the key', async () => {
   assert.equal(items().length, 2);
 });
 
-test('new messages are marked in words, and the site hears of the newest one shown', async () => {
+test('new messages are marked in words, and the site hears which were shown', async () => {
   const isNew = (item) => item.children[0].text === 'New';
   const all = down(60, 1).map((it) => ({
     ...it,
@@ -405,7 +439,11 @@ test('new messages are marked in words, and the site hears of the newest one sho
   }));
   const { site, items, older } = list(all);
   const marked = () => items().map(isNew);
-  assert.deepEqual(site.asked, [['POST', 'seen', { until: sentAt(59) }]]);
+  const odd = (from, to) =>
+    down(from, to)
+      .map((it) => it.id)
+      .filter((id) => Number(id) % 2);
+  assert.deepEqual(site.asked, [['POST', 'seen', { ids: odd(59, 11) }]]);
   assert.deepEqual(
     marked(),
     Array.from({ length: 50 }, (_, n) => n % 2 === 1),
@@ -433,12 +471,15 @@ test('new messages are marked in words, and the site hears of the newest one sho
   assert.equal(site.asked.length, 2, 'there is nothing more to mark');
 });
 
-test('new messages that come only with the older ones are marked with them', async () => {
-  const all = down(60, 1).map((it) => (it.id === '5' ? { ...it, seen_at: null } : it));
-  const { site, older } = list(all);
-  assert.deepEqual(site.asked, []);
+test('the new messages that are not shown yet stay new', async () => {
+  const all = down(60, 1).map((it) => ({ ...it, seen_at: null }));
+  const { site, items, older } = list(all);
+  const ids = (from, to) => down(from, to).map((it) => it.id);
+  assert.deepEqual(site.asked, [['POST', 'seen', { ids: ids(60, 11) }]]);
+  assert.equal((await site.marking).status, 204, 'the page can wait for it');
   await older.press();
-  assert.deepEqual(site.asked.at(-1), ['POST', 'seen', { until: sentAt(5) }]);
+  assert.deepEqual(site.asked.at(-1), ['POST', 'seen', { ids: ids(10, 1) }]);
+  assert.ok(items().every((it) => it.children[0].text === 'New'));
 });
 
 test('without an answer the list stays, and the button works again', async () => {

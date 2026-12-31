@@ -46,6 +46,9 @@ const NOT_UNDONE = {
 /** After this long without an answer the page says that it takes long. */
 const MS_OF_PATIENCE = 30_000;
 
+/** So long "Your site" waits until the site knows which messages were shown. */
+const MS_OF_MARKING = 3_000;
+
 const REFUSED_LINK = {
   code_used:
     'This link was already used, and it works only once. Open your site with the key you saved ' +
@@ -111,6 +114,8 @@ export async function start(window) {
   let online = null;
   // When the owner came to the messages, by the site's clock.
   let cameToMessages = '';
+  // The last request that says which messages were shown, until it was waited for.
+  let marking = null;
   // What to say when a change waits long for an answer, and the timer for it.
   let takesLong = '';
   let patience;
@@ -130,6 +135,7 @@ export async function start(window) {
     open,
     enter,
     signedOut,
+    marks: (sent) => (marking = sent),
     state: () => state,
     isSending: () => isSending,
   };
@@ -377,6 +383,7 @@ export async function start(window) {
   }
 
   function enter() {
+    marking = null;
     show('enter');
     const field = find('#current');
     whenSent(async () => {
@@ -399,7 +406,24 @@ export async function start(window) {
     find('#value').value = value;
   }
 
+  /** Wait for `marking`, but not for long. */
+  async function untilMarked() {
+    say('One moment…');
+    let timer;
+    const enough = new Promise((resolve) => {
+      timer = window.setTimeout(resolve, MS_OF_MARKING);
+    });
+    await Promise.race([marking, enough]);
+    window.clearTimeout(timer);
+  }
+
   async function showSite() {
+    if (marking) {
+      const mine = turn;
+      await untilMarked();
+      if (mine !== turn) return;
+      marking = null;
+    }
     const { status, says } = await ask('GET', 'versions');
     if (status === null) return;
     if (status === 401) return enter();

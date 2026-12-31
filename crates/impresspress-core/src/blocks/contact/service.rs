@@ -580,10 +580,23 @@ pub async fn list(ctx: &dyn Context, query: &ListQuery) -> Result<MessageList, W
     })
 }
 
+/// What became of a deletion.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct Deleted {
+    /// Whether the message was there until now.
+    pub deleted: bool,
+    /// How many messages there are after it.
+    pub total: i64,
+}
+
 /// Delete the message `id`. One that is not there is no error: somebody else
 /// deleted it, or the same person, who did not get the answer.
-pub async fn delete(ctx: &dyn Context, id: &str) -> Result<(), WaferError> {
-    db::delete_by_filters(ctx, TABLE, vec![filter("id", FilterOp::Equal, id)]).await
+pub async fn delete(ctx: &dyn Context, id: &str) -> Result<Deleted, WaferError> {
+    let this = vec![filter("id", FilterOp::Equal, id)];
+    Ok(Deleted {
+        deleted: db::delete_by_filters_count(ctx, TABLE, this).await? > 0,
+        total: db::count(ctx, TABLE, &[]).await?,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -613,20 +626,25 @@ pub async fn count_new(ctx: &dyn Context) -> Result<NewMessages, WaferError> {
 /// Which messages somebody has seen.
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct SeenRequest {
-    /// The `created_at` of the newest one. Those sent before it count as seen
-    /// too, and what came in after it stays new.
-    pub until: String,
+    /// Their ids. All others stay as they are.
+    #[schemars(length(min = 1, max = MAX_LIMIT))]
+    pub ids: Vec<String>,
 }
 
-/// Mark the messages of `seen`. One that is marked already keeps its time.
-/// `false` when `until` is no time, or one that is still to come.
+/// Mark the messages of `seen`. One that is marked already keeps its time, and
+/// one that is not there any more is left out. `false` when it names none, or
+/// more than a page of the list holds.
 pub async fn mark_seen(ctx: &dyn Context, seen: &SeenRequest) -> Result<bool, WaferError> {
-    let now = Utc::now();
-    let Some(until) = stored_time(&seen.until, now) else {
+    if !(1..=MAX_LIMIT as usize).contains(&seen.ids.len()) {
         return Ok(false);
+    }
+    let these = Filter {
+        field: "id".to_string(),
+        operator: FilterOp::In,
+        value: json!(seen.ids),
     };
-    let shown = vec![is_new(), filter("created_at", FilterOp::LessEqual, &until)];
-    let mark = json_map(json!({ "seen_at": now.to_rfc3339() }));
+    let shown = vec![is_new(), these];
+    let mark = json_map(json!({ "seen_at": Utc::now().to_rfc3339() }));
     db::update_by_filters(ctx, TABLE, shown, mark).await?;
     Ok(true)
 }

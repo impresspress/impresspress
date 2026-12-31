@@ -4,12 +4,13 @@
 // never as markup, and stands in a <bdi>, so that one written from right to
 // left does not turn what is around it.
 
-import { dateOf, isAnswer, isolated, problem } from './words.js';
+import { dateOf, isAnswer, isolated, many, problem } from './words.js';
 
 /** How many are shown at a time. */
 const PAGE = 50;
 
-const NONE = 'No messages yet. When somebody sends one with your contact form, you find it here.';
+const NONE =
+  'There are no messages. When somebody sends one with your contact form, you find it here.';
 
 const CAME_IN = 'New messages came in. Press "Look for new messages" to read them.';
 const LONG = 'This message is long. Scroll inside its box to read all of it.';
@@ -169,7 +170,8 @@ function shown(document, host, sentIn, isNew, remove) {
  * `since`, when the owner came to the list.
  */
 export function showMessages(page) {
-  const { document, host, find, ask, change, say, explain, refused, signedOut, since } = page;
+  const { document, host, find, ask, change, say, explain, refused, signedOut, marks, since } =
+    page;
   const list = find('[data-messages]');
   const older = find('[data-older]');
   let total;
@@ -178,7 +180,10 @@ export function showMessages(page) {
 
   function count(now) {
     total = now;
-    find('[data-count]').textContent = countOf(total);
+    const isMore = total > 0 && list.children.length === 0;
+    find('[data-count]').textContent = isMore
+      ? `${many(total, 'more message', 'more messages')}.`
+      : countOf(total);
   }
 
   /** Add the messages of an answer, which follow the last one here. The first of them. */
@@ -192,28 +197,30 @@ export function showMessages(page) {
     last = messages.at(-1);
     count(answer.total);
     if (answer.messages.length <= PAGE) older.remove();
-    // Up to the newest that is here, and no further: one that came in since is
-    // still new. When the site does not hear it, they all are the next time.
-    const newest = messages.find((it) => it.seen_at === null);
-    if (newest) ask('POST', 'seen', { until: newest.created_at });
+    // Only these: the others are still new. When the site does not hear it,
+    // these are too the next time.
+    const ids = messages.filter((it) => it.seen_at === null).map((it) => it.id);
+    if (ids.length > 0) marks(ask('POST', 'seen', { ids }));
     return items[0];
   }
 
   /** Delete the message, whose `item` has the `question` that was answered. */
   function remove({ id, name }, item, question) {
     return change(async () => {
-      const { status } = await ask('DELETE', `messages/${encodeURIComponent(id)}`);
+      const { status, says } = await ask('DELETE', `messages/${encodeURIComponent(id)}`);
       if (status === 401) return signedOut();
-      if (status !== 204) {
+      if (status !== 200) {
         explain(isAnswer(status) ? problem(status) : MAY_BE_GONE);
         question.focus({ preventScroll: true });
         return isAnswer(status);
       }
       const next = item.nextElementSibling ?? item.previousElementSibling ?? find('h1');
       item.remove();
-      count(total - 1);
+      // It can have been gone already, and `total` can know that or not.
+      const cameIn = says.total > total - (says.deleted ? 1 : 0);
+      count(says.total);
       // What was done comes first: a name can be long.
-      explain(`Deleted: the message from ${isolated(name)}.`);
+      explain(`Deleted: the message from ${isolated(name)}.${cameIn ? ` ${CAME_IN}` : ''}`);
       next.focus();
     }, DELETING_TAKES_LONG);
   }

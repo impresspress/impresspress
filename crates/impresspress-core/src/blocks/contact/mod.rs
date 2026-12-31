@@ -15,8 +15,8 @@ mod pages;
 pub mod service;
 
 use service::{
-    ImportRequest, Imported, ListQuery, MessageList, MessageRequest, NewMessages, NotImported,
-    Refusal, SeenRequest,
+    Deleted, ImportRequest, Imported, ListQuery, MessageList, MessageRequest, NewMessages,
+    NotImported, Refusal, SeenRequest,
 };
 use wafer_run::{
     context::Context, BlockInfo, CollectionSchema, HttpMethod, InputStream, InstanceMode, Message,
@@ -88,7 +88,7 @@ const ROUTES: &[EndpointRoute<Route>] = &[
         .output(response_schema_of::<NewMessages>)
         .tags(&["contact"]),
     EndpointRoute::admin(HttpMethod::Post, SEEN, Route::MarkSeen)
-        .summary("Mark messages as seen, up to the newest one that was shown")
+        .summary("Mark the messages that were shown as seen, 1 to 100 at a time")
         .input(request_schema_of::<SeenRequest>)
         .tags(&["contact"]),
     EndpointRoute::admin(
@@ -97,9 +97,19 @@ const ROUTES: &[EndpointRoute<Route>] = &[
         Route::Delete,
     )
     .summary("Delete a message for good")
-    .description("204 also when it is not there any more")
+    .path_params(message_path_schema)
+    .description("200 also when it is not there any more")
+    .output(response_schema_of::<Deleted>)
     .tags(&["contact"]),
 ];
+
+fn message_path_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["id"],
+        "properties": { "id": { "type": "string", "description": "The id of the message" } }
+    })
+}
 
 /// The answer to a message that was taken.
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -173,7 +183,7 @@ crate::impresspress_feature_block! {
             },
             Route::MarkSeen => mark_seen(ctx, &msg, input).await,
             Route::Delete => match service::delete(ctx, msg.var("id")).await {
-                Ok(()) => ResponseBuilder::new().status(204).empty(),
+                Ok(deleted) => ok_json(&deleted),
                 Err(e) => crud::db_error_internal(e, "contact: the message was not deleted"),
             },
         }
@@ -275,7 +285,7 @@ async fn mark_seen(ctx: &dyn Context, msg: &Message, input: InputStream) -> Outp
     };
     match marked {
         Ok(true) => ResponseBuilder::new().status(204).empty(),
-        Ok(false) => err_bad_request("`until` must be the time that a message was sent"),
+        Ok(false) => err_bad_request("`ids` must be a list of 1 to 100 ids of messages"),
         Err(e) => crud::db_error_internal(e, "contact: the messages were not marked as seen"),
     }
 }

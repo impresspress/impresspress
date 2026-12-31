@@ -966,13 +966,13 @@ async fn only_an_administrator_deletes_a_message_and_marks_them_as_seen() {
         201
     );
     let row = stored(&ctx).await.remove(0);
-    let until = json!({ "until": row.data["created_at"] });
+    let shown = json!({ "ids": [row.id] });
     let one = format!("{MESSAGES}/{}", row.id);
     let (seen, new) = (format!("{MESSAGES}/seen"), format!("{MESSAGES}/new"));
     let ask = async |msg: Message| {
         let mut msg = msg;
         msg.set_meta("http.header.content-type", JSON);
-        let input = InputStream::from_bytes(until.to_string().into_bytes());
+        let input = InputStream::from_bytes(shown.to_string().into_bytes());
         Answer::of(ctx.dispatch_resolved_with_input(msg, input).await).await
     };
     for (action, path) in [("retrieve", &new), ("create", &seen), ("delete", &one)] {
@@ -989,8 +989,10 @@ async fn only_an_administrator_deletes_a_message_and_marks_them_as_seen() {
         ask(admin_msg("retrieve", &new)).await.json(),
         json!({ "new": 0 })
     );
-    for _ in 0..2 {
-        assert_eq!(ask(admin_msg("delete", &one)).await.status, 204);
+    for deleted in [true, false] {
+        let answer = ask(admin_msg("delete", &one)).await;
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.json(), json!({ "deleted": deleted, "total": 0 }));
         assert_eq!(stored(&ctx).await.len(), 0);
     }
 }

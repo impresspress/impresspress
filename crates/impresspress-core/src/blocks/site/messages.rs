@@ -119,8 +119,8 @@ pub(super) async fn count_new(ctx: &dyn Context, msg: &Message) -> Result<i64, W
     }
 }
 
-/// `POST /b/site/api/seen`: the page has shown the messages up to the
-/// one that was sent at `until`.
+/// `POST /b/site/api/seen`: the page has shown the messages with these
+/// `ids`.
 pub(super) async fn mark_seen(
     ctx: &dyn Context,
     msg: &Message,
@@ -145,8 +145,9 @@ pub(super) async fn delete(ctx: &dyn Context, msg: &Message) -> Result<OutputStr
     let answer = ctx
         .call_block(ContactBlock::BLOCK_NAME, ask, InputStream::empty())
         .await;
-    match collect_http_response(answer).await.status {
-        204 => Ok(ResponseBuilder::new().status(204).empty()),
+    let answer = collect_http_response(answer).await;
+    match answer.status {
+        200 => Ok(ResponseBuilder::new().body(answer.body, "application/json")),
         status => Err(unexpected(status)),
     }
 }

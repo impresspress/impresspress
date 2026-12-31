@@ -111,7 +111,7 @@ pub(super) const ROUTES: &[Row] = &[
         "/b/site/api/seen",
         Route::MarkMessagesSeen,
     )
-    .summary("Mark the messages as seen, up to the newest one that the page has shown"),
+    .summary("Mark the messages that the page has shown as seen, 1 to 100 at a time"),
     session(
         HttpMethod::Delete,
         "/b/site/api/messages/{id}",
