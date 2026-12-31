@@ -67,7 +67,7 @@ async fn make_postgres_database_service_dispatch(
 ) -> Result<Arc<dyn DatabaseService>> {
     Err(anyhow!(
         "IMPRESSPRESS_DB_TYPE=postgres but this binary was built without the \
-         `postgres` feature; rebuild with `--features impresspress-native/postgres` \
+         `postgres` feature; rebuild with `--features postgres` \
          (or set IMPRESSPRESS_DB_TYPE=sqlite)"
     ))
 }
