@@ -331,13 +331,22 @@
 
 /* ---- put it online ------------------------------------------------------ */
 
-.dev-place,
-.dev-system {
+/* The distances to the sides are at most a part of the window: with large
+   letters in a narrow one, the room is for the words. */
+.dev-place {
 	min-width: 0;
 	margin: 0 0 var(--space-6);
-	padding: var(--space-4);
+	padding: var(--space-4) min(var(--space-4), 3vw);
 	border: 1px solid var(--border-color);
 	border-radius: var(--radius-md);
+}
+
+.dev-online ul {
+	margin-left: min(var(--space-6), 6vw);
+}
+
+.dev-system {
+	margin-bottom: var(--space-6);
 }
 
 .dev-place h2 {
@@ -356,6 +365,7 @@
 /* A line that is too long goes on below: whoever copies by hand sees all of
    it, and nothing scrolls to the side. */
 .dev-online pre {
+	padding: var(--space-4) min(var(--space-4), 3vw);
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
 }

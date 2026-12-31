@@ -268,13 +268,14 @@
    prose-link text; --primary-button (4.99:1, computed) is the text-safe
    sibling. A caller-supplied `--public-page-accent` override is per-deploy
    config the same way `--primary-color` itself is -- out of this guard's
-   reach either way. */
-.public-page__content a {
+   reach either way. A link that looks like a button keeps the button's own
+   colours: this one on a primary button would be its background's. */
+.public-page__content a:where(:not(.btn)) {
 	color: var(--public-page-accent, var(--primary-button));
 	text-decoration: underline;
 	text-underline-offset: 2px;
 }
-.public-page__content a:hover { opacity: 0.8; }
+.public-page__content a:where(:not(.btn)):hover { opacity: 0.8; }
 .public-page__content blockquote {
 	border-left: 3px solid var(--public-page-accent, var(--primary-color));
 	padding: var(--space-3) var(--space-4);

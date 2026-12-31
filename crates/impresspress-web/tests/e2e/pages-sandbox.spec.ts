@@ -353,8 +353,16 @@ test('put it online shows the places', async ({ page, context, isMobile }) => {
       return scrollWidth - clientWidth;
     });
   expect(await sticksOut()).toBe(0);
+  const download = page.getByRole('link', { name: 'Download', exact: true });
+  const [words, behind] = await download.evaluate((link) => {
+    const { color, backgroundColor } = getComputedStyle(link);
+    return [color, backgroundColor];
+  });
+  expect(words).not.toBe(behind);
   const larger = await page.addStyleTag({ content: 'html { font-size: 200% !important }' });
   expect(await sticksOut()).toBe(0);
+  // There is room left for words, not a column of letters.
+  expect((await page.locator('pre:visible').first().boundingBox())!.width).toBeGreaterThan(130);
   await larger.evaluate((style: Element) => style.remove());
   const controls = page.locator('main').locator('.btn:visible, summary:visible');
   for (const control of await controls.all()) {
@@ -370,7 +378,7 @@ test('put it online shows the places', async ({ page, context, isMobile }) => {
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Put it online', {
     timeout: 60_000,
   });
-  await page.getByRole('link', { name: 'Download', exact: true }).click();
+  await download.click();
   await page.waitForURL((url) => url.hash === '#dev-download', { timeout: 60_000 });
 });
 
