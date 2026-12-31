@@ -11,23 +11,50 @@ export function isAnswer(status) {
   return status > 0 && status < 500;
 }
 
+/** How often it is said how far something is. A bar shows each step. */
+export const MS_BETWEEN = 5000;
+
+/** `count` of something, whose name for a single one is `one`. */
+export function many(count, one, more) {
+  return `${count.toLocaleString()} ${count === 1 ? one : more}`;
+}
+
+/** How large `bytes` is. */
+export function sizeOf(bytes) {
+  return bytes < 1024 * 1024
+    ? `${Math.max(1, Math.round(bytes / 1024))} KB`
+    : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
 /** What to say when a request came to nothing for no reason of the person's. */
 export function problem(status) {
   return isAnswer(status) ? NOT_TAKEN : NO_ANSWER;
 }
 
 /**
- * `text` for a place in a sentence. Between these marks, letters that run from
- * right to left do not move the words around them. A mark of this sort in a
- * file's name is shown as an unknown letter, so that it moves nothing either.
+ * `text`, which others wrote, with an unknown letter for each character that
+ * turns the letters around it or is not seen. Two that are not seen are
+ * letters' own, in Persian or in a picture of a family, and stay.
  */
+export function visible(text) {
+  const hidden =
+    /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
+  return text.replace(hidden, '\ufffd');
+}
+
+/** `text` between marks, so that letters from right to left move no others. */
+function apart(text) {
+  return `\u2068${text}\u2069`;
+}
+
+/** `text`, which others wrote, for a place in a sentence. */
 export function isolated(text) {
-  return `\u2068${text.replace(/[\u202a-\u202e\u2066-\u2069]/g, '\ufffd')}\u2069`;
+  return apart(visible(text));
 }
 
 /** The day and the time of `time`, where and how the reader tells them. */
 export function dateOf(time) {
-  return isolated(
+  return apart(
     new Date(time).toLocaleString(undefined, {
       dateStyle: 'long',
       timeStyle: 'short',

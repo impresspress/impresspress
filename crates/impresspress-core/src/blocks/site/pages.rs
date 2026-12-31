@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     http::{conditional, ResponseBuilder},
-    pages_site,
+    pages_site::{self, composed},
     ui::templates,
 };
 
@@ -70,8 +70,17 @@ async fn without_headers(ctx: &dyn Context, msg: &Message) -> OutputStream {
     }
 }
 
+/// The file at `path`, or the one whose name has the same letters in another
+/// form of Unicode. No version that is published has two of those
+/// ([`pages_site::refusals`]).
 fn file_of<'a>(version: &'a Version, path: &str) -> Option<&'a FileEntry> {
-    version.files.iter().find(|file| file.path == path)
+    let mut files = version.files.iter();
+    let exact = files.clone().find(|file| file.path == path);
+    if exact.is_some() || path.is_ascii() {
+        return exact;
+    }
+    let path = composed(path);
+    files.find(|file| !file.path.is_ascii() && composed(&file.path) == path)
 }
 
 fn type_of(file: &FileEntry) -> &'static str {

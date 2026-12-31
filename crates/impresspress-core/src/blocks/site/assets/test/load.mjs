@@ -5,7 +5,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const assets = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-const read = (name) => fs.readFileSync(path.join(assets, name), 'utf8');
+// The one that opens a zip is not of this page alone.
+const shared = path.join(assets, '../../../ui/assets');
+const read = (name) =>
+  fs.readFileSync(path.join(name === 'unzip.js' ? shared : assets, name), 'utf8');
 const asModule = (source) =>
   `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
 
@@ -93,9 +96,10 @@ export const { describe, start, takeCode } = await import(load('site.js'));
 export const { fingerprint, make } = await import(load('secrets.js'));
 export const { takeFiles } = await import(load('incoming.js'));
 export const { letterTo, messagesFrom, showMessages } = await import(load('messages.js'));
-export const { dateOf, isolated } = await import(load('words.js'));
+export const { dateOf, isolated, visible } = await import(load('words.js'));
 export const { listOf, sendMissing } = await import(load('changes.js'));
 export const { addressOf, fileNames, kindOf, textOf } = await import(load('markup.js'));
 export const { choices, closed, filesOf, namesBeside, pageForFrame, withNames, withPictures } =
   await import(load('preview.js'));
 export const { describeLead, leadsOf, newLeads, refreshesTo } = await import(load('leads.js'));
+export const { readZip } = await import(load('unzip.js'));

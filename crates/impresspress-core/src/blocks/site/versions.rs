@@ -135,25 +135,38 @@ pub async fn publish(
 ) -> Result<Result<Version, NotPublished>, WaferError> {
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let writing = shared.writing.lock().await;
-    match live(ctx).await? {
-        Some(live) if live.files == files => {
-            let not_stored = are_stored(ctx, &files).await?.err();
-            return Ok(Err(not_stored.unwrap_or(NotPublished::AlreadyLive(live))));
-        }
-        live if number_of(live.as_ref()) != base => {
-            return Ok(Err(NotPublished::Outdated { live }));
-        }
-        _ => {}
+    let live = live(ctx).await?;
+    let is_live = live.as_ref().is_some_and(|live| live.files == files);
+    if !is_live && number_of(live.as_ref()) != base {
+        return Ok(Err(NotPublished::Outdated { live }));
     }
-    if let Err(why) = can_go_live(ctx, &files).await? {
+    if let Err(why) = can_be_live(ctx, live.as_ref(), &files).await? {
         return Ok(Err(why));
+    }
+    if let Some(live) = live.filter(|_| is_live) {
+        return Ok(Err(NotPublished::AlreadyLive(live)));
     }
     go_live(ctx, &writing, base, base, files).await
 }
 
-/// Whether every rule holds for `files` and the store has all of them. They
-/// are wanted from now on ([`store::want`]).
-pub(super) async fn can_go_live(
+/// What keeps `files`, which are in path order, from being the site in the place
+/// of `live`. They are wanted from now on ([`store::want`]).
+///
+/// Of files that are live as they are the rules are not asked again: a rule or
+/// a limit can be younger than they are.
+pub(super) async fn can_be_live(
+    ctx: &dyn Context,
+    live: Option<&Version>,
+    files: &[FileEntry],
+) -> Result<Result<(), NotPublished>, WaferError> {
+    if live.is_some_and(|live| live.files == files) {
+        return are_stored(ctx, files).await;
+    }
+    can_go_live(ctx, files).await
+}
+
+/// Whether every rule holds for `files` and the store has all of them.
+async fn can_go_live(
     ctx: &dyn Context,
     files: &[FileEntry],
 ) -> Result<Result<(), NotPublished>, WaferError> {

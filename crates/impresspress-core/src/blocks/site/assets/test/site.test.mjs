@@ -6,6 +6,7 @@
 // asks it for; that they are there is what the browser test shows.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { pack } from '../../../../ui/assets/test/pack.mjs';
 import { dateOf, describe, listOf, scripts, start } from './load.mjs';
 
 const SANDBOX = 'https://sandbox.impresspress.org';
@@ -47,7 +48,12 @@ class StubElement {
   append(...children) {
     this.children = [...(this.children ?? []), ...children];
   }
-  focus() {}
+  focus() {
+    this.isFocused = true;
+  }
+  click() {
+    this.isPressed = true;
+  }
   select() {}
   cloneNode() {
     return new StubElement(this.name);
@@ -67,7 +73,10 @@ const BUTTONS = {
   enter: ['lost'],
   lost: ['enter'],
   lostLink: ['open'],
-  open: ['undo', 'messages', 'replace', 'leave'],
+  open: ['undo', 'messages', 'download', 'zip', 'replace', 'leave'],
+  download: ['open'],
+  zip: ['open'],
+  bring: ['leaveOut'],
   messages: ['open', 'messages'],
   changes: ['open', 'drop'],
   cannot: ['drop'],
@@ -93,9 +102,10 @@ class StubState {
   }
   querySelector(selector) {
     if (selector === '#address' && !['make', 'enter', 'replace'].includes(this.name)) return null;
-    if (selector === '[data-pages]' && !['enter', 'open', 'messages'].includes(this.name))
+    if (selector === '[data-pages]' && !['enter', 'open', 'messages', 'zip'].includes(this.name))
       return null;
-    if (selector === '[data-do=undo]') return this.buttons.find((it) => it.name === 'undo');
+    const [, what] = /^\[data-do=(\w+)\]$/.exec(selector) ?? [];
+    if (what) return this.buttons.find((it) => it.name === what);
     if (selector === '[data-newer]') return this.buttons.find((it) => it.name === 'open');
     if (!this.elements.has(selector)) {
       const element = new StubElement(selector);
@@ -138,6 +148,7 @@ function open({
     pathname: '/b/site',
     search: '',
     host: 'bakery.example',
+    hostname: 'bakery.example',
     origin: 'https://bakery.example',
   };
   const window = {
@@ -175,7 +186,7 @@ function open({
     },
     addEventListener: (type, listener) => listeners.set(type, listener),
     async fetch(address, { method, body }) {
-      const name = `${method} ${address.replace('/b/site/api/', '')}`;
+      const name = `${method} ${address.replace(/^\/b\/site\/(api\/)?/, '')}`;
       log.push(name);
       sent.push({ name, body: body instanceof ArrayBuffer ? body : body && JSON.parse(body) });
       const given = answers[name] ?? answers[/^(PUT|GET files)/.exec(name)?.[0]];
@@ -189,6 +200,7 @@ function open({
         ),
         json: async () => says,
         arrayBuffer: async () => says,
+        blob: async () => says,
       };
     },
   };
@@ -208,7 +220,19 @@ function open({
   const hand = (data, origin = SANDBOX) =>
     listeners.get('message')({ source: window.opener, origin, data });
   const fire = (type) => listeners.get(type)();
-  return { window, log, sent, answers, kept, state, find, bring, press, hand, fire };
+  return {
+    window,
+    log,
+    sent,
+    answers,
+    kept,
+    state,
+    find,
+    bring,
+    press,
+    hand,
+    fire,
+  };
 }
 
 /** An answer that comes when the test says so. */
@@ -687,6 +711,11 @@ test('what is online is one sentence', () => {
 // New pages, and undo
 // ---------------------------------------------------------------------------
 
+const LIMITS = {
+  max_files: 100,
+  max_site_bytes: 10 * 1024 * 1024,
+  max_file_bytes: 512 * 1024,
+};
 const bytes = (text) => new TextEncoder().encode(text).buffer;
 const handOver = (base, ...contents) => ({
   type: 'impresspress-site:files',
@@ -742,7 +771,10 @@ async function site({ live = null, number = 3, signedIn = true, undo_to = null, 
       at.signedIn = true;
       return [204];
     },
-    'GET versions': signedInOnly(() => [200, { live: at.live, undo_to: at.undo_to }]),
+    'GET versions': signedInOnly(() => [
+      200,
+      { live: at.live, undo_to: at.undo_to, limits: LIMITS },
+    ]),
     'POST check': signedInOnly(({ files }) => {
       const old = new Map(at.live?.files.map((it) => [it.path, it.sha256]));
       const paths = files.map((it) => it.path);
@@ -815,7 +847,7 @@ const texts = (tab, list) =>
   tab
     .find(list)
     .querySelector('ul')
-    .children.map((it) => it.textContent);
+    .children.map((it) => it.textContent.replace(/[\u2068\u2069]/g, ''));
 const count = (tab, kind) =>
   tab.find(`[data-list=${kind}]`).querySelector('[data-count]').textContent;
 const publishButton = (tab) => tab.find('form button[type=submit]');
@@ -1907,4 +1939,524 @@ test('a look that the owner is ahead of changes nothing', async () => {
   publication.come([401, { error: 'signed_out' }]);
   await sending;
   assert.equal(tab.state(), 'enter');
+});
+
+// ---------------------------------------------------------------------------
+// The site as a zip
+// ---------------------------------------------------------------------------
+
+const HERE = 'https://bakery.example';
+const YEAR = 365 * 24 * 60 * 60 * 1000;
+
+/** A site as [`site`], which also takes messages in. */
+async function siteForZips(more = {}) {
+  const { tab, at } = await site(more);
+  // As the contact block does it.
+  at.messages = new Map();
+  tab.answers['POST messages'] = ({ messages }) => {
+    if (!at.signedIn) return [401, { error: 'signed_out' }];
+    assert.ok(messages.length >= 1 && messages.length <= 100, `${messages.length}`);
+    const wrong = messages.flatMap((it, index) => {
+      const fields = [];
+      if (!it.email.includes('@')) fields.push('email');
+      const time = Date.parse(it.created_at);
+      if (!(time <= Date.now())) fields.push('created_at');
+      return fields.length > 0 ? [{ index, fields }] : [];
+    });
+    if (wrong.length > 0) return [400, { error: 'wrong_messages', wrong }];
+    const before = at.messages.size;
+    for (const it of messages) at.messages.set(`${it.message} ${it.created_at}`, it);
+    const stored = at.messages.size - before;
+    return [200, { stored, known: messages.length - stored }];
+  };
+  return { tab, at };
+}
+
+/** `count` messages, the newest first. */
+const written = (count, more = {}) =>
+  Array.from({ length: count }, (_, n) => ({
+    name: 'Ann',
+    email: 'ann@example.test',
+    message: `text ${n}`,
+    created_at: new Date(Date.parse(DATE) - n * 1000).toISOString(),
+    ...more,
+  }));
+
+/** The zip of a site with pages that have these `contents`. */
+function zipOf(
+  contents,
+  { address = 'https://old.example', version = 9, published_at = DATE, messages } = {},
+) {
+  const pages = messages ? 'site/' : '';
+  const about = { format: 1, pages, readme: true, address, version, published_at };
+  const entries = contents.map((content, n) => ({
+    name: `${pages}${n}.html`,
+    content,
+  }));
+  if (messages)
+    entries.push({
+      name: 'messages.json',
+      content: JSON.stringify({ messages }),
+    });
+  entries.push({
+    name: 'impresspress-site.json',
+    content: JSON.stringify(about),
+  });
+  return new File([pack(entries)], 'my <b>site.zip');
+}
+
+/** Choose the zip `file`, from the page "Your site". */
+async function choose(tab, file) {
+  await tab.press('zip');
+  assert.equal(tab.state(), 'zip');
+  const field = tab.find('#zip');
+  field.files = [file];
+  field.value = file.name;
+  await field.fire('change');
+  return field;
+}
+
+const NAME = '\u2068my <b>site.zip\u2069';
+const REPLACES = 'These pages did not start from what is online now.';
+
+test('the zip is made when it is asked for, and without messages at first', async () => {
+  const { tab } = await siteForZips({ live: ['one'] });
+  await tab.press('download');
+  assert.equal(tab.state(), 'download');
+  assert.ok(!names(tab).some((name) => name.includes('download')));
+  assert.equal(tab.find('#with-messages').checked, false);
+  const zip = new Blob([new Uint8Array(3000)]);
+  tab.answers['POST download'] = [200, zip];
+
+  await submit(tab);
+  const link = tab.find('[data-zip]');
+  const first = link.href;
+  assert.match(first, /^blob:/);
+  assert.match(link.download, /^bakery\.example-\d{4}-\d\d-\d\d\.zip$/);
+  assert.deepEqual([link.hidden, link.isPressed], [false, true]);
+  assert.match(says(tab), /^The zip is ready \(3 KB\)\. If your browser did not save it, press/);
+
+  tab.find('#with-messages').checked = true;
+  await submit(tab);
+  const asked = tab.sent.filter((it) => it.name.includes('download'));
+  assert.deepEqual(
+    asked.map((it) => [it.name, it.body]),
+    [
+      ['POST download', { messages: false }],
+      ['POST download', { messages: true }],
+    ],
+  );
+  assert.match(link.download, /-with-messages\.zip$/);
+  await assert.rejects(fetch(first), 'the one before is forgotten');
+  await fetch(link.href);
+
+  // It can hold messages, and is gone with the session.
+  await tab.press('open');
+  tab.answers['DELETE session'] = [204];
+  await tab.press('leave');
+  await assert.rejects(fetch(link.href));
+});
+
+test('the zip is named after the day it is here', async (t) => {
+  const { TZ } = process.env;
+  t.after(() => (TZ === undefined ? delete process.env.TZ : (process.env.TZ = TZ)));
+  t.mock.timers.enable({
+    apis: ['Date'],
+    now: Date.parse('2026-12-30T23:30:00Z'),
+  });
+  process.env.TZ = 'Europe/Amsterdam';
+  const { tab } = await siteForZips({ live: ['one'] });
+  tab.answers['POST download'] = [200, new Blob(['zip'])];
+  await tab.press('download');
+  await submit(tab);
+  assert.equal(tab.find('[data-zip]').download, 'bakery.example-2026-12-31.zip');
+});
+
+test('a zip that is not made says why', async () => {
+  const { tab, at } = await siteForZips({ live: ['one'] });
+  await tab.press('download');
+  for (const [answer, why] of [
+    [undefined, /did not answer/],
+    [[500, { error: 'internal' }], /did not answer/],
+    [
+      [503, { error: 'unreadable', path: 'a.png' }],
+      /\u2068a\.png\u2069 could not be read .* publish your pages again/,
+    ],
+  ]) {
+    tab.answers['POST download'] = answer;
+    await submit(tab);
+    assert.equal(tab.state(), 'download');
+    assert.match(says(tab), why);
+    assert.equal(tab.find('[data-zip]').href, undefined);
+  }
+  // Nothing is online any more: the page shows what is.
+  tab.answers['POST download'] = [404, { error: 'nothing_online' }];
+  await submit(tab);
+  assert.equal(tab.state(), 'open');
+  await tab.press('download');
+  tab.answers['POST download'] = [401, { error: 'signed_out' }];
+  at.signedIn = false;
+  await submit(tab);
+  assert.equal(tab.state(), 'enter');
+  assert.match(says(tab), /You were signed out/);
+});
+
+test('a site without pages has nothing to download', async () => {
+  const { tab } = await siteForZips();
+  assert.equal(tab.find('[data-do=download]').isGone, true);
+});
+
+test('the pages of a zip go the way of all new pages', async () => {
+  const { tab, at } = await siteForZips({ live: ['one'] });
+  const field = await choose(tab, zipOf(['two', 'three']));
+  assert.equal(field.value, '', 'the same zip can be chosen again');
+  assert.equal(tab.state(), 'changes');
+  assert.equal(tab.find('[data-from]').textContent, `Pages from the zip ${NAME}`);
+  assert.equal(count(tab, 'changed'), 1);
+  assert.equal(publishButton(tab).disabled, true, 'it is of another site');
+  assert.ok(!names(tab).some((name) => name.startsWith('PUT')));
+  tab.find('#replaces').checked = true;
+  tab.find('#replaces').fire('change');
+  await submit(tab);
+  assert.equal(tab.state(), 'open');
+  assert.equal(says(tab), 'Published. This is version 4.');
+  assert.deepEqual(at.live.files, await named('two', 'three'));
+  assert.deepEqual(published(at), [], 'no sandbox made these');
+
+  await choose(tab, zipOf(['two', 'three']));
+  assert.equal(tab.state(), 'open');
+  assert.match(says(tab), /these pages are already online/);
+});
+
+test('its version counts only when the zip is of this site', async () => {
+  for (const [from, state, isReplacing] of [
+    [{ address: HERE, version: 3 }, 'changes', false],
+    [{ address: HERE, version: 2 }, 'changes', true],
+    // The site was put back from an older copy, and went on from there.
+    [{ address: HERE, version: 7 }, 'changes', true],
+    [{ address: HERE, version: 3, published_at: OLD }, 'changes', true],
+    [{ address: HERE, version: 3, published_at: null }, 'changes', true],
+    [{ address: 'https://old.example', version: 3 }, 'changes', true],
+    [{ address: 'https://old.example', version: 2 }, 'changes', true],
+    [{ address: `${HERE}.example`, version: 3 }, 'changes', true],
+    [{ address: null, version: 3 }, 'changes', true],
+    [{ address: HERE, version: '3' }, 'changes', true],
+  ]) {
+    const { tab } = await siteForZips({ live: ['one'] });
+    await choose(tab, zipOf(['two'], from));
+    assert.equal(tab.state(), state, JSON.stringify(from));
+    assert.equal(publishButton(tab).disabled, isReplacing, JSON.stringify(from));
+  }
+});
+
+test('an older zip of this site says what it replaces', async () => {
+  const { tab, at } = await siteForZips({ live: ['one'] });
+  const old = { address: HERE, version: 1, published_at: OLD };
+  const file = () => zipOf(['two'], old);
+  await choose(tab, file());
+  assert.match(
+    tab.find('[data-start]').textContent,
+    sentence`^This zip holds version 1 of ${OLD}\. Version 3 of ${DATE} is online\. Publishing the zip replaces everything that was published since version 1\. "Undo" brings it back\.$`,
+  );
+  const agree = () => {
+    tab.find('#replaces').checked = true;
+    tab.find('#replaces').fire('change');
+  };
+  agree();
+  // Somebody publishes meanwhile, and the tick was not for that.
+  await at.publish('somebody');
+  await submit(tab);
+  assert.equal(at.live.number, 4);
+  assert.equal(tab.state(), 'changes');
+  assert.match(says(tab), /was changed in the meantime/);
+  assert.match(tab.find('[data-start]').textContent, /Version 4 of/);
+  assert.equal(publishButton(tab).disabled, true);
+  agree();
+  await submit(tab);
+  assert.equal(says(tab), 'Published. This is version 5.');
+  assert.deepEqual(at.live.files, await named('two'));
+});
+
+test('a change meanwhile is said of a zip of what was online too', async () => {
+  const { tab, at } = await siteForZips({ live: ['one'] });
+  await choose(tab, zipOf(['two'], { address: HERE, version: 3 }));
+  await at.publish('somebody');
+  await submit(tab);
+  assert.match(says(tab), /was changed in the meantime/);
+  assert.match(tab.find('[data-start]').textContent, /^This zip holds version 3 of/);
+  assert.equal(publishButton(tab).disabled, true);
+});
+
+test('pages from the sandbox wait while a zip is looked at', async () => {
+  for (const isBefore of [true, false]) {
+    for (const isPublished of [true, false]) {
+      const { tab, at } = await siteForZips({ live: ['one'] });
+      const zip = zipOf(['two'], { address: HERE, version: 3, messages: written(1) });
+      if (isBefore) {
+        await tab.press('zip');
+        await tab.hand(handOver(null, 'three'));
+        tab.find('#zip').files = [zip];
+        await tab.find('#zip').fire('change');
+      } else {
+        await choose(tab, zip);
+        await tab.hand(handOver(null, 'three'));
+        assert.match(says(tab), /^New pages came .* You see them after these\.$/);
+        assert.equal(publishButton(tab).disabled, false);
+      }
+      assert.match(tab.find('[data-from]').textContent, /^Pages from the zip/);
+      assert.equal(tab.kept.size, 1, 'loading the page again asks for them');
+      await (isPublished ? submit(tab) : tab.press('drop'));
+      assert.equal(tab.state(), 'bring', 'the messages belong to the zip');
+      await tab.press('leaveOut');
+      assert.equal(tab.state(), 'changes');
+      assert.match(tab.find('[data-from]').textContent, /^New pages from https:/);
+      assert.equal(tab.kept.size, 1);
+      assert.deepEqual(at.live.files, await named(isPublished ? 'two' : 'one'));
+      await tab.press('drop');
+      assert.equal(tab.state(), 'open');
+      assert.equal(tab.kept.size, 0);
+    }
+  }
+});
+
+test('names in the lists hide nothing', async () => {
+  const { tab } = await siteForZips({ live: ['one'] });
+  const entries = [{ name: '\u202elmth.a.html', content: 'x' }];
+  await choose(tab, new File([pack(entries)], 'a.zip'));
+  const [item] = tab.find('[data-list=added]').querySelector('ul').children;
+  assert.equal(item.textContent, '\u2068\ufffdlmth.a.html\u2069');
+});
+
+test('a zip does not go on from what this tab published', async () => {
+  const { tab } = await siteForZips({ live: ['one'] });
+  await choose(tab, zipOf(['two'], { address: HERE, version: 3 }));
+  await submit(tab);
+  assert.equal(says(tab), 'Published. This is version 4.');
+  await choose(tab, zipOf(['three'], { address: HERE, version: 3 }));
+  assert.equal(publishButton(tab).disabled, true);
+  assert.match(tab.find('[data-start]').textContent, /^This zip holds version 3 of/);
+});
+
+test('pages do not go on from what an older zip replaced', async () => {
+  const { tab, at } = await siteForZips({ live: ['one'] });
+  await choose(tab, zipOf(['two'], { address: HERE, version: 1, published_at: OLD }));
+  tab.find('#replaces').checked = true;
+  tab.find('#replaces').fire('change');
+  await submit(tab);
+  assert.equal(at.live.number, 4);
+  await tab.hand(handOver(4, 'three'));
+  await submit(tab);
+  assert.equal(at.live.number, 5);
+  // Version 3 was replaced without being looked at by whoever made these.
+  await tab.hand(handOver(3, 'four'));
+  assert.equal(tab.state(), 'cannot');
+  assert.deepEqual(at.live.files, await named('three'));
+});
+
+test('a zip that is not opened says why, and another can be chosen', async (t) => {
+  const { tab } = await siteForZips({ live: ['one'] });
+  for (const [file, why] of [
+    [new File(['<h1>'], 'index.html'), 'This is not a zip file that can be opened here.'],
+    [
+      new File([pack([{ name: '../\u202ea.html' }])], 'a.zip'),
+      'A file in this zip has a name that cannot be used. Rename it, and pack the files ' +
+        'again: \u2068../\ufffda.html\u2069',
+    ],
+  ]) {
+    const field = await choose(tab, file);
+    assert.equal(tab.state(), 'zip');
+    assert.equal(says(tab), why);
+    assert.equal(field.disabled, false);
+    assert.equal(field.isFocused, true);
+    await tab.press('open');
+  }
+  // Nothing was chosen after all.
+  await tab.press('zip');
+  tab.find('#zip').files = [];
+  await tab.find('#zip').fire('change');
+  assert.equal(says(tab), '');
+
+  await tab.press('open');
+  const { DecompressionStream } = globalThis;
+  t.after(() => (globalThis.DecompressionStream = DecompressionStream));
+  delete globalThis.DecompressionStream;
+  await tab.press('zip');
+  assert.equal(tab.find('[data-choose]').isGone, true);
+  assert.match(says(tab), /^This browser is too old to open a zip\. Update it, or open this page/);
+  await tab.press('open');
+  assert.equal(tab.state(), 'open', 'and everything else works');
+});
+
+test('pages that come while a zip is chosen are announced there', async () => {
+  const { tab } = await siteForZips({ live: ['one'] });
+  await tab.press('zip');
+  await tab.hand(handOver(3, 'two'));
+  assert.equal(tab.state(), 'zip');
+  assert.match(isWaiting(tab), /^New pages from https:/);
+  await tab.press('open');
+  assert.equal(tab.state(), 'changes');
+});
+
+test('the messages of a zip are asked about after its pages', async () => {
+  const { tab, at } = await siteForZips({ live: ['one'] });
+  const messages = written(201);
+  await choose(tab, zipOf(['two'], { address: HERE, version: 3, messages }));
+  assert.equal(tab.find('[data-more]').hidden, false);
+  assert.match(tab.find('[data-more]').textContent, /^This zip also holds 201 messages\./);
+  await submit(tab);
+  assert.equal(tab.state(), 'bring');
+  assert.equal(says(tab), 'Published. This is version 4.');
+  assert.equal(tab.find('[data-held]').textContent, 'This zip also holds 201 messages.');
+  assert.equal(at.messages.size, 0, 'nothing comes in by itself');
+  await submit(tab);
+  assert.equal(tab.state(), 'open');
+  assert.equal(says(tab), '201 messages came in.');
+  assert.deepEqual([...at.messages.values()], messages);
+  assert.equal(names(tab).filter((name) => name === 'POST messages').length, 3);
+
+  // The same zip again: its pages are online, and its messages are here.
+  await choose(tab, zipOf(['two'], { messages }));
+  assert.equal(tab.state(), 'bring');
+  await submit(tab);
+  assert.equal(says(tab), '0 messages came in. 201 were here already.');
+
+  await choose(tab, zipOf(['two'], { messages: written(1) }));
+  assert.equal(tab.find('[data-held]').textContent, 'This zip also holds 1 message.');
+  await tab.press('leaveOut');
+  assert.equal(tab.state(), 'open');
+  assert.equal(at.messages.size, 201);
+});
+
+test('the messages can come in without the pages', async () => {
+  const { tab, at } = await siteForZips({ live: ['one'] });
+  await choose(tab, zipOf(['two'], { messages: written(1) }));
+  await tab.press('drop');
+  assert.equal(tab.state(), 'bring');
+  await submit(tab);
+  assert.equal(says(tab), '1 message came in.');
+  assert.deepEqual(at.live.files, await named('one'));
+});
+
+test('messages that stop half-way go on with the same button', async () => {
+  const { tab, at } = await siteForZips({ live: ['one'] });
+  await choose(tab, zipOf(['one'], { messages: written(350) }));
+  const takes = tab.answers['POST messages'];
+  let round = 0;
+  // The third hundred comes in, and the site's answer does not.
+  tab.answers['POST messages'] = (body) => {
+    round += 1;
+    const answer = takes(body);
+    return round === 3 ? undefined : answer;
+  };
+  await submit(tab);
+  assert.equal(tab.state(), 'bring');
+  assert.match(says(tab), /^200 messages came in\. 150 are left\. The site did not answer\./);
+  assert.match(says(tab), /press the button again: it goes on/);
+
+  // Signed out in between, they wait for the key.
+  at.signedIn = false;
+  await submit(tab);
+  assert.equal(tab.state(), 'enter');
+  await submit(tab);
+  assert.equal(tab.state(), 'bring');
+  await submit(tab);
+  assert.equal(says(tab), '250 messages came in. 100 were here already.');
+  assert.equal(at.messages.size, 350);
+});
+
+test('messages that the site does not take are left out, and are said to be', async () => {
+  const { tab, at } = await siteForZips({ live: ['one'] });
+  const messages = written(250);
+  messages[0] = { ...messages[0], email: 'nobody' };
+  messages[1] = { ...messages[1], created_at: 'yesterday' };
+  messages[120] = { ...messages[120], message: 'long '.repeat(10_000) };
+  for (let n = 130; n < 250; n += 1) messages[n] = { ...messages[n], email: '' };
+  await choose(tab, zipOf(['one'], { messages }));
+  await submit(tab);
+  assert.equal(tab.state(), 'open');
+  assert.equal(
+    says(tab),
+    '127 messages came in. 123 were left out, because the contact form does not take such messages.',
+  );
+  assert.equal(at.messages.size, 127);
+  // Each hundred is asked about twice at most.
+  assert.ok(names(tab).filter((name) => name === 'POST messages').length <= 6);
+});
+
+test('messages with a time to come are left, and can come in later', async (t) => {
+  const { tab, at } = await siteForZips({ live: ['one'] });
+  const later = new Date(Date.now() + YEAR).toISOString();
+  const messages = [...written(2, { created_at: later }), ...written(3)];
+  await choose(tab, zipOf(['one'], { messages }));
+  for (const [stored, known] of [
+    [3, 0],
+    [3, 0],
+  ]) {
+    await submit(tab);
+    assert.equal(tab.state(), 'bring');
+    assert.equal(at.messages.size, stored + known);
+    assert.match(
+      says(tab),
+      sentence`^3 messages came in\. 2 are left\. What is left is dated later than now, up to ${later}: perhaps the clock`,
+    );
+  }
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 2 * YEAR });
+  await submit(tab);
+  assert.equal(says(tab), '5 messages came in.');
+});
+
+test('a message that is refused for a time in the past is left out', async () => {
+  const { tab } = await siteForZips({ live: ['one'] });
+  // JavaScript reads this as a time, and the site does not.
+  const messages = written(2);
+  messages[0].created_at = '2026-05-01';
+  await choose(tab, zipOf(['one'], { messages }));
+  tab.answers['POST messages'] = ({ messages }) => {
+    const index = messages.findIndex((it) => it.created_at === '2026-05-01');
+    if (index < 0) return [200, { stored: messages.length, known: 0 }];
+    return [400, { error: 'wrong_messages', wrong: [{ index, fields: ['created_at'] }] }];
+  };
+  await submit(tab);
+  assert.equal(tab.state(), 'open');
+  assert.match(says(tab), /^1 message came in\. 1 was left out,/);
+});
+
+test('very many messages with a time to come are counted', async () => {
+  const { tab } = await siteForZips({ live: ['one'] });
+  const later = new Date(Date.now() + YEAR).toISOString();
+  await choose(tab, zipOf(['one'], { messages: written(200_000, { created_at: later }) }));
+  await submit(tab);
+  assert.match(says(tab), sentence`^0 messages came in\. 200,000 are left\. .*up to ${later}: `);
+});
+
+test('a zip that takes long to open says so', async (t) => {
+  const { tab } = await siteForZips({ live: ['one'] });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { answer, come } = later();
+  const file = { name: 'a.zip', size: 10, arrayBuffer: () => answer };
+  const choosing = choose(tab, file);
+  await settle();
+  t.mock.timers.tick(30_000);
+  assert.match(says(tab), /^This takes unusually long\..*choose the zip once more/);
+  come(new ArrayBuffer(10));
+  await choosing;
+  assert.match(says(tab), /^This is not a zip file/);
+});
+
+test('a link that is opened meanwhile leaves the messages of a zip where they are', async () => {
+  const { tab, at } = await siteForZips({ live: ['one'] });
+  await choose(tab, zipOf(['one'], { messages: written(1) }));
+  const { answer, come } = later();
+  tab.answers['POST messages'] = answer;
+  tab.answers['POST code'] = [409, { error: 'code_used' }];
+  const sending = submit(tab);
+  await settle();
+  tab.bring(`#${CODE}`);
+  come([500, {}]);
+  await sending;
+  assert.equal(tab.state(), 'refused');
+  assert.match(says(tab), /1 is left/);
+  await tab.press('open');
+  assert.equal(tab.state(), 'bring');
+  assert.equal(at.messages.size, 0);
 });

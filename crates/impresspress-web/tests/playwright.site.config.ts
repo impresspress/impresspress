@@ -10,7 +10,7 @@ import baseConfig from './playwright.config.ts';
  */
 export default {
   ...baseConfig,
-  testMatch: /site-(key|messages|preview|publish)\.spec\.ts$/,
+  testMatch: /site-(key|messages|move|preview|publish)\.spec\.ts$/,
   use: { ...baseConfig.use, actionTimeout: 15_000 },
   projects: [
     { name: 'desktop-chrome', use: { ...devices['Desktop Chrome'] } },

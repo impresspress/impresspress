@@ -35,6 +35,9 @@ const STYLES: &str = concat!(
     include_str!("assets/site.css")
 );
 
+/// What a zip is called: by its ending, and as Android and Windows know it.
+const ZIP_FILES: &str = ".zip,application/zip,application/x-zip-compressed";
+
 /// What is at `/b/site/assets/{name}`.
 const ASSETS: &[(&str, &str, &str)] = &[
     ("site.js", JS, include_str!("assets/site.js")),
@@ -47,6 +50,8 @@ const ASSETS: &[(&str, &str, &str)] = &[
     ("markup.js", JS, include_str!("assets/markup.js")),
     ("preview.js", JS, include_str!("assets/preview.js")),
     ("leads.js", JS, include_str!("assets/leads.js")),
+    ("zip.js", JS, include_str!("assets/zip.js")),
+    ("unzip.js", JS, include_str!("../../ui/assets/unzip.js")),
     ("site.css", CSS, STYLES),
 ];
 
@@ -173,12 +178,15 @@ fn document(sandboxes: &str) -> Markup {
             p data-look { a href="/" { "Look at your site" } }
             button .quiet type="button" data-do="undo" { "Undo" }
             button .quiet type="button" data-do="messages" { "Read your messages" }
+            button .quiet type="button" data-do="download" { "Download the site" }
+            button .quiet type="button" data-do="zip" { "Open a zip" }
             button .quiet type="button" data-do="replace" { "Replace the key" }
             button .quiet type="button" data-do="leave" { "Sign out" }
         }))
         (state("changes", "New pages for your site", html! {
             (says_all_along())
             p data-from {}
+            p data-more hidden {}
             p data-lost {
                 "These pages are already online, but the site has lost a part of them. \
                  Publish them again to put that right."
@@ -212,6 +220,63 @@ fn document(sandboxes: &str) -> Markup {
             (list_of_files("refused", "What to put right"))
             p data-next {}
             button type="button" data-do="drop" { "Go to my site" }
+        }))
+        (state("download", "Download your site", html! {
+            p {
+                "You get a zip with the pages that are online now. Keep it as a copy, put the \
+                 pages on a web host, or open the zip on another site made with ImpressPress."
+            }
+            form novalidate {
+                label .tick {
+                    input #with-messages type="checkbox" aria-describedby="about-messages";
+                    span { "With its messages" }
+                }
+                p #about-messages .small {
+                    "The zip then holds what visitors wrote, with their e-mail addresses. Do \
+                     not upload it to a web host: upload the folder \"site\" from it."
+                }
+                button type="submit" { "Download the site" }
+                (says())
+                a data-zip hidden { "Save the zip" }
+            }
+            p .small {
+                "On a phone, look for the zip in the app Files, in the folder Downloads. Keep \
+                 the zip itself, also when your device makes a folder of it: that is what you \
+                 open on another site."
+            }
+            button .quiet type="button" data-do="open" { "Back to your site" }
+        }))
+        (state("zip", "Open a zip", html! {
+            (new_pages())
+            p {
+                "Choose the zip of a site: one that you downloaded, or pages that you packed \
+                 yourself. You see what changes, and nothing goes online until you press \
+                 \"Publish\"."
+            }
+            div data-choose {
+                label for="zip" { "The zip" }
+                input #zip type="file" accept=(ZIP_FILES) aria-describedby="says";
+                p .small {
+                    "Did your device make a folder of the zip? Then pack that folder again: press \
+                     it for long, or with the right mouse button, and choose \"Compress\" or \
+                     \"Compress to zip\". Choose the new zip here."
+                }
+            }
+            (says())
+            button .quiet type="button" data-do="open" { "Back to your site" }
+        }))
+        (state("bring", "Messages from the zip", html! {
+            (says_all_along())
+            p data-held {}
+            p {
+                "They are what visitors wrote with the contact form, each with its date. A \
+                 message that is here already does not come in twice."
+            }
+            form novalidate {
+                button type="submit" { "Add them to this site's messages" }
+                progress data-progress hidden aria-label="Messages that are done" {}
+            }
+            button .quiet type="button" data-do="leaveOut" { "Leave them out" }
         }))
         (state("undo", "Undo", html! {
             p data-question {}
@@ -286,9 +351,10 @@ fn says() -> Markup {
     html! { p #says .says role="status" {} }
 }
 
-/// [`says`] at the top of a long state. It stays in sight when one scrolls.
+/// [`says`] at the top of a long state. It stays in sight when one scrolls, and
+/// leaves the larger part of the screen to what is below it (`site.css`).
 fn says_all_along() -> Markup {
-    html! { p #says .says .stays role="status" {} }
+    html! { p #says .says .stays role="status" data-stays="yes" {} }
 }
 
 /// Where the script says that new pages are here, or are waited for.

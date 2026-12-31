@@ -13,10 +13,12 @@
 //! be ([`check_segment`]) is the same for every file a sandbox keeps.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
 
+use icu_normalizer::ComposingNormalizerBorrowed;
 use serde::Serialize;
 use wafer_block::http_codec::canonical_path;
 
@@ -268,6 +270,35 @@ fn has_an_address(path: &str) -> bool {
     wafer_block_web::file_names(&address, "index.html").is_some()
 }
 
+/// `path` with each letter in the one form that has the fewest characters. Two
+/// that look the same can be stored in different ones: a file that was named
+/// on a computer from Apple often has its accents as characters of their own,
+/// and a link that was typed does not.
+pub fn composed(path: &str) -> Cow<'_, str> {
+    const NFC: ComposingNormalizerBorrowed<'_> = ComposingNormalizerBorrowed::new_nfc();
+    NFC.normalize(path)
+}
+
+/// The same for all paths that a folder on Windows or a Mac takes for one.
+fn as_folders_tell(path: &str) -> String {
+    composed(&composed(path).to_lowercase()).into_owned()
+}
+
+/// Whether a folder on Windows can hold something called `segment`.
+fn windows_holds(segment: &str) -> bool {
+    let word = segment.split('.').next().unwrap_or_default().trim_end();
+    let word = word.to_ascii_lowercase();
+    let is_numbered = |port| {
+        let number = word.strip_prefix(port).unwrap_or_default();
+        matches!(number.as_bytes(), [b'1'..=b'9'])
+    };
+    !segment.contains(['<', '>', ':', '"', '|', '?', '*'])
+        && !segment.ends_with(['.', ' '])
+        && !matches!(word.as_str(), "con" | "prn" | "aux" | "nul")
+        && !is_numbered("com")
+        && !is_numbered("lpt")
+}
+
 /// Every rule for a whole site: a sentence for each reason why `files`, each a
 /// path without a leading `/` and a size in bytes, cannot go online as one.
 /// Empty when they can. Too many files is the only sentence then, so that a
@@ -308,22 +339,42 @@ pub fn refusals<'a>(
                 "{path} cannot be opened on a site: a name in it begins with a dot."
             ));
         }
+        if !path.split('/').all(windows_holds) {
+            refused.push(format!(
+                "{path} cannot be kept on a computer with Windows: a name there has none of \
+                 < > : \" | ? *, does not end with a dot or a space, and is not a word such as con \
+                 or nul."
+            ));
+        }
         if usize::try_from(size).map_or(true, |size| size > limits.max_file_bytes) {
             refused.push(file_too_large(limits, path, size));
         }
     }
 
+    // The site can be downloaded into a folder, and has to fit in there.
+    let mut in_a_folder: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for (path, times) in &times {
         if *times > 1 {
             refused.push(format!("{path} is there more than once."));
         }
+        let same = in_a_folder.entry(as_folders_tell(path)).or_default();
+        same.push(path);
     }
-    let folders: BTreeSet<&str> = times
+    for paths in in_a_folder.values().filter(|paths| paths.len() > 1) {
+        refused.push(format!(
+            "{} differ only in capital letters or in how an accent is stored, and many computers \
+             cannot keep them in one folder.",
+            paths.join(" and ")
+        ));
+    }
+    let folders: BTreeSet<&str> = in_a_folder
         .keys()
         .flat_map(|path| path.match_indices('/').map(|(end, _)| &path[..end]))
         .collect();
-    for path in folders.iter().filter(|path| times.contains_key(**path)) {
-        refused.push(format!("{path} is a file and a folder at once."));
+    for (path, named) in &in_a_folder {
+        if folders.contains(path.as_str()) {
+            refused.push(format!("{} is a file and a folder at once.", named[0]));
+        }
     }
 
     if bytes > limits.max_site_bytes {
@@ -522,7 +573,7 @@ mod tests {
             "a.b/c.d.css",
             "%2Ehidden.html",
             "100%.html",
-            "caf\u{e9} #1?.html",
+            "caf\u{e9} #1!.html",
         ] {
             assert_eq!(
                 refusals(&Limits::STANDARD, [(path, 1)]),
@@ -551,6 +602,87 @@ mod tests {
             assert_eq!(refused(files), ["a.html is a file and a folder at once."]);
         }
         assert_eq!(refused(&["a.html", "a.html.css"]), Vec::<String>::new());
+    }
+
+    /// So that the folder of a download holds every file of the site.
+    #[test]
+    fn two_names_that_many_folders_hold_as_one_are_refused() {
+        let refused = |paths: &[&'static str]| {
+            refusals(&Limits::STANDARD, paths.iter().map(|path| (*path, 1)))
+        };
+        for (paths, both) in [
+            (&["a.html", "A.html"][..], "A.html and a.html"),
+            (&["a/x.css", "b.css", "A/X.css"], "A/X.css and a/x.css"),
+            // As one letter, and as an e with an accent after it.
+            (
+                &["caf\u{e9}.html", "cafe\u{301}.html"],
+                "cafe\u{301}.html and caf\u{e9}.html",
+            ),
+            (
+                &["CAFE\u{301}.html", "caf\u{e9}.html"],
+                "CAFE\u{301}.html and caf\u{e9}.html",
+            ),
+            (&["a.htm", "A.htm", "a.HTM"], "A.htm and a.HTM and a.htm"),
+        ] {
+            assert_eq!(
+                refused(paths),
+                [format!(
+                    "{both} differ only in capital letters or in how an accent is stored, and \
+                     many computers cannot keep them in one folder."
+                )]
+            );
+        }
+        assert_eq!(
+            refused(&["a.html", "A.html/b.css"]),
+            ["a.html is a file and a folder at once."]
+        );
+        for fine in [
+            &["a/x.css", "A/y.css"][..],
+            &["cafe.html", "caf\u{e9}.html"],
+            &["\u{e9}.html", "\u{e8}.html"],
+        ] {
+            assert_eq!(refused(fine), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn a_name_that_no_folder_on_windows_holds_is_refused() {
+        for path in [
+            "what?.html",
+            "a:b.html",
+            "a*.html",
+            "<a>.html",
+            "a|b/c.html",
+            "\"a\".html",
+            "a./b.html",
+            "a /b.html",
+            "con.html",
+            "a/Aux/b.html",
+            "LPT1.old.html",
+            "nul .html",
+        ] {
+            assert_eq!(
+                refusals(&Limits::STANDARD, [(path, 1)]),
+                [format!(
+                    "{path} cannot be kept on a computer with Windows: a name there has none of \
+                     < > : \" | ? *, does not end with a dot or a space, and is not a word such as \
+                     con or nul."
+                )]
+            );
+        }
+        for path in [
+            "contact.html",
+            "com.html",
+            "com10.html",
+            "a con.html",
+            "a.con.html",
+        ] {
+            assert_eq!(
+                refusals(&Limits::STANDARD, [(path, 1)]),
+                Vec::<String>::new(),
+                "{path}"
+            );
+        }
     }
 
     #[test]

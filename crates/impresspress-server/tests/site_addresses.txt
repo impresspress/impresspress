@@ -22,4 +22,5 @@ POST /b/site/api/messages
 POST /b/site/api/session
 POST /b/site/api/undo
 POST /b/site/api/versions
+POST /b/site/download
 PUT /b/site/api/files/{sha256}

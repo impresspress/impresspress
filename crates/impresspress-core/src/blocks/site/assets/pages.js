@@ -1,15 +1,26 @@
 // New pages on the page of the site's owner: they come from the tab of the
-// sandbox they were made in, the owner sees what they change, and they go
-// online.
+// sandbox they were made in, or from a zip, the owner sees what they change, and
+// they go online.
 //
 // The files are in this script only, until the owner publishes them. When the
-// page is loaded again, it asks the sandbox for them again.
+// page is loaded again, it asks the sandbox for them again. A zip has to be
+// opened again.
 
 import { listOf, sendMissing } from './changes.js';
 import { takeFiles, tell } from './incoming.js';
 import { showLeads } from './leads.js';
 import { showPages } from './preview.js';
-import { CHANGED_MEANWHILE, DID_NOT_ANSWER, dateOf, isAnswer, isolated, problem } from './words.js';
+import {
+  CHANGED_MEANWHILE,
+  DID_NOT_ANSWER,
+  MS_BETWEEN,
+  dateOf,
+  isAnswer,
+  isolated,
+  many,
+  problem,
+  visible,
+} from './words.js';
 
 const WAITING = 'Waiting for the pages from the tab where you built your site.';
 const SILENCE =
@@ -17,11 +28,16 @@ const SILENCE =
   'that does not help, or that tab is closed, open it again and start from there.';
 const NEWER =
   'Newer pages came from the tab where you built your site. Look at them before you publish.';
+const AFTER_THE_ZIP =
+  'New pages came from the tab where you built your site. You see them after these.';
 const ALREADY_ONLINE = 'Nothing changed: these pages are already online.';
 const TAKES_LONG =
   'This takes unusually long. You can go on waiting, or load this page again. That is safe: ' +
   'nothing is published twice, and the pages come again from the tab where you built your site ' +
   'if it is still open.';
+const ZIP_TAKES_LONG =
+  'This takes unusually long. You can go on waiting, or load this page again and open the zip ' +
+  'once more. That is safe: nothing is published twice.';
 
 /** What to say when pages did not go online: what happened, and what to do. */
 const MAY_BE_ONLINE = [
@@ -44,9 +60,6 @@ const NO_ROOM = [
 /** How often files are sent that the site says are still missing. */
 const ROUNDS = 3;
 
-/** How often it is said how far the files are. A bar shows each of them. */
-const MS_BETWEEN = 5000;
-
 /** In the tab's own storage while there are pages that are not online yet. */
 const HAS_PAGES = 'impresspress-site:has-pages';
 
@@ -60,6 +73,11 @@ function areSame(some, others) {
   const inOrder = (files) =>
     JSON.stringify(entries(files).sort((a, b) => (a.path < b.path ? -1 : 1)));
   return inOrder(some) === inOrder(others);
+}
+
+/** Where the pages came from: the sandbox at `from`, or a zip with this name. */
+function origin({ from, zip }) {
+  return from ? `New pages from ${from}` : `Pages from the zip ${isolated(zip)}`;
 }
 
 function published(number) {
@@ -80,9 +98,12 @@ export function newPages(page) {
 
   // How many sets of pages came.
   let arrivals = 0;
-  // The newest set, until it is online or dropped: where it is from, the
-  // version it was made from, its files, and the how manieth it is.
+  // The newest set, until it is online or dropped: the address of the sandbox it
+  // is `from`, or `null` and the name of its `zip`, the version it was made from,
+  // its files, and the how manieth it is.
   let held = null;
+  // While a zip is `held`: the newest set of the sandbox, which is shown after it.
+  let waiting = null;
   // The set that the state on the page is about, `mine`, which another may have
   // followed since. `update` makes the buttons fit that.
   let shown = null;
@@ -134,7 +155,7 @@ export function newPages(page) {
     const note = find('[data-pages]');
     if (!note) return;
     note.textContent = held
-      ? `New pages from ${held.from} are here. Open your site to see what changes.`
+      ? `${origin(held)} are here. Open your site to see what changes.`
       : expected;
     note.hidden = !note.textContent;
   }
@@ -147,15 +168,43 @@ export function newPages(page) {
     if (arrival !== arrivals) return;
     const isLikeThese = (other) =>
       other && from === other.from && base === other.base && areSame(came.files, other.files);
-    if (isLikeThese(held)) return;
-    held = isLikeThese(shown?.mine) ? shown.mine : came;
+    if (isLikeThese(held) || isLikeThese(waiting)) return;
     window.sessionStorage.setItem(HAS_PAGES, 'yes');
+    if (hasZip()) {
+      waiting = came;
+      if (page.state() === 'changes' && !page.isSending()) page.say(AFTER_THE_ZIP);
+      return showNote();
+    }
+    held = isLikeThese(shown?.mine) ? shown.mine : came;
     // These have a place for the note, and the owner goes on from there.
-    if (['enter', 'messages'].includes(page.state())) return showNote();
+    if (['enter', 'messages', 'zip'].includes(page.state())) return showNote();
     if (page.isSending()) return;
     if (page.state() === 'changes') return offerNewer();
     // Anywhere else the owner is busy, and sees them afterwards.
     if (['', 'open', 'cannot'].includes(page.state())) return page.open();
+  }
+
+  /** Whether the pages that are here are those of a zip. */
+  const hasZip = () => held !== null && !held.from;
+
+  /**
+   * Take the pages of a zip, and show them. The version they are of says
+   * something only when it is one of this site. Pages of the sandbox that were
+   * here are shown after them.
+   */
+  async function take({ name, files, from, messages }) {
+    const isOwn = from?.address === window.location.origin;
+    const list = await listOf(files);
+    waiting = held;
+    held = {
+      from: null,
+      zip: name,
+      base: isOwn ? from.version : null,
+      published_at: isOwn ? from.published_at : null,
+      files: list,
+      messages: messages?.length ?? 0,
+    };
+    return page.open();
   }
 
   /**
@@ -178,15 +227,16 @@ export function newPages(page) {
   /** The pages `mine` are done with. Others that came meanwhile are not. */
   function letGo(mine) {
     if (held !== mine) return;
-    held = null;
-    window.sessionStorage.removeItem(HAS_PAGES);
+    held = waiting;
+    waiting = null;
+    if (!held) window.sessionStorage.removeItem(HAS_PAGES);
   }
 
   /** `mine` as a set that takes the place of `live`. */
   function toSend(mine, live) {
     const bases = new Set([mine.base]);
     // Pages of another start replace what is online, and do not follow it.
-    if (live && startOf(mine, live) !== 'other') {
+    if (live && !['older', 'other'].includes(startOf(mine, live))) {
       bases.add(live.number);
       for (const it of sent.filter(({ number }) => number === live.number)) {
         for (const base of it.bases) bases.add(base);
@@ -198,7 +248,7 @@ export function newPages(page) {
   /** The set `it` is online, as the version `number`. */
   function isOnline(it, number, text) {
     sent = [{ ...it, number, arrivals }];
-    tell(window, it.from, 'published', { version: number });
+    if (it.from) tell(window, it.from, 'published', { version: number });
     page.keepNews(text);
     if (held?.from === it.from && areSame(held.files, it.files)) letGo(held);
   }
@@ -217,11 +267,17 @@ export function newPages(page) {
    * change; one after which something was `undone`; an `older` one; or none,
    * and so they are of an `other` site.
    */
-  function startOf({ from, base, arrival }, live) {
-    if (!live || base === live.number) return 'live';
+  function startOf({ from, base, arrival, published_at }, live) {
+    if (!live) return 'live';
+    // The site was put back from a copy that is older than these pages. It can
+    // have gone on since, and then its versions have the same numbers.
+    const isOther = !from && base === live.number && published_at !== live.published_at;
+    if (base > live.number || isOther) return 'other';
+    if (base === live.number) return 'live';
     const starts = [base];
     for (const it of sent) {
-      if (it.from !== from || !it.number || !it.bases.has(base)) continue;
+      // A zip does not go on from what this tab published.
+      if (!from || it.from !== from || !it.number || !it.bases.has(base)) continue;
       // Once the sandbox knows of a version, no start means another site.
       if (base !== null || arrival <= it.arrivals) starts.push(it.number);
     }
@@ -247,9 +303,10 @@ export function newPages(page) {
       return showWhyNot(mine, {
         why: 'They break rules of your site.',
         refused: check.refused,
-        next:
-          'Put this right in the tab where you built your site, and send the pages from there ' +
-          'again.',
+        next: mine.from
+          ? 'Put this right in the tab where you built your site, and send the pages from there ' +
+            'again.'
+          : 'Put this right where you made the pages, pack them into a zip again, and open that.',
       });
     }
     const isSame = [check.added, check.changed, check.removed].every((it) => it.length === 0);
@@ -258,15 +315,14 @@ export function newPages(page) {
       return page.showSite();
     }
     const start = isSame ? 'live' : startOf(mine, live);
-    if (start === 'older') {
+    // Whoever opens an old zip can mean to go back to it.
+    if (start === 'older' && mine.from) {
       return showWhyNot(mine, {
         why:
           `Version ${live.number} has been online since ${dateOf(live.published_at)}, after these pages ` +
           'were started. Publishing them now would undo it.',
         refused: [],
-        next:
-          'To publish your change too, make it again in pages that start from what is online ' +
-          'now.',
+        next: 'To publish your change too, make it again in pages that start from what is online now.',
       });
     }
     showChanges(mine, live, check, start);
@@ -275,7 +331,7 @@ export function newPages(page) {
   function showWhyNot(mine, { why, refused, next }) {
     page.show('cannot');
     shown = { mine };
-    find('[data-from]').textContent = `New pages from ${mine.from}`;
+    find('[data-from]').textContent = origin(mine);
     find('[data-why]').textContent = why;
     fill('refused', refused);
     find('[data-next]').textContent = next;
@@ -283,8 +339,15 @@ export function newPages(page) {
 
   function showChanges(mine, live, check, start) {
     page.show('changes');
-    find('[data-from]').textContent = `New pages from ${mine.from}`;
+    find('[data-from]').textContent = origin(mine);
     for (const kind of ['changed', 'added', 'removed']) fill(kind, check[kind]);
+    if (mine.messages > 0) {
+      const more = find('[data-more]');
+      more.textContent =
+        `This zip also holds ${many(mine.messages, 'message', 'messages')}. After this you are ` +
+        'asked about them.';
+      more.hidden = false;
+    }
     if (check.added.length + check.changed.length + check.removed.length > 0) {
       find('[data-lost]').remove();
     }
@@ -297,6 +360,12 @@ export function newPages(page) {
         `Something was undone on ${dateOf(live.published_at)}, after these pages were started. ` +
         'Publishing them replaces the whole site.';
     }
+    if (start === 'older') {
+      find('[data-start]').textContent =
+        `This zip holds version ${mine.base} of ${dateOf(mine.published_at)}. Version ` +
+        `${live.number} of ${dateOf(live.published_at)} is online. Publishing the zip replaces ` +
+        `everything that was published since version ${mine.base}. "Undo" brings it back.`;
+    }
     if (!isReplacing) find('[data-replaces]').remove();
     const update = () => {
       newer.hidden = held === mine;
@@ -307,7 +376,7 @@ export function newPages(page) {
     outcome = ['', ''];
     update();
     const missing = new Set(check.missing);
-    page.whenSent(() => publish(mine, live, missing), TAKES_LONG);
+    page.whenSent(() => publish(mine, live, missing), mine.from ? TAKES_LONG : ZIP_TAKES_LONG);
     look(mine, live, check);
   }
 
@@ -343,7 +412,7 @@ export function newPages(page) {
     list.querySelector('ul').replaceChildren(
       ...texts.map((text) => {
         const item = document.createElement('li');
-        item.textContent = text;
+        item.textContent = kind === 'refused' ? visible(text) : isolated(text);
         return item;
       }),
     );
@@ -373,7 +442,8 @@ export function newPages(page) {
       }
       if (says.error === 'outdated' || says.error === 'refused') {
         // The page says why, or shows anew what would change.
-        if (says.error === 'outdated' && mine.base === null) page.keepNews(CHANGED_MEANWHILE);
+        const isShownAnew = !mine.from || mine.base === null;
+        if (says.error === 'outdated' && isShownAnew) page.keepNews(CHANGED_MEANWHILE);
         return page.showSite();
       }
       if (says.error !== 'missing') return failed([problem(status), '']);
@@ -432,6 +502,8 @@ export function newPages(page) {
     settle,
     recognise,
     areHere: () => held !== null,
+    hasZip,
+    take,
     show,
     drop,
   };

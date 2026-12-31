@@ -7,7 +7,16 @@
 import { messagesFrom, showMessages } from './messages.js';
 import { newPages } from './pages.js';
 import { fingerprint, make } from './secrets.js';
-import { CHANGED_MEANWHILE, DID_NOT_ANSWER, dateOf, isAnswer, problem } from './words.js';
+import {
+  CHANGED_MEANWHILE,
+  DID_NOT_ANSWER,
+  dateOf,
+  isAnswer,
+  many,
+  problem,
+  sizeOf,
+} from './words.js';
+import { zips } from './zip.js';
 
 const HERE = '/b/site';
 const NOT_THIS_KEY = 'That is not the key of this site.';
@@ -60,12 +69,8 @@ export function takeCode({ location, history }) {
 export function describe(live) {
   if (!live) return 'Nothing is online yet.';
   const bytes = live.files.reduce((sum, file) => sum + file.size, 0);
-  const size =
-    bytes < 1024 * 1024
-      ? `${Math.max(1, Math.round(bytes / 1024))} KB`
-      : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  const files = live.files.length === 1 ? '1 file' : `${live.files.length} files`;
-  return `Online since ${dateOf(live.published_at)}: ${files}, ${size}.`;
+  const files = many(live.files.length, 'file', 'files');
+  return `Online since ${dateOf(live.published_at)}: ${files}, ${sizeOf(bytes)}.`;
 }
 
 export async function start(window) {
@@ -86,6 +91,9 @@ export async function start(window) {
     undo: () => undo(online),
     drop: () => pages.drop(),
     messages,
+    download: () => zip.download(),
+    zip: () => zip.choose(online.limits),
+    leaveOut: () => zip.leaveOut(),
   };
   // Counts what moves the page on: an answer to something asked before that
   // has nothing to say any more.
@@ -105,11 +113,12 @@ export async function start(window) {
   let takesLong = '';
   let patience;
 
-  const pages = newPages({
+  const parts = {
     window,
     find,
     ask,
     read,
+    change,
     whenSent,
     say,
     explain,
@@ -121,7 +130,9 @@ export async function start(window) {
     signedOut,
     state: () => state,
     isSending: () => isSending,
-  });
+  };
+  const pages = newPages(parts);
+  const zip = zips({ ...parts, take: pages.take });
 
   // The link can be opened in a tab that shows this page. That loads nothing.
   window.addEventListener('hashchange', () => {
@@ -158,7 +169,14 @@ export async function start(window) {
   }
 
   function say(text) {
-    find('#says').textContent = text;
+    const place = find('#says');
+    place.textContent = text;
+    // One that stays in sight can be longer than its box, which then scrolls,
+    // with the keyboard too.
+    if (!place.dataset.stays) return;
+    place.scrollTop = 0;
+    if (text) place.tabIndex = 0;
+    else place.removeAttribute('tabindex');
   }
 
   /** Say why a change came to nothing, also when a link moves the page on now. */
@@ -384,15 +402,21 @@ export async function start(window) {
     if (status === 401) return enter();
     if (status !== 200) return show('failed');
     pages.recognise(says.live);
+    // The messages of a zip come right after its pages.
+    if (zip.hasMessages() && !pages.hasZip()) return zip.showMessages();
     if (pages.areHere()) return pages.show(says.live);
     show('open');
     online = says;
     find('[data-live]').textContent = describe(says.live);
-    if (!says.live) find('[data-look]').remove();
+    if (!says.live) {
+      find('[data-look]').remove();
+      find('[data-do=download]').remove();
+    }
     if (!says.undo_to) find('[data-do=undo]').remove();
   }
 
   function signedOut() {
+    zip.forget();
     news = SIGNED_OUT;
     enter();
   }
@@ -473,6 +497,7 @@ export async function start(window) {
     await change(async () => {
       const { status } = await ask('DELETE', 'session');
       if (status !== 204) return say(problem(status));
+      zip.forget();
       news = 'You are signed out.';
       enter();
     });

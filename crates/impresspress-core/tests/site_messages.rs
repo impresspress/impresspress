@@ -80,10 +80,17 @@ fn texts(list: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn wrong_message(answer: &HttpResponseParts, index: usize, fields: &[&str]) {
+/// `wrong` is the place of each wrong message, and its fields.
+fn wrong_messages(answer: &HttpResponseParts, wrong: &[(usize, &[&str])]) {
     assert_eq!(answer.status, 400, "{}", text(answer));
-    let expected = json!({ "error": "wrong_message", "index": index, "fields": fields });
-    assert_eq!(json(answer), expected);
+    let wrong = wrong.iter();
+    let wrong: Value = wrong
+        .map(|(index, fields)| json!({ "index": index, "fields": fields }))
+        .collect();
+    assert_eq!(
+        json(answer),
+        json!({ "error": "wrong_messages", "wrong": wrong })
+    );
 }
 
 async fn count(site: &Site) -> usize {
@@ -273,19 +280,41 @@ async fn one_wrong_message_stores_none_of_its_batch() {
         let last = sent[2].as_object_mut().expect("a message");
         last.extend(change.as_object().expect("fields").clone());
         let answer = owner.take_in(&site, &sent).await;
-        wrong_message(&answer, 2, fields);
+        wrong_messages(&answer, &[(2, fields)]);
         assert_eq!(headers(&answer, "Cache-Control"), ["no-store"]);
         assert_eq!(count(&site).await, 0, "{change}");
     }
 }
 
+/// So that one more request without them is enough.
 #[tokio::test]
-async fn a_message_from_the_future_is_refused() {
+async fn every_wrong_message_is_named_not_the_first_alone() {
     let (site, mut owner) = Site::with_key_1().await;
-    let tomorrow = (Utc::now() + Duration::days(1)).to_rfc3339();
-    let answer = owner.take_in(&site, &[message("soon", &tomorrow)]).await;
-    wrong_message(&answer, 0, &["created_at"]);
+    let mut sent = messages(4);
+    sent[1]["email"] = json!("nobody");
+    sent[3]["name"] = json!("");
+    sent[3]["created_at"] = json!("yesterday");
+    let answer = owner.take_in(&site, &sent).await;
+    wrong_messages(&answer, &[(1, &["email"]), (3, &["name", "created_at"])]);
     assert_eq!(count(&site).await, 0);
+    let right = [sent[0].clone(), sent[2].clone()];
+    assert_eq!(owner.takes_in(&site, &right).await, (2, 0));
+}
+
+/// The clock of the other site can be a little ahead of this one's.
+#[tokio::test]
+async fn a_message_from_the_future_is_refused_and_one_of_a_fast_clock_is_not() {
+    let (site, mut owner) = Site::with_key_1().await;
+    let ahead = |minutes| (Utc::now() + Duration::minutes(minutes)).to_rfc3339();
+    for minutes in [6, 24 * 60] {
+        let sent = [message("soon", &ahead(minutes))];
+        let answer = owner.take_in(&site, &sent).await;
+        wrong_messages(&answer, &[(0, &["created_at"])]);
+        assert_eq!(count(&site).await, 0);
+    }
+    let sent = [message("just now", &ahead(4))];
+    assert_eq!(owner.takes_in(&site, &sent).await, (1, 0));
+    assert_eq!(owner.takes_in(&site, &sent).await, (0, 1));
 }
 
 /// As the form keeps them: a name is one line, a line break one character.

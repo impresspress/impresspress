@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Datelike, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wafer_block::{
@@ -58,10 +58,13 @@ pub const PER_SITE: RateLimit = RateLimit {
 /// How long a stored message stands for the same one sent again.
 pub const DOUBLE_WINDOW_SECS: u64 = 86_400;
 
+/// How far the clock of a site whose messages are taken in may be ahead.
+const FAST_CLOCK: TimeDelta = TimeDelta::minutes(5);
+
 /// Messages on a page of the list when the request does not say.
 const DEFAULT_LIMIT: u32 = 50;
 /// The most messages on a page of the list.
-const MAX_LIMIT: u32 = 100;
+pub const MAX_LIMIT: u32 = 100;
 
 // ---------------------------------------------------------------------------
 // A post
@@ -252,7 +255,7 @@ pub async fn take(
 
     let now = Utc::now();
     let content_hash = typed.content_hash();
-    let since = now - chrono::TimeDelta::seconds(DOUBLE_WINDOW_SECS as i64);
+    let since = now - TimeDelta::seconds(DOUBLE_WINDOW_SECS as i64);
     let doubles = vec![
         filter("content_hash", FilterOp::Equal, &content_hash),
         filter("created_at", FilterOp::GreaterThan, &since.to_rfc3339()),
@@ -344,7 +347,7 @@ pub struct ImportedMessage {
     /// What the visitor wrote.
     #[schemars(length(min = 1, max = MAX_MESSAGE_CHARS))]
     pub message: String,
-    /// When the message was sent (RFC 3339), not in the future.
+    /// When the message was sent (RFC 3339), at most five minutes from now.
     pub created_at: String,
 }
 
@@ -357,7 +360,13 @@ pub struct Imported {
     pub known: usize,
 }
 
-/// The first message of an import that breaks a rule.
+/// The messages of an import that break a rule.
+#[derive(Deserialize, Serialize)]
+pub struct WrongMessages {
+    pub wrong: Vec<WrongMessage>,
+}
+
+/// One of them.
 #[derive(Deserialize, Serialize)]
 pub struct WrongMessage {
     /// Its place in the list, from 0.
@@ -372,7 +381,7 @@ pub enum NotImported {
     TooLarge,
     /// The body is not an [`ImportRequest`] with 1 to [`MAX_IMPORT`] messages.
     NotUnderstood,
-    Wrong(WrongMessage),
+    Wrong(WrongMessages),
 }
 
 /// Take in the messages of `input`. All of them are judged before the first is
@@ -395,16 +404,20 @@ pub async fn import(
     };
     let now = Utc::now();
     let mut judged = Vec::with_capacity(messages.len());
+    let mut wrong = Vec::new();
     for (index, sent) in messages.into_iter().enumerate() {
         let created_at = stored_time(&sent.created_at, now);
         let typed = MessageRequest::typed(&sent.name, sent.email, &sent.message);
-        let wrong = typed.wrong_fields().into_iter().map(Field::name);
+        let fields = typed.wrong_fields().into_iter().map(Field::name);
         let wrong_time = created_at.is_none().then_some("created_at");
-        let fields: Vec<_> = wrong.chain(wrong_time).map(String::from).collect();
+        let fields: Vec<_> = fields.chain(wrong_time).map(String::from).collect();
         if !fields.is_empty() {
-            return Ok(Err(NotImported::Wrong(WrongMessage { index, fields })));
+            wrong.push(WrongMessage { index, fields });
         }
         judged.extend(created_at.map(|created_at| (typed, created_at)));
+    }
+    if !wrong.is_empty() {
+        return Ok(Err(NotImported::Wrong(WrongMessages { wrong })));
     }
 
     let mut imported = Imported {
@@ -427,11 +440,11 @@ pub async fn import(
 }
 
 /// `time` in the form that every row has, which the list is sorted by. `None`
-/// when it is no time, or not one before `now`.
+/// when it is no time, or one that is too far ahead of `now`.
 fn stored_time(time: &str, now: DateTime<Utc>) -> Option<String> {
     let time = DateTime::parse_from_rfc3339(time).ok()?.to_utc();
     // A year before 0 is written with a sign, and would be sorted wrongly.
-    (time <= now && time.year() >= 0).then(|| time.to_rfc3339())
+    (time <= now + FAST_CLOCK && time.year() >= 0).then(|| time.to_rfc3339())
 }
 
 // ---------------------------------------------------------------------------

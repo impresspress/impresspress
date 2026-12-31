@@ -656,3 +656,71 @@ async fn a_body_that_cannot_be_read_is_not_quoted() {
         refuses(&answer, 400, "not_understood");
     }
 }
+
+/// A site that is online stays so, whatever the rules say of it now.
+#[tokio::test]
+async fn a_site_online_with_names_that_are_refused_now_goes_on() {
+    let (site, mut owner) = Site::with_key_1().await;
+    let named: Files<'_> = &[("A.html", "large"), ("a.html", "small"), ("a?.html", "why")];
+    owner.publish(&site, 0, FIRST).await;
+    owner.publish(&site, 1, SECOND).await;
+    // As a version from before the rule has them.
+    let rows = site.rows(versions::TABLE).await;
+    let first = rows.iter().find(|row| row.data["number"] == json!(1));
+    let first = first.expect("version 1");
+    for (_, content) in named {
+        assert_eq!(owner.put(&site, content).await.status, 204);
+    }
+    let files = json_map(json!({ "files": list(named).to_string() }));
+    db::update(&site.ctx, versions::TABLE, &first.id, files)
+        .await
+        .expect("change the version");
+
+    assert_eq!(owner.undo(&site, 2, 1).await.status, 201);
+    assert_eq!(page(&site, "/A.html").await, (200, "large".into()));
+    assert_eq!(page(&site, "/a.html").await, (200, "small".into()));
+    assert_eq!(page(&site, "/a%3F.html").await, (200, "why".into()));
+
+    // The same pages again, from a download: nothing changes, and a file that
+    // is lost can be sent.
+    let mut mixed = list(named);
+    mixed.as_array_mut().expect("a list").reverse();
+    let check = owner.check(&site, &mixed).await;
+    assert_eq!(
+        (&check["refused"], &check["missing"]),
+        (&json!([]), &json!([]))
+    );
+    assert_eq!(owner.post(&site, 0, &mixed).await.status, 200);
+
+    let more = [named, &[("b.html", "new")]].concat();
+    let refused = owner.check(&site, &list(&more)).await["refused"].clone();
+    assert_eq!(strings(&refused).len(), 2, "{refused}");
+}
+
+/// A computer from Apple stores the name of a file with an accent of its own,
+/// and what is written into a page has the letter as one.
+#[tokio::test]
+async fn an_address_means_the_file_in_either_form_of_unicode() {
+    let (site, mut owner) = Site::with_key_1().await;
+    let files: Files<'_> = &[
+        ("cafe\u{301}.html", "two characters"),
+        ("t\u{e9}/index.html", "one"),
+        ("cafe.html", "no accent"),
+    ];
+    owner.publish(&site, 0, files).await;
+    for (address, content) in [
+        ("/caf%C3%A9.html", "two characters"),
+        ("/cafe%CC%81.html", "two characters"),
+        ("/caf%C3%A9", "two characters"),
+        ("/t%C3%A9/", "one"),
+        ("/te%CC%81/", "one"),
+        ("/cafe", "no accent"),
+    ] {
+        assert_eq!(
+            page(&site, address).await,
+            (200, content.into()),
+            "{address}"
+        );
+    }
+    assert_eq!(page(&site, "/caf%C3%A8.html").await.0, 404);
+}

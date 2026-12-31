@@ -26,8 +26,10 @@ another site's contact form took, for an administrator:
 `{"messages":[{"name","email","message","created_at"}]}`, 1 to 100 at a time, as
 `GET /b/contact/api/messages` lists them. Each keeps the time it was sent. The
 answer says how many were stored and how many were here already, so the same
-messages can be sent again without a double. When one breaks a rule of the form,
-none is stored, and the answer names it by its `index` and `fields`.
+messages can be sent again without a double. A time can be up to five minutes
+ahead, for a clock that is fast. When a message breaks a rule of the form, none is
+stored, and the answer names every such message in `wrong`, by its `index` and
+`fields`.
 
 Rust: `stored_content::at_most` is now `util::at_most`.
 

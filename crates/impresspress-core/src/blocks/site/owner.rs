@@ -10,6 +10,7 @@ use serde_json::json;
 use wafer_run::{context::Context, HttpMethod, InputStream, Message, OutputStream, WaferError};
 
 use super::{
+    download,
     guard::{Guard, Refused},
     keys::{self, Authority, KeyRefusal},
     messages, page, publish, sessions, with_headers, SiteShared,
@@ -38,6 +39,7 @@ pub(super) enum Route {
     Undo,
     Messages,
     TakeMessagesIn,
+    Download,
 }
 
 type Row = EndpointRoute<(Guard, Route)>;
@@ -100,6 +102,9 @@ pub(super) const ROUTES: &[Row] = &[
         Route::TakeMessagesIn,
     )
     .summary("Take in messages of another site, 1 to 100 at a time"),
+    // `POST`, though it changes nothing: so no other page can ask for it.
+    session(HttpMethod::Post, "/b/site/download", Route::Download)
+        .summary("The site that is online as a zip, with its messages when they are asked for"),
 ];
 
 /// The answer to `msg`. A browser keeps none of them, except the page's own
@@ -151,6 +156,7 @@ async fn handle(
         Route::Undo => publish::undo(ctx, shared, msg, input).await,
         Route::Messages => Ok(messages::list(ctx, msg).await),
         Route::TakeMessagesIn => messages::take_in(ctx, msg, input).await,
+        Route::Download => download::download(ctx, msg, input).await,
     };
     answer.unwrap_or_else(failed)
 }

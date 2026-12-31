@@ -972,7 +972,7 @@ async fn an_import_that_is_refused_is_not_said_again() {
     assert_eq!(wrong.status, 400);
     assert_eq!(
         wrong.json(),
-        json!({ "index": 0, "fields": ["created_at"] })
+        json!({ "wrong": [{ "index": 0, "fields": ["created_at"] }] })
     );
     let no_list = import(JSON, &json!({ "messages": "The heating broke" })).await;
     assert_eq!(no_list.status, 400);
