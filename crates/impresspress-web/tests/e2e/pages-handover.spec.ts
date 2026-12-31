@@ -8,14 +8,15 @@ import {
   signIn,
   siteFor,
   test,
+  write,
 } from './fixtures/owner-page';
 import {
   addressOfSite,
   ARRIVED,
   enter,
+  handOver,
   isOnline,
   openPutOnline,
-  putOnline,
   run,
   says,
 } from './fixtures/pages-workspace';
@@ -41,7 +42,7 @@ test('a site goes online with two presses', async ({ page, context, site, baseUR
   await owner.close();
 
   await openPutOnline(page);
-  const tab = await putOnline(page, site);
+  const tab = await handOver(page, site);
   await expect(heading(tab)).toHaveText('New pages for your site');
   await expect(says(page)).toHaveText(ARRIVED);
   await expect(tab.getByRole('checkbox')).toHaveCount(0);
@@ -61,21 +62,14 @@ test('a site goes online with two presses', async ({ page, context, site, baseUR
   expect(online).toBe(content);
   expect(online).not.toContain('bar.js');
 
-  await look.goto(`${site.address}/contact.html`);
-  await look.getByLabel('Your name').fill('Ada');
-  await look.getByLabel('Your e-mail address').fill('ada@example.com');
-  await look.getByLabel('Your message').fill('A cake for twelve, please.');
-  await look.getByRole('button', { name: 'Send message' }).click();
-  await expect(look.locator('impresspress-contact-form').getByRole('status')).toContainText(
-    'Thank you.',
-  );
+  await write(look, site, 'A cake for twelve, please.');
 });
 
 test('the key can be made after the pages came', async ({ page, context, site, baseURL }) => {
   const { code, fingerprint } = oneTimeCode();
   await site.start(fingerprint, { IMPRESSPRESS__SITE__SANDBOX_ADDRESSES: baseURL! });
   await openPutOnline(page);
-  const tab = await putOnline(page, site);
+  const tab = await handOver(page, site);
   await expect(heading(tab)).toHaveText('Your site is not set up yet');
   await expect(tab.getByText('Leave this tab open')).toBeVisible();
   await expect(says(page)).toContainText('open the link the program printed');
@@ -104,7 +98,7 @@ test('a reload of the page behind does not lose the hand-over', async ({
   await owner.close();
 
   await openPutOnline(page);
-  const tab = await putOnline(page, site);
+  const tab = await handOver(page, site);
   await expect(tab.getByText('are here.')).toBeVisible();
   // Its session has ended as well, so it is led through the entry page.
   await context.clearCookies({ domain: new URL(baseURL!).hostname });
@@ -148,7 +142,7 @@ test('a pasted link leaves only the address, and nothing goes past the card', as
   await expect(field).toBeFocused();
 
   // Nobody is at this address.
-  await putOnline(page, Object.assign(site, { port: 9 }));
+  await handOver(page, Object.assign(site, { port: 9 }));
   await expect(says(page)).toContainText('No answer from localhost:9 yet.', { timeout: 30_000 });
   const kept = await page.evaluate(() => JSON.stringify([sessionStorage, localStorage]));
   expect([kept, ...asked].join()).not.toContain('code_');

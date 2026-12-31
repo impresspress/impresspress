@@ -20,10 +20,10 @@ import {
   ARRIVED,
   changeThisSite,
   goToPutOnline,
+  handOver,
   isOnline,
   openPutOnline,
   pressPutOnline,
-  putOnline,
   run,
   says,
 } from './fixtures/pages-workspace';
@@ -52,10 +52,17 @@ async function rewrite(page: Page, from: string, to: string) {
   });
 }
 
-/** What a visitor who opens the site reads on its start page. */
+/** A visitor who opens the site reads `text`, on a page with its style and pictures. */
 async function reads(visitor: Page, site: LiveSite, text: string) {
   await visitor.goto(`${site.address}/`);
   await expect(visitor.locator('main')).toContainText(text);
+  // The colour is from the example's `styles.css`.
+  await expect(visitor.locator('body')).toHaveCSS('background-color', 'rgb(255, 253, 248)');
+  const pictures = visitor.locator('main img');
+  await expect(pictures).not.toHaveCount(0);
+  for (const picture of await pictures.all()) {
+    await expect(picture).not.toHaveJSProperty('naturalWidth', 0);
+  }
 }
 
 /** The owner reads `message` in the list, and goes back to the site. */
@@ -95,7 +102,7 @@ test('from the example to a server of its own, and on to a second one', async ({
     const owner = await page.context().newPage();
     await openLink(owner, link);
     await owner.close();
-    const tab = await putOnline(page, site);
+    const tab = await handOver(page, site);
     await expect(says(page)).toHaveText(ARRIVED);
     await publish(tab, 1);
     await expect(says(page)).toHaveText(isOnline(site));
@@ -189,7 +196,7 @@ test('the browser workspace sleeps for two minutes', async ({
   });
 
   await openPutOnline(page);
-  const tab = await putOnline(page, site);
+  const tab = await handOver(page, site);
   const wakesAt = Date.now() + 120_000;
   await expect(tab.getByText('did not answer. Go back to it once')).toBeVisible({
     timeout: 90_000,

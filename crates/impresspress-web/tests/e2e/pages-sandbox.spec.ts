@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { test, expect, type Page, type TestInfo } from '@playwright/test';
 import { bootServiceWorker, publishedPageTools, runFromConsole } from './fixtures/dev-sandbox';
-import { enter, run } from './fixtures/pages-workspace';
+import { enter, goToPutOnline, run } from './fixtures/pages-workspace';
 import { execute, structured, waitForTool } from './fixtures/webmcp-helpers';
 
 /**
@@ -303,9 +303,7 @@ test('put it online shows the places', async ({ page, context, isMobile }) => {
   test.setTimeout(180_000);
   await page.setViewportSize({ width: 320, height: 640 });
   await bootServiceWorker(page);
-  await page.goto('/');
-  await page.getByRole('link', { name: 'Put it online', exact: true }).click();
-  await page.waitForURL((url) => url.pathname === '/b/dev/online', { timeout: 60_000 });
+  await goToPutOnline(page);
 
   await expect(page.getByText(/^Your site has \d+ files, .* and a contact form\.$/)).toBeVisible();
   // The example has the form, and only one of the places has it too.

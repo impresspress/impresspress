@@ -57,7 +57,7 @@ export const pressPutOnline = (page: Page, site: LiveSite) =>
   button(page, `Put it online at localhost:${site.port}`).click();
 
 /** Type where the site is, and press the button, which opens it in a tab. */
-export async function putOnline(page: Page, site: LiveSite) {
+export async function handOver(page: Page, site: LiveSite) {
   await addressOfSite(page).fill(site.address);
   const tab = page.waitForEvent('popup');
   await pressPutOnline(page, site);

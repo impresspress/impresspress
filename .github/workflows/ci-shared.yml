@@ -1987,12 +1987,14 @@ jobs:
         with:
           node-version: 22
 
-      # A key of its own: the other jobs' entries hold other browsers.
-      - name: Cache Playwright browsers
-        uses: actions/cache@v4
+      # The entry of `e2e-site`, which has these browsers and WebKit. This job
+      # saves none, so an entry without WebKit never takes its place. Without an
+      # entry, the next step downloads them.
+      - name: Restore Playwright browsers
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-firefox-${{ runner.os }}-${{ hashFiles('crates/impresspress-web/package-lock.json') }}
+          key: playwright-all-${{ runner.os }}-${{ hashFiles('crates/impresspress-web/package-lock.json') }}
 
       - name: Install Playwright
         working-directory: crates/impresspress-web

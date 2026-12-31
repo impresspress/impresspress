@@ -223,10 +223,12 @@ export async function replaceWholeSite(page: Page) {
 
 /** Send a message with the contact form of the example, as a visitor. */
 export async function write(page: Page, site: LiveSite, message: string) {
-  await page.goto(`${site.address}/contact`);
+  await page.goto(`${site.address}/contact.html`);
   await page.getByLabel('Your name').fill('Ada Baker');
   await page.getByLabel('Your e-mail address').fill('ada@example.com');
   await page.getByLabel('Your message').fill(message);
   await page.getByRole('button', { name: 'Send message' }).click();
-  await expect(page.getByText('Thank you. Your message was sent.')).toBeVisible();
+  await expect(page.locator('impresspress-contact-form').getByRole('status')).toContainText(
+    'Thank you. Your message was sent.',
+  );
 }

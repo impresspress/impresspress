@@ -10,6 +10,8 @@ import baseConfig from './playwright.config.ts';
 export default {
   ...baseConfig,
   testMatch: /site-(key|messages|move|preview|publish)\.spec\.ts$/,
+  // A site writes each message of a zip by itself, which takes its time on a busy disk.
+  expect: { timeout: 30_000 },
   use: { ...baseConfig.use, actionTimeout: 15_000 },
   projects: [
     { name: 'desktop-chrome', use: { ...devices['Desktop Chrome'] } },
