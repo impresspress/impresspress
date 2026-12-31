@@ -102,8 +102,8 @@ pages and the contact form, and no accounts, admin pages or shop.
   until then. A link that was not used ends with the next start.
 - Started as root on a site that belongs to another user, such as the one of a service, it
   names the command for that user, with the names of the settings to bring along, and
-  changes nothing. A new site that root starts in somebody else's folder says so. When root
-  made the files of a site, its user hears the command that gives them back.
+  changes nothing. A new site that root starts in somebody else's folder says so. Who cannot
+  write the files of a site hears whose they are.
 - Without a terminal, as in a service, the link is not printed. It is then in the file
   `data/impresspress.db.link-to-the-key.txt`, until the program stops.
 - With PostgreSQL, one program keeps the site of a database. When the connection was gone
