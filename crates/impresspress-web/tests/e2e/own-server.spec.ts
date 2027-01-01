@@ -343,6 +343,8 @@ test('a site is changed from a browser that never saw it, and what is outdated l
     const again = await pressChangeThisSite(tab, host);
     const asked = question(again, host);
     await expect(asked).toContainText('version 3, 7 files');
+    // It is known here by now.
+    await expect(asked.getByText('Is this the address of your own site?')).toBeHidden();
     await expect(asked.getByText('There is work in this browser')).toBeVisible();
     await expect(asked.getByRole('link', { name: 'Download what is here' })).toBeVisible();
     await expect(heading(tab)).toHaveText('Your site');

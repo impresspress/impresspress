@@ -400,7 +400,8 @@
 #open-says:not(:empty),
 #change-says:not(:empty),
 #open .dev-online__next + p,
-#change .dev-online__next + p {
+#change .dev-online__next + p,
+#change-question > div + p {
 	margin-top: var(--space-4);
 }
 

@@ -93,7 +93,7 @@ pub async fn handle(ctx: &dyn Context, msg: &Message) -> OutputStream {
                     "The site that is here now is online at " bdi #change-known {} ". This is \
                      another address."
                 }
-                p {
+                p #change-own {
                     strong { "Is this the address of your own site?" }
                     " What you change here is published there later, and there you type your key. \
                      If you do not know the address, leave everything as it is."

@@ -215,6 +215,26 @@ test('another address than the one of the site that is here is said', async (t) 
   assert.equal(first.find('elsewhere').hidden, true);
 });
 
+test('whether an address is their own is asked until the site here is online at it', async (t) => {
+  const online = { address: BAKERY, version: 4, published_at: MONDAY };
+  for (const [here, origin, isAsked] of [
+    [null, BAKERY, true],
+    [online, BAKERY, false],
+    // Something newer is online there.
+    [{ ...online, version: 3 }, BAKERY, false],
+    [online, 'https://bakery-example.com', true],
+    [online, 'https://www.bakery.example', true],
+    [online, 'https://bakery.example:8443', true],
+    [{ ...online, address: 'http://localhost:8090' }, 'https://localhost:8090', true],
+  ]) {
+    const it = page(t, { online: here });
+    await it.hand(undefined, { origin });
+    assert.equal(it.find('own').hidden, !isAsked, JSON.stringify([here, origin]));
+    assert.equal(it.find('ask').textContent, `Change ${new URL(origin).host} here?`);
+    t.mock.timers.reset();
+  }
+});
+
 test('work that is not online is spoken of, and only when it is lost', async (t) => {
   const files = { 'index.html': 'Mine' };
   for (const [here, contents, isLost] of [

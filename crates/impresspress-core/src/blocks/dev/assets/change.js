@@ -30,7 +30,7 @@ const NO_ANSWER =
 export function start(window) {
   const { document, location } = window;
   const find = (id) => document.getElementById(id);
-  const [page, says, refused, question, ask, host, size, elsewhere, known] = [
+  const [page, says, refused, question, ask, host, size, elsewhere, known, own] = [
     'change',
     'change-says',
     'change-refused',
@@ -40,6 +40,7 @@ export function start(window) {
     'change-size',
     'change-elsewhere',
     'change-known',
+    'change-own',
   ].map(find);
   const [begun, again, first, lost, press, keep, done, isHere] = [
     'change-begun',
@@ -85,6 +86,8 @@ export function start(window) {
     size.textContent = `version ${from.version}, ${inWords(files)}`;
     elsewhere.hidden = !online || isKnown;
     if (online) known.textContent = hostOf(online.address);
+    // Who has worked on the site there, or put it there, has answered this before.
+    own.hidden = isKnown;
     begun.hidden = !isBegun;
     first.hidden = isBegun;
     lost.hidden = !isLost;
