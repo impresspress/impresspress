@@ -30,6 +30,11 @@
             type: 'impresspress-site:files',
             protocol: 1,
             base,
+            // What the site said of that version, as far as it did.
+            published_at:
+              base === null
+                ? null
+                : (heard.findLast(({ version }) => version === base)?.published_at ?? ''),
             files: files.map(({ path, ...content }) => ({
               path,
               bytes: bytesOf(content).buffer,

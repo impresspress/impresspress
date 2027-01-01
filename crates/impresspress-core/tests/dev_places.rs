@@ -289,8 +289,7 @@ async fn whoever_comes_from_another_device_is_told_to_take_their_zip() {
     let ctx = site(&[("contact.html", FORM)]).await;
     let page = text(&page(&ctx).await);
     for on_the_phone in [
-        "Does your site run already, on this computer or at an address that starts with https://? \
-         Go to step 3",
+        "Does your site run already? Go to step 3",
         "Does the program run on another device? Then the address has to start with https://. \
          Without that, take the zip along.",
         "On the computer, open impresspress.org/build, press \"Put it online\" and follow \
@@ -324,9 +323,7 @@ async fn whose_site_runs_already_goes_straight_to_the_last_step() {
     let ctx = site(&[("contact.html", FORM)]).await;
     let html = page(&ctx).await;
     let link = html
-        .find(
-            "at an address that starts with https://? <a href=\"#online-step-3\">Go to step 3</a>",
-        )
+        .find("<p>Does your site run already? <a href=\"#online-step-3\">Go to step 3</a></p>")
         .expect("the way there");
     assert!(link < html.find("<p>You need:</p>").expect("what is needed"));
     assert!(html.contains("<h3 id=\"online-step-3\">3. Bring your site there</h3>"));

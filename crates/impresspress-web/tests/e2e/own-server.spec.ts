@@ -10,20 +10,20 @@ import {
   openZip,
   publish,
   replaceWholeSite,
+  signIn,
   siteFor,
   status,
   testWithTwoSites as test,
   write,
 } from './fixtures/owner-page';
 import {
-  addressOfSite,
   ARRIVED,
   changeThisSite,
   goToPutOnline,
   handOver,
   isOnline,
   openPutOnline,
-  pressPutOnline,
+  pressPublishTheChange,
   run,
   says,
 } from './fixtures/pages-workspace';
@@ -119,12 +119,12 @@ test('from the example to a server of its own, and on to a second one', async ({
     await changeThisSite(page);
     await rewrite(page, 'Sunday: closed', 'Sunday: 9:00 to 12:00');
     await goToPutOnline(page);
-    // It is still known where the site is.
-    await expect(addressOfSite(page)).toHaveValue(site.address);
-    await pressPutOnline(page, site);
+    await expect(page.getByRole('heading', { name: 'Your site is online' })).toBeVisible();
+    await expect(says(page)).toHaveText(new RegExp(`, as version 1 at localhost:${site.port}\\.`));
+    await pressPublishTheChange(page, site);
     await expect(heading(tab)).toHaveText('New pages for your site');
     await expect(tab.getByText('Changed (1)')).toBeVisible();
-    await replaceWholeSite(tab);
+    await expect(tab.getByLabel('Replace the whole site')).toHaveCount(0);
     await publish(tab, 2);
     await expect(says(page)).toHaveText(isOnline(site));
     await reads(visitor, site, 'Sunday: 9:00 to 12:00');
@@ -150,6 +150,103 @@ test('from the example to a server of its own, and on to a second one', async ({
     await findsMessage(there, message);
     await reads(visitor, other, 'Sunday: closed');
   });
+});
+
+/** Change the start page, and publish that from "Put it online" in `tab`. */
+async function publishesChange(
+  page: Page,
+  tab: Page,
+  site: LiveSite,
+  [from, to]: [string, string],
+  version: number,
+) {
+  await changeThisSite(page);
+  await rewrite(page, from, to);
+  await goToPutOnline(page);
+  await pressPublishTheChange(page, site);
+  await expect(tab.getByText('Changed (1)')).toBeVisible();
+  await expect(tab.getByLabel('Replace the whole site')).toHaveCount(0);
+  await publish(tab, version);
+  await expect(says(page)).toHaveText(isOnline(site));
+}
+
+test('a change goes online as the next version, and an old one is refused', async ({
+  page,
+  site,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(300_000);
+  const visitor = await (await browser.newContext()).newPage();
+  const owner = await page.context().newPage();
+  const { key } = await siteFor(owner, site, baseURL!);
+  await owner.close();
+  await openPutOnline(page);
+  const tab = await handOver(page, site);
+  await publish(tab, 1);
+  await expect(says(page)).toHaveText(isOnline(site));
+  await publishesChange(page, tab, site, [HOURS, 'Sunday: closed'], 2);
+
+  await test.step('another device puts something else online', async () => {
+    const there = await (await browser.newContext()).newPage();
+    await openPutOnline(there);
+    const tabThere = await handOver(there, site);
+    await signIn(tabThere, key);
+    await expect(heading(tabThere)).toHaveText('New pages for your site');
+    await replaceWholeSite(tabThere);
+    await publish(tabThere, 3);
+    await reads(visitor, site, HOURS);
+    await there.context().close();
+  });
+
+  await test.step('what follows the version before it is refused', async () => {
+    await changeThisSite(page);
+    await rewrite(page, 'Sunday: closed', 'Sunday: 9:00 to 12:00');
+    await goToPutOnline(page);
+    await pressPublishTheChange(page, site);
+    await expect(
+      tab.getByText(/^Version 3 has been online since .* Publishing them now would undo it\.$/),
+    ).toBeVisible();
+    await expect(button(tab, 'Publish')).toHaveCount(0);
+    await reads(visitor, site, HOURS);
+  });
+
+  await test.step('the way that the refusal names works', async () => {
+    await page.getByText('Your site did not take the change?').click();
+    await button(page, `Replace everything at localhost:${site.port}`).click();
+    await expect(heading(tab)).toHaveText('New pages for your site');
+    await replaceWholeSite(tab);
+    await publish(tab, 4);
+    await reads(visitor, site, 'Sunday: 9:00 to 12:00');
+  });
+
+  await test.step('and the next change is one again', async () => {
+    await publishesChange(page, tab, site, ['Sunday: 9:00 to 12:00', 'Sunday: open'], 5);
+    await reads(visitor, site, 'Sunday: open');
+  });
+});
+
+test('what goes online while the browser workspace is at another page is known there', async ({
+  page,
+  site,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(300_000);
+  const owner = await page.context().newPage();
+  await siteFor(owner, site, baseURL!);
+  await owner.close();
+  await openPutOnline(page);
+  const tab = await handOver(page, site);
+  await expect(says(page)).toHaveText(ARRIVED);
+  await changeThisSite(page);
+  await publish(tab, 1);
+
+  await goToPutOnline(page);
+  await expect(says(page)).toHaveText(isOnline(site));
+  await publishesChange(page, tab, site, [HOURS, 'Sunday: closed'], 2);
+  const visitor = await (await browser.newContext()).newPage();
+  await reads(visitor, site, 'Sunday: closed');
 });
 
 /**

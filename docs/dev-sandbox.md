@@ -149,7 +149,10 @@ own.
 - **It has a page about going online**, `/b/dev/online`: what the site is made of,
   the places that fit it with the best one first, what each needs, and the steps to
   start `impresspress site` on a computer of one's own. An agent reads the same
-  answer with `site_places` (`GET /b/dev/api/places`). The page leads to the packages
+  answer with `site_places` (`GET /b/dev/api/places`). Once the site went online
+  from here the page begins with `Publish the change`. Where that was, and as which
+  version, is a row of the workspace (`impresspress__dev__project`): the page reads it
+  with `GET /b/dev/api/project` and writes it with `PATCH`, and no tool does. The page leads to the packages
   of the latest release and to the instructions on `https://impresspress.org`.
 - **It holds the site to the policy for a site of pages.** So far the sandbox
   is the one place that applies it. Every answer of the site carries it as a

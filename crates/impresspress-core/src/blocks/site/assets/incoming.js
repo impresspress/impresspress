@@ -9,15 +9,18 @@
 //   sandbox answers a round once, however many of these it finds, because a
 //   tab that slept finds all of them when it wakes.
 // - `received`: a set of pages came.
-// - `published` with `version`: the pages of this sandbox are online as that
-//   version, and its next ones start from it. An undo is not told, because it
-//   can bring back pages that the sandbox never had.
+// - `published` with `round`, `version` and `published_at`: the pages that came in
+//   that round are online as that version, and the next ones of the sandbox start
+//   from it. An undo is not told, because it can bring back pages that the sandbox
+//   never had.
 //
 // The sandbox says:
 //
-// - `files` with `round`, `base` and `files`: pages, each `{path, bytes}`.
-//   `round` is the one that this answers, or `null` when nobody asked. `base`
-//   is the version they were made from, or `null` for a site of its own.
+// - `files` with `round`, `base`, `published_at` and `files`: pages, each
+//   `{path, bytes}`. `round` is the one that this answers, or `null` when nobody
+//   asked. `base` is the version they were made from, and `published_at` what this
+//   site said of when that went online: a site that was put back from a copy gives
+//   a number twice. Both are `null` for a site of its own.
 
 const PROTOCOL = 1;
 const MS_BETWEEN = 1000;
@@ -33,7 +36,11 @@ function isFiles(message) {
   return (
     message?.type === 'impresspress-site:files' &&
     message.protocol === PROTOCOL &&
-    (message.base === null || (Number.isSafeInteger(message.base) && message.base >= 0)) &&
+    (message.base === null
+      ? message.published_at === null
+      : Number.isSafeInteger(message.base) &&
+        message.base >= 0 &&
+        typeof message.published_at === 'string') &&
     Array.isArray(message.files) &&
     message.files.every(
       (file) => typeof file?.path === 'string' && file.bytes instanceof ArrayBuffer,
@@ -46,7 +53,7 @@ function isFiles(message) {
  * and only while that tab is at one of `addresses`. One set is taken for each
  * round of asking, and any that nobody asked for.
  *
- * `onFiles` gets `{from, base, files: [{path, bytes}]}` each time some come.
+ * `onFiles` gets `{from, round, base, published_at, files}` each time some come.
  * What this returns asks for them, every second for a minute. Then it calls
  * `onSilence`, and at once when there is no such tab.
  */
@@ -63,7 +70,8 @@ export function takeFiles({ window, addresses, onFiles, onSilence }) {
     if (data.round !== null) open = null;
     window.clearTimeout(timer);
     tell(window, origin, 'received');
-    return onFiles({ from: origin, base: data.base, files: data.files });
+    const { round, base, published_at, files } = data;
+    return onFiles({ from: origin, round, base, published_at, files });
   });
 
   return function ask() {

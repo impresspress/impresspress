@@ -340,7 +340,9 @@ impl Offer {
             | Route::MessagesScript
             | Route::Online
             | Route::OnlineScript
-            | Route::ApiPlaces => self.frames_site(),
+            | Route::ApiPlaces
+            | Route::ApiProject
+            | Route::ApiProjectWentOnline => self.frames_site(),
             // A download that runs has the form's program with it.
             Route::ApiExportForm | Route::ApiExportWithChoice => !self.compiles(),
             Route::Page

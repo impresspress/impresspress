@@ -64,6 +64,10 @@ export async function handOver(page: Page, site: LiveSite) {
   return tab;
 }
 
+/** Press the button that publishes what was changed since the last time. */
+export const pressPublishTheChange = (page: Page, site: LiveSite) =>
+  button(page, `Publish the change at localhost:${site.port}`).click();
+
 /** What the page says of the site that the pages go to. */
 export const says = (page: Page) => page.locator('#online-says');
 

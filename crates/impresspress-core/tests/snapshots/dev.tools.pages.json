@@ -2468,6 +2468,34 @@
         "additionalProperties": false,
         "description": "Response of `GET /b/dev/api/places`: this site, and each place where it can\ngo online.",
         "properties": {
+          "online": {
+            "additionalProperties": false,
+            "description": "Where your user last put it online from here. Null when they did not yet,\nor took a download to a web host, which nobody here knows of.",
+            "properties": {
+              "address": {
+                "description": "The address of that site.",
+                "type": "string"
+              },
+              "published_at": {
+                "description": "When that was, as the site says it.",
+                "type": "string"
+              },
+              "version": {
+                "description": "The number that the site gave the version.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "address",
+              "version",
+              "published_at"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "places": {
             "description": "Every place there is, the one that fits this site best first.",
             "items": {
@@ -2595,6 +2623,7 @@
         },
         "required": [
           "site",
+          "online",
           "places"
         ],
         "type": "object"

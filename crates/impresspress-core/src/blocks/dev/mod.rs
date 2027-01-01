@@ -92,6 +92,8 @@ pub mod page;
 #[cfg(feature = "block-dev")]
 pub mod places;
 #[cfg(feature = "block-dev")]
+pub mod project;
+#[cfg(feature = "block-dev")]
 mod room;
 #[cfg(feature = "block-dev")]
 pub mod scaffold;
@@ -267,6 +269,10 @@ pub enum Route {
     ApiExportWithChoice,
     /// `GET /b/dev/api/places` — the same as [`Self::Online`], for an agent.
     ApiPlaces,
+    /// `GET /b/dev/api/project` — where the site last went online from here.
+    ApiProject,
+    /// `PATCH /b/dev/api/project` — it went online.
+    ApiProjectWentOnline,
 }
 
 /// The block's HTTP surface: what `handle()` dispatches on and what the
@@ -538,6 +544,22 @@ pub const ROUTES: &[EndpointRoute<Route>] = &[
     EndpointRoute::admin(HttpMethod::Get, "/b/dev/api/places", Route::ApiPlaces)
         .summary("Where the site can go online")
         .output(response_schema_of::<contracts::SitePlaces>),
+    EndpointRoute::admin(HttpMethod::Get, project::PATH, Route::ApiProject)
+        .summary("Where the site last went online from this workspace")
+        .output(response_schema_of::<contracts::Project>),
+    EndpointRoute::admin(
+        HttpMethod::Patch,
+        project::PATH,
+        Route::ApiProjectWentOnline,
+    )
+    .summary("Remember where the site went online")
+    .description(
+        "For the page `/b/dev/online`, once the site says that the pages are online. Answers \
+             what is remembered then, which is a later publication when this is no news. A 409 \
+             says that the workspace holds another site by now.",
+    )
+    .input(request_schema_of::<contracts::Project>)
+    .output(response_schema_of::<contracts::Project>),
 ];
 
 /// A response builder pre-seeded with `Cache-Control: no-store`.
@@ -1043,6 +1065,8 @@ impl Block for DevBlock {
                 export::handle_export_with_choice(ctx, shared, input).await
             }
             Route::ApiPlaces => places::handle(ctx, shared).await,
+            Route::ApiProject => project::handle_read(ctx).await,
+            Route::ApiProjectWentOnline => project::handle_went_online(ctx, input).await,
         }
     }
 

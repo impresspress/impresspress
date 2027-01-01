@@ -22,7 +22,12 @@ const NOT_ON_THIS_DEVICE =
   'Only the computer where the program runs can open that address. Type one that starts with ' +
   'https://, or download your site here and take the zip to that computer.';
 
+const PROJECT = '/b/dev/api/project';
+
 const hostOf = (address) => new URL(address).host;
+
+const dateOf = (time) =>
+  new Date(time).toLocaleString(undefined, { dateStyle: 'long', timeStyle: 'short' });
 
 const hereAlone = (address) =>
   isOnThisComputer(address) ? ' Only this computer can open that address.' : '';
@@ -48,17 +53,28 @@ const SAYS = {
     'Your site could not be read here, so nothing was handed over. Load this page again, and ' +
     'then press again.',
   arrived: () =>
-    'The pages have arrived. Look at them there and press Publish. If your site says that it ' +
-    'waits for its owner, open the link the program printed, save your key, and go back to that ' +
-    'tab.',
+    'The pages have arrived. Look at them there and press Publish. Keep this page open until ' +
+    'then. If your site says that it waits for its owner, open the link the program printed, save ' +
+    'your key, and go back to that tab.',
   published: (address) => `Your site is online at ${hostOf(address)}.${hereAlone(address)}`,
-  // Nothing here knows whether the pages were changed since.
-  'published before': (address) =>
-    `Your pages went online at ${hostOf(address)}.${hereAlone(address)} What you changed since ` +
-    'then is not there until you put it online again.',
+  // Nothing here knows whether the pages were changed since, nor whether others
+  // went online from elsewhere.
+  before: (address, { version, published_at }) =>
+    `From here, your pages last went online on ${dateOf(published_at)}, as version ${version} at ` +
+    `${hostOf(address)}.${hereAlone(address)} What you changed since then is not there until you ` +
+    'publish the change.',
 };
 
-/** In the tab's own storage from the press on: `{address, state, detail}`. */
+/**
+ * In the tab's own storage from the press on: what is on its way to the site at
+ * `address`. Where the pages are online is not in here, but in the workspace
+ * (`/b/dev/api/project`).
+ *
+ * `started_at` is the site of this workspace that it is about. `isWhole` says that
+ * the pages are to replace all that is there, and `state` and `detail` what to
+ * say, `null` once the pages are online. `rounds` has those of `handOver` for each
+ * address: what went to one can still go online after a try of another.
+ */
 const HAND_OVER = 'impresspress-dev:hand-over';
 
 /** The zip is this site's own, and it kept its limits when it was written. */
@@ -127,56 +143,118 @@ export function start(window) {
   // A site without files has nothing to hand over yet.
   const form = find('online-hand-over');
   if (!form) return;
-  const [field, button, says, look, use, done] = [
+  const [field, button, says, look, use, others, refused, whole] = [
     'online-address',
     'online-bring',
     'online-says',
     'online-look',
     'online-use',
-    'online-done',
+    'online-elsewhere',
+    'online-refused',
+    'online-whole',
   ].map(find);
+  // `online` is what the workspace remembers: `{address, version, published_at}`
+  // of the last time its pages went online, or `null`.
+  const project = JSON.parse(form.dataset.project);
   // On a phone the site is not on this device.
   if (system === 'phone') field.value = '';
 
   let handing = null;
   let elsewhere = '';
+  let kept = JSON.parse(sessionStorage.getItem(HAND_OVER));
+  // The workspace began anew, and has another site.
+  if (kept?.started_at !== project.started_at) kept = null;
 
   function nameTheHost() {
     const { address } = siteAddress(field.value, location.origin);
-    button.textContent = address ? `Put it online at ${hostToRead(address, field.value)}` : 'Put it online';
+    const host = address ? ` at ${hostToRead(address, field.value)}` : '';
+    const isChange = address && address === project.online?.address;
+    button.textContent = `${isChange ? 'Publish the change' : 'Put it online'}${host}`;
+    // The way past a site that does not take a change is for that site alone.
+    refused.hidden = !isChange;
+    whole.textContent = `Replace everything${host}`;
   }
 
   function say(text, { wrong = false, shown = [] } = {}) {
-    says.textContent = text;
+    // A screen reader reads what is written here, also when it is the same.
+    if (says.textContent !== text) says.textContent = text;
     if (wrong) field.setAttribute('aria-invalid', 'true');
     else field.removeAttribute('aria-invalid');
-    for (const it of [look, use, done]) it.hidden = !shown.includes(it);
+    for (const it of [look, use]) it.hidden = !shown.includes(it);
   }
 
-  async function files() {
-    const answer = await window.fetch('/b/dev/api/export');
-    if (!answer.ok) throw new Error(`the export answered ${answer.status}`);
-    return (await readZip(await answer.blob(), NO_LIMITS)).files;
+  async function fetched(path, options) {
+    const answer = await window.fetch(path, options);
+    if (!answer.ok) throw new Error(`${path} answered ${answer.status}`);
+    return answer;
+  }
+
+  /** The pages for the site at `address`, and the version there that they start from. */
+  async function pagesFor(address, isWhole) {
+    // Asked first. So the files can only be newer than the version they name.
+    const now = await (await fetched(PROJECT)).json();
+    if (now.started_at !== project.started_at) throw new Error('another site is here now');
+    const start = !isWhole && now.online?.address === address ? now.online : null;
+    const zip = await (await fetched('/b/dev/api/export')).blob();
+    return {
+      base: start?.version ?? null,
+      published_at: start?.published_at ?? null,
+      files: (await readZip(zip, NO_LIMITS)).files,
+      after: now.online,
+    };
+  }
+
+  /**
+   * The workspace remembers that its pages are `online`. They were handed over
+   * when it remembered `after`.
+   */
+  async function remember(online, after) {
+    const { started_at } = project;
+    const answer = await window.fetch(PROJECT, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ started_at, online, after }),
+    });
+    // They were those of an earlier site, which nothing here follows.
+    if (answer.status === 409) return;
+    if (!answer.ok) throw new Error(`${PROJECT} answered ${answer.status}`);
+    project.online = (await answer.json()).online;
+    nameTheHost();
   }
 
   /** What to do with the site at `address` from now on, in the place of another. */
-  function handOverTo(address) {
+  function handOverTo(address, isWhole = false) {
     handing?.stop();
     field.value = address;
     nameTheHost();
-    handing = handOver({ window, address, files, onState: (...state) => show(address, ...state) });
+    const rounds = kept?.rounds ?? {};
+    const it = { started_at: project.started_at, address, isWhole, rounds, state: null };
+    const keep = (changes) => {
+      kept = Object.assign(it, changes);
+      sessionStorage.setItem(HAND_OVER, JSON.stringify(it));
+    };
+    handing = handOver({
+      window,
+      address,
+      rounds: rounds[address],
+      pages: () => pagesFor(address, it.isWhole),
+      onRounds: (open) => keep({ rounds: { ...rounds, [address]: open } }),
+      onPublished: (version, after) => remember({ address, ...version }, after),
+      onState(state, detail) {
+        // The others are over once this page is loaded again.
+        if (['waiting', 'elsewhere', 'arrived'].includes(state)) keep({ state, detail });
+        if (state === 'published') keep({ isWhole: false, state: null, detail: null });
+        show(address, state, detail);
+      },
+    });
     return handing;
   }
 
   function show(address, state, detail) {
-    // The others are over once this page is loaded again.
-    if (['waiting', 'elsewhere', 'arrived', 'published'].includes(state)) {
-      sessionStorage.setItem(HAND_OVER, JSON.stringify({ address, state, detail }));
-    }
     if (state === 'elsewhere') elsewhere = detail.address;
     look.href = `${address}/`;
     say(SAYS[state](address, detail), {
-      shown: { elsewhere: [use], published: [look, done], 'published before': [look, done] }[state],
+      shown: { elsewhere: [use], published: [look], before: [look] }[state],
     });
   }
 
@@ -191,9 +269,10 @@ export function start(window) {
     }
     nameTheHost();
     const { address } = siteAddress(field.value, location.origin);
-    if (hadMore) say(ONLY_THE_ADDRESS);
-    else if (system === 'phone' && address && isOnThisComputer(address)) {
-      say(NOT_ON_THIS_DEVICE, { wrong: true });
+    const isElsewhere = system === 'phone' && address && isOnThisComputer(address);
+    if (hadMore || isElsewhere) {
+      const both = [hadMore && ONLY_THE_ADDRESS, isElsewhere && NOT_ON_THIS_DEVICE];
+      say(both.filter(Boolean).join(' '), { wrong: isElsewhere });
     } else if (field.getAttribute('aria-invalid')) say('');
   });
 
@@ -202,6 +281,7 @@ export function start(window) {
     const { address, problem } = siteAddress(field.value, location.origin);
     if (problem) {
       say(problem, { wrong: true });
+      if (others) others.open = true;
       return field.focus();
     }
     handOverTo(address).open();
@@ -211,20 +291,17 @@ export function start(window) {
     button.focus();
     handOverTo(elsewhere).open();
   });
-  done.addEventListener('click', () => {
-    handing.stop();
-    sessionStorage.removeItem(HAND_OVER);
-    say('');
-    button.focus();
-  });
+  whole.addEventListener('click', () => handOverTo(project.online.address, true).open());
 
   // The site asks the page that opened it, also after that was loaded again.
-  const kept = JSON.parse(sessionStorage.getItem(HAND_OVER));
   if (kept) {
-    const handedOver = handOverTo(kept.address);
+    const handedOver = handOverTo(kept.address, kept.isWhole);
     if (kept.state === 'waiting') handedOver.wait();
-    else if (kept.state === 'published') show(kept.address, 'published before');
-    else show(kept.address, kept.state, kept.detail);
+    else if (kept.state) show(kept.address, kept.state, kept.detail);
+  }
+  if (project.online && !kept?.state) {
+    field.value = project.online.address;
+    show(project.online.address, 'before', project.online);
   }
   nameTheHost();
 }

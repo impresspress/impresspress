@@ -5,6 +5,11 @@
 // The files go to exactly one address, and only when a page there asks. It asks
 // again and again with the number of a round. A round is answered once, however
 // many of these a tab finds that slept meanwhile.
+//
+// Once they are online the site says so, with the number of the round they came
+// in. So it is known which pages that were, also when it is said late, twice, or
+// after this page was loaded again. Anything else that is said to be online is
+// not from here.
 
 import { siteAddress } from './address.js';
 import { canReadZips } from './unzip.js';
@@ -16,8 +21,17 @@ const MS_UNTIL_SILENT = 20_000;
 const TAB = 'impresspress-site';
 
 /**
- * Hand over what `files()` gives, a promise of `[{path, bytes}]`, to the site at
- * `address`, whenever it asks from now on.
+ * Hand over what `pages()` gives to the site at `address`, whenever it asks from
+ * now on. That is a promise of `{base, published_at, files, after}`: the version of
+ * that site they were made from and when it went online, or `null` for both, the
+ * files, `[{path, bytes}]`, and something to know them by, which stays here.
+ *
+ * `rounds` are the ones that were answered earlier and may still go online, the
+ * oldest first, as `{round, after}`. `onRounds` is told them whenever they change,
+ * before the pages leave. `onPublished` is told `{version, published_at}` and that
+ * `after` once pages of one of them are online. It returns a promise, and until
+ * that is kept the site gets no other pages. When it is broken, the round still
+ * counts as open.
  *
  * `onState` is told what became of it, by one of these names:
  *
@@ -35,8 +49,18 @@ const TAB = 'impresspress-site';
  * `open` opens the site, and has to be called in a press on a button. Without
  * it, a site is answered that this page opened before it was loaded again.
  */
-export function handOver({ window, address, files, onState }) {
+export function handOver({
+  window,
+  address,
+  pages,
+  rounds = [],
+  onRounds,
+  onPublished,
+  onState,
+}) {
   const answered = new Set();
+  let open = [...rounds];
+  let remembering = Promise.resolve();
   let tab = null;
   // The files as they were at the press. A phone can stop this page right after
   // it, and then they are here for the first answer. Any other gets them anew.
@@ -57,13 +81,13 @@ export function handOver({ window, address, files, onState }) {
     timer = window.setTimeout(() => say('silent'), MS_UNTIL_SILENT);
   }
 
-  function open() {
+  function openSite() {
     if (!canReadZips()) return say('old');
     tab = window.open(`${address}/b/site`, TAB);
     if (!tab) return say('blocked');
     // The tab of an earlier press can be behind this one.
     tab.focus();
-    read = files();
+    read = pages();
     // It is said when the site asks for them.
     read.catch(() => {});
     wait();
@@ -72,18 +96,44 @@ export function handOver({ window, address, files, onState }) {
   async function answer(source, round) {
     answered.add(round);
     if (!['arrived', 'published'].includes(state)) say('waiting');
-    let pages;
+    await remembering;
+    let handed;
     try {
-      pages = await (read ?? files());
+      handed = await (read ?? pages());
     } catch {
       return say('unread');
     } finally {
       read = null;
     }
     if (isStopped) return;
-    // No version of the site: these pages are a site of their own.
-    const message = { protocol: PROTOCOL, round, base: null, files: pages };
-    source.postMessage({ type: 'impresspress-site:files', ...message }, address);
+    const { base, published_at, files, after } = handed;
+    setOpen([...open, { round, after }]);
+    const type = 'impresspress-site:files';
+    const message = { type, protocol: PROTOCOL, round, base, published_at, files };
+    source.postMessage(message, address);
+  }
+
+  function setOpen(now) {
+    open = now;
+    if (!isStopped) onRounds(now);
+  }
+
+  /** Pages that were handed over in `round` are online. */
+  async function published({ round, version, published_at }) {
+    const place = () => open.findIndex((it) => it.round === round);
+    const known = open[place()];
+    if (!known) return;
+    // They were read before this was known.
+    read = null;
+    const remembered = remembering.then(() => onPublished({ version, published_at }, known.after));
+    remembering = remembered.then(
+      // What was handed over before them does not go online any more.
+      () => setOpen(open.slice(place() + 1)),
+      () => {},
+    );
+    await remembering;
+    // After a press, what went online before it is no news.
+    if (!tab || answered.has(round)) say('published');
   }
 
   function hear({ source, origin, data }) {
@@ -103,13 +153,13 @@ export function handOver({ window, address, files, onState }) {
     } else if (data.type === 'impresspress-site:received') {
       say('arrived');
     } else if (data.type === 'impresspress-site:published') {
-      say('published');
+      return published(data);
     }
   }
 
   window.addEventListener('message', hear);
   return {
-    open,
+    open: openSite,
     wait,
     stop() {
       isStopped = true;

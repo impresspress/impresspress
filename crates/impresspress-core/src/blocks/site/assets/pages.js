@@ -37,6 +37,11 @@ const AFTER_THE_ZIP =
   'New pages came from the tab where you built your site. You see them after these.';
 const NO_START_PAGE =
   'These pages have no start page (index.html), so the address of your site will show nothing.';
+const NOT_TAKEN_OVER =
+  'Nothing was changed. Look at what is online now, and put what you want to keep of it into your ' +
+  'pages too. Then go to the page "Put it online" where you built your site, open "Your site did ' +
+  'not take the change?" and press the button there. Your pages then replace everything that is ' +
+  'online, once you say so here.';
 const ALREADY_ONLINE = 'Nothing changed: these pages are already online.';
 const TAKES_LONG =
   'This takes unusually long. You can go on waiting, or load this page again. That is safe: ' +
@@ -69,6 +74,13 @@ const ROUNDS = 3;
 
 /** In the tab's own storage while there are pages that are not online yet. */
 const HAS_PAGES = 'impresspress-site:has-pages';
+
+/**
+ * In the tab's own storage: what the sandbox was last told of a publication, as
+ * `[address, message]`.
+ */
+const TOLD = 'impresspress-site:told';
+const MS_UNTIL_TOLD_AGAIN = 5000;
 
 /** `files` as the site is told of them, without their content. */
 function entries(files) {
@@ -129,8 +141,9 @@ export function newPages(page) {
   // How many sets of pages came.
   let arrivals = 0;
   // The newest set, until it is online or dropped: the address of the sandbox it
-  // is `from`, or `null` and the name of its `zip`, the version it was made from,
-  // its files, and the how manieth it is.
+  // is `from`, or `null` and the name of its `zip`, the `round` it came in, the
+  // version it was made from and when that was published, its files, and the how
+  // manieth it is.
   let held = null;
   // While a zip is `held`: the newest set of the sandbox, which is shown after it.
   let waiting = null;
@@ -147,8 +160,22 @@ export function newPages(page) {
   // What is said about pages while there are none.
   let expected = '';
 
+  /**
+   * Say once more what the sandbox was last told of a publication. Its tab can
+   * have been at another page, or a phone have thrown it away, and then nobody
+   * heard it. It knows by the round whether this is news.
+   */
+  function tellAgain() {
+    const told = JSON.parse(window.sessionStorage.getItem(TOLD));
+    if (told && addresses.includes(told[0])) tell(window, told[0], 'published', told[1]);
+  }
+
   /** Ask the sandbox for its pages, if this tab has or had to do with one. */
   function expect() {
+    tellAgain();
+    window.setInterval(tellAgain, MS_UNTIL_TOLD_AGAIN);
+    // Nothing runs in a phone's tab any more soon after it is left.
+    document.addEventListener('visibilitychange', tellAgain);
     const ask = takeFiles({
       window,
       addresses,
@@ -191,13 +218,17 @@ export function newPages(page) {
   const howToSee = () => (page.state() === 'waiting' ? KEY_FIRST : SEE_THEM);
 
   /** Keep the pages that came, and show them unless the owner is busy. */
-  async function receive({ from, base, files }) {
+  async function receive({ from, round, base, published_at, files }) {
     const arrival = (arrivals += 1);
     expected = '';
-    const came = { from, base, arrival, files: await listOf(files) };
+    const came = { from, round, base, published_at, arrival, files: await listOf(files) };
     if (arrival !== arrivals) return;
     const isLikeThese = (other) =>
-      other && from === other.from && base === other.base && areSame(came.files, other.files);
+      other &&
+      from === other.from &&
+      base === other.base &&
+      published_at === other.published_at &&
+      areSame(came.files, other.files);
     if (isLikeThese(held) || isLikeThese(waiting)) return;
     window.sessionStorage.setItem(HAS_PAGES, 'yes');
     if (hasZip()) {
@@ -272,13 +303,18 @@ export function newPages(page) {
         for (const base of it.bases) bases.add(base);
       }
     }
-    return { from: mine.from, bases, files: entries(mine.files), number: null, arrivals: 0 };
+    const { from, round } = mine;
+    return { from, round, bases, files: entries(mine.files), number: null, arrivals: 0 };
   }
 
-  /** The set `it` is online, as the version `number`. */
-  function isOnline(it, number, text) {
+  /** The set `it` is online, as that version. */
+  function isOnline(it, { number, published_at }, text) {
     sent = [{ ...it, number, arrivals }];
-    if (it.from) tell(window, it.from, 'published', { version: number });
+    if (it.from) {
+      const news = { round: it.round, version: number, published_at };
+      window.sessionStorage.setItem(TOLD, JSON.stringify([it.from, news]));
+      tell(window, it.from, 'published', news);
+    }
     page.keepNews(text);
     if (held?.from === it.from && areSame(held.files, it.files)) letGo(held);
   }
@@ -289,7 +325,7 @@ export function newPages(page) {
    */
   function recognise(live) {
     const it = sent.find(({ number, files }) => !number && live && areSame(files, live.files));
-    if (it) isOnline(it, live.number, published(live.number));
+    if (it) isOnline(it, live, published(live.number));
   }
 
   /**
@@ -301,7 +337,7 @@ export function newPages(page) {
     if (!live) return 'live';
     // The site was put back from a copy that is older than these pages. It can
     // have gone on since, and then its versions have the same numbers.
-    const isOther = !from && base === live.number && published_at !== live.published_at;
+    const isOther = base === live.number && published_at !== live.published_at;
     if (base > live.number || isOther) return 'other';
     if (base === live.number) return 'live';
     const starts = [base];
@@ -341,7 +377,7 @@ export function newPages(page) {
     }
     const isSame = [check.added, check.changed, check.removed].every((it) => it.length === 0);
     if (isSame && check.missing.length === 0) {
-      isOnline(toSend(mine, live), live.number, ALREADY_ONLINE);
+      isOnline(toSend(mine, live), live, ALREADY_ONLINE);
       return page.showSite();
     }
     const start = isSame ? 'live' : startOf(mine, live);
@@ -352,7 +388,7 @@ export function newPages(page) {
           `Version ${live.number} has been online since ${dateOf(live.published_at)}, after these pages ` +
           'were started. Publishing them now would undo it.',
         refused: [],
-        next: 'To publish your change too, make it again in pages that start from what is online now.',
+        next: NOT_TAKEN_OVER,
       });
     }
     showChanges(mine, live, check, start);
@@ -479,7 +515,7 @@ export function newPages(page) {
       const asked = { base: live?.number ?? 0, files: set.files };
       const { status, says } = await page.ask('POST', 'versions', asked);
       if (status === 200 || status === 201) {
-        isOnline(set, says.number, published(says.number));
+        isOnline(set, says, published(says.number));
         return page.showSite();
       }
       if (status === 401) return page.signedOut();
