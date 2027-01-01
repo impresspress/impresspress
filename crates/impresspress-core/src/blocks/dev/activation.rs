@@ -443,12 +443,18 @@ async fn compose(
     id: &str,
     mut cause: GenerationCause,
     intent: ActivationIntent,
+    state: &RuntimeState,
     previous: Option<&(GenerationRow, GenerationManifest)>,
 ) -> Result<Composed, ActivationError> {
     let active_blocks =
         || previous.map_or_else(Vec::new, |(_row, manifest)| manifest.blocks.clone());
     let mut rows = Vec::new();
-    let mut brought_by = previous.and_then(|(row, _manifest)| row.brought_by.clone());
+    let mut brought_by = match previous {
+        Some((row, _manifest)) => row.brought_by.clone(),
+        // Which site was here cannot be read any more, so it is taken for
+        // another than each that is known.
+        None => state.was_ever_live().then(|| id.to_string()),
+    };
     let mut holds = false;
     let manifest = match intent {
         ActivationIntent::SiteOnly => {
@@ -820,7 +826,16 @@ async fn activate(
         cause,
         brought_by,
         holds,
-    } = compose(ctx, &composing, &id, cause, intent, previous.as_ref()).await?;
+    } = compose(
+        ctx,
+        &composing,
+        &id,
+        cause,
+        intent,
+        &state,
+        previous.as_ref(),
+    )
+    .await?;
     #[cfg(not(feature = "block-dev"))]
     let (ActivationIntent::Seed { mut manifest, rows }, brought_by, holds) = (intent, None, false);
     manifest.identify(id.clone(), state.active_generation_id.clone());
@@ -909,10 +924,11 @@ impl Staged<'_> {
     }
 
     /// Whether another site is here from its commit on ([`repo::project`]).
+    /// So it is, too, where nothing says which site was here before.
     #[cfg(feature = "block-dev")]
     fn begins(&self) -> bool {
-        let before = self.previous.and_then(|(row, _)| row.brought_by.as_ref());
-        before != self.row.brought_by.as_ref()
+        self.previous
+            .is_none_or(|(before, _)| before.brought_by != self.row.brought_by)
     }
 }
 

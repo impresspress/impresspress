@@ -3505,18 +3505,20 @@ export interface paths {
                              * @description The guide of the site this sandbox started with, as Markdown: the CSS
                              *     framework it ships, the page skeleton, what a write refuses, and,
                              *     where there is a shop, the storefront element and the catalog API.
-                             *     Read it before writing under `site/`. Null when the seed carried none.
+                             *     Read it before writing under `site/`. Null when the seed carried none
+                             *     and while another site is here.
                              */
                             site_markdown: string | null;
                             /**
                              * @description The task this template was designed to walk an agent through, as the
-                             *     workspace page suggests it. Empty when the template suggests none or
-                             *     the sandbox carries no seed.
+                             *     workspace page suggests it. Empty when the template suggests none,
+                             *     the sandbox carries no seed, or another site is here.
                              */
                             suggested_prompt: string;
                             /**
                              * @description The template this sandbox was seeded from (`dev_status.template`), or
-                             *     null when the seed carried no sandbox block.
+                             *     null when the seed carried no sandbox block and while another site is
+                             *     here.
                              */
                             template: string | null;
                             /**
@@ -3713,8 +3715,8 @@ export interface paths {
                             };
                             /**
                              * @description The template this sandbox was seeded from, or null when the seed
-                             *     carried no sandbox block. What an agent reads to know which guide
-                             *     `dev_read_reference.site_markdown` will be.
+                             *     carried no sandbox block and while another site is here. What an agent
+                             *     reads to know which guide `dev_read_reference.site_markdown` will be.
                              */
                             template: string | null;
                             /**

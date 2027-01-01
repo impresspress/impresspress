@@ -3,8 +3,9 @@
 //!
 //! `started_at` is when the version was made that the site came with, and it
 //! begins anew whenever the version that goes live is of another site than the
-//! one before it (`super::generations::GenerationRow::brought_by`). So what is
-//! known of one site is never taken for the other's.
+//! one before it (`super::generations::GenerationRow::brought_by`), or nothing
+//! can be read of that one. So what is known of one site is never taken for the
+//! other's.
 //!
 //! Workspace only (`block-dev`): a site that runs elsewhere has the migration
 //! and never reads the row.

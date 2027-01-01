@@ -9,7 +9,7 @@ use impresspress_core::{
     blocks::dev::{
         activation, blobs,
         offer::SITE,
-        repo::{generations, seed_info},
+        repo::{generations, runtime_state, seed_info},
         test_support::{dev_get, dev_post, FakeControl},
         tools::SELECTIONS,
         Offer,
@@ -633,46 +633,115 @@ async fn a_clock_that_is_set_back_does_not_hide_which_site_came_first() {
     }
 }
 
-/// What came with the workspace is about the example in it, and not about what
-/// somebody brought. It is there again with each version of the example.
-#[tokio::test]
-async fn what_is_said_of_the_example_is_not_said_of_another_site() {
-    let ctx = workspace().await;
+/// Say that the site of `ctx` came as an example.
+async fn example(ctx: &TestContext) {
     let seed = seed_info::SeedInfo {
         template: "bakery".into(),
         suggested_prompt: "Make it mine.".into(),
         guide_markdown: "# Your example site".into(),
         llms_text: None,
     };
-    seed_info::write(&ctx, &seed).await.expect("a seed");
-    let said = || async {
-        let reference = output_json(dev_get(&ctx, "/b/dev/api/reference").await).await;
-        let status = output_json(dev_get(&ctx, "/b/dev/api/status").await).await;
-        let page = output_html(dev_get(&ctx, "/b/dev").await).await;
-        (
-            reference["site_markdown"].clone(),
-            reference["suggested_prompt"].clone(),
-            [reference["template"].clone(), status["template"].clone()],
-            [
-                "Make it mine.",
-                "What you can tell your agent",
-                "site_markdown",
-            ]
-            .map(|it| page.contains(it)),
-        )
-    };
-    let of_the_example = (
+    seed_info::write(ctx, &seed).await.expect("a seed");
+}
+
+/// What the answers and the page have of the example.
+type Said = (Value, Value, [Value; 2], [bool; 3]);
+
+async fn said(ctx: &TestContext) -> Said {
+    let reference = output_json(dev_get(ctx, "/b/dev/api/reference").await).await;
+    let status = output_json(dev_get(ctx, "/b/dev/api/status").await).await;
+    let page = output_html(dev_get(ctx, "/b/dev").await).await;
+    (
+        reference["site_markdown"].clone(),
+        reference["suggested_prompt"].clone(),
+        [reference["template"].clone(), status["template"].clone()],
+        [
+            "Make it mine.",
+            "What you can tell your agent",
+            "site_markdown",
+        ]
+        .map(|it| page.contains(it)),
+    )
+}
+
+fn of_the_example() -> Said {
+    (
         json!("# Your example site"),
         json!("Make it mine."),
         [json!("bakery"), json!("bakery")],
         [true; 3],
-    );
-    let of_another = (
+    )
+}
+
+fn of_another() -> Said {
+    (
         Value::Null,
         json!(""),
         [Value::Null, Value::Null],
         [false; 3],
-    );
+    )
+}
+
+/// A start at which the row of the live version cannot be read any more.
+async fn start_without_the_live_row(ctx: &TestContext) {
+    let live = newest(ctx).await;
+    let row = wafer_block::wire::database::BatchWrite::Update {
+        collection: generations::TABLE.to_string(),
+        id: live,
+        data: [("site_manifest_json".to_string(), json!("damaged"))].into(),
+    };
+    wafer_core::clients::database::batch(ctx, vec![row])
+        .await
+        .expect("damage the row");
+    activation::converge_on_boot(ctx, &ctx.dev_shared())
+        .await
+        .expect("a start");
+    let state = runtime_state::read(ctx).await.expect("the journal");
+    assert_eq!(state.active_generation_id, None);
+}
+
+/// Nothing says then which site was here. So neither the site somebody goes
+/// back to nor a change is taken for that one, and the example's texts are not
+/// said of it.
+#[tokio::test]
+async fn a_site_that_cannot_be_read_any_more_passes_nothing_on() {
+    for example_is_lost in [false, true] {
+        let ctx = workspace().await;
+        example(&ctx).await;
+        let bread = newest(&ctx).await;
+        write(&ctx, "new.html", "new", None).await;
+        if !example_is_lost {
+            open(&ctx, SHOES).await;
+        }
+        went_online(&ctx, "https://shoes.example", 1).await;
+        start_without_the_live_row(&ctx).await;
+        assert_eq!(said(&ctx).await, of_another());
+
+        // Back at once, and after a change of what is here.
+        for changed in [false, true] {
+            if changed {
+                went_online(&ctx, "https://shoes.example", 1).await;
+                start_without_the_live_row(&ctx).await;
+                write(&ctx, "more.html", "more", None).await;
+                assert_eq!(said(&ctx).await, of_another());
+                assert_eq!(project(&ctx).await["online"], Value::Null);
+                went_online(&ctx, "https://shoes.example", 1).await;
+            }
+            assert_eq!(go_back(&ctx, &bread).await, 200);
+            assert_eq!(project(&ctx).await["online"], Value::Null, "{changed}");
+            assert_eq!(said(&ctx).await, of_the_example());
+        }
+    }
+}
+
+/// What came with the workspace is about the example in it, and not about what
+/// somebody brought. It is there again with each version of the example.
+#[tokio::test]
+async fn what_is_said_of_the_example_is_not_said_of_another_site() {
+    let ctx = workspace().await;
+    example(&ctx).await;
+    let said = || said(&ctx);
+    let (of_the_example, of_another) = (of_the_example(), of_another());
 
     assert_eq!(said().await, of_the_example);
     let bread = newest(&ctx).await;
