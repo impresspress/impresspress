@@ -5,6 +5,7 @@
 
 use impresspress_core::{
     blocks::dev::{
+        scaffold,
         test_support::{dev_get, dev_post, FakeControl},
         tools::SELECTIONS,
         Offer,
@@ -136,6 +137,26 @@ async fn the_workspace_says_that_its_site_is_online() {
         "tell it what to change.",
     ] {
         assert!(page.contains(said), "{said}: {page}");
+    }
+}
+
+/// The page of the workspace has the title of the button at the site: an assistant
+/// reads at which of the two its user has to press.
+#[test]
+fn an_assistant_reads_what_helps_when_the_site_refuses_a_change() {
+    let paragraph = scaffold::PAGES_REFERENCE
+        .split("\n\n")
+        .map(|it| it.replace('\n', " "))
+        .find(|it| it.contains("site refuse the change"))
+        .expect("a paragraph about it");
+    for said in [
+        "something newer is online",
+        "\"Change this site\" at their site",
+        "not here",
+        "make the change again",
+        "\"Replace everything\" would undo",
+    ] {
+        assert!(paragraph.contains(said), "{said}: {paragraph}");
     }
 }
 

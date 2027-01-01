@@ -726,12 +726,19 @@ test('a page that is loaded again goes on', async () => {
   assert.equal(said(again), 'Your site is online at bakery.example.');
 });
 
-/** What is said of the last time, with the date as this browser writes it. */
-const last = (version, host, more = '') =>
-  `The site here is version ${version} of ${host}, online since ${new Date(MONDAY).toLocaleString(
-    undefined,
-    { dateStyle: 'long', timeStyle: 'short' },
-  )}.${more} What you changed here since then is not online until you publish the change.`;
+/**
+ * Said of the last time, in `tab`: which version the pages here follow, of which
+ * site and when, and not that this version is what is online now.
+ */
+function saysLast(tab, version, host) {
+  const text = said(tab);
+  const date = new Date(MONDAY).toLocaleString(undefined, { dateStyle: 'long', timeStyle: 'short' });
+  for (const it of [`version ${version} of ${host}`, date, 'not online until you publish']) {
+    assert.ok(text.includes(it), text);
+  }
+  assert.match(text, /Only your site knows whether something newer is online/);
+  assert.doesNotMatch(text, /online since/);
+}
 
 test('the workspace knows which pages are online, and not what was changed since', async () => {
   const store = workspace();
@@ -750,13 +757,15 @@ test('what is online is said from the workspace, in every tab', async () => {
   first.paste(BAKERY);
   await publish(first, BAKERY, 1, 4);
   const other = page(LINUX, { store });
-  assert.equal(said(other), last(4, 'bakery.example'));
+  saysLast(other, 4, 'bakery.example');
+  assert.doesNotMatch(said(other), /Only this computer/);
   assert.deepEqual(other.offered(), ['look']);
   assert.equal(other.find('look').href, `${BAKERY}/`);
 
   const here = workspace({ online: { address: 'http://localhost:8090', version: 1, published_at: MONDAY } });
-  const more = ' Only this computer can open that address.';
-  assert.equal(said(page(LINUX, { store: here })), last(1, 'localhost:8090', more));
+  const alone = page(LINUX, { store: here });
+  saysLast(alone, 1, 'localhost:8090');
+  assert.match(said(alone), /Only this computer can open that address\./);
 });
 
 test('the workspace has the last word on what is online, and not the tab', async () => {
@@ -768,7 +777,7 @@ test('the workspace has the last word on what is online, and not the tab', async
   // Published from another tab since.
   store.online = { address: WWW, version: 2, published_at: MONDAY };
   const again = page(LINUX, { store, kept });
-  assert.equal(said(again), last(2, 'www.bakery.example'));
+  saysLast(again, 2, 'www.bakery.example');
   assert.equal(again.find('address').value, WWW);
   assert.equal(again.find('bring').textContent, 'Publish the change at www.bakery.example');
 });

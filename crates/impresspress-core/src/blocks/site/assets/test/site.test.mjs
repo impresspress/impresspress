@@ -1359,7 +1359,10 @@ test('an outdated start offers no way past', async () => {
     tab.find('[data-why]').textContent,
     sentence`^Version 3 has been online since ${DATE}, after these pages were started\. Publishing them now would undo it\.$`,
   );
-  assert.match(tab.find('[data-next]').textContent, /^Nothing was changed\. Press "Change this site"/);
+  // The button is at this site, which is named: another page has the same title.
+  const next = tab.find('[data-next]').textContent;
+  assert.ok(next.includes(`"Change this site" below, here at ${tab.window.location.host}.`), next);
+  assert.match(next, /asks whether the newer pages may replace yours/);
   await tab.press('drop');
   assert.equal(tab.state(), 'open');
 

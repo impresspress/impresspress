@@ -799,7 +799,9 @@ pub struct WentOnline {
 pub struct Publication {
     /// The address of that site.
     pub address: String,
-    /// The number that the site gave the version.
+    /// The number that the site gave the version. The pages here started from it
+    /// or went online as it. Only the site knows whether a newer one is online
+    /// now.
     pub version: i64,
     /// When that was, as the site says it.
     pub published_at: String,
