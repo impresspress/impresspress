@@ -10,6 +10,7 @@ const FILES = {
   protocol: 1,
   round: null,
   base: null,
+  published_at: null,
   files: [{ path: 'index.html', bytes: new ArrayBuffer(3) }],
 };
 
@@ -82,6 +83,9 @@ test('what is not a set of files is ignored', (t) => {
     { ...FILES, base: undefined },
     { ...FILES, base: '3' },
     { ...FILES, base: -1 },
+    { ...FILES, base: 3 },
+    { ...FILES, published_at: '2026-12-30T14:05:00Z' },
+    { ...FILES, base: 3, published_at: 5 },
     { ...FILES, files: { 0: FILES.files[0] } },
     { ...FILES, files: [null] },
     { ...FILES, files: [{ path: 'index.html', bytes: 'text' }] },
@@ -109,7 +113,9 @@ test('it asks until it is answered and then stops', (t) => {
 
   tab.said.length = 0;
   tab.hear({ data: { ...FILES, round } });
-  assert.deepEqual(tab.taken, [{ from: SANDBOX, base: null, files: FILES.files }]);
+  assert.deepEqual(tab.taken, [
+    { from: SANDBOX, round, base: null, published_at: null, files: FILES.files },
+  ]);
   const received = { type: 'impresspress-site:received', protocol: 1 };
   assert.deepEqual(tab.said, [[SANDBOX, received]]);
   pass(t, 100);
@@ -117,7 +123,7 @@ test('it asks until it is answered and then stops', (t) => {
   assert.equal(tab.silences(), 0);
 
   // The sandbox may have more later.
-  tab.hear({ data: { ...FILES, base: 4 } });
+  tab.hear({ data: { ...FILES, base: 4, published_at: '2026-12-30T14:05:00Z' } });
   assert.equal(tab.taken[1].base, 4);
 });
 

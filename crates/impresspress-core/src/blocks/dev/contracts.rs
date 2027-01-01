@@ -750,8 +750,34 @@ pub struct ExportForm {
 pub struct SitePlaces {
     /// What was counted about the site as it is now.
     pub site: SiteFacts,
+    /// Where your user last put it online from here. Null when they did not yet,
+    /// or took a download to a web host, which nobody here knows of.
+    pub online: Option<Publication>,
     /// Every place there is, the one that fits this site best first.
     pub places: Vec<PlaceFit>,
+}
+
+/// Response of `GET /b/dev/api/project` and both sides of `PATCH`: which site the
+/// workspace holds, and where it went online from here.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Project {
+    /// When the site was begun. A workspace that starts anew has another one.
+    pub started_at: String,
+    /// The last time it went online, or null.
+    pub online: Option<Publication>,
+}
+
+/// A version of a site that runs on its owner's computer.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Publication {
+    /// The address of that site.
+    pub address: String,
+    /// The number that the site gave the version.
+    pub version: i64,
+    /// When that was, as the site says it.
+    pub published_at: String,
 }
 
 /// What was counted about the site as it is now.

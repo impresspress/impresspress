@@ -29,6 +29,7 @@ It has its own /llms.txt.
   this site, what is needed, and the steps.
 - Putting it online is up to your user. They type the address of their site,
   press "Put it online" here and "Publish" there, or they press "Download".
+  After a later change they press "Publish the change" on the same page.
 - A site on a computer of their own is seen by others only with a web address of
   their own (a domain) and https.
 - Never ask for the key to their site or for the link that makes it, and leave

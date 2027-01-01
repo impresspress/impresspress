@@ -8,11 +8,11 @@
 use wafer_run::{context::Context, ErrorCode, OutputStream};
 
 use super::{
-    contracts::{Fits, PlaceFit, PlaceId, SiteFacts, SitePlaces},
+    contracts::{Fits, PlaceFit, PlaceId, Publication, SiteFacts, SitePlaces},
     export::{form_in, Live, Refusal},
     no_store, no_store_error,
     offer::SITE,
-    online, DevShared,
+    online, repo, DevShared,
 };
 
 /// `GET /b/dev/api/places`.
@@ -34,7 +34,9 @@ pub(super) fn cannot_be_read(lost: &str) -> String {
 
 /// Every place for the site as it is now.
 pub(super) async fn places(ctx: &dyn Context, shared: &DevShared) -> Result<SitePlaces, Refusal> {
-    Ok(judge(facts(ctx, shared).await?))
+    let site = facts(ctx, shared).await?;
+    let project = repo::project::read(ctx).await.map_err(Refusal::Internal)?;
+    Ok(judge(site, project.online))
 }
 
 /// What can be counted about the site that is live. Before anything is
@@ -115,10 +117,11 @@ pub(super) fn size(bytes: u64) -> String {
 }
 
 /// Which place fits a site with these facts, the one that fits best first.
+/// `went_online` is the last time it did.
 ///
 /// Nothing the workspace keeps is too much for either place, so neither says
 /// [`Fits::No`].
-pub fn judge(site: SiteFacts) -> SitePlaces {
+pub fn judge(site: SiteFacts, went_online: Option<Publication>) -> SitePlaces {
     let leads = &site.leads_to_contact_form;
     let form = site.has_contact_form || !leads.is_empty();
     let mut at_a_host = if site.has_contact_form {
@@ -158,7 +161,17 @@ pub fn judge(site: SiteFacts) -> SitePlaces {
              some internet connections do not allow that. A small rented server has neither \
              problem",
         ]),
-        next: format!(
+        next: match &went_online {
+            Some(last) => format!(
+                "The site last went online from here at {} as version {}. What was changed here since is not \
+                 there yet: your user opens {} and presses \"Publish the change\". Their site \
+                 opens in a tab, where they type the key if it asks, look at the pages and press \
+                 \"Publish\". The key is theirs alone: do not ask for it. Each press is theirs too.",
+                last.address,
+                last.version,
+                online::PATH
+            ),
+            None => format!(
             "Your user follows the steps on {}: start the ImpressPress program on that computer, \
              save the key it leads to, type the address of the site here and press \"Put it \
              online\". Their site opens in a tab: there they type the key, look at the pages and \
@@ -169,6 +182,7 @@ pub fn judge(site: SiteFacts) -> SitePlaces {
              each press are theirs too.",
             online::PATH
         ),
+        },
     };
     let download = PlaceFit {
         place: PlaceId::Download,
@@ -188,7 +202,11 @@ pub fn judge(site: SiteFacts) -> SitePlaces {
     } else {
         vec![download, own_server]
     };
-    SitePlaces { site, places }
+    SitePlaces {
+        site,
+        online: went_online,
+        places,
+    }
 }
 
 /// `pages` in a sentence, the first three by name, each in quotes that nothing
@@ -246,7 +264,7 @@ mod tests {
                 leads_to_contact_form: leads.iter().map(|page| page.to_string()).collect(),
                 ..counted(&[1; 9])
             };
-            judge(site).places[1].why.clone()
+            judge(site, None).places[1].why.clone()
         };
         for (leads, pages) in [
             (&["a.html"][..], r#""a.html""#),

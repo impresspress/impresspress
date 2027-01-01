@@ -10,16 +10,19 @@
 //! `assets/online.js` knows which system this browser runs on: it puts the lines
 //! for that one first, and says on a phone that a computer is needed. And it
 //! hands the site over, with `assets/handover.js`, once somebody presses the
-//! button. Nothing else can: no endpoint and no tool takes the address of a site.
+//! button. Nothing else can, and no tool takes the address of a site.
+//!
+//! Once the site is online from here ([`super::project`]), the page begins with
+//! that: the next press publishes what was changed since.
 
 use maud::{html, Markup};
 use wafer_core::clients::config;
 use wafer_run::{context::Context, ConfigVar, InputType, Message, OutputStream, WaferError};
 
 use super::{
-    contracts::{PlaceFit, PlaceId, SiteFacts},
+    contracts::{PlaceFit, PlaceId, Project, SiteFacts},
     export::Refusal,
-    page, places, DevShared, ENTER_PATH,
+    page, places, repo, DevShared, ENTER_PATH,
 };
 use crate::ui::components::{Action, ActionTarget};
 
@@ -88,14 +91,16 @@ fn clean(value: &str) -> Option<String> {
 }
 
 /// What the page says besides the places.
-struct Addresses {
+struct About {
     program: String,
     website: String,
+    project: Project,
 }
 
-impl Addresses {
+impl About {
     async fn read(ctx: &dyn Context) -> Result<Self, WaferError> {
         Ok(Self {
+            project: repo::project::read(ctx).await?,
             program: address(ctx, PROGRAM_URL_KEY, PROGRAM_URL).await?,
             website: address(ctx, WEBSITE_URL_KEY, WEBSITE_URL).await?,
         })
@@ -162,11 +167,9 @@ impl System {
 /// Serve the page.
 pub async fn handle(ctx: &dyn Context, shared: &DevShared, msg: &Message) -> OutputStream {
     let body = match places::places(ctx, shared).await {
-        Ok(places) => match Addresses::read(ctx).await {
-            Ok(addresses) => body(&places.site, &places.places, &addresses),
-            Err(e) => {
-                return super::no_store_db_error_internal(e, "online page: settings read failed")
-            }
+        Ok(places) => match About::read(ctx).await {
+            Ok(about) => body(&places.site, &places.places, &about),
+            Err(e) => return super::no_store_db_error_internal(e, "online page: read failed"),
         },
         Err(Refusal::ContentLost(lost)) => html! {
             p { (places::cannot_be_read(&lost)) }
@@ -181,9 +184,10 @@ pub async fn handle(ctx: &dyn Context, shared: &DevShared, msg: &Message) -> Out
     page::plain(ctx, msg, "Put it online", body).await
 }
 
-fn body(site: &SiteFacts, places: &[PlaceFit], addresses: &Addresses) -> Markup {
+fn body(site: &SiteFacts, places: &[PlaceFit], about: &About) -> Markup {
+    let is_online = site.files > 0 && about.project.online.is_some();
     html! {
-        p { (about(site)) }
+        p { (in_short(site)) }
         @if site.files == 0 {
             p { a href=(ENTER_PATH) { "Change this site" } " first, then come back here." }
         }
@@ -193,20 +197,27 @@ fn body(site: &SiteFacts, places: &[PlaceFit], addresses: &Addresses) -> Markup 
                  be kept here."
             }
         }
+        @if is_online {
+            section #online-change .dev-place {
+                h2 { "Your site is online" }
+                (hand_over(&about.project))
+            }
+        }
         @for place in places {
             section .dev-place {
                 h2 { (place.name) }
                 @if place.place == PlaceId::OwnServer {
-                    p {
-                        "Does your site run already, on this computer or at an address that \
-                         starts with https://? "
-                        a href="#online-step-3" { "Go to step 3" }
+                    @if !is_online {
+                        p {
+                            "Does your site run already? "
+                            a href="#online-step-3" { "Go to step 3" }
+                        }
                     }
                     div #online-phone hidden {
                         p { strong { "You need a computer that runs your site." } }
                         ul {
                             li {
-                                "On the computer, open " (build_page(addresses)) ", \
+                                "On the computer, open " (build_page(about)) ", \
                                  press \"Put it online\" and follow steps 1 and 2. The site you \
                                  see there is an example, not yours."
                             }
@@ -224,7 +235,7 @@ fn body(site: &SiteFacts, places: &[PlaceFit], addresses: &Addresses) -> Markup 
                 p { "You need:" }
                 ul { @for need in &place.needs { li { (need) } } }
                 @match place.place {
-                    PlaceId::OwnServer => (own_server(site, addresses)),
+                    PlaceId::OwnServer => (own_server(site, about)),
                     PlaceId::Download => {
                         p { "README.txt in the download says how to upload it." }
                         p {
@@ -243,7 +254,7 @@ fn body(site: &SiteFacts, places: &[PlaceFit], addresses: &Addresses) -> Markup 
 }
 
 /// What the site is made of, in a sentence.
-fn about(site: &SiteFacts) -> String {
+fn in_short(site: &SiteFacts) -> String {
     let files = match site.files {
         0 => return "Your site has no files yet.".to_string(),
         1 => "1 file".to_string(),
@@ -264,14 +275,18 @@ fn download_pane() -> String {
 }
 
 /// The address that opens a browser workspace on another device, to be typed.
-fn build_page(Addresses { website, .. }: &Addresses) -> String {
+fn build_page(About { website, .. }: &About) -> String {
     let host = website.split_once("://").map_or("", |(_, host)| host);
     format!("{host}/build")
 }
 
 /// The steps to a site on a computer of one's own.
-fn own_server(site: &SiteFacts, addresses: &Addresses) -> Markup {
-    let Addresses { program, website } = addresses;
+fn own_server(site: &SiteFacts, about: &About) -> Markup {
+    let About {
+        program,
+        website,
+        project,
+    } = about;
     let new_tab = |path: &str, words: &str| {
         html! { a href={ (website) (path) } target="_blank" rel="noopener" { (words) } }
     };
@@ -313,7 +328,17 @@ fn own_server(site: &SiteFacts, addresses: &Addresses) -> Markup {
             "Did you make your site on another device, such as your phone? Then this browser does \
              not have it. Take the zip that you brought, as it says below."
         }
-        @if site.files > 0 { (hand_over()) }
+        @if site.files > 0 {
+            @if project.online.is_some() {
+                p {
+                    "Press \"Another address\" "
+                    a href="#online-change" { "at the top of this page" }
+                    ", and type the one of the new site."
+                }
+            } @else {
+                (hand_over(project))
+            }
+        }
         details {
             summary { "Another way: with a zip" }
             p {
@@ -336,7 +361,30 @@ fn own_server(site: &SiteFacts, addresses: &Addresses) -> Markup {
 /// Where the address of the site is typed, and what became of the press. The
 /// field has no name and the form no address: without the script nothing that
 /// is typed here goes anywhere.
-fn hand_over() -> Markup {
+///
+/// Where the site is online already the press publishes the change there, and
+/// the field is for taking it somewhere else.
+fn hand_over(project: &Project) -> Markup {
+    let as_json = serde_json::json!(project).to_string();
+    let last = project.online.as_ref();
+    let field = html! {
+        label .form-label for="online-address" { "The address of your site" }
+        input #online-address .form-input type="text" inputmode="url"
+            value=(last.map_or(FIRST_ADDRESS, |last| &last.address))
+            autocomplete="off" autocapitalize="none" spellcheck="false"
+            aria-describedby="online-says online-which";
+        p #online-which .form-hint {
+            "The program printed it, after \"Your site runs at\". Does the program run on \
+             another device? Then the address has to start with https://. Without that, take \
+             the zip along."
+        }
+    };
+    let says = html! { p #online-says role="status" {} };
+    let press = if last.is_some() {
+        "Publish the change"
+    } else {
+        "Put it online"
+    };
     let hidden = |label, id, target| {
         Action::secondary(label, target)
             .id(id)
@@ -344,18 +392,10 @@ fn hand_over() -> Markup {
             .render()
     };
     html! {
-        form #online-hand-over novalidate {
-            label .form-label for="online-address" { "The address of your site" }
-            input #online-address .form-input type="text" value=(FIRST_ADDRESS) inputmode="url"
-                autocomplete="off" autocapitalize="none" spellcheck="false"
-                aria-describedby="online-says online-which";
-            p #online-which .form-hint {
-                "The program printed it, after \"Your site runs at\". Does the program run on \
-                 another device? Then the address has to start with https://. Without that, take \
-                 the zip along."
-            }
+        form #online-hand-over novalidate data-project=(as_json) {
+            @if last.is_some() { (says) } @else { (field) }
             p {
-                (Action::primary("Put it online", ActionTarget::Submit { form: None })
+                (Action::primary(press, ActionTarget::Submit { form: None })
                     .id("online-bring")
                     .render())
             }
@@ -363,11 +403,31 @@ fn hand_over() -> Markup {
                 "A new tab opens. Type your key only there, look at the pages, and press \
                  \"Publish\"."
             }
-            p #online-says role="status" {}
+            @if last.is_none() { (says) }
             div .dev-online__next {
                 (hidden("Look at your site", "online-look", ActionTarget::NewTab("/")))
                 (hidden("Use this address", "online-use", ActionTarget::Delegated("online-use")))
-                (hidden("Done", "online-done", ActionTarget::Delegated("online-done")))
+            }
+            @if last.is_some() {
+                details #online-elsewhere {
+                    summary { "Another address" }
+                    (field)
+                }
+            }
+            // Shown by the script for the address where the site is online.
+            details #online-refused hidden {
+                summary { "Your site did not take the change?" }
+                p {
+                    "Then something newer is online there than what you started from. Look at it \
+                     first, and put what you want to keep of it into your pages too. After that, \
+                     press this button and tick at your site that everything is replaced. \"Undo\" \
+                     there brings it back."
+                }
+                p {
+                    (Action::secondary("Replace everything", ActionTarget::Delegated("online-whole"))
+                        .id("online-whole")
+                        .render())
+                }
             }
         }
     }
@@ -395,12 +455,12 @@ fn lines(system: &System, program: &str) -> Markup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blocks::dev::assets;
+    use crate::blocks::dev::{assets, contracts::Publication};
 
     #[test]
     fn a_site_is_described_in_a_sentence() {
         let site = |files, has_contact_form| {
-            about(&SiteFacts {
+            in_short(&SiteFacts {
                 files,
                 bytes: 400 * 1024,
                 largest_file: 0,
@@ -438,23 +498,40 @@ mod tests {
         );
     }
 
-    /// The script names systems and elements that only this module writes.
-    #[test]
-    fn what_the_script_looks_for_is_in_the_page() {
-        let script = assets::ONLINE_JS;
-        let addresses = Addresses {
-            program: PROGRAM_URL.into(),
-            website: WEBSITE_URL.into(),
-        };
-        let places = places::judge(SiteFacts {
+    /// The page of a site that is `online` or not yet.
+    fn page_of(online: Option<Publication>) -> String {
+        let site = SiteFacts {
             files: 1,
             bytes: 1,
             largest_file: 1,
             has_contact_form: false,
             leads_to_contact_form: Vec::new(),
             near_a_limit: Vec::new(),
-        });
-        let html = body(&places.site, &places.places, &addresses).into_string();
+        };
+        let places = places::judge(site, online.clone());
+        let about = About {
+            program: PROGRAM_URL.into(),
+            website: WEBSITE_URL.into(),
+            project: Project {
+                started_at: "2026-12-28T10:00:00Z".into(),
+                online,
+            },
+        };
+        body(&places.site, &places.places, &about).into_string()
+    }
+
+    /// The script names systems and elements that only this module writes.
+    #[test]
+    fn what_the_script_looks_for_is_in_the_page() {
+        let script = assets::ONLINE_JS;
+        let html = page_of(None);
+        let later = page_of(Some(Publication {
+            address: "https://bakery.example".into(),
+            version: 1,
+            published_at: "2026-12-29T10:00:00Z".into(),
+        }));
+        assert!(script.contains("'online-elsewhere'"));
+        assert!(later.contains("id=\"online-elsewhere\""), "{later}");
         for id in [
             "online-phone",
             "online-brought",
@@ -467,10 +544,13 @@ mod tests {
             "online-says",
             "online-look",
             "online-use",
-            "online-done",
+            "online-refused",
+            "online-whole",
         ] {
             assert!(script.contains(&format!("'{id}'")), "{id}");
-            assert!(html.contains(&format!("id=\"{id}\"")), "{id}");
+            for html in [&html, &later] {
+                assert_eq!(html.matches(&format!("id=\"{id}\"")).count(), 1, "{id}");
+            }
         }
         for system in [
             "darwin-arm64",

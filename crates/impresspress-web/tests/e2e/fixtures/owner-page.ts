@@ -105,7 +105,7 @@ export const testWithSandbox = test.extend<{ sandbox: string }>({
   },
 });
 
-type Heard = { type: string; protocol: number; version?: number };
+type Heard = { type: string; protocol: number; version?: number; published_at?: string };
 type Sandbox = {
   heard: Heard[];
   hold(base: number | null, files: HandedOver[]): void;

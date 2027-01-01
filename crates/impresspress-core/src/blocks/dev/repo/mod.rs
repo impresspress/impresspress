@@ -22,6 +22,8 @@ use crate::config_generation;
 
 pub mod builds;
 pub mod generations;
+#[cfg(feature = "block-dev")]
+pub mod project;
 pub mod runtime_state;
 pub mod seed_info;
 

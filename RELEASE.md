@@ -19,6 +19,28 @@ changes them. Before 1.0, an upgrade may require wiping local data.
 Older entries say "upgrade with `--run-migrations`"; that flag is gone, and
 what it did happens on every native boot.
 
+### "Publish the change": a site that is online is changed without replacing it
+
+**What changes.** A browser workspace of pages remembers where its site went online, and as
+which version. `/b/dev/online` then begins with "Your site is online" and the button "Publish
+the change at …", in every tab and after a restart of the browser. At the site one press on
+"Publish" is enough: it asks for the tick "Replace the whole site" only when that is true.
+
+- When something newer is online than what the workspace started from, the site says so and
+  changes nothing. "Your site did not take the change?" on `/b/dev/online` leads on: that
+  button hands everything over, and the site asks for the tick.
+- Another address is another site: it is told neither the version nor the first address.
+  What is remembered is the last one where something was published.
+- `site_places` says it too, as `online`. No tool sets it.
+- The workspace has one table more, `impresspress__dev__project`. What is stored in a
+  browser stays; the migration runs when the workspace is opened the next time.
+- The messages between the two tabs say more: `files` has `published_at` beside `base`, and
+  `published` has `round` and `published_at`. A workspace and a site have to be of the same
+  release for it.
+
+**Who has to act.** Whoever put a site online with a build from before this: the first change
+still asks for the tick, once.
+
 ### Building a site of pages: the texts begin with where the site can go
 
 **What changes.** Only texts, and all but the last in a bundle with `offer = "pages"`:

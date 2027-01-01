@@ -914,6 +914,7 @@ const handOver = (base, ...contents) => ({
   protocol: 1,
   round: null,
   base,
+  published_at: base === null ? null : DATE,
   files: contents.map((text, n) => ({ path: `${n}.html`, bytes: bytes(text) })),
 });
 
@@ -1305,7 +1306,7 @@ test('new pages are shown, published, and gone from the tab', async () => {
   assert.equal(says(tab), 'Published. This is version 4.');
   assert.deepEqual(at.live.files, await named('one', 'new'));
   assert.deepEqual(published(at), [4]);
-  assert.equal(tab.kept.size, 0);
+  assert.ok(!tab.kept.has('impresspress-site:has-pages'));
   const puts = tab.sent.filter((it) => it.name.startsWith('PUT'));
   assert.equal(puts.length, 1, 'the site has the other');
   assert.equal(new TextDecoder().decode(puts[0].body), 'new');
@@ -1347,6 +1348,7 @@ test('an outdated start offers no way past', async () => {
     tab.find('[data-why]').textContent,
     sentence`^Version 3 has been online since ${DATE}, after these pages were started\. Publishing them now would undo it\.$`,
   );
+  assert.match(tab.find('[data-next]').textContent, /^Nothing was changed\. .*"Your site did not take the change\?"/);
   await tab.press('drop');
   assert.equal(tab.state(), 'open');
 
@@ -1365,6 +1367,39 @@ test('with nothing online any start will do', async () => {
   assert.equal(tab.state(), 'changes');
   await submit(tab);
   assert.equal(at.live.number, 1);
+});
+
+test('the sandbox hears which pages went online, as what and when', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  const { round } = at.said[0][1];
+  await tab.hand({ ...handOver(3, 'two'), round });
+  await submit(tab);
+  const message = {
+    type: 'impresspress-site:published',
+    protocol: 1,
+    round,
+    version: 4,
+    published_at: DATE,
+  };
+  assert.deepEqual(at.said.at(-1), [SANDBOX, message]);
+  // Nobody may have heard it, so it is said again before new pages are asked for.
+  const again = await site({ live: ['two'], number: 4, kept: tab.kept });
+  const [first, second] = again.at.said;
+  assert.deepEqual(first, [SANDBOX, message]);
+  assert.equal(second[1].type, 'impresspress-site:ready');
+  // Not to one that the site does not know any more.
+  const gone = await site({ live: ['two'], kept: tab.kept, addresses: 'https://build.example' });
+  assert.ok(gone.at.said.every(([address]) => address === 'https://build.example'));
+  assert.deepEqual(published(gone.at), []);
+});
+
+test('the same number with another date is another version', async () => {
+  const { tab, at } = await site({ live: ['one'] });
+  await tab.hand({ ...handOver(3, 'two'), published_at: '2026-12-29T14:05:00Z' });
+  assert.equal(tab.state(), 'changes');
+  assert.equal(publishButton(tab).disabled, true, 'not without the tick');
+  await submit(tab);
+  assert.equal(at.live.number, 3);
 });
 
 test('pages that are online already are not published again', async () => {

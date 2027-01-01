@@ -69,7 +69,9 @@ test('pages from the sandbox are published, changed and brought back', async ({
   expect((await heard(page)).at(-1)).toEqual({
     type: 'impresspress-site:published',
     protocol: 1,
+    round: expect.any(Number),
     version: 1,
+    published_at: expect.stringMatching(/^\d{4}-\d\d-\d\dT/),
   });
   await expect(button(tab, 'Undo')).toHaveCount(0);
 

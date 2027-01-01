@@ -213,7 +213,7 @@ fn the_table_names_only_places_that_exist() {
         leads_to_contact_form: vec![],
         near_a_limit: vec![],
     };
-    let expected: BTreeSet<&str> = judge(facts)
+    let expected: BTreeSet<&str> = judge(facts, None)
         .places
         .into_iter()
         .map(|place| begins(place.place))

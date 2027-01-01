@@ -49,19 +49,42 @@ class StubElement {
 }
 
 /** What there is to hand a site over with, when it has files. */
-const handOver = () => ({
-  'online-hand-over': new StubElement(),
-  'online-address': new StubElement({ value: 'http://localhost:8090' }),
+const handOver = (project) => ({
+  'online-hand-over': new StubElement({ dataset: { project: JSON.stringify(project) } }),
+  'online-address': new StubElement({ value: project.online?.address ?? 'http://localhost:8090' }),
   'online-bring': new StubElement({ textContent: 'Put it online' }),
   'online-says': new StubElement(),
   'online-look': new StubElement({ hidden: true }),
   'online-use': new StubElement({ hidden: true }),
-  'online-done': new StubElement({ hidden: true }),
+  'online-refused': new StubElement({ hidden: true }),
+  'online-whole': new StubElement(),
+  ...(project.online && { 'online-elsewhere': new StubElement({ open: false }) }),
 });
+
+const BEGAN = '2026-12-27T09:00:00.000Z';
+const MONDAY = '2026-12-28T10:00:00+00:00';
+const TUESDAY = '2026-12-29T10:00:00+00:00';
+
+/**
+ * What the workspace remembers, as `repo/project.rs` does it, and what its site
+ * is. `isDown` makes it answer nothing.
+ */
+const workspace = (more) => ({ started_at: BEGAN, online: null, zip: zipOf(), isDown: false, ...more });
+
+function answerAbout(store, { method, body } = {}) {
+  if (method !== 'PATCH') return 200;
+  const { started_at, online } = JSON.parse(body);
+  if (started_at !== store.started_at) return 409;
+  const last = store.online;
+  if (last?.address !== online.address || Date.parse(last.published_at) < Date.parse(online.published_at)) {
+    store.online = online;
+  }
+  return 200;
+}
 
 // The document as `online.rs` writes it, before the script has run. `copy` is
 // what the browser does with a text for its clipboard, if it has one. `kept` is
-// what the tab keeps, and `zip` what the export answers.
+// what the tab keeps, and `store` the workspace, which every tab shares.
 function page(
   userAgent,
   {
@@ -72,7 +95,7 @@ function page(
     steps = true,
     hasFiles = true,
     kept = new Map(),
-    zip = null,
+    store = workspace(),
   } = {}
 ) {
   const others = {
@@ -100,7 +123,7 @@ function page(
       },
     },
     'online-linux-amd64': { textContent: 'mkdir my-site\ncd my-site' },
-    ...(hasFiles && handOver()),
+    ...(hasFiles && handOver(store)),
   };
   const listeners = [];
   const selected = [];
@@ -135,9 +158,14 @@ function page(
       setItem: (name, value) => kept.set(name, value),
       removeItem: (name) => kept.delete(name),
     },
-    async fetch(address) {
-      requests.push(address);
-      return { ok: zip !== null, status: zip ? 200 : 500, blob: async () => new Blob([zip]) };
+    async fetch(path, options) {
+      requests.push(options?.method ? `${options.method} ${path}` : path);
+      if (store.isDown) return { ok: false, status: 500 };
+      if (path === '/b/dev/api/export') return { ok: true, status: 200, blob: async () => new Blob([store.zip]) };
+      assert.equal(path, '/b/dev/api/project');
+      const status = answerAbout(store, options);
+      const { started_at, online } = store;
+      return { ok: status === 200, status, json: async () => structuredClone({ started_at, online }) };
     },
     open(address) {
       site.opened.push(address);
@@ -171,7 +199,7 @@ function page(
     await Promise.all([...hears].map((hear) => hear({ source: site, origin, data })));
   };
   /** What of the buttons below the state is there. */
-  const offered = () => ['look', 'use', 'done'].filter((it) => !find(it).hidden);
+  const offered = () => ['look', 'use'].filter((it) => !find(it).hidden);
   return {
     ...{ elements, others, shown, selected, listeners, press, status },
     ...{ find, paste, submit, says, offered, site, requests, kept },
@@ -327,7 +355,7 @@ test('the code is in no field, storage or request', async () => {
     [`http://192.168.1.20:8090/b/site#${CODE}`, null],
     [CODE, null],
   ]) {
-    const tab = page(LINUX, { zip: zipOf() });
+    const tab = page(LINUX);
     tab.paste(pasted);
     assert.ok(!tab.find('address').value.includes('code_'), 'gone at once');
     assert.match(said(tab), /^Only the address stays here\./);
@@ -403,7 +431,7 @@ test('the site gets its files, and what the export adds stays here', async () =>
     // A read-me of the site's own goes along.
     [{ readme: false }, ['README.txt', 'index.html']],
   ]) {
-    const tab = page(LINUX, { zip: zipOf(about) });
+    const tab = page(LINUX, { store: workspace({ zip: zipOf(about) }) });
     tab.paste(`${BAKERY}/about.html`);
     tab.submit();
     assert.equal(tab.find('address').value, BAKERY);
@@ -413,38 +441,197 @@ test('the site gets its files, and what the export adds stays here', async () =>
     assert.equal(address, BAKERY);
     assert.deepEqual(files.map(({ path }) => path), paths);
     assert.equal(new TextDecoder().decode(files.at(-1).bytes), '<h1>Hello</h1>');
-    assert.deepEqual(tab.requests, ['/b/dev/api/export']);
+    assert.deepEqual(tab.requests, ['/b/dev/api/project', '/b/dev/api/export']);
   }
 });
 
+/** What the site says once pages of `round` are online. */
+const asVersion = (round, version = 1, published_at = MONDAY) => ({ round, version, published_at });
+
+/** Press, and take the pages to the site at `address`, which publishes them. */
+async function publish(tab, address, round, version, published_at) {
+  tab.submit();
+  await tab.says('ready', address, { round });
+  await tab.says('published', address, asVersion(round, version, published_at));
+  return tab.site.got.at(-1)[1];
+}
+
+const startOf = ({ base, published_at }) => [base, published_at];
+
 test('each state says what happened and offers what helps', async () => {
-  const tab = page(LINUX, { zip: zipOf() });
+  const tab = page(LINUX);
   tab.paste(BAKERY);
   tab.submit();
   assert.deepEqual(tab.offered(), []);
+  await tab.says('ready', BAKERY, { round: 1 });
   await tab.says('received', BAKERY);
   assert.match(said(tab), /^The pages have arrived\. Look at them there and press Publish\./);
-  await tab.says('published', BAKERY, { version: 1 });
+  await tab.says('published', BAKERY, asVersion(1));
   assert.equal(said(tab), 'Your site is online at bakery.example.');
-  assert.deepEqual(tab.offered(), ['look', 'done']);
+  assert.deepEqual(tab.offered(), ['look']);
   assert.equal(tab.find('look').href, `${BAKERY}/`);
-  tab.find('done').fire('click');
-  assert.deepEqual([said(tab), tab.offered(), tab.kept.size], ['', [], 0]);
-  assert.ok(tab.find('bring').isFocused, 'its own button is gone');
-  await tab.says('ready', BAKERY, { round: 2 });
-  assert.deepEqual(tab.site.got, [], 'it is over');
+  assert.equal(tab.find('bring').textContent, 'Publish the change at bakery.example');
 
   const here = page(LINUX);
-  here.submit();
-  await here.says('published', 'http://localhost:8090');
+  await publish(here, 'http://localhost:8090', 1);
   assert.equal(
     said(here),
     'Your site is online at localhost:8090. Only this computer can open that address.'
   );
 });
 
+test('the base is the version that was published', async () => {
+  const store = workspace();
+  const tab = page(LINUX, { store });
+  tab.paste(BAKERY);
+  assert.deepEqual(startOf(await publish(tab, BAKERY, 1, 1, MONDAY)), [null, null]);
+  assert.deepEqual(store.online, { address: BAKERY, version: 1, published_at: MONDAY });
+  // In the same page, and after it was loaded again.
+  assert.deepEqual(startOf(await publish(tab, BAKERY, 2, 2, TUESDAY)), [1, MONDAY]);
+  const later = page(LINUX, { store });
+  later.submit();
+  await later.says('ready', BAKERY, { round: 3 });
+  assert.deepEqual(startOf(later.site.got[0][1]), [2, TUESDAY]);
+});
+
+test('the version and the address go to no other address', async () => {
+  const store = workspace({ online: { address: BAKERY, version: 7, published_at: MONDAY } });
+  const tab = page(LINUX, { store });
+  tab.paste(WWW);
+  assert.equal(tab.find('bring').textContent, 'Put it online at www.bakery.example');
+  tab.submit();
+  await tab.says('ready', WWW, { round: 1 });
+  const [[address, { files: _files, ...rest }]] = tab.site.got;
+  assert.equal(address, WWW);
+  const type = 'impresspress-site:files';
+  assert.deepEqual(rest, { type, protocol: 1, round: 1, base: null, published_at: null });
+  assert.equal(store.online.address, BAKERY, 'a try forgets nothing');
+  await tab.says('published', WWW, asVersion(1, 1, TUESDAY));
+  assert.deepEqual(store.online, { address: WWW, version: 1, published_at: TUESDAY });
+});
+
+test('the button says what the press does', () => {
+  const store = workspace({ online: { address: BAKERY, version: 7, published_at: MONDAY } });
+  const tab = page(LINUX, { store });
+  const both = () => [tab.find('bring').textContent, tab.find('refused').hidden];
+  assert.deepEqual(both(), ['Publish the change at bakery.example', false]);
+  tab.paste('https://www.bakery.example');
+  assert.deepEqual(both(), ['Put it online at www.bakery.example', true]);
+  tab.paste('bakery.example/about.html');
+  assert.deepEqual(both(), ['Publish the change at bakery.example', false]);
+  assert.equal(page(LINUX).find('refused').hidden, true);
+});
+
+test('a wrong address is where somebody can see it', () => {
+  const store = workspace({ online: { address: BAKERY, version: 7, published_at: MONDAY } });
+  const tab = page(LINUX, { store });
+  tab.paste('bakery');
+  tab.submit();
+  assert.ok(tab.find('elsewhere').open);
+});
+
+test('the whole site is replaced only after its own button', async () => {
+  const store = workspace({ online: { address: BAKERY, version: 7, published_at: MONDAY } });
+  const kept = new Map();
+  const tab = page(LINUX, { store, kept });
+  assert.equal(tab.find('whole').textContent, 'Replace everything at bakery.example');
+  tab.find('whole').fire('click');
+  await tab.says('ready', BAKERY, { round: 1 });
+  // The site asks again after this page was loaded anew.
+  const again = page(LINUX, { store, kept });
+  await again.says('ready', BAKERY, { round: 2 });
+  for (const { site } of [tab, again]) assert.deepEqual(startOf(site.got[0][1]), [null, null]);
+  await again.says('published', BAKERY, asVersion(2, 9, TUESDAY));
+  await again.says('ready', BAKERY, { round: 3 });
+  assert.deepEqual(startOf(again.site.got[1][1]), [9, TUESDAY], 'and the next one is a change');
+});
+
+test('a press on the change does not go on with replacing everything', async () => {
+  const store = workspace({ online: { address: BAKERY, version: 7, published_at: MONDAY } });
+  const tab = page(LINUX, { store });
+  tab.find('whole').fire('click');
+  tab.submit();
+  await tab.says('ready', BAKERY, { round: 1 });
+  assert.deepEqual(startOf(tab.site.got[0][1]), [7, MONDAY]);
+});
+
+test('an answer changes nothing when it is late, unasked or about another site', async () => {
+  const store = workspace();
+  const tab = page(LINUX, { store });
+  tab.paste(BAKERY);
+  tab.submit();
+  await tab.says('published', BAKERY, asVersion(1, 5));
+  assert.equal(store.online, null, 'nothing was handed over in that round');
+  await tab.says('ready', BAKERY, { round: 1 });
+  await tab.says('published', WWW, asVersion(1, 5));
+  assert.equal(store.online, null, 'another address');
+  // The workspace began anew in another tab.
+  store.started_at = TUESDAY;
+  await tab.says('published', BAKERY, asVersion(1, 5));
+  assert.equal(store.online, null, 'another site');
+  await tab.says('ready', BAKERY, { round: 2 });
+  assert.equal(tab.site.got.length, 1, 'whose pages do not go there either');
+  assert.match(said(tab), /^Your site could not be read here/);
+});
+
+test('what was on its way when the workspace began anew is over', () => {
+  const kept = new Map();
+  const first = page(LINUX, { kept });
+  first.paste(BAKERY);
+  first.submit();
+  const anew = page(LINUX, { kept, store: workspace({ started_at: TUESDAY }) });
+  assert.deepEqual([said(anew), anew.find('address').value], ['', 'http://localhost:8090']);
+});
+
+test('what an earlier program kept in the tab is over', () => {
+  for (const state of ['waiting', 'published']) {
+    const kept = new Map([['impresspress-dev:hand-over', JSON.stringify({ address: BAKERY, state })]]);
+    assert.equal(said(page(LINUX, { kept })), '');
+  }
+});
+
+test('a version that the workspace did not take is told it again', async () => {
+  const store = workspace();
+  const kept = new Map();
+  const tab = page(LINUX, { store, kept });
+  tab.paste(BAKERY);
+  tab.submit();
+  await tab.says('ready', BAKERY, { round: 1 });
+  store.isDown = true;
+  await tab.says('published', BAKERY, asVersion(1, 3));
+  assert.equal(store.online, null);
+  store.isDown = false;
+  const again = page(LINUX, { store, kept });
+  await again.says('published', BAKERY, asVersion(1, 3));
+  assert.deepEqual(store.online, { address: BAKERY, version: 3, published_at: MONDAY });
+});
+
+test('the same is not said twice', () => {
+  const tab = page(LINUX);
+  let writes = 0;
+  let text = '';
+  Object.defineProperty(tab.find('says'), 'textContent', {
+    get: () => text,
+    set: (now) => {
+      writes += 1;
+      text = now;
+    },
+  });
+  typeInto(tab, `${BAKERY}/b/site#code_`);
+  assert.equal(writes, 0);
+  for (let n = 0; n < 3; n += 1) tab.paste(`${BAKERY}/b/site#${CODE}`);
+  assert.equal(writes, 1);
+});
+
+test('a link that only the computer has, with its code, gets both answers on a phone', () => {
+  const tab = page(IPHONE, { maxTouchPoints: 5, coarse: true });
+  tab.paste(`http://localhost:8090/b/site#${CODE}`);
+  assert.match(said(tab), /^Only the address stays here\..* Only the computer where the program runs/);
+  assert.equal(tab.find('address').getAttribute('aria-invalid'), 'true');
+});
+
 test('a site that moved on is used after a press', async () => {
-  const tab = page(LINUX, { zip: zipOf() });
+  const tab = page(LINUX);
   tab.paste(BAKERY);
   tab.submit();
   await tab.says('ready', WWW, { round: 1 });
@@ -465,36 +652,52 @@ test('a page that is loaded again goes on', async () => {
   const first = page(LINUX, { kept });
   first.paste(BAKERY);
   first.submit();
-  const again = page(LINUX, { kept, zip: zipOf() });
+  const again = page(LINUX, { kept });
   assert.equal(again.find('address').value, BAKERY);
   assert.equal(again.find('bring').textContent, 'Put it online at bakery.example');
   assert.match(said(again), /^Your site has opened in another tab/);
   assert.deepEqual(again.site.opened, []);
   await again.says('ready', BAKERY, { round: 1 });
   assert.equal(again.site.got.length, 1);
-  await again.says('published', BAKERY, { version: 1 });
-
-  const later = page(LINUX, { kept });
-  assert.equal(
-    said(later),
-    'Your pages went online at bakery.example. What you changed since then is not there until ' +
-      'you put it online again.'
-  );
-  assert.deepEqual(later.offered(), ['look', 'done']);
-  const twice = page(LINUX, { kept });
-  assert.equal(said(twice), said(later));
+  await again.says('published', BAKERY, asVersion(1));
+  assert.equal(said(again), 'Your site is online at bakery.example.');
 });
 
-test('a page that is loaded again after a try says that only this computer opens it', async () => {
+/** What is said of the last time, with the date as this browser writes it. */
+const last = (version, host, more = '') =>
+  `From here, your pages last went online on ${new Date(MONDAY).toLocaleString(undefined, {
+    dateStyle: 'long',
+    timeStyle: 'short',
+  })}, as version ${version} at ${host}.${more} What you changed since then is not there until ` +
+  'you publish the change.';
+
+test('what is online is said from the workspace, in every tab', async () => {
+  const store = workspace();
+  const first = page(LINUX, { store });
+  first.paste(BAKERY);
+  await publish(first, BAKERY, 1, 4);
+  const other = page(LINUX, { store });
+  assert.equal(said(other), last(4, 'bakery.example'));
+  assert.deepEqual(other.offered(), ['look']);
+  assert.equal(other.find('look').href, `${BAKERY}/`);
+
+  const here = workspace({ online: { address: 'http://localhost:8090', version: 1, published_at: MONDAY } });
+  const more = ' Only this computer can open that address.';
+  assert.equal(said(page(LINUX, { store: here })), last(1, 'localhost:8090', more));
+});
+
+test('the workspace has the last word on what is online, and not the tab', async () => {
+  const store = workspace();
   const kept = new Map();
-  const first = page(LINUX, { kept });
-  first.submit();
-  await first.says('published', 'http://localhost:8090');
-  assert.equal(
-    said(page(LINUX, { kept })),
-    'Your pages went online at localhost:8090. Only this computer can open that address. What ' +
-      'you changed since then is not there until you put it online again.'
-  );
+  const first = page(LINUX, { store, kept });
+  first.paste(BAKERY);
+  await publish(first, BAKERY, 1, 1);
+  // Published from another tab since.
+  store.online = { address: WWW, version: 2, published_at: MONDAY };
+  const again = page(LINUX, { store, kept });
+  assert.equal(said(again), last(2, 'www.bakery.example'));
+  assert.equal(again.find('address').value, WWW);
+  assert.equal(again.find('bring').textContent, 'Publish the change at www.bakery.example');
 });
 
 test('a page that is loaded again offers the other address again', async () => {
@@ -503,12 +706,12 @@ test('a page that is loaded again offers the other address again', async () => {
   first.paste(BAKERY);
   first.submit();
   // Before the site answered, and nobody knows any more which tab was opened.
-  const again = page(LINUX, { kept, zip: zipOf() });
+  const again = page(LINUX, { kept });
   await again.says('ready', WWW, { round: 1 });
   const asks = `A site at ${WWW} asks for the pages. Is that yours? Use the address only if it is.`;
   assert.deepEqual([said(again), again.offered()], [asks, ['use']]);
   // And after it.
-  const later = page(LINUX, { kept, zip: zipOf() });
+  const later = page(LINUX, { kept });
   assert.deepEqual([said(later), later.offered()], [asks, ['use']]);
   assert.equal(later.find('address').value, BAKERY);
   assert.deepEqual([again.site.got, later.site.opened, later.requests], [[], [], []]);
@@ -530,7 +733,7 @@ test('a page that is loaded again says when no site asks', (t) => {
 });
 
 test('files that cannot be read are said', async () => {
-  const tab = page(LINUX, { zip: null });
+  const tab = page(LINUX, { store: workspace({ isDown: true }) });
   tab.submit();
   await tab.says('ready', 'http://localhost:8090', { round: 1 });
   assert.match(said(tab), /^Your site could not be read here, so nothing was handed over\./);
